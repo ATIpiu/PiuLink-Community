@@ -102,6 +102,8 @@ android {
     packaging {
         resources {
             excludes += 'META-INF/versions/9/OSGI-INF/MANIFEST.MF'
+            // JSch's BC backends use ML-KEM and SNTRUP, without Picnic.
+            excludes += 'org/bouncycastle/pqc/legacy/picnic/lowmc*.bin.properties'
         }
     }
 
@@ -205,9 +207,9 @@ dependencies {
     implementation files('libs/piulink-direct.aar')
     implementation 'com.github.mwiede:jsch:2.28.0'
     implementation 'org.bouncycastle:bcprov-jdk18on:1.84'
-    implementation 'org.bouncycastle:bcpkix-jdk18on:1.84'
+    // The JVM TLS fixture generates a self-signed certificate for its local test server.
+    testImplementation 'org.bouncycastle:bcpkix-jdk18on:1.84'
     implementation 'org.jcodec:jcodec:0.2.5'
-    implementation 'com.google.protobuf:protobuf-java:3.25.5'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'org.jmdns:jmdns:3.5.9'
     implementation 'com.github.cgutman:ShieldControllerExtensions:1.0.1'

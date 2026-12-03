@@ -54,6 +54,7 @@ public class AbsoluteTouchContext implements TouchContext {
         @Override
         public void run() {
             conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
+            confirmedTap = false;
         }
     };
 
@@ -239,12 +240,14 @@ public class AbsoluteTouchContext implements TouchContext {
         cancelTapDownTimer();
 
         // Raise the mouse buttons
+        handler.removeCallbacks(leftButtonUpRunnable);
         if (confirmedLongPress) {
             conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
         }
         else if (confirmedTap) {
             conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
         }
+        confirmedLongPress = confirmedTap = false;
     }
 
     @Override

@@ -7,6 +7,63 @@ internal static partial class DisplayTopologyService
 {
     internal sealed record SessionOutput(string Key, string Name, bool Active, bool Virtual, bool Capture);
     internal sealed record VirtualDesktopMode(string Key, DisplayMode Current, IReadOnlyList<DisplayMode> Modes);
+    internal sealed record ManagedVirtualTarget(string Key, string? Source);
+
+    internal static ManagedVirtualTarget[] ManagedVirtualTargets(string instanceId)
+    {
+        var (paths, _) = ReadTopology(AllPaths);
+        return paths.Where(path => path.Target.Available != 0 && BelongsToAdapter(path, instanceId))
+            .Where(path => !string.IsNullOrEmpty(GetTargetName(path).DevicePath))
+            .GroupBy(path => GetTargetName(path).DevicePath, StringComparer.OrdinalIgnoreCase)
+            .Select(group => {
+                var active = group.Where(path => (path.Flags & PathActive) != 0).ToArray();
+                return new ManagedVirtualTarget(OutputKey(group.Key), active.Length == 1 ? GetSourceName(active[0]) : null);
+            }).ToArray();
+    }
+
+    private static bool BelongsToAdapter(DisplayPath path, string instanceId) =>
+        IsAdapterInstance(GetAdapterDevicePath(path.Target.Adapter), instanceId);
+
+    internal static void ActivateManagedVirtualDesktopOnly(string instanceId, string key)
+    {
+        bool Selected(DisplayPath path) => BelongsToAdapter(path, instanceId) &&
+            OutputKey(GetTargetName(path).DevicePath) == key;
+        var active = ReadActive().Paths;
+        if (active.Length == 1 && Selected(active[0])) return;
+        ActivateExclusiveTarget(ReadTopology(AllPaths).Paths, Selected);
+        active = ReadActive().Paths;
+        if (active.Length != 1 || !Selected(active[0]))
+            throw new InvalidOperationException("Windows did not confirm a private desktop on the managed adapter.");
+    }
+
+    internal static bool HasKnownPhysicalDisplay() => ReadActive().Paths.Any(IsKnownPhysicalPath);
+
+    internal static bool CanDisableManagedVirtualDisplay(string instanceId)
+    {
+        var paths = ReadActive().Paths;
+        return paths.Any(IsKnownPhysicalPath) && !paths.Any(path => BelongsToAdapter(path, instanceId));
+    }
+
+    private static bool IsKnownPhysicalPath(DisplayPath path)
+    {
+        // Digital, analogue, and internal connectors have a positive physical
+        // identity. An indirect or unknown connector is insufficient for device teardown.
+        return path.Target.Technology is 0 or 1 or 2 or 3 or 4 or 5 or 6 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 18 or 0x80000000 &&
+            !string.IsNullOrWhiteSpace(GetTargetName(path).DevicePath) && !IsVirtual(path);
+    }
+
+    internal static bool ManagedExtensionPreservesDesktop(Snapshot before, string key)
+    {
+        var after = CaptureDesktop();
+        var extension = Array.FindIndex(after.TargetNames, name => OutputKey(name) == key);
+        if (extension < 0 || after.Paths.Length != before.Paths.Length + 1) return false;
+        var path = after.Paths[extension];
+        if (after.Paths.Count(other => other.Source.Adapter.Equals(path.Source.Adapter) && other.Source.Id == path.Source.Id) != 1)
+            return false;
+        var existing = after.Paths.Where((_, index) => index != extension).ToArray();
+        return LayoutMatches(existing, after.Modes, before) &&
+            before.Scales.All(pair => after.Scales.TryGetValue(pair.Key, out var scale) && scale == pair.Value);
+    }
 
     // A cloned source also drives another target. Changing its mode would resize both desktops.
     private static string? CaptureSource(string? key, bool virtualOnly)

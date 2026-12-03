@@ -5,6 +5,7 @@ internal enum DesktopRecoveryAction { Capture, Wait, Restore, Discard }
 /// <summary>Uses monotonic time so rapid topology notifications cannot finish recovery early.</summary>
 internal sealed class DesktopRecoveryTracker
 {
+    internal const long MonitorReturnGraceMilliseconds = 15000;
     private string? _baseline, _settlingLayout, _idleLayout;
     private long _settlingSince;
     private long _idleSince;
@@ -32,7 +33,8 @@ internal sealed class DesktopRecoveryTracker
         return true;
     }
 
-    public DesktopRecoveryAction Observe(bool physicalOnly, string layout, long nowMilliseconds)
+    public DesktopRecoveryAction Observe(bool physicalOnly, string layout, long nowMilliseconds,
+        bool monitorIdentityReadable = true)
     {
         Waiting = true;
         if (!physicalOnly)
@@ -61,7 +63,8 @@ internal sealed class DesktopRecoveryTracker
         }
         var elapsed = nowMilliseconds - _settlingSince;
         if (elapsed < 3000) return DesktopRecoveryAction.Wait;
-        if (_baseline != null && _baseline != layout && elapsed < 15000)
+        if (elapsed < MonitorReturnGraceMilliseconds &&
+            (!monitorIdentityReadable || _baseline != null && _baseline != layout))
             return DesktopRecoveryAction.Wait;
 
         var result = _baseline == layout ? DesktopRecoveryAction.Restore : DesktopRecoveryAction.Discard;

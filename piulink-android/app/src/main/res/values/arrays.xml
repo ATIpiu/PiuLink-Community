@@ -124,7 +124,6 @@
         <item>@string/shortcut_action_undo</item>
         <item>@string/shortcut_action_escape</item>
         <item>@string/shortcut_action_keyboard</item>
-        <item>@string/shortcut_action_voice_input</item>
     </string-array>
     <string-array name="shortcut_rail_action_values" translatable="false">
         <item>window_next</item>
@@ -138,14 +137,12 @@
         <item>undo</item>
         <item>escape</item>
         <item>keyboard</item>
-        <item>voice_input</item>
     </string-array>
     <string-array name="shortcut_rail_default_values" translatable="false">
         <item>window_next</item>
         <item>task_view</item>
         <item>show_desktop</item>
         <item>keyboard</item>
-        <item>voice_input</item>
     </string-array>
     <string-array name="background_stream_duration_names">
         <item>@string/background_duration_5</item>

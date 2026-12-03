@@ -118,6 +118,91 @@ JNIEXPORT jint JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustCodec(
     return pl_codec_run(kind, arg, option, &ctx, codec_step);
 }
 
+extern size_t pl_android_viewport_size(void);
+extern bool pl_android_viewport_update(void*, size_t, int32_t, const float (*)[6], bool);
+extern float pl_android_viewport_approach(float, float, float, float);
+extern int32_t pl_android_pinch_classify(float, double, int32_t);
+
+JNIEXPORT jint JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustViewportSize(JNIEnv *env, jclass klass) {
+    return (jint)pl_android_viewport_size();
+}
+
+JNIEXPORT jboolean JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustViewportUpdate(
+        JNIEnv *env, jclass klass, jobject state, jint operation,
+        jfloat a, jfloat b, jfloat c, jfloat d, jfloat e, jfloat f, jboolean flag) {
+    jlong capacity = (*env)->GetDirectBufferCapacity(env, state);
+    if (capacity != (jlong)pl_android_viewport_size()) return JNI_FALSE;
+    void *memory = (*env)->GetDirectBufferAddress(env, state);
+    const float values[6] = { a, b, c, d, e, f };
+    return pl_android_viewport_update(memory, (size_t)capacity, operation, &values, flag);
+}
+
+JNIEXPORT jfloat JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustViewportApproach(
+        JNIEnv *env, jclass klass, jfloat shown, jfloat target, jfloat elapsed, jfloat response) {
+    return pl_android_viewport_approach(shown, target, elapsed, response);
+}
+
+JNIEXPORT jint JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustPinchClassify(
+        JNIEnv *env, jclass klass, jfloat change, jdouble travel, jint slop) {
+    return pl_android_pinch_classify(change, travel, slop);
+}
+
+extern int32_t pl_android_crash_frames(const uint8_t*, size_t, uint64_t (*)[16]);
+
+JNIEXPORT jlongArray JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustCrashFrames(
+        JNIEnv *env, jclass klass, jbyteArray tombstone) {
+    jsize length = (*env)->GetArrayLength(env, tombstone);
+    if (length > 2 * 1024 * 1024) return (*env)->NewLongArray(env, 0);
+    jbyte *data = (*env)->GetByteArrayElements(env, tombstone, NULL);
+    if (!data) return NULL;
+    uint64_t frames[16];
+    jsize count = pl_android_crash_frames((const uint8_t*)data, length, &frames);
+    (*env)->ReleaseByteArrayElements(env, tombstone, data, JNI_ABORT);
+    jlongArray result = (*env)->NewLongArray(env, count);
+    if (result && count > 0) {
+        jlong values[16];
+        for (jsize i = 0; i < count; i++) values[i] = (jlong)frames[i];
+        (*env)->SetLongArrayRegion(env, result, 0, count, values);
+    }
+    return result;
+}
+
+extern int32_t pl_android_display_route_action(bool virtual_target, bool captured, bool exclusive,
+        bool super_screen_profile, bool active, bool live_supported, bool protected_session);
+
+JNIEXPORT jint JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustDisplayRouteAction(
+        JNIEnv *env, jclass klass, jboolean virtualTarget, jboolean captured, jboolean exclusive,
+        jboolean superScreenProfile, jboolean active, jboolean liveSupported, jboolean protectedSession) {
+    return pl_android_display_route_action(virtualTarget, captured, exclusive,
+            superScreenProfile, active, liveSupported, protectedSession);
+}
+
+typedef struct { int32_t width, height, fps; } PlStreamMode;
+enum { PL_STREAM_MODE_LIMIT = 12 };
+extern int32_t pl_android_stream_mode_choices(int32_t, int32_t, int32_t, bool,
+        PlStreamMode (*)[PL_STREAM_MODE_LIMIT]);
+extern int32_t pl_android_stream_bitrate_status(int32_t, int32_t, int64_t);
+
+JNIEXPORT jintArray JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustStreamModeChoices(
+        JNIEnv *env, jclass klass, jint width, jint height, jint fps, jboolean frameRates) {
+    PlStreamMode modes[PL_STREAM_MODE_LIMIT];
+    jint values[PL_STREAM_MODE_LIMIT * 3];
+    int count = pl_android_stream_mode_choices(width, height, fps, frameRates, &modes);
+    for (int i = 0; i < count; i++) {
+        values[i * 3] = modes[i].width;
+        values[i * 3 + 1] = modes[i].height;
+        values[i * 3 + 2] = modes[i].fps;
+    }
+    jintArray result = (*env)->NewIntArray(env, count * 3);
+    if (result != NULL && count > 0) (*env)->SetIntArrayRegion(env, result, 0, count * 3, values);
+    return result;
+}
+
+JNIEXPORT jint JNICALL Java_com_limelight_nvstream_jni_MoonBridge_rustStreamBitrateStatus(
+        JNIEnv *env, jclass klass, jint target, jint ack, jlong elapsedMs) {
+    return pl_android_stream_bitrate_status(target, ack, elapsedMs);
+}
+
 static void initOutputMethods(JNIEnv *env) {
     initCodecMethod(env);
     jclass codec=(*env)->FindClass(env,"android/media/MediaCodec");

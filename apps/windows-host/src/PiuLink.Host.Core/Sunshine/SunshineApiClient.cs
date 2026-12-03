@@ -189,6 +189,24 @@ public sealed class SunshineApiClient : IDisposable
     }
 
     public sealed record VideoSize(int Width, int Height, int Fps = 0);
+    public sealed record ManagedVirtualDisplayStatus(bool Available, bool Enabled);
+
+    public async Task<ManagedVirtualDisplayStatus> ManagedVirtualDisplayAsync(string action,
+        string username, string password, CancellationToken token, string? requestId = null, string? owner = null)
+    {
+        using var request = CreateRequest(HttpMethod.Post, "api/piulink/virtual-display", username, password);
+        request.Content = action == "enable"
+            ? JsonContent.Create(new { action, requestId, owner })
+            : JsonContent.Create(new { action });
+        using var response = await _httpClient.SendAsync(request, token);
+        if (action == "status" && response.StatusCode == System.Net.HttpStatusCode.NotFound) return new(false, false);
+        response.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+        var result = json.RootElement;
+        if (!result.GetProperty("status").GetBoolean())
+            throw new InvalidDataException("The streaming engine did not confirm the virtual display operation.");
+        return new(result.GetProperty("available").GetBoolean(), result.GetProperty("enabled").GetBoolean());
+    }
 
     public async Task<bool> MatchesLiveSessionAsync(string sessionId, string owner, string username, string password, CancellationToken token)
     {

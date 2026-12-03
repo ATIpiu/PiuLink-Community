@@ -95,6 +95,31 @@ public class CompanionContractTest {
         assertSame(virtual, DisplayInventoryClient.defaultDisplay(inventory, "reinstalled", true));
         assertNull(DisplayInventoryClient.defaultDisplay(inventory, "old", false));
     }
+    @Test public void managedSuperScreenIsSelectableWhileWindowsHasNoModeForIt() throws Exception {
+        final String logical = "2be77985-808d-4ab4-8d1a-4428aa45642c";
+        JSONObject wire = fixture().getJSONObject("inventory");
+        JSONArray displays = wire.getJSONArray("displays");
+        JSONObject legacy = displays.getJSONObject(2);
+        JSONObject managed = new JSONObject().put("deviceId", logical).put("name", "Super Screen")
+                .put("isVirtual", true).put("captureIndex", displays.length());
+        displays.put(managed);
+        wire.put("managedVirtualDisplay", new JSONObject().put("deviceId", logical).put("enabled", false));
+        DisplayInventoryClient.Inventory idle = DisplayInventoryClient.parseInventory(wire.toString());
+        DisplayInventoryClient.Display choice = DisplayInventoryClient.defaultDisplay(idle, legacy.getString("deviceId"), true);
+        assertEquals(logical, choice.deviceId);
+        assertTrue(choice.managedVirtual);
+        assertFalse(choice.isActive());
+        assertTrue(choice.modes.isEmpty());
+        assertFalse(DisplayInventoryClient.buildSelection(choice.deviceId, true, 0, 0, 0).has("width"));
+
+        managed.put("isSelected", true).put("width", 2560).put("height", 1440).put("refreshRate", 143.97)
+                .put("bounds", new JSONObject().put("x", 0).put("y", 0).put("width", 2560).put("height", 1440));
+        DisplayInventoryClient.Inventory active = DisplayInventoryClient.parseInventory(wire.toString());
+        choice = DisplayInventoryClient.defaultDisplay(active, "", true);
+        assertTrue(choice.selected && choice.isActive());
+        assertEquals(144, choice.refreshRate);
+    }
+
     @Test public void liveControlsRequireTheCapabilityAdvertisedByTheHost() throws Exception {
         JSONObject legacy = fixture().getJSONObject("inventory");
         legacy.remove("supportsSessionDisplays");

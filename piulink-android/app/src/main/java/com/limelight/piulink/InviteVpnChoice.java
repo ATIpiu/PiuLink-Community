@@ -36,7 +36,15 @@ public final class InviteVpnChoice {
     }
 
     public static void choose(Activity activity, Runnable onChosen) {
-        new TouchDialog(activity)
+        showChoice(activity, onChosen);
+    }
+
+    public static void chooseInStream(Activity activity, Runnable onChosen) {
+        TouchDialog.positionOnStreamLeft(showChoice(activity, onChosen), activity);
+    }
+
+    private static AlertDialog showChoice(Activity activity, Runnable onChosen) {
+        return new TouchDialog(activity)
                 .setTitle(R.string.invite_vpn_choice_title)
                 .setMessage(R.string.invite_vpn_choice_help)
                 .setPositiveButton(R.string.invite_vpn_choose_direct, (d, w) -> save(activity, true, onChosen, true))

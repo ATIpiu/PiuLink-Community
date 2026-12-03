@@ -113,6 +113,7 @@ fn paired_and_unpaired_https_over_both_families() {
         upnp: Vec::new(),
         discovery: Mutex::new(None),
         advertised_encoder: Mutex::default(),
+        owned_vdd: None,
     };
     let paired = client_config(path, "paired");
     let unpaired = client_config(path, "unpaired");

@@ -155,6 +155,52 @@ impl Gate {
     }
 }
 
+fn change_owned_display(
+    host: &Host, obj: &Value,
+) -> Result<crate::owned_vdd_client::State> {
+    use crate::owned_vdd_client::{Action, State};
+    let values = obj.as_object().context("invalid virtual display request")?;
+    let action = match obj["action"].as_str() {
+        Some("status") if values.len() == 1 => Action::Status,
+        Some("enable") if values.len() == 3 => Action::Enable,
+        Some("disable") if values.len() == 1 => Action::Disable,
+        _ => anyhow::bail!("invalid virtual display command"),
+    };
+    let Some(client) = host.owned_vdd.as_ref() else {
+        if action == Action::Status { return Ok(State::Absent); }
+        anyhow::bail!("owned virtual display supervisor is unavailable");
+    };
+
+    match action {
+        Action::Status => client.request(action).map_err(Into::into),
+        Action::Disable => {
+            // A missing or already stopped device requires no privileged mutation.
+            let state = client.request(Action::Status)?;
+            if matches!(state, State::Absent | State::Disabled) {
+                return Ok(state);
+            }
+            ensure!(crate::display::safe_owned_monitor_detach()?,
+                "restore the physical display topology before stopping the owned virtual display");
+            client.request(action).map_err(Into::into)
+        }
+        Action::Enable => {
+            let id = obj["requestId"].as_str().context("missing display request ID")?;
+            ensure!(id.len() == 36 && uuid::Uuid::parse_str(id).is_ok(), "invalid display request ID");
+            let owner = digest(obj["owner"].as_str().context("missing owner")?)?;
+            let gate = host.gate.as_ref().context("device access is unavailable")?;
+            let grants = gate.0.lock().unwrap();
+            if grants.display.as_ref().is_some_and(|lease|
+                lease.id == id && lease.owner == owner && lease.expires > Instant::now()) {
+                ensure!(!host.sessions.display_busy(&owner), "another stream owns the desktop");
+                return client.request(action).map_err(Into::into);
+            }
+            drop(grants);
+            host.sessions.with_live_capture(id, &owner, |_| client.request(action).map_err(Into::into))
+        }
+    }
+}
+
+
 fn digest(s: &str) -> Result<[u8; 32]> {
     let mut result = [0; 32];
     hex::decode_to_slice(s, &mut result)?;
@@ -387,6 +433,21 @@ fn handle<R: BufRead>(
         }
         Ok(None)
     };
+    if req.method == Some("POST") && req_path == Some("/api/piulink/virtual-display") {
+        if let Some(rejection) = mutation_rejection()? { return Ok(rejection); }
+        admin_password::require_json(field("Content-Type")?)?;
+        let body = read_body_limited(r, field("Content-Length")?, field("Transfer-Encoding")?, 512)?;
+        let request = serde_json::from_slice(&body)?;
+        let result = change_owned_display(host, &request);
+        let (status, value) = match result {
+            Ok(state) => (200, json!({"status":true,"available":state.available(),"enabled":state.enabled()})),
+            Err(error) => {
+                eprintln!("Owned virtual display: {error:#}");
+                (409, json!({"status":false,"error":"managed_virtual_display_unavailable"}))
+            }
+        };
+        return Ok(Response(status, Body::Json { value, deny_frames: true }));
+    }
     if install_gamepad_driver {
         if let Some(rejection) = mutation_rejection()? {
             return Ok(rejection);
@@ -464,7 +525,7 @@ fn handle<R: BufRead>(
                 (
                     200,
                     json!({"activeStreams":playing,"currentApplicationId":current_app.unwrap_or(0),
-                    "liveVideoResize":true,"liveVideoFrameRate":true,"perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::active_displays()}),
+                    "liveVideoResize":true,"liveVideoFrameRate":true,"perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::management_displays()}),
                 )
             }
             Some("/api/config") => (200, host.catalog.configuration()?),

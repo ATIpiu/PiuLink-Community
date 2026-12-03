@@ -76,6 +76,32 @@ internal static class CompanionContractTests
                 throw new Exception("Malformed selection was accepted: " + request);
         }
         if (selected != 4) throw new Exception("Invalid input changed display state");
+        if (inventory.Body.ContainsKey("managedVirtualDisplay"))
+            throw new Exception("A legacy engine advertised managed virtual display control.");
+        var logicalId = DisplayCompanionServer.ManagedVirtualDisplayId;
+        server.ManagedVirtualDisplay = (_, _) => Task.FromResult<DisplayCompanionServer.ManagedVirtualInventory?>(
+            new(false, null, false));
+        var off = await Request(server, "GET", "/v1/displays", null);
+        if (off.Code != 200 || off.Body["managedVirtualDisplay"]?["deviceId"]?.GetValue<string>() != logicalId ||
+            off.Body["managedVirtualDisplay"]?["enabled"]?.GetValue<bool>() != false ||
+            off.Body["displays"]?[0]?["deviceId"]?.GetValue<string>() != logicalId ||
+            off.Body["displays"]?[0]?["isVirtual"]?.GetValue<bool>() != true ||
+            off.Body["displays"]?[0]?["width"] != null)
+            throw new Exception("The idle logical Super Screen must be selectable without an active CCD path.");
+        var logicalOnly = System.Text.Json.JsonSerializer.Serialize(new { deviceId = logicalId.ToUpperInvariant(), exclusive = true });
+        var logicalExtended = System.Text.Json.JsonSerializer.Serialize(new { deviceId = logicalId, exclusive = false });
+        if ((await Request(server, "POST", "/v1/displays/select", logicalOnly)).Code != 200 ||
+            (await Request(server, "POST", "/v1/displays/select", logicalExtended)).Code != 400)
+            throw new Exception("The logical ID must select only Super Screen; extensions are owned live actions.");
+        server.ManagedVirtualDisplay = (_, _) => Task.FromResult<DisplayCompanionServer.ManagedVirtualInventory?>(
+            new(true, displays[2], true));
+        var on = await Request(server, "GET", "/v1/displays", null);
+        if (on.Body["displays"]?.AsArray().Count != displays.Length ||
+            on.Body["displays"]?[0]?["deviceId"]?.GetValue<string>() != logicalId ||
+            on.Body["displays"]?[0]?["isSelected"]?.GetValue<bool>() != true)
+            throw new Exception("The active managed output must be represented by its logical ID exactly once.");
+        server.ManagedVirtualDisplay = null;
+        Console.WriteLine("PASS logical Super Screen inventory, stable selection and legacy compatibility");
         var gatherRequest = "{\"deviceId\":\"11111111-1111-1111-1111-111111111111\",\"exclusive\":false,\"gatherWindows\":true}";
         bool gathered = false;
         using var physicalOnly = new DisplayCompanionServer(_ => Task.FromResult<SunshineDisplayState?>(new(displays[..2], null, false, false)),
@@ -136,6 +162,23 @@ internal static class CompanionContractTests
             (await Request(busy, "POST", sessionPath, Body("list"))).Code != 404 || mutations != 3)
             throw new Exception("Display state or create replay contract changed.");
         Console.WriteLine("PASS live outputs: paired session, enable, disable, protected capture and compare-and-set creation");
+        physicalOnly.SessionDisplays = (owner, cmd, token) => {
+            if (owner != Convert.ToHexString(SHA256.HashData(ClientCertificate.RawData)) || cmd.SessionId != session)
+                throw new UnauthorizedAccessException();
+            var active = cmd.Action == "extend-virtual";
+            return Task.FromResult(new DisplayCompanionServer.SessionDisplayState([], null, "managed",
+                VirtualExtension: new(true, active, false, active ? virtualId : null)));
+        };
+        var extension = await Request(physicalOnly, "POST", sessionPath, Body("extend-virtual"));
+        var closedExtension = await Request(physicalOnly, "POST", sessionPath, Body("close-virtual-extension"));
+        if (extension.Code != 200 || extension.Body["virtualExtension"]?["active"]?.GetValue<bool>() != true ||
+            extension.Body["virtualExtension"]?["deviceId"]?.GetValue<string>() != virtualId ||
+            closedExtension.Code != 200 || closedExtension.Body["virtualExtension"]?["active"]?.GetValue<bool>() != false ||
+            (await Request(physicalOnly, "POST", sessionPath, Body("extend-virtual", key))).Code != 400 ||
+            (await Request(physicalOnly, "POST", sessionPath, Body("extend-virtual", expected: 1))).Code != 400 ||
+            (await Request(physicalOnly, "POST", sessionPath, Body("extend-virtual", id: Guid.NewGuid().ToString()))).Code != 403)
+            throw new Exception("The managed extension command must be keyless, session-owned, and report the real capture target.");
+        Console.WriteLine("PASS managed virtual extension commands and capture identity");
         var activeMode = new DisplayTopologyService.DisplayMode(1920, 1080, 60);
         var largerMode = new DisplayTopologyService.DisplayMode(2560, 1440, 60);
         var available = new[] { activeMode, largerMode };

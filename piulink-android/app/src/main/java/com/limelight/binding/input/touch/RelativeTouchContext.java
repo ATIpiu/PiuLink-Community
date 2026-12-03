@@ -10,317 +10,150 @@ import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.input.MouseButtonPacket;
 import com.limelight.preferences.PreferenceConfiguration;
 
-public class RelativeTouchContext implements TouchContext {
-    private int lastTouchX = 0;
-    private int lastTouchY = 0;
-    private int originalTouchX = 0;
-    private int originalTouchY = 0;
-    private long originalTouchTime = 0;
-    private boolean cancelled;
-    private boolean confirmedMove;
-    private boolean confirmedDrag;
-    private boolean confirmedScroll;
-    private double xFactor, yFactor;
-    private final TouchpadDelta pointerX = new TouchpadDelta();
-    private final TouchpadDelta pointerY = new TouchpadDelta();
-    private int pointerCount;
-    private int maxPointerCountInGesture;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
+public class RelativeTouchContext implements TouchContext {
+    private static final int POINTER_COUNT = 1;
+    private static final int DOWN = 2;
+    private static final int MOVE = 3;
+    private static final int UP = 4;
+    private static final int CANCEL = 5;
+    private static final int DRAG_DEADLINE = 6;
+    private static final int TAP_DEADLINE = 7;
+
+    // Byte offsets for the leading Rust Effect fields.
+    private static final int DRAG_DELAY = 0;
+    private static final int RELEASE_MASK = 4;
+    private static final int PRESS_BUTTON = 8;
+    private static final int TAP_RELEASE_DELAY = 12;
+    private static final int MOVE_X = 16;
+    private static final int MOVE_Y = 20;
+    private static final int SCROLL = 24;
+    private static final int CANCELLED = 28;
+
+    static {
+        System.loadLibrary("moonlight-core");
+    }
+
+    private static native int nativeStateSize();
+    private static native boolean nativeInit(ByteBuffer state, int actionIndex, int referenceWidth,
+                                             int referenceHeight, int touchSlop);
+    private static native boolean nativeEvent(ByteBuffer state, int kind, int x, int y, long time,
+                                              int firstArg, int secondArg, boolean newFinger);
+
+    private final ByteBuffer state;
     private final NvConnection conn;
     private final int actionIndex;
-    private final int referenceWidth;
-    private final int referenceHeight;
     private final View targetView;
     private final PreferenceConfiguration prefConfig;
-    private final Handler handler;
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable onPrimaryTap;
-    private final int tapMovementThreshold;
+    private final MouseMotion onMouseMove;
 
-    private final Runnable dragTimerRunnable = new Runnable() {
-        @Override
-        public void run() {
-            // Check if someone already set move
-            if (confirmedMove) {
-                return;
-            }
-
-            // The drag should only be processed for the primary finger
-            if (actionIndex != maxPointerCountInGesture - 1) {
-                return;
-            }
-
-            // We haven't been cancelled before the timer expired so begin dragging
-            confirmedDrag = true;
-            conn.sendMouseButtonDown(getMouseButtonIndex());
-        }
-    };
-
-    // Indexed by MouseButtonPacket.BUTTON_XXX - 1
-    private final Runnable[] buttonUpRunnables = new Runnable[] {
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
-                }
-            },
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_MIDDLE);
-                }
-            },
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
-                }
-            },
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_X1);
-                }
-            },
-            new Runnable() {
-                @Override
-                public void run() {
-                    conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_X2);
-                }
-            }
-    };
-
-    private static final int MINIMUM_TAP_MOVEMENT_THRESHOLD = 20;
-    private static final int TAP_TIME_THRESHOLD = 400;
-    private static final int DRAG_TIME_THRESHOLD = 650;
-
-    private static final int SCROLL_SPEED_FACTOR = 5;
+    private final Runnable dragTimer = () -> dispatch(DRAG_DEADLINE, 0, 0, 0, 0, 0, false);
+    private final Runnable releaseLeftTap = () -> expireTap(MouseButtonPacket.BUTTON_LEFT);
+    private final Runnable releaseRightTap = () -> expireTap(MouseButtonPacket.BUTTON_RIGHT);
 
     public RelativeTouchContext(NvConnection conn, int actionIndex,
                                 int referenceWidth, int referenceHeight,
-                                View view, PreferenceConfiguration prefConfig, Runnable onPrimaryTap, MouseMotion onMouseMove)
-    {
+                                View view, PreferenceConfiguration prefConfig, Runnable onPrimaryTap,
+                                MouseMotion onMouseMove) {
         this.conn = conn;
         this.actionIndex = actionIndex;
-        this.referenceWidth = referenceWidth;
-        this.referenceHeight = referenceHeight;
         this.targetView = view;
         this.prefConfig = prefConfig;
         this.onPrimaryTap = onPrimaryTap;
         this.onMouseMove = onMouseMove;
-        this.handler = new Handler(Looper.getMainLooper());
-        this.tapMovementThreshold = Math.max(
-                MINIMUM_TAP_MOVEMENT_THRESHOLD,
-                ViewConfiguration.get(view.getContext()).getScaledTouchSlop() * 2);
+        state = ByteBuffer.allocateDirect(nativeStateSize()).order(ByteOrder.nativeOrder());
+        int touchSlop = ViewConfiguration.get(view.getContext()).getScaledTouchSlop();
+        if (!nativeInit(state, actionIndex, referenceWidth, referenceHeight, touchSlop)) {
+            throw new IllegalStateException("Could not initialize native trackpad state");
+        }
     }
 
-    private final MouseMotion onMouseMove;
-
     @Override
-    public int getActionIndex()
-    {
+    public int getActionIndex() {
         return actionIndex;
     }
 
-    private boolean isWithinTapBounds(int touchX, int touchY)
-    {
-        int xDelta = Math.abs(touchX - originalTouchX);
-        int yDelta = Math.abs(touchY - originalTouchY);
-        return Math.hypot(xDelta, yDelta) <= tapMovementThreshold;
-    }
-
-    private TouchpadTapClassifier.Button classifyTap(long eventTime)
-    {
-        long timeDelta = eventTime - originalTouchTime;
-        return TouchpadTapClassifier.classify(
-                actionIndex,
-                maxPointerCountInGesture,
-                pointerCount,
-                cancelled,
-                confirmedMove,
-                confirmedDrag,
-                confirmedScroll,
-                isWithinTapBounds(lastTouchX, lastTouchY),
-                timeDelta,
-                TAP_TIME_THRESHOLD);
-    }
-
-    private byte getMouseButtonIndex()
-    {
-        if (actionIndex == 1) {
-            return MouseButtonPacket.BUTTON_RIGHT;
-        }
-        else {
-            return MouseButtonPacket.BUTTON_LEFT;
-        }
-    }
-
     @Override
-    public boolean touchDownEvent(int eventX, int eventY, long eventTime, boolean isNewFinger)
-    {
-        // Get the view dimensions to scale inputs on this touch
-        xFactor = referenceWidth / (double)targetView.getWidth();
-        yFactor = referenceHeight / (double)targetView.getHeight();
-
-        pointerX.reset();
-        pointerY.reset();
-        originalTouchX = lastTouchX = eventX;
-        originalTouchY = lastTouchY = eventY;
-
-        if (isNewFinger) {
-            maxPointerCountInGesture = pointerCount;
-            originalTouchTime = eventTime;
-            cancelled = confirmedDrag = confirmedMove = confirmedScroll = false;
-
-            if (actionIndex == 0) {
-                // Start the timer for engaging a drag
-                startDragTimer();
-            }
-        }
-
+    public boolean touchDownEvent(int x, int y, long time, boolean newFinger) {
+        dispatch(DOWN, x, y, time, targetView.getWidth(), targetView.getHeight(), newFinger);
         return true;
     }
 
     @Override
-    public void touchUpEvent(int eventX, int eventY, long eventTime)
-    {
-        if (cancelled) {
-            return;
-        }
-
-        // Cancel the drag timer
-        cancelDragTimer();
-
-        if (confirmedDrag) {
-            // Raise the button after a drag
-            conn.sendMouseButtonUp(getMouseButtonIndex());
-        }
-        else
-        {
-            TouchpadTapClassifier.Button tapButton = classifyTap(eventTime);
-            if (tapButton == TouchpadTapClassifier.Button.NONE) {
-                return;
-            }
-
-            byte buttonIndex = tapButton == TouchpadTapClassifier.Button.RIGHT
-                    ? MouseButtonPacket.BUTTON_RIGHT
-                    : MouseButtonPacket.BUTTON_LEFT;
-
-            // Lower the mouse button
-            conn.sendMouseButtonDown(buttonIndex);
-            if (tapButton == TouchpadTapClassifier.Button.LEFT) onPrimaryTap.run();
-            if (tapButton == TouchpadTapClassifier.Button.RIGHT) {
-                targetView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-            }
-
-            // Release the mouse button in 100ms to allow for apps that use polling
-            // to detect mouse button presses.
-            Runnable buttonUpRunnable = buttonUpRunnables[buttonIndex - 1];
-            handler.removeCallbacks(buttonUpRunnable);
-            handler.postDelayed(buttonUpRunnable, 100);
-        }
-    }
-
-    private void startDragTimer() {
-        cancelDragTimer();
-        handler.postDelayed(dragTimerRunnable, DRAG_TIME_THRESHOLD);
-    }
-
-    private void cancelDragTimer() {
-        handler.removeCallbacks(dragTimerRunnable);
-    }
-
-    private void checkForConfirmedMove(int eventX, int eventY) {
-        // If we've already confirmed something, get out now
-        if (confirmedMove || confirmedDrag) {
-            return;
-        }
-
-        // If it leaves the tap bounds before the drag time expires, it's a move.
-        if (!isWithinTapBounds(eventX, eventY)) {
-            confirmedMove = true;
-            cancelDragTimer();
-            return;
-        }
-
-    }
-
-    private void checkForConfirmedScroll() {
-        // Enter scrolling mode if we've already left the tap zone
-        // and we have 2 fingers on screen. Leave scroll mode if
-        // we no longer have 2 fingers on screen
-        confirmedScroll = (actionIndex == 0 && pointerCount == 2 && confirmedMove);
+    public void touchUpEvent(int x, int y, long time) {
+        dispatch(UP, x, y, time, 0, 0, false);
     }
 
     @Override
-    public boolean touchMoveEvent(int eventX, int eventY, long eventTime)
-    {
-        if (cancelled) {
-            return true;
-        }
-
-        if (eventX != lastTouchX || eventY != lastTouchY)
-        {
-            checkForConfirmedMove(eventX, eventY);
-            checkForConfirmedScroll();
-
-            // We only send moves and drags for the primary touch point
-            if (actionIndex == 0) {
-                if (pointerCount == 2) {
-                    int dy = eventY - lastTouchY;
-                    int scroll = Integer.signum(dy) * (int) Math.round(Math.abs(dy) * yFactor);
-                    if (confirmedScroll && scroll != 0) {
-                        conn.sendMouseHighResScroll((short) (scroll * SCROLL_SPEED_FACTOR));
-                    }
-                    lastTouchX = eventX;
-                    if (scroll != 0) lastTouchY = eventY;
-                } else {
-                    double speed = prefConfig.touchpadSpeedPercent / 100.0;
-                    short dx = pointerX.move(eventX - lastTouchX, xFactor * speed);
-                    short dy = pointerY.move(eventY - lastTouchY, yFactor * speed);
-                    lastTouchX = eventX;
-                    lastTouchY = eventY;
-                    if (dx != 0 || dy != 0) {
-                        onMouseMove.move(dx, dy);
-                    }
-                }
-            }
-            else {
-                lastTouchX = eventX;
-                lastTouchY = eventY;
-            }
-        }
-
+    public boolean touchMoveEvent(int x, int y, long time) {
+        dispatch(MOVE, x, y, time, prefConfig.touchpadSpeedPercent, 0, false);
         return true;
     }
 
     @Override
     public void cancelTouch() {
-        cancelled = true;
-
-        // Cancel the drag timer
-        cancelDragTimer();
-
-        // If it was a confirmed drag, we'll need to raise the button now
-        if (confirmedDrag) {
-            conn.sendMouseButtonUp(getMouseButtonIndex());
-        }
+        dispatch(CANCEL, 0, 0, 0, 0, 0, false);
     }
 
     @Override
     public boolean isCancelled() {
-        return cancelled;
+        return state.getInt(CANCELLED) != 0;
     }
 
     @Override
-    public void setPointerCount(int pointerCount) {
-        if (this.pointerCount != pointerCount) {
-            pointerX.reset();
-            pointerY.reset();
-        }
-        this.pointerCount = pointerCount;
+    public void setPointerCount(int count) {
+        dispatch(POINTER_COUNT, 0, 0, 0, count, 0, false);
+    }
 
-        if (pointerCount > maxPointerCountInGesture) {
-            maxPointerCountInGesture = pointerCount;
+    private void expireTap(byte button) {
+        dispatch(TAP_DEADLINE, 0, 0, 0, button, 0, false);
+    }
+
+    private void dispatch(int kind, int x, int y, long time, int firstArg, int secondArg, boolean newFinger) {
+        if (!nativeEvent(state, kind, x, y, time, firstArg, secondArg, newFinger)) {
+            throw new IllegalStateException("Could not update native trackpad state");
+        }
+
+        int dragDelay = state.getInt(DRAG_DELAY);
+        int releaseMask = state.getInt(RELEASE_MASK);
+        byte press = (byte) state.getInt(PRESS_BUTTON);
+        int tapDelay = state.getInt(TAP_RELEASE_DELAY);
+        short dx = (short) state.getInt(MOVE_X);
+        short dy = (short) state.getInt(MOVE_Y);
+        short scroll = (short) state.getInt(SCROLL);
+
+        if (dragDelay != 0) {
+            handler.removeCallbacks(dragTimer);
+            if (dragDelay > 0) handler.postDelayed(dragTimer, dragDelay);
+        }
+        if (kind == CANCEL) {
+            handler.removeCallbacks(releaseLeftTap);
+            handler.removeCallbacks(releaseRightTap);
+        }
+        if ((releaseMask & (1 << MouseButtonPacket.BUTTON_LEFT)) != 0) {
+            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
+        }
+        if ((releaseMask & (1 << MouseButtonPacket.BUTTON_RIGHT)) != 0) {
+            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
+        }
+        if (dx != 0 || dy != 0) onMouseMove.move(dx, dy);
+        if (scroll != 0) conn.sendMouseHighResScroll(scroll);
+        if (press != 0) conn.sendMouseButtonDown(press);
+        if (tapDelay > 0) {
+            Runnable release;
+            if (press == MouseButtonPacket.BUTTON_LEFT) {
+                onPrimaryTap.run();
+                release = releaseLeftTap;
+            } else {
+                targetView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                release = releaseRightTap;
+            }
+            handler.removeCallbacks(release);
+            handler.postDelayed(release, tapDelay);
         }
     }
 }

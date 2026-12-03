@@ -19,6 +19,7 @@ namespace PiuLink.Host.Services;
 public sealed class DisplayCompanionServer : IDisposable
 {
     public const int Port = 48011;
+    internal const string ManagedVirtualDisplayId = "2be77985-808d-4ab4-8d1a-4428aa45642c";
     private static readonly (int Width, int Height)[] VirtualResolutions =
     [
         (1366, 768),
@@ -51,7 +52,12 @@ public sealed class DisplayCompanionServer : IDisposable
         int? Width = null, int? Height = null, int? Fps = null);
     internal sealed record SessionDisplayState(DisplayTopologyService.SessionOutput[] Outputs, int? VirtualCount,
         string CreateStatus, DisplayTopologyService.VirtualDesktopMode? VirtualDesktop = null, SunshineApiClient.VideoSize? EncodedVideo = null,
-        DisplayTopologyService.VirtualDesktopMode? CaptureDesktop = null);
+        DisplayTopologyService.VirtualDesktopMode? CaptureDesktop = null,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        VirtualExtensionState? VirtualExtension = null);
+    internal sealed record VirtualExtensionState(bool Available, bool Active, bool Capture, string? DeviceId = null);
+    internal sealed record ManagedVirtualInventory(bool Enabled, SunshineDisplay? AliasTarget, bool Selected);
+    internal Func<SunshineDisplayState, CancellationToken, Task<ManagedVirtualInventory?>>? ManagedVirtualDisplay { get; set; }
     internal Func<string, SessionDisplayCommand, CancellationToken, Task<SessionDisplayState>>? SessionDisplays { get; set; }
     internal Func<string, string, uint?, string?, CancellationToken, Task<PiuLink.Desktop.DesktopClipboard.Snapshot?>>? SessionClipboard { get; set; }
     public Func<string, string, string, CancellationToken, Task<bool>>? UpdateLease { get; set; }
@@ -415,6 +421,11 @@ public sealed class DisplayCompanionServer : IDisposable
                         await WriteResponseAsync(stream, 400, new { error = "invalid_display" }, cancellationToken);
                         return;
                     }
+                    if (!exclusive && string.Equals(deviceId, ManagedVirtualDisplayId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        await WriteResponseAsync(stream, 400, new { error = "invalid_display" }, cancellationToken);
+                        return;
+                    }
                     if (exclusive && string.IsNullOrWhiteSpace(deviceId))
                     {
                         await WriteResponseAsync(stream, 400, new { error = "exclusive_requires_display" }, cancellationToken);
@@ -553,7 +564,7 @@ public sealed class DisplayCompanionServer : IDisposable
                 (cmd.Action != "stream-mode" && cmd.Fps != null) ||
                 (cmd.Action is not ("stream-mode" or "resize" or "resize-stream" or "resize-display-stream") && (cmd.Width != null || cmd.Height != null)) ||
                 cmd.Action switch {
-                    "list" => cmd.Key != null || cmd.ExpectedCount != null,
+                    "list" or "extend-virtual" or "close-virtual-extension" => cmd.Key != null || cmd.ExpectedCount != null,
                     "capture" => !Guid.TryParse(cmd.Key, out _) || cmd.ExpectedCount != null,
                     "stream-mode" => cmd.Key?.Length != 64 || !cmd.Key.All(Uri.IsHexDigit) || cmd.ExpectedCount != null ||
                         cmd.Fps is null or < 15 or > 240 || cmd.Width is null or < 320 or > 8192 || cmd.Height is null or < 240 or > 8192 ||
@@ -650,15 +661,26 @@ public sealed class DisplayCompanionServer : IDisposable
                 return;
             }
 
-            var modesByTarget = state.Displays.Where(display => display.IsVirtual).ToDictionary(display => display.DeviceId,
-                ReadModes);
+            var managed = ManagedVirtualDisplay is null ? null : await ManagedVirtualDisplay(state, cancellationToken);
+            var candidates = state.Displays.AsEnumerable().ToArray();
+            if (managed != null)
+            {
+                var logical = managed.AliasTarget is { } target
+                    ? target with { DeviceId = ManagedVirtualDisplayId, FriendlyName = "Super Screen" }
+                    : new SunshineDisplay(ManagedVirtualDisplayId, "", "Super Screen", false, true, null, null, null);
+                candidates = candidates.Where(display => display.DeviceId != managed.AliasTarget?.DeviceId)
+                    .Prepend(logical)
+                    .ToArray();
+            }
+            var modesByTarget = candidates.Where(display => display.IsVirtual).ToDictionary(display => display.DeviceId,
+                display => display.DeviceId == ManagedVirtualDisplayId && managed?.AliasTarget == null ? Array.Empty<DisplayTopologyService.DisplayMode>() : ReadModes(display));
             Dictionary<string, string>? sessionOutputKeys = null;
             if (SessionDisplays != null)
             {
                 try
                 {
-                    sessionOutputKeys = DisplayTopologyService.ActiveSessionOutputKeys(state.Displays
-                        .Where(display => display.Bounds != null)
+                    sessionOutputKeys = DisplayTopologyService.ActiveSessionOutputKeys(candidates
+                        .Where(display => display.Bounds != null && !string.IsNullOrWhiteSpace(display.DisplayName))
                         .Select(display => (display.DeviceId, display.DisplayName)));
                 }
                 catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
@@ -666,7 +688,7 @@ public sealed class DisplayCompanionServer : IDisposable
                     // An unavailable topology must not make the older inventory endpoint unusable.
                 }
             }
-            var displays = state.Displays.Select((display, index) =>
+            var displays = candidates.Select((display, index) =>
             {
                 var scale = _selectWithScale is null
                     ? null
@@ -688,11 +710,11 @@ public sealed class DisplayCompanionServer : IDisposable
                     scalePercent = scale?.CurrentPercent,
                     scaleOptions = scale?.SupportedPercents ?? [],
                     modes = modesByTarget.GetValueOrDefault(display.DeviceId) ?? [],
-                    isSelected = string.Equals(display.DeviceId, state.SelectedDeviceId,
-                        StringComparison.OrdinalIgnoreCase)
+                    isSelected = display.DeviceId == ManagedVirtualDisplayId ? managed?.Selected == true :
+                        string.Equals(display.DeviceId, state.SelectedDeviceId, StringComparison.OrdinalIgnoreCase)
                 };
             }).ToArray();
-            var commonModes = modesByTarget.Values.Aggregate((IEnumerable<DisplayTopologyService.DisplayMode>?)null,
+            var commonModes = modesByTarget.Where(pair => pair.Key != ManagedVirtualDisplayId).Select(pair => pair.Value).Aggregate((IEnumerable<DisplayTopologyService.DisplayMode>?)null,
                 (common, modes) => common is null ? modes : common.Intersect(modes))?.ToArray() ?? [];
             var virtualResolutions = commonModes.Select(mode => new
             {
@@ -702,21 +724,22 @@ public sealed class DisplayCompanionServer : IDisposable
             // Compatibility lists expose only combinations supported by every advertised target.
             var commonRates = commonModes.Select(mode => mode.Fps).Distinct().Where(rate =>
                 virtualResolutions.All(size => commonModes.Any(mode => mode.Width == size.width && mode.Height == size.height && mode.Fps == rate))).ToArray();
-            await WriteResponseAsync(stream, 200,
-                new
-                {
-                    state.ExclusiveDisplay,
-                    supportsSessionDisplays = SessionDisplays != null,
-                    supportsSessionOutputKeys = sessionOutputKeys != null,
-                    supportsVirtualDesktopResize = SessionDisplays != null,
-                    supportsWindowGathering = _selectWithWindows is not null,
-                    supportsDisplayScaling = _selectWithScale is not null,
-                    virtualResolutions,
-                    virtualRefreshRates = commonRates,
-                    observedAt = DateTimeOffset.UtcNow,
-                    topologyEpoch = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(displays)))),
-                    displays
-                }, cancellationToken);
+            var inventory = new Dictionary<string, object?>
+            {
+                ["exclusiveDisplay"] = state.ExclusiveDisplay,
+                ["supportsSessionDisplays"] = SessionDisplays != null,
+                ["supportsSessionOutputKeys"] = sessionOutputKeys != null,
+                ["supportsVirtualDesktopResize"] = SessionDisplays != null,
+                ["supportsWindowGathering"] = _selectWithWindows is not null,
+                ["supportsDisplayScaling"] = _selectWithScale is not null,
+                ["virtualResolutions"] = virtualResolutions,
+                ["virtualRefreshRates"] = commonRates,
+                ["observedAt"] = DateTimeOffset.UtcNow,
+                ["topologyEpoch"] = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(displays)))),
+                ["displays"] = displays
+            };
+            if (managed != null) inventory["managedVirtualDisplay"] = new { deviceId = ManagedVirtualDisplayId, managed.Enabled };
+            await WriteResponseAsync(stream, 200, inventory, cancellationToken);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {

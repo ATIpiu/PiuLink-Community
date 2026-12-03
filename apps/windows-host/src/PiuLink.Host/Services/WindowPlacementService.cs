@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Forms = System.Windows.Forms;
 
@@ -15,9 +16,10 @@ internal static class WindowPlacementService
     private const int SwShowMinimized = 2;
     private const int SwShowMaximized = 3;
 
+    internal readonly record struct PlacementMonitor(string Source, string? TargetPath, System.Drawing.Rectangle WorkArea);
+
     private sealed record SavedWindow(IntPtr Handle, uint ProcessId, uint ThreadId,
-        string Display, System.Drawing.Rectangle WorkArea, WindowPlacement Placement,
-        NativeRect ScreenPosition, uint Dpi);
+        PlacementMonitor Monitor, WindowPlacement Placement, NativeRect ScreenPosition, uint Dpi);
     private static List<SavedWindow> _desktopWindows = [];
     private sealed record PendingRestore(SavedWindow Window, WindowPlacement Placement, int Attempts, long RetryAfter);
     private static readonly Dictionary<IntPtr, PendingRestore> PendingRestores = new();
@@ -46,7 +48,7 @@ internal static class WindowPlacementService
             var thread = GetWindowThreadProcessId(handle, out var pid);
             if (thread == 0 || !GetWindowPlacement(handle, ref placement)) return;
             var screen = Forms.Screen.FromHandle(handle);
-            saved = new(handle, pid, thread, screen.DeviceName, screen.WorkingArea, placement,
+            saved = new(handle, pid, thread, DescribeMonitor(screen, ReadMonitorTargets()), placement,
                 PlacementToScreen(handle, placement.NormalPosition, screen), GetDpiForWindow(handle));
             original = DisplayTopologyService.ReadDesktopState().PhysicalOnly;
         }
@@ -69,7 +71,9 @@ internal static class WindowPlacementService
         }
         if (!physicalOnly) { _localRestoreLayout = null; return; }
         if (_localRestoreLayout != desktopLayout) { _localRestoreLayout = desktopLayout; _localRestoreSince = now; return; }
-        if (now - _localRestoreSince < 3000) return;
+        if (now - _localRestoreSince < 3000 || !LocalApplications.Values.Any(layout => layout.Pending)) return;
+        var monitors = Forms.Screen.AllScreens;
+        var targets = ReadMonitorTargets();
         foreach (var entry in LocalApplications.ToArray()) {
             var local = entry.Value;
             if (!local.Pending) continue;
@@ -77,9 +81,9 @@ internal static class WindowPlacementService
             var thread = GetWindowThreadProcessId(saved.Handle, out var pid);
             if (thread != saved.ThreadId || pid != saved.ProcessId) { LocalApplications.Remove(entry.Key); continue; }
             var placement = saved.Placement;
-            bool originalMonitorReady = Forms.Screen.AllScreens.Any(s => s.DeviceName == saved.Display && s.WorkingArea == saved.WorkArea);
-            if (local.Original && !originalMonitorReady && now - _localRestoreSince < 15000) continue;
-            if (!local.Original || !originalMonitorReady) {
+            var originalMonitor = FindRecordedMonitor(saved.Monitor, monitors, targets);
+            if (local.Original && originalMonitor is null && now - _localRestoreSince < 15000) continue;
+            if (!local.Original || originalMonitor is null) {
                 var screen = Forms.Screen.PrimaryScreen;
                 if (screen is null) continue;
                 var area = screen.WorkingArea;
@@ -87,6 +91,10 @@ internal static class WindowPlacementService
                     Right = area.Right - area.Width / 10, Bottom = area.Bottom - area.Height / 10 };
                 placement.NormalPosition = ScreenToPlacement(saved.Handle, rect, screen);
                 placement.ShowCommand = 1;
+            }
+            else
+            {
+                placement.NormalPosition = ScreenToPlacement(saved.Handle, saved.ScreenPosition, originalMonitor);
             }
             if (local.Minimize) placement.ShowCommand = SwShowMinimized;
             placement.Flags |= 4;
@@ -131,7 +139,10 @@ internal static class WindowPlacementService
         var verification = VerifyPendingRestores(physicalDesktopOnly, now);
         if (PendingRestores.Count > 0 || verification.Moved > 0 || verification.Failed > 0)
             return verification;
-        var action = Recovery.Observe(physicalDesktopOnly, layout, now);
+        var needsMonitorIdentity = physicalDesktopOnly && Recovery.Pending &&
+            _desktopWindows.Any(window => window.Monitor.TargetPath is not null);
+        var targets = needsMonitorIdentity ? ReadMonitorTargets() : null;
+        var action = Recovery.Observe(physicalDesktopOnly, layout, now, !needsMonitorIdentity || targets != null);
         if (action == DesktopRecoveryAction.Wait)
         {
             return new(0, 0, 0);
@@ -141,15 +152,17 @@ internal static class WindowPlacementService
         var failed = 0;
         if (action == DesktopRecoveryAction.Restore)
         {
+            var monitors = Forms.Screen.AllScreens;
             foreach (var saved in _desktopWindows)
             {
                 if (LocalApplications.ContainsKey(saved.Handle)) continue; // Virtual apps restore their own local show state.
                 var thread = GetWindowThreadProcessId(saved.Handle, out var process);
                 if (thread != saved.ThreadId || process != saved.ProcessId) continue;
-                // Avoid restoring stale coordinates if monitors were unplugged or rearranged.
-                if (!Forms.Screen.AllScreens.Any(screen => screen.DeviceName == saved.Display &&
-                    screen.WorkingArea == saved.WorkArea)) continue;
+                // CCD may have assigned a new GDI name to the original physical target.
+                var originalMonitor = FindRecordedMonitor(saved.Monitor, monitors, targets);
+                if (originalMonitor is null) continue;
                 var placement = saved.Placement;
+                placement.NormalPosition = ScreenToPlacement(saved.Handle, saved.ScreenPosition, originalMonitor);
                 var current = new WindowPlacement { Length = Marshal.SizeOf<WindowPlacement>() };
                 if (!GetWindowPlacement(saved.Handle, ref current)) { failed++; continue; }
                 // Preserve minimize/maximize choices made during the remote session.
@@ -188,6 +201,9 @@ internal static class WindowPlacementService
             PendingRestores.Clear();
             return new(0, 0, 0);
         }
+        if (PendingRestores.Count == 0) return new(0, 0, 0);
+        var monitors = Forms.Screen.AllScreens;
+        var targets = ReadMonitorTargets();
         var retried = 0;
         var failed = 0;
         foreach (var entry in PendingRestores.ToArray())
@@ -198,6 +214,15 @@ internal static class WindowPlacementService
             if (thread != saved.ThreadId || pid != saved.ProcessId)
             {
                 PendingRestores.Remove(entry.Key);
+                continue;
+            }
+            // A failed CCD read is different from a completed read without this target.
+            if (targets is null && saved.Monitor.TargetPath is not null &&
+                now - pending.RetryAfter < DesktopRecoveryTracker.MonitorReturnGraceMilliseconds) continue;
+            if (FindRecordedMonitor(saved.Monitor, monitors, targets) is null)
+            {
+                PendingRestores.Remove(entry.Key);
+                failed++;
                 continue;
             }
             var current = new WindowPlacement { Length = Marshal.SizeOf<WindowPlacement>() };
@@ -272,7 +297,7 @@ internal static class WindowPlacementService
             if (!GetWindowPlacement(saved.Handle, ref current)) continue;
             // Do not unmaximize, reveal minimized windows, or change keyboard focus.
             if (current.ShowCommand != 1) continue;
-            var rect = ScaleAndClamp(saved.ScreenPosition, saved.WorkArea, target.WorkingArea,
+            var rect = ScaleAndClamp(saved.ScreenPosition, saved.Monitor.WorkArea, target.WorkingArea,
                 saved.Dpi, GetDpiForWindow(saved.Handle));
             if (PendingStreamWindows.TryGetValue(saved.Handle, out var expected) && GetWindowRect(saved.Handle, out var observed)
                 && PlacementMatches(observed, expected, 3)) {
@@ -290,8 +315,34 @@ internal static class WindowPlacementService
         return new(moved, 0, failed);
     }
 
+    internal static bool MatchesRecordedMonitor(PlacementMonitor saved, PlacementMonitor current)
+    {
+        if (saved.WorkArea != current.WorkArea) return false;
+        return !string.IsNullOrEmpty(saved.TargetPath)
+            ? string.Equals(saved.TargetPath, current.TargetPath, StringComparison.OrdinalIgnoreCase)
+            : string.Equals(saved.Source, current.Source, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static PlacementMonitor DescribeMonitor(Forms.Screen screen, IReadOnlyDictionary<string, string>? targets) =>
+        new(screen.DeviceName, targets?.GetValueOrDefault(screen.DeviceName), screen.WorkingArea);
+
+    private static Forms.Screen? FindRecordedMonitor(PlacementMonitor recorded, Forms.Screen[] screens,
+        IReadOnlyDictionary<string, string>? targets) =>
+        screens.FirstOrDefault(screen => MatchesRecordedMonitor(recorded, DescribeMonitor(screen, targets)));
+
+    private static IReadOnlyDictionary<string, string>? ReadMonitorTargets()
+    {
+        try { return DisplayTopologyService.WindowMonitorTargetPaths(); }
+        catch (Exception error) when (error is Win32Exception or InvalidOperationException)
+        {
+            // Allow a settled desktop to finish its pending placement on a later valid CCD read.
+            return null;
+        }
+    }
+
     private static List<SavedWindow> CaptureDesktopWindows()
     {
+        var targets = ReadMonitorTargets();
         var saved = new List<SavedWindow>();
         var shell = GetShellWindow();
         EnumWindows((window, _) =>
@@ -302,7 +353,7 @@ internal static class WindowPlacementService
             if (thread != 0 && GetWindowPlacement(window, ref placement))
             {
                 var screen = Forms.Screen.FromHandle(window);
-                saved.Add(new(window, process, thread, screen.DeviceName, screen.WorkingArea, placement,
+                saved.Add(new(window, process, thread, DescribeMonitor(screen, targets), placement,
                     PlacementToScreen(window, placement.NormalPosition, screen), GetDpiForWindow(window)));
             }
             return true;

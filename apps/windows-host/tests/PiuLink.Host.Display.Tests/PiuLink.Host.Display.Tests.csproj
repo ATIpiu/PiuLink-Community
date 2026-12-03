@@ -16,6 +16,7 @@
     <Compile Include="../../src/PiuLink.Host/Services/DesktopRecoveryTracker.cs" Link="DesktopRecoveryTracker.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/DisplayTopologyService.cs" Link="DisplayTopologyService.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/DisplayTopologyService.Session.cs" Link="DisplayTopologyService.Session.cs" />
+    <Compile Include="../../src/PiuLink.Host/Services/DisplayTopologyService.WindowPlacement.cs" Link="DisplayTopologyService.WindowPlacement.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/WindowsCredentialStore.cs" Link="WindowsCredentialStore.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/WindowPlacementService.cs" Link="WindowPlacementService.cs" />
   </ItemGroup>

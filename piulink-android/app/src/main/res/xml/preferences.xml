@@ -167,11 +167,6 @@
             android:title="@string/title_checkbox_touchscreen_trackpad"
             android:summary="@string/summary_checkbox_touchscreen_trackpad"
             android:defaultValue="true" />
-        <CheckBoxPreference
-            android:key="checkbox_remote_pinch_scroll"
-            android:title="@string/remote_pinch_title"
-            android:summary="@string/remote_pinch_summary"
-            android:defaultValue="false" />
         <com.limelight.preferences.TvListPreference
             android:key="list_touchpad_pointer_speed"
             android:dependency="checkbox_touchscreen_trackpad"

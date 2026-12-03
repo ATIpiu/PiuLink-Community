@@ -90,6 +90,7 @@ mod rtsp_setup_target;
 mod session;
 mod session_timeout;
 mod teardown_watchdog;
+mod owned_vdd_client;
 mod stream_mouse_keys;
 mod stream_platform;
 mod paired_clients;
@@ -134,6 +135,7 @@ struct Host {
     port: u16,
     connections: AtomicUsize,
     gate: Option<admin::Gate>,
+    owned_vdd: Option<owned_vdd_client::Client>,
     upnp: Vec<upnp_worker::Worker>,
     discovery: Mutex<Option<mdns::Publisher>>,
 }
@@ -479,11 +481,14 @@ fn main() -> Result<()> {
         }
         return audio.and(graphics).and(mouse_keys).and(display_mode);
     }
-    let stop_event = match &args[1..] {
+    let (stop_event, owned_vdd) = match &args[1..] {
         [installed, option, id] if installed == "--installed" && option == "--service-stop" => {
-            Some(teardown_watchdog::open_service_stop(uuid::Uuid::parse_str(id)?)?)
+            let id = uuid::Uuid::parse_str(id)?;
+            let stop = teardown_watchdog::open_service_stop(id)?;
+            let broker = stop.system_owned.then(|| owned_vdd_client::Client::new(id));
+            (Some(stop), broker)
         }
-        _ => None,
+        _ => (None, None),
     };
     let installed = stop_event.is_some() || (args.len() == 2 && args[1] == "--installed");
     let managed_profile = env::var_os("LOCALAPPDATA")
@@ -605,6 +610,7 @@ fn main() -> Result<()> {
         port,
         connections: AtomicUsize::new(0),
         gate: gated.then(admin::Gate::default),
+        owned_vdd,
         upnp,
         discovery: Mutex::new(discovery),
     });

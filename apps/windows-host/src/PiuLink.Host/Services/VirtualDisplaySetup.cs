@@ -15,6 +15,10 @@ internal static class VirtualDisplaySetup
     private const uint RegisterDevice = 0x19;
     private const uint RemoveDevice = 0x05;
     private const uint CompatibleDrivers = 2;
+    private const uint DeviceStarted = 0x00000008; // DN_STARTED
+    private const uint DeviceDisabled = 0x00000016; // CM_PROB_DISABLED
+    private const uint DisableWithoutUi = 0x00000004; // CM_DISABLE_UI_NOT_OK
+    private const uint DisablePersistently = 0x00000008; // CM_DISABLE_PERSIST
     private static readonly Guid DisplayClass = new("4d36e968-e325-11ce-bfc1-08002be10318");
     private static string Journal(Guid product) => JournalRoot + @"\" + product.ToString("N");
 
@@ -39,6 +43,7 @@ internal static class VirtualDisplaySetup
         using (var journal = Registry.LocalMachine.CreateSubKey(Journal(product)))
         {
             journal.SetValue("Instance", InstanceId);
+            journal.SetValue("HardwareId", HardwareId);
             journal.Flush();
         }
         Check(SetupDiCallClassInstaller(RegisterDevice, set, ref device));
@@ -55,31 +60,57 @@ internal static class VirtualDisplaySetup
         var driver = new DriverInfo { Size = Marshal.SizeOf<DriverInfo>() };
         Check(SetupDiEnumDriverInfoW(set, ref device, CompatibleDrivers, 0, ref driver));
         Check(DiInstallDevice(IntPtr.Zero, set, ref device, ref driver, 0, out var reboot));
-        if (reboot) throw new IOException("The virtual display needs a restart before Windows can use it.");
 
+        var owned = NewDeviceInfo();
+        Check(SetupDiOpenDeviceInfoW(set, InstanceId, IntPtr.Zero, 0, ref owned));
+        if (owned.DevInst != device.DevInst || !VirtualDisplayControlService.HasBundledAdapterHardwareId())
+            throw new IOException("The new virtual display adapter did not match PiuLink ownership.");
+        // Driver binding can discard the friendly name set during registration.
+        SetProperty(set, ref owned, 12, Name + "\0"); // SPDRP_FRIENDLYNAME
+        // The class installer can request a reboot even when this exact devnode is already
+        // running. Complete setup only when Windows verifies the start and persistent stop.
+        if (!WaitForDeviceState(owned.DevInst, started: true))
+            throw new IOException(reboot
+                ? "The virtual display needs a restart before Windows can use it."
+                : "Windows did not start the installed virtual display adapter.");
+        if (!VirtualDisplayControlService.IsBundledAdapter())
+            throw new IOException("Windows did not retain the new virtual display's ownership marker.");
+        // Leaving the newly created device disabled preserves pre-install availability.
+        var result = CM_Disable_DevNode(owned.DevInst, DisableWithoutUi | DisablePersistently);
+        if (result != 0)
+            throw new IOException($"Windows could not disable the new virtual display adapter (CONFIGRET 0x{result:X}).");
+        if (!WaitForDeviceState(owned.DevInst, started: false))
+            throw new IOException("Windows did not confirm that the new virtual display adapter was disabled.");
+    }
+
+    private static bool WaitForDeviceState(uint device, bool started)
+    {
+        var expectedProblem = started ? 0u : DeviceDisabled;
         for (var attempt = 0; attempt < 60; attempt++)
         {
-            if (CM_Get_DevNode_Status(out var status, out var problem, device.DevInst, 0) == 0 &&
-                problem == 0 && (status & 8) != 0)
-                return;
+            if (CM_Get_DevNode_Status(out var status, out var problem, device, 0) == 0 &&
+                problem == expectedProblem && ((status & DeviceStarted) != 0) == started)
+                return true;
             Thread.Sleep(250);
         }
-        throw new IOException("Windows did not start the installed virtual display adapter.");
+        return false;
     }
 
     internal static void Rollback(Guid product)
     {
         using (var journal = Registry.LocalMachine.OpenSubKey(Journal(product)))
         {
-            if (!string.Equals(journal?.GetValue("Instance") as string, InstanceId, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(journal?.GetValue("Instance") as string, InstanceId, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(journal?.GetValue("HardwareId") as string, HardwareId, StringComparison.OrdinalIgnoreCase))
                 return;
         }
         using var set = OpenDisplaySet();
         var device = NewDeviceInfo();
         if (SetupDiOpenDeviceInfoW(set, InstanceId, IntPtr.Zero, 0, ref device))
         {
-            if (!VirtualDisplayControlService.IsBundledAdapter())
-                throw new IOException("The virtual display rollback device does not match PiuLink ownership.");
+            // The active MSI journal covers failures that precede the post-bind marker.
+            if (!VirtualDisplayControlService.HasBundledAdapterHardwareId())
+                throw new IOException("The virtual display rollback device does not match the transaction hardware.");
             Check(SetupDiCallClassInstaller(RemoveDevice, set, ref device));
         }
         else if (Marshal.GetLastWin32Error() != unchecked((int)0xe000020b)) // ERROR_NO_SUCH_DEVINST
@@ -201,6 +232,8 @@ internal static class VirtualDisplaySetup
         ref DriverInfo driver, uint flags, out bool reboot);
     [DllImport("setupapi.dll", ExactSpelling = true)]
     private static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+    [DllImport("cfgmgr32.dll", ExactSpelling = true)]
+    private static extern uint CM_Disable_DevNode(uint device, uint flags);
     [DllImport("cfgmgr32.dll", ExactSpelling = true)]
     private static extern uint CM_Get_DevNode_Status(out uint status, out uint problem, uint device, uint flags);
 }

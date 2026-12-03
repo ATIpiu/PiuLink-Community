@@ -40,6 +40,7 @@ fn host(directory: &Path, admin_port: u16) -> Host {
         upnp: Vec::new(),
         discovery: Mutex::new(None),
         advertised_encoder: Mutex::default(),
+        owned_vdd: None,
     }
 }
 

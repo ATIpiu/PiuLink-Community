@@ -8,11 +8,14 @@ namespace PiuLink.Host.Services;
 // Runs in the interactive user's session. Never delegates display APIs to Session 0.
 internal static class DisplayRecoveryJournal
 {
+    internal sealed record ManagedVirtualLease(bool SuperScreen, bool InitiallyEnabled,
+        string? TargetKey = null, string? TargetDeviceId = null, bool DriverRestored = false);
+
     internal sealed record Entry(string Owner, string RequestId, DateTimeOffset ExpiresAt,
         DisplayTopologyService.Snapshot Desktop, string Configuration, string Phase = "Preparing", string? Fault = null,
         string? CaptureKey = null, string? PreparedDeviceId = null, bool Exclusive = false, bool TransientRoute = false,
         SessionMicrophoneRoute? Microphone = null, SessionMicrophoneRoute? MicrophoneBaseline = null,
-        bool? ForceDesktopRedrive = null)
+        bool? ForceDesktopRedrive = null, ManagedVirtualLease? ManagedVirtual = null)
     {
         // Journals written by older versions retain the original recovery behavior.
         public bool RequiresDesktopRedrive() => ForceDesktopRedrive ?? Exclusive;
@@ -216,7 +219,9 @@ internal static class DisplayRecoveryJournal
                 TransientRoute: resumed is not null && existing is not null && existing.TransientRoute,
                 Microphone: existing?.Microphone,
                 MicrophoneBaseline: existing?.MicrophoneBaseline ?? existing?.Microphone ?? SessionMicrophoneRoute.TryCaptureBaseline(),
-                ForceDesktopRedrive: forceDesktopRedrive || existing?.RequiresDesktopRedrive() == true));
+                ForceDesktopRedrive: forceDesktopRedrive || existing?.RequiresDesktopRedrive() == true,
+                ManagedVirtual: existing is { Phase: "AwaitingApplication", ManagedVirtual.SuperScreen: false }
+                    ? null : existing?.ManagedVirtual));
             EnsureGuardian(); return preparationLock;
         } catch { preparationLock.Dispose(); throw; }
     }
@@ -364,8 +369,21 @@ internal static class DisplayRecoveryJournal
                     desktopRecovered = true;
                 }
                 if (engineDead) {
-                    Save(entry with { Phase = "AwaitingEngine", Fault = "Desktop recovered; configuration reconciliation awaits the engine." });
+                    Save(entry with { Phase = "AwaitingEngine", Fault = "Desktop recovered; engine and managed display reconciliation pending." });
                     return false;
+                }
+                if (entry.ManagedVirtual is { InitiallyEnabled: false, DriverRestored: false } managed) {
+                    try { await RestoreManagedDriverAsync(api, credential!); }
+                    catch (Exception error) when (error is IOException or System.Net.Http.HttpRequestException or
+                                                  System.ComponentModel.Win32Exception or TaskCanceledException)
+                    {
+                        // The desktop is already restored. Keep the transaction eligible for recovery
+                        // whenever the supervised adapter and its CCD state become reachable again.
+                        Save(entry with { Phase = "AwaitingEngine", Fault = error.Message });
+                        return false;
+                    }
+                    entry = entry with { ManagedVirtual = managed with { DriverRestored = true } };
+                    Save(entry with { Phase = "AwaitingEngine", Fault = null });
                 }
                 var state = await api.GetOverviewAsync(credential!.Username, credential.Secret);
                 if (state.HasActiveStreams) throw new IOException("A stream became active during recovery.");
@@ -407,6 +425,32 @@ internal static class DisplayRecoveryJournal
             finally { Gate.Release(); }
         }
     }
+
+    internal static async Task RestoreManagedDriverAsync(SunshineApiClient api, SunshineDeviceCredential credential)
+    {
+        // CCD restore must have completed before releasing the adapter. The privileged
+        // worker independently rechecks both facts before asking the broker to disable it.
+        if (!DisplayTopologyService.CanDisableManagedVirtualDisplay(ManagedVirtualAdapterInstance))
+            throw new IOException("Windows has not confirmed a physical desktop without the managed virtual display.");
+        var status = await api.ManagedVirtualDisplayAsync("disable", credential.Username, credential.Secret, CancellationToken.None);
+        if (!status.Available || status.Enabled)
+            throw new IOException("Windows did not confirm that the managed virtual display was disabled.");
+
+        // Windows can report the devnode disabled before the monitor departs CCD.
+        // Check connected paths as well as active paths so a detached tile is not a successful release.
+        var departure = Stopwatch.StartNew();
+        do
+        {
+            if (DisplayTopologyService.CanDisableManagedVirtualDisplay(ManagedVirtualAdapterInstance) &&
+                DisplayTopologyService.ManagedVirtualTargets(ManagedVirtualAdapterInstance).Length == 0)
+                return;
+            await Task.Delay(125);
+        }
+        while (departure.Elapsed < TimeSpan.FromSeconds(3));
+        throw new IOException("Windows did not confirm that the managed virtual monitor departed the desktop.");
+    }
+
+    internal const string ManagedVirtualAdapterInstance = @"ROOT\DISPLAY\PIULINK";
 
     public static async Task<string> RepairDesktopAsync()
     {
