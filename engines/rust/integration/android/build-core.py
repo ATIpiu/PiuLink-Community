@@ -96,22 +96,24 @@ def main() -> None:
         env[f"AR_{triple_under}"] = ar_bin
         env[f"CARGO_TARGET_{triple_upper}_LINKER"] = clang_bin
 
-        subprocess.run(
-            [
-                str(cargo),
-                "build",
-                "--locked",
-                "--release",
-                "--target",
-                triple,
-                "--manifest-path",
-                str(crate_manifest),
-                "--target-dir",
-                str(target_dir),
-            ],
-            env=env,
-            check=True,
-        )
+        cmd = [
+            str(cargo),
+            "build",
+            "--locked",
+            "--release",
+            "--target",
+            triple,
+            "--manifest-path",
+            str(crate_manifest),
+            "--target-dir",
+            str(target_dir),
+        ]
+        try:
+            subprocess.run(cmd, env=env, check=True)
+        except subprocess.CalledProcessError:
+            if not is_win:
+                raise
+            subprocess.run(cmd + ["-j", "8"], env=env, check=True)
         built_so = target_dir / triple / "release" / "libmoonlight_core.so"
         dest_dir = out_root / abi
         dest_dir.mkdir(parents=True, exist_ok=True)
