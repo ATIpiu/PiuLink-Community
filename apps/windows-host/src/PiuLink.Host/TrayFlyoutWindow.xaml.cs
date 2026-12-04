@@ -12,6 +12,7 @@ public partial class TrayFlyoutWindow : Window
 {
     private readonly MainWindow _host;
     private bool _allowClose;
+    internal DateTime LastDeactivatedUtc { get; private set; } = DateTime.MinValue;
 
     public TrayFlyoutWindow(MainWindow host)
     {
@@ -23,7 +24,11 @@ public partial class TrayFlyoutWindow : Window
 
         Deactivated += (_, _) =>
         {
-            if (!_allowClose && IsVisible) Hide();
+            if (!_allowClose && IsVisible)
+            {
+                LastDeactivatedUtc = DateTime.UtcNow;
+                Hide();
+            }
         };
         PreviewKeyDown += (_, e) =>
         {
