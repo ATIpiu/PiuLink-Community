@@ -26,6 +26,7 @@ public partial class InviteDialog : Window
         _currentLink = currentLink;
         _customDraft = service == HostInvite.Base ? "" : service;
         InitializeComponent();
+        FluidWindowMotion.Attach(this, RootCard);
         MaxHeight = Math.Max(260, SystemParameters.WorkArea.Height - 36);
         Title = confirmCreation ? "直连邀请" : "打洞服务与邀请历史";
         HeadingText.Text = confirmCreation ? "生成直连邀请？" : "邀请设置";

@@ -1,8 +1,10 @@
 using System.Windows;
 using System.Windows.Input;
+using PiuLink.Desktop;
 using PiuLink.Host.Services;
 using Brush = System.Windows.Media.Brush;
 using Forms = System.Windows.Forms;
+using Point = System.Windows.Point;
 
 namespace PiuLink.Host;
 
@@ -15,6 +17,7 @@ public partial class TrayFlyoutWindow : Window
     {
         _host = host;
         InitializeComponent();
+        FluidWindowMotion.Attach(this, RootCard, new Point(0.85, 1.0));
         var version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
         TrayVersionText.Text = $"PiuLink Host · v{version}";
 
@@ -48,8 +51,9 @@ public partial class TrayFlyoutWindow : Window
 
     public void ShowNearTray()
     {
+        var wasHidden = !IsVisible;
         RefreshFromHost();
-        if (!IsVisible)
+        if (wasHidden)
         {
             Left = -10000;
             Top = -10000;
@@ -58,6 +62,10 @@ public partial class TrayFlyoutWindow : Window
 
         UpdateLayout();
         PositionNearCursor();
+        if (wasHidden)
+        {
+            FluidWindowMotion.Replay(this, RootCard);
+        }
         Activate();
     }
 
@@ -68,7 +76,7 @@ public partial class TrayFlyoutWindow : Window
         TraySubStatusText.Text = subStatus;
         TrayStatusDot.Background = (Brush)FindResource(streaming || ready ? "SuccessBrush" : "WarningBrush");
         TrayLiveStreamCard.Visibility = streaming ? Visibility.Visible : Visibility.Collapsed;
-        TrayInviteLabel.Text = inviteActive ? "复制直连邀请链接" : "开启并复制邀请链接";
+        TrayInviteLabel.Text = inviteActive ? "复制连接邀请" : "开启并复制连接邀请";
 
         TrayAutoStartCheckBox.IsChecked = StartupService.IsEnabled;
         TraySilentStartCheckBox.IsChecked = HostPreferences.StartSilently;
@@ -139,6 +147,13 @@ public partial class TrayFlyoutWindow : Window
     }
 
     private void OpenLogs_Click(object sender, RoutedEventArgs e)
+    {
+        Hide();
+        _host.ShowFromTray();
+        _host.DiagnosticsNavButton.IsChecked = true;
+    }
+
+    private void OpenPreferences_Click(object sender, RoutedEventArgs e)
     {
         Hide();
         _host.ShowFromTray();

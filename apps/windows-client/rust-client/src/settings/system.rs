@@ -185,9 +185,9 @@ impl Appearance {
         let key = Key::open(HKEY_CURRENT_USER, APPEARANCE, 0);
         let value = |field| key.as_ref().and_then(|key| key.string(field));
         let theme = match value("Theme").as_deref() {
+            Some("System") => Theme::System,
             Some("Day") => Theme::Day,
-            Some("Night") => Theme::Night,
-            _ => Theme::System,
+            _ => Theme::Night,
         };
         let layout = if value("Layout").as_deref() == Some("B") {
             Layout::Presets

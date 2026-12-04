@@ -57,10 +57,21 @@ public partial class MainWindow
     {
         if (canHide &&
             Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\ATIPiu Labs\PiuLink Host", "HideInvitationFraudNotice", 0) is int flag && flag == 1) return true;
-        var body = new System.Windows.Controls.StackPanel { Margin = new System.Windows.Thickness(22) };
-        var dialog = new System.Windows.Window { Title = title, Content = body, Width = selectTrust is null ? 420 : 500,
+        var body = new System.Windows.Controls.StackPanel();
+        var card = new System.Windows.Controls.Border
+        {
+            CornerRadius = new System.Windows.CornerRadius(18),
+            BorderThickness = new System.Windows.Thickness(1),
+            Padding = new System.Windows.Thickness(20, 18, 20, 18),
+            Margin = new System.Windows.Thickness(14),
+            Child = body
+        };
+        card.SetResourceReference(System.Windows.Controls.Border.BackgroundProperty, "FrostedCardGradientBrush");
+        card.SetResourceReference(System.Windows.Controls.Border.BorderBrushProperty, "GlassRimBrush");
+        var dialog = new System.Windows.Window { Title = title, Content = card, Width = selectTrust is null ? 440 : 520,
             SizeToContent = System.Windows.SizeToContent.Height, ResizeMode = System.Windows.ResizeMode.NoResize,
-            WindowStartupLocation = System.Windows.WindowStartupLocation.CenterScreen, Topmost = true };
+            WindowStartupLocation = System.Windows.WindowStartupLocation.CenterScreen, Topmost = true, UseLayoutRounding = true };
+        PiuLink.Desktop.FluidWindowMotion.Attach(dialog, card);
         if (InteractionWindow.IsVisible) dialog.Owner = InteractionWindow;
         body.Children.Add(new System.Windows.Controls.TextBlock { Text = message, TextWrapping = System.Windows.TextWrapping.Wrap, FontSize = 16 });
         body.Children.Add(new System.Windows.Controls.TextBlock { Text = "反诈骗提醒 · " + FraudWarning, TextWrapping = System.Windows.TextWrapping.Wrap, Margin = new System.Windows.Thickness(0, 12, 0, 12) });

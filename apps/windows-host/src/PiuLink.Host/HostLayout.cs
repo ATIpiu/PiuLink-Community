@@ -128,8 +128,8 @@ public sealed class NavigationMarker : Border
 /// <summary>Uses two equally wide columns when both controls have room, otherwise one.</summary>
 public sealed class ResponsiveColumns : System.Windows.Controls.Panel
 {
-    private const double Gap = 16;
-    private const double TwoColumnWidth = 640;
+    private const double Gap = 12;
+    private const double TwoColumnWidth = 500;
 
     protected override Size MeasureOverride(Size available) => Layout(available.Width, false);
     protected override Size ArrangeOverride(Size finalSize)

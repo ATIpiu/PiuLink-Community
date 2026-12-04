@@ -3314,7 +3314,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             boolean active = tab == selected;
             TextView button = streamTabButtons[tab.ordinal()];
             button.setSelected(active);
-            button.setTextColor(active ? 0xFFFFFFFF : 0xFFB7CBD1);
+            button.setTextColor(active ? 0xFFF4F4F6 : 0xFF9E9FA7);
             streamMenuPage(tab).setVisibility(active ? View.VISIBLE : View.GONE);
         }
         if (changed) streamMenuScroll.scrollTo(0, 0);

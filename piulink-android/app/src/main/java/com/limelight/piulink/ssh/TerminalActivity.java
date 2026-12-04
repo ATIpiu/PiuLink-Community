@@ -46,7 +46,7 @@ public final class TerminalActivity extends Activity {
         root.addView(toolbar);
         status = new TextView(this); status.setPadding(12, 8, 12, 8); status.setText(profile.label()); root.addView(status);
         web = new WebView(this);
-        web.setBackgroundColor(0xff101112);
+        web.setBackgroundColor(0xff101113);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setAllowFileAccess(false); settings.setAllowContentAccess(false);

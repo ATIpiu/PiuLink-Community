@@ -74,9 +74,10 @@ public final class FeaturedSettingView extends LinearLayout {
         button.setPadding(dp(3), dp(2), dp(3), dp(2));
         button.setTextSize(14);
         button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        button.setTextColor(0xff45463f);
+        button.setTextColor(androidx.core.content.ContextCompat.getColorStateList(getContext(), R.color.settings_mode_text));
         button.setStateListAnimator(null);
         button.setBackgroundResource(R.drawable.bg_settings_mode);
+        com.limelight.utils.FluidMotion.installPressSpring(button);
         button.setOnClickListener(v -> choose(i));
         bar.addView(button, new LayoutParams(0, -2, 1));
     }

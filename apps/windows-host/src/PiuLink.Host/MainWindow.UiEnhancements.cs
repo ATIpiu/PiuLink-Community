@@ -27,11 +27,201 @@ public partial class MainWindow
         bool IsDeviceAccessRecord,
         bool IsEnginePairing);
 
+    private int _knownAuthorizedDeviceCount = -1;
+    private bool _syncingBentoTiles;
+
     private void InitializeUiEnhancements()
     {
         ApplyRustHostPresentation();
         UpdateCaptionState();
         RenderDisplayTopologyVisual(null);
+        UpdateHeroConnectionClarity();
+
+        AutoStartCheck.Checked += (_, _) => SyncHomeBentoTiles();
+        AutoStartCheck.Unchecked += (_, _) => SyncHomeBentoTiles();
+        AutoStartCheck.Click += (_, _) => SyncHomeBentoTiles();
+        SilentStartCheck.Checked += (_, _) => SyncHomeBentoTiles();
+        SilentStartCheck.Unchecked += (_, _) => SyncHomeBentoTiles();
+        SilentStartCheck.Click += (_, _) => SyncHomeBentoTiles();
+        RecoverWindowsWhenDisplayDisappearsCheckBox.Checked += (_, _) => SyncHomeBentoTiles();
+        RecoverWindowsWhenDisplayDisappearsCheckBox.Unchecked += (_, _) => SyncHomeBentoTiles();
+        SessionGuardianCheckBox.Checked += (_, _) => SyncHomeBentoTiles();
+        SessionGuardianCheckBox.Unchecked += (_, _) => SyncHomeBentoTiles();
+
+        Loaded += (_, _) =>
+        {
+            SyncHomeBentoTiles();
+            SyncLanguagePills();
+        };
+    }
+
+    internal void SyncHomeBentoTiles()
+    {
+        if (_syncingBentoTiles || HomeAutoStartBentoTile is null) return;
+        _syncingBentoTiles = true;
+        try
+        {
+            HomeAutoStartBentoTile.IsChecked = AutoStartCheck.IsChecked;
+            HomeSilentStartBentoTile.IsChecked = SilentStartCheck.IsChecked;
+            HomeSilentStartBentoTile.IsEnabled = AutoStartCheck.IsChecked == true;
+            HomeWindowRecoveryBentoTile.IsChecked = RecoverWindowsWhenDisplayDisappearsCheckBox.IsChecked;
+            HomeSessionGuardianBentoTile.IsChecked = SessionGuardianCheckBox.IsChecked;
+        }
+        finally
+        {
+            _syncingBentoTiles = false;
+        }
+    }
+
+    private void HomeAutoStartBentoTile_Click(object sender, RoutedEventArgs e)
+    {
+        if (_syncingBentoTiles) return;
+        AutoStartCheck.IsChecked = HomeAutoStartBentoTile.IsChecked;
+        AutoStartCheck.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+        SyncHomeBentoTiles();
+        _trayFlyout?.RefreshFromHost();
+    }
+
+    private void HomeSilentStartBentoTile_Click(object sender, RoutedEventArgs e)
+    {
+        if (_syncingBentoTiles) return;
+        SilentStartCheck.IsChecked = HomeSilentStartBentoTile.IsChecked;
+        SilentStartCheck.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+        SyncHomeBentoTiles();
+        _trayFlyout?.RefreshFromHost();
+    }
+
+    private void HomeWindowRecoveryBentoTile_Click(object sender, RoutedEventArgs e)
+    {
+        if (_syncingBentoTiles) return;
+        RecoverWindowsWhenDisplayDisappearsCheckBox.IsChecked = HomeWindowRecoveryBentoTile.IsChecked;
+        SyncHomeBentoTiles();
+    }
+
+    private void HomeSessionGuardianBentoTile_Click(object sender, RoutedEventArgs e)
+    {
+        if (_syncingBentoTiles) return;
+        SessionGuardianCheckBox.IsChecked = HomeSessionGuardianBentoTile.IsChecked;
+        SyncHomeBentoTiles();
+    }
+
+    private void LanguagePill_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string code }) return;
+        LanguageSelector.SelectedValue = code;
+        SyncLanguagePills();
+    }
+
+    internal void SyncLanguagePills()
+    {
+        if (LangSystemPill is null) return;
+        var selected = (LanguageSelector?.SelectedValue as string) ?? LocalizationService.Instance.SelectedCode ?? "system";
+        var pills = new[] { LangSystemPill, LangZhCnPill, LangZhTwPill, LangEnUsPill };
+        var matchedPrimary = false;
+
+        foreach (var pill in pills)
+        {
+            var active = string.Equals(pill.Tag as string, selected, StringComparison.OrdinalIgnoreCase);
+            if (active) matchedPrimary = true;
+            if (active)
+            {
+                pill.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryCompactPillStyle");
+                pill.MinHeight = 27;
+                pill.Padding = new Thickness(12, 3, 12, 3);
+            }
+            else
+            {
+                pill.SetResourceReference(FrameworkElement.StyleProperty, "CompactPillButtonStyle");
+                pill.Background = System.Windows.Media.Brushes.Transparent;
+                pill.BorderBrush = System.Windows.Media.Brushes.Transparent;
+                pill.SetResourceReference(System.Windows.Controls.Control.ForegroundProperty, "MutedBrush");
+                pill.MinHeight = 27;
+                pill.Padding = new Thickness(12, 3, 12, 3);
+            }
+        }
+
+        if (!matchedPrimary && MoreLanguagesToggle is not null)
+        {
+            MoreLanguagesToggle.IsChecked = true;
+        }
+    }
+
+    private void HeroAuthorizedDevicesPill_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        StreamingNavButton.IsChecked = true;
+    }
+
+    private int EstimateAuthorizedDeviceCount()
+    {
+        if (_knownAuthorizedDeviceCount >= 0) return _knownAuthorizedDeviceCount;
+        var count = Math.Max(0, _sunshineOverview?.PairedClientCount ?? 0);
+        if (DeviceAccessRequested())
+        {
+            try { count += GetDeviceAccess().Authority.GetDevices().Length; }
+            catch { }
+        }
+        return count;
+    }
+
+    internal void UpdateHeroConnectionClarity()
+    {
+        if (OverallStatus is null || OverallStatusDot is null || HeroAuthorizedDevicesText is null) return;
+
+        var count = EstimateAuthorizedDeviceCount();
+        HeroAuthorizedDevicesText.Text = $"已授权 {count} 台设备";
+        HeroAuthorizedDevicesText.Foreground = ResourceBrush(count > 0 ? "TextBrush" : "MutedBrush");
+
+        var streaming = _sunshineOverview is { HasActiveStreams: true, ActiveStreamCount: > 0 };
+        if (streaming)
+        {
+            var emerald = ResourceBrush("SuccessBrush");
+            OverallStatus.Text = _sunshineOverview!.ActiveStreamCount > 1
+                ? $"正在被远程连接 · {_sunshineOverview.ActiveStreamCount} 台设备"
+                : "正在被远程连接";
+            OverallStatus.Foreground = emerald;
+            OverallStatusDot.Background = emerald;
+            HeroStatusGlyph.Text = "●";
+            HeroStatusGlyph.Foreground = emerald;
+            HeroStatusGlyphSurface.Background = ResourceBrush("SuccessFillBrush");
+            if (HeroOnlineAura is not null) HeroOnlineAura.Opacity = 0.24;
+            return;
+        }
+
+        if (_snapshot is null)
+        {
+            var subtle = ResourceBrush("SubtleBrush");
+            OverallStatus.Text = LocalizationService.Instance.Translate("Status.Checking");
+            OverallStatus.Foreground = ResourceBrush("TextBrush");
+            OverallStatusDot.Background = subtle;
+            HeroStatusGlyph.Text = "…";
+            HeroStatusGlyph.Foreground = ResourceBrush("MutedBrush");
+            HeroStatusGlyphSurface.Background = ResourceBrush("ControlBrush");
+            if (HeroOnlineAura is not null) HeroOnlineAura.Opacity = 0.06;
+            return;
+        }
+
+        if (_snapshot.IsReady)
+        {
+            var emerald = ResourceBrush("SuccessBrush");
+            OverallStatus.Text = "允许远程连接 · 接收就绪";
+            OverallStatus.Foreground = emerald;
+            OverallStatusDot.Background = emerald;
+            HeroStatusGlyph.Text = "✓";
+            HeroStatusGlyph.Foreground = emerald;
+            HeroStatusGlyphSurface.Background = ResourceBrush("SuccessFillBrush");
+            if (HeroOnlineAura is not null) HeroOnlineAura.Opacity = 0.16;
+        }
+        else
+        {
+            var warning = ResourceBrush("WarningBrush");
+            OverallStatus.Text = "连接服务待就绪";
+            OverallStatus.Foreground = warning;
+            OverallStatusDot.Background = warning;
+            HeroStatusGlyph.Text = "!";
+            HeroStatusGlyph.Foreground = warning;
+            HeroStatusGlyphSurface.Background = ResourceBrush("WarningFillBrush");
+            if (HeroOnlineAura is not null) HeroOnlineAura.Opacity = 0.06;
+        }
     }
 
     private void MinimizeWindow_Click(object sender, RoutedEventArgs e) =>
@@ -89,11 +279,13 @@ public partial class MainWindow
         {
             OverviewQrImage.Source = null;
             OverviewQrCard.Visibility = Visibility.Collapsed;
+            if (OverviewQrPlaceholder is not null) OverviewQrPlaceholder.Visibility = Visibility.Visible;
             return;
         }
 
         OverviewQrImage.Source = bitmap;
         OverviewQrCard.Visibility = Visibility.Visible;
+        if (OverviewQrPlaceholder is not null) OverviewQrPlaceholder.Visibility = Visibility.Collapsed;
     }
 
     private void OverviewQrCard_Click(object sender, RoutedEventArgs e) =>
@@ -114,15 +306,16 @@ public partial class MainWindow
             }
 
             LiveSessionBanner.Background = ResourceBrush("SuccessFillBrush");
-            LiveSessionBanner.BorderBrush = new SolidColorBrush(Color.FromArgb(0x66, 0x9E, 0xD6, 0xB5));
-            LiveSessionIconSurface.Background = new SolidColorBrush(Color.FromArgb(0x33, 0x9E, 0xD6, 0xB5));
+            LiveSessionBanner.BorderBrush = new SolidColorBrush(Color.FromArgb(0x59, 0x30, 0xD1, 0x58));
+            LiveSessionIconSurface.Background = new SolidColorBrush(Color.FromArgb(0x2E, 0x30, 0xD1, 0x58));
             LiveSessionDot.Background = ResourceBrush("SuccessBrush");
             LiveSessionTitle.Text = overview.ActiveStreamCount > 1
                 ? $"{LocalizationService.Instance.Translate("Session.LiveTitle")} · {overview.ActiveStreamCount} 台设备"
                 : LocalizationService.Instance.Translate("Session.LiveTitle");
-            LiveSessionDetail.Text = $"{activeDisplay} · 断开后自动还原物理屏幕与默认录音输入";
+            LiveSessionDetail.Text = $"{activeDisplay} · 断开后自动还原屏幕布局";
             DisconnectActiveStreamButton.Content = LocalizationService.Instance.Translate("Session.DisconnectNow");
             LiveSessionBanner.Visibility = Visibility.Visible;
+            UpdateHeroConnectionClarity();
             _trayFlyout?.RefreshFromHost();
             return;
         }
@@ -130,18 +323,20 @@ public partial class MainWindow
         if (overview is { HasRetainedApplication: true })
         {
             LiveSessionBanner.Background = ResourceBrush("WarningFillBrush");
-            LiveSessionBanner.BorderBrush = new SolidColorBrush(Color.FromArgb(0x66, 0xF1, 0xCC, 0x94));
-            LiveSessionIconSurface.Background = new SolidColorBrush(Color.FromArgb(0x33, 0xF1, 0xCC, 0x94));
+            LiveSessionBanner.BorderBrush = new SolidColorBrush(Color.FromArgb(0x59, 0xF2, 0xC9, 0x7D));
+            LiveSessionIconSurface.Background = new SolidColorBrush(Color.FromArgb(0x2A, 0xF2, 0xC9, 0x7D));
             LiveSessionDot.Background = ResourceBrush("WarningBrush");
             LiveSessionTitle.Text = LocalizationService.Instance.Translate("Session.RetainedTitle");
-            LiveSessionDetail.Text = "客户端已断开，但上一个会话尚未完全释放。可立即清理以便新设备重连。";
-            DisconnectActiveStreamButton.Content = "释放残留会话";
+            LiveSessionDetail.Text = "客户端已断开，可立即释放残留会话以便新设备重连。";
+            DisconnectActiveStreamButton.Content = "释放会话";
             LiveSessionBanner.Visibility = Visibility.Visible;
+            UpdateHeroConnectionClarity();
             _trayFlyout?.RefreshFromHost();
             return;
         }
 
         LiveSessionBanner.Visibility = Visibility.Collapsed;
+        UpdateHeroConnectionClarity();
         _trayFlyout?.RefreshFromHost();
     }
 
@@ -200,11 +395,11 @@ public partial class MainWindow
             DisplayTopologyHost.Children.Add(new TextBlock
             {
                 Text = _sunshineAuthenticated
-                    ? "当前尚未检测到活动显示器，请点击右上角「刷新」重新枚举。"
-                    : "串流服务就绪后，这里将按比例展示物理屏幕与超级屏幕的实时采集拓扑。",
+                    ? "尚未检测到活动显示器，请点击「刷新」重新枚举。"
+                    : "串流引擎连接后将在此呈现多显示器与超级屏拓扑。",
                 Foreground = ResourceBrush("MutedBrush"),
-                FontSize = 13,
-                Margin = new Thickness(8, 12, 8, 12),
+                FontSize = 12.5,
+                Margin = new Thickness(8, 10, 8, 10),
                 TextWrapping = TextWrapping.Wrap
             });
             return;
@@ -222,42 +417,54 @@ public partial class MainWindow
             var isSelected = !string.IsNullOrWhiteSpace(state.SelectedDeviceId) &&
                              string.Equals(display.DeviceId, state.SelectedDeviceId, StringComparison.OrdinalIgnoreCase);
             var isPortrait = display.Width.HasValue && display.Height.HasValue && display.Height.Value > display.Width.Value;
-            var cardWidth = isPortrait ? 108.0 : 164.0;
-            var cardHeight = isPortrait ? 142.0 : 102.0;
+            var cardWidth = isPortrait ? 116.0 : 172.0;
+            var cardHeight = isPortrait ? 144.0 : 106.0;
 
             var tile = new Border
             {
                 Width = cardWidth,
                 MinHeight = cardHeight,
-                CornerRadius = new CornerRadius(12),
-                Margin = new Thickness(8, 6, 8, 6),
+                CornerRadius = new CornerRadius(14),
+                Margin = new Thickness(7, 5, 7, 5),
                 Padding = new Thickness(12, 10, 12, 10),
                 Background = isSelected
-                    ? new SolidColorBrush(Color.FromArgb(0x24, 0xEA, 0xBC, 0xA2))
-                    : ResourceBrush("PanelBrush"),
+                    ? new SolidColorBrush(Color.FromRgb(0x1E, 0x2F, 0x24))
+                    : new SolidColorBrush(Color.FromRgb(0x23, 0x25, 0x2A)),
                 BorderBrush = isSelected
-                    ? ResourceBrush("PrimaryBrush")
+                    ? ResourceBrush("SuccessBrush")
                     : display.IsVirtual
-                        ? new SolidColorBrush(Color.FromArgb(0x88, 0xC8, 0xCF, 0xDC))
-                        : ResourceBrush("BorderBrush"),
-                BorderThickness = new Thickness(isSelected ? 2 : 1)
+                        ? new SolidColorBrush(Color.FromArgb(0x55, 0xF2, 0xF2, 0xF5))
+                        : new SolidColorBrush(Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF)),
+                BorderThickness = new Thickness(isSelected ? 1.5 : 1)
             };
 
             var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
 
             var badgeRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
-            badgeRow.Children.Add(CreateTopologyBadge($"#{index}", isSelected ? "PrimaryBrush" : "MutedBrush"));
+            badgeRow.Children.Add(CreateTopologyBadge(
+                $"#{index}",
+                isSelected ? "TextBrush" : "MutedBrush",
+                Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF)));
             if (display.IsVirtual)
             {
-                badgeRow.Children.Add(CreateTopologyBadge("超级屏幕", "WarmAccentBrush"));
+                badgeRow.Children.Add(CreateTopologyBadge(
+                    "超级屏",
+                    "WarmAccentBrush",
+                    Color.FromArgb(0x26, 0xF2, 0xF2, 0xF5)));
             }
             else if (display.IsPrimary)
             {
-                badgeRow.Children.Add(CreateTopologyBadge("主屏", "TextBrush"));
+                badgeRow.Children.Add(CreateTopologyBadge(
+                    "主屏",
+                    "TextBrush",
+                    Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF)));
             }
             if (isSelected)
             {
-                badgeRow.Children.Add(CreateTopologyBadge(state.ExclusiveDisplay ? "独占采集" : "当前采集", "SuccessBrush"));
+                badgeRow.Children.Add(CreateTopologyBadge(
+                    state.ExclusiveDisplay ? "独占采集" : "正在采集",
+                    "SuccessBrush",
+                    Color.FromArgb(0x2E, 0x30, 0xD1, 0x58)));
             }
             stack.Children.Add(badgeRow);
 
@@ -279,7 +486,7 @@ public partial class MainWindow
                 Text = resText,
                 FontFamily = new FontFamily("Cascadia Mono, Consolas"),
                 FontSize = 11.5,
-                Foreground = isSelected ? ResourceBrush("PrimaryBrush") : ResourceBrush("MutedBrush"),
+                Foreground = isSelected ? ResourceBrush("SuccessBrush") : ResourceBrush("MutedBrush"),
                 Margin = new Thickness(0, 3, 0, 0)
             });
 
@@ -289,13 +496,13 @@ public partial class MainWindow
         }
     }
 
-    private Border CreateTopologyBadge(string text, string foregroundKey)
+    private Border CreateTopologyBadge(string text, string foregroundKey, Color fillColor)
     {
         var pill = new Border
         {
-            Background = ResourceBrush("ControlBrush"),
-            CornerRadius = new CornerRadius(6),
-            Padding = new Thickness(6, 1.5, 6, 1.5),
+            Background = new SolidColorBrush(fillColor),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(7, 1.5, 7, 1.5),
             Margin = new Thickness(0, 0, 5, 3)
         };
         pill.Child = new TextBlock
@@ -367,11 +574,14 @@ public partial class MainWindow
                 }
             }
 
+            _knownAuthorizedDeviceCount = entries.Count;
             PairedDevicesItemsControl.ItemsSource = entries;
             SunshineClientsCountText.Text = entries.Count.ToString();
             PairedDevicesEmptyPanel.Visibility = entries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             PairedDevicesItemsControl.Visibility = entries.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             RevokeAllDevicesButton.Visibility = entries.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+            UpdateHeroConnectionClarity();
+            _trayFlyout?.RefreshFromHost();
         }
         finally
         {
@@ -484,15 +694,16 @@ public partial class MainWindow
         var ready = _snapshot?.IsReady == true;
         var streaming = _sunshineOverview is { HasActiveStreams: true, ActiveStreamCount: > 0 };
         var title = streaming
-            ? "正在远程串流"
+            ? "正在被远程连接"
             : ready
-                ? "此电脑已就绪"
+                ? "允许远程连接 · 接收就绪"
                 : _snapshot is null
                     ? "正在检查服务…"
-                    : "有待处理项";
+                    : "连接服务待就绪";
+        var count = EstimateAuthorizedDeviceCount();
         var network = _snapshot?.Tailscale.State == Core.Models.ComponentState.Ready
-            ? $"Tailscale · {_snapshot.TailscaleIp ?? "已连接"}"
-            : "局域网与直连通道就绪";
+            ? $"已授权 {count} 台设备 · Tailscale {_snapshot.TailscaleIp ?? "已连接"}"
+            : $"已授权 {count} 台设备 · 局域网与直连就绪";
         return (title, ready, streaming, network, _publishedInvite is not null);
     }
 

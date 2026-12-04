@@ -11,38 +11,34 @@ use windows_sys::Win32::{
 
 pub(super) const OPEN: u16 = 551;
 pub(super) const LIST: u16 = 660;
-const BACK: u16 = 661;
-const REFRESH: u16 = 662;
-const TRUST: u16 = 663;
-const REMOVE: u16 = 664;
+pub(super) const BACK: u16 = 661;
+pub(super) const REFRESH: u16 = 662;
+pub(super) const TRUST: u16 = 663;
+pub(super) const REMOVE: u16 = 664;
 const DETAIL: u16 = 665;
 
 impl Dialog {
     pub(super) unsafe fn initialize_authorized_devices(&mut self) {
         let frame = Bounds::new;
         let page = Some(Page::AuthorizedDevices);
-        self.button("返回", BACK, frame(28, 69, 84, 35), page);
-        self.button("刷新设备", REFRESH, frame(599, 69, 125, 35), page);
-        self.add(
-            "LISTBOX",
-            "",
-            WS_BORDER | WS_VSCROLL | WS_TABSTOP | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+        self.button("返回准入", BACK, frame(512, 22, 100, 34), page);
+        self.button("刷新设备", REFRESH, frame(620, 22, 104, 34), page);
+        self.boxed_list(
             LIST,
-            frame(48, 126, 650, 234),
+            frame(240, 96, 464, 252),
             page,
-            Typography::Body,
         );
         self.add(
             "STATIC",
             "",
             0,
             DETAIL,
-            frame(48, 372, 650, 45),
+            frame(240, 360, 464, 44),
             page,
-            Typography::Body,
+            Typography::SmallMuted,
         );
-        self.button("设为信任", TRUST, frame(48, 438, 143, 37), page);
-        self.button("移除设备", REMOVE, frame(206, 438, 144, 37), page);
+        self.button("设为信任", TRUST, frame(240, 438, 134, 36), page);
+        self.button("移除设备", REMOVE, frame(386, 438, 126, 36), page);
     }
 
     pub(super) unsafe fn open_authorized_devices(&mut self) {

@@ -25,7 +25,7 @@
          AllowsTransparency="True" StaysOpen="False" PopupAnimation="Fade" Opened="HelpOpened" Closed="HelpClosed">
    <Border Margin="8,2,8,12" Padding="16,12" MaxWidth="280" CornerRadius="10"
        Background="{Binding Tag, ElementName=LabelRoot}" BorderBrush="{Binding BorderBrush, ElementName=LabelRoot}" BorderThickness="1">
-    <Border.Effect><DropShadowEffect Color="#101914" Opacity=".20" BlurRadius="12" ShadowDepth="3"/></Border.Effect>
+    <Border.Effect><DropShadowEffect Color="#000000" Opacity=".35" BlurRadius="14" ShadowDepth="4"/></Border.Effect>
     <StackPanel>
      <TextBlock Text="{Binding Title, ElementName=LabelRoot}" Foreground="{Binding Foreground, ElementName=LabelRoot}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap"/>
      <TextBlock Text="{Binding Explanation, ElementName=LabelRoot}" Foreground="{Binding Foreground, ElementName=LabelRoot}" Opacity=".84"

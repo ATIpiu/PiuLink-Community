@@ -21,25 +21,30 @@ mod update;
 
 use self::system::{wide, Installation};
 use crate::commands::Device;
-use crate::window_style::{self as style, Bounds, Fonts};
+use crate::window_style::{self as style, Bounds, Fonts, FrameClock, Spring};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
     },
     thread,
+    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::*,
     System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_CENTER},
     UI::{
-        Controls::{EM_SETLIMITTEXT, EM_SETSEL},
+        Controls::{
+            DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETSEL, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT,
+            ODS_SELECTED, ODT_BUTTON,
+        },
         HiDpi::GetDpiForWindow,
-        Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE},
+        Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus, VK_ESCAPE},
         WindowsAndMessaging::*,
     },
 };
@@ -51,9 +56,91 @@ pub(crate) use ssh::open_device_ssh;
 pub(crate) use system::{Appearance, Layout, Theme};
 pub(crate) const APPEARANCE_CHANGED: u32 = WM_APP + 20;
 
+#[derive(Clone, Default)]
+pub(crate) struct LocalHostSummary {
+    pub installed: bool,
+    pub ready: bool,
+    pub enabled: bool,
+    pub link: Option<zeroize::Zeroizing<String>>,
+    pub approval_id: Option<uuid::Uuid>,
+    pub approval_label: Option<String>,
+}
+
+impl LocalHostSummary {
+    fn from_state(state: access::State) -> Self {
+        let (approval_id, approval_label) = match state.approval {
+            Some(req) => (Some(req.id), Some(req.label)),
+            None => (None, None),
+        };
+        Self {
+            installed: true,
+            ready: state.ready,
+            enabled: state.enabled,
+            link: state.link,
+            approval_id,
+            approval_label,
+        }
+    }
+}
+
+pub(crate) fn local_host_installed(executable: &Path) -> bool {
+    access::Target::beside(executable).is_some_and(|target| target.is_installed())
+}
+
+pub(crate) fn query_local_access_summary(executable: &Path, stop: &AtomicBool) -> LocalHostSummary {
+    let Some(target) = access::Target::beside(executable) else {
+        return LocalHostSummary::default();
+    };
+    if !target.is_installed() {
+        return LocalHostSummary::default();
+    }
+    match target.request(access::Command::Status, stop) {
+        Ok(state) => LocalHostSummary::from_state(state),
+        Err(_) => LocalHostSummary {
+            installed: true,
+            ..LocalHostSummary::default()
+        },
+    }
+}
+
+pub(crate) fn enable_local_invite(
+    executable: &Path,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    let mut state = target.request(access::Command::Enable, stop)?;
+    for _ in 0..18 {
+        if state.link.is_some() || stop.load(Ordering::Relaxed) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+        if let Ok(next) = target.request(access::Command::Status, stop) {
+            state = next;
+        }
+    }
+    Ok(LocalHostSummary::from_state(state))
+}
+
+pub(crate) fn approve_local_request(
+    executable: &Path,
+    id: uuid::Uuid,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target
+        .request(access::Command::Approve(id), stop)
+        .map(LocalHostSummary::from_state)
+}
+
 const WORKER_COMPLETE: u32 = WM_APP + 21;
 const WIDTH: i32 = 752;
 const HEIGHT: i32 = 580;
+const RAIL_WIDTH: i32 = 196;
+const ACCESS_TAB: u16 = 500;
 const APPEARANCE_TAB: u16 = 501;
 const UPDATE_TAB: u16 = 502;
 const DIAGNOSTIC_TAB: u16 = 503;
@@ -87,7 +174,9 @@ const ACCESS_QR: u16 = 548;
 const ACCESS_BACK: u16 = 549;
 const ACCESS_QR_COPY: u16 = 550;
 const STATUS: u16 = 552;
+const ACCESS_PIN_TOGGLE: u16 = 553;
 const ACCESS_TIMER: usize = 1;
+const RAIL_ANIM_TIMER: usize = 3;
 
 pub(crate) fn record_event(code: &str) {
     logs::record(code);
@@ -105,6 +194,70 @@ enum Context {
     Settings,
     Routes(routes::Panel),
     Ssh(Box<ssh::Panel>),
+}
+
+#[repr(C)]
+pub(super) struct WindowState {
+    pub(super) dialog: RefCell<Dialog>,
+    pub(super) chrome: Rc<RefCell<SharedChrome>>,
+}
+
+#[derive(Clone, Copy)]
+struct ChromeMeta {
+    hwnd: HWND,
+    y: i32,
+    muted: bool,
+    in_field: bool,
+}
+
+pub(super) struct SharedChrome {
+    palette: Palette,
+    heading: HWND,
+    status: HWND,
+    has_sidebar: bool,
+    is_qr_page: bool,
+    controls: Vec<ChromeMeta>,
+}
+
+impl SharedChrome {
+    unsafe fn control_color(&self, message: u32, dc: HDC, child: HWND) -> HBRUSH {
+        let meta = self.controls.iter().find(|c| c.hwnd == child).copied();
+        if meta.is_some_and(|m| m.in_field)
+            || matches!(message, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX)
+        {
+            SetTextColor(dc, self.palette.text);
+            SetBkColor(dc, self.palette.colors.rail_light);
+            return self.palette.field_brush;
+        }
+        let on_canvas = child == self.heading
+            || child == self.status
+            || (!self.has_sidebar && !self.is_qr_page && meta.is_some_and(|c| c.y < 102));
+        let muted = meta.is_some_and(|c| c.muted);
+        SetTextColor(
+            dc,
+            if muted {
+                self.palette.colors.muted
+            } else {
+                self.palette.text
+            },
+        );
+        SetBkColor(
+            dc,
+            if on_canvas {
+                self.palette.background
+            } else {
+                self.palette.card
+            },
+        );
+        if message == WM_CTLCOLORSTATIC {
+            SetBkMode(dc, TRANSPARENT as i32);
+        }
+        if on_canvas {
+            self.palette.background_brush
+        } else {
+            self.palette.card_brush
+        }
+    }
 }
 
 unsafe fn open_panel(
@@ -178,28 +331,36 @@ unsafe fn open_panel(
     if hwnd.is_null() {
         return Err("无法打开 PiuLink 设置窗口。".into());
     }
-    let state = Box::new(RefCell::new(Dialog::new(
-        hwnd, owner, executable, dpi, page, context,
-    )));
+    let dialog = Dialog::new(hwnd, owner, executable, dpi, page, context);
+    let chrome = dialog.chrome.clone();
+    let dark = dialog.appearance.dark();
+    let colors = chrome.borrow().palette.colors;
+    style::apply_caption(hwnd, colors, dark);
+
+    let state = Box::new(WindowState {
+        dialog: RefCell::new(dialog),
+        chrome,
+    });
     SetWindowLongPtrW(
         hwnd,
         GWLP_USERDATA,
-        (&*state as *const RefCell<Dialog>) as isize,
+        (&*state as *const WindowState) as isize,
     );
+    style::popovers::animate_modal_entrance(hwnd);
     {
-        let mut state = state.borrow_mut();
-        state.show(page);
+        let mut dlg = state.dialog.borrow_mut();
+        dlg.show(page);
         match page {
             Page::Access => {
-                state.refresh_access(false);
+                dlg.refresh_access(false);
                 SetTimer(hwnd, ACCESS_TIMER, 1800, None);
             }
-            Page::Routes => state.load_routes(),
+            Page::Routes => dlg.load_routes(),
             Page::Ssh => {
-                state.load_ssh_fields();
+                dlg.load_ssh_fields();
                 SetTimer(hwnd, ssh::TIMER, 50, None);
             }
-            _ => state.load_languages(),
+            _ => dlg.load_languages(),
         }
     }
     EnableWindow(owner, 0);
@@ -207,7 +368,7 @@ unsafe fn open_panel(
     SetFocus(GetDlgItem(
         hwnd,
         match page {
-            Page::Access => ACCESS_NAME,
+            Page::Access => ACCESS_INVITE,
             Page::Routes => routes::LIST,
             Page::Ssh => ssh::HOST,
             _ => APPEARANCE_TAB,
@@ -240,10 +401,10 @@ unsafe fn open_panel(
     }
     EnableWindow(owner, 1);
     SetForegroundWindow(owner);
-    if state.borrow().appearance_changed {
+    if state.dialog.borrow().appearance_changed {
         PostMessageW(owner, APPEARANCE_CHANGED, 0, 0);
     }
-    let routes = state.borrow_mut().routes.take();
+    let routes = state.dialog.borrow_mut().routes.take();
     Ok(routes.and_then(|panel| panel.applied))
 }
 
@@ -264,25 +425,34 @@ enum Page {
 
 struct Control {
     hwnd: HWND,
+    id: u16,
     bounds: Bounds,
+    capsule: Option<(Bounds, bool)>,
+    manual_pin: bool,
     font: Typography,
     page: Option<Page>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Typography {
     Body,
+    Section,
+    Emphasis,
+    SmallMuted,
     Title,
     Mono,
 }
 
-struct Palette {
-    background: u32,
-    text: u32,
-    card: u32,
-    border: u32,
-    background_brush: HBRUSH,
-    card_brush: HBRUSH,
+pub(super) struct Palette {
+    pub(super) colors: style::Colors,
+    pub(super) background: u32,
+    pub(super) text: u32,
+    pub(super) card: u32,
+    pub(super) border: u32,
+    pub(super) background_brush: HBRUSH,
+    pub(super) card_brush: HBRUSH,
+    pub(super) rail_brush: HBRUSH,
+    pub(super) field_brush: HBRUSH,
 }
 
 impl Palette {
@@ -291,12 +461,15 @@ impl Palette {
         let (background, text, card, border) =
             (colors.canvas, colors.ink, colors.card, colors.border);
         Self {
+            colors,
             background,
             text,
             card,
             border,
             background_brush: CreateSolidBrush(background),
             card_brush: CreateSolidBrush(card),
+            rail_brush: CreateSolidBrush(colors.rail),
+            field_brush: CreateSolidBrush(colors.rail_light),
         }
     }
 }
@@ -306,6 +479,8 @@ impl Drop for Palette {
         unsafe {
             DeleteObject(self.background_brush);
             DeleteObject(self.card_brush);
+            DeleteObject(self.rail_brush);
+            DeleteObject(self.field_brush);
         }
     }
 }
@@ -339,15 +514,33 @@ enum UpdateStage {
     Downloaded(update::Prepared),
 }
 
-struct Dialog {
+fn tab_target_y(page: Page) -> f32 {
+    let idx = match page {
+        Page::Appearance => 0,
+        Page::Access | Page::AuthorizedDevices => 1,
+        Page::Update => 2,
+        Page::Diagnostics => 3,
+        Page::Guide => 4,
+        _ => 0,
+    };
+    (72 + idx * 43) as f32
+}
+
+pub(super) struct Dialog {
     hwnd: HWND,
     owner: HWND,
+    executable: PathBuf,
     controls: Vec<Control>,
     fonts: Fonts,
-    palette: Palette,
+    chrome: Rc<RefCell<SharedChrome>>,
     appearance: Appearance,
     appearance_changed: bool,
     page: Page,
+    rail_pill_y: Spring,
+    anim_clock: FrameClock,
+    manual_pin_expanded: bool,
+    pending_copy_invite: bool,
+    pending_show_qr: bool,
     heading: HWND,
     status: HWND,
     log_view: HWND,
@@ -385,15 +578,29 @@ impl Dialog {
             Context::Ssh(ssh) => (None, Some(ssh)),
             Context::Settings => (None, None),
         };
+        let chrome = Rc::new(RefCell::new(SharedChrome {
+            palette: Palette::new(appearance.dark()),
+            heading: null_mut(),
+            status: null_mut(),
+            has_sidebar: routes.is_none() && ssh.is_none() && page != Page::InviteCode,
+            is_qr_page: page == Page::InviteCode,
+            controls: Vec::new(),
+        }));
         let mut dialog = Self {
             hwnd,
             owner,
+            executable: executable.to_path_buf(),
             controls: Vec::new(),
             fonts: Fonts::new(dpi),
-            palette: Palette::new(appearance.dark()),
+            chrome,
             appearance,
             appearance_changed: false,
             page,
+            rail_pill_y: Spring::new(tab_target_y(page)),
+            anim_clock: FrameClock::new(),
+            manual_pin_expanded: false,
+            pending_copy_invite: false,
+            pending_show_qr: false,
             heading: null_mut(),
             status: null_mut(),
             log_view: null_mut(),
@@ -419,11 +626,35 @@ impl Dialog {
             receive,
         };
         dialog.initialize();
+        dialog.sync_chrome_meta();
         dialog
     }
 
+    fn has_sidebar(&self) -> bool {
+        self.routes.is_none() && self.ssh.is_none() && self.page != Page::InviteCode
+    }
+
+    fn sync_chrome_meta(&self) {
+        if let Ok(mut ch) = self.chrome.try_borrow_mut() {
+            ch.heading = self.heading;
+            ch.status = self.status;
+            ch.has_sidebar = self.has_sidebar();
+            ch.is_qr_page = self.page == Page::InviteCode;
+            ch.controls = self
+                .controls
+                .iter()
+                .map(|c| ChromeMeta {
+                    hwnd: c.hwnd,
+                    y: c.bounds.y,
+                    muted: c.font == Typography::SmallMuted,
+                    in_field: c.capsule.is_some(),
+                })
+                .collect();
+        }
+    }
+
     unsafe fn initialize(&mut self) {
-        let label = |x, y, w, h| Bounds::new(x, y, w, h);
+        let label = Bounds::new;
         self.heading = self.add(
             "STATIC",
             "",
@@ -440,64 +671,61 @@ impl Dialog {
             STATUS,
             label(28, 522, 570, 46),
             None,
-            Typography::Body,
+            Typography::SmallMuted,
         );
         self.button("关闭", CLOSE, label(624, 528, 100, 36), None);
         match self.page {
-            Page::Access => return self.initialize_access(),
             Page::Routes => return self.initialize_routes(),
             Page::Ssh => return self.initialize_ssh(),
             _ => {}
         }
         for (index, (title, id)) in [
-            ("外观与语言", APPEARANCE_TAB),
-            ("更新", UPDATE_TAB),
-            ("诊断", DIAGNOSTIC_TAB),
-            ("使用帮助", GUIDE_TAB),
+            ("通用与外观", APPEARANCE_TAB),
+            ("本机被控准入", ACCESS_TAB),
+            ("版本与更新", UPDATE_TAB),
+            ("诊断与日志", DIAGNOSTIC_TAB),
+            ("使用说明", GUIDE_TAB),
         ]
         .into_iter()
         .enumerate()
         {
-            self.button(title, id, label(28 + index as i32 * 116, 70, 108, 33), None);
+            self.button(
+                title,
+                id,
+                label(14, 72 + index as i32 * 43, RAIL_WIDTH - 28, 36),
+                None,
+            );
         }
 
         let appearance = Some(Page::Appearance);
-        self.text("颜色模式", label(48, 153, 224, 22), appearance);
+        self.section("界面外观", label(240, 88, 220, 20), appearance);
+        self.text("主题配色", label(240, 124, 160, 24), appearance);
         let theme = self.combo(
             THEME,
-            label(486, 143, 214, 160),
+            label(448, 117, 256, 160),
             appearance,
-            &["跟随 Windows", "日间", "夜间"],
+            &["跟随 Windows", "日间 · 冰霜", "夜间 · 冰晶"],
         );
         SendMessageW(theme, CB_SETCURSEL, self.appearance.theme as usize, 0);
-        self.text(
-            "使用系统颜色、日间配色或夜间配色。",
-            label(48, 184, 610, 22),
-            appearance,
-        );
-        self.text("连接设置布局", label(48, 229, 224, 22), appearance);
+        self.text("画质工作台布局", label(240, 168, 160, 24), appearance);
         let layout = self.combo(
             LAYOUT,
-            label(486, 219, 214, 130),
+            label(448, 161, 256, 130),
             appearance,
             &["分组列表", "直接选档"],
         );
         SendMessageW(layout, CB_SETCURSEL, self.appearance.layout as usize, 0);
-        self.text(
-            "选择清晰度与帧率的输入方式。",
-            label(48, 260, 610, 22),
-            appearance,
-        );
         self.button(
             "应用外观",
             APPLY_APPEARANCE,
-            label(574, 435, 126, 35),
+            label(580, 208, 124, 34),
             appearance,
         );
-        self.text("本机服务语言", label(48, 310, 224, 22), appearance);
+        self.section("本机服务", label(240, 282, 220, 20), appearance);
+        self.text("接收端状态语言", label(240, 322, 140, 24), appearance);
         let host_language = self.combo(
             HOST_LANGUAGE,
-            label(376, 301, 194, 164),
+            label(390, 316, 192, 164),
             appearance,
             &["正在读取…"],
         );
@@ -505,68 +733,62 @@ impl Dialog {
         self.button(
             "应用语言",
             SET_HOST_LANGUAGE,
-            label(574, 301, 126, 32),
-            appearance,
-        );
-        self.text(
-            "切换本机接收连接时显示的状态文字。",
-            label(48, 343, 650, 22),
+            label(592, 316, 112, 34),
             appearance,
         );
         EnableWindow(host_language, 0);
 
         let updates = Some(Page::Update);
-        self.version_label = self.text("", label(48, 153, 650, 32), updates);
-        let version = self
-            .installation
-            .as_ref()
-            .map(|item| format!("当前 Windows 整合版  {}", item.version))
-            .unwrap_or_else(|| "未在此目录找到已注册的 PiuLink Windows 整合版。".to_owned());
-        set_text(self.version_label, &version);
-        self.text(
-            "下载前会确认版本。能找到旧整合包时，只下载无法复用的部分。",
-            label(48, 202, 650, 38),
+        self.section("版本状态", label(240, 88, 220, 20), updates);
+        self.version_label = self.add(
+            "STATIC",
+            "",
+            0,
+            0,
+            label(240, 118, 464, 24),
+            updates,
+            Typography::Emphasis,
+        );
+        self.refresh_version_label();
+        self.muted(
+            "自动复用本地已有组件，仅增量下载变更内容",
+            label(240, 148, 464, 22),
             updates,
         );
-        self.update_button = self.button("检查更新", UPDATE, label(48, 264, 148, 38), updates);
-        self.button("重新检查", UPDATE_RESET, label(210, 264, 112, 38), updates);
-        self.text(
-            "卸载通过 PiuLink 整合安装程序完成。",
-            label(48, 388, 515, 26),
-            updates,
-        );
-        self.button(
-            "打开卸载程序…",
-            UNINSTALL_PACKAGE,
-            label(48, 429, 148, 36),
+        self.update_button = self.button("检查更新", UPDATE, label(240, 192, 148, 36), updates);
+        self.button("重新检查", UPDATE_RESET, label(398, 192, 112, 36), updates);
+        self.section("安装与卸载", label(240, 282, 220, 20), updates);
+        self.muted(
+            "通过系统应用设置修复或卸载整合端组件",
+            label(240, 312, 464, 22),
             updates,
         );
         self.button(
             "管理已安装应用",
             PACKAGE_MANAGER,
-            label(210, 429, 148, 36),
+            label(240, 348, 144, 34),
+            updates,
+        );
+        self.button(
+            "打开卸载程序…",
+            UNINSTALL_PACKAGE,
+            label(396, 348, 140, 34),
             updates,
         );
 
         let diagnostics = Some(Page::Diagnostics);
-        self.log_view = self.add(
-            "EDIT",
-            "",
-            WS_VSCROLL
-                | ES_MULTILINE as u32
-                | ES_AUTOVSCROLL as u32
-                | ES_READONLY as u32
-                | WS_BORDER
-                | WS_TABSTOP,
+        self.section("客户端日志", label(240, 88, 220, 20), diagnostics);
+        self.log_view = self.boxed_multiline_edit(
             0,
-            label(48, 140, 652, 200),
+            ES_READONLY as u32,
+            label(240, 116, 464, 178),
             diagnostics,
             Typography::Body,
         );
         for (index, (title, id)) in [
             ("刷新日志", RELOAD_LOG),
             ("复制日志", COPY_LOG),
-            ("打开日志目录", OPEN_LOGS),
+            ("日志目录", OPEN_LOGS),
             ("清空日志", CLEAR_LOG),
         ]
         .into_iter()
@@ -575,65 +797,165 @@ impl Dialog {
             self.button(
                 title,
                 id,
-                label(48 + index as i32 * 145, 352, 133, 31),
+                label(240 + index as i32 * 118, 304, 110, 32),
                 diagnostics,
             );
         }
-        self.text("提交诊断摘要", label(48, 407, 494, 24), diagnostics);
-        self.report_text = self.add(
-            "EDIT",
-            "",
-            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-            0,
-            label(48, 444, 487, 36),
+        self.section("提交诊断摘要", label(240, 378, 240, 20), diagnostics);
+        self.muted(
+            "仅上传脱敏事件摘要与问题描述，不附带完整原始日志",
+            label(240, 404, 464, 20),
             diagnostics,
-            Typography::Body,
         );
+        self.report_text = self.edit_capsule(0, label(240, 434, 326, 34), 0, diagnostics);
         SendMessageW(self.report_text, EM_SETLIMITTEXT, 500, 0);
         self.button(
-            "提交诊断摘要…",
+            "提交摘要…",
             UPLOAD,
-            label(550, 444, 150, 36),
+            label(578, 434, 126, 34),
             diagnostics,
         );
 
         let guide = Some(Page::Guide);
+        self.section("三步连接远端电脑", label(240, 88, 260, 20), guide);
         self.text(
-            "1. 在被控电脑打开「允许连接本机」，获得地址或邀请。",
-            label(48, 153, 645, 24),
+            "1. 在首页「这台电脑」一键复制本机连接码，或弹出二维码给对方扫描",
+            label(240, 124, 464, 24),
             guide,
         );
         self.text(
-            "2. 在「我的设备」添加电脑。直连配对时，请在两端核对配对码。",
-            label(48, 193, 645, 24),
+            "2. 控制端粘贴连接码或局域网自动发现电脑，核对身份后授权",
+            label(240, 162, 464, 24),
             guide,
         );
         self.text(
-            "3. 选中设备并进入桌面。串流菜单里可以切换画面设置、显示统计或断开连接。",
-            label(48, 233, 645, 38),
+            "3. 点击「进入桌面」开始串流，顶部控制栏可随时调画质或断开",
+            label(240, 200, 464, 24),
             guide,
         );
-        self.text(
-            "遇到问题时，可从「诊断」查看本机记录。",
-            label(48, 288, 645, 24),
+        self.muted(
+            "串流快捷键：Ctrl + Alt + Shift + Q 断开 · X 全屏 · S 性能统计",
+            label(240, 244, 464, 24),
             guide,
         );
-        self.button("项目主页", REPO, label(48, 421, 122, 36), guide);
-        self.button("使用说明", SUPPORT, label(184, 421, 122, 36), guide);
+        self.section("文档与支持", label(240, 330, 220, 20), guide);
+        self.button("项目主页", REPO, label(240, 366, 132, 36), guide);
+        self.button("使用说明", SUPPORT, label(384, 366, 132, 36), guide);
+
+        self.initialize_access();
+    }
+
+    unsafe fn refresh_version_label(&self) {
+        if self.version_label.is_null() {
+            return;
+        }
+        let version = self
+            .installation
+            .as_ref()
+            .map(|item| format!("当前 Windows 整合版  {}", item.version))
+            .unwrap_or_else(|| "未在此目录找到已注册的 PiuLink Windows 整合版。".to_owned());
+        set_text(self.version_label, &version);
     }
 
     unsafe fn text(&mut self, text: &str, bounds: Bounds, page: Option<Page>) -> HWND {
         self.add("STATIC", text, 0, 0, bounds, page, Typography::Body)
     }
 
+    unsafe fn section(&mut self, text: &str, bounds: Bounds, page: Option<Page>) -> HWND {
+        self.add("STATIC", text, 0, 0, bounds, page, Typography::Section)
+    }
+
+    unsafe fn muted(&mut self, text: &str, bounds: Bounds, page: Option<Page>) -> HWND {
+        self.add("STATIC", text, 0, 0, bounds, page, Typography::SmallMuted)
+    }
+
+    unsafe fn edit_capsule(
+        &mut self,
+        id: u16,
+        capsule: Bounds,
+        extra_style: u32,
+        page: Option<Page>,
+    ) -> HWND {
+        let inner_h = 20.min(capsule.h.saturating_sub(6)).max(14);
+        let inner = Bounds::new(
+            capsule.x + 12,
+            capsule.y + (capsule.h - inner_h) / 2,
+            (capsule.w - 24).max(16),
+            inner_h,
+        );
+        let hwnd = self.add(
+            "EDIT",
+            "",
+            WS_TABSTOP | ES_AUTOHSCROLL as u32 | extra_style,
+            id,
+            inner,
+            page,
+            Typography::Body,
+        );
+        if let Some(ctrl) = self.controls.last_mut() {
+            ctrl.capsule = Some((capsule, true));
+        }
+        hwnd
+    }
+
+    unsafe fn boxed_list(
+        &mut self,
+        id: u16,
+        box_bounds: Bounds,
+        page: Option<Page>,
+    ) -> HWND {
+        let inner = box_bounds.inset(8, 6);
+        let hwnd = self.add(
+            "LISTBOX",
+            "",
+            WS_VSCROLL | WS_TABSTOP | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+            id,
+            inner,
+            page,
+            Typography::Body,
+        );
+        if let Some(ctrl) = self.controls.last_mut() {
+            ctrl.capsule = Some((box_bounds, false));
+        }
+        hwnd
+    }
+
+    unsafe fn boxed_multiline_edit(
+        &mut self,
+        id: u16,
+        extra_style: u32,
+        box_bounds: Bounds,
+        page: Option<Page>,
+        font: Typography,
+    ) -> HWND {
+        let inner = box_bounds.inset(10, 8);
+        let hwnd = self.add(
+            "EDIT",
+            "",
+            WS_TABSTOP
+                | WS_VSCROLL
+                | ES_MULTILINE as u32
+                | ES_AUTOVSCROLL as u32
+                | extra_style,
+            id,
+            inner,
+            page,
+            font,
+        );
+        if let Some(ctrl) = self.controls.last_mut() {
+            ctrl.capsule = Some((box_bounds, false));
+        }
+        hwnd
+    }
+
     unsafe fn initialize_access(&mut self) {
         let frame = Bounds::new;
         let page = Some(Page::Access);
-        self.button("刷新本机状态", ACCESS_REFRESH, frame(28, 70, 130, 33), page);
+        self.button("刷新状态", ACCESS_REFRESH, frame(502, 22, 104, 34), page);
         self.button(
             "授权设备",
             authorized_devices::OPEN,
-            frame(168, 70, 116, 33),
+            frame(614, 22, 110, 34),
             page,
         );
         self.add(
@@ -641,64 +963,62 @@ impl Dialog {
             "正在读取本机接收状态…",
             0,
             ACCESS_INFO,
-            frame(48, 147, 650, 23),
+            frame(286, 92, 418, 24),
             page,
-            Typography::Body,
+            Typography::Emphasis,
         );
-        self.text(
-            "开启邀请后，将链接发给你认识并信任的人。",
-            frame(48, 181, 650, 31),
+        self.muted(
+            "一键生成加密连接码或出示二维码，供其他手机、平板与电脑连接本机",
+            frame(286, 118, 418, 20),
             page,
         );
-        self.button("开启邀请", ACCESS_INVITE, frame(48, 224, 149, 37), page);
-        self.button("关闭邀请", ACCESS_STOP, frame(212, 224, 120, 37), page);
-        self.button("显示二维码", ACCESS_QR, frame(342, 224, 112, 37), page);
+        self.button("复制本机连接码", ACCESS_INVITE, frame(240, 160, 152, 36), page);
+        self.button("显示二维码", ACCESS_QR, frame(402, 160, 116, 36), page);
+        self.button("关闭邀请", ACCESS_STOP, frame(528, 160, 98, 36), page);
         self.button(
             "审核网络请求",
             ACCESS_APPROVE,
-            frame(466, 224, 232, 37),
+            frame(240, 212, 200, 34),
             page,
         );
-        self.text("允许同一网络的设备连接", frame(48, 302, 640, 28), page);
-        self.text(
-            "输入对方设备上显示的四位连接码。",
-            frame(48, 337, 640, 25),
+
+        // Collapsible legacy manual PIN pairing toggle
+        self.button(
+            "使用四位 PIN 码手动配对…",
+            ACCESS_PIN_TOGGLE,
+            frame(220, 282, 224, 32),
             page,
         );
-        self.text("设备名称", frame(48, 377, 195, 23), page);
-        self.text("四位连接码", frame(370, 377, 195, 23), page);
-        let name = self.add(
-            "EDIT",
-            "",
-            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-            ACCESS_NAME,
-            frame(48, 414, 301, 31),
+
+        let pin_start = self.controls.len();
+        self.section("局域网四位 PIN 手动配对", frame(240, 332, 260, 20), page);
+        self.muted(
+            "输入控制端屏幕上显示的四位数字 PIN，允许同一局域网设备配对",
+            frame(240, 356, 464, 20),
             page,
-            Typography::Body,
         );
-        let pin = self.add(
-            "EDIT",
-            "",
-            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_NUMBER as u32,
-            ACCESS_PIN,
-            frame(370, 414, 132, 31),
-            page,
-            Typography::Body,
-        );
+        self.text("设备名称", frame(240, 386, 210, 20), page);
+        self.text("四位连接码", frame(468, 386, 100, 20), page);
+        let name = self.edit_capsule(ACCESS_NAME, frame(240, 410, 216, 34), 0, page);
+        let pin = self.edit_capsule(ACCESS_PIN, frame(468, 410, 96, 34), ES_NUMBER as u32, page);
         SendMessageW(name, EM_SETLIMITTEXT, 80, 0);
         SendMessageW(pin, EM_SETLIMITTEXT, 4, 0);
-        self.button("允许这台设备", ACCESS_ALLOW, frame(551, 414, 148, 35), page);
+        self.button("允许这台设备", ACCESS_ALLOW, frame(576, 410, 128, 34), page);
+        for ctrl in &mut self.controls[pin_start..] {
+            ctrl.manual_pin = true;
+        }
+
         let qr = Some(Page::InviteCode);
-        self.button("返回本机访问", ACCESS_BACK, frame(28, 70, 130, 33), qr);
-        self.button("复制邀请链接", ACCESS_QR_COPY, frame(585, 70, 139, 33), qr);
+        self.button("返回准入", ACCESS_BACK, frame(28, 22, 106, 34), qr);
+        self.button("复制邀请链接", ACCESS_QR_COPY, frame(286, 462, 180, 36), qr);
         self.add(
             "STATIC",
-            "使用 PiuLink 扫描二维码，发起连接请求。",
+            "使用 PiuLink 扫描二维码即可发起连接",
             WS_CHILD | SS_CENTER,
             0,
-            frame(48, 464, 656, 25),
+            frame(210, 434, 332, 22),
             qr,
-            Typography::Body,
+            Typography::SmallMuted,
         );
         self.initialize_authorized_devices();
         self.access_controls();
@@ -714,7 +1034,7 @@ impl Dialog {
         } else if state.enabled {
             "正在准备邀请…"
         } else {
-            "开启邀请"
+            "复制本机连接码"
         };
         set_text(button(ACCESS_INVITE), label);
         EnableWindow(
@@ -722,7 +1042,10 @@ impl Dialog {
             i32::from(idle && (state.link.is_some() || !state.enabled && state.ready)),
         );
         EnableWindow(button(ACCESS_STOP), i32::from(idle && state.enabled));
-        EnableWindow(button(ACCESS_QR), i32::from(idle && state.link.is_some()));
+        EnableWindow(
+            button(ACCESS_QR),
+            i32::from(idle && (state.link.is_some() || (!state.enabled && state.ready))),
+        );
         EnableWindow(button(ACCESS_QR_COPY), i32::from(state.link.is_some()));
         EnableWindow(button(ACCESS_ALLOW), i32::from(idle && state.ready));
         EnableWindow(
@@ -755,7 +1078,20 @@ impl Dialog {
         };
         let status = if quiet { None } else { Some(message) };
         self.start_worker(status, move |cancelled| {
-            let result = target.request(command, cancelled);
+            let mut result = target.request(command, cancelled);
+            if let Ok(ref mut state) = result {
+                if matches!(acknowledgement, AccessReply::Enabled) && state.link.is_none() {
+                    for _ in 0..16 {
+                        if state.link.is_some() || cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(120));
+                        if let Ok(next) = target.request(access::Command::Status, cancelled) {
+                            *state = next;
+                        }
+                    }
+                }
+            }
             if quiet && result.is_err() {
                 return Ok(Work::AccessUpdated(
                     access::State::default(),
@@ -845,7 +1181,7 @@ impl Dialog {
         self.add(
             "BUTTON",
             text,
-            WS_TABSTOP,
+            WS_TABSTOP | BS_OWNERDRAW as u32,
             id,
             bounds,
             page,
@@ -879,7 +1215,7 @@ impl Dialog {
         &mut self,
         class: &str,
         value: &str,
-        style: u32,
+        style_flags: u32,
         id: u16,
         bounds: Bounds,
         page: Option<Page>,
@@ -889,7 +1225,7 @@ impl Dialog {
             0,
             wide(class).as_ptr(),
             wide(value).as_ptr(),
-            WS_CHILD | style,
+            WS_CHILD | style_flags,
             0,
             0,
             0,
@@ -899,9 +1235,13 @@ impl Dialog {
             GetModuleHandleW(null()),
             null(),
         );
+        style::controls::subclass_any_control(child);
         self.controls.push(Control {
             hwnd: child,
+            id,
             bounds,
+            capsule: None,
+            manual_pin: false,
             font,
             page,
         });
@@ -910,28 +1250,83 @@ impl Dialog {
 
     unsafe fn show(&mut self, page: Page) {
         self.page = page;
+        let target_y = tab_target_y(page);
+        if self.has_sidebar() && IsWindowVisible(self.hwnd) != 0 && style::animations_enabled() {
+            self.rail_pill_y.set_target(target_y);
+            self.anim_clock.reset();
+            SetTimer(self.hwnd, RAIL_ANIM_TIMER, 8, None);
+        } else {
+            self.rail_pill_y.snap(target_y);
+        }
         set_text(
             self.heading,
             match page {
-                Page::Appearance => "外观与语言",
-                Page::Update => "帮助与更新",
-                Page::Diagnostics => "客户端诊断",
-                Page::Guide => "使用帮助",
-                Page::Access => "允许连接本机",
+                Page::Appearance => "通用与外观",
+                Page::Update => "版本与更新",
+                Page::Diagnostics => "诊断与日志",
+                Page::Guide => "使用说明",
+                Page::Access => "本机被控准入",
                 Page::AuthorizedDevices => "授权设备",
-                Page::InviteCode => "邀请二维码",
+                Page::InviteCode => "扫码连接此电脑",
                 Page::Routes => "连接线路",
                 Page::Ssh => "SSH 与 SFTP",
                 Page::SshTerminal => "SSH 终端",
                 Page::SshFiles => "SFTP 文件",
             },
         );
+        self.sync_chrome_meta();
         self.layout();
     }
 
+    unsafe fn tick_rail_spring(&mut self) {
+        let dt = self.anim_clock.dt();
+        let moving = self.rail_pill_y.step(dt, 440.0, 30.0);
+        let band = Bounds::new(10, 66, RAIL_WIDTH - 20, 224).rect(self.fonts.dpi);
+        RedrawWindow(
+            self.hwnd,
+            &band,
+            null_mut(),
+            RDW_INVALIDATE | RDW_ALLCHILDREN,
+        );
+        if !moving {
+            KillTimer(self.hwnd, RAIL_ANIM_TIMER);
+        }
+    }
+
     unsafe fn layout(&self) {
+        let sidebar = self.has_sidebar();
+        let qr_page = self.page == Page::InviteCode;
         for control in &self.controls {
-            let rect = control.bounds.rect(self.fonts.dpi);
+            let is_tab = matches!(
+                control.id,
+                APPEARANCE_TAB | ACCESS_TAB | UPDATE_TAB | DIAGNOSTIC_TAB | GUIDE_TAB
+            );
+            let bounds = if control.hwnd == self.heading {
+                if sidebar {
+                    Bounds::new(220, 20, 276, 38)
+                } else if qr_page {
+                    Bounds::new(208, 78, 336, 34)
+                } else {
+                    Bounds::new(28, 18, 570, 40)
+                }
+            } else if control.hwnd == self.status {
+                if sidebar {
+                    Bounds::new(220, 524, 504, 38)
+                } else if qr_page {
+                    Bounds::new(196, 524, 360, 34)
+                } else {
+                    Bounds::new(28, 522, 570, 46)
+                }
+            } else if control.id == CLOSE {
+                if sidebar {
+                    Bounds::new(14, 524, RAIL_WIDTH - 28, 36)
+                } else {
+                    Bounds::new(624, 528, 100, 36)
+                }
+            } else {
+                control.bounds
+            };
+            let rect = bounds.rect(self.fonts.dpi);
             MoveWindow(
                 control.hwnd,
                 rect.left,
@@ -942,23 +1337,33 @@ impl Dialog {
             );
             let font = match control.font {
                 Typography::Body => self.fonts.body,
+                Typography::Section => self.fonts.section,
+                Typography::Emphasis => self.fonts.emphasis,
+                Typography::SmallMuted => self.fonts.small,
                 Typography::Title => self.fonts.title,
                 Typography::Mono => GetStockObject(ANSI_FIXED_FONT) as HFONT,
             };
             SendMessageW(control.hwnd, WM_SETFONT, font as usize, 1);
-            ShowWindow(
-                control.hwnd,
-                if control.page.is_none() || control.page == Some(self.page) {
-                    SW_SHOW
-                } else {
-                    SW_HIDE
-                },
-            );
+            let visible = if is_tab {
+                sidebar
+            } else if control.id == CLOSE && qr_page {
+                false
+            } else if control.manual_pin {
+                self.page == Page::Access && self.manual_pin_expanded
+            } else {
+                control.page.is_none() || control.page == Some(self.page)
+            };
+            ShowWindow(control.hwnd, if visible { SW_SHOW } else { SW_HIDE });
         }
         if self.ssh.is_some() {
             self.ssh_buttons();
         }
-        InvalidateRect(self.hwnd, null(), 1);
+        RedrawWindow(
+            self.hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ALLCHILDREN,
+        );
     }
 
     unsafe fn status(&self, message: &str) {
@@ -1049,6 +1454,15 @@ impl Dialog {
         }
     }
 
+    unsafe fn copy_current_invite_link(&self) -> bool {
+        let Some(link) = &self.access_state.link else {
+            return false;
+        };
+        let sequence = windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber();
+        crate::clipboard::exchange(self.hwnd, Some(sequence), Some(link))
+            .is_some_and(|snapshot| snapshot.applied)
+    }
+
     unsafe fn done(&mut self) {
         let Ok(result) = self.receive.try_recv() else {
             return;
@@ -1124,6 +1538,22 @@ impl Dialog {
                     },
                 );
                 self.access_controls();
+                InvalidateRect(self.hwnd, null(), 0);
+                let auto_copy = std::mem::take(&mut self.pending_copy_invite);
+                let auto_qr = std::mem::take(&mut self.pending_show_qr);
+                if auto_qr && self.access_state.link.is_some() {
+                    self.open_qr_page_now();
+                    return;
+                }
+                if auto_copy && self.access_state.link.is_some() {
+                    let ok = self.copy_current_invite_link();
+                    self.status(if ok {
+                        "已开启并复制本机连接码，发给对方即可远程连接。"
+                    } else {
+                        "邀请已开启，但剪贴板暂不可用，请再点一次复制。"
+                    });
+                    return;
+                }
                 match response {
                     AccessReply::Quiet => {}
                     AccessReply::Refreshed => self.status("已刷新本机接收状态。"),
@@ -1133,7 +1563,11 @@ impl Dialog {
                     AccessReply::Approved => self.status("已允许此次网络请求。"),
                 }
             }
-            Err(error) => self.status(&error),
+            Err(error) => {
+                self.pending_copy_invite = false;
+                self.pending_show_qr = false;
+                self.status(&error);
+            }
         }
         if IsWindow(self.hwnd) != 0 && self.routes.as_ref().is_some_and(|panel| panel.closing) {
             DestroyWindow(self.hwnd);
@@ -1155,7 +1589,11 @@ impl Dialog {
             self.route_command(id);
             return;
         }
-        if self.page == Page::AuthorizedDevices {
+        let is_tab = matches!(
+            id,
+            APPEARANCE_TAB | ACCESS_TAB | UPDATE_TAB | DIAGNOSTIC_TAB | GUIDE_TAB
+        );
+        if self.page == Page::AuthorizedDevices && (!is_tab || self.cancellation.is_some()) {
             self.authorized_command(id);
             return;
         }
@@ -1164,8 +1602,24 @@ impl Dialog {
             return;
         }
         match id {
-            APPEARANCE_TAB => self.show(Page::Appearance),
-            UPDATE_TAB => self.show(Page::Update),
+            APPEARANCE_TAB => {
+                self.show(Page::Appearance);
+                if self.languages.is_none() && self.cancellation.is_none() {
+                    self.load_languages();
+                }
+            }
+            ACCESS_TAB => {
+                self.show(Page::Access);
+                SetTimer(self.hwnd, ACCESS_TIMER, 1800, None);
+                self.refresh_access(false);
+            }
+            UPDATE_TAB => {
+                if self.installation.is_none() {
+                    self.installation = system::installation(&self.executable);
+                    self.refresh_version_label();
+                }
+                self.show(Page::Update);
+            }
             DIAGNOSTIC_TAB => {
                 self.show(Page::Diagnostics);
                 self.started("正在读取最近的客户端日志…", |_| logs::recent().map(Work::Logs));
@@ -1173,26 +1627,67 @@ impl Dialog {
             GUIDE_TAB => self.show(Page::Guide),
             ACCESS_REFRESH => self.refresh_access(false),
             authorized_devices::OPEN => self.open_authorized_devices(),
+            ACCESS_PIN_TOGGLE => {
+                self.manual_pin_expanded = !self.manual_pin_expanded;
+                set_text(
+                    GetDlgItem(self.hwnd, ACCESS_PIN_TOGGLE as i32),
+                    if self.manual_pin_expanded {
+                        "收起四位 PIN 码手动配对"
+                    } else {
+                        "使用四位 PIN 码手动配对…"
+                    },
+                );
+                self.layout();
+                if self.manual_pin_expanded {
+                    SetFocus(GetDlgItem(self.hwnd, ACCESS_NAME as i32));
+                }
+            }
             ACCESS_INVITE | ACCESS_QR_COPY => self.access_invite(),
             ACCESS_QR => self.show_invite_code(),
             ACCESS_BACK => self.close_invite_code(),
-            ACCESS_STOP if confirm(self.hwnd, "关闭这台电脑当前的连接邀请？", "关闭邀请") =>
-                self.start_access(access::Command::Disable, AccessReply::Disabled, "正在关闭邀请…"),
+            ACCESS_STOP if confirm(self.hwnd, "关闭这台电脑当前的连接邀请？", "关闭邀请") => {
+                self.start_access(
+                    access::Command::Disable,
+                    AccessReply::Disabled,
+                    "正在关闭邀请…",
+                )
+            }
             ACCESS_ALLOW => self.access_pair(),
             ACCESS_APPROVE => self.access_approve(),
             SET_HOST_LANGUAGE => self.set_host_language(),
             CLOSE => self.close(),
             APPLY_APPEARANCE => {
                 let chosen = |id| SendMessageW(GetDlgItem(self.hwnd, id), CB_GETCURSEL, 0, 0);
-                let theme = match chosen(THEME as i32) { 1 => Theme::Day, 2 => Theme::Night, _ => Theme::System };
-                let layout = if chosen(LAYOUT as i32) == 1 { Layout::Presets } else { Layout::Grouped };
+                let theme = match chosen(THEME as i32) {
+                    1 => Theme::Day,
+                    2 => Theme::Night,
+                    _ => Theme::System,
+                };
+                let layout = if chosen(LAYOUT as i32) == 1 {
+                    Layout::Presets
+                } else {
+                    Layout::Grouped
+                };
                 let appearance = Appearance { theme, layout };
-                if let Err(error) = appearance.save() { self.status(&error); return; }
+                if let Err(error) = appearance.save() {
+                    self.status(&error);
+                    return;
+                }
                 self.appearance = appearance;
-                self.palette = Palette::new(appearance.dark());
+                let new_palette = Palette::new(appearance.dark());
+                let colors = new_palette.colors;
+                if let Ok(mut ch) = self.chrome.try_borrow_mut() {
+                    ch.palette = new_palette;
+                }
+                style::apply_caption(self.hwnd, colors, appearance.dark());
                 self.appearance_changed = true;
                 self.status("本机外观已保存。");
-                InvalidateRect(self.hwnd, null(), 1);
+                RedrawWindow(
+                    self.hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
             }
             UPDATE => self.update(),
             UPDATE_RESET => {
@@ -1200,9 +1695,20 @@ impl Dialog {
                 set_text(self.update_button, "检查更新");
                 self.update();
             }
-            PACKAGE_MANAGER => self.show_result(system::open(self.hwnd, "ms-settings:appsfeatures"), ""),
-            UNINSTALL_PACKAGE if confirm(self.hwnd, "打开 PiuLink Windows 整合版卸载程序？进行中的远控可能断开。", "卸载整合版") => {
-                let result = self.installation.as_ref().ok_or("此目录没有已注册的整合版。".to_owned())
+            PACKAGE_MANAGER => {
+                self.show_result(system::open(self.hwnd, "ms-settings:appsfeatures"), "")
+            }
+            UNINSTALL_PACKAGE
+                if confirm(
+                    self.hwnd,
+                    "打开 PiuLink Windows 整合版卸载程序？进行中的远控可能断开。",
+                    "卸载整合版",
+                ) =>
+            {
+                let result = self
+                    .installation
+                    .as_ref()
+                    .ok_or("此目录没有已注册的整合版。".to_owned())
                     .and_then(|installation| system::uninstall(self.hwnd, installation));
                 if result.is_ok() {
                     DestroyWindow(self.hwnd);
@@ -1218,24 +1724,53 @@ impl Dialog {
                 SendMessageW(self.log_view, EM_SETSEL, 0, 0);
                 self.status("已复制当前日志。");
             }
-            OPEN_LOGS => self.show_result(logs::directory().and_then(|path| {
-                logs::create_log_directory(&path)?;
-                system::open(self.hwnd, path.as_os_str())
-            }), ""),
-            CLEAR_LOG if confirm(self.hwnd, "永久删除这台电脑上的 PiuLink 客户端日志？", "清空客户端日志") => {
+            OPEN_LOGS => self.show_result(
+                logs::directory().and_then(|path| {
+                    logs::create_log_directory(&path)?;
+                    system::open(self.hwnd, path.as_os_str())
+                }),
+                "",
+            ),
+            CLEAR_LOG
+                if confirm(
+                    self.hwnd,
+                    "永久删除这台电脑上的 PiuLink 客户端日志？",
+                    "清空客户端日志",
+                ) =>
+            {
                 self.started("正在清空日志…", |_| {
                     logs::clear()?;
                     Ok(Work::Logs(String::new()))
                 });
             }
-            UPLOAD if confirm(self.hwnd, "提交诊断事件摘要和你填写的描述？本机完整日志不会作为附件发送。", "提交诊断") => {
+            UPLOAD
+                if confirm(
+                    self.hwnd,
+                    "提交诊断事件摘要和你填写的描述？本机完整日志不会作为附件发送。",
+                    "提交诊断",
+                ) =>
+            {
                 let description = get_text(self.report_text);
-                let version = self.installation.as_ref().and_then(|item| item.client_version.clone())
+                let version = self
+                    .installation
+                    .as_ref()
+                    .and_then(|item| item.client_version.clone())
                     .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
-                self.started("正在提交已确认的诊断摘要…", move |_| logs::upload(&version, &description).map(Work::Uploaded));
+                self.started("正在提交已确认的诊断摘要…", move |_| {
+                    logs::upload(&version, &description).map(Work::Uploaded)
+                });
             }
-            REPO => self.show_result(system::open(self.hwnd, "https://github.com/ATIpiu/PiuLink-Community"), ""),
-            SUPPORT => self.show_result(system::open(self.hwnd, "https://github.com/ATIpiu/PiuLink-Community/blob/main/apps/windows-client/README.md"), ""),
+            REPO => self.show_result(
+                system::open(self.hwnd, "https://github.com/ATIpiu/PiuLink-Community"),
+                "",
+            ),
+            SUPPORT => self.show_result(
+                system::open(
+                    self.hwnd,
+                    "https://github.com/ATIpiu/PiuLink-Community/blob/main/apps/windows-client/README.md",
+                ),
+                "",
+            ),
             _ => {}
         }
     }
@@ -1256,42 +1791,27 @@ impl Dialog {
     }
 
     unsafe fn access_invite(&mut self) {
-        if !confirm(
-            self.hwnd,
-            "收到邀请的人可以请求查看和操作桌面。请先核实收件人的身份。",
-            "分享连接邀请",
-        ) {
-            return;
-        }
-        if let Some(link) = &self.access_state.link {
-            let sequence = windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber();
-            let applied = crate::clipboard::exchange(self.hwnd, Some(sequence), Some(link))
-                .is_some_and(|snapshot| snapshot.applied);
+        if self.access_state.link.is_some() {
+            let applied = self.copy_current_invite_link();
             self.status(if applied {
-                "已复制邀请链接。"
+                "已复制邀请链接，发送给可信接收人即可远程连接。"
             } else {
                 "暂时无法写入剪贴板，请重试。"
             });
         } else if !self.access_state.enabled {
+            self.pending_copy_invite = true;
             self.start_access(
                 access::Command::Enable,
                 AccessReply::Enabled,
-                "正在开启邀请…",
+                "正在生成并复制本机连接码…",
             );
         }
     }
 
-    unsafe fn show_invite_code(&mut self) {
+    unsafe fn open_qr_page_now(&mut self) {
         let Some(link) = &self.access_state.link else {
             return;
         };
-        if !confirm(
-            self.hwnd,
-            "看到此二维码的人可以请求查看和操作桌面。请先核实其身份。",
-            "分享连接邀请",
-        ) {
-            return;
-        }
         match qrcode::QrCode::new(link.as_bytes()) {
             Ok(code) => {
                 self.invite_code = Some(code);
@@ -1299,6 +1819,19 @@ impl Dialog {
                 self.show(Page::InviteCode);
             }
             Err(_) => self.status("无法生成邀请二维码，可以复制邀请链接。"),
+        }
+    }
+
+    unsafe fn show_invite_code(&mut self) {
+        if self.access_state.link.is_some() {
+            self.open_qr_page_now();
+        } else if !self.access_state.enabled {
+            self.pending_show_qr = true;
+            self.start_access(
+                access::Command::Enable,
+                AccessReply::Enabled,
+                "正在准备连接二维码…",
+            );
         }
     }
 
@@ -1355,20 +1888,341 @@ impl Dialog {
     }
 
     unsafe fn paint(&self) {
-        let mut paint = PAINTSTRUCT::default();
-        let context = BeginPaint(self.hwnd, &mut paint);
-        FillRect(context, &paint.rcPaint, self.palette.background_brush);
-        style::rounded(
-            context,
-            Bounds::new(28, 117, WIDTH - 56, 386).rect(self.fonts.dpi),
-            16 * self.fonts.dpi / 96,
-            self.palette.card,
-            Some(self.palette.border),
-        );
-        if let Some(code) = &self.invite_code {
-            draw_invite_code(context, self.fonts.dpi, code);
+        let ch = self.chrome.borrow();
+        let palette = &ch.palette;
+        let dpi = self.fonts.dpi;
+        let px = |v| v * dpi / 96;
+        let colors = palette.colors;
+        let focus_hwnd = GetFocus();
+
+        style::paint_buffered(self.hwnd, |context, paint| {
+            FillRect(context, &paint.rcPaint, palette.background_brush);
+            let card = |x, y, w, h, radius| {
+                style::rounded(
+                    context,
+                    Bounds::new(x, y, w, h).rect(dpi),
+                    px(radius),
+                    palette.card,
+                    Some(palette.border),
+                );
+            };
+            if self.has_sidebar() {
+                FillRect(
+                    context,
+                    &Bounds::new(0, 0, RAIL_WIDTH, HEIGHT).rect(dpi),
+                    palette.rail_brush,
+                );
+                style::stroke(
+                    context,
+                    (px(RAIL_WIDTH) - 1, 0),
+                    (px(RAIL_WIDTH) - 1, px(HEIGHT)),
+                    1,
+                    colors.border,
+                );
+                // Sliding rail pill across the gap between sidebar tabs
+                let pill_y = self.rail_pill_y.pos;
+                let pill_rect = RECT {
+                    left: px(14),
+                    top: (pill_y * dpi as f32 / 96.0).round() as i32,
+                    right: px(RAIL_WIDTH - 14),
+                    bottom: ((pill_y + 36.0) * dpi as f32 / 96.0).round() as i32,
+                };
+                style::rounded(
+                    context,
+                    pill_rect,
+                    px(36),
+                    colors.selected,
+                    Some(colors.border),
+                );
+
+                style::rounded(
+                    context,
+                    Bounds::new(18, 20, 30, 30).rect(dpi),
+                    px(9),
+                    colors.accent,
+                    None,
+                );
+                style::monitor(
+                    context,
+                    Bounds::new(24, 27, 18, 12),
+                    dpi,
+                    colors.accent,
+                    colors.on_accent,
+                );
+                style::label(
+                    context,
+                    Bounds::new(56, 20, RAIL_WIDTH - 68, 30).rect(dpi),
+                    "PiuLink 设置",
+                    self.fonts.emphasis,
+                    colors.rail_text,
+                    DT_LEFT,
+                );
+                match self.page {
+                    Page::Appearance => {
+                        card(220, 74, 504, 182, 16);
+                        style::stroke(
+                            context,
+                            (px(240), px(155)),
+                            (px(704), px(155)),
+                            1,
+                            style::hairline_color(colors),
+                        );
+                        card(220, 268, 504, 116, 16);
+                    }
+                    Page::Access => {
+                        card(220, 74, 504, 194, 18);
+                        let badge_fill = if self.access_state.ready {
+                            colors.online_pill
+                        } else {
+                            colors.rail_light
+                        };
+                        let badge_ink = if self.access_state.ready {
+                            colors.online
+                        } else {
+                            colors.muted
+                        };
+                        style::rounded(
+                            context,
+                            Bounds::new(240, 92, 36, 36).rect(dpi),
+                            px(11),
+                            badge_fill,
+                            Some(if self.access_state.ready {
+                                colors.online
+                            } else {
+                                colors.border
+                            }),
+                        );
+                        style::dot(context, px(258), px(110), px(5).max(3), badge_ink);
+                        if self.manual_pin_expanded {
+                            card(220, 320, 504, 146, 16);
+                        }
+                    }
+                    Page::AuthorizedDevices => {
+                        card(220, 74, 504, 420, 16);
+                    }
+                    Page::Update => {
+                        card(220, 74, 504, 178, 16);
+                        card(220, 268, 504, 134, 16);
+                    }
+                    Page::Diagnostics => {
+                        card(220, 74, 504, 276, 16);
+                        card(220, 364, 504, 130, 16);
+                    }
+                    Page::Guide => {
+                        card(220, 74, 504, 226, 16);
+                        card(220, 316, 504, 108, 16);
+                    }
+                    _ => {}
+                }
+            } else if self.page == Page::InviteCode {
+                card(186, 62, 380, 452, 22);
+                style::rounded(
+                    context,
+                    Bounds::new(221, 131, 310, 310).rect(dpi),
+                    px(16),
+                    style::WHITE,
+                    Some(colors.border),
+                );
+                if let Some(code) = &self.invite_code {
+                    draw_invite_code(context, dpi, code);
+                }
+            } else {
+                card(28, 102, WIDTH - 56, 400, 16);
+            }
+
+            // Frosted capsules & recessed containers for visible EDIT / LISTBOX controls
+            for ctrl in &self.controls {
+                let Some((cap, is_edit)) = ctrl.capsule else {
+                    continue;
+                };
+                if ctrl.manual_pin && !(self.page == Page::Access && self.manual_pin_expanded) {
+                    continue;
+                }
+                if ctrl.page.is_some() && ctrl.page != Some(self.page) {
+                    continue;
+                }
+                style::input_capsule(
+                    context,
+                    cap.rect(dpi),
+                    dpi,
+                    colors,
+                    is_edit && focus_hwnd == ctrl.hwnd,
+                );
+            }
+        });
+    }
+
+    unsafe fn draw_button(&self, item: &DRAWITEMSTRUCT) -> bool {
+        if item.CtlType != ODT_BUTTON {
+            return false;
         }
-        EndPaint(self.hwnd, &paint);
+        let ch = self.chrome.borrow();
+        let palette = &ch.palette;
+        let id = item.CtlID as u16;
+        let dpi = self.fonts.dpi;
+        let px = |v| v * dpi / 96;
+        let colors = palette.colors;
+        let sidebar = self.has_sidebar();
+        let is_tab = matches!(
+            id,
+            APPEARANCE_TAB | ACCESS_TAB | UPDATE_TAB | DIAGNOSTIC_TAB | GUIDE_TAB
+        );
+        let active_tab = (id == APPEARANCE_TAB && self.page == Page::Appearance)
+            || (id == ACCESS_TAB && matches!(self.page, Page::Access | Page::AuthorizedDevices))
+            || (id == UPDATE_TAB && self.page == Page::Update)
+            || (id == DIAGNOSTIC_TAB && self.page == Page::Diagnostics)
+            || (id == GUIDE_TAB && self.page == Page::Guide);
+        let in_rail = is_tab || (id == CLOSE && sidebar);
+        let on_canvas = !in_rail
+            && matches!(
+                id,
+                CLOSE
+                    | ACCESS_REFRESH
+                    | ACCESS_PIN_TOGGLE
+                    | authorized_devices::OPEN
+                    | authorized_devices::BACK
+                    | authorized_devices::REFRESH
+                    | ACCESS_BACK
+                    | routes::REFRESH
+                    | ssh::DISCONNECT
+                    | ssh::FILES_DISCONNECT
+            );
+        let (hover, press) = style::controls::button_motion(item.hwndItem);
+        let pressed = (item.itemState & ODS_SELECTED != 0) || press > 0.4;
+        let disabled = item.itemState & ODS_DISABLED != 0;
+        let primary = matches!(
+            id,
+            APPLY_APPEARANCE
+                | UPDATE
+                | UPLOAD
+                | ACCESS_INVITE
+                | ACCESS_QR_COPY
+                | ACCESS_ALLOW
+                | ACCESS_APPROVE
+                | authorized_devices::TRUST
+                | routes::ADD
+                | routes::ACTIVATE
+                | ssh::SAVE
+                | ssh::CONNECT_TERMINAL
+        );
+        let destructive = matches!(
+            id,
+            ACCESS_STOP
+                | UNINSTALL_PACKAGE
+                | CLEAR_LOG
+                | authorized_devices::REMOVE
+                | routes::REMOVE
+                | ssh::DISCONNECT
+                | ssh::FILES_DISCONNECT
+                | ssh::CANCEL_SETUP
+        );
+        let label = get_text(item.hwndItem);
+        let bg_brush = if in_rail {
+            palette.rail_brush
+        } else if on_canvas {
+            palette.background_brush
+        } else {
+            palette.card_brush
+        };
+
+        if is_tab {
+            let tab_idx = match id {
+                APPEARANCE_TAB => 0,
+                ACCESS_TAB => 1,
+                UPDATE_TAB => 2,
+                DIAGNOSTIC_TAB => 3,
+                _ => 4,
+            };
+            let btn_top_logical = (72 + tab_idx * 43) as f32;
+            let pill_offset = ((self.rail_pill_y.pos - btn_top_logical) * dpi as f32 / 96.0).round() as i32;
+            let overlap = (1.0 - (self.rail_pill_y.pos - btn_top_logical).abs() / 36.0).clamp(0.0, 1.0);
+            let ink = style::lerp_color(
+                if hover > 0.1 { colors.rail_text } else { colors.rail_muted },
+                colors.on_selected,
+                overlap,
+            );
+            let font = if active_tab {
+                self.fonts.emphasis
+            } else {
+                self.fonts.body
+            };
+            style::draw_item_buffered(item, |dc, rc| {
+                FillRect(dc, &rc, palette.rail_brush);
+                if hover > 0.02 && overlap < 0.2 {
+                    let h_fill = style::lerp_color(colors.rail, colors.rail_light, hover * 0.65);
+                    style::rounded(dc, rc, rc.bottom - rc.top, h_fill, None);
+                }
+                let local_pill = RECT {
+                    left: rc.left,
+                    top: rc.top + pill_offset,
+                    right: rc.right,
+                    bottom: rc.bottom + pill_offset,
+                };
+                if local_pill.bottom > rc.top && local_pill.top < rc.bottom {
+                    style::rounded(
+                        dc,
+                        local_pill,
+                        rc.bottom - rc.top,
+                        colors.selected,
+                        Some(colors.border),
+                    );
+                }
+                let mut text_rc = rc;
+                text_rc.left += px(15);
+                style::label(dc, text_rc, &label, font, ink, DT_LEFT);
+            });
+            return true;
+        }
+
+        let (base_fill, ink, border) = if id == CLOSE && sidebar {
+            (colors.rail_light, colors.rail_text, Some(colors.border))
+        } else if disabled {
+            (colors.rail_light, colors.muted, Some(colors.border))
+        } else if pressed {
+            (colors.selected, colors.on_selected, Some(colors.border))
+        } else if primary {
+            (colors.accent, colors.on_accent, None)
+        } else if destructive {
+            (colors.danger_pill, colors.danger, Some(colors.border))
+        } else if id == ACCESS_PIN_TOGGLE {
+            (colors.card, colors.muted, Some(colors.border))
+        } else if on_canvas {
+            (colors.card, colors.ink, Some(colors.border))
+        } else {
+            (colors.rail_light, colors.ink, Some(colors.border))
+        };
+        let fill = if !disabled && !pressed && hover > 0.01 {
+            style::brighten(
+                base_fill,
+                if primary { -10 } else { 8 } * (hover * 100.0) as i32 / 100,
+            )
+        } else {
+            base_fill
+        };
+        let press_amt = if item.itemState & ODS_SELECTED != 0 {
+            press.max(1.0)
+        } else {
+            press
+        };
+        let font = if primary {
+            self.fonts.emphasis
+        } else {
+            self.fonts.body
+        };
+
+        style::draw_item_buffered(item, |dc, rc| {
+            FillRect(dc, &rc, bg_brush);
+            let squished = style::controls::squish_rect(rc, press_amt, dpi);
+            let radius = (squished.bottom - squished.top).max(2);
+            style::rounded(dc, squished, radius, fill, border);
+            style::label(dc, squished, &label, font, ink, DT_CENTER);
+            if item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0 {
+                let mut focus = squished;
+                InflateRect(&mut focus, -4, -4);
+                DrawFocusRect(dc, &focus);
+            }
+        });
+        true
     }
 }
 
@@ -1386,103 +2240,111 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Dialog>;
-    if let Some(dialog) = state
-        .as_ref()
-        .and_then(|dialog| dialog.try_borrow_mut().ok())
-    {
-        let mut dialog = dialog;
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState;
+    if let Some(state) = state.as_ref() {
         match message {
             WM_ERASEBKGND => return 1,
-            WM_PAINT => {
-                dialog.paint();
-                return 0;
+            WM_NCACTIVATE => {
+                if let Ok(ch) = state.chrome.try_borrow() {
+                    style::apply_caption_border(hwnd, ch.palette.colors, wparam != 0);
+                }
             }
-            WM_COMMAND if lparam != 0 && (wparam >> 16) as u32 == BN_CLICKED => {
-                dialog.command(wparam as u16);
-                return 0;
-            }
-            WM_COMMAND
-                if wparam as u16 == routes::LIST && (wparam >> 16) as u32 == LBN_SELCHANGE =>
-            {
-                dialog.route_selection_changed();
-                return 0;
-            }
-            WM_COMMAND
-                if wparam as u16 == authorized_devices::LIST
-                    && (wparam >> 16) as u32 == LBN_SELCHANGE =>
-            {
-                dialog.authorized_controls();
-                return 0;
-            }
-            WM_CLOSE => {
-                dialog.close();
-                return 0;
-            }
-            WORKER_COMPLETE => {
-                dialog.done();
-                return 0;
-            }
-            WM_TIMER
-                if wparam == ACCESS_TIMER
-                    && matches!(dialog.page, Page::Access | Page::InviteCode) =>
-            {
-                dialog.refresh_access(true);
-                return 0;
-            }
-            WM_TIMER if wparam == ssh::TIMER && dialog.ssh.is_some() => {
-                dialog.poll_ssh();
-                return 0;
-            }
-            WM_COMMAND
-                if wparam as u16 == ssh::FILE_LIST && (wparam >> 16) as u32 == LBN_SELCHANGE =>
-            {
-                dialog.ssh_buttons();
-                return 0;
-            }
-            WM_COMMAND
-                if wparam as u16 == ssh::FILE_LIST && (wparam >> 16) as u32 == LBN_DBLCLK =>
-            {
-                dialog.open_ssh_selection();
-                return 0;
-            }
-            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-                let child = lparam as HWND;
-                let is_card = child != dialog.heading && child != dialog.status;
-                let dc = wparam as HDC;
-                SetTextColor(dc, dialog.palette.text);
-                SetBkColor(
-                    dc,
-                    if is_card {
-                        dialog.palette.card
-                    } else {
-                        dialog.palette.background
-                    },
-                );
-                return if is_card {
-                    dialog.palette.card_brush
-                } else {
-                    dialog.palette.background_brush
-                } as isize;
-            }
-            WM_DPICHANGED => {
-                let rect = &*(lparam as *const RECT);
-                SetWindowPos(
-                    hwnd,
-                    null_mut(),
-                    rect.left,
-                    rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                let current_fonts = Fonts::new((wparam as u16).max(96) as i32);
-                let old = std::mem::replace(&mut dialog.fonts, current_fonts);
-                dialog.layout();
-                drop(old);
-                return 0;
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
+                if let Ok(ch) = state.chrome.try_borrow() {
+                    return ch.control_color(message, wparam as HDC, lparam as HWND) as isize;
+                }
             }
             _ => {}
+        }
+        if let Ok(mut dialog) = state.dialog.try_borrow_mut() {
+            match message {
+                WM_PAINT => {
+                    dialog.paint();
+                    return 0;
+                }
+                WM_DRAWITEM => {
+                    if dialog.draw_button(&*(lparam as *const DRAWITEMSTRUCT)) {
+                        return 1;
+                    }
+                }
+                WM_COMMAND if lparam != 0 && (wparam >> 16) as u32 == BN_CLICKED => {
+                    dialog.command(wparam as u16);
+                    return 0;
+                }
+                WM_COMMAND
+                    if matches!(wparam as u16, THEME | LAYOUT | HOST_LANGUAGE)
+                        && (wparam >> 16) as u32 == CBN_SELCHANGE =>
+                {
+                    return 0;
+                }
+                WM_COMMAND
+                    if wparam as u16 == routes::LIST && (wparam >> 16) as u32 == LBN_SELCHANGE =>
+                {
+                    dialog.route_selection_changed();
+                    return 0;
+                }
+                WM_COMMAND
+                    if wparam as u16 == authorized_devices::LIST
+                        && (wparam >> 16) as u32 == LBN_SELCHANGE =>
+                {
+                    dialog.authorized_controls();
+                    return 0;
+                }
+                WM_CLOSE => {
+                    dialog.close();
+                    return 0;
+                }
+                WORKER_COMPLETE => {
+                    dialog.done();
+                    return 0;
+                }
+                WM_TIMER if wparam == RAIL_ANIM_TIMER => {
+                    dialog.tick_rail_spring();
+                    return 0;
+                }
+                WM_TIMER
+                    if wparam == ACCESS_TIMER
+                        && matches!(dialog.page, Page::Access | Page::InviteCode) =>
+                {
+                    dialog.refresh_access(true);
+                    return 0;
+                }
+                WM_TIMER if wparam == ssh::TIMER && dialog.ssh.is_some() => {
+                    dialog.poll_ssh();
+                    return 0;
+                }
+                WM_COMMAND
+                    if wparam as u16 == ssh::FILE_LIST
+                        && (wparam >> 16) as u32 == LBN_SELCHANGE =>
+                {
+                    dialog.ssh_buttons();
+                    return 0;
+                }
+                WM_COMMAND
+                    if wparam as u16 == ssh::FILE_LIST && (wparam >> 16) as u32 == LBN_DBLCLK =>
+                {
+                    dialog.open_ssh_selection();
+                    return 0;
+                }
+                WM_DPICHANGED => {
+                    let rect = &*(lparam as *const RECT);
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    let current_fonts = Fonts::new((wparam as u16).max(96) as i32);
+                    let old = std::mem::replace(&mut dialog.fonts, current_fonts);
+                    dialog.layout();
+                    drop(old);
+                    return 0;
+                }
+                _ => {}
+            }
         }
     }
     DefWindowProcW(hwnd, message, wparam, lparam)
@@ -1547,12 +2409,7 @@ unsafe fn get_text(child: HWND) -> String {
 }
 
 unsafe fn confirm(owner: HWND, message: &str, title: &str) -> bool {
-    MessageBoxW(
-        owner,
-        wide(message).as_ptr(),
-        wide(title).as_ptr(),
-        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-    ) == IDYES
+    crate::auth_dialog::confirm_connection(owner, title, message, "确定")
 }
 
 #[cfg(test)]
@@ -1589,6 +2446,94 @@ mod tests {
             SelectObject(context, previous);
             DeleteObject(bitmap);
             DeleteDC(context);
+        }
+    }
+
+    #[test]
+    fn ctlcolorstatic_never_falls_back_to_white_while_dialog_is_mutably_borrowed() {
+        unsafe {
+            let class_name = wide("PiuLinkCtlColorBorrowTest");
+            let instance = GetModuleHandleW(null());
+            let _ = RegisterClassW(&WNDCLASSW {
+                hInstance: instance,
+                lpszClassName: class_name.as_ptr(),
+                lpfnWndProc: Some(window_proc),
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                wide("Borrow test").as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                752,
+                580,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!hwnd.is_null());
+
+            let dialog = Dialog::new(
+                hwnd,
+                null_mut(),
+                Path::new("BorrowFixture.exe"),
+                96,
+                Page::Access,
+                Context::Settings,
+            );
+            let chrome = dialog.chrome.clone();
+            if let Ok(mut ch) = chrome.try_borrow_mut() {
+                ch.palette = Palette::new(true);
+            }
+            let state = Box::new(WindowState {
+                dialog: RefCell::new(dialog),
+                chrome,
+            });
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                (&*state as *const WindowState) as isize,
+            );
+
+            // Hold a mutable borrow of `dialog` (simulating `done()` / `command()`)
+            let _active_borrow = state.dialog.borrow_mut();
+            let info_label = GetDlgItem(hwnd, ACCESS_INFO as i32);
+            assert!(!info_label.is_null());
+
+            let dc = CreateCompatibleDC(null_mut());
+            let brush = SendMessageW(
+                hwnd,
+                WM_CTLCOLORSTATIC,
+                dc as WPARAM,
+                info_label as LPARAM,
+            ) as HBRUSH;
+            assert!(!brush.is_null());
+            let mut lb = LOGBRUSH::default();
+            assert!(
+                GetObjectW(
+                    brush as _,
+                    std::mem::size_of::<LOGBRUSH>() as i32,
+                    (&mut lb as *mut LOGBRUSH).cast(),
+                ) > 0
+            );
+            assert_eq!(lb.lbColor, style::Colors::palette(true).card);
+            assert_ne!(lb.lbColor, 0x00ff_ffff);
+
+            // Manual PIN fields remain queryable via GetDlgItem while collapsed by default
+            assert!(!GetDlgItem(hwnd, ACCESS_NAME as i32).is_null());
+            assert_eq!(
+                GetWindowLongW(GetDlgItem(hwnd, ACCESS_NAME as i32), GWL_STYLE) as u32
+                    & WS_VISIBLE,
+                0
+            );
+
+            drop(_active_borrow);
+            DeleteDC(dc);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd);
         }
     }
 }

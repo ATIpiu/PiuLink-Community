@@ -39,7 +39,11 @@ public final class TouchDialog extends AlertDialog.Builder {
 
     @Override public AlertDialog create() {
         Context context = getContext();
-        if (!UiHelper.isTouchscreenClient(context)) return super.create();
+        if (!UiHelper.isTouchscreenClient(context)) {
+            AlertDialog tvDialog = super.create();
+            FluidMotion.attachDialog(tvDialog);
+            return tvDialog;
+        }
         ImageButton close = closeButton(context);
         super.setCustomTitle(header(context, title, customTitle, close));
         AlertDialog dialog = super.create();
@@ -81,6 +85,7 @@ public final class TouchDialog extends AlertDialog.Builder {
     }
 
     public static void fitOnShow(AlertDialog dialog) {
+        FluidMotion.attachDialog(dialog);
         Window window = dialog.getWindow();
         if (window == null) return;
         // Vendor AlertControllers can replace the window size when installing their panel.
@@ -89,7 +94,7 @@ public final class TouchDialog extends AlertDialog.Builder {
         Runnable resize = () -> {
             if (!dialog.isShowing()) return;
             int horizontal = window.getAttributes().gravity & Gravity.HORIZONTAL_GRAVITY_MASK;
-            if (horizontal != Gravity.RIGHT && horizontal != Gravity.LEFT) fit(dialog, 396);
+            if (horizontal != Gravity.RIGHT && horizontal != Gravity.LEFT) fit(dialog, 412);
         };
         decor.post(resize);
         decor.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
@@ -127,10 +132,11 @@ public final class TouchDialog extends AlertDialog.Builder {
         if (available <= 0) available = Math.round(context.getResources().getDisplayMetrics().widthPixels
                 / context.getResources().getDisplayMetrics().density);
         window.setBackgroundDrawableResource(R.drawable.bg_detail_sheet);
-        window.setElevation(dp(context, 16));
+        window.setElevation(dp(context, 18));
         window.setLayout(dp(context, Math.max(1, Math.min(maxWidthDp, available - 32))),
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        window.setDimAmount(0.46f);
+        window.setDimAmount(0.48f);
+        FluidMotion.applyWindowBlur(context, window);
     }
 
     public static ImageButton closeButton(Context context) {
@@ -141,6 +147,7 @@ public final class TouchDialog extends AlertDialog.Builder {
         button.setBackgroundResource(R.drawable.bg_dialog_choice);
         int pad = dp(context, 11);
         button.setPadding(pad, pad, pad, pad);
+        FluidMotion.installPressSpring(button);
         return button;
     }
 

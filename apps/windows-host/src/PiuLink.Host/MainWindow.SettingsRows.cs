@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Data;
 using Button = System.Windows.Controls.Button;
 using CheckBox = System.Windows.Controls.CheckBox;
 using Control = System.Windows.Controls.Control;
@@ -56,12 +57,12 @@ public partial class MainWindow
         Inline(value);
         value.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
         value.VerticalAlignment = VerticalAlignment.Center;
-        if (value is TextBox or System.Windows.Controls.ComboBox) {
+        if (value is TextBox or System.Windows.Controls.Primitives.Selector) {
             value.HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch;
             value.Width = double.NaN;
             value.MinHeight = 28;
         }
-        if (value is TextBox or System.Windows.Controls.ComboBox) AutomationProperties.SetName(value, title);
+        if (value is TextBox or System.Windows.Controls.Primitives.Selector) AutomationProperties.SetName(value, title);
         Grid.SetColumn(value, 1);
         grid.Children.Add(value);
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -82,6 +83,7 @@ public partial class MainWindow
     private static FrameworkElement ToggleRow(CheckBox check)
     {
         string label = check.Content?.ToString() ?? "";
+        check.ClearValue(StyleProperty);
         check.ContentTemplate = new DataTemplate();
         var row = (Grid)Row(label, check);
         var left = (StackPanel)row.Children[0];
@@ -228,7 +230,10 @@ public partial class MainWindow
     private void BuildSections()
     {
         _sections["Startup"] = Inline(StartupOptions);
-        _sections["Language"] = Inline(LanguageSelector);
+        var languageList = Inline(LanguageSelector);
+        BindingOperations.ClearBinding(languageList, VisibilityProperty);
+        languageList.Visibility = Visibility.Visible;
+        _sections["Language"] = languageList;
         var deviceAccess = DeviceAccessRequested();
         var connectionActions = Row("邀请设置与历史", Buttons(InviteSettingsButton, StopInviteButton));
         var connectionOptions = Disclosure(HostSymbol.Configuration, deviceAccess

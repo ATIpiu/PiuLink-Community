@@ -180,6 +180,10 @@ public final class ConnectionAssistantDialog {
             }
         });
 
+        for (View btn : new View[]{primaryButton, retryButton, privateNetworkButton, networkTestButton, closeButton}) {
+            if (btn != null) com.limelight.utils.FluidMotion.installPressSpring(btn);
+        }
+
         dialog.setOnShowListener(new DialogInterface.OnShowListener() {
             @Override
             public void onShow(DialogInterface dialogInterface) {

@@ -1,23 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
-<selector xmlns:android="http://schemas.android.com/apk/res/android">
-    <item android:state_pressed="true">
-        <shape android:shape="rectangle">
-            <solid android:color="#FFE3BA" />
-            <corners android:radius="12dp" />
-            <stroke android:width="1dp" android:color="#FFEDCE" />
-        </shape>
-    </item>
-    <item android:state_focused="true">
-        <shape android:shape="rectangle">
-            <solid android:color="#FFE3BA" />
-            <corners android:radius="12dp" />
-            <stroke android:width="1dp" android:color="#FFEDCE" />
-        </shape>
-    </item>
+<ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#2E141517">
     <item>
-        <shape android:shape="rectangle">
-            <solid android:color="#F3CD99" />
-            <corners android:radius="12dp" />
-        </shape>
+        <selector>
+            <item android:state_pressed="true">
+                <shape android:shape="rectangle">
+                    <solid android:color="@color/piulink_blue_pressed" />
+                    <corners android:radius="999dp" />
+                </shape>
+            </item>
+            <item android:state_focused="true">
+                <shape android:shape="rectangle">
+                    <solid android:color="@color/piulink_blue_pressed" />
+                    <corners android:radius="999dp" />
+                    <stroke android:width="2dp" android:color="@color/piulink_purple" />
+                </shape>
+            </item>
+            <item>
+                <shape android:shape="rectangle">
+                    <solid android:color="@color/piulink_blue" />
+                    <corners android:radius="999dp" />
+                </shape>
+            </item>
+        </selector>
     </item>
-</selector>
+</ripple>

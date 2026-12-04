@@ -566,6 +566,18 @@ public class AddComputerManually extends ThemedActivity {
             }
         });
 
+        for (int btnId : new int[]{
+                R.id.addPcButton, R.id.requestOwner, R.id.punchButton, R.id.scanInvite,
+                R.id.historyButton, R.id.addPcPrivateNetworkButton, R.id.addPcBackButton, R.id.togglePassword
+        }) {
+            View btn = findViewById(btnId);
+            if (btn != null) com.limelight.utils.FluidMotion.installPressSpring(btn);
+        }
+        View form = findViewById(R.id.connectionForm);
+        if (form instanceof android.view.ViewGroup) {
+            form.post(() -> com.limelight.utils.FluidMotion.staggerChildren((android.view.ViewGroup) form, 0));
+        }
+
         // Bind to the ComputerManager service
         serviceBound = bindService(new Intent(AddComputerManually.this,
                     ComputerManagerService.class), serviceConnection, Service.BIND_AUTO_CREATE);

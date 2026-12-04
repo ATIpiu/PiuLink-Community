@@ -24,6 +24,7 @@ mod recovery;
 mod rtsp;
 #[path = "../../wire/rtsp_record.rs"]
 mod rtsp_record;
+#[allow(dead_code)]
 #[path = "../../portable/client_sdp_offer.rs"]
 mod sdp;
 #[path = "../../wire/video_cipher.rs"]

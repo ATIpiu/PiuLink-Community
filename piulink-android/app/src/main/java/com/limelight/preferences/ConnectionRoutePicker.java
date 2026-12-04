@@ -111,6 +111,7 @@ public final class ConnectionRoutePicker {
         main.setGravity(Gravity.CENTER_VERTICAL);
         main.setFocusable(true);
         main.setOnClickListener(v -> { dialog.dismiss(); connect.accept(host, route); });
+        com.limelight.utils.FluidMotion.installPressSpring(row, 0.975f);
         TextView label = text(title, 16, R.color.home_ink);
         label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         main.addView(label);
@@ -120,10 +121,12 @@ public final class ConnectionRoutePicker {
             main.addView(text(activity.getString(R.string.route_last_used, time), 12, R.color.home_muted));
         }
         row.addView(main, new LinearLayout.LayoutParams(0,-2,1));
-        TextView more = text("⋮", 24, R.color.home_ink);
+        TextView more = text("⋯", 20, R.color.home_muted);
         more.setGravity(Gravity.CENTER);
+        more.setBackgroundResource(R.drawable.bg_dialog_choice);
         more.setContentDescription(activity.getString(R.string.route_manage_named, title));
         more.setFocusable(true);
+        com.limelight.utils.FluidMotion.installPressSpring(more);
         more.setOnClickListener(v -> menu(v, host, route, title));
         row.addView(more, new LinearLayout.LayoutParams(dp(48), dp(48)));
     }
@@ -139,16 +142,22 @@ public final class ConnectionRoutePicker {
     }
 
     private void menu(View anchor, ConnectionHistory host, ConnectionHistory.Route route, String title) {
-        PopupMenu menu = new PopupMenu(activity, anchor);
-        menu.getMenu().add(R.string.route_rename).setOnMenuItemClickListener(item -> {
+        final int RENAME_ID = 1;
+        final int REMOVE_ID = 2;
+        android.view.Menu actions = new PopupMenu(activity, anchor).getMenu();
+        actions.add(0, RENAME_ID, 0, R.string.route_rename).setOnMenuItemClickListener(item -> {
             EditText input = new EditText(activity);
             input.setSingleLine(true);
             input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(64)});
             input.setText(route.label);
             input.setSelectAllOnFocus(true);
             input.setHint(title);
+            input.setBackgroundResource(R.drawable.bg_text_field);
+            input.setTextColor(activity.getColor(R.color.piulink_text_primary));
+            input.setHintTextColor(activity.getColor(R.color.piulink_text_secondary));
+            input.setPadding(dp(16), dp(14), dp(16), dp(14));
             LinearLayout area = new LinearLayout(activity);
-            area.setPadding(dp(20), dp(6), dp(20), 0);
+            area.setPadding(dp(20), dp(8), dp(20), dp(4));
             area.addView(input, new LinearLayout.LayoutParams(-1,-2));
             new TouchDialog(activity).setTitle(R.string.route_rename).setView(area)
                     .setNegativeButton(android.R.string.cancel,null).setPositiveButton(android.R.string.ok,(d,w)->{
@@ -157,7 +166,7 @@ public final class ConnectionRoutePicker {
                     }).show();
             return true;
         });
-        menu.getMenu().add(R.string.route_remove).setOnMenuItemClickListener(item -> {
+        actions.add(0, REMOVE_ID, 1, R.string.route_remove).setOnMenuItemClickListener(item -> {
             com.limelight.utils.ReminderPreferences.confirm(activity, R.string.route_remove, null,
                     activity.getString(R.string.route_remove_prompt, title), R.string.route_remove, android.R.string.cancel, () -> {
                         manager.removeRoute(host.uuid,route.value);
@@ -165,6 +174,8 @@ public final class ConnectionRoutePicker {
                     }, null);
             return true;
         });
-        menu.show();
+        com.limelight.utils.TouchActions.show(activity, title, actions,
+                id -> id == REMOVE_ID ? android.R.drawable.ic_menu_delete : android.R.drawable.ic_menu_edit,
+                REMOVE_ID, null, RENAME_ID);
     }
 }

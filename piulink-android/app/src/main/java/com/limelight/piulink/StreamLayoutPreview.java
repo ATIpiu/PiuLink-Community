@@ -50,7 +50,7 @@ final class StreamLayoutPreview extends LinearLayout {
             diagram.setOnClickListener(v -> {
                 StreamLayoutPreview full = new StreamLayoutPreview(ctx, prefs, keyboard.isChecked(), true);
                 full.propose(editing, proposed);
-                new android.app.AlertDialog.Builder(ctx).setTitle(R.string.preview_expand).setView(full)
+                new com.limelight.utils.TouchDialog(ctx).setTitle(R.string.preview_expand).setView(full)
                         .setPositiveButton(android.R.string.ok, null).show();
             });
         }
@@ -104,8 +104,8 @@ final class StreamLayoutPreview extends LinearLayout {
             c.drawRoundRect(rect, 3, 3, paint);
         }
         private void key(Canvas c, String label, float x, float y, float w, float h, float font) {
-            box(c,x,y,w,h,0xff44576a);
-            paint.setColor(0xfff4f8fb);
+            box(c,x,y,w,h,0xff34363C);
+            paint.setColor(0xffF4F4F6);
             paint.setTextSize(font);
             paint.setTextAlign(Paint.Align.CENTER);
             paint.setTextScaleX(Math.min(1f, Math.max(1,w-2)/Math.max(1,paint.measureText(label))));
@@ -119,9 +119,9 @@ final class StreamLayoutPreview extends LinearLayout {
             c.translate((getWidth()-w*scale)/2,(getHeight()-h*scale)/2);
             c.scale(scale,scale);
             c.clipRect(0,0,w,h);
-            box(c,0,0,w,h,0xff1d3038);
-            box(c,w*.24f,h*.18f,w*.52f,h*.52f,0xff52766f);
-            box(c,w*.24f,h*.18f,w*.52f,h*.045f,0xff82a39b);
+            box(c,0,0,w,h,0xff101113);
+            box(c,w*.24f,h*.18f,w*.52f,h*.52f,0xff23252A);
+            box(c,w*.24f,h*.18f,w*.52f,h*.045f,0xff383B43);
             int leftH=value(LEFT_HEIGHT), rightH=value(RIGHT_HEIGHT), rightW=value(RIGHT_WIDTH);
             key(c,"›",value(LEFT_INSET),(h-leftH)*value(LEFT_Y)/100,value(LEFT_WIDTH),leftH,22);
             float rightY = (h - rightH) * value(RIGHT_Y) / 100;
@@ -129,7 +129,7 @@ final class StreamLayoutPreview extends LinearLayout {
             float cursor=value(CURSOR_SIZE)*0.19f;
             Path tip=new Path();
             tip.moveTo(w*.56f,h*.38f); tip.rLineTo(0,cursor); tip.rLineTo(cursor*.65f,-cursor*.35f); tip.close();
-            paint.setColor(0xfff4f8fb); c.drawPath(tip,paint);
+            paint.setColor(0xffF2F2F5); c.drawPath(tip,paint);
             if (keyboard.isChecked()) {
                 float width=w*value(KB_WIDTH)/100, y=h-keyHeight()+2;
                 for(int r=6-keyRows();r<6;r++) {

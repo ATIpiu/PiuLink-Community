@@ -47,6 +47,10 @@ impl Target {
         ))
     }
 
+    pub fn is_installed(&self) -> bool {
+        self.0.is_file()
+    }
+
     pub fn request(&self, command: Command, stop: &AtomicBool) -> Result<State, String> {
         if !self.0.is_file() {
             return Err("这台电脑没有安装 PiuLink 本机接收组件。".into());

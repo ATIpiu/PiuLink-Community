@@ -17,14 +17,14 @@ use windows_sys::Win32::{
 use zeroize::Zeroizing;
 
 pub(super) const LIST: u16 = 560;
-const REFRESH: u16 = 561;
+pub(super) const REFRESH: u16 = 561;
 const SELECTED_LABEL: u16 = 562;
 const RENAME: u16 = 563;
-const REMOVE: u16 = 564;
-const ACTIVATE: u16 = 565;
+pub(super) const REMOVE: u16 = 564;
+pub(super) const ACTIVATE: u16 = 565;
 const ADDRESS: u16 = 566;
 const NEW_LABEL: u16 = 567;
-const ADD: u16 = 568;
+pub(super) const ADD: u16 = 568;
 const ROUTE_DETAIL: u16 = 569;
 const MODE: u16 = 570;
 const MODE_DETAIL: u16 = 571;
@@ -90,14 +90,10 @@ impl Dialog {
             Typography::Body,
         );
         self.button("固定当前线路", MODE, frame(548, 105, 152, 29), page);
-        self.add(
-            "LISTBOX",
-            "",
-            WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32,
+        self.boxed_list(
             LIST,
             frame(48, 137, 652, 137),
             page,
-            Typography::Body,
         );
         self.add(
             "STATIC",
@@ -109,29 +105,21 @@ impl Dialog {
             Typography::Body,
         );
         self.text("线路名称", frame(48, 317, 81, 23), page);
-        self.route_edit(SELECTED_LABEL, frame(131, 312, 218, 30), LABEL_LIMIT);
+        self.route_edit(SELECTED_LABEL, frame(131, 311, 218, 32), LABEL_LIMIT);
         self.button("重命名", RENAME, frame(359, 309, 101, 35), page);
         self.button("删除", REMOVE, frame(470, 309, 92, 35), page);
         self.button("固定此线路", ACTIVATE, frame(572, 309, 128, 35), page);
         self.text("添加备用线路", frame(48, 365, 195, 25), page);
         self.text("地址或邀请链接", frame(48, 404, 111, 23), page);
-        self.route_edit(ADDRESS, frame(165, 399, 535, 30), ADDRESS_LIMIT);
+        self.route_edit(ADDRESS, frame(165, 398, 535, 32), ADDRESS_LIMIT);
         self.text("线路名称（可选）", frame(48, 451, 119, 23), page);
-        self.route_edit(NEW_LABEL, frame(165, 446, 399, 30), LABEL_LIMIT);
+        self.route_edit(NEW_LABEL, frame(165, 445, 399, 32), LABEL_LIMIT);
         self.button("添加线路", ADD, frame(574, 443, 126, 35), page);
         self.route_buttons();
     }
 
     unsafe fn route_edit(&mut self, id: u16, bounds: Bounds, limit: usize) {
-        let handle = self.add(
-            "EDIT",
-            "",
-            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-            id,
-            bounds,
-            Some(Page::Routes),
-            Typography::Body,
-        );
+        let handle = self.edit_capsule(id, bounds, 0, Some(Page::Routes));
         SendMessageW(handle, EM_SETLIMITTEXT, limit, 0);
     }
 

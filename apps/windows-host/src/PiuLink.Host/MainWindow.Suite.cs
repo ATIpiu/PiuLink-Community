@@ -103,7 +103,8 @@ public partial class MainWindow : ILocalSettings
 
     private FrameworkElement PairedDevicesSection()
     {
-        var devices = new System.Windows.Controls.ComboBox { MinWidth = 160, DisplayMemberPath = "Name" };
+        var devices = new System.Windows.Controls.ListBox { MinWidth = 160, DisplayMemberPath = "Name" };
+        devices.SetResourceReference(StyleProperty, "SegmentedPillListBoxStyle");
         var remove = new Button { Content = "移除配对", Margin = new Thickness(8, 0, 0, 0), IsEnabled = false };
         var refresh = new Button { Content = "刷新", Margin = new Thickness(8, 0, 0, 0) };
 

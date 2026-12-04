@@ -118,6 +118,7 @@ public final class StreamLayoutSettings {
         item.setKey(key);
         item.setTitle(title);
         item.setDefaultValue(fallback);
+        item.setWidgetLayoutResource(R.layout.detail_checkbox_widget);
         group.addPreference(item);
     }
 

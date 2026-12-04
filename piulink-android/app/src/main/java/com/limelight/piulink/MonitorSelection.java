@@ -14,16 +14,17 @@ import android.view.ViewGroup;
 import android.view.Display;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
-import android.widget.Spinner;
 import android.widget.TextView;
 
 import com.limelight.R;
 import com.limelight.LimeLog;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.utils.FluidMotion;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -366,9 +367,9 @@ public final class MonitorSelection {
     private static android.graphics.drawable.GradientDrawable dialogListBackground(Activity activity) {
         float density = activity.getResources().getDisplayMetrics().density;
         android.graphics.drawable.GradientDrawable surface = new android.graphics.drawable.GradientDrawable();
-        surface.setColor(0xFF202225);
+        surface.setColor(activity.getColor(R.color.airbuddy_input_fill));
         surface.setCornerRadius(Math.round(16 * density));
-        surface.setStroke(Math.max(1, Math.round(density)), activity.getColor(R.color.piulink_divider));
+        surface.setStroke(Math.max(1, Math.round(density)), activity.getColor(R.color.airbuddy_glass_rim_subtle));
         return surface;
     }
 
@@ -384,7 +385,29 @@ public final class MonitorSelection {
         button.setMinHeight(Math.round(48 * density));
         button.setMinimumHeight(Math.round(48 * density));
         button.setStateListAnimator(null);
+        FluidMotion.installPressSpring(button);
         return button;
+    }
+
+    private static android.widget.CheckBox styleCreativeToggleTile(Activity activity, int textRes, boolean checked) {
+        float density = activity.getResources().getDisplayMetrics().density;
+        int hPad = Math.round(16 * density);
+        int vPad = Math.round(11 * density);
+        android.widget.CheckBox tile = new android.widget.CheckBox(activity);
+        tile.setText(textRes);
+        tile.setChecked(checked);
+        tile.setButtonDrawable(null);
+        tile.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_ios_capsule_switch, 0);
+        tile.setCompoundDrawablePadding(Math.round(12 * density));
+        tile.setBackgroundResource(R.drawable.bg_sheet_choice_pill);
+        tile.setTextColor(activity.getColor(R.color.piulink_text_primary));
+        tile.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f);
+        tile.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        tile.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
+        tile.setMinHeight(Math.round(48 * density));
+        tile.setPaddingRelative(hPad, vPad, Math.round(14 * density), vPad);
+        FluidMotion.installPressSpring(tile, 0.98f);
+        return tile;
     }
 
     private static void cancelReconnect(Activity activity) {
@@ -739,22 +762,14 @@ public final class MonitorSelection {
         if (selectedRow < 0) selectedRow = primaryPhysicalRow;
         if (selectedRow < 0) selectedRow = 0;
         final int[] choice = {selectedRow};
-        android.widget.CheckBox gather = new android.widget.CheckBox(activity);
-        gather.setText(R.string.monitor_gather_physical);
-        gather.setChecked(gathersWindows(activity, hostId));
-        gather.setTextColor(activity.getColor(R.color.piulink_text_primary));
-        gather.setButtonTintList(android.content.res.ColorStateList.valueOf(activity.getColor(R.color.piulink_blue)));
         int padding = Math.round(18 * activity.getResources().getDisplayMetrics().density);
-        gather.setPadding(padding / 3, padding / 3, 0, padding / 4);
+        android.widget.CheckBox gather = styleCreativeToggleTile(activity,
+                R.string.monitor_gather_physical, gathersWindows(activity, hostId));
 
-        android.widget.CheckBox physicalExclusive = new android.widget.CheckBox(activity);
-        physicalExclusive.setText(R.string.monitor_physical_exclusive);
         DisplayInventoryClient.Display initiallySelected = choices.get(selectedRow);
-        physicalExclusive.setChecked(!initiallySelected.virtual &&
-                usesPhysicalDisplayExclusively(activity, hostId));
-        physicalExclusive.setTextColor(activity.getColor(R.color.piulink_text_primary));
-        physicalExclusive.setButtonTintList(android.content.res.ColorStateList.valueOf(activity.getColor(R.color.piulink_blue)));
-        physicalExclusive.setPadding(padding / 3, padding / 2, 0, padding / 4);
+        android.widget.CheckBox physicalExclusive = styleCreativeToggleTile(activity,
+                R.string.monitor_physical_exclusive,
+                !initiallySelected.virtual && usesPhysicalDisplayExclusively(activity, hostId));
 
         TextView summary = new TextView(activity);
         summary.setText(R.string.monitor_selection_summary);
@@ -771,18 +786,19 @@ public final class MonitorSelection {
         refreshButton.setText(R.string.monitor_refresh);
         refreshButton.setAllCaps(false);
         refreshButton.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f);
-        refreshButton.setTextColor(activity.getColor(R.color.piulink_blue));
+        refreshButton.setTextColor(activity.getColor(R.color.piulink_text_primary));
         refreshButton.setMinHeight(0);
         refreshButton.setMinimumHeight(0);
         refreshButton.setMinWidth(0);
         refreshButton.setMinimumWidth(0);
         refreshButton.setPadding(padding * 2 / 3, padding / 4, padding * 2 / 3, padding / 4);
         android.graphics.drawable.GradientDrawable refreshPill = new android.graphics.drawable.GradientDrawable();
-        refreshPill.setColor(0xFF23262A);
+        refreshPill.setColor(activity.getColor(R.color.piulink_surface_secondary));
         refreshPill.setCornerRadius(padding);
         refreshPill.setStroke(Math.max(1, Math.round(activity.getResources().getDisplayMetrics().density)),
-                activity.getColor(R.color.piulink_divider));
+                activity.getColor(R.color.airbuddy_input_rim));
         refreshButton.setBackground(refreshPill);
+        FluidMotion.installPressSpring(refreshButton);
 
         LinearLayout summaryRow = new LinearLayout(activity);
         summaryRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -802,15 +818,16 @@ public final class MonitorSelection {
 
         ListView displayList = new ListView(activity);
         displayList.setChoiceMode(ListView.CHOICE_MODE_SINGLE);
-        displayList.setSelector(R.drawable.bg_dialog_choice);
-        displayList.setDivider(null);
-        displayList.setDividerHeight(0);
-        displayList.setBackground(dialogListBackground(activity));
-        displayList.setPadding(padding / 4, padding / 4, padding / 4, padding / 4);
+        displayList.setSelector(android.R.color.transparent);
+        displayList.setDivider(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        displayList.setDividerHeight(Math.max(1, padding / 3));
+        displayList.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        displayList.setPadding(0, 0, 0, 0);
         displayList.setClipToPadding(false);
         displayList.setAdapter(new ArrayAdapter<>(activity,
-                android.R.layout.simple_list_item_single_choice, rows));
+                R.layout.detail_sheet_option, rows));
         displayList.setItemChecked(selectedRow, true);
+        FluidMotion.installListRowSprings(displayList);
 
         LinearLayout virtualOptions = new LinearLayout(activity);
         virtualOptions.setOrientation(LinearLayout.VERTICAL);
@@ -820,16 +837,20 @@ public final class MonitorSelection {
         scaleLabel.setTextColor(activity.getColor(R.color.piulink_text_primary));
         scaleLabel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f);
         scaleLabel.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-        scaleLabel.setPadding(0, padding / 2, 0, padding / 4);
-        Spinner scaleSpinner = new Spinner(activity);
-        scaleSpinner.setBackgroundResource(R.drawable.bg_dialog_choice);
+        scaleLabel.setPadding(0, padding / 2, 0, padding / 3);
+        final int[] scaleSelection = {0};
+        HorizontalScrollView scaleScroll = new HorizontalScrollView(activity);
+        scaleScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout scaleChips = new LinearLayout(activity);
+        scaleChips.setOrientation(LinearLayout.HORIZONTAL);
+        scaleScroll.addView(scaleChips);
         TextView scaleHint = new TextView(activity);
         scaleHint.setText(R.string.monitor_scale_summary);
         scaleHint.setTextColor(activity.getColor(R.color.piulink_text_secondary));
         scaleHint.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
         scaleHint.setPadding(0, padding / 3, 0, 0);
         virtualOptions.addView(scaleLabel);
-        virtualOptions.addView(scaleSpinner, new LinearLayout.LayoutParams(
+        virtualOptions.addView(scaleScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         virtualOptions.addView(scaleHint);
 
@@ -862,8 +883,14 @@ public final class MonitorSelection {
         content.addView(summaryRow);
         content.addView(selectors);
         content.addView(virtualGatherHint);
-        content.addView(physicalExclusive);
-        content.addView(gather);
+        LinearLayout.LayoutParams exclParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        exclParams.topMargin = padding / 2;
+        content.addView(physicalExclusive, exclParams);
+        LinearLayout.LayoutParams gatherParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        gatherParams.topMargin = padding / 3;
+        content.addView(gather, gatherParams);
         LinearLayout.LayoutParams applyParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         applyParams.topMargin = padding * 3 / 4;
@@ -878,11 +905,11 @@ public final class MonitorSelection {
             gather.setVisibility(!display.virtual && !exclusive ? View.VISIBLE : View.GONE);
             boolean canScale = !display.scaleOptions.isEmpty();
             scaleLabel.setVisibility(canScale ? View.VISIBLE : View.GONE);
-            scaleSpinner.setVisibility(canScale ? View.VISIBLE : View.GONE);
+            scaleScroll.setVisibility(canScale ? View.VISIBLE : View.GONE);
             scaleHint.setVisibility(canScale ? View.VISIBLE : View.GONE);
-            if (canScale && !display.deviceId.equals(scaleSpinner.getTag())) {
-                configureScaleSpinner(activity, preferences, hostId, display, scaleSpinner);
-                scaleSpinner.setTag(display.deviceId);
+            if (canScale && !display.deviceId.equals(scaleScroll.getTag())) {
+                configureScaleChips(activity, preferences, hostId, display, scaleChips, scaleSelection);
+                scaleScroll.setTag(display.deviceId);
             }
         };
         displayList.setOnItemClickListener((parent, view, position, id) -> {
@@ -906,7 +933,7 @@ public final class MonitorSelection {
                 ((GuardedSelection) selected).gatherDraft = gather.isChecked();
             DisplayInventoryClient.Mode mode = physicalMode(activity, hostId, hostAddress, display);
             int rate = mode.fps;
-            int scalePercent = selectedScale(choices.get(choice[0]), scaleSpinner);
+            int scalePercent = selectedScale(choices.get(choice[0]), scaleSelection[0]);
             if (dialogReference[0] != null) dialogReference[0].dismiss();
             if (beforeConnection) prepareAndAccept(activity, hostId, hostAddress,
                     selected, display, exclusive, mode.width, mode.height, rate, scalePercent);
@@ -998,31 +1025,36 @@ public final class MonitorSelection {
         int padding = Math.round(18 * activity.getResources().getDisplayMetrics().density);
         ListView modeList = new ListView(activity);
         modeList.setChoiceMode(ListView.CHOICE_MODE_SINGLE);
-        modeList.setSelector(R.drawable.bg_dialog_choice);
-        modeList.setDivider(null);
-        modeList.setDividerHeight(0);
-        modeList.setBackground(dialogListBackground(activity));
-        modeList.setPadding(padding / 4, padding / 4, padding / 4, padding / 4);
+        modeList.setSelector(android.R.color.transparent);
+        modeList.setDivider(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        modeList.setDividerHeight(Math.max(1, padding / 3));
+        modeList.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        modeList.setPadding(0, 0, 0, 0);
         modeList.setClipToPadding(false);
         modeList.setAdapter(new ArrayAdapter<>(activity,
-                android.R.layout.simple_list_item_single_choice, labels));
+                R.layout.detail_sheet_option, labels));
         modeList.setItemChecked(chosen[0], true);
         modeList.setSelection(chosen[0]);
         modeList.setOnItemClickListener((parent, view, position, id) -> {
             chosen[0] = position;
             modeList.setItemChecked(position, true);
         });
+        FluidMotion.installListRowSprings(modeList);
 
-        Spinner scaleChoice = new Spinner(activity);
-        scaleChoice.setBackgroundResource(R.drawable.bg_dialog_choice);
-        configureScaleSpinner(activity, preferences(activity), hostId, display, scaleChoice);
+        final int[] scaleSelection = {0};
+        HorizontalScrollView scaleChoice = new HorizontalScrollView(activity);
+        scaleChoice.setHorizontalScrollBarEnabled(false);
+        LinearLayout scaleChips = new LinearLayout(activity);
+        scaleChips.setOrientation(LinearLayout.HORIZONTAL);
+        scaleChoice.addView(scaleChips);
+        configureScaleChips(activity, preferences(activity), hostId, display, scaleChips, scaleSelection);
 
         TextView scaleLabel = new TextView(activity);
         scaleLabel.setText(R.string.monitor_scale_label);
         scaleLabel.setTextColor(activity.getColor(R.color.piulink_text_primary));
         scaleLabel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f);
         scaleLabel.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-        scaleLabel.setPadding(0, padding * 2 / 3, 0, padding / 4);
+        scaleLabel.setPadding(0, padding * 2 / 3, 0, padding / 3);
         TextView scaleHint = new TextView(activity);
         scaleHint.setText(R.string.monitor_scale_summary);
         scaleHint.setTextColor(activity.getColor(R.color.piulink_text_secondary));
@@ -1064,7 +1096,7 @@ public final class MonitorSelection {
                 .create();
         applyButton.setOnClickListener(view -> {
             DisplayInventoryClient.Mode mode = modes.get(chosen[0]);
-            int scale = selectedScale(display, scaleChoice);
+            int scale = selectedScale(display, scaleSelection[0]);
             dialog.dismiss();
             if (beforeConnection) prepareAndAccept(activity, hostId, hostAddress, selected,
                     display, true, mode.width, mode.height, mode.fps, scale);
@@ -1535,26 +1567,70 @@ public final class MonitorSelection {
         return display.scaleOptions.contains(saved) ? saved : 0;
     }
 
-    private static void configureScaleSpinner(Activity activity, SharedPreferences preferences,
-                                              String host, DisplayInventoryClient.Display display,
-                                              Spinner spinner) {
+    private static void configureScaleChips(Activity activity, SharedPreferences preferences,
+                                            String host, DisplayInventoryClient.Display display,
+                                            LinearLayout chipRow, int[] selectedOut) {
+        chipRow.removeAllViews();
         List<String> rows = new ArrayList<>();
         rows.add(display.scalePercent > 0
                 ? activity.getString(R.string.monitor_scale_keep_current_value, display.scalePercent)
                 : activity.getString(R.string.monitor_scale_keep_current));
-        for (int option : display.scaleOptions)
+        for (int option : display.scaleOptions) {
             rows.add(activity.getString(R.string.monitor_scale_value, option));
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(activity,
-                android.R.layout.simple_spinner_item, rows);
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        spinner.setAdapter(adapter);
+        }
         int saved = preferences.getInt(scaleKey(host, display.deviceId), 0);
-        int selected = display.scaleOptions.indexOf(saved);
-        spinner.setSelection(selected < 0 ? 0 : selected + 1);
+        int found = display.scaleOptions.indexOf(saved);
+        selectedOut[0] = found < 0 ? 0 : found + 1;
+
+        float density = activity.getResources().getDisplayMetrics().density;
+        int hPad = Math.round(14 * density);
+        int gap = Math.round(7 * density);
+        final Button[] chips = new Button[rows.size()];
+        Runnable refreshSelection = () -> {
+            for (int i = 0; i < chips.length; i++) {
+                boolean active = i == selectedOut[0];
+                Button chip = chips[i];
+                chip.setSelected(active);
+                android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+                bg.setCornerRadius(999 * density);
+                if (active) {
+                    bg.setColor(activity.getColor(R.color.piulink_blue));
+                } else {
+                    bg.setColor(activity.getColor(R.color.piulink_surface_secondary));
+                    bg.setStroke(Math.max(1, Math.round(density)), activity.getColor(R.color.airbuddy_input_rim));
+                }
+                chip.setBackground(bg);
+                chip.setTextColor(activity.getColor(active ? R.color.piulink_on_accent : R.color.piulink_text_primary));
+            }
+        };
+        for (int i = 0; i < rows.size(); i++) {
+            final int index = i;
+            Button chip = new Button(activity);
+            chip.setText(rows.get(i));
+            chip.setAllCaps(false);
+            chip.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f);
+            chip.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+            chip.setMinWidth(0);
+            chip.setMinimumWidth(0);
+            chip.setMinHeight(Math.round(38 * density));
+            chip.setMinimumHeight(Math.round(38 * density));
+            chip.setPadding(hPad, 0, hPad, 0);
+            chip.setStateListAnimator(null);
+            FluidMotion.installPressSpring(chip);
+            chip.setOnClickListener(v -> {
+                selectedOut[0] = index;
+                refreshSelection.run();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) lp.setMarginStart(gap);
+            chipRow.addView(chip, lp);
+            chips[i] = chip;
+        }
+        refreshSelection.run();
     }
 
-    private static int selectedScale(DisplayInventoryClient.Display display, Spinner spinner) {
-        int position = spinner.getSelectedItemPosition();
+    private static int selectedScale(DisplayInventoryClient.Display display, int position) {
         return position <= 0 || position > display.scaleOptions.size()
                 ? 0 : display.scaleOptions.get(position - 1);
     }

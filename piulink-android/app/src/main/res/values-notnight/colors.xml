@@ -1,20 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="piulink_background">#F7F7F4</color>
+    <!-- AirBuddy Daylight Frosted Neutral Silver Palette -->
+    <color name="piulink_background">#F3F4F6</color>
+    <color name="piulink_rail">#ECEEF1</color>
     <color name="piulink_surface">#FFFFFF</color>
-    <color name="piulink_surface_secondary">#EDEFEA</color>
-    <color name="piulink_surface_pressed">#DDE6E1</color>
-    <color name="piulink_text_primary">#182320</color>
-    <color name="piulink_text_secondary">#52635B</color>
-    <color name="piulink_blue">#235E4A</color>
-    <color name="piulink_blue_pressed">#194336</color>
-    <color name="piulink_blue_soft">#D8E9DD</color>
-    <color name="piulink_purple">#584C69</color>
-    <color name="piulink_success">#286143</color>
-    <color name="piulink_warning">#7B500D</color>
-    <color name="piulink_danger">#A03934</color>
-    <color name="piulink_divider">#C9D2CC</color>
-    <color name="piulink_focus">#236C50</color>
+    <color name="piulink_surface_secondary">#E8EAEE</color>
+    <color name="piulink_surface_pressed">#DADCE2</color>
+    <color name="piulink_text_primary">#141517</color>
+    <color name="piulink_text_secondary">#57585E</color>
+    <color name="piulink_blue">#18191C</color>
+    <color name="piulink_blue_pressed">#2B2D32</color>
+    <color name="piulink_blue_soft">#E2E4E9</color>
+    <color name="piulink_purple">#494B53</color>
+    <color name="piulink_success">#167938</color>
+    <color name="piulink_warning">#8A5600</color>
+    <color name="piulink_danger">#B3261E</color>
+    <color name="piulink_danger_fill">#FCEAEA</color>
+    <color name="piulink_danger_rim">#38B3261E</color>
+    <color name="piulink_divider">#20141517</color>
+    <color name="piulink_focus">#18191C</color>
     <color name="piulink_on_accent">#FFFFFF</color>
-    <color name="home_device_start">#E4EEE7</color>
-    <color name="home_device_end">#F1F5F0</color>
+    <color name="home_device_start">#FFFFFF</color>
+    <color name="home_device_end">#F7F8FA</color>
+
+    <color name="airbuddy_glass_top">#FFFFFF</color>
+    <color name="airbuddy_glass_bottom">#F6F7F9</color>
+    <color name="airbuddy_glass_rim">#1E141517</color>
+    <color name="airbuddy_glass_rim_strong">#26141517</color>
+    <color name="airbuddy_glass_rim_subtle">#15141517</color>
+    <color name="airbuddy_input_fill">#ECEDEF</color>
+    <color name="airbuddy_input_rim">#20141517</color>
+    <color name="airbuddy_inner_divider">#14141517</color>
+    <color name="airbuddy_switch_off">#CED0D6</color>
+    <color name="airbuddy_switch_off_disabled">#80CED0D6</color>
+    <color name="airbuddy_switch_on_disabled">#6630D158</color>
+    <color name="airbuddy_mode_track">#E5E6EA</color>
+    <color name="airbuddy_online_badge_bg">#1A167938</color>
+    <color name="airbuddy_online_badge_rim">#38167938</color>
+    <color name="airbuddy_pair_badge_bg">#1C8A5600</color>
+    <color name="airbuddy_pair_badge_rim">#388A5600</color>
+    <color name="airbuddy_offline_badge_bg">#1AB3261E</color>
+    <color name="airbuddy_offline_badge_rim">#38B3261E</color>
+    <color name="airbuddy_neutral_badge_bg">#1457585E</color>
+    <color name="airbuddy_neutral_badge_rim">#1E141517</color>
+    <color name="airbuddy_stream_card">#F01C1E22</color>
+    <color name="airbuddy_stream_card_deep">#F2151619</color>
 </resources>
