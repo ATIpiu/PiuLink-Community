@@ -1072,11 +1072,80 @@ public partial class MainWindow : Window
         if (wasHidden) _ = ConfigureMicrophoneDeviceAsync(automatic: true);
     }
 
-    internal void RequestExit()
+    private bool _exitInProgress;
+
+    internal async void RequestExit()
     {
+        if (_exitInProgress) return;
+        _exitInProgress = true;
         _exitRequested = true;
-        Close();
-        System.Windows.Application.Current.Shutdown();
+
+        try
+        {
+            _trayFlyout?.ForceClose();
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+        }
+        catch { }
+
+        try { Hide(); } catch { }
+        try { _inviteSession?.Cancel(); } catch { }
+        try { _accessCenter?.Close(); } catch { }
+        try { _desktop?.Close(); } catch { }
+
+        await Task.Run(() => StopBackgroundServicesForExit());
+
+        try { Close(); } catch { }
+        System.Windows.Application.Current.Shutdown(0);
+    }
+
+    private static void StopBackgroundServicesForExit()
+    {
+        try
+        {
+            var currentSession = Process.GetCurrentProcess().SessionId;
+            foreach (var proc in Process.GetProcessesByName("piulink-direct"))
+            {
+                try
+                {
+                    if (proc.SessionId == currentSession && !proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        proc.WaitForExit(1000);
+                    }
+                }
+                catch { }
+                finally { proc.Dispose(); }
+            }
+        }
+        catch { }
+
+        try
+        {
+            using var stop = Process.Start(new ProcessStartInfo("sc.exe", "stop PiuLinkRustStream")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            stop?.WaitForExit(3500);
+        }
+        catch { }
+    }
+
+    internal void SetAutoStartFromTray(bool enabled)
+    {
+        _trayAutoStart.Checked = enabled;
+        UpdateStartupPreference(_trayAutoStart);
+        AutoStartCheck.IsChecked = _trayAutoStart.Checked;
+    }
+
+    internal void SetStartSilentlyFromTray(bool enabled)
+    {
+        _trayStartSilently.Checked = enabled;
+        UpdateSilentStartupPreference(_trayAutoStart, _trayStartSilently);
+        SilentStartCheck.IsChecked = _trayStartSilently.Checked;
     }
 
     private static Drawing.Icon CreatePiuLinkIcon()

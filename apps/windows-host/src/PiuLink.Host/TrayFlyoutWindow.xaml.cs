@@ -167,15 +167,13 @@ public partial class TrayFlyoutWindow : Window
 
     private void TrayAutoStart_Click(object sender, RoutedEventArgs e)
     {
-        _host.AutoStartCheck.IsChecked = TrayAutoStartCheckBox.IsChecked;
-        _host.AutoStartCheck.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+        _host.SetAutoStartFromTray(TrayAutoStartCheckBox.IsChecked == true);
         RefreshFromHost();
     }
 
     private void TraySilentStart_Click(object sender, RoutedEventArgs e)
     {
-        _host.SilentStartCheck.IsChecked = TraySilentStartCheckBox.IsChecked;
-        _host.SilentStartCheck.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+        _host.SetStartSilentlyFromTray(TraySilentStartCheckBox.IsChecked == true);
         RefreshFromHost();
     }
 

@@ -58,6 +58,24 @@ internal static class StartupService
         approved?.DeleteValue(ValueName, throwOnMissingValue: false);
     }
 
+    public static void EnsureSynced()
+    {
+        try
+        {
+            if (!IsEnabled) return;
+            var executable = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(executable)) return;
+            var expected = $"\"{executable}\" --sign-in";
+            using var run = Registry.CurrentUser.OpenSubKey(RunPath, writable: false);
+            var current = run?.GetValue(ValueName) as string;
+            if (!string.Equals(current, expected, StringComparison.OrdinalIgnoreCase))
+            {
+                SetEnabled(true);
+            }
+        }
+        catch { }
+    }
+
     public static async Task WaitForShellAsync()
     {
         for (var attempt = 0; attempt < 60 && GetShellWindow() == IntPtr.Zero; attempt++)

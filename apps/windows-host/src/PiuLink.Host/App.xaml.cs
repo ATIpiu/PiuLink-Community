@@ -161,6 +161,7 @@ public partial class App : System.Windows.Application
             return;
         }
         PiuLink.Desktop.UpdateRestart.Register("--silent");
+        StartupService.EnsureSynced();
         PiuLink.Desktop.WindowChrome.Register();
         LocalizationService.Instance.SetLanguage(HostPreferences.Language);
         base.OnStartup(e);
@@ -207,6 +208,7 @@ public partial class App : System.Windows.Application
         _localAccess?.Dispose();
         _instance?.Dispose();
         base.OnExit(e);
+        Environment.Exit(0);
     }
 
 }
