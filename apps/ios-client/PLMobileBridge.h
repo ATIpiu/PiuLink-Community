@@ -63,6 +63,11 @@ NSString *MobileCertificatePin(NSData *certificate, NSError **error);
 NSString *MobileReadAccessPin(NSString *host, NSError **error);
 extern const uint16_t PLDefaultCompanionPort;
 extern const uint16_t PLDefaultGameStreamHTTPSPort;
+extern NSString *const PLMobileBridgeErrorDomain;
+typedef NS_ENUM(NSInteger, PLMobileBridgeErrorCode) {
+    PLMobileBridgeErrorGeneric = 1,
+    PLMobileBridgeErrorDeviceAccessUnreachable = 2,
+};
 uint16_t PLResolveCompanionPort(NSString *host, uint16_t httpsPort, NSString *expectedHostID,
     NSString *pin, NSData *certificate, NSData *key, NSError **error);
 uint16_t PLExtractCompanionPortHint(NSData *serverInfo, NSString *expectedHostID);

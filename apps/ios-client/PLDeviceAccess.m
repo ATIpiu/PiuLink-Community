@@ -155,7 +155,18 @@ static NSString *PLConfirmedHostPin(NSString *text) {
         MobileAccessGrant *grant = MobileAuthorizeDevice(self.address, self.companionPort, self.pin,
             certificate, key, [PLDeviceSigner new], UIDevice.currentDevice.name, password, self.secret, once, &error);
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (error) { [self fail:@"设备授权失败。请确认主机可达并已解锁此设备。"]; return; }
+            if (error) {
+                if ([error.domain isEqualToString:PLMobileBridgeErrorDomain] &&
+                    error.code == PLMobileBridgeErrorDeviceAccessUnreachable) {
+                    [self fail:[NSString stringWithFormat:@"无法连接主机的设备授权服务（TCP %u）。请检查电脑上的 PiuLink 主机是否正在运行。",
+                        (unsigned)self.companionPort]];
+                    Log(LOG_W, @"Protected device access service not reachable on TCP %u", (unsigned)self.companionPort);
+                } else {
+                    [self fail:@"设备授权未完成。请检查主机上的授权状态后重试。"];
+                    Log(LOG_W, @"Protected device authorization exchange failed on TCP %u", (unsigned)self.companionPort);
+                }
+                return;
+            }
             if ([grant.status isEqual:@"Authorized"] && grant.certificate.length && grant.permit.length) {
                 if (self.host.serverCert.length && ![self.host.serverCert isEqual:grant.certificate]) {
                     [self fail:@"配对期间主机证书已改变。"]; return;

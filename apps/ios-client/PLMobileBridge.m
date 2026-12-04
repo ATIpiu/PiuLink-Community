@@ -40,10 +40,14 @@ static NSString *PLTakeRustString(char *raw) {
     return text;
 }
 
+NSString *const PLMobileBridgeErrorDomain = @"PiuLinkRust";
+
 static void PLFinishCall(char *rawError, BOOL success, NSError **error) {
     NSString *text = PLTakeRustString(rawError);
     if (!success && error) {
-        *error = [NSError errorWithDomain:@"PiuLinkRust" code:1 userInfo:@{
+        PLMobileBridgeErrorCode code = [text isEqualToString:@"device_access_unreachable"]
+            ? PLMobileBridgeErrorDeviceAccessUnreachable : PLMobileBridgeErrorGeneric;
+        *error = [NSError errorWithDomain:PLMobileBridgeErrorDomain code:code userInfo:@{
             NSLocalizedDescriptionKey: text ?: @"PiuLink could not complete the request."
         }];
     }

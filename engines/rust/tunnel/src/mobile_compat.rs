@@ -370,7 +370,9 @@ pub fn authorize_device_at(
     } else {
         Zeroizing::new(Vec::new())
     };
-    let mut sock = connect_tcp(host, companion_port, Duration::from_secs(5))?;
+    // Stable error carried by the mobile C ABI before any authorization exchange.
+    let mut sock = connect_tcp(host, companion_port, Duration::from_secs(5))
+        .map_err(|_| "device_access_unreachable".to_owned())?;
     if password.is_empty() {
         if let (Ok(SocketAddr::V4(l)), Ok(SocketAddr::V4(p))) =
             (sock.local_addr(), sock.peer_addr())
@@ -1563,6 +1565,12 @@ mod tests {
         assert_eq!(grant.certificate, host.cert.der().as_ref());
         assert!(read_pinned_server_info("127.0.0.1", port, &"0".repeat(64), cert, key).is_err());
         peer.join().unwrap();
+        let unavailable = authorize_device_at(
+            "127.0.0.1", port, &pin, cert, key, &[1, 2, 3],
+            |_| panic!("a closed authorization port must not request a signature"),
+            "PiuLink test", "", "", false,
+        );
+        assert_eq!(unavailable.err().as_deref(), Some("device_access_unreachable"));
         assert!(connect_tcp("127.0.0.1", 0, Duration::from_secs(1)).is_err());
     }
 
