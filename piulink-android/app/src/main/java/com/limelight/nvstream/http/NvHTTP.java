@@ -1,6 +1,8 @@
 package com.limelight.nvstream.http;
 
+import android.content.Context;
 import android.os.Build;
+import android.preference.PreferenceManager;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -74,6 +76,20 @@ public class NvHTTP {
 
     private static final int DEFAULT_HTTPS_PORT = 48984;
     public static final int DEFAULT_HTTP_PORT = 48989;
+    public static final String PREF_CUSTOM_HTTP_PORT = "piulink_custom_http_port";
+    public static final int MIN_CUSTOM_PORT = 1024;
+    public static final int MAX_CUSTOM_PORT = 65514;
+
+    public static int getConfiguredCustomHttpPort(Context context) {
+        if (context == null) return 0;
+        int port = PreferenceManager.getDefaultSharedPreferences(context).getInt(PREF_CUSTOM_HTTP_PORT, 0);
+        return port >= MIN_CUSTOM_PORT && port <= MAX_CUSTOM_PORT ? port : 0;
+    }
+
+    public static int getEffectiveDefaultHttpPort(Context context) {
+        int custom = getConfiguredCustomHttpPort(context);
+        return custom > 0 ? custom : DEFAULT_HTTP_PORT;
+    }
     public static final int SHORT_CONNECTION_TIMEOUT = 3000;
     public static final int LONG_CONNECTION_TIMEOUT = 5000;
     public static final int READ_TIMEOUT = 7000;

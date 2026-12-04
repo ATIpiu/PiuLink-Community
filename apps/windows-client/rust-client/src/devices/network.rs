@@ -1,4 +1,4 @@
-use super::{check_cancelled, Endpoint, SaveError, DEFAULT_PORT};
+use super::{check_cancelled, configured_default_port, Endpoint, SaveError};
 use crate::commands::Device;
 use serde::Deserialize;
 use std::{
@@ -29,6 +29,7 @@ pub(super) fn discover(cancelled: &AtomicBool) -> Result<Vec<Device>, String> {
     let interfaces =
         ipv4_interfaces().map_err(|error| format!("无法读取本机网络接口（{error}）。"))?;
     let addresses = candidates(&interfaces);
+    let scan_port = configured_default_port();
     let agent = direct_http(Duration::from_millis(450));
     let next = AtomicUsize::new(0);
     let (tx, rx) = mpsc::channel();
@@ -40,18 +41,19 @@ pub(super) fn discover(cancelled: &AtomicBool) -> Result<Vec<Device>, String> {
                     let Some(address) = addresses.get(next.fetch_add(1, Ordering::Relaxed)) else {
                         break;
                     };
-                    let address = address.to_string();
+                    let ip = address.to_string();
                     let endpoint = Endpoint {
-                        host: address.clone(),
-                        port: DEFAULT_PORT,
+                        host: ip.clone(),
+                        port: scan_port,
                     };
                     let info = server_info(agent, &endpoint, parse_discovery);
                     if let Some(name) = info {
-                        let name = name.unwrap_or_else(|| address.clone());
+                        let name = name.unwrap_or_else(|| ip.clone());
+                        let saved_address = endpoint.moonlight_target();
                         if tx
                             .send(Device {
                                 name,
-                                address,
+                                address: saved_address,
                                 ..Device::default()
                             })
                             .is_err()
@@ -393,7 +395,7 @@ impl<'a> Invite<'a> {
                     if !cancelled.load(Ordering::Acquire) {
                         let endpoint = Endpoint {
                             host: address.to_string(),
-                            port: DEFAULT_PORT,
+                            port: configured_default_port(),
                         };
                         if server_info(agent, &endpoint, parse_host_id) == Some(self.host_id) {
                             let _ = tx.send(endpoint);
@@ -641,7 +643,11 @@ mod tests {
             .all(|bytes| bytes == [0x33, 0x44, 0x55, 0x66, 0x77, 0x88]));
         assert!(magic_packet("different data 33-44-55:66:77:88").is_none());
         assert_eq!(
-            wake_ports(DEFAULT_PORT),
+            wake_ports(crate::devices::DEFAULT_PORT),
+            BTreeSet::from([9, 47_009, 48_998, 48_999, 49_000, 49_002, 49_010])
+        );
+        assert_eq!(
+            wake_ports(47_989),
             BTreeSet::from([9, 47_009, 47_998, 47_999, 48_000, 48_002, 48_010])
         );
         assert_eq!(wake_ports(65_530), BTreeSet::from([9, 47_009]));

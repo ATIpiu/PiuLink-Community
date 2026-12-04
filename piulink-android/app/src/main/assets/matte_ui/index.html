@@ -194,6 +194,48 @@ html, body {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.78);
 }
 #piulink-app .p-top-icon:hover { background: rgba(255, 255, 255, 0.64); }
+.p-settings-split { position: relative; display: inline-flex; align-items: center; }
+.p-settings-popover {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 45;
+  width: 232px; padding: 7px; border-radius: 16px;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.96), rgba(240, 247, 246, 0.92));
+  border: 1px solid rgba(255, 255, 255, 0.96);
+  -webkit-backdrop-filter: blur(26px); backdrop-filter: blur(26px);
+  box-shadow: 0 16px 38px rgba(18, 36, 44, 0.20);
+  display: none;
+}
+.p-settings-split.is-open .p-settings-popover { display: block; }
+@media (hover: hover) {
+  .p-settings-split:hover .p-settings-popover { display: block; }
+}
+#piulink-app .p-settings-pop-item {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 9px 10px; border-radius: 11px; background: transparent; text-align: left; min-height: 0;
+}
+#piulink-app .p-settings-pop-item:hover { background: rgba(61, 89, 100, 0.10); }
+.p-settings-pop-item span { flex: 1; min-width: 0; }
+.p-settings-pop-item strong { display: block; font-size: 13px; font-weight: 600; }
+.p-settings-pop-item small { display: block; font-size: 11px; color: var(--muted); }
+.p-home-split { display: flex; flex-direction: column; gap: 18px; }
+.p-home-left { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.p-companion-card {
+  display: flex; flex-direction: column; gap: 12px; min-width: 0;
+  padding: 18px; border-radius: 20px;
+  background: linear-gradient(148deg, rgba(255, 255, 255, 0.56), rgba(242, 248, 247, 0.38));
+  border: 1px solid rgba(255, 255, 255, 0.80);
+  -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 10px 26px rgba(24, 46, 56, 0.08);
+}
+.p-companion-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.p-companion-head h2 { font-size: 15.5px; font-weight: 640; }
+.p-badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 9px; border-radius: 999px;
+  background: rgba(61, 89, 100, 0.12); color: var(--accent);
+  font-size: 11px; font-weight: 600;
+}
+.p-port-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.p-port-row .p-field { width: 118px; padding: 8px 10px; }
 
 #p-home-scroll {
   flex: 1;
@@ -465,6 +507,14 @@ html, body {
 }
 
 /* Large tablets & wide screens */
+@media (min-width: 720px) and (min-height: 540px) {
+  .p-home-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+    gap: 20px;
+    align-items: start;
+  }
+}
 @media (min-width: 900px) and (min-height: 580px) {
   #p-topbar { padding: 0 54px; }
   #p-home-scroll { padding: 24px 54px 40px; }
@@ -702,9 +752,21 @@ html, body {
               <span id="ico-top-plus"></span>
               <span>新连接</span>
             </button>
-            <button class="p-top-icon" type="button" aria-label="设置" onclick="openSettings()">
-              <span id="ico-top-settings"></span>
-            </button>
+            <div class="p-settings-split" id="settings-split-wrap">
+              <button class="p-top-icon" type="button" aria-label="设置" onclick="toggleSettingsMenu(event)">
+                <span id="ico-top-settings"></span>
+              </button>
+              <div class="p-settings-popover" onclick="event.stopPropagation()">
+                <button class="p-settings-pop-item" type="button" onclick="closeSettingsMenu(); openSettings()">
+                  <span id="ico-split-client" style="flex:none;display:inline-flex;"></span>
+                  <span><strong>客户端设置</strong><small>画面、输入、高级端口与外观</small></span>
+                </button>
+                <button class="p-settings-pop-item" type="button" onclick="closeSettingsMenu(); openModal('host_guide')">
+                  <span id="ico-split-host" style="flex:none;display:inline-flex;"></span>
+                  <span><strong>被控端连接指引</strong><small>二维码配对、公网直连与端口</small></span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </header>
@@ -789,7 +851,9 @@ const state = {
     perfOverlay: false,
     transparent: true,
     reducedMotion: false,
-    version: '0.3.370'
+    customPort: 0,
+    defaultPort: 48989,
+    version: '0.3.371'
   },
   toastTimer: null,
 };
@@ -926,25 +990,68 @@ function statusMeta(d) {
   return { cls: 'offline', dot: 'offline', text: '离线' };
 }
 
+function companionCardHtml() {
+  const effectivePort = state.settings.customPort > 0 ? state.settings.customPort : (state.settings.defaultPort || 48989);
+  const portLabel = state.settings.customPort > 0 ? `自定义端口 :${effectivePort}` : `默认端口 :${effectivePort}`;
+  return `
+    <aside class="p-companion-card">
+      <div class="p-companion-head">
+        <div>
+          <div class="p-eyebrow" style="margin-bottom:2px;">邀请连接与被控对接</div>
+          <h2>扫码或接收主机邀请</h2>
+        </div>
+        <span class="p-badge">${esc(portLabel)}</span>
+      </div>
+      <p class="p-note" style="margin:0;">在电脑端打开 PiuLink 生成邀请二维码或 P2P 链接，用本设备直接扫码或粘贴即可加入。</p>
+      <div class="p-modal-group" style="margin:0;">
+        <button class="p-list-item" type="button" onclick="triggerScanQr()">
+          ${ico('qr', 18)}
+          <span><strong>扫描主机二维码</strong><small>识别 PiuLink Host 邀请码或直连信息</small></span>
+          ${ico('chevronRight', 16)}
+        </button>
+        <button class="p-list-item" type="button" onclick="openModal('new_conn')">
+          ${ico('plus', 18)}
+          <span><strong>粘贴邀请链接 / 输入地址</strong><small>支持 P2P 邀请码、局域网 IP 与自定义端口</small></span>
+          ${ico('chevronRight', 16)}
+        </button>
+        <button class="p-list-item" type="button" onclick="openModal('discovering'); if(native()) native().refreshDiscovery();">
+          ${ico('radar', 18)}
+          <span><strong>发现局域网电脑</strong><small>自动探测局域网内的 PiuLink 被控端</small></span>
+          ${ico('chevronRight', 16)}
+        </button>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button class="p-btn p-secondary" style="min-height:32px;padding:6px 12px;font-size:12.5px;" type="button" onclick="openModal('host_guide')">被控端对接指引</button>
+        <button class="p-btn p-ghost" style="min-height:32px;padding:6px 10px;font-size:12.5px;" type="button" onclick="openSettings()">端口与设置</button>
+      </div>
+    </aside>`;
+}
+
 function renderHome() {
   const root = document.getElementById('home-root');
   const primary = activeDevice();
+  const companion = companionCardHtml();
   if (!primary) {
     root.innerHTML = `
-      <div class="p-empty">
-        <div class="p-device-art">
-          <div class="p-display-object">
-            <div class="p-glass-screen"><div class="p-glass-mark">${PIULINK_MARK}</div></div>
-            <div class="p-glass-neck"></div>
-            <div class="p-glass-foot"></div>
+      <div class="p-home-split">
+        <div class="p-home-left">
+          <div class="p-empty">
+            <div class="p-device-art">
+              <div class="p-display-object">
+                <div class="p-glass-screen"><div class="p-glass-mark">${PIULINK_MARK}</div></div>
+                <div class="p-glass-neck"></div>
+                <div class="p-glass-foot"></div>
+              </div>
+            </div>
+            <h1>连接第一台电脑</h1>
+            <p>在电脑端打开 PiuLink，扫码或输入局域网 IP / P2P 邀请即可开始。</p>
+            <div class="p-empty-actions">
+              <button class="p-btn p-primary" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新建连接</span></button>
+              <button class="p-btn p-secondary" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫描二维码</span></button>
+            </div>
           </div>
         </div>
-        <h1>还没有添加电脑</h1>
-        <p>在电脑端打开 PiuLink Host，扫码或输入局域网 IP / P2P 邀请即可开始。</p>
-        <div class="p-empty-actions">
-          <button class="p-btn p-primary" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新建连接</span></button>
-          <button class="p-btn p-secondary" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫描二维码</span></button>
-        </div>
+        ${companion}
       </div>`;
     return;
   }
@@ -985,32 +1092,37 @@ function renderHome() {
   else if (!primary.paired) heroSub = '首次连接需在电脑端确认 4 位配对码或访问授权。';
 
   root.innerHTML = `
-    <div class="p-hero">
-      <div class="p-hero-text">
-        <div class="p-eyebrow">最近使用</div>
-        <h1>${esc(displayName)}</h1>
-        <div class="p-status ${st.cls}"><span class="p-dot ${st.dot}"></span><span>${esc(st.text)}</span></div>
-        <div class="p-connect-row">
-          <button class="p-btn p-primary p-connect-button" type="button" onclick="primaryAction('${esc(primary.uuid)}')" ${isConn ? 'disabled' : ''}>
-            ${isConn ? ico('loader', 18, 'p-spinner') : ico('arrowUpRight', 18)}
-            <span>${esc(primaryBtnLabel)}</span>
-          </button>
-          ${isConn
-            ? `<button class="p-btn p-secondary p-apps-pill" type="button" onclick="cancelConnecting()">取消</button>`
-            : `<button class="p-more-pill" type="button" aria-label="设备操作" onclick="openDeviceActions('${esc(primary.uuid)}')">${ico('ellipsis', 19)}</button>`}
+    <div class="p-home-split">
+      <div class="p-home-left">
+        <div class="p-hero">
+          <div class="p-hero-text">
+            <div class="p-eyebrow">最近使用</div>
+            <h1>${esc(displayName)}</h1>
+            <div class="p-status ${st.cls}"><span class="p-dot ${st.dot}"></span><span>${esc(st.text)}</span></div>
+            <div class="p-connect-row">
+              <button class="p-btn p-primary p-connect-button" type="button" onclick="primaryAction('${esc(primary.uuid)}')" ${isConn ? 'disabled' : ''}>
+                ${isConn ? ico('loader', 18, 'p-spinner') : ico('arrowUpRight', 18)}
+                <span>${esc(primaryBtnLabel)}</span>
+              </button>
+              ${isConn
+                ? `<button class="p-btn p-secondary p-apps-pill" type="button" onclick="cancelConnecting()">取消</button>`
+                : `<button class="p-more-pill" type="button" aria-label="设备操作" onclick="openDeviceActions('${esc(primary.uuid)}')">${ico('ellipsis', 19)}</button>`}
+            </div>
+            ${isConn ? `<div class="p-progress"><span></span></div>` : ''}
+            ${heroSub ? `<p class="p-hero-sub">${esc(heroSub)}</p>` : ''}
+          </div>
+          <div class="p-device-art" onclick="primaryAction('${esc(primary.uuid)}')">
+            <div class="p-display-object">
+              <div class="p-glass-screen"><div class="p-glass-mark">${PIULINK_MARK}</div></div>
+              <div class="p-glass-neck"></div>
+              <div class="p-glass-foot"></div>
+            </div>
+          </div>
         </div>
-        ${isConn ? `<div class="p-progress"><span></span></div>` : ''}
-        ${heroSub ? `<p class="p-hero-sub">${esc(heroSub)}</p>` : ''}
+        ${othersHtml}
       </div>
-      <div class="p-device-art" onclick="primaryAction('${esc(primary.uuid)}')">
-        <div class="p-display-object">
-          <div class="p-glass-screen"><div class="p-glass-mark">${PIULINK_MARK}</div></div>
-          <div class="p-glass-neck"></div>
-          <div class="p-glass-foot"></div>
-        </div>
-      </div>
-    </div>
-    ${othersHtml}`;
+      ${companion}
+    </div>`;
 }
 
 function selectAndConnect(uuid) {
@@ -1046,9 +1158,47 @@ function openDeviceActions(uuid) {
   openModal('device_actions');
 }
 
+function toggleSettingsMenu(e) {
+  if (e) e.stopPropagation();
+  const wrap = document.getElementById('settings-split-wrap');
+  if (!wrap) return;
+  wrap.classList.toggle('is-open');
+}
+
+function closeSettingsMenu() {
+  const wrap = document.getElementById('settings-split-wrap');
+  if (wrap) wrap.classList.remove('is-open');
+}
+
+document.addEventListener('click', closeSettingsMenu);
+
 function openSettings() {
+  closeSettingsMenu();
   loadSettingsFromNative();
   openModal('settings');
+}
+
+function toggleCustomPort(checked) {
+  if (!checked) {
+    setPref('piulink_custom_http_port', 0);
+    renderHome();
+    showToast('已恢复默认端口 ' + (state.settings.defaultPort || 48989));
+  } else {
+    state.settings.customPort = state.settings.customPort > 0 ? state.settings.customPort : (state.settings.defaultPort || 48989);
+    renderModal();
+  }
+}
+
+function saveCustomPort() {
+  const input = document.getElementById('custom-port-input');
+  const val = parseInt((input ? input.value : '').trim(), 10);
+  if (!Number.isInteger(val) || val < 1024 || val > 65514) {
+    showToast('请输入 1024 到 65514 之间的端口');
+    return;
+  }
+  setPref('piulink_custom_http_port', val);
+  renderHome();
+  showToast('已保存自定义连接端口 ' + val);
 }
 
 function loadSettingsFromNative() {
@@ -1406,6 +1556,21 @@ function renderModal() {
             <input class="p-switch" type="checkbox" ${s.reducedMotion ? 'checked' : ''} onchange="setPref('matte_reduced_motion', this.checked)">
           </div>
         </div>
+        <div class="p-divider-label">高级网络端口（一般无需开启）</div>
+        <div class="p-modal-group">
+          <div class="p-setting-row">
+            <div>
+              <div>使用自定义默认连接端口</div>
+              <small>未开启时默认使用 PiuLink 端口 ${s.defaultPort || 48989}</small>
+            </div>
+            <input class="p-switch" type="checkbox" ${s.customPort > 0 ? 'checked' : ''} onchange="toggleCustomPort(this.checked)">
+          </div>
+          ${s.customPort > 0 ? `
+          <div class="p-port-row" style="padding:4px 0 8px;">
+            <input id="custom-port-input" class="p-field" type="number" min="1024" max="65514" value="${s.customPort}">
+            <button class="p-btn p-secondary" type="button" onclick="saveCustomPort()">保存端口</button>
+          </div>` : ''}
+        </div>
         <div class="p-divider-label">更多原生工具与设置</div>
         <div class="p-modal-group">
           <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openFullSettings();">
@@ -1445,6 +1610,36 @@ function renderModal() {
       </div>
       <div class="p-modal-foot">
         <button class="p-btn p-primary" type="button" onclick="closeModal()">完成</button>
+      </div>`;
+    return;
+  }
+
+  if (state.modal === 'host_guide') {
+    const effectivePort = state.settings.customPort > 0 ? state.settings.customPort : (state.settings.defaultPort || 48989);
+    modal.innerHTML = `
+      <div class="p-modal-head">
+        <h2>被控端连接指引</h2>
+        <button class="p-icon-button" type="button" onclick="closeModal()">${ico('x', 19)}</button>
+      </div>
+      <div class="p-modal-body">
+        <div class="p-modal-group">
+          <div style="padding:4px 0 10px;">
+            <strong>1. 在被控电脑首页开启本机邀请</strong>
+            <p class="p-note" style="margin-top:4px;">打开电脑端 PiuLink，右侧卡片可直接生成二维码与 P2P 邀请链接，并可快捷切换「允许公网直连」。</p>
+          </div>
+          <div style="padding:10px 0;border-top:1px solid var(--line);">
+            <strong>2. 授权与本机连接密码</strong>
+            <p class="p-note" style="margin-top:4px;">被控电脑已使用自设连接密码替代 Windows Hello。首次配对可扫描二维码，或核对电脑端 4 位配对码。</p>
+          </div>
+          <div style="padding:10px 0 2px;border-top:1px solid var(--line);">
+            <strong>3. 端口设置（当前 ${effectivePort}）</strong>
+            <p class="p-note" style="margin-top:4px;">默认统一使用 ${state.settings.defaultPort || 48989}。若电脑端开启了高级自定义端口，请在客户端设置同步端口或直接通过二维码连接。</p>
+          </div>
+        </div>
+      </div>
+      <div class="p-modal-foot">
+        <button class="p-btn p-secondary" type="button" onclick="openSettings()">去设置端口</button>
+        <button class="p-btn p-primary" type="button" onclick="triggerScanQr()">扫码连接主机</button>
       </div>`;
     return;
   }
@@ -1620,6 +1815,8 @@ function renderModal() {
 document.getElementById('brand-logo').innerHTML = PIULINK_MARK;
 document.getElementById('ico-top-plus').innerHTML = ico('plus', 17);
 document.getElementById('ico-top-settings').innerHTML = ico('sliders', 17);
+document.getElementById('ico-split-client').innerHTML = ico('monitor', 16);
+document.getElementById('ico-split-host').innerHTML = ico('shield', 16);
 loadSettingsFromNative();
 renderHome();
 </script>

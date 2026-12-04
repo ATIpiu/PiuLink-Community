@@ -1,10 +1,11 @@
+using System.Net.Http;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Interop;
 using PiuLink.Host.Core.Access;
+using PiuLink.Host.Core.Diagnostics;
+using PiuLink.Host.Core.Sunshine;
 using PiuLink.Host.Services;
-using Windows.Security.Credentials.UI;
 using Button = System.Windows.Controls.Button;
 using CheckBox = System.Windows.Controls.CheckBox;
 using ListBox = System.Windows.Controls.ListBox;
@@ -229,14 +230,14 @@ public partial class MainWindow
             if (!await ConfirmSettingsChangeAsync(enable ? "允许公网直连" : "关闭公网直连",
                     enable ? "允许从公网地址请求连接这台电脑。" : "停止从公网地址请求直连。"))
             {
-                PublicMessage("公网直连设置未更改。请完成 Windows 身份验证或在本机确认。");
+                PublicMessage("公网直连设置未更改。请使用本机连接密码或在本机确认。");
                 return;
             }
             await ApplyPublicAsync(enable);
         });
         prepareRecovery.Click += async (_, _) => await ChangePublicAsync(async () =>
         {
-            if (!await ConfirmSettingsChangeAsync("生成一次性恢复码", "生成后请由电脑机主妥善保存。使用新恢复码将替换旧码。", warnBeforeHello: true))
+            if (!await ConfirmSettingsChangeAsync("生成一次性恢复码", "生成后请由电脑机主妥善保存。使用新恢复码将替换旧码。"))
                 return;
             var code = new System.Windows.Controls.TextBox { Text = GetDeviceAccess().Authority.PreparePublicRecoveryCode(), IsReadOnly = true, IsUndoEnabled = false };
             var close = new Button { Content = "关闭", IsCancel = true };
@@ -281,7 +282,7 @@ public partial class MainWindow
             {
                 var action = selected.Trusted ? "取消信任" : "设为信任";
                 var effect = selected.Trusted ? "下次连接需要重新授权。" : "以后它可以免密远控这台电脑。只信任自己管理的设备。";
-                if (!await ConfirmSettingsChangeAsync(action, $"{selected.Name} · 设备标识 {selected.KeyFingerprint[..12]}。{effect}", !selected.Trusted)) {
+                if (!await ConfirmSettingsChangeAsync(action, $"{selected.Name} · 设备标识 {selected.KeyFingerprint[..12]}。{effect}")) {
                     deviceStatus.Text = "设备信任状态未更改。";
                     return;
                 }
@@ -331,8 +332,82 @@ public partial class MainWindow
         trustSettings.Header = "已连接设备与信任";
         trustSettings.Expanded += (_, _) => Refresh();
         AutomationProperties.SetName(devices, "已连接设备");
+        var customPortToggle = new CheckBox
+        {
+            Content = $"启用高级自定义被控端口（默认 {RustHostPortConfig.DefaultHttpPort}）",
+            IsChecked = RustHostPortConfig.HttpPort != RustHostPortConfig.DefaultHttpPort,
+            MinHeight = 32,
+            VerticalContentAlignment = VerticalAlignment.Center
+        };
+        var customPortInput = new System.Windows.Controls.TextBox
+        {
+            Text = RustHostPortConfig.HttpPort.ToString(),
+            Width = 120,
+            IsEnabled = customPortToggle.IsChecked == true
+        };
+        var applyPortButton = new Button { Content = "应用端口" };
+        var portStatus = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        portStatus.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+        customPortToggle.Click += async (_, _) =>
+        {
+            bool custom = customPortToggle.IsChecked == true;
+            customPortInput.IsEnabled = custom;
+            if (!custom)
+            {
+                if (!await ConfirmSettingsChangeAsync("恢复默认端口", $"将本机被控端口恢复为默认 {RustHostPortConfig.DefaultHttpPort}。"))
+                {
+                    customPortToggle.IsChecked = RustHostPortConfig.HttpPort != RustHostPortConfig.DefaultHttpPort;
+                    customPortInput.IsEnabled = customPortToggle.IsChecked == true;
+                    return;
+                }
+                var previousAdmin = RustHostPortConfig.AdminPort;
+                RustHostPortConfig.SetConfiguredHttpPort(null);
+                customPortInput.Text = RustHostPortConfig.DefaultHttpPort.ToString();
+                portStatus.Text = $"已恢复默认端口 {RustHostPortConfig.DefaultHttpPort}，正在应用到串流引擎。";
+                UpdateMatteHomeSummary();
+                if (RustHostPortConfig.AdminPort != previousAdmin && ReadSunshineCredential() is { } cred)
+                    _ = RestartEngineOnPortAsync(previousAdmin, cred, CancellationToken.None);
+            }
+        };
+        applyPortButton.Click += async (_, _) =>
+        {
+            int? nextPort = null;
+            if (customPortToggle.IsChecked == true)
+            {
+                if (!int.TryParse(customPortInput.Text.Trim(), out var parsed) || !RustHostPortConfig.IsValidBasePort(parsed))
+                {
+                    portStatus.Text = $"请输入 {RustHostPortConfig.MinPort} 到 {RustHostPortConfig.MaxPort} 之间的端口。";
+                    return;
+                }
+                nextPort = parsed;
+            }
+            if (!await ConfirmSettingsChangeAsync("应用被控端口",
+                nextPort is int p ? $"将本机被控基础端口设为 {p}。" : $"将本机被控基础端口恢复为 {RustHostPortConfig.DefaultHttpPort}。"))
+                return;
+            var previousAdmin = RustHostPortConfig.AdminPort;
+            RustHostPortConfig.SetConfiguredHttpPort(nextPort);
+            portStatus.Text = nextPort is int savedPort
+                ? $"已保存自定义基础端口 {savedPort}（管理端口 {RustHostPortConfig.AdminPort}）。"
+                : $"已恢复默认端口 {RustHostPortConfig.DefaultHttpPort}。";
+            UpdateMatteHomeSummary();
+            if (RustHostPortConfig.AdminPort != previousAdmin && ReadSunshineCredential() is { } cred)
+                _ = RestartEngineOnPortAsync(previousAdmin, cred, CancellationToken.None);
+        };
+        var portRow = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 6) };
+        portRow.Children.Add(customPortInput);
+        applyPortButton.Margin = new Thickness(8, 0, 0, 0);
+        portRow.Children.Add(applyPortButton);
+        var portSettings = Disclosure(HostSymbol.Address, Stack(
+            new TextBlock
+            {
+                Text = $"仅高级玩家需要更改。默认使用 PiuLink 专用端口 {RustHostPortConfig.DefaultHttpPort}，修改后将自动派生 HTTPS/RTSP/媒体端口。",
+                TextWrapping = TextWrapping.Wrap
+            },
+            customPortToggle, portRow, portStatus));
+        portSettings.Header = "高级自定义端口";
+
         var passwordFields = Stack(passwordControls, passwordStatus);
-        _identityFields = Stack(Heading("本机地址与标识"), Field("本机 IP", address), Field("主机标识", fingerprint), addressOptions);
+        _identityFields = Stack(Heading("本机地址与标识"), Field("本机 IP", address), Field("主机标识", fingerprint), addressOptions, portSettings);
         _identityFields.Focusable = true;
         System.Windows.Input.KeyboardNavigation.SetIsTabStop(_identityFields, false);
         AutomationProperties.SetName(_identityFields, "本机地址与标识");
@@ -357,71 +432,139 @@ public partial class MainWindow
             (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31));
     }
 
+    internal sealed record NativeHostSettingsSnapshot(
+        bool HasPassword,
+        bool PublicEnabled,
+        int HostPort,
+        string[] Addresses,
+        string? HostFingerprint,
+        int AuthorizedDeviceCount);
+
     internal enum NativeDeviceResult { Changed, Declined, Stale }
 
     internal ConnectedDevice[] NativeAuthorizedDevices() => GetDeviceAccess().Authority.GetDevices();
 
+    internal NativeHostSettingsSnapshot ReadNativeHostSettingsSnapshot()
+    {
+        var port = RustHostPortConfig.HttpPort;
+        string[] addresses = [];
+        try
+        {
+            addresses = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up &&
+                    n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback)
+                .OrderByDescending(n => n.GetIPProperties().GatewayAddresses.Count != 0 &&
+                    n.GetIPProperties().UnicastAddresses.Any(a =>
+                        a.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && IsLanAddress(a.Address)))
+                .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address)
+                .Where(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                .Select(a => a.ToString())
+                .Distinct()
+                .ToArray();
+        }
+        catch { }
+
+        bool hasPassword = false;
+        bool publicEnabled = false;
+        string? hostFingerprint = null;
+        try
+        {
+            var access = GetDeviceAccess();
+            hasPassword = access.Authority.HasPassword;
+            publicEnabled = access.PublicEnabled;
+            hostFingerprint = access.HostKey.Length >= 16 ? access.HostKey[..16] : access.HostKey;
+        }
+        catch { }
+
+        return new(hasPassword, publicEnabled, port, addresses, hostFingerprint, EstimateAuthorizedDeviceCount());
+    }
+
+    internal async Task SetNativePublicAsync(bool enabled, string? password, CancellationToken token)
+    {
+        var access = GetDeviceAccess();
+        VerifyControllerPasswordIfRequired(access, password, "修改公网直连设置");
+        await access.SetPublicAsync(enabled, token);
+        RefreshInviteRoute();
+        UpdateMatteHomeSummary();
+    }
+
+    internal async Task SetNativePasswordAsync(string? currentPassword, string newPassword, CancellationToken token)
+    {
+        if (!DeviceAccessAuthority.ValidPassword(newPassword))
+            throw new InvalidOperationException("请输入 8 到 128 个字符的连接密码，不能全为空白或包含控制字符。");
+        var access = GetDeviceAccess();
+        VerifyControllerPasswordIfRequired(access, currentPassword, "修改本机连接密码");
+        await access.SetPasswordAsync(newPassword, token);
+        try { new WindowsCredentialStore().Write("PiuLink/ConnectionPassword/" + access.HostKey, new("local", newPassword)); }
+        catch (System.ComponentModel.Win32Exception) { }
+    }
+
+    internal Task SetNativeHostPortAsync(int? port, string? password, CancellationToken token)
+    {
+        var access = GetDeviceAccess();
+        VerifyControllerPasswordIfRequired(access, password, "修改被控端口");
+        if (port is int value && !RustHostPortConfig.IsValidBasePort(value))
+            throw new InvalidOperationException($"端口必须在 {RustHostPortConfig.MinPort} 到 {RustHostPortConfig.MaxPort} 之间。");
+
+        var previousAdminPort = RustHostPortConfig.AdminPort;
+        RustHostPortConfig.SetConfiguredHttpPort(port);
+        UpdateMatteHomeSummary();
+        UpdateHeroConnectionClarity();
+
+        if (RustHostPortConfig.AdminPort != previousAdminPort && ReadSunshineCredential() is { } credential)
+        {
+            _ = RestartEngineOnPortAsync(previousAdminPort, credential, token);
+        }
+        return Task.CompletedTask;
+    }
+
+    private static async Task RestartEngineOnPortAsync(int previousAdminPort, SunshineDeviceCredential credential, CancellationToken token)
+    {
+        try
+        {
+            var handler = new HttpClientHandler
+            {
+                UseProxy = false,
+                ServerCertificateCustomValidationCallback = (request, _, _, _) => request.RequestUri?.IsLoopback == true
+            };
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+            using var api = new SunshineApiClient(http, new Uri($"https://127.0.0.1:{previousAdminPort}/"));
+            await api.RestartAsync(credential.Username, credential.Secret, token);
+        }
+        catch { }
+    }
+
+    private static void VerifyControllerPasswordIfRequired(DeviceAccessCoordinator access, string? password, string actionLabel)
+    {
+        if (!access.Authority.HasPassword) return;
+        if (string.IsNullOrEmpty(password))
+            throw new InvalidOperationException($"请输入本机连接密码以确认「{actionLabel}」。");
+        if (!access.Authority.MatchesConfiguredPassword(password))
+            throw new InvalidOperationException("连接密码不正确，请重试。");
+    }
+
     internal async Task<NativeDeviceResult> ChangeNativeDeviceAsync(
-        string fingerprint, bool? trusted, CancellationToken token)
+        string fingerprint, bool? trusted, CancellationToken token, string? password = null)
     {
         var access = GetDeviceAccess();
         var device = access.Authority.GetDevices().FirstOrDefault(row => row.KeyFingerprint == fingerprint);
         if (device is null || trusted == device.Trusted) return NativeDeviceResult.Stale;
         var action = trusted switch { true => "设为信任", false => "取消信任", null => "移除设备" };
-        var effect = trusted switch {
-            true => "这台设备以后可以免密远控本机。只信任自己管理的设备。",
-            false => "这台设备下次连接需要重新授权。",
-            null => "这台设备的连接和文件传输配对会被移除。"
-        };
-        var displayName = new string(device.Name.Select(character =>
-            char.IsControl(character) || character is '\u061c' or '\u200e' or '\u200f' or
-            >= '\u202a' and <= '\u202e' or >= '\u2066' and <= '\u2069' ? ' ' : character).ToArray());
-        if (!await ConfirmSettingsChangeAsync(action, $"{displayName} · 设备标识 {fingerprint[..12]}。{effect}",
-            warnBeforeHello: true, cancellationToken: token))
-            return NativeDeviceResult.Declined;
+        VerifyControllerPasswordIfRequired(access, password, action);
         token.ThrowIfCancellationRequested();
         var changed = trusted is bool decision
             ? await access.ChangeTrustAsync(fingerprint, decision, token, expectedTrust: device.Trusted)
             : await access.RemoveAsync(fingerprint, token, expectedTrust: device.Trusted);
+        UpdateHeroConnectionClarity();
         return changed ? NativeDeviceResult.Changed : NativeDeviceResult.Stale;
     }
 
-    private async Task<bool> ConfirmSettingsChangeAsync(string action, string description, bool warnBeforeHello = false,
+    private Task<bool> ConfirmSettingsChangeAsync(string action, string description,
         CancellationToken cancellationToken = default)
     {
-        var mode = await OwnerConfirmation.GetModeAsync();
-        if (cancellationToken.IsCancellationRequested) return false;
-        if (mode == OwnerConfirmationMode.Blocked) {
-            if (!cancellationToken.CanBeCanceled)
-                PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, "Windows 身份验证暂不可用。请稍后重试或检查系统策略。", action);
-            return false;
-        }
-        if ((mode == OwnerConfirmationMode.LocalClick || warnBeforeHello) &&
-            !ConfirmAccess(action, description, action, false, cancellationToken, mode: mode)) return false;
-        if (cancellationToken.IsCancellationRequested) return false;
-        return await CompleteOwnerConfirmationAsync(mode) && !cancellationToken.IsCancellationRequested;
-    }
-
-    private async Task<bool> CompleteOwnerConfirmationAsync(OwnerConfirmationMode mode)
-    {
-        // A local confirmation applies only to the capability shown in that dialog.
-        if (mode == OwnerConfirmationMode.LocalClick)
-            return await OwnerConfirmation.GetModeAsync() == OwnerConfirmationMode.LocalClick;
-        if (mode != OwnerConfirmationMode.WindowsHello || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return false;
-        try {
-            var handle = new WindowInteropHelper(InteractionWindow).EnsureHandle();
-            var verification = await UserConsentVerifierInterop.RequestVerificationForWindowAsync(handle,
-                "验证 Windows 用户身份以更改 PiuLink 连接权限。");
-            if (verification != UserConsentVerificationResult.Verified)
-                _ = _log.InfoAsync("access.hello_result", "access", "Windows Hello did not verify",
-                    fields: new Dictionary<string, object?> { ["result"] = verification.ToString() });
-            return verification == UserConsentVerificationResult.Verified;
-        }
-        catch (Exception error)
-        {
-            _ = _log.ErrorAsync("access.hello_failed", "access", "Could not request Windows Hello verification", error,
-                fields: new Dictionary<string, object?> { ["hresult"] = $"0x{error.HResult:X8}" });
-            return false;
-        }
+        if (cancellationToken.IsCancellationRequested) return Task.FromResult(false);
+        var mode = OwnerConfirmation.ForPasswordState(GetDeviceAccess().Authority.HasPassword);
+        return Task.FromResult(ConfirmAccess(action, description, action, false, cancellationToken, mode: mode)
+            && !cancellationToken.IsCancellationRequested);
     }
 }

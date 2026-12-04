@@ -106,6 +106,10 @@ public final class HostInvite {
     }
 
     List<AddressTuple> localHints() {
+        return localHints(NvHTTP.DEFAULT_HTTP_PORT);
+    }
+
+    List<AddressTuple> localHints(int defaultPort) {
         List<AddressTuple> result = new ArrayList<>();
         if (hints == null || hints.isEmpty()) return result;
         String[] addresses = hints.split("~", -1);
@@ -116,12 +120,16 @@ public final class HostInvite {
             byte[] bytes = ip.getAddress();
             boolean tailnet = bytes.length == 4 && (bytes[0] & 255) == 100 && (bytes[1] & 255) >= 64 && (bytes[1] & 255) <= 127;
             boolean local = ip.isSiteLocalAddress() || tailnet || (bytes.length == 16 && (bytes[0] & 254) == 252);
-            if (local) result.add(new AddressTuple(ip.getHostAddress(), NvHTTP.DEFAULT_HTTP_PORT));
+            if (local) result.add(new AddressTuple(ip.getHostAddress(), defaultPort));
         }
         return result;
     }
 
     List<AddressTuple> resolve() throws IOException {
+        return resolve(NvHTTP.DEFAULT_HTTP_PORT);
+    }
+
+    List<AddressTuple> resolve(int defaultPort) throws IOException {
         HttpURLConnection connection = (HttpURLConnection)new URL(serviceBase + "v1/resolve").openConnection();
         try {
             connection.setInstanceFollowRedirects(false);
@@ -156,7 +164,7 @@ public final class HostInvite {
                 InetAddress ip = Os.inet_pton(value.contains(":") ? OsConstants.AF_INET6 : OsConstants.AF_INET, value);
                 if (ip != null && !ip.isLoopbackAddress() && !ip.isMulticastAddress() &&
                         !ip.isLinkLocalAddress() && !ip.isAnyLocalAddress())
-                    result.add(new AddressTuple(ip.getHostAddress(), NvHTTP.DEFAULT_HTTP_PORT));
+                    result.add(new AddressTuple(ip.getHostAddress(), defaultPort));
             }
             return result;
         } catch (JSONException invalid) {

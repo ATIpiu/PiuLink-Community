@@ -9,7 +9,12 @@ public sealed record DiscoveredHost(string Name, string Address);
 
 public sealed class LanHostDiscoveryService
 {
-    public async Task<IReadOnlyList<DiscoveredHost>> DiscoverAsync(CancellationToken cancellationToken = default)
+    public const int MinCustomPort = 1024;
+    public const int MaxCustomPort = 65514;
+
+    public async Task<IReadOnlyList<DiscoveredHost>> DiscoverAsync(
+        CancellationToken cancellationToken = default,
+        int? customPort = null)
     {
         var interfaces = NetworkInterface.GetAllNetworkInterfaces();
         var local = interfaces.SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address.ToString()).ToHashSet();
@@ -20,17 +25,20 @@ public sealed class LanHostDiscoveryService
             .SelectMany(u => Candidates(u.Address, u.PrefixLength))
             .Where(address => !local.Contains(address)).Distinct().ToArray();
         using var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
-        return await ProbeAddressesAsync(client, addresses, cancellationToken).ConfigureAwait(false);
+        return await ProbeAddressesAsync(client, addresses, cancellationToken, customPort).ConfigureAwait(false);
     }
 
     internal static async Task<IReadOnlyList<DiscoveredHost>> ProbeAddressesAsync(HttpClient client,
-        IEnumerable<string> addresses, CancellationToken cancellationToken)
+        IEnumerable<string> addresses, CancellationToken cancellationToken, int? customPort = null)
     {
+        var port = customPort is >= MinCustomPort and <= MaxCustomPort
+            ? customPort.Value
+            : HostEndpoint.DefaultSunshineHttpPort;
         using var gate = new SemaphoreSlim(48);
         var results = await Task.WhenAll(addresses.Select(async address =>
         {
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try { return await ProbeAsync(client, address, cancellationToken).ConfigureAwait(false); }
+            try { return await ProbeAsync(client, address, port, cancellationToken).ConfigureAwait(false); }
             finally { gate.Release(); }
         })).ConfigureAwait(false);
         return results.Where(r => r is not null).Cast<DiscoveredHost>().OrderBy(r => r.Name).ToArray();
@@ -50,12 +58,12 @@ public sealed class LanHostDiscoveryService
             yield return new IPAddress(BitConverter.GetBytes(candidate).Reverse().ToArray()).ToString();
     }
 
-    private static async Task<DiscoveredHost?> ProbeAsync(HttpClient client, string address, CancellationToken token)
+    private static async Task<DiscoveredHost?> ProbeAsync(HttpClient client, string address, int port, CancellationToken token)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(450);
         try
         {
-            using var response = await client.GetAsync($"http://{address}:{HostEndpoint.DefaultSunshineHttpPort}/serverinfo",
+            using var response = await client.GetAsync($"http://{address}:{port}/serverinfo",
                 HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode) return null;
             await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
@@ -71,7 +79,8 @@ public sealed class LanHostDiscoveryService
             var root = XDocument.Parse(xml); var version = root.Descendants("appversion").FirstOrDefault()?.Value;
             if (string.IsNullOrWhiteSpace(version)) return null;
             var name = root.Descendants("hostname").FirstOrDefault()?.Value;
-            return new(string.IsNullOrWhiteSpace(name) ? address : name.Trim(), address);
+            var resolvedAddress = port == HostEndpoint.DefaultSunshineHttpPort ? address : $"{address}:{port}";
+            return new(string.IsNullOrWhiteSpace(name) ? address : name.Trim(), resolvedAddress);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return null; }
         catch (Exception error) when (error is HttpRequestException or IOException or System.Xml.XmlException) { return null; }

@@ -1,26 +1,13 @@
 using System.Runtime.InteropServices;
-using Windows.Security.Credentials.UI;
 
 namespace PiuLink.Host.Services;
 
-internal enum OwnerConfirmationMode { WindowsHello, LocalClick, Blocked }
+internal enum OwnerConfirmationMode { Password, LocalClick }
 
 internal static class OwnerConfirmation
 {
-    internal static OwnerConfirmationMode ForAvailability(UserConsentVerifierAvailability availability) =>
-        availability switch {
-            UserConsentVerifierAvailability.Available => OwnerConfirmationMode.WindowsHello,
-            UserConsentVerifierAvailability.DeviceNotPresent or UserConsentVerifierAvailability.NotConfiguredForUser
-                => OwnerConfirmationMode.LocalClick,
-            _ => OwnerConfirmationMode.Blocked
-        };
-
-    internal static async Task<OwnerConfirmationMode> GetModeAsync()
-    {
-        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return OwnerConfirmationMode.LocalClick;
-        try { return ForAvailability(await UserConsentVerifier.CheckAvailabilityAsync()); }
-        catch (Exception) { return OwnerConfirmationMode.Blocked; }
-    }
+    internal static OwnerConfirmationMode ForPasswordState(bool hasPassword) =>
+        hasPassword ? OwnerConfirmationMode.Password : OwnerConfirmationMode.LocalClick;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct InputSource { public uint DeviceType; public uint Origin; }

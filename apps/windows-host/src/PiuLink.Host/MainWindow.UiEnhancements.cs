@@ -104,6 +104,47 @@ public partial class MainWindow
     private void SendFilesToPhone_Click(object sender, RoutedEventArgs e) =>
         SendFilesToPhone();
 
+    private void HeaderSettingsSplit_Click(object sender, RoutedEventArgs e)
+    {
+        if (HeaderSettingsSplitButton?.ContextMenu is { } menu)
+        {
+            menu.PlacementTarget = HeaderSettingsSplitButton;
+            menu.IsOpen = true;
+        }
+    }
+
+    private void OpenUnifiedClient_Click(object sender, RoutedEventArgs e)
+    {
+        if (OpenIntegrated("Home"))
+        {
+            Hide();
+            return;
+        }
+        SetConsoleMode(showConsole: true);
+    }
+
+    private async void MatteAllowPublic_Click(object sender, RoutedEventArgs e)
+    {
+        if (_syncingBentoTiles || MatteAllowPublicCheckBox is null) return;
+        bool desired = MatteAllowPublicCheckBox.IsChecked == true;
+        try
+        {
+            if (!await ConfirmSettingsChangeAsync(
+                desired ? "允许公网直连" : "关闭公网直连",
+                desired ? "允许其他网络上的设备发起 P2P 或公网连接请求。" : "停止从公网地址发起直连。"))
+            {
+                MatteAllowPublicCheckBox.IsChecked = _deviceAccess?.PublicEnabled == true;
+                return;
+            }
+            await GetDeviceAccess().SetPublicAsync(desired, CancellationToken.None);
+            RefreshInviteRoute();
+        }
+        catch
+        {
+            MatteAllowPublicCheckBox.IsChecked = _deviceAccess?.PublicEnabled == true;
+        }
+    }
+
     private void OpenSecurityAccess_Click(object sender, RoutedEventArgs e)
     {
         if (DeviceAccessRequested())
@@ -149,15 +190,19 @@ public partial class MainWindow
         }
         else if (_snapshot is null)
         {
+            var hostPort = PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort;
+            var adminPort = PiuLink.Host.Core.Diagnostics.RustHostPortConfig.AdminPort;
             MatteEngineDot.Background = ResourceBrush(_isUiPreview ? "SuccessBrush" : "SubtleBrush");
             MatteEngineStatusText.Text = _isUiPreview
-                ? "UI 预览模式 · 被控引擎就绪 · 端口 48989/48990"
+                ? $"UI 预览模式 · 被控引擎就绪 · 端口 {hostPort}/{adminPort}"
                 : $"正在检查被控引擎… · Companion:{companionState} · File:{fileState}";
         }
         else if (_snapshot.IsReady)
         {
+            var hostPort = PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort;
+            var adminPort = PiuLink.Host.Core.Diagnostics.RustHostPortConfig.AdminPort;
             MatteEngineDot.Background = ResourceBrush("SuccessBrush");
-            MatteEngineStatusText.Text = $"被控引擎已就绪 · 端口 48989/48990 · Companion:{companionState} · File:{fileState}";
+            MatteEngineStatusText.Text = $"被控引擎已就绪 · 端口 {hostPort}/{adminPort} · Companion:{companionState} · File:{fileState}";
         }
         else
         {
@@ -184,8 +229,26 @@ public partial class MainWindow
         if (MatteInviteHintText is not null)
         {
             MatteInviteHintText.Text = _publishedInvite is not null
-                ? (string.IsNullOrWhiteSpace(InviteStatus?.Text) ? "P2P 邀请已开启，点击即可复制或展示二维码。" : InviteStatus.Text)
+                ? (string.IsNullOrWhiteSpace(InviteStatus?.Text) ? "P2P 邀请已开启，扫码或点击复制连接。" : InviteStatus.Text)
                 : "生成 P2P 邀请，在另一台设备上打开。";
+        }
+
+        if (MatteInlineQrBorder is not null && MatteInlineQrImage is not null)
+        {
+            var qr = CreateInviteQrBitmap(_publishedInvite?.Link);
+            MatteInlineQrImage.Source = qr;
+            MatteInlineQrBorder.Visibility = qr is not null ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        if (MatteAllowPublicCheckBox is not null && DeviceAccessRequested())
+        {
+            try
+            {
+                _syncingBentoTiles = true;
+                MatteAllowPublicCheckBox.IsChecked = GetDeviceAccess().PublicEnabled;
+            }
+            catch { }
+            finally { _syncingBentoTiles = false; }
         }
 
         if (MatteLiveSessionBanner is not null && MatteLiveSessionText is not null)

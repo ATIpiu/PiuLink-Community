@@ -64,6 +64,12 @@ pub(crate) struct LocalHostSummary {
     pub link: Option<zeroize::Zeroizing<String>>,
     pub approval_id: Option<uuid::Uuid>,
     pub approval_label: Option<String>,
+    pub has_password: bool,
+    pub public_enabled: bool,
+    pub host_port: u16,
+    pub addresses: Vec<String>,
+    pub host_fingerprint: Option<String>,
+    pub authorized_device_count: u32,
 }
 
 impl LocalHostSummary {
@@ -79,6 +85,16 @@ impl LocalHostSummary {
             link: state.link,
             approval_id,
             approval_label,
+            has_password: state.has_password,
+            public_enabled: state.public_enabled,
+            host_port: if state.host_port == 0 {
+                crate::devices::DEFAULT_PORT
+            } else {
+                state.host_port
+            },
+            addresses: state.addresses,
+            host_fingerprint: state.host_fingerprint,
+            authorized_device_count: state.authorized_device_count,
         }
     }
 }
@@ -187,6 +203,7 @@ pub(crate) fn change_authorized_device(
     executable: &Path,
     fingerprint: &str,
     command: &str,
+    password: Option<&str>,
     stop: &AtomicBool,
 ) -> Result<Vec<AuthorizedDeviceSummary>, String> {
     let target = access::Target::beside(executable)
@@ -202,6 +219,7 @@ pub(crate) fn change_authorized_device(
         access::Command::ChangeDevice {
             fingerprint: fingerprint.to_owned(),
             action,
+            password: password.map(|p| zeroize::Zeroizing::new(p.to_owned())),
         },
         stop,
     )?;
@@ -211,6 +229,66 @@ pub(crate) fn change_authorized_device(
         .into_iter()
         .map(AuthorizedDeviceSummary::from)
         .collect())
+}
+
+pub(crate) fn set_local_public(
+    executable: &Path,
+    enabled: bool,
+    password: Option<&str>,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target
+        .request(
+            access::Command::SetPublic {
+                enabled,
+                password: password.map(|p| zeroize::Zeroizing::new(p.to_owned())),
+            },
+            stop,
+        )
+        .map(LocalHostSummary::from_state)
+}
+
+pub(crate) fn set_local_password(
+    executable: &Path,
+    current_password: Option<&str>,
+    new_password: &str,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target
+        .request(
+            access::Command::SetPassword {
+                current_password: current_password.map(|p| zeroize::Zeroizing::new(p.to_owned())),
+                new_password: zeroize::Zeroizing::new(new_password.to_owned()),
+            },
+            stop,
+        )
+        .map(LocalHostSummary::from_state)
+}
+
+pub(crate) fn set_local_host_port(
+    executable: &Path,
+    port: Option<u16>,
+    password: Option<&str>,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target
+        .request(
+            access::Command::SetHostPort {
+                port,
+                password: password.map(|p| zeroize::Zeroizing::new(p.to_owned())),
+            },
+            stop,
+        )
+        .map(LocalHostSummary::from_state)
 }
 
 pub(crate) fn pair_local_device(

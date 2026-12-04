@@ -1326,9 +1326,10 @@ public class ComputerManagerService extends Service {
     private ComputerDetails resolveInvite(ComputerDetails details, HostInvite invite, boolean directOnly,
                                           java.util.function.IntConsumer progress) throws IOException, InterruptedException {
         DirectInviteTunnel.Path active = DirectInviteTunnel.active(ComputerManagerService.this, invite);
+        int defaultHttpPort = NvHTTP.getEffectiveDefaultHttpPort(ComputerManagerService.this);
         if (!directOnly && invite.hostKey != null) {
             if (progress != null) progress.accept(com.limelight.R.string.connection_probe_lan);
-            ComputerDetails local = pollAddresses(details, invitationLanAddresses(invite.localHints()),
+            ComputerDetails local = pollAddresses(details, invitationLanAddresses(invite.localHints(defaultHttpPort)),
                     SystemClock.elapsedRealtime() + 1500);
             if (local != null) return local;
         }
@@ -1336,7 +1337,7 @@ public class ComputerManagerService extends Service {
         if (!directOnly) {
             try {
                 if (progress != null) progress.accept(com.limelight.R.string.connection_lookup_invite);
-                published = invite.resolve();
+                published = invite.resolve(defaultHttpPort);
                 List<ComputerDetails.AddressTuple> preferred = invite.hostKey == null ? published : invitationLanAddresses(published);
                 ComputerDetails reachable = pollAddresses(details, preferred, SystemClock.elapsedRealtime() + DIRECT_LAN_PREFERENCE_WINDOW_MS);
                 if (reachable != null) return reachable;
@@ -1367,7 +1368,7 @@ public class ComputerManagerService extends Service {
             // invitation before falling back after a definitive (non-network) signaling error.
             if (!(failure instanceof DirectInviteTunnel.PublicDirectDisabled) &&
                     !(failure instanceof DirectInviteTunnel.PunchUnsuccessful) && !HostInvite.isTransient(failure)) {
-                published = invite.resolve();
+                published = invite.resolve(defaultHttpPort);
             }
             ComputerDetails slowRoute = pollAddresses(details, published);
             if (slowRoute != null) return slowRoute;

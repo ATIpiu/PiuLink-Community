@@ -299,8 +299,16 @@ static Task ParseDnsHost()
 {
     var endpoint = HostEndpoint.Parse("gaming-pc.tail1234.ts.net");
     Equal("gaming-pc.tail1234.ts.net", endpoint.Host);
-    Equal(47989, endpoint.Port);
+    Equal(48989, endpoint.Port);
     Equal("gaming-pc.tail1234.ts.net", endpoint.MoonlightTarget);
+
+    var customEndpoint = HostEndpoint.Parse("gaming-pc.tail1234.ts.net", 49100);
+    Equal(49100, customEndpoint.Port);
+    Equal("gaming-pc.tail1234.ts.net:49100", customEndpoint.MoonlightTarget);
+
+    var explicitOverride = HostEndpoint.Parse("192.168.1.50:47989", 49100);
+    Equal(47989, explicitOverride.Port);
+    Equal("192.168.1.50:47989", explicitOverride.MoonlightTarget);
     return Task.CompletedTask;
 }
 

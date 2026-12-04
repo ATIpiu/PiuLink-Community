@@ -76,16 +76,18 @@ public sealed class SunshineApiClient : IDisposable
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     private readonly HttpClient _httpClient;
-    private readonly Uri _endpoint;
+    private readonly Uri? _endpoint;
     private readonly bool _ownsHttpClient;
     private readonly SemaphoreSlim _virtualAppRegistration = new(1, 1);
 
+    private Uri EffectiveEndpoint => _endpoint ?? DefaultEndpoint;
+
     public SunshineApiClient(HttpClient httpClient, Uri? endpoint = null)
-        : this(httpClient, endpoint ?? DefaultEndpoint, ownsHttpClient: false)
+        : this(httpClient, endpoint, ownsHttpClient: false)
     {
     }
 
-    private SunshineApiClient(HttpClient httpClient, Uri endpoint, bool ownsHttpClient)
+    private SunshineApiClient(HttpClient httpClient, Uri? endpoint, bool ownsHttpClient)
     {
         _httpClient = httpClient;
         _endpoint = endpoint;
@@ -109,7 +111,7 @@ public sealed class SunshineApiClient : IDisposable
             Timeout = TimeSpan.FromSeconds(8)
         };
 
-        return new SunshineApiClient(httpClient, DefaultEndpoint, ownsHttpClient: true);
+        return new SunshineApiClient(httpClient, endpoint: null, ownsHttpClient: true);
     }
 
     public async Task<SunshineOverview> GetOverviewAsync(
@@ -118,10 +120,10 @@ public sealed class SunshineApiClient : IDisposable
         CancellationToken cancellationToken = default)
     {
         ValidateCredentials(username, password);
-
-        var appsTask = GetTextAsync(new Uri(_endpoint, "api/apps"),
+        var endpoint = EffectiveEndpoint;
+        var appsTask = GetTextAsync(new Uri(endpoint, "api/apps"),
             username, password, cancellationToken);
-        var clientsTask = GetTextAsync(new Uri(_endpoint, "api/clients/list"),
+        var clientsTask = GetTextAsync(new Uri(endpoint, "api/clients/list"),
             username, password, cancellationToken);
         var stateTask = GetJsonAsync("api/piulink/state", username, password, cancellationToken);
         await Task.WhenAll(appsTask, clientsTask, stateTask);
@@ -153,7 +155,7 @@ public sealed class SunshineApiClient : IDisposable
     public async Task<bool> ConfigureDeviceAccessAsync(string action, string owner, string username, string password,
         CancellationToken token, string? name = null, string? certificate = null, string? requestId = null, string? address = null)
     {
-        if (!_endpoint.IsLoopback) throw new InvalidOperationException("Device access administration is local.");
+        if (!EffectiveEndpoint.IsLoopback) throw new InvalidOperationException("Device access administration is local.");
         using var request = CreateRequest(HttpMethod.Post, "api/piulink/device-access", username, password);
         request.Content = JsonContent.Create(new { action, owner, name, certificate, requestId, address });
         using var response = await _httpClient.SendAsync(request, token).ConfigureAwait(false);
@@ -843,7 +845,7 @@ public sealed class SunshineApiClient : IDisposable
         CancellationToken cancellationToken)
     {
         return JsonDocument.Parse(await GetTextAsync(
-            new Uri(_endpoint, relativePath), username, password, cancellationToken));
+            new Uri(EffectiveEndpoint, relativePath), username, password, cancellationToken));
     }
 
     private async Task<Dictionary<string, JsonElement>> GetConfigurationAsync(
@@ -1033,7 +1035,7 @@ public sealed class SunshineApiClient : IDisposable
         string relativePath,
         string username,
         string password) =>
-        CreateRequest(method, new Uri(_endpoint, relativePath), username, password);
+        CreateRequest(method, new Uri(EffectiveEndpoint, relativePath), username, password);
 
     private static HttpRequestMessage CreateRequest(
         HttpMethod method,
@@ -1051,10 +1053,11 @@ public sealed class SunshineApiClient : IDisposable
 
     private Uri BuildServerInfoUri()
     {
-        var builder = new UriBuilder(_endpoint)
+        var endpoint = EffectiveEndpoint;
+        var builder = new UriBuilder(endpoint)
         {
             Scheme = Uri.UriSchemeHttp,
-            Port = _endpoint.Port - 1,
+            Port = endpoint.Port - 1,
             Path = "serverinfo",
             Query = "uniqueid=piulink-host"
         };

@@ -587,6 +587,8 @@ public final class MatteHomeController {
                 obj.put("perfOverlay", prefs.getBoolean("checkbox_enable_perf_overlay", false));
                 obj.put("transparent", prefs.getBoolean(PREF_TRANSPARENT, true));
                 obj.put("reducedMotion", prefs.getBoolean(PREF_REDUCED_MOTION, false));
+                obj.put("customPort", NvHTTP.getConfiguredCustomHttpPort(activity));
+                obj.put("defaultPort", NvHTTP.DEFAULT_HTTP_PORT);
                 obj.put("version", BuildConfig.VERSION_NAME);
             } catch (JSONException ignored) {
             }
@@ -608,6 +610,20 @@ public final class MatteHomeController {
                     try {
                         int kbps = Math.max(500, Math.min(150000, Math.round(Float.parseFloat(val))));
                         editor.putInt(key, kbps);
+                    } catch (NumberFormatException ignored) {
+                        return;
+                    }
+                    break;
+                case NvHTTP.PREF_CUSTOM_HTTP_PORT:
+                    try {
+                        int port = Integer.parseInt(val.trim());
+                        if (port == 0) {
+                            editor.remove(NvHTTP.PREF_CUSTOM_HTTP_PORT);
+                        } else if (port >= NvHTTP.MIN_CUSTOM_PORT && port <= NvHTTP.MAX_CUSTOM_PORT) {
+                            editor.putInt(NvHTTP.PREF_CUSTOM_HTTP_PORT, port);
+                        } else {
+                            return;
+                        }
                     } catch (NumberFormatException ignored) {
                         return;
                     }

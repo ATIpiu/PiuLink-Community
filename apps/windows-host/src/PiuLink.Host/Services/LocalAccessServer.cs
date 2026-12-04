@@ -25,12 +25,15 @@ internal sealed class LocalAccessServer : IDisposable
     };
 
     private sealed record Request(int Version, string Command, string? Pin, string? Name, string? Approval,
-        string? LanguageCode, string? DeviceFingerprint);
+        string? LanguageCode, string? DeviceFingerprint, string? Password = null, string? NewPassword = null,
+        bool? PublicEnabled = null, int? HostPort = null);
     private sealed record Approval(Guid Id, string Label);
     private sealed record Languages(string Selected, IReadOnlyList<LanguageOption> Options);
     private sealed record Device(string Fingerprint, string Name, bool Trusted, DateTimeOffset LastConnected);
     private sealed record State(bool Ready, bool Enabled, string? Link, Approval? Approval, ulong InvitationPresentations,
-        Languages? Languages = null, Device[]? Devices = null, string? DeviceOutcome = null);
+        Languages? Languages = null, Device[]? Devices = null, string? DeviceOutcome = null,
+        bool? HasPassword = null, bool? PublicEnabled = null, int? HostPort = null,
+        string[]? Addresses = null, string? HostFingerprint = null, int? AuthorizedDeviceCount = null);
     private sealed record Reply(int Version, State? State, string? Error);
 
     private readonly MainWindow _window;
@@ -186,14 +189,18 @@ internal sealed class LocalAccessServer : IDisposable
                         "revokeDeviceTrust" => false,
                         _ => null
                     };
-                    var changed = await _window.ChangeNativeDeviceAsync(fingerprint, trusted, stop);
+                    var changed = await _window.ChangeNativeDeviceAsync(fingerprint, trusted, stop, request.Password);
                     if (changed == MainWindow.NativeDeviceResult.Stale)
                         return new(1, null, "设备状态已更改，或本机接收组件未完成操作。请刷新后重试。");
                     outcome = changed == MainWindow.NativeDeviceResult.Changed ? "changed" : "declined";
                 }
                 var devices = _window.NativeAuthorizedDevices().Select(device =>
                     new Device(device.KeyFingerprint, device.Name, device.Trusted, device.LastConnected)).ToArray();
-                return new(1, new(false, false, null, null, 0, Devices: devices, DeviceOutcome: outcome), null);
+                var snap = _window.ReadNativeHostSettingsSnapshot();
+                return new(1, new(false, false, null, null, 0, Devices: devices, DeviceOutcome: outcome,
+                    HasPassword: snap.HasPassword, PublicEnabled: snap.PublicEnabled, HostPort: snap.HostPort,
+                    Addresses: snap.Addresses, HostFingerprint: snap.HostFingerprint,
+                    AuthorizedDeviceCount: snap.AuthorizedDeviceCount), null);
             }
             var initial = _window.NativeAccessState();
             switch (request.Command)
@@ -205,6 +212,15 @@ internal sealed class LocalAccessServer : IDisposable
                     break;
                 case "disableInvite":
                     _window.DisableInvitation();
+                    break;
+                case "setPublic":
+                    await _window.SetNativePublicAsync(request.PublicEnabled == true, request.Password, stop);
+                    break;
+                case "setPassword":
+                    await _window.SetNativePasswordAsync(request.Password, request.NewPassword ?? "", stop);
+                    break;
+                case "setHostPort":
+                    await _window.SetNativeHostPortAsync(request.HostPort is > 0 ? request.HostPort : null, request.Password, stop);
                     break;
                 case "pair" when initial.Ready && request.Pin is { Length: 4 } pin &&
                     SunshineApiClient.IsValidPairingPin(pin) &&
@@ -221,8 +237,13 @@ internal sealed class LocalAccessServer : IDisposable
                     return new(1, null, "本机接收服务未就绪，或操作参数无效。");
             }
             var (ready, enabled, link, id, label, presentations) = _window.NativeAccessState();
+            var settingsSnapshot = _window.ReadNativeHostSettingsSnapshot();
             return new(1, new(ready, enabled, link, id is { } pending && label is { Length: > 0 }
-                ? new(pending, label.Length <= 140 ? label : label[..140]) : null, presentations), null);
+                ? new(pending, label.Length <= 140 ? label : label[..140]) : null, presentations,
+                HasPassword: settingsSnapshot.HasPassword, PublicEnabled: settingsSnapshot.PublicEnabled,
+                HostPort: settingsSnapshot.HostPort, Addresses: settingsSnapshot.Addresses,
+                HostFingerprint: settingsSnapshot.HostFingerprint,
+                AuthorizedDeviceCount: settingsSnapshot.AuthorizedDeviceCount), null);
         }
         catch (OperationCanceledException) { throw; }
         catch (InvalidOperationException error)

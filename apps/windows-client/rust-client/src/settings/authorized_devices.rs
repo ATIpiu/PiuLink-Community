@@ -117,6 +117,7 @@ impl Dialog {
                     access::Command::ChangeDevice {
                         fingerprint: device.fingerprint.clone(),
                         action,
+                        password: None,
                     },
                     "请在本机窗口中确认设备权限变更…",
                 );

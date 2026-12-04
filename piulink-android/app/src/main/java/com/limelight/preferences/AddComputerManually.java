@@ -339,7 +339,7 @@ public class AddComputerManually extends ThemedActivity {
         if (host.startsWith("[") && host.endsWith("]")) host = host.substring(1, host.length() - 1);
         ComputerDetails details = new ComputerDetails();
         details.manualAddress = new ComputerDetails.AddressTuple(host,
-                address.getPort() == -1 ? NvHTTP.DEFAULT_HTTP_PORT : address.getPort());
+                address.getPort() == -1 ? NvHTTP.getEffectiveDefaultHttpPort(this) : address.getPort());
         try {
             connectedId.set(binder.addDirect(details.manualAddress, expectedHostId, pin, password, askOwner, cancellation));
             if (connectedId.get() != null) return R.string.addpc_success;

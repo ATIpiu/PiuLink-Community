@@ -292,6 +292,28 @@
 
         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0"
                     shell:WindowChrome.IsHitTestVisibleInChrome="True">
+          <Button x:Name="HeaderSettingsSplitButton"
+                  Style="{StaticResource CompactPillButtonStyle}"
+                  MinHeight="27"
+                  Padding="10,2"
+                  Margin="0,0,8,0"
+                  FontSize="12"
+                  VerticalAlignment="Center"
+                  Click="HeaderSettingsSplit_Click"
+                  ToolTip="切换客户端设置或被控端设置">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock Text="&#xE713;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,5,0" />
+              <TextBlock Text="设置" VerticalAlignment="Center" />
+              <TextBlock Text="&#xE70D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="9" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" Margin="5,1,0,0" />
+            </StackPanel>
+            <Button.ContextMenu>
+              <ContextMenu x:Name="HeaderSettingsMenu">
+                <MenuItem Header="客户端设置（连接工作台）" Click="OpenUnifiedClient_Click" />
+                <MenuItem Header="被控端设置（安全与端口）" Click="OpenSecurityAccess_Click" />
+                <MenuItem Header="被控端控制台与诊断" Click="SwitchToConsole_Click" />
+              </ContextMenu>
+            </Button.ContextMenu>
+          </Button>
           <Button x:Name="MinimizeWindowButton" Style="{StaticResource CaptionButtonStyle}"
                   ToolTip="最小化" AutomationProperties.Name="最小化" Click="MinimizeWindow_Click">
             <TextBlock Text="&#xE921;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" />
@@ -308,296 +330,371 @@
       </Grid>
 
       <!-- ========================================================================= -->
-      <!-- MATTE GLASS HOST HOME STAGE (Default Initial View)                        -->
+      <!-- MATTE GLASS UNIFIED SPLIT HOME STAGE (Left: Client · Right: Host Invite)  -->
       <!-- ========================================================================= -->
       <Grid x:Name="MatteHomeStage" Grid.Row="1" Visibility="Visible">
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-          <Grid MinHeight="520">
-            <Border Width="468"
-                    MaxWidth="500"
-                    HorizontalAlignment="Center"
-                    VerticalAlignment="Center"
-                    Margin="24,10,24,26"
-                    Background="{DynamicResource FrostedCardGradientBrush}"
-                    BorderBrush="{DynamicResource GlassRimBrush}"
-                    BorderThickness="1.2"
-                    CornerRadius="24"
-                    Padding="24,22,24,18">
-              <Border.Effect>
-                <DropShadowEffect BlurRadius="34" ShadowDepth="8" Direction="270" Opacity="0.16" Color="#324E58" />
-              </Border.Effect>
-              <StackPanel>
-                <!-- Hero Card Header -->
-                <Grid>
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                  </Grid.ColumnDefinitions>
-                  <TextBlock Text="让此电脑被连接"
-                             FontFamily="{StaticResource DisplayFont}"
-                             FontSize="20"
-                             FontWeight="SemiBold"
-                             Foreground="{DynamicResource TextBrush}"
-                             VerticalAlignment="Center" />
-                  <Border Grid.Column="1"
-                          Background="#EBFFFFFF"
-                          BorderBrush="{DynamicResource BorderBrush}"
-                          BorderThickness="1"
-                          CornerRadius="10"
-                          Padding="10,4"
-                          VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal">
-                      <TextBlock Text="&#xE7F4;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5"
-                                 Foreground="{DynamicResource PrimaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
-                      <TextBlock x:Name="MatteHostNameText"
-                                 Text="PiuLink Host"
-                                 FontSize="12"
+          <Grid MaxWidth="900" Margin="24,10,24,24" VerticalAlignment="Center">
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <Grid Grid.Row="0">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.04*" />
+                <ColumnDefinition Width="18" />
+                <ColumnDefinition Width="0.96*" />
+              </Grid.ColumnDefinitions>
+
+              <!-- LEFT CARD: Connect to Computer (Unified Client Entry) -->
+              <Border Grid.Column="0"
+                      Background="{DynamicResource FrostedCardGradientBrush}"
+                      BorderBrush="{DynamicResource GlassRimBrush}"
+                      BorderThickness="1.2"
+                      CornerRadius="24"
+                      Padding="24,22,24,20"
+                      VerticalAlignment="Stretch">
+                <Border.Effect>
+                  <DropShadowEffect BlurRadius="30" ShadowDepth="7" Direction="270" Opacity="0.14" Color="#324E58" />
+                </Border.Effect>
+                <DockPanel LastChildFill="True">
+                  <StackPanel DockPanel.Dock="Bottom" Margin="0,14,0,0">
+                    <Button x:Name="MatteOpenClientButton"
+                            Style="{StaticResource PrimaryButtonStyle}"
+                            MinHeight="40"
+                            Click="OpenUnifiedClient_Click">
+                      <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE7F4;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0" />
+                        <TextBlock Text="打开一体化控制工作台" VerticalAlignment="Center" />
+                      </StackPanel>
+                    </Button>
+                    <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,14,0,6" />
+                    <Button x:Name="MatteSendFilesRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="SendFilesToPhone_Click">
+                      <Grid>
+                        <Grid.ColumnDefinitions>
+                          <ColumnDefinition Width="26" />
+                          <ColumnDefinition Width="*" />
+                          <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="&#xE724;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="1" Text="发送文件到手机" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
+                      </Grid>
+                    </Button>
+                    <Button x:Name="MatteDisplaysRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="OpenDisplaysConsole_Click">
+                      <Grid>
+                        <Grid.ColumnDefinitions>
+                          <ColumnDefinition Width="26" />
+                          <ColumnDefinition Width="*" />
+                          <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="&#xE7F4;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="1" Text="显示器与虚拟超级屏" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
+                      </Grid>
+                    </Button>
+                    <Button x:Name="MatteAdvancedConsoleRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="SwitchToConsole_Click">
+                      <Grid>
+                        <Grid.ColumnDefinitions>
+                          <ColumnDefinition Width="26" />
+                          <ColumnDefinition Width="*" />
+                          <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="&#xE713;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Top" Margin="0,2,0,0" />
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                          <TextBlock Text="高级控制台与诊断" FontSize="13.5" FontWeight="Medium" />
+                          <TextBlock Text="Tailscale / 网络唤醒 / SSH / 日志 / 检查更新" FontSize="11" Foreground="{DynamicResource SubtleBrush}" Margin="0,1.5,0,0" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
+                      </Grid>
+                    </Button>
+                  </StackPanel>
+
+                  <StackPanel>
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                      </Grid.ColumnDefinitions>
+                      <TextBlock Text="连接其他电脑"
+                                 FontFamily="{StaticResource DisplayFont}"
+                                 FontSize="20"
                                  FontWeight="SemiBold"
                                  Foreground="{DynamicResource TextBrush}"
                                  VerticalAlignment="Center" />
-                    </StackPanel>
-                  </Border>
-                </Grid>
+                      <Border Grid.Column="1" Background="#EBFFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="9,3.5" VerticalAlignment="Center">
+                        <TextBlock Text="控制端" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource PrimaryBrush}" />
+                      </Border>
+                    </Grid>
+                    <TextBlock Text="控制端与被控端共享同一工作台。在客户端首页可直接管理远端主机、生成本机邀请、配置密码与自定义端口。"
+                               FontSize="12.5"
+                               Foreground="{DynamicResource MutedBrush}"
+                               TextWrapping="Wrap"
+                               Margin="0,12,0,0" />
+                    <Border Background="#B8EEF4F3" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="14" Padding="14,12" Margin="0,16,0,0">
+                      <StackPanel>
+                        <TextBlock Text="快速连接提示" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" />
+                        <TextBlock Text="默认统一使用 PiuLink 端口 48989（可在客户端或被控端高级设置按需自定义）。"
+                                   FontSize="11.5" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                      </StackPanel>
+                    </Border>
+                  </StackPanel>
+                </DockPanel>
+              </Border>
 
-                <!-- Live Readiness Status Pill -->
-                <Border Background="#B8EEF4F3"
-                        BorderBrush="{DynamicResource BorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="12"
-                        Padding="12,9"
-                        Margin="0,14,0,0">
+              <!-- RIGHT CARD: Let This PC Be Connected (Host QR + Quick Access) -->
+              <Border Grid.Column="2"
+                      Background="{DynamicResource FrostedCardGradientBrush}"
+                      BorderBrush="{DynamicResource GlassRimBrush}"
+                      BorderThickness="1.2"
+                      CornerRadius="24"
+                      Padding="24,22,24,20"
+                      VerticalAlignment="Stretch">
+                <Border.Effect>
+                  <DropShadowEffect BlurRadius="34" ShadowDepth="8" Direction="270" Opacity="0.16" Color="#324E58" />
+                </Border.Effect>
+                <StackPanel>
                   <Grid>
                     <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="Auto" />
                       <ColumnDefinition Width="*" />
                       <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <Border x:Name="MatteEngineDot" Width="7.5" Height="7.5" CornerRadius="4"
-                            Background="{DynamicResource SubtleBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
-                    <TextBlock x:Name="MatteEngineStatusText"
-                               Grid.Column="1"
-                               Text="正在检查被控服务与网络…"
-                               FontSize="12.5"
+                    <TextBlock Text="让此电脑被连接"
+                               FontFamily="{StaticResource DisplayFont}"
+                               FontSize="20"
                                FontWeight="SemiBold"
                                Foreground="{DynamicResource TextBrush}"
-                               TextTrimming="CharacterEllipsis"
-                               VerticalAlignment="Center"
-                               Margin="0,0,8,0" />
-                    <TextBlock Grid.Column="2"
-                               Text="Host"
-                               FontSize="11.5"
-                               FontWeight="SemiBold"
-                               Foreground="{DynamicResource SubtleBrush}"
                                VerticalAlignment="Center" />
+                    <Border Grid.Column="1"
+                            Background="#EBFFFFFF"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Padding="10,4"
+                            VerticalAlignment="Center">
+                      <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE7F4;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5"
+                                   Foreground="{DynamicResource PrimaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                        <TextBlock x:Name="MatteHostNameText"
+                                   Text="PiuLink Host"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextBrush}"
+                                   VerticalAlignment="Center" />
+                      </StackPanel>
+                    </Border>
                   </Grid>
-                </Border>
 
-                <!-- Live Capability & Invite Hint -->
-                <TextBlock x:Name="MatteCapabilityText"
-                           Text="虚拟屏 · OpenSSH · Tailscale · 已授权 0 台设备"
-                           FontSize="11.5"
-                           Foreground="{DynamicResource MutedBrush}"
-                           TextWrapping="Wrap"
-                           Margin="2,10,2,0" />
-                <TextBlock x:Name="MatteInviteHintText"
-                           Text="生成 P2P 邀请，在另一台设备上打开。"
-                           FontSize="12.5"
-                           Foreground="{DynamicResource TextBrush}"
-                           TextWrapping="Wrap"
-                           Margin="2,4,2,0" />
+                  <Border Background="#B8EEF4F3"
+                          BorderBrush="{DynamicResource BorderBrush}"
+                          BorderThickness="1"
+                          CornerRadius="12"
+                          Padding="12,9"
+                          Margin="0,14,0,0">
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                      </Grid.ColumnDefinitions>
+                      <Border x:Name="MatteEngineDot" Width="7.5" Height="7.5" CornerRadius="4"
+                              Background="{DynamicResource SubtleBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                      <TextBlock x:Name="MatteEngineStatusText"
+                                 Grid.Column="1"
+                                 Text="正在检查被控服务与网络…"
+                                 FontSize="12.5"
+                                 FontWeight="SemiBold"
+                                 Foreground="{DynamicResource TextBrush}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center"
+                                 Margin="0,0,8,0" />
+                      <TextBlock Grid.Column="2"
+                                 Text="Host"
+                                 FontSize="11.5"
+                                 FontWeight="SemiBold"
+                                 Foreground="{DynamicResource SubtleBrush}"
+                                 VerticalAlignment="Center" />
+                    </Grid>
+                  </Border>
 
-                <!-- Live Stream Pill on Matte Home (visible when streaming) -->
-                <Border x:Name="MatteLiveSessionBanner"
-                        Visibility="Collapsed"
-                        Background="{DynamicResource SuccessFillBrush}"
-                        BorderBrush="#4D2E7D5B"
-                        BorderThickness="1"
-                        CornerRadius="12"
-                        Padding="12,8"
-                        Margin="0,12,0,0">
-                  <Grid>
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="*" />
-                      <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <TextBlock x:Name="MatteLiveSessionText"
-                               Text="正在被远程连接"
-                               FontSize="12.5"
-                               FontWeight="SemiBold"
-                               Foreground="{DynamicResource SuccessBrush}"
-                               VerticalAlignment="Center" />
-                    <Button Grid.Column="1"
-                            Content="断开串流"
-                            Style="{StaticResource DangerCompactPillStyle}"
-                            Click="DisconnectActiveStream_Click" />
-                  </Grid>
-                </Border>
+                  <TextBlock x:Name="MatteCapabilityText"
+                             Text="虚拟屏 · OpenSSH · Tailscale · 已授权 0 台设备"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource MutedBrush}"
+                             TextWrapping="Wrap"
+                             Margin="2,10,2,0" />
+                  <TextBlock x:Name="MatteInviteHintText"
+                             Text="生成 P2P 邀请，在另一台设备上打开。"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource TextBrush}"
+                             TextWrapping="Wrap"
+                             Margin="2,4,2,0" />
 
-                <!-- Incoming Pairing Request Pill on Matte Home -->
-                <Border Visibility="{Binding Visibility, ElementName=PunchApproval}"
-                        Background="{DynamicResource WarningFillBrush}"
-                        BorderBrush="#4DA86820"
-                        BorderThickness="1"
-                        CornerRadius="12"
-                        Padding="12,9"
-                        Margin="0,12,0,0">
-                  <DockPanel>
-                    <Button DockPanel.Dock="Right" Content="忽略" Style="{StaticResource CompactPillButtonStyle}"
-                            Click="DeclinePunch_Click" Margin="6,0,0,0" VerticalAlignment="Center" />
-                    <Button DockPanel.Dock="Right" Content="{Binding Content, ElementName=PunchApproval}" Style="{StaticResource PrimaryCompactPillStyle}"
-                            Click="ApprovePunch_Click" VerticalAlignment="Center" />
-                    <TextBlock Text="收到远程配对请求" FontSize="12.5" FontWeight="SemiBold"
-                               Foreground="{DynamicResource WarningBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
-                  </DockPanel>
-                </Border>
+                  <Border x:Name="MatteInlineQrBorder"
+                          Visibility="Collapsed"
+                          Background="#F5FFFFFF"
+                          BorderBrush="{DynamicResource BorderBrush}"
+                          BorderThickness="1"
+                          CornerRadius="14"
+                          Padding="10"
+                          Margin="0,12,0,0"
+                          HorizontalAlignment="Center">
+                    <Image x:Name="MatteInlineQrImage" Width="116" Height="116" Stretch="Uniform" />
+                  </Border>
 
-                <!-- Primary Invite Actions -->
-                <Button x:Name="MatteGenerateInviteButton"
-                        Style="{StaticResource PrimaryButtonStyle}"
-                        MinHeight="40"
-                        Margin="0,15,0,0"
-                        Click="Invite_Click">
-                  <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="&#xE71B;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0" />
-                    <TextBlock x:Name="MatteGenerateInviteLabel" Text="生成 P2P 邀请" VerticalAlignment="Center" />
-                  </StackPanel>
-                </Button>
+                  <Border x:Name="MatteLiveSessionBanner"
+                          Visibility="Collapsed"
+                          Background="{DynamicResource SuccessFillBrush}"
+                          BorderBrush="#4D2E7D5B"
+                          BorderThickness="1"
+                          CornerRadius="12"
+                          Padding="12,8"
+                          Margin="0,12,0,0">
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                      </Grid.ColumnDefinitions>
+                      <TextBlock x:Name="MatteLiveSessionText"
+                                 Text="正在被远程连接"
+                                 FontSize="12.5"
+                                 FontWeight="SemiBold"
+                                 Foreground="{DynamicResource SuccessBrush}"
+                                 VerticalAlignment="Center" />
+                      <Button Grid.Column="1"
+                              Content="断开串流"
+                              Style="{StaticResource DangerCompactPillStyle}"
+                              Click="DisconnectActiveStream_Click" />
+                    </Grid>
+                  </Border>
 
-                <Grid Margin="0,9,0,0">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="8" />
-                    <ColumnDefinition Width="*" />
-                  </Grid.ColumnDefinitions>
-                  <Button x:Name="MatteShowQrButton" Grid.Column="0" MinHeight="35" Click="ShowInviteQr">
+                  <Border Visibility="{Binding Visibility, ElementName=PunchApproval}"
+                          Background="{DynamicResource WarningFillBrush}"
+                          BorderBrush="#4DA86820"
+                          BorderThickness="1"
+                          CornerRadius="12"
+                          Padding="12,9"
+                          Margin="0,12,0,0">
+                    <DockPanel>
+                      <Button DockPanel.Dock="Right" Content="忽略" Style="{StaticResource CompactPillButtonStyle}"
+                              Click="DeclinePunch_Click" Margin="6,0,0,0" VerticalAlignment="Center" />
+                      <Button DockPanel.Dock="Right" Content="{Binding Content, ElementName=PunchApproval}" Style="{StaticResource PrimaryCompactPillStyle}"
+                              Click="ApprovePunch_Click" VerticalAlignment="Center" />
+                      <TextBlock Text="收到远程配对请求" FontSize="12.5" FontWeight="SemiBold"
+                                 Foreground="{DynamicResource WarningBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                    </DockPanel>
+                  </Border>
+
+                  <Button x:Name="MatteGenerateInviteButton"
+                          Style="{StaticResource PrimaryButtonStyle}"
+                          MinHeight="40"
+                          Margin="0,14,0,0"
+                          Click="Invite_Click">
                     <StackPanel Orientation="Horizontal">
-                      <TextBlock Text="&#xED14;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12.5" Foreground="{DynamicResource PrimaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
-                      <TextBlock Text="显示二维码" VerticalAlignment="Center" />
+                      <TextBlock Text="&#xE71B;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0" />
+                      <TextBlock x:Name="MatteGenerateInviteLabel" Text="生成 P2P 邀请" VerticalAlignment="Center" />
                     </StackPanel>
                   </Button>
-                  <Button x:Name="MatteCopyInviteButton" Grid.Column="2" MinHeight="35" Click="Invite_Click">
-                    <StackPanel Orientation="Horizontal">
-                      <TextBlock Text="&#xE8C8;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12.5" Foreground="{DynamicResource PrimaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
-                      <TextBlock Text="复制邀请" VerticalAlignment="Center" />
-                    </StackPanel>
+
+                  <Grid Margin="0,8,0,0">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="8" />
+                      <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Button x:Name="MatteShowQrButton" Grid.Column="0" MinHeight="34" Click="ShowInviteQr">
+                      <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xED14;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12.5" Foreground="{DynamicResource PrimaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                        <TextBlock Text="放大二维码" VerticalAlignment="Center" />
+                      </StackPanel>
+                    </Button>
+                    <Button x:Name="MatteCopyInviteButton" Grid.Column="2" MinHeight="34" Click="Invite_Click">
+                      <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="&#xE8C8;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12.5" Foreground="{DynamicResource PrimaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                        <TextBlock Text="复制邀请" VerticalAlignment="Center" />
+                      </StackPanel>
+                    </Button>
+                  </Grid>
+
+                  <Button x:Name="MatteStopInviteButton"
+                          Content="关闭当前邀请"
+                          Style="{StaticResource DangerCompactPillStyle}"
+                          Visibility="{Binding Visibility, ElementName=StopInviteButton}"
+                          Click="StopInvite_Click"
+                          Margin="0,8,0,0" />
+
+                  <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,14,0,8" />
+
+                  <CheckBox x:Name="MatteAllowPublicCheckBox"
+                            Content="允许公网直连（跨网 P2P / 公网请求）"
+                            FontSize="12.5"
+                            Margin="2,0,0,6"
+                            Click="MatteAllowPublic_Click" />
+
+                  <Button x:Name="MatteSecurityRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="OpenSecurityAccess_Click">
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="26" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                      </Grid.ColumnDefinitions>
+                      <TextBlock Text="&#xE8D7;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="1" Text="连接密码、高级端口与已授权设备" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
+                    </Grid>
                   </Button>
-                </Grid>
 
-                <Button x:Name="MatteStopInviteButton"
-                        Content="关闭当前邀请"
-                        Style="{StaticResource DangerCompactPillStyle}"
-                        Visibility="{Binding Visibility, ElementName=StopInviteButton}"
-                        Click="StopInvite_Click"
-                        Margin="0,8,0,0" />
+                  <Button x:Name="MatteWebAccessRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="OpenWebAccess">
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="26" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                      </Grid.ColumnDefinitions>
+                      <TextBlock Text="&#xE774;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="1" Text="网页访问" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
+                    </Grid>
+                  </Button>
+                </StackPanel>
+              </Border>
+            </Grid>
 
-                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,16,0,6" />
-
-                <!-- 5 Clean Action Rows -->
-                <Button x:Name="MatteSecurityRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="OpenSecurityAccess_Click">
-                  <Grid>
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="26" />
-                      <ColumnDefinition Width="*" />
-                      <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Text="&#xE8D7;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="1" Text="安全密码与访问授权" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
-                  </Grid>
-                </Button>
-
-                <Button x:Name="MatteWebAccessRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="OpenWebAccess">
-                  <Grid>
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="26" />
-                      <ColumnDefinition Width="*" />
-                      <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Text="&#xE774;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="1" Text="网页访问" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
-                  </Grid>
-                </Button>
-
-                <Button x:Name="MatteSendFilesRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="SendFilesToPhone_Click">
-                  <Grid>
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="26" />
-                      <ColumnDefinition Width="*" />
-                      <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Text="&#xE724;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="1" Text="发送文件到手机" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
-                  </Grid>
-                </Button>
-
-                <Button x:Name="MatteDisplaysRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="OpenDisplaysConsole_Click">
-                  <Grid>
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="26" />
-                      <ColumnDefinition Width="*" />
-                      <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Text="&#xE7F4;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="1" Text="显示器与虚拟超级屏" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
-                  </Grid>
-                </Button>
-
-                <Button x:Name="MatteAdvancedConsoleRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="SwitchToConsole_Click">
-                  <Grid>
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="26" />
-                      <ColumnDefinition Width="*" />
-                      <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Text="&#xE713;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Top" Margin="0,2,0,0" />
-                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                      <TextBlock Text="高级控制台与诊断" FontSize="13.5" FontWeight="Medium" />
-                      <TextBlock Text="Tailscale / 网络唤醒 / SSH / 日志 / 检查更新" FontSize="11" Foreground="{DynamicResource SubtleBrush}" Margin="0,1.5,0,0" TextTrimming="CharacterEllipsis" />
-                    </StackPanel>
-                    <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
-                  </Grid>
-                </Button>
-
-                <!-- Frosted Community Capsule Strip -->
-                <Border x:Name="MatteCommunityStrip"
-                        Background="#99FFFFFF"
-                        BorderBrush="{DynamicResource GlassRimBrush}"
-                        BorderThickness="1"
-                        CornerRadius="14"
-                        Padding="6,5"
-                        Margin="0,12,0,0">
-                  <WrapPanel Orientation="Horizontal" HorizontalAlignment="Center">
-                    <Button Content="GitHub 开源"
-                            Style="{StaticResource MatteCommunityPillButtonStyle}"
-                            Tag="https://github.com/ATIpiu/PiuLink-Community"
-                            Click="OpenCommunityLink_Click"
-                            ToolTip="打开 GitHub 开源仓库" />
-                    <Button Content="BUG 反馈群"
-                            Style="{StaticResource MatteCommunityPillButtonStyle}"
-                            Tag="https://blog.atipiu.org/community/"
-                            Click="OpenCommunityLink_Click"
-                            ToolTip="加入 QQ 交流与 BUG 反馈群" />
-                    <Button Content="B站 @ATIPIU"
-                            Style="{StaticResource MatteCommunityPillButtonStyle}"
-                            Tag="https://space.bilibili.com/113593166"
-                            Click="OpenCommunityLink_Click"
-                            ToolTip="访问哔哩哔哩 @ATIPIU 主页" />
-                    <Button Content="博客与社媒"
-                            Style="{StaticResource MatteCommunityPillButtonStyle}"
-                            Click="OpenAboutCommunity_Click"
-                            ToolTip="查看关于、博客与社媒入口" />
-                  </WrapPanel>
-                </Border>
-
-                <!-- Card Footer -->
-                <DockPanel Margin="4,12,4,0">
-                  <TextBlock DockPanel.Dock="Right" Text="对应 Windows Host 功能入口" FontSize="11" Foreground="{DynamicResource SubtleBrush}" />
-                  <TextBlock x:Name="MatteVersionFooterText" Text="ATIPiu Labs" FontSize="11" Foreground="{DynamicResource SubtleBrush}" />
-                </DockPanel>
-              </StackPanel>
+            <!-- Unified Bottom Community Capsule & Version Strip -->
+            <Border x:Name="MatteCommunityStrip"
+                    Grid.Row="1"
+                    Background="#99FFFFFF"
+                    BorderBrush="{DynamicResource GlassRimBrush}"
+                    BorderThickness="1"
+                    CornerRadius="14"
+                    Padding="12,6"
+                    Margin="0,14,0,0">
+              <DockPanel>
+                <TextBlock x:Name="MatteVersionFooterText" DockPanel.Dock="Left" Text="ATIPiu Labs" FontSize="11.5"
+                           Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" Margin="4,0,12,0" />
+                <WrapPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                  <Button Content="GitHub 开源"
+                          Style="{StaticResource MatteCommunityPillButtonStyle}"
+                          Tag="https://github.com/ATIpiu/PiuLink-Community"
+                          Click="OpenCommunityLink_Click"
+                          ToolTip="打开 GitHub 开源仓库" />
+                  <Button Content="BUG 反馈群"
+                          Style="{StaticResource MatteCommunityPillButtonStyle}"
+                          Tag="https://blog.atipiu.org/community/"
+                          Click="OpenCommunityLink_Click"
+                          ToolTip="加入 QQ 交流与 BUG 反馈群" />
+                  <Button Content="B站 @ATIPIU"
+                          Style="{StaticResource MatteCommunityPillButtonStyle}"
+                          Tag="https://space.bilibili.com/113593166"
+                          Click="OpenCommunityLink_Click"
+                          ToolTip="访问哔哩哔哩 @ATIPIU 主页" />
+                  <Button Content="博客与社媒"
+                          Style="{StaticResource MatteCommunityPillButtonStyle}"
+                          Click="OpenAboutCommunity_Click"
+                          ToolTip="查看关于、博客与社媒入口" />
+                </WrapPanel>
+              </DockPanel>
             </Border>
           </Grid>
         </ScrollViewer>

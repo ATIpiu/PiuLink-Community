@@ -55,6 +55,13 @@ public sealed class MainWindow : Window
     private bool closed;
     private LinuxFileSendWindow? fileWindow;
     private HostDisplayInventory? displayInventory;
+    private int? configuredCustomPort;
+    private readonly TextBox customPortInput = new() { Watermark = "48989", Width = 120 };
+    private readonly CheckBox customPortToggle = new() { Content = "启用高级自定义连接端口（默认 48989）" };
+    private RadioButton? homeNavButton;
+    private RadioButton? devicesNavButton;
+    private RadioButton? settingsNavButton;
+    private RadioButton? supportNavButton;
     private sealed record DisplayChoice(string? Id, string Label)
     {
         public override string ToString() => Label;
@@ -62,6 +69,47 @@ public sealed class MainWindow : Window
     private sealed record SettingChoice(string Value, string Label)
     {
         public override string ToString() => Label;
+    }
+
+    private static string CustomPortPath => Path.Combine(DesktopPlatform.Config, "custom-port.txt");
+
+    private int? GetConfiguredCustomPort()
+    {
+        if (configuredCustomPort.HasValue) return configuredCustomPort;
+        try
+        {
+            if (File.Exists(CustomPortPath) &&
+                int.TryParse(File.ReadAllText(CustomPortPath).Trim(), out var port) &&
+                port is >= LanHostDiscoveryService.MinCustomPort and <= LanHostDiscoveryService.MaxCustomPort)
+            {
+                configuredCustomPort = port;
+                return port;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private int GetConfiguredDefaultPort() => GetConfiguredCustomPort() ?? HostEndpoint.DefaultSunshineHttpPort;
+
+    private void SaveConfiguredCustomPort(int? port)
+    {
+        if (port is int value && value is < LanHostDiscoveryService.MinCustomPort or > LanHostDiscoveryService.MaxCustomPort)
+        {
+            throw new ArgumentOutOfRangeException(nameof(port),
+                $"自定义端口须在 {LanHostDiscoveryService.MinCustomPort} 到 {LanHostDiscoveryService.MaxCustomPort} 之间。");
+        }
+        Directory.CreateDirectory(DesktopPlatform.Config);
+        if (port is int valid)
+        {
+            File.WriteAllText(CustomPortPath, $"{valid}\n");
+            configuredCustomPort = valid;
+        }
+        else
+        {
+            if (File.Exists(CustomPortPath)) File.Delete(CustomPortPath);
+            configuredCustomPort = null;
+        }
     }
 
     public MainWindow() : this(new JsonHostRepository(Path.Combine(DesktopPlatform.Config, "hosts.json"))) { }
@@ -92,9 +140,71 @@ public sealed class MainWindow : Window
         connect = Action("开始串流", Stream, "stream", primary: true);
         refreshApps = Action("刷新应用", RefreshApps, "host");
         pair = Action("首次配对", Pair, "pair");
-        controls.Children.Add(Card("电脑与应用", Label("电脑", hosts), Label("应用", apps),
-            Flow(connect, refreshApps, pair), accessNotice));
-        home.Children.Add(controls);
+        var quickAddButton = new Button { Content = "新建连接 / 发现", MinHeight = 36 };
+        quickAddButton.Click += (_, _) => { if (devicesNavButton != null) devicesNavButton.IsChecked = true; };
+        var quickDiscoverButton = new Button { Content = "发现局域网电脑", MinHeight = 36 };
+        quickDiscoverButton.Click += async (_, _) => await Run(DiscoverHosts);
+        controls.Children.Add(Card("控制端 · 连接电脑", Label("电脑", hosts), Label("应用", apps),
+            Flow(connect, refreshApps, pair, quickAddButton, quickDiscoverButton), accessNotice));
+
+        var lanPreview = LocalLanAddressSummary();
+        var hostSideStack = new StackPanel { Spacing = 10 };
+        hostSideStack.Children.Add(new TextBlock
+        {
+            Text = $"本机地址：{lanPreview} · 默认端口 {HostEndpoint.DefaultSunshineHttpPort}",
+            Classes = { "hint" }
+        });
+        if (OperatingSystem.IsLinux())
+        {
+            var fileButton = new Button { Content = "发送文件到手机或平板" };
+            var fileHint = new TextBlock { Classes = { "hint" } };
+            void CheckLocalHost()
+            {
+                fileButton.IsEnabled = File.Exists(LinuxFileSendWindow.HostTool);
+                fileHint.Text = fileButton.IsEnabled ? "本机 Linux Host 已安装，可随时向配对设备发送文件或开启被控邀请。"
+                    : "在本机安装 PiuLink Linux Host 后，可将当前电脑作为被控端共享并互传文件。";
+            }
+            fileButton.Click += (_, _) =>
+            {
+                if (fileWindow != null) { fileWindow.Activate(); return; }
+                fileWindow = new LinuxFileSendWindow();
+                fileWindow.Closed += (_, _) => fileWindow = null;
+                fileWindow.Show(this);
+            };
+            CheckLocalHost();
+            Activated += (_, _) => CheckLocalHost();
+            hostSideStack.Children.Add(fileHint);
+            hostSideStack.Children.Add(fileButton);
+        }
+        else
+        {
+            hostSideStack.Children.Add(new TextBlock
+            {
+                Classes = { "hint" },
+                Text = "在被控电脑安装并打开 PiuLink Host 后，可生成二维码与 P2P 邀请链接，并开启公网直连或设置访问密码。"
+            });
+            var toSettings = new Button { Content = "配置高级连接端口" };
+            toSettings.Click += (_, _) => { if (settingsNavButton != null) settingsNavButton.IsChecked = true; };
+            hostSideStack.Children.Add(toSettings);
+        }
+        var hostSideCard = new Border { Classes = { "card" }, Child = new StackPanel
+        {
+            Spacing = 12,
+            Children =
+            {
+                new TextBlock { Text = "被控端 · 邀请与被连接", FontSize = 18, FontWeight = FontWeight.SemiBold },
+                hostSideStack
+            }
+        }};
+        var homeSplit = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("1.1*,16,0.9*")
+        };
+        Grid.SetColumn(controls, 0);
+        Grid.SetColumn(hostSideCard, 2);
+        homeSplit.Children.Add(controls);
+        homeSplit.Children.Add(hostSideCard);
+        home.Children.Add(homeSplit);
         status.Classes.Add("hint");
         Avalonia.Automation.AutomationProperties.SetLiveSetting(status, Avalonia.Automation.AutomationLiveSetting.Polite);
         var updateButton = new Button { Content = "检查更新" };
@@ -155,27 +265,6 @@ public sealed class MainWindow : Window
             catch (Exception error) { status.Text = error.Message; }
         };
         support.Children.Add(Card("软件更新", Flow(updateButton, chooseBase)));
-        if (OperatingSystem.IsLinux())
-        {
-            var fileButton = new Button { Content = "发送文件" };
-            var fileHint = new TextBlock { Classes = { "hint" } };
-            void CheckLocalHost()
-            {
-                fileButton.IsEnabled = File.Exists(LinuxFileSendWindow.HostTool);
-                fileHint.Text = fileButton.IsEnabled ? "发送到与本机配对的手机或平板。"
-                    : "在本机安装 PiuLink Linux Host 后，可向配对的手机或平板发送文件。";
-            }
-            fileButton.Click += (_, _) =>
-            {
-                if (fileWindow != null) { fileWindow.Activate(); return; }
-                fileWindow = new LinuxFileSendWindow();
-                fileWindow.Closed += (_, _) => fileWindow = null;
-                fileWindow.Show(this);
-            };
-            CheckLocalHost();
-            Activated += (_, _) => CheckLocalHost();
-            home.Children.Add(Card("文件传输", fileHint, fileButton));
-        }
 
         var options = new StackPanel { Spacing = 12 };
         saveSettings = Action("保存到所选电脑", SaveStreamSettings, primary: true);
@@ -193,6 +282,53 @@ public sealed class MainWindow : Window
             : "可使用随包引擎或“应用程序”中的 Moonlight，也可指定可执行文件。" });
         options.Children.Add(engine);
         settings.Children.Add(Card("串流设置", options));
+
+        var initialPort = GetConfiguredCustomPort();
+        customPortToggle.IsChecked = initialPort.HasValue;
+        customPortInput.Text = (initialPort ?? HostEndpoint.DefaultSunshineHttpPort).ToString();
+        customPortInput.IsEnabled = initialPort.HasValue;
+        var applyCustomPortButton = new Button { Content = "保存端口" };
+        var portHint = new TextBlock
+        {
+            Classes = { "hint" },
+            Text = initialPort is int activePort
+                ? $"当前已启用自定义端口 {activePort}（未启用时默认 {HostEndpoint.DefaultSunshineHttpPort}）。"
+                : $"一般无需修改。默认使用 PiuLink 专用端口 {HostEndpoint.DefaultSunshineHttpPort}。"
+        };
+        customPortToggle.IsCheckedChanged += (_, _) =>
+        {
+            bool on = customPortToggle.IsChecked == true;
+            customPortInput.IsEnabled = on;
+            if (!on)
+            {
+                SaveConfiguredCustomPort(null);
+                customPortInput.Text = HostEndpoint.DefaultSunshineHttpPort.ToString();
+                portHint.Text = $"已恢复默认端口 {HostEndpoint.DefaultSunshineHttpPort}。";
+                status.Text = portHint.Text;
+            }
+        };
+        applyCustomPortButton.Click += (_, _) =>
+        {
+            if (customPortToggle.IsChecked != true)
+            {
+                SaveConfiguredCustomPort(null);
+                portHint.Text = $"已恢复默认端口 {HostEndpoint.DefaultSunshineHttpPort}。";
+                status.Text = portHint.Text;
+                return;
+            }
+            if (!int.TryParse(customPortInput.Text?.Trim(), out var parsed) ||
+                parsed is < LanHostDiscoveryService.MinCustomPort or > LanHostDiscoveryService.MaxCustomPort)
+            {
+                portHint.Text = $"请输入 {LanHostDiscoveryService.MinCustomPort} 到 {LanHostDiscoveryService.MaxCustomPort} 之间的端口。";
+                status.Text = portHint.Text;
+                return;
+            }
+            SaveConfiguredCustomPort(parsed);
+            portHint.Text = $"已保存自定义端口 {parsed}（扫描与裸 IP 连接优先使用此端口）。";
+            status.Text = portHint.Text;
+        };
+        settings.Children.Add(Card("高级自定义连接端口", portHint, customPortToggle, Flow(customPortInput, applyCustomPortButton)));
+
         var displays = Card("主机屏幕", Label("连接时使用的屏幕", hostDisplay), displayHint, Flow(refreshDisplays));
         settings.Children.Add(displays);
         settings.Children.Add(Flow(saveSettings));
@@ -254,14 +390,15 @@ public sealed class MainWindow : Window
     private Control Workspace(params (string Label, Control Page)[] pages)
     {
         var viewport = new ScrollViewer { Content = pages[0].Page };
-        var panel = new Grid { ColumnDefinitions = new ColumnDefinitions("172,*"), RowDefinitions = new RowDefinitions("*,Auto") };
+        var panel = new Grid { ColumnDefinitions = new ColumnDefinitions("172,*"), RowDefinitions = new RowDefinitions("Auto,*,Auto") };
         var nav = new StackPanel { Spacing = 7 };
         nav.Children.Add(new TextBlock { Text = "PiuLink", Classes = { "brand" } });
         var sidebar = new Border { Classes = { "sidebar" }, Child = nav };
-        Grid.SetRowSpan(sidebar, 2);
+        Grid.SetRowSpan(sidebar, 3);
         panel.Children.Add(sidebar);
-        foreach (var (label, page) in pages)
+        for (var i = 0; i < pages.Length; i++)
         {
+            var (label, page) = pages[i];
             var item = new RadioButton { Classes = { "route" }, Content = label, GroupName = "Workspace",
                 IsChecked = ReferenceEquals(page, pages[0].Page) };
             item.IsCheckedChanged += (_, _) =>
@@ -271,14 +408,60 @@ public sealed class MainWindow : Window
                 viewport.Offset = default;
             };
             nav.Children.Add(item);
+            if (i == 0) homeNavButton = item;
+            else if (i == 1) devicesNavButton = item;
+            else if (i == 2) settingsNavButton = item;
+            else if (i == 3) supportNavButton = item;
         }
+        var headerNew = new Button { Content = "+ 新连接", MinHeight = 32, Padding = new Thickness(12, 4) };
+        headerNew.Click += (_, _) => { if (devicesNavButton != null) devicesNavButton.IsChecked = true; };
+        var splitMenu = new MenuFlyout();
+        var clientItem = new MenuItem { Header = "客户端设置（画面与自定义端口）" };
+        clientItem.Click += (_, _) => { if (settingsNavButton != null) settingsNavButton.IsChecked = true; };
+        var hostItem = new MenuItem { Header = "被控端指引与设备入口" };
+        hostItem.Click += (_, _) => { if (homeNavButton != null) homeNavButton.IsChecked = true; };
+        splitMenu.Items.Add(clientItem);
+        splitMenu.Items.Add(hostItem);
+        var headerSettings = new Button { Content = "设置 ▾", MinHeight = 32, Padding = new Thickness(12, 4), Flyout = splitMenu };
+        headerSettings.PointerEntered += (_, _) => splitMenu.ShowAt(headerSettings, true);
+        var headerBar = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Margin = new Thickness(26, 12, 26, 0),
+            Children = { headerNew, headerSettings }
+        };
+        Grid.SetColumn(headerBar, 1);
+        Grid.SetRow(headerBar, 0);
+        panel.Children.Add(headerBar);
+
         Grid.SetColumn(viewport, 1);
+        Grid.SetRow(viewport, 1);
         panel.Children.Add(viewport);
         var footer = new Border { Classes = { "status" }, Child = new ScrollViewer { MaxHeight = 96, Content = status } };
         Grid.SetColumn(footer, 1);
-        Grid.SetRow(footer, 1);
+        Grid.SetRow(footer, 2);
         panel.Children.Add(footer);
         return panel;
+    }
+
+    private static string LocalLanAddressSummary()
+    {
+        try
+        {
+            var ips = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up &&
+                            n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback)
+                .SelectMany(n => n.GetIPProperties().UnicastAddresses)
+                .Select(a => a.Address)
+                .Where(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !System.Net.IPAddress.IsLoopback(a))
+                .Select(a => a.ToString())
+                .Distinct()
+                .ToArray();
+            return ips.Length > 0 ? string.Join(" · ", ips) : "局域网待就绪";
+        }
+        catch { return "局域网待就绪"; }
     }
 
     private static Border Card(string title, params Control[] children)
@@ -402,7 +585,7 @@ public sealed class MainWindow : Window
     private async Task DiscoverHosts()
     {
         status.Text = "正在查找局域网中的电脑…";
-        var found = await new LanHostDiscoveryService().DiscoverAsync(lifetime.Token);
+        var found = await new LanHostDiscoveryService().DiscoverAsync(lifetime.Token, GetConfiguredCustomPort());
         var known = new HashSet<string>(saved.Select(host => host.Address), StringComparer.OrdinalIgnoreCase);
         var additions = found.Where(host => known.Add(host.Address))
             .Select(host => new HostProfile(Guid.NewGuid(), host.Name, host.Address, DateTimeOffset.UtcNow)).ToArray();
@@ -434,11 +617,11 @@ public sealed class MainWindow : Window
         }
         var invite = PiuLink.Rendezvous.HostInvite.Parse(input);
         if (useP2p && invite == null) throw new ArgumentException("请粘贴 Host 的完整邀请链接。");
-        var endpoint = await HostEndpoint.ResolveAsync(input, token: lifetime.Token, useP2p: useP2p);
+        var endpoint = await HostEndpoint.ResolveAsync(input, token: lifetime.Token, useP2p: useP2p, defaultPort: GetConfiguredDefaultPort());
         var title = name.Text?.Trim();
         if (string.IsNullOrEmpty(title)) title = IsTunnelEndpoint(endpoint.Host) && invite != null ? $"Host {invite.HostId.ToString("N")[..8]}" : endpoint.Host;
         var existing = saved.FirstOrDefault(h => invite != null && h.InviteLink == invite.Link)
-            ?? saved.FirstOrDefault(h => HostEndpoint.Parse(h.Address).MoonlightTarget.Equals(endpoint.MoonlightTarget, StringComparison.OrdinalIgnoreCase) && (invite == null || h.InviteLink == null));
+            ?? saved.FirstOrDefault(h => HostEndpoint.Parse(h.Address, GetConfiguredDefaultPort()).MoonlightTarget.Equals(endpoint.MoonlightTarget, StringComparison.OrdinalIgnoreCase) && (invite == null || h.InviteLink == null));
         if (existing != null && invite == null)
             throw new ArgumentException("该地址已经添加，请从列表选择主机。");
         var host = existing == null ? new HostProfile(Guid.NewGuid(), title, endpoint.MoonlightTarget, DateTimeOffset.UtcNow, InviteLink: invite?.Link)
@@ -709,7 +892,8 @@ public sealed class MainWindow : Window
     {
         var host = SelectedHost();
         return HostEndpoint.ResolveAsync(host.InviteLink ?? host.Address, host.Address, lifetime.Token,
-            useP2p: host.InviteLink != null && IsTunnelEndpoint(host.Address));
+            useP2p: host.InviteLink != null && IsTunnelEndpoint(host.Address),
+            defaultPort: GetConfiguredDefaultPort());
     }
 
     private static bool IsTunnelEndpoint(string address) =>

@@ -1,7 +1,9 @@
 use crate::commands::{Action, Device, Reply, StreamSettings};
 use std::{
+    fs,
     net::{IpAddr, Ipv6Addr},
-    sync::atomic::{AtomicBool, Ordering},
+    path::PathBuf,
+    sync::atomic::{AtomicBool, AtomicU16, Ordering},
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -14,9 +16,66 @@ pub(crate) mod routes;
 pub(crate) use network::{is_local_approval_route, DirectInviteError, Invite};
 use repository::Repository;
 
-const DEFAULT_PORT: u16 = 47_989;
+pub(crate) const DEFAULT_PORT: u16 = 48_989;
+pub(crate) const MIN_CUSTOM_PORT: u16 = 1024;
+pub(crate) const MAX_CUSTOM_PORT: u16 = 65_514;
 const CANCELLED: &str = "操作已取消。";
 pub(crate) const DUPLICATE_ADDRESS: &str = "这个地址已在设备列表中。";
+
+// 0 = unset/unloaded (check disk once), u16::MAX = explicitly disabled (use DEFAULT_PORT)
+static CUSTOM_PORT_CACHE: AtomicU16 = AtomicU16::new(0);
+
+fn custom_port_file() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|base| base.join("PiuLink").join("Client").join("custom-port.txt"))
+}
+
+fn parse_valid_custom_port(text: &str) -> Option<u16> {
+    let port = text.trim().parse::<u16>().ok()?;
+    (MIN_CUSTOM_PORT..=MAX_CUSTOM_PORT).contains(&port).then_some(port)
+}
+
+pub(crate) fn custom_port() -> Option<u16> {
+    let cached = CUSTOM_PORT_CACHE.load(Ordering::Acquire);
+    if cached == u16::MAX {
+        return None;
+    }
+    if (MIN_CUSTOM_PORT..=MAX_CUSTOM_PORT).contains(&cached) {
+        return Some(cached);
+    }
+    let loaded = custom_port_file()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| parse_valid_custom_port(&text));
+    CUSTOM_PORT_CACHE.store(loaded.unwrap_or(u16::MAX), Ordering::Release);
+    loaded
+}
+
+pub(crate) fn configured_default_port() -> u16 {
+    custom_port().unwrap_or(DEFAULT_PORT)
+}
+
+pub(crate) fn set_custom_port(port: Option<u16>) -> Result<(), String> {
+    if let Some(p) = port {
+        if !(MIN_CUSTOM_PORT..=MAX_CUSTOM_PORT).contains(&p) {
+            return Err(format!("自定义端口须在 {MIN_CUSTOM_PORT} 到 {MAX_CUSTOM_PORT} 之间。"));
+        }
+    }
+    let path = custom_port_file().ok_or_else(|| "无法定位本地配置目录。".to_owned())?;
+    if let Some(p) = port {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|_| "无法创建配置目录。".to_owned())?;
+        }
+        fs::write(&path, format!("{p}\n")).map_err(|_| "无法保存自定义端口。".to_owned())?;
+        CUSTOM_PORT_CACHE.store(p, Ordering::Release);
+    } else {
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        CUSTOM_PORT_CACHE.store(u16::MAX, Ordering::Release);
+    }
+    Ok(())
+}
 
 pub(crate) struct Endpoint {
     pub host: String,
@@ -25,6 +84,10 @@ pub(crate) struct Endpoint {
 
 impl Endpoint {
     pub(crate) fn parse(input: &str) -> Result<Self, String> {
+        Self::parse_with_default(input, configured_default_port())
+    }
+
+    pub(crate) fn parse_with_default(input: &str, default_port: u16) -> Result<Self, String> {
         let input = input.trim();
         let invalid = || "请输入有效的 IP 地址、主机名或 PiuLink 邀请链接。".to_owned();
         let parse_port = |value: &str| {
@@ -40,17 +103,17 @@ impl Endpoint {
                 return Err(invalid());
             }
             let port = if suffix.is_empty() {
-                DEFAULT_PORT
+                default_port
             } else {
                 parse_port(suffix.strip_prefix(':').ok_or_else(invalid)?)?
             };
             (host, port)
         } else if is_ipv6(input) {
-            (input, DEFAULT_PORT)
+            (input, default_port)
         } else if let Some((host, port)) = input.split_once(':') {
             (host, parse_port(port)?)
         } else {
-            (input, DEFAULT_PORT)
+            (input, default_port)
         };
         if !is_ipv6(host) && host.parse::<IpAddr>().is_err() && !is_hostname(host) {
             return Err(invalid());
@@ -486,19 +549,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_legacy_endpoint_format() {
+    fn accepts_endpoint_format_with_default_and_custom_ports() {
         for (input, canonical) in [
-            (" PC.local:47989 ", "PC.local"),
+            (" PC.local:48989 ", "PC.local"),
             ("192.168.1.42:48001", "192.168.1.42:48001"),
             ("2001:db8::7", "[2001:db8::7]"),
             ("[fd00::1234]:48003", "[fd00::1234]:48003"),
             ("[fe80::5%4]", "[fe80::5%4]"),
         ] {
             assert_eq!(
-                Endpoint::parse(input).unwrap().moonlight_target(),
+                Endpoint::parse_with_default(input, DEFAULT_PORT)
+                    .unwrap()
+                    .moonlight_target(),
                 canonical
             );
         }
+        assert_eq!(
+            Endpoint::parse_with_default("192.168.1.42", 49100)
+                .unwrap()
+                .moonlight_target(),
+            "192.168.1.42:49100"
+        );
+        assert_eq!(
+            Endpoint::parse_with_default("192.168.1.42:47989", 49100)
+                .unwrap()
+                .moonlight_target(),
+            "192.168.1.42:47989"
+        );
         for input in [
             "https://desk.local",
             "desk.local:0",
@@ -506,7 +583,7 @@ mod tests {
             "-command",
             "PC /path",
         ] {
-            assert!(Endpoint::parse(input).is_err(), "{input}");
+            assert!(Endpoint::parse_with_default(input, DEFAULT_PORT).is_err(), "{input}");
         }
     }
 
@@ -542,7 +619,7 @@ mod tests {
         );
         assert!(edit(&mut profiles, invited_id, "Invalid", "192.168.10.6").is_err());
         assert_eq!(profiles[0].string("inviteLink"), Some("fixture-invite"));
-        assert!(edit(&mut profiles, direct_id, "Duplicate", "192.168.10.2:47989").is_err());
+        assert!(edit(&mut profiles, direct_id, "Duplicate", "192.168.10.2:48989").is_err());
         assert_eq!(
             edit(&mut profiles, direct_id, "New port", "192.168.10.3:48000")
                 .unwrap()

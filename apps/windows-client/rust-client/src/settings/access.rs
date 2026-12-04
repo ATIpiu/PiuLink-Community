@@ -95,6 +95,19 @@ pub(super) enum Command {
     ChangeDevice {
         fingerprint: String,
         action: DeviceAction,
+        password: Option<Zeroizing<String>>,
+    },
+    SetPublic {
+        enabled: bool,
+        password: Option<Zeroizing<String>>,
+    },
+    SetPassword {
+        current_password: Option<Zeroizing<String>>,
+        new_password: Zeroizing<String>,
+    },
+    SetHostPort {
+        port: Option<u16>,
+        password: Option<Zeroizing<String>>,
     },
 }
 
@@ -157,6 +170,12 @@ pub(super) struct State {
     pub languages: Option<Languages>,
     pub devices: Option<Vec<AuthorizedDevice>>,
     pub device_outcome: Option<DeviceOutcome>,
+    pub has_password: bool,
+    pub public_enabled: bool,
+    pub host_port: u16,
+    pub addresses: Vec<String>,
+    pub host_fingerprint: Option<String>,
+    pub authorized_device_count: u32,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +222,18 @@ struct WireState {
     devices: Option<Vec<AuthorizedDevice>>,
     #[serde(rename = "deviceOutcome")]
     device_outcome: Option<DeviceOutcome>,
+    #[serde(default, rename = "hasPassword")]
+    has_password: bool,
+    #[serde(default, rename = "publicEnabled")]
+    public_enabled: bool,
+    #[serde(default, rename = "hostPort")]
+    host_port: u16,
+    #[serde(default)]
+    addresses: Vec<String>,
+    #[serde(default, rename = "hostFingerprint")]
+    host_fingerprint: Option<String>,
+    #[serde(default, rename = "authorizedDeviceCount")]
+    authorized_device_count: u32,
 }
 
 fn decode(response: &[u8]) -> Result<State, String> {
@@ -269,6 +300,12 @@ fn decode(response: &[u8]) -> Result<State, String> {
         languages,
         devices: state.devices,
         device_outcome: state.device_outcome,
+        has_password: state.has_password,
+        public_enabled: state.public_enabled,
+        host_port: state.host_port,
+        addresses: state.addresses,
+        host_fingerprint: state.host_fingerprint,
+        authorized_device_count: state.authorized_device_count,
     })
 }
 
@@ -286,6 +323,14 @@ struct WireRequest<'a> {
     language_code: Option<&'a str>,
     #[serde(rename = "deviceFingerprint", skip_serializing_if = "Option::is_none")]
     device_fingerprint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    password: Option<&'a str>,
+    #[serde(rename = "newPassword", skip_serializing_if = "Option::is_none")]
+    new_password: Option<&'a str>,
+    #[serde(rename = "publicEnabled", skip_serializing_if = "Option::is_none")]
+    public_enabled: Option<bool>,
+    #[serde(rename = "hostPort", skip_serializing_if = "Option::is_none")]
+    host_port: Option<u16>,
 }
 
 fn language_code(code: &str) -> bool {
@@ -304,6 +349,10 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
         approval: None,
         language_code: None,
         device_fingerprint: None,
+        password: None,
+        new_password: None,
+        public_enabled: None,
+        host_port: None,
     };
     request.command = match command {
         Command::Status => "status",
@@ -312,12 +361,38 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
         Command::ChangeDevice {
             fingerprint,
             action,
+            password,
         } => {
             if !fingerprint_valid(fingerprint) {
                 return Err("请选择有效的设备标识。".into());
             }
             request.device_fingerprint = Some(fingerprint);
+            request.password = password.as_ref().map(|p| p.as_str()).filter(|p| !p.is_empty());
             action.command()
+        }
+        Command::SetPublic { enabled, password } => {
+            request.public_enabled = Some(*enabled);
+            request.password = password.as_ref().map(|p| p.as_str()).filter(|p| !p.is_empty());
+            "setPublic"
+        }
+        Command::SetPassword {
+            current_password,
+            new_password,
+        } => {
+            if new_password.len() < 8 || new_password.len() > 128 {
+                return Err("请输入 8 到 128 个字符的连接密码。".into());
+            }
+            request.password = current_password
+                .as_ref()
+                .map(|p| p.as_str())
+                .filter(|p| !p.is_empty());
+            request.new_password = Some(new_password.as_str());
+            "setPassword"
+        }
+        Command::SetHostPort { port, password } => {
+            request.host_port = Some(port.unwrap_or(0));
+            request.password = password.as_ref().map(|p| p.as_str()).filter(|p| !p.is_empty());
+            "setHostPort"
         }
         Command::SetLanguage(code) if language_code(code) => {
             request.language_code = Some(code);
@@ -549,6 +624,7 @@ mod tests {
             let request = Command::ChangeDevice {
                 fingerprint: fingerprint.clone(),
                 action,
+                password: None,
             };
             let value: serde_json::Value =
                 serde_json::from_slice(&encode(&request).unwrap()).unwrap();
@@ -560,6 +636,7 @@ mod tests {
         assert!(encode(&Command::ChangeDevice {
             fingerprint: "ab".repeat(32),
             action: DeviceAction::Trust,
+            password: None,
         })
         .is_err());
         assert_eq!(Command::Status.reply_limit(), LIMIT);

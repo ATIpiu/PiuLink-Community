@@ -13,18 +13,18 @@ public sealed record HostEndpoint(string Host, int Port)
             ? DirectInviteClient.DisconnectAsync(invite) : Task.CompletedTask;
 
     public static async Task<HostEndpoint> ResolveAsync(string input, string? cached = null, CancellationToken token = default, bool useP2p = false,
-        IProgress<InviteConnectionStage>? progress = null)
+        IProgress<InviteConnectionStage>? progress = null, int defaultPort = DefaultSunshineHttpPort)
     {
         var invite = PiuLink.Rendezvous.HostInvite.Parse(input);
-        if (invite == null) return Parse(input);
+        if (invite == null) return Parse(input, defaultPort);
         progress?.Report(InviteConnectionStage.ExistingTunnel);
         var active = await DirectInviteClient.ActiveAddressAsync(invite, token).ConfigureAwait(false);
-        if (active != null) return Parse(active);
+        if (active != null) return Parse(active, defaultPort);
         Func<CancellationToken,Task<string>>? punch = OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() ?
             ct => DirectInviteClient.ConnectAsync(invite, ct, progress) : null;
-        if (useP2p && punch != null) return Parse(await punch(token).ConfigureAwait(false));
+        if (useP2p && punch != null) return Parse(await punch(token).ConfigureAwait(false), defaultPort);
         progress?.Report(InviteConnectionStage.PublishedAddresses);
-        return Parse(await invite.ResolveAsync(cached, token, punch).ConfigureAwait(false));
+        return Parse(await invite.ResolveAsync(cached, token, punch).ConfigureAwait(false), defaultPort);
     }
 
     public string MoonlightTarget =>
@@ -61,8 +61,13 @@ public sealed record HostEndpoint(string Host, int Port)
         }
     }
 
-    public static HostEndpoint Parse(string input)
+    public static HostEndpoint Parse(string input, int defaultPort = DefaultSunshineHttpPort)
     {
+        if (defaultPort is < 1 or > 65535)
+        {
+            throw new ArgumentOutOfRangeException(nameof(defaultPort), "Default port must be between 1 and 65535.");
+        }
+
         if (string.IsNullOrWhiteSpace(input))
         {
             throw new FormatException("Enter an IP address or host name.");
@@ -75,7 +80,7 @@ public sealed record HostEndpoint(string Host, int Port)
         }
 
         string host;
-        var port = DefaultSunshineHttpPort;
+        var port = defaultPort;
 
         if (value.StartsWith("[", StringComparison.Ordinal))
         {
