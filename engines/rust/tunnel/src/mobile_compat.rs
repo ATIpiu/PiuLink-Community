@@ -24,10 +24,10 @@ use rustls::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{BufReader, Read, Write},
+    io::{BufReader, ErrorKind, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -36,6 +36,9 @@ use zeroize::Zeroizing;
 
 mod file_send;
 pub(crate) use file_send::{send as send_file, FileSend, FileSendError};
+
+const OWNER_APPROVAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(70);
+const LEGACY_APPROVAL_CLOSE_THRESHOLD: Duration = Duration::from_secs(24);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -451,7 +454,12 @@ pub fn authorize_device_at(
     tls.write_all(&payload).map_err(|e| e.to_string())?;
     tls.flush().map_err(|e| e.to_string())?;
 
-    let wait_start = std::time::Instant::now();
+    if once {
+        tls.sock
+            .set_read_timeout(Some(OWNER_APPROVAL_RESPONSE_TIMEOUT))
+            .map_err(|err| err.to_string())?;
+    }
+    let wait_start = Instant::now();
     match read_access_msg::<AccessReply, _>(&mut tls) {
         Ok(reply) => {
             let permit = reply.launch_permit.unwrap_or_default();
@@ -477,29 +485,34 @@ pub fn authorize_device_at(
             Ok(grant)
         }
         Err(err) => {
-            let timed_out = matches!(
-                err.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            );
-            let eof = matches!(
-                err.kind(),
-                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
-            );
-            if once && (timed_out || eof) {
-                let status = if timed_out || wait_start.elapsed() >= Duration::from_secs(27) {
-                    "ApprovalTimedOut"
-                } else {
-                    "ApprovalInterrupted"
-                };
-                return Ok(AccessGrant {
-                    status: status.into(),
-                    method: String::new(),
-                    certificate: Vec::new(),
-                    permit: String::new(),
-                });
+            if once {
+                if let Some(status) = owner_approval_wait_failure(err.kind(), wait_start.elapsed())
+                {
+                    return Ok(AccessGrant {
+                        status: status.into(),
+                        method: String::new(),
+                        certificate: Vec::new(),
+                        permit: String::new(),
+                    });
+                }
             }
             Err(err.to_string())
         }
+    }
+}
+
+fn owner_approval_wait_failure(kind: ErrorKind, elapsed: Duration) -> Option<&'static str> {
+    match kind {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => Some("ApprovalTimedOut"),
+        // Older hosts may close TLS without writing an explicit result.
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset => {
+            Some(if elapsed >= LEGACY_APPROVAL_CLOSE_THRESHOLD {
+                "ApprovalTimedOut"
+            } else {
+                "ApprovalInterrupted"
+            })
+        }
+        _ => None,
     }
 }
 
@@ -1536,6 +1549,28 @@ pub fn start_invite(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_legacy_owner_approval_disconnects() {
+        for kind in [ErrorKind::UnexpectedEof, ErrorKind::ConnectionReset] {
+            assert_eq!(
+                owner_approval_wait_failure(kind, Duration::from_millis(23_999)),
+                Some("ApprovalInterrupted")
+            );
+            assert_eq!(
+                owner_approval_wait_failure(kind, Duration::from_secs(24)),
+                Some("ApprovalTimedOut")
+            );
+        }
+        assert_eq!(
+            owner_approval_wait_failure(ErrorKind::TimedOut, OWNER_APPROVAL_RESPONSE_TIMEOUT),
+            Some("ApprovalTimedOut")
+        );
+        assert_eq!(
+            owner_approval_wait_failure(ErrorKind::InvalidData, Duration::from_secs(60)),
+            None
+        );
+    }
 
     fn windows_super_inventory(exclusive: bool) -> serde_json::Value {
         serde_json::json!({"exclusiveDisplay": exclusive, "supportsSessionDisplays": true, "supportsSessionOutputKeys": true,

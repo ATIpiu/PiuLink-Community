@@ -62,22 +62,31 @@ public sealed class DeviceAccessEndpoint(DeviceAccessAuthority authority,
             {
                 if (proof.RequestApproval && confirmOwner is not null)
                 {
-                    deadline.CancelAfter(TimeSpan.FromSeconds(28));
-                    result = await authority.RequestApprovalAsync(channel, proof.Key ?? [], proof.Signature ?? [],
-                        proof.Name, proof.Invitation, proof.DirectAddress, async (name, key, ct) => {
-                            PresentInvitation();
-                            using var monitorStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                            var peerMonitor = WatchApprovalPeerAsync(tls, deadline, monitorStop.Token);
-                            try
-                            {
-                                return await confirmOwner(name, key, ct).ConfigureAwait(false);
-                            }
-                            finally
-                            {
-                                monitorStop.Cancel();
-                                await peerMonitor.ConfigureAwait(false);
-                            }
-                        }, token, deferEnrollment).ConfigureAwait(false);
+                    deadline.CancelAfter(DeviceAccessAuthority.OwnerApprovalTimeout + TimeSpan.FromSeconds(8));
+                    using var approval = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    approval.CancelAfter(DeviceAccessAuthority.OwnerApprovalTimeout);
+                    try
+                    {
+                        result = await authority.RequestApprovalAsync(channel, proof.Key ?? [], proof.Signature ?? [],
+                            proof.Name, proof.Invitation, proof.DirectAddress, async (name, key, ct) => {
+                                PresentInvitation();
+                                using var monitorStop = CancellationTokenSource.CreateLinkedTokenSource(token);
+                                var peerMonitor = WatchApprovalPeerAsync(tls, deadline, monitorStop.Token);
+                                try
+                                {
+                                    return await confirmOwner(name, key, ct).ConfigureAwait(false);
+                                }
+                                finally
+                                {
+                                    monitorStop.Cancel();
+                                    await peerMonitor.ConfigureAwait(false);
+                                }
+                            }, approval.Token, deferEnrollment).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (approval.IsCancellationRequested && !token.IsCancellationRequested)
+                    {
+                        result = new(DeviceAccessStatus.ApprovalTimedOut);
+                    }
                     token.ThrowIfCancellationRequested();
                 }
                 else

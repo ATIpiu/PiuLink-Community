@@ -174,7 +174,7 @@ public sealed partial class MainWindow
             icon = new TrayIcon { IsVisible = false };
             if (icon.NativeMenuExporter is null)
                 throw new InvalidOperationException("macOS did not provide a native status item.");
-            MacOSProperties.SetIsTemplateIcon(icon, true);
+            MacOSProperties.SetIsTemplateIcon(icon, false);
             icon.Icon = CreateIcon();
             icon.Menu = menu;
             icons = TrayIcon.GetIcons(application);
@@ -286,12 +286,15 @@ public sealed partial class MainWindow
 
         private static WindowIcon CreateIcon()
         {
+            using var logoStream = typeof(MainWindow).Assembly.GetManifestResourceStream("PiuLink.Mac.AppIcon")
+                ?? throw new InvalidOperationException("The PiuLink app icon is missing.");
+            using var logo = Bitmap.DecodeToWidth(logoStream, 36, BitmapInterpolationMode.HighQuality);
             using var bitmap = new RenderTargetBitmap(new PixelSize(36, 36), new Vector(192, 192));
             using (var drawing = bitmap.CreateDrawingContext())
             {
-                using var scale = drawing.PushTransform(Matrix.CreateScale(0.9, 0.9));
-                drawing.DrawGeometry(null, new Pen(Brushes.Black, 1.75, lineCap: PenLineCap.Round,
-                    lineJoin: PenLineJoin.Round), Geometry.Parse(WorkspaceMarkPath));
+                var bounds = new Rect(bitmap.Size);
+                using var roundedCorners = drawing.PushClip(new RoundedRect(bounds, 4));
+                drawing.DrawImage(logo, bounds);
             }
             using var png = new MemoryStream();
             bitmap.Save(png);

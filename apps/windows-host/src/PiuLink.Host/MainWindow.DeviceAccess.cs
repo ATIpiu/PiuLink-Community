@@ -49,7 +49,7 @@ public partial class MainWindow
                     "仅允许本次", false, token, mode => trustedMode = mode);
                 if (!allowed) return OwnerDecision.Decline;
                 if (trustedMode is not { } mode) return OwnerDecision.AllowOnce;
-                return await CompleteOwnerConfirmationAsync(mode) && !token.IsCancellationRequested
+                return await CompleteOwnerConfirmationAsync(mode, token) && !token.IsCancellationRequested
                     ? OwnerDecision.TrustDevice : OwnerDecision.Decline;
             }, System.Windows.Threading.DispatcherPriority.Normal, token).Task.Unwrap().ConfigureAwait(false);
         }
@@ -113,11 +113,9 @@ public partial class MainWindow
         else
         {
             OwnerConfirmationMode? trustMode = null;
-            localHint.Text = "正在检查 Windows 身份验证…";
             var trust = new System.Windows.Controls.Button
             {
-                Content = "验证身份并信任设备",
-                IsEnabled = false
+                Visibility = System.Windows.Visibility.Collapsed
             };
             body.Children.Add(localHint);
             body.Children.Add(Buttons(deny, allow, trust));
@@ -142,14 +140,16 @@ public partial class MainWindow
                     var result = await OwnerConfirmation.GetModeAsync().WaitAsync(probeLifetime.Token);
                     if (probeLifetime.IsCancellationRequested || !dialog.IsVisible) return;
                     trustMode = result;
+                    _ = _log.InfoAsync("access.owner_confirmation_mode", "access", "Selected device trust confirmation mode",
+                        fields: new Dictionary<string, object?> { ["mode"] = result.ToString() });
                     localHint.Text = result switch
                     {
-                        OwnerConfirmationMode.LocalClick => "此电脑未启用可用的 Windows Hello。请在本机核对后确认。",
+                        OwnerConfirmationMode.LocalClick => "请在这台电脑上核对并确认。",
                         OwnerConfirmationMode.Blocked => "Windows 身份验证暂不可用，可仅允许本次连接。",
                         _ => ""
                     };
-                    trust.Content = result == OwnerConfirmationMode.LocalClick ? "在本机确认并信任设备" : "验证身份并信任设备";
-                    trust.IsEnabled = result != OwnerConfirmationMode.Blocked;
+                    trust.Content = result == OwnerConfirmationMode.LocalClick ? "在本机信任设备" : "使用 Windows 验证并信任设备";
+                    if (result != OwnerConfirmationMode.Blocked) trust.Visibility = System.Windows.Visibility.Visible;
                 }
                 catch (OperationCanceledException) when (probeLifetime.IsCancellationRequested) { }
                 finally

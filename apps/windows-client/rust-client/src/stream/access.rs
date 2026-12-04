@@ -31,6 +31,8 @@ use zeroize::Zeroizing;
 use super::{cancelled, InviteAccess, PromptBridge};
 
 const FRAME_LIMIT: usize = 4096;
+const OWNER_APPROVAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(70);
+const LEGACY_APPROVAL_CLOSE_THRESHOLD: Duration = Duration::from_secs(24);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn authorize(
@@ -294,12 +296,17 @@ impl AuthClient {
             },
         )
         .map_err(|_| "无法发送主机授权证明。")?;
+        let started = Instant::now();
+        if approval {
+            stream
+                .sock
+                .set_deadline(started + OWNER_APPROVAL_RESPONSE_TIMEOUT);
+        }
         progress(if approval {
             "正在等对方在 PiuLink 中批准连接…"
         } else {
             "正在验证主机授权…"
         });
-        let started = Instant::now();
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Reply {
@@ -311,7 +318,7 @@ impl AuthClient {
                 cancelled(cancel)?;
                 let timeout = error.kind() == io::ErrorKind::TimedOut
                     || error.kind() == io::ErrorKind::WouldBlock
-                    || started.elapsed() >= Duration::from_secs(27);
+                    || started.elapsed() >= LEGACY_APPROVAL_CLOSE_THRESHOLD;
                 return Ok(Authorization::without_permit(if timeout {
                     "ApprovalTimedOut"
                 } else {

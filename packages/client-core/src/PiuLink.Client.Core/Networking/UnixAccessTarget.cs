@@ -88,17 +88,18 @@ public sealed class UnixAccessTarget
         using var socket = new TcpClient();
         await socket.ConnectAsync(endpoint.Host, companionPort, deadline.Token);
         once |= allowLocalApproval && password is null && LocalApprovalRoute.Matches(socket.Client);
-        if (once) deadline.CancelAfter(TimeSpan.FromSeconds(36));
+        // DeviceAccessClient owns the longer approval-response deadline.
+        var operationToken = once ? token : deadline.Token;
         byte[]? secret = invite?.AccessSecret == null ? null : Convert.FromHexString(invite.AccessSecret);
         try
         {
             var result = await DeviceAccessClient.AuthorizeAsync(socket.GetStream(), Fingerprint, identity, SignAsync,
-                Environment.MachineName, password, secret, deadline.Token, once, secret == null);
+                Environment.MachineName, password, secret, operationToken, once, secret == null);
             if (result.Status != "Authorized") return result;
             if (result.PeerCertificate is not { } der) throw new AuthenticationException("主机没有提供证书。");
             var record = await engine.ExecuteAsync(["--piulink-access-enroll", hostId, endpoint.Host,
                 endpoint.Port.ToString(System.Globalization.CultureInfo.InvariantCulture), Convert.ToBase64String(der),
-                identity.GetCertHashString(HashAlgorithmName.SHA256)], TimeSpan.FromSeconds(5), deadline.Token);
+                identity.GetCertHashString(HashAlgorithmName.SHA256)], TimeSpan.FromSeconds(5), operationToken);
             if (!record.IsSuccess) throw new IOException("串流组件未能保存已核对的配对信息。");
             for (int attempt = 0; ; attempt++)
             {
@@ -112,7 +113,7 @@ public sealed class UnixAccessTarget
                 if (stored != null) return result;
                 if (!OperatingSystem.IsMacOS() || attempt == 4)
                     throw new AuthenticationException("无法回读本次配对身份。");
-                await Task.Delay(TimeSpan.FromMilliseconds(150), deadline.Token).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(150), operationToken).ConfigureAwait(false);
             }
         }
         finally { if (secret != null) CryptographicOperations.ZeroMemory(secret); }

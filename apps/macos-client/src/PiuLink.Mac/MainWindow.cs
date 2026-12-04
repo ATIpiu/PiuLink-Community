@@ -728,7 +728,7 @@ public sealed partial class MainWindow : Window
             if (decision == null) throw new OperationCanceledException();
             token.ThrowIfCancellationRequested();
             status.Text = decision.Value.Once
-                ? "正在请求本次连接授权。请在被控电脑的 PiuLink Host 中查看「远程连接请求」，并在约 30 秒内确认。"
+                ? "正在等待被控电脑确认。请在 PiuLink Host 中处理「远程连接请求」。"
                 : "正在核验连接密码…";
             if (OperatingSystem.IsMacOS() && decision.Value.Once)
                 await LocalLog.WriteAsync($"Requesting one-time owner approval from {endpoint.MoonlightTarget}");

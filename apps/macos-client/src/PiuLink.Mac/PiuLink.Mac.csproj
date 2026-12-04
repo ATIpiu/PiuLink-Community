@@ -15,6 +15,7 @@
     <EmbeddedResource Include="../../../windows-client/rust-client/src/matte_theme.rs" LogicalName="PiuLink.Mac.MatteTheme" />
     <EmbeddedResource Include="../../../windows-client/rust-client/src/matte_icons.rs" LogicalName="PiuLink.Mac.MatteIcons" />
     <EmbeddedResource Include="MatteWorkspace.html" LogicalName="PiuLink.Mac.MatteWorkspace" />
+    <EmbeddedResource Include="../../../ios-client/PiuLink.png" LogicalName="PiuLink.Mac.AppIcon" />
     <Compile Include="../../../../packages/updates/ReleaseDownload.cs" Link="Updates/ReleaseDownload.cs" />
     <PackageReference Include="Avalonia.Desktop" Version="11.3.19" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.19" />
