@@ -42,8 +42,8 @@ public sealed class HostArtwork : FrameworkElement
     private static readonly Dictionary<string, Geometry> Shapes = new(StringComparer.Ordinal);
     private static readonly Ink[] Palette =
     [
-        MakeInk(242, 242, 245), MakeInk(228, 230, 235), MakeInk(236, 237, 241), MakeInk(224, 226, 231),
-        MakeInk(234, 235, 240), MakeInk(230, 232, 236), MakeInk(220, 222, 227), MakeInk(240, 241, 244)
+        MakeInk(0x3D, 0x59, 0x64), MakeInk(0x37, 0x5C, 0x69), MakeInk(0x2E, 0x7D, 0x5B), MakeInk(0x41, 0x5F, 0x6B),
+        MakeInk(0x46, 0x64, 0x70), MakeInk(0x52, 0x64, 0x6C), MakeInk(0x3D, 0x59, 0x64), MakeInk(0x2E, 0x7D, 0x5B)
     ];
     private static Ink Inks(HostSymbol symbol) => Palette[symbol switch
     {
@@ -62,11 +62,13 @@ public sealed class HostArtwork : FrameworkElement
         { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round, LineJoin = PenLineJoin.Round });
     private static Ink MakeInk(byte r, byte g, byte b)
     {
-        Color Tint(double strength) => Color.FromRgb((byte)(28 + (r - 28) * strength),
-            (byte)(30 + (g - 30) * strength), (byte)(34 + (b - 34) * strength));
+        Color Tint(double strength) => Color.FromRgb(
+            (byte)(244 + (r - 244) * strength),
+            (byte)(248 + (g - 248) * strength),
+            (byte)(247 + (b - 247) * strength));
         var accent = Freeze(new SolidColorBrush(Tint(1)));
-        var shade = Freeze(new SolidColorBrush(Tint(.24)));
-        var plate = Freeze(new LinearGradientBrush(Tint(.07), Tint(.14), 4));
+        var shade = Freeze(new SolidColorBrush(Tint(.34)));
+        var plate = Freeze(new LinearGradientBrush(Tint(.06), Tint(.14), 4));
         return new Ink(accent, shade, Stroke(accent, 1.65), Stroke(shade, 1), plate);
     }
 
@@ -98,7 +100,7 @@ public sealed class HostArtwork : FrameworkElement
         if (art.IsLoaded) art.Replay();
     }
 
-    private static readonly Brush BrandPlate = Freeze(new SolidColorBrush(Color.FromRgb(242, 242, 245)));
+    private static readonly Brush BrandPlate = Freeze(new SolidColorBrush(Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF)));
 
     private void UpdatePlate()
     {
@@ -173,7 +175,7 @@ public sealed class HostArtwork : FrameworkElement
     private static readonly Geometry LeftPortal = Shape("M448,350 L304,266 C244,231 186,274 186,342 V682 C186,750 244,793 304,758 L448,674 Z");
     private static readonly PathGeometry ConnectionPath = Freeze(PathGeometry.CreateFromGeometry(Shape("M85,29 H94 Q99,29 103,34 L107,38 H114")));
     private static readonly Geometry RightPortal = Shape("M576,350 L720,266 C780,231 838,274 838,342 V682 C838,750 780,793 720,758 L576,674 Z");
-    private static readonly Pen PortalDark = Stroke(Brushes.Black, 88);
+    private static readonly Pen PortalDark = Stroke(Freeze(new SolidColorBrush(Color.FromRgb(0x3D, 0x59, 0x64))), 88);
     private static void DrawBrand(DrawingContext dc, double spread)
     {
         var pen = SystemParameters.HighContrast ? Stroke(SystemColors.WindowBrush, 88) : PortalDark;

@@ -25,6 +25,7 @@ public partial class MainWindow
         if (_publishedInvite is null) return;
         InviteStatus.Text = InviteRouteStatus();
         if (_inviteQrWindow is { } window) window.RouteStatus.Text = InviteStatus.Text;
+        UpdateMatteHomeSummary();
     }
     private TaskCompletionSource<bool>? _punchApproval;
     private WebAccessWindow? _webAccess;
@@ -64,6 +65,7 @@ public partial class MainWindow
 
     private void RestoreInvite()
     {
+        if (_isUiPreview) return;
         try
         {
             var stored = new WindowsCredentialStore().Read(InviteCredential);
@@ -165,6 +167,7 @@ public partial class MainWindow
             {
                 HideInviteLink();
                 InviteStatus.Text = "✓ 连接邀请已复制。请在手机或另一台电脑的「添加电脑」中粘贴连接。";
+                UpdateMatteHomeSummary();
                 if (!DeviceAccessRequested() && _tabletStep == TabletStep.Copy) SetTabletStep(TabletStep.Add);
             }
             else
@@ -296,6 +299,7 @@ public partial class MainWindow
             SetInviteButtonText("复制连接邀请");
             InviteButton.IsEnabled = true;
             InviteStatus.Text = DeviceAccessRequested() ? "旧邀请链接已关闭。再次开启会生成新链接。" : "已停止登记，旧链接将在 90 秒内过期。再次开启会生成新链接。";
+            UpdateMatteHomeSummary();
         }
         catch (Exception error) { InviteStatus.Text = error.Message; }
     }

@@ -21,7 +21,7 @@
       <StackPanel Margin="22,20,22,16">
         <DockPanel Margin="0,0,0,14">
           <Border x:Name="HeaderIconPanel" Width="38" Height="38" CornerRadius="11"
-                  Background="{Binding PlateBrush, ElementName=HeaderIcon}" BorderBrush="#24FFFFFF" BorderThickness="1" Margin="0,0,12,0">
+                  Background="{Binding PlateBrush, ElementName=HeaderIcon}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" Margin="0,0,12,0">
             <art:HostArtwork x:Name="HeaderIcon" Symbol="Invitation" Width="22" Height="22"/>
           </Border>
           <TextBlock x:Name="HeadingText" FontFamily="{StaticResource DisplayFont}" FontSize="20"
@@ -29,7 +29,7 @@
         </DockPanel>
 
         <StackPanel x:Name="WarningSection" Visibility="Collapsed">
-          <Border Background="{DynamicResource WarningFillBrush}" BorderBrush="#4DF2C97D" BorderThickness="1" CornerRadius="13" Padding="14,12">
+          <Border Background="{DynamicResource WarningFillBrush}" BorderBrush="#4DA86820" BorderThickness="1" CornerRadius="13" Padding="14,12">
             <StackPanel>
               <TextBlock Text="只发给你信任的人" Foreground="{DynamicResource WarningBrush}" Style="{StaticResource Heading}"/>
               <TextBlock Text="拿到链接的人可请求连接此电脑。新设备仍需你在本机确认授权。"
@@ -88,7 +88,7 @@
                               BorderThickness="1" BorderBrush="Transparent"><ContentPresenter/></Border>
                       <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="{DynamicResource ControlBrush}"/></Trigger>
-                        <Trigger Property="IsSelected" Value="True"><Setter TargetName="Row" Property="Background" Value="{DynamicResource ControlHoverBrush}"/><Setter TargetName="Row" Property="BorderBrush" Value="#33FFFFFF"/></Trigger>
+                        <Trigger Property="IsSelected" Value="True"><Setter TargetName="Row" Property="Background" Value="{DynamicResource ControlHoverBrush}"/><Setter TargetName="Row" Property="BorderBrush" Value="{DynamicResource WarmAccentBorderBrush}"/></Trigger>
                         <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Row" Property="BorderBrush" Value="{DynamicResource WarmAccentBrush}"/></Trigger>
                       </ControlTemplate.Triggers>
                     </ControlTemplate></Setter.Value></Setter>

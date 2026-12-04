@@ -80,8 +80,8 @@ public class UiHelper {
 
     static int preferredNightMode(Context context) {
         String theme = android.preference.PreferenceManager.getDefaultSharedPreferences(context)
-                .getString("display_theme", "dark");
-        return "light".equals(theme) ? Configuration.UI_MODE_NIGHT_NO : Configuration.UI_MODE_NIGHT_YES;
+                .getString("display_theme", "light");
+        return "dark".equals(theme) ? Configuration.UI_MODE_NIGHT_YES : Configuration.UI_MODE_NIGHT_NO;
     }
 
     public static Configuration themeOverride(Context context) {

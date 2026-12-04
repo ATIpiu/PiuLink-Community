@@ -1,36 +1,36 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:sys="clr-namespace:System;assembly=mscorlib">
-    <!-- Neutral Space-Gray / Frosted Graphite Palette -->
-    <SolidColorBrush x:Key="BackgroundBrush" Color="#101113" />
-    <SolidColorBrush x:Key="SidebarBrush" Color="#151619" />
-    <SolidColorBrush x:Key="NavigationActiveBrush" Color="#2F3239" />
-    <SolidColorBrush x:Key="PanelBrush" Color="#1C1E22" />
-    <SolidColorBrush x:Key="RaisedPanelBrush" Color="#23252A" />
-    <SolidColorBrush x:Key="ControlBrush" Color="#2A2C32" />
-    <SolidColorBrush x:Key="ControlHoverBrush" Color="#34373E" />
-    <SolidColorBrush x:Key="BorderBrush" Color="#34363C" />
-    <SolidColorBrush x:Key="GlassRimBrush" Color="#24FFFFFF" />
-    <SolidColorBrush x:Key="DividerBrush" Color="#26282D" />
-    <SolidColorBrush x:Key="PrimaryBrush" Color="#F2F2F5" />
-    <SolidColorBrush x:Key="PrimaryHoverBrush" Color="#FFFFFF" />
-    <SolidColorBrush x:Key="OnAccentBrush" Color="#141517" />
-    <SolidColorBrush x:Key="TextBrush" Color="#F4F4F6" />
-    <SolidColorBrush x:Key="MutedBrush" Color="#9E9FA7" />
-    <SolidColorBrush x:Key="SubtleBrush" Color="#767880" />
-    <SolidColorBrush x:Key="WarmAccentBrush" Color="#F2F2F5" />
-    <SolidColorBrush x:Key="WarmAccentSoftBrush" Color="#26F2F2F5" />
-    <SolidColorBrush x:Key="WarmAccentBorderBrush" Color="#4DF2F2F5" />
-    <SolidColorBrush x:Key="SuccessBrush" Color="#30D158" />
-    <SolidColorBrush x:Key="SuccessFillBrush" Color="#1B2D22" />
-    <SolidColorBrush x:Key="WarningBrush" Color="#F2C97D" />
-    <SolidColorBrush x:Key="WarningFillBrush" Color="#332A1C" />
-    <SolidColorBrush x:Key="ErrorBrush" Color="#FF6961" />
-    <SolidColorBrush x:Key="ErrorFillBrush" Color="#362020" />
+    <!-- Matte Glass Light Frosted Palette -->
+    <SolidColorBrush x:Key="BackgroundBrush" Color="#DCE5E7" />
+    <SolidColorBrush x:Key="SidebarBrush" Color="#99EEF4F3" />
+    <SolidColorBrush x:Key="NavigationActiveBrush" Color="#223D5964" />
+    <SolidColorBrush x:Key="PanelBrush" Color="#BFFFFFFF" />
+    <SolidColorBrush x:Key="RaisedPanelBrush" Color="#EBFFFFFF" />
+    <SolidColorBrush x:Key="ControlBrush" Color="#E6FFFFFF" />
+    <SolidColorBrush x:Key="ControlHoverBrush" Color="#FFFFFFFF" />
+    <SolidColorBrush x:Key="BorderBrush" Color="#26324E58" />
+    <SolidColorBrush x:Key="GlassRimBrush" Color="#B8FFFFFF" />
+    <SolidColorBrush x:Key="DividerBrush" Color="#1F324E58" />
+    <SolidColorBrush x:Key="PrimaryBrush" Color="#3D5964" />
+    <SolidColorBrush x:Key="PrimaryHoverBrush" Color="#314953" />
+    <SolidColorBrush x:Key="OnAccentBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="TextBrush" Color="#24323A" />
+    <SolidColorBrush x:Key="MutedBrush" Color="#52646C" />
+    <SolidColorBrush x:Key="SubtleBrush" Color="#6D7F87" />
+    <SolidColorBrush x:Key="WarmAccentBrush" Color="#3D5964" />
+    <SolidColorBrush x:Key="WarmAccentSoftBrush" Color="#1E3D5964" />
+    <SolidColorBrush x:Key="WarmAccentBorderBrush" Color="#4D3D5964" />
+    <SolidColorBrush x:Key="SuccessBrush" Color="#2E7D5B" />
+    <SolidColorBrush x:Key="SuccessFillBrush" Color="#E3F3EC" />
+    <SolidColorBrush x:Key="WarningBrush" Color="#A86820" />
+    <SolidColorBrush x:Key="WarningFillBrush" Color="#FBF0DF" />
+    <SolidColorBrush x:Key="ErrorBrush" Color="#AE5550" />
+    <SolidColorBrush x:Key="ErrorFillBrush" Color="#FAE8E6" />
 
     <LinearGradientBrush x:Key="FrostedCardGradientBrush" StartPoint="0,0" EndPoint="1,1">
-      <GradientStop Offset="0" Color="#23252A" />
-      <GradientStop Offset="1" Color="#1B1D21" />
+      <GradientStop Offset="0" Color="#D9FFFFFF" />
+      <GradientStop Offset="1" Color="#B8F3F8F7" />
     </LinearGradientBrush>
 
     <FontFamily x:Key="SystemFont">Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI</FontFamily>
@@ -87,7 +87,7 @@
       </Grid>
       <ControlTemplate.Triggers>
         <Trigger Property="IsMouseOver" Value="True">
-          <Setter TargetName="Surface" Property="BorderBrush" Value="#3DFFFFFF" />
+          <Setter TargetName="Surface" Property="BorderBrush" Value="#52324E58" />
         </Trigger>
         <Trigger Property="IsKeyboardFocusWithin" Value="True">
           <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource WarmAccentBrush}" />
@@ -119,7 +119,7 @@
       <Setter Property="FontFamily" Value="{DynamicResource SystemFont}" />
       <Setter Property="FontSize" Value="12.5" />
       <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
-      <Setter Property="Background" Value="#23252A" />
+      <Setter Property="Background" Value="#F5FFFFFF" />
       <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="Padding" Value="11,7" />
@@ -159,7 +159,7 @@
       <Setter Property="FontWeight" Value="SemiBold" />
       <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
       <Setter Property="Background" Value="{DynamicResource ControlBrush}" />
-      <Setter Property="BorderBrush" Value="#24FFFFFF" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="Padding" Value="16,6" />
       <Setter Property="MinHeight" Value="36" />
@@ -180,7 +180,10 @@
                       Opacity="0" IsHitTestVisible="False" />
               <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                 VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
-                                Margin="{TemplateBinding Padding}" RecognizesAccessKey="True" />
+                                Margin="{TemplateBinding Padding}" RecognizesAccessKey="True"
+                                TextElement.FontFamily="{TemplateBinding FontFamily}"
+                                TextElement.FontSize="{TemplateBinding FontSize}"
+                                TextElement.FontWeight="{TemplateBinding FontWeight}" />
               <Border x:Name="FocusRing" Margin="2" CornerRadius="14" BorderThickness="1.5"
                       BorderBrush="{DynamicResource WarmAccentBrush}" IsHitTestVisible="False" Visibility="Hidden" />
             </Grid>
@@ -300,7 +303,7 @@
     <Style x:Key="DangerButtonStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
       <Setter Property="Background" Value="{DynamicResource ErrorFillBrush}" />
       <Setter Property="Foreground" Value="{DynamicResource ErrorBrush}" />
-      <Setter Property="BorderBrush" Value="#4DFF6961" />
+      <Setter Property="BorderBrush" Value="#4DAE5550" />
     </Style>
 
     <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource DangerButtonStyle}" />
@@ -318,7 +321,16 @@
         <Setter.Value>
           <ControlTemplate TargetType="Button">
             <Border x:Name="Surface" Background="{TemplateBinding Background}" CornerRadius="7" Margin="1,2">
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+              <Border.Resources>
+                <Style TargetType="TextBlock">
+                  <Setter Property="FontFamily" Value="Segoe Fluent Icons, Segoe MDL2 Assets" />
+                  <Setter Property="FontSize" Value="10" />
+                </Style>
+              </Border.Resources>
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                TextElement.FontFamily="{TemplateBinding FontFamily}"
+                                TextElement.FontSize="{TemplateBinding FontSize}"
+                                TextElement.Foreground="{TemplateBinding Foreground}" />
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
@@ -378,14 +390,14 @@
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="Surface" Property="Background" Value="#14FFFFFF" />
+                <Setter TargetName="Surface" Property="Background" Value="#70FFFFFF" />
               </Trigger>
               <Trigger Property="IsPressed" Value="True">
                 <Setter TargetName="Surface" Property="Opacity" Value="0.78" />
               </Trigger>
               <Trigger Property="IsChecked" Value="True">
                 <Setter TargetName="Surface" Property="Background" Value="{DynamicResource NavigationActiveBrush}" />
-                <Setter TargetName="Surface" Property="BorderBrush" Value="#20FFFFFF" />
+                <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource GlassRimBrush}" />
                 <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
                 <Setter Property="FontWeight" Value="SemiBold" />
               </Trigger>
@@ -440,8 +452,8 @@
     <!-- Animated 40x22 iOS Emerald Capsule Toggle Switch -->
     <Style TargetType="CheckBox">
       <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
-      <Setter Property="Background" Value="#34363E" />
-      <Setter Property="BorderBrush" Value="#22FFFFFF" />
+      <Setter Property="Background" Value="#38324E58" />
+      <Setter Property="BorderBrush" Value="#28324E58" />
       <Setter Property="MinHeight" Value="30" />
       <Setter Property="Cursor" Value="Hand" />
       <Setter Property="FocusVisualStyle" Value="{x:Null}" />
@@ -468,16 +480,16 @@
                           Width="40"
                           Height="22"
                           CornerRadius="11"
-                          Background="#34363E"
+                          Background="#38324E58"
                           BorderThickness="1"
-                          BorderBrush="#22FFFFFF" />
+                          BorderBrush="#28324E58" />
                   <Border x:Name="SwitchTrackActive"
                           Width="40"
                           Height="22"
                           CornerRadius="11"
-                          Background="#30D158"
+                          Background="{DynamicResource SuccessBrush}"
                           BorderThickness="1"
-                          BorderBrush="#33FFFFFF"
+                          BorderBrush="#332E7D5B"
                           Opacity="0"
                           IsHitTestVisible="False" />
                   <Border x:Name="SwitchThumb"
@@ -518,8 +530,8 @@
                 <Setter TargetName="ChoiceLabel" Property="Visibility" Value="Collapsed" />
               </Trigger>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="SwitchTrack" Property="Background" Value="#3E414A" />
-                <Setter TargetName="SwitchTrack" Property="BorderBrush" Value="#38FFFFFF" />
+                <Setter TargetName="SwitchTrack" Property="Background" Value="#4D324E58" />
+                <Setter TargetName="SwitchTrack" Property="BorderBrush" Value="#44324E58" />
               </Trigger>
               <Trigger Property="IsChecked" Value="True">
                 <Trigger.EnterActions>
@@ -606,24 +618,24 @@
                 <ScaleTransform x:Name="TileScale" ScaleX="1" ScaleY="1" />
               </Grid.RenderTransform>
 
-              <!-- Off Frosted Charcoal Surface -->
+              <!-- Off Frosted Matte Glass Surface -->
               <Border x:Name="OffSurface"
                       CornerRadius="16"
-                      Background="#1C1E22"
-                      BorderBrush="#32343A"
+                      Background="{DynamicResource PanelBrush}"
+                      BorderBrush="{DynamicResource BorderBrush}"
                       BorderThickness="1" />
 
               <!-- On Emerald-Frosted Illuminated Surface -->
               <Border x:Name="OnSurface"
                       CornerRadius="16"
-                      BorderBrush="#7A30D158"
+                      BorderBrush="#662E7D5B"
                       BorderThickness="1"
                       Opacity="0"
                       IsHitTestVisible="False">
                 <Border.Background>
                   <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                    <GradientStop Offset="0" Color="#1F3327" />
-                    <GradientStop Offset="1" Color="#17241C" />
+                    <GradientStop Offset="0" Color="#EBFFFFFF" />
+                    <GradientStop Offset="1" Color="#E3F3EC" />
                   </LinearGradientBrush>
                 </Border.Background>
               </Border>
@@ -631,7 +643,7 @@
               <!-- Hover Specular Sheath -->
               <Border x:Name="HoverSurface"
                       CornerRadius="16"
-                      Background="#FFFFFF"
+                      Background="#3D5964"
                       Opacity="0"
                       IsHitTestVisible="False" />
 
@@ -647,13 +659,13 @@
                 <Grid x:Name="IconHost" Width="34" Height="34" VerticalAlignment="Center" Margin="0,0,11,0">
                   <Border x:Name="IconPlate"
                           CornerRadius="10"
-                          Background="#282A30"
-                          BorderBrush="#1EFFFFFF"
+                          Background="#143D5964"
+                          BorderBrush="#1F324E58"
                           BorderThickness="1" />
                   <Border x:Name="IconPlateActive"
                           CornerRadius="10"
-                          Background="#2E30D158"
-                          BorderBrush="#6630D158"
+                          Background="#222E7D5B"
+                          BorderBrush="#552E7D5B"
                           BorderThickness="1"
                           Opacity="0" />
                   <TextBlock x:Name="IconGlyph"
@@ -685,8 +697,8 @@
                         Grid.Column="2"
                         CornerRadius="9"
                         Padding="8,3"
-                        Background="#25272D"
-                        BorderBrush="#1AFFFFFF"
+                        Background="#12324E58"
+                        BorderBrush="#1F324E58"
                         BorderThickness="1"
                         VerticalAlignment="Center">
                   <StackPanel Orientation="Horizontal">
@@ -694,7 +706,7 @@
                             Width="6"
                             Height="6"
                             CornerRadius="3"
-                            Background="#6C6E76"
+                            Background="{DynamicResource SubtleBrush}"
                             Margin="0,0,5,0"
                             VerticalAlignment="Center" />
                     <TextBlock x:Name="StateLabel"
@@ -720,7 +732,7 @@
                 <Setter TargetName="TileSubtitle" Property="Visibility" Value="Collapsed" />
               </Trigger>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="OffSurface" Property="BorderBrush" Value="#454852" />
+                <Setter TargetName="OffSurface" Property="BorderBrush" Value="#4A3D5964" />
                 <Trigger.EnterActions>
                   <BeginStoryboard>
                     <Storyboard>
@@ -763,11 +775,11 @@
                 </Trigger.ExitActions>
               </Trigger>
               <Trigger Property="IsChecked" Value="True">
-                <Setter Property="Foreground" Value="#FFFFFF" />
+                <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
                 <Setter TargetName="IconGlyph" Property="Foreground" Value="{DynamicResource SuccessBrush}" />
-                <Setter TargetName="TileSubtitle" Property="Foreground" Value="#A3C4AE" />
-                <Setter TargetName="StatePill" Property="Background" Value="#2930D158" />
-                <Setter TargetName="StatePill" Property="BorderBrush" Value="#5530D158" />
+                <Setter TargetName="TileSubtitle" Property="Foreground" Value="{DynamicResource MutedBrush}" />
+                <Setter TargetName="StatePill" Property="Background" Value="{DynamicResource SuccessFillBrush}" />
+                <Setter TargetName="StatePill" Property="BorderBrush" Value="#552E7D5B" />
                 <Setter TargetName="StateDot" Property="Background" Value="{DynamicResource SuccessBrush}" />
                 <Setter TargetName="StateLabel" Property="Text" Value="已开启" />
                 <Setter TargetName="StateLabel" Property="Foreground" Value="{DynamicResource SuccessBrush}" />
@@ -820,12 +832,12 @@
               <Grid.RenderTransform>
                 <ScaleTransform x:Name="TileScale" ScaleX="1" ScaleY="1" />
               </Grid.RenderTransform>
-              <Border x:Name="OffSurface" CornerRadius="13" Background="#23252A" BorderBrush="#26FFFFFF" BorderThickness="1" />
-              <Border x:Name="OnSurface" CornerRadius="13" BorderBrush="#7A30D158" BorderThickness="1" Opacity="0" IsHitTestVisible="False">
+              <Border x:Name="OffSurface" CornerRadius="13" Background="#D9FFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" />
+              <Border x:Name="OnSurface" CornerRadius="13" BorderBrush="#662E7D5B" BorderThickness="1" Opacity="0" IsHitTestVisible="False">
                 <Border.Background>
                   <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                    <GradientStop Offset="0" Color="#1F3327" />
-                    <GradientStop Offset="1" Color="#17241C" />
+                    <GradientStop Offset="0" Color="#EBFFFFFF" />
+                    <GradientStop Offset="1" Color="#E3F3EC" />
                   </LinearGradientBrush>
                 </Border.Background>
               </Border>
@@ -835,8 +847,8 @@
                   <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
                 <Grid Width="28" Height="28" VerticalAlignment="Center" Margin="0,0,8,0">
-                  <Border CornerRadius="8" Background="#2E3037" />
-                  <Border x:Name="IconPlateActive" CornerRadius="8" Background="#2E30D158" Opacity="0" />
+                  <Border CornerRadius="8" Background="#143D5964" />
+                  <Border x:Name="IconPlateActive" CornerRadius="8" Background="#222E7D5B" Opacity="0" />
                   <TextBlock x:Name="IconGlyph"
                              Text="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}, TargetNullValue=&#xE7E8;}"
                              FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
@@ -853,7 +865,7 @@
             </Grid>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="OffSurface" Property="BorderBrush" Value="#42FFFFFF" />
+                <Setter TargetName="OffSurface" Property="BorderBrush" Value="#4A3D5964" />
               </Trigger>
               <Trigger Property="IsPressed" Value="True">
                 <Trigger.EnterActions>
@@ -878,7 +890,7 @@
                 </Trigger.ExitActions>
               </Trigger>
               <Trigger Property="IsChecked" Value="True">
-                <Setter Property="Foreground" Value="#FFFFFF" />
+                <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
                 <Setter TargetName="IconGlyph" Property="Foreground" Value="{DynamicResource SuccessBrush}" />
                 <Setter TargetName="MiniState" Property="Text" Value="已开启" />
                 <Setter TargetName="MiniState" Property="Foreground" Value="{DynamicResource SuccessBrush}" />
@@ -910,8 +922,8 @@
 
     <!-- Interactive Frosted Segmented Pill Bar (ListBox replacement for Dropdowns) -->
     <Style x:Key="SegmentedPillListBoxStyle" TargetType="ListBox">
-      <Setter Property="Background" Value="#16181C" />
-      <Setter Property="BorderBrush" Value="#26FFFFFF" />
+      <Setter Property="Background" Value="#99FFFFFF" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="Padding" Value="3" />
       <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
@@ -963,7 +975,7 @@
                   </Border>
                   <ControlTemplate.Triggers>
                     <Trigger Property="IsMouseOver" Value="True">
-                      <Setter TargetName="ChipSurface" Property="Background" Value="#18FFFFFF" />
+                      <Setter TargetName="ChipSurface" Property="Background" Value="#183D5964" />
                       <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
                     </Trigger>
                     <Trigger Property="IsSelected" Value="True">
@@ -1071,10 +1083,10 @@
                      AllowsTransparency="True" Focusable="False">
                 <Border MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}"
                         MaxHeight="{TemplateBinding MaxDropDownHeight}" Padding="4" Margin="0,4"
-                        Background="#23252A" BorderBrush="#33FFFFFF"
+                        Background="#F5FFFFFF" BorderBrush="{DynamicResource BorderBrush}"
                         BorderThickness="1" CornerRadius="11">
                   <Border.Effect>
-                    <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.45" Color="#000000" />
+                    <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.16" Color="#324E58" />
                   </Border.Effect>
                   <ScrollViewer CanContentScroll="True" VerticalScrollBarVisibility="Auto"><ItemsPresenter /></ScrollViewer>
                 </Border>
@@ -1103,9 +1115,9 @@
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Thumb">
-            <Border Padding="3"><Border x:Name="Grip" CornerRadius="4" Background="#33FFFFFF" /></Border>
+            <Border Padding="3"><Border x:Name="Grip" CornerRadius="4" Background="#33324E58" /></Border>
             <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Grip" Property="Background" Value="#55FFFFFF" /></Trigger>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Grip" Property="Background" Value="#59324E58" /></Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
@@ -1128,7 +1140,7 @@
         <Setter.Value>
           <ControlTemplate TargetType="ToggleButton">
             <Border x:Name="Surface" Background="{DynamicResource ControlBrush}" CornerRadius="16"
-                    BorderThickness="1" BorderBrush="#22FFFFFF" Padding="{TemplateBinding Padding}">
+                    BorderThickness="1" BorderBrush="{DynamicResource BorderBrush}" Padding="{TemplateBinding Padding}">
               <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <ContentPresenter />
                 <Path x:Name="Chevron" Data="M0,0 L4,4 L8,0" Stroke="{DynamicResource MutedBrush}"

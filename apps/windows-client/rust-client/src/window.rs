@@ -42,10 +42,10 @@ use windows_sys::Win32::{
 };
 
 mod connection_history;
-mod files;
+pub(crate) mod files;
 mod history;
 mod presentation;
-mod qr_import;
+pub(crate) mod qr_import;
 mod reconfigure;
 
 use connection_history::{HistoryRequest, OPEN_CONNECTION_HISTORY};

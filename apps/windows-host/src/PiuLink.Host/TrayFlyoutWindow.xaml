@@ -37,10 +37,10 @@
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="RowSurface" Property="Background" Value="#1AFFFFFF" />
+                <Setter TargetName="RowSurface" Property="Background" Value="#143D5964" />
               </Trigger>
               <Trigger Property="IsPressed" Value="True">
-                <Setter TargetName="RowSurface" Property="Background" Value="#26FFFFFF" />
+                <Setter TargetName="RowSurface" Property="Background" Value="#223D5964" />
                 <Trigger.EnterActions>
                   <BeginStoryboard>
                     <Storyboard>
@@ -69,29 +69,29 @@
     </Style>
 
     <Style x:Key="TrayGroupCardStyle" TargetType="Border">
-      <Setter Property="Background" Value="#23252A" />
-      <Setter Property="BorderBrush" Value="#22FFFFFF" />
+      <Setter Property="Background" Value="#CCFFFFFF" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="CornerRadius" Value="13" />
       <Setter Property="SnapsToDevicePixels" Value="True" />
     </Style>
   </Window.Resources>
 
-  <!-- Neutral Frosted Graphite Floating Tray Popover -->
+  <!-- Matte Glass Light Frosted Floating Tray Popover -->
   <Border x:Name="RootCard"
           Margin="10"
-          BorderBrush="#26FFFFFF"
+          BorderBrush="{DynamicResource BorderBrush}"
           BorderThickness="1"
           CornerRadius="20"
           Padding="10">
     <Border.Background>
       <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-        <GradientStop Offset="0" Color="#1E2025" />
-        <GradientStop Offset="1" Color="#16181C" />
+        <GradientStop Offset="0" Color="#F2FFFFFF" />
+        <GradientStop Offset="1" Color="#E6ECF0F0" />
       </LinearGradientBrush>
     </Border.Background>
     <Border.Effect>
-      <DropShadowEffect BlurRadius="22" ShadowDepth="6" Direction="270" Opacity="0.56" Color="#000000" />
+      <DropShadowEffect BlurRadius="22" ShadowDepth="6" Direction="270" Opacity="0.22" Color="#324E58" />
     </Border.Effect>
 
     <StackPanel>
@@ -103,7 +103,7 @@
             <ColumnDefinition Width="*" />
             <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
-          <Border Width="34" Height="34" CornerRadius="10" Background="{DynamicResource PrimaryBrush}">
+          <Border Width="34" Height="34" CornerRadius="10" Background="#EBFFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
             <art:HostArtwork Symbol="Brand" Width="24" Height="24" HorizontalAlignment="Center" VerticalAlignment="Center" />
           </Border>
           <StackPanel Grid.Column="1" Margin="10,0,8,0" VerticalAlignment="Center">
@@ -124,7 +124,7 @@
               Padding="12,10"
               CornerRadius="13"
               Background="{DynamicResource SuccessFillBrush}"
-              BorderBrush="#5930D158"
+              BorderBrush="#4D2E7D5B"
               BorderThickness="1">
         <Grid>
           <Grid.ColumnDefinitions>

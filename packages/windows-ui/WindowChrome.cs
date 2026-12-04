@@ -6,7 +6,7 @@ namespace PiuLink.Desktop;
 
 internal static class WindowChrome
 {
-    private static bool _useDark = true;
+    private static bool _useDark;
 
     internal static void Register()
     {
@@ -36,20 +36,18 @@ internal static class WindowChrome
             int round = 2; // DWMWCP_ROUND
             _ = DwmSetWindowAttribute(handle, windowCornerPreference, ref round, sizeof(int));
 
-            // Neutral Space-Gray / Graphite DWM colors (COLORREF 0x00BBGGRR):
-            // Background rgb(16,17,19) = #101113 -> 0x00131110
-            // Sidebar    rgb(21,22,25) = #151619 -> 0x00191615
-            // Border     rgb(52,54,60) = #34363C -> 0x003C3634
+            // Matte Glass light palette vs dark graphite (COLORREF 0x00BBGGRR):
+            // Light Background #DCE5E7 -> 0x00E7E5DC, Border #BAC7CA -> 0x00CAC7BA, Text #24323A -> 0x003A3224
             const int borderColorAttribute = 34;
-            int borderColor = _useDark ? 0x003C3634 : 0x00D0D0D0;
+            int borderColor = _useDark ? 0x003C3634 : 0x00CAC7BA;
             _ = DwmSetWindowAttribute(handle, borderColorAttribute, ref borderColor, sizeof(int));
 
             const int captionColorAttribute = 35;
-            int captionColor = _useDark ? 0x00131110 : unchecked((int)0xFFFFFFFF);
+            int captionColor = _useDark ? 0x00131110 : 0x00E7E5DC;
             _ = DwmSetWindowAttribute(handle, captionColorAttribute, ref captionColor, sizeof(int));
 
             const int textColorAttribute = 36;
-            int textColor = _useDark ? 0x00F6F4F4 : unchecked((int)0xFFFFFFFF);
+            int textColor = _useDark ? 0x00F6F4F4 : 0x003A3224;
             _ = DwmSetWindowAttribute(handle, textColorAttribute, ref textColor, sizeof(int));
         }
     }

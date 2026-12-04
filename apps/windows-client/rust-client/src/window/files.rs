@@ -271,7 +271,7 @@ fn item_kind(directory: bool) -> &'static str {
     }
 }
 
-fn selection_description(paths: &[PathBuf]) -> Result<String, String> {
+pub(crate) fn selection_description(paths: &[PathBuf]) -> Result<String, String> {
     let mut files = 0usize;
     let mut folders = 0usize;
     for path in paths {
@@ -338,7 +338,7 @@ unsafe fn shell_item_path(item: &IShellItem) -> windows::core::Result<PathBuf> {
     Ok(path)
 }
 
-unsafe fn pick_folders(owner: HWND) -> Result<Vec<PathBuf>, String> {
+pub(crate) unsafe fn pick_folders(owner: HWND) -> Result<Vec<PathBuf>, String> {
     let run = || {
         let _apartment = ShellApartment::new()?;
         let dialog = folder_dialog()?;
@@ -356,7 +356,7 @@ unsafe fn pick_folders(owner: HWND) -> Result<Vec<PathBuf>, String> {
     run().map_err(|error| format!("无法选择文件夹（{:#x}）。", error.code().0 as u32))
 }
 
-fn inbox() -> Result<PathBuf, String> {
+pub(crate) fn inbox() -> Result<PathBuf, String> {
     use windows_sys::Win32::{
         System::Com::CoTaskMemFree,
         UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath},
@@ -374,7 +374,7 @@ fn inbox() -> Result<PathBuf, String> {
     }
 }
 
-unsafe fn pick_files(owner: HWND) -> Result<Vec<PathBuf>, String> {
+pub(crate) unsafe fn pick_files(owner: HWND) -> Result<Vec<PathBuf>, String> {
     let mut names = vec![0u16; 32768];
     let filter = wide("所有文件\0*.*\0");
     let title = wide("选择要发送的文件");

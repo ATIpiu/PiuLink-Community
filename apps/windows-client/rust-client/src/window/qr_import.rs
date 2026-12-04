@@ -48,7 +48,7 @@ const TEXT_LIMIT: usize = 8192;
 const BAD_IMAGE: &str = "无法读取这张 PNG、JPEG 或 BMP 图片。";
 const WRONG_QR: &str = "图片中的二维码不是可用的 PiuLink 邀请或演示链接。";
 
-pub(super) enum Import {
+pub(crate) enum Import {
     Invitation(Zeroizing<String>),
     Presentation {
         authority: String,
@@ -58,7 +58,7 @@ pub(super) enum Import {
 }
 
 impl Import {
-    fn address(&self) -> Option<&str> {
+    pub(crate) fn address(&self) -> Option<&str> {
         match self {
             Self::Invitation(value) | Self::Presentation { address: value, .. } => Some(value),
             Self::Cancelled => None,
@@ -153,7 +153,7 @@ impl Window {
     }
 }
 
-unsafe fn pick_image(owner: HWND) -> Result<Option<PathBuf>, &'static str> {
+pub(crate) unsafe fn pick_image(owner: HWND) -> Result<Option<PathBuf>, &'static str> {
     let filter = wide("二维码图片 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0");
     let title = wide("选择包含 PiuLink 邀请二维码的图片");
     let mut name = vec![0u16; 32768];
@@ -178,7 +178,7 @@ unsafe fn pick_image(owner: HWND) -> Result<Option<PathBuf>, &'static str> {
     Ok(Some(PathBuf::from(OsString::from_wide(&name[..end]))))
 }
 
-fn import_image(path: &Path, cancel: &AtomicBool) -> Result<Import, &'static str> {
+pub(crate) fn import_image(path: &Path, cancel: &AtomicBool) -> Result<Import, &'static str> {
     if cancel.load(Ordering::Acquire) {
         return Ok(Import::Cancelled);
     }
@@ -194,7 +194,7 @@ fn import_image(path: &Path, cancel: &AtomicBool) -> Result<Import, &'static str
     decode_image(&bytes, cancel)
 }
 
-fn decode_image(bytes: &[u8], cancel: &AtomicBool) -> Result<Import, &'static str> {
+pub(crate) fn decode_image(bytes: &[u8], cancel: &AtomicBool) -> Result<Import, &'static str> {
     if bytes.len() > FILE_LIMIT {
         return Err("请选择大小不超过 32 MiB 的图片文件。");
     }
@@ -212,6 +212,118 @@ fn decode_image(bytes: &[u8], cancel: &AtomicBool) -> Result<Import, &'static st
     };
     let (width, height, pixels) = gray_pixels(bytes, &container)?;
     find_invitation(width, height, &pixels, cancel)
+}
+
+fn dib_to_bmp(dib: &[u8]) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    if dib.len() < 40 || dib.len() > FILE_LIMIT - 14 {
+        return Err(BAD_IMAGE);
+    }
+    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return Err(BAD_IMAGE);
+    }
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+    let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
+    let palette_colors = if clr_used > 0 {
+        clr_used.min(256)
+    } else if bit_count <= 8 {
+        1usize << bit_count
+    } else {
+        0
+    };
+    let masks_bytes = if header_size == 40 && compression == 3 && matches!(bit_count, 16 | 32) {
+        12
+    } else {
+        0
+    };
+    let pixel_offset = 14usize
+        .saturating_add(header_size)
+        .saturating_add(palette_colors.saturating_mul(4))
+        .saturating_add(masks_bytes);
+    let total_size = 14usize.saturating_add(dib.len());
+    if pixel_offset > total_size {
+        return Err(BAD_IMAGE);
+    }
+    let mut bmp = Zeroizing::new(Vec::with_capacity(total_size));
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(total_size as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&(pixel_offset as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Ok(bmp)
+}
+
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::DataExchange::CloseClipboard();
+        }
+    }
+}
+
+pub(crate) unsafe fn import_clipboard(
+    owner: HWND,
+    cancel: &AtomicBool,
+) -> Result<Import, &'static str> {
+    use windows_sys::Win32::System::{
+        DataExchange::{
+            GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+        },
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+    };
+    if cancel.load(Ordering::Acquire) {
+        return Ok(Import::Cancelled);
+    }
+    let png_fmt = RegisterClipboardFormatW(wide("PNG").as_ptr());
+    if OpenClipboard(owner) == 0 {
+        return Err("剪贴板当前正被占用，请重试。");
+    }
+    let _guard = ClipboardGuard;
+    let copy_global = |format: u32| -> Option<Zeroizing<Vec<u8>>> {
+        let handle = GetClipboardData(format);
+        if handle.is_null() {
+            return None;
+        }
+        let size = GlobalSize(handle);
+        if size == 0 || size > FILE_LIMIT {
+            return None;
+        }
+        let ptr = GlobalLock(handle) as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = Zeroizing::new(std::slice::from_raw_parts(ptr, size).to_vec());
+        GlobalUnlock(handle);
+        Some(bytes)
+    };
+    if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0 {
+        if let Some(bytes) = copy_global(png_fmt) {
+            drop(_guard);
+            return decode_image(&bytes, cancel);
+        }
+    }
+    const CF_DIB: u32 = 8;
+    if IsClipboardFormatAvailable(CF_DIB) != 0 {
+        if let Some(dib) = copy_global(CF_DIB) {
+            drop(_guard);
+            let bmp = dib_to_bmp(&dib)?;
+            return decode_image(&bmp, cancel);
+        }
+    }
+    drop(_guard);
+    if let Some(text) = crate::clipboard::read_text(owner) {
+        let trimmed = text.trim();
+        if let Some(import) = classify(trimmed.as_bytes()) {
+            return Ok(import);
+        }
+        if !trimmed.is_empty() {
+            return Err(WRONG_QR);
+        }
+    }
+    Err("剪贴板中没有可用的二维码图片或 PiuLink 邀请链接。")
 }
 
 struct Apartment;
@@ -538,5 +650,18 @@ mod tests {
         assert!(matches!(decode_image(&[], &cancel), Ok(Import::Cancelled)));
         assert!(bitmap_size(6000, 6000).is_err());
         assert!(bitmap_size(0, 1000).is_err());
+    }
+
+    #[test]
+    fn dib_to_bmp_wraps_device_independent_bitmap_for_quircs_decoding() {
+        let invite = invite("c", true);
+        let bmp = screenshot(&invite, &GUID_ContainerFormatBmp);
+        let dib = &bmp[14..];
+        let wrapped = dib_to_bmp(dib).unwrap();
+        assert_eq!(&wrapped[..2], b"BM");
+        let cancel = AtomicBool::new(false);
+        let result = decode_image(&wrapped, &cancel).unwrap();
+        assert!(matches!(result, Import::Invitation(_)));
+        assert!(result.address().is_some_and(|link| link == invite));
     }
 }

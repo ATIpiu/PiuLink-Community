@@ -1,0 +1,4040 @@
+use std::collections::BTreeSet;
+use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
+use std::ptr::null;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use dioxus::desktop::tao::platform::windows::WindowExtWindows;
+use dioxus::desktop::tao::window::{Icon as TaoIcon, Theme};
+use dioxus::desktop::{window, Config, LogicalSize, WindowBuilder};
+use dioxus::prelude::*;
+use rand::Rng;
+use tokio::sync::mpsc as tokio_mpsc;
+use uuid::Uuid;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_VendorMicrosoft,
+    GUID_WICPixelFormat32bppRGBA, IWICImagingFactory, IWICPalette, WICBitmapDitherTypeNone,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND};
+use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
+};
+
+use crate::commands::{
+    Action, Answer, Application, Backend, Device, Display, Prompt, Reply, StreamSettings,
+};
+use crate::devices::routes::{self, HistoryEntry, RouteInfo, RouteKind};
+use crate::matte_icons::{Icon, IconKind, PiuLinkMark};
+use crate::matte_theme::PIULINK_THEME_CSS;
+use crate::native_files::{FileReceiver, FileSession};
+use crate::settings::{self, LocalHostSummary, UpdateRelease};
+use crate::ssh::{self, HostKeyPin, Profile as SshProfile, Session as SshSession, Store as SshStore};
+use crate::stream::ReconfigureControl;
+use crate::window::{files, qr_import, wide};
+
+const EMBEDDED_ICO: &[u8] = include_bytes!("../../../../assets/brand/exports/windows/piulink-host.ico");
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppFilter {
+    All,
+    Recent,
+    Favorites,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Stream,
+    Appearance,
+    Diagnostics,
+    Updates,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ModalKind {
+    None,
+    NewConnection,
+    Discovered,
+    HistoryRoutes { profile_filter: Option<Uuid>, retry_reason: Option<String> },
+    DeviceRoutes,
+    EditDevice,
+    Pairing,
+    AuthPrompt,
+    Apps,
+    Displays,
+    Ssh,
+    Transfer,
+    Settings,
+    Host,
+    RemoveDeviceConfirm,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferStatus {
+    Sending,
+    Done,
+    Failed,
+}
+
+#[derive(Clone)]
+struct TransferItem {
+    id: u64,
+    name: String,
+    detail: String,
+    progress: f64,
+    status: TransferStatus,
+}
+
+struct PendingPrompt {
+    prompt: Prompt,
+    reply: Option<std_mpsc::Sender<Answer>>,
+    password_input: String,
+}
+
+impl Drop for PendingPrompt {
+    fn drop(&mut self) {
+        if let Some(tx) = self.reply.take() {
+            let _ = tx.send(Answer {
+                id: self.prompt.id,
+                decision: "cancel",
+                password: None,
+                sequence: None,
+                text: None,
+                applied: false,
+            });
+        }
+    }
+}
+
+struct ActiveFileReceiver {
+    listener: FileReceiver,
+    _route: Option<crate::invite::Route>,
+}
+
+enum UiEvent {
+    DevicesLoaded(Result<Vec<Device>, String>),
+    Prompt(Prompt, std_mpsc::Sender<Answer>),
+    Status(String),
+    Activity(Device),
+    StreamFinished {
+        serial: u64,
+        result: Result<Reply, String>,
+    },
+    ActionFinished(Result<Reply, String>),
+    QrImported(Result<qr_import::Import, &'static str>),
+    LocalHost(LocalHostSummary),
+    LocalInviteUpdated {
+        result: Result<LocalHostSummary, String>,
+        notice: &'static str,
+    },
+    FileStatus(String),
+    FileProgress {
+        id: u64,
+        progress: f64,
+        detail: String,
+        status: TransferStatus,
+    },
+    ReceiverStarted {
+        device_name: String,
+        receiver: ActiveFileReceiver,
+    },
+    ReceiverError(String),
+    SshOutput(String),
+    SshStatus {
+        connected: bool,
+        message: String,
+        trust_required: Option<(SshProfile, HostKeyPin)>,
+    },
+    SshPublicKey(Result<String, String>),
+    LogsLoaded(Result<String, String>),
+    DiagnosticsUploaded(Result<String, String>),
+    UpdateChecked(Result<Option<UpdateRelease>, String>),
+    UpdatePrepared(Result<String, String>),
+}
+
+#[derive(Clone)]
+struct SshInputChannel(tokio_mpsc::UnboundedSender<Vec<u8>>);
+
+struct MatteUiState {
+    exe_path: PathBuf,
+    devices: Vec<Device>,
+    selected_id: String,
+    discovered: Vec<Device>,
+    apps: Vec<Application>,
+    app_host_id: Option<String>,
+    app_filter: AppFilter,
+    app_search: String,
+    apps_loading: bool,
+    displays: Vec<Display>,
+    displays_loading: bool,
+    history_entries: Vec<HistoryEntry>,
+    device_routes: Vec<RouteInfo>,
+    device_routes_fixed: bool,
+    route_add_addr: String,
+    route_add_label: String,
+    route_rename_id: Option<Uuid>,
+
+    // Connection & Stream
+    busy: bool,
+    connect_serial: u64,
+    connecting: bool,
+    progress: f64,
+    connection_text: String,
+    error: String,
+    active_cancel: Option<Arc<AtomicBool>>,
+    active_reconfigure: Option<Arc<ReconfigureControl>>,
+    pending_prompt: Option<PendingPrompt>,
+
+    // Add / Edit / Pair inputs
+    new_name_input: String,
+    new_addr_input: String,
+    new_addr_error: String,
+    edit_name_input: String,
+    edit_addr_input: String,
+    edit_error: String,
+    pair_pin: String,
+    pair_busy: bool,
+    pair_error: String,
+
+    // Modal & Menu
+    modal: ModalKind,
+    menu_open: bool,
+    menu_pos: (f64, f64),
+
+    // Local Host
+    local_host: LocalHostSummary,
+    local_host_busy: bool,
+    local_host_error: String,
+
+    // File Transfer & Receiver
+    transfers: Vec<TransferItem>,
+    transfer_serial: u64,
+    receiver: Arc<Mutex<Option<ActiveFileReceiver>>>,
+    receiver_port: Option<u16>,
+    receiver_device: String,
+
+    // SSH
+    ssh_host: String,
+    ssh_port: String,
+    ssh_user: String,
+    ssh_connected: bool,
+    ssh_connecting: bool,
+    ssh_status: String,
+    ssh_lines: Vec<String>,
+    ssh_cmd: String,
+    ssh_pending_trust: Option<(SshProfile, HostKeyPin)>,
+    ssh_input_tx: Option<SshInputChannel>,
+    ssh_cancel: Option<Arc<AtomicBool>>,
+
+    // Settings
+    settings_tab: SettingsTab,
+    draft_settings: StreamSettings,
+    draft_display: Option<String>,
+    transparent: bool,
+    reduced_motion: bool,
+    logs_text: String,
+    logs_loading: bool,
+    diag_desc: String,
+    diag_busy: bool,
+    diag_result: String,
+    update_busy: bool,
+    update_status: String,
+    update_release: Option<UpdateRelease>,
+
+    // Toast
+    toast: String,
+    toast_visible: bool,
+    toast_serial: u64,
+
+    // Event bus
+    tx: tokio_mpsc::UnboundedSender<UiEvent>,
+}
+
+impl MatteUiState {
+    fn new(exe_path: PathBuf, tx: tokio_mpsc::UnboundedSender<UiEvent>, open_host_on_start: bool) -> Self {
+        let installed = settings::local_host_installed(&exe_path);
+        Self {
+            exe_path,
+            devices: Vec::new(),
+            selected_id: String::new(),
+            discovered: Vec::new(),
+            apps: Vec::new(),
+            app_host_id: None,
+            app_filter: AppFilter::All,
+            app_search: String::new(),
+            apps_loading: false,
+            displays: Vec::new(),
+            displays_loading: false,
+            history_entries: Vec::new(),
+            device_routes: Vec::new(),
+            device_routes_fixed: false,
+            route_add_addr: String::new(),
+            route_add_label: String::new(),
+            route_rename_id: None,
+            busy: false,
+            connect_serial: 0,
+            connecting: false,
+            progress: 0.0,
+            connection_text: String::new(),
+            error: String::new(),
+            active_cancel: None,
+            active_reconfigure: None,
+            pending_prompt: None,
+            new_name_input: String::new(),
+            new_addr_input: String::new(),
+            new_addr_error: String::new(),
+            edit_name_input: String::new(),
+            edit_addr_input: String::new(),
+            edit_error: String::new(),
+            pair_pin: format!("{:04}", rand::thread_rng().gen_range(1000..10_000)),
+            pair_busy: false,
+            pair_error: String::new(),
+            modal: if open_host_on_start {
+                ModalKind::Host
+            } else {
+                ModalKind::None
+            },
+            menu_open: false,
+            menu_pos: (560.0, 184.0),
+            local_host: LocalHostSummary {
+                installed,
+                ..LocalHostSummary::default()
+            },
+            local_host_busy: false,
+            local_host_error: String::new(),
+            transfers: Vec::new(),
+            transfer_serial: 0,
+            receiver: Arc::new(Mutex::new(None)),
+            receiver_port: None,
+            receiver_device: String::new(),
+            ssh_host: String::new(),
+            ssh_port: "22".to_string(),
+            ssh_user: String::new(),
+            ssh_connected: false,
+            ssh_connecting: false,
+            ssh_status: String::new(),
+            ssh_lines: vec![
+                "PiuLink SSH · 真实设备密钥会话".to_string(),
+                "请确认地址、端口与用户名，点击「连接终端」建立加密会话。".to_string(),
+            ],
+            ssh_cmd: String::new(),
+            ssh_pending_trust: None,
+            ssh_input_tx: None,
+            ssh_cancel: None,
+            settings_tab: SettingsTab::Stream,
+            draft_settings: StreamSettings::default(),
+            draft_display: None,
+            transparent: true,
+            reduced_motion: false,
+            logs_text: String::new(),
+            logs_loading: false,
+            diag_desc: String::new(),
+            diag_busy: false,
+            diag_result: String::new(),
+            update_busy: false,
+            update_status: String::new(),
+            update_release: None,
+            toast: String::new(),
+            toast_visible: false,
+            toast_serial: 0,
+            tx,
+        }
+    }
+
+    fn selected_device(&self) -> Option<&Device> {
+        self.devices
+            .iter()
+            .find(|d| d.target() == self.selected_id)
+            .or_else(|| self.devices.first())
+    }
+
+    fn sync_draft_from_selected(&mut self) {
+        if let Some(d) = self.selected_device().cloned() {
+            self.draft_settings = d.stream_settings.unwrap_or_default();
+            self.draft_display = d.display_id;
+        } else {
+            self.draft_settings = StreamSettings::default();
+            self.draft_display = None;
+        }
+    }
+
+    fn cancel_active_work(&mut self) {
+        if let Some(cancel) = self.active_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.pending_prompt = None;
+        self.connecting = false;
+        self.busy = false;
+        self.progress = 0.0;
+        self.connection_text.clear();
+        self.apps_loading = false;
+        self.displays_loading = false;
+        self.pair_busy = false;
+    }
+}
+
+struct InstanceMutex(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for InstanceMutex {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+pub fn run_matte_window() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let mutex_name = wide("Local\\ATIPiuLabs.PiuLink.NativeController");
+    let mutex = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
+    if !mutex.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(mutex) };
+        let title = wide("PiuLink");
+        for _ in 0..15 {
+            let existing = unsafe { FindWindowW(null(), title.as_ptr()) };
+            if !existing.is_null() {
+                unsafe {
+                    if IsIconic(existing) != 0 {
+                        ShowWindow(existing, SW_RESTORE);
+                    }
+                    SetForegroundWindow(existing);
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        return;
+    }
+    let _mutex = InstanceMutex(mutex);
+    std::thread::spawn(|| settings::record_event("app.start"));
+
+    let icon = load_window_icon();
+    let mut wb = WindowBuilder::new()
+        .with_title("PiuLink")
+        .with_decorations(false)
+        .with_inner_size(LogicalSize::new(1160.0, 760.0))
+        .with_min_inner_size(LogicalSize::new(860.0, 620.0))
+        .with_theme(Some(Theme::Light))
+        .with_resizable(true);
+    if let Some(icon) = icon {
+        wb = wb.with_window_icon(Some(icon));
+    }
+
+    dioxus::LaunchBuilder::desktop()
+        .with_cfg(Config::new().with_menu(None).with_window(wb))
+        .launch(App);
+}
+
+fn load_window_icon() -> Option<TaoIcon> {
+    let exe_ico = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::read(p.with_file_name("PiuLink.ico")).ok());
+    let ico_bytes = exe_ico.as_deref().unwrap_or(EMBEDDED_ICO);
+    let png_slice = extract_best_png_from_ico(ico_bytes)?;
+    let (w, h, rgba) = decode_png_rgba(png_slice)?;
+    TaoIcon::from_rgba(rgba, w, h).ok()
+}
+
+fn extract_best_png_from_ico(ico: &[u8]) -> Option<&[u8]> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    if ico.len() < 6 + count * 16 {
+        return None;
+    }
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count {
+        let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
+        let w = if entry[0] == 0 { 256 } else { u32::from(entry[0]) };
+        let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        if offset.checked_add(size).is_some_and(|end| end <= ico.len()) {
+            let chunk = &ico[offset..offset + size];
+            if chunk.starts_with(b"\x89PNG\r\n\x1a\n") {
+                let score = if w == 64 { 1000 } else if w == 48 { 900 } else { w };
+                if best.is_none_or(|(best_score, _)| score > best_score) {
+                    best = Some((score, chunk));
+                }
+            }
+        }
+    }
+    best.map(|(_, chunk)| chunk)
+}
+
+fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    struct ComInit;
+    impl Drop for ComInit {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    unsafe {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return None;
+        }
+        let _com = ComInit;
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = factory.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = factory
+            .CreateDecoder(&GUID_ContainerFormatPng, &GUID_VendorMicrosoft)
+            .ok()?;
+        decoder
+            .Initialize(&stream, WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height).ok()?;
+        if width == 0 || height == 0 || width > 512 || height > 512 {
+            return None;
+        }
+        let stride = width.checked_mul(4)?;
+        let total = (stride as usize).checked_mul(height as usize)?;
+        let mut rgba = vec![0u8; total];
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppRGBA,
+                WICBitmapDitherTypeNone,
+                None::<&IWICPalette>,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        converter.CopyPixels(null(), stride, &mut rgba).ok()?;
+        Some((width, height, rgba))
+    }
+}
+
+fn current_hwnd() -> HWND {
+    window().window.hwnd() as HWND
+}
+
+fn host_executable(exe_path: &Path) -> Option<PathBuf> {
+    Some(
+        exe_path
+            .parent()?
+            .parent()?
+            .join("PiuLink Host")
+            .join("PiuLink.Host.exe"),
+    )
+}
+
+fn safe_address(address: &str) -> &str {
+    if address.contains("://") || address.contains("/i/") {
+        "PiuLink P2P 邀请"
+    } else {
+        address
+            .strip_suffix(":48989")
+            .or_else(|| address.strip_suffix(":47989"))
+            .unwrap_or(address)
+    }
+}
+
+fn qr_svg_markup(text: &str) -> Option<String> {
+    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+    let w = code.width();
+    let total = w + 8;
+    let mut rects = String::new();
+    for y in 0..w {
+        for x in 0..w {
+            if code[(x, y)] == qrcode::Color::Dark {
+                rects.push_str(&format!(
+                    r#"<rect x="{}" y="{}" width="1" height="1"/>"#,
+                    x + 4,
+                    y + 4
+                ));
+            }
+        }
+    }
+    Some(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" width="176" height="176" shape-rendering="crispEdges"><rect width="{total}" height="{total}" fill="#ffffff"/><g fill="#24323a">{rects}</g></svg>"##
+    ))
+}
+
+fn announce(mut state: Signal<MatteUiState>, msg: impl Into<String>) {
+    let msg = msg.into();
+    let serial = {
+        let mut s = state.write();
+        s.toast_serial += 1;
+        s.toast = msg;
+        s.toast_visible = true;
+        s.toast_serial
+    };
+    spawn(async move {
+        tokio::time::sleep(Duration::from_millis(3200)).await;
+        let mut s = state.write();
+        if s.toast_serial == serial {
+            s.toast_visible = false;
+        }
+    });
+}
+
+fn copy_text(text: &str) -> bool {
+    let hwnd = current_hwnd();
+    unsafe {
+        let seq = GetClipboardSequenceNumber();
+        crate::clipboard::exchange(hwnd, Some(seq), Some(text)).is_some_and(|s| s.applied)
+    }
+}
+
+fn spawn_load_devices(state: Signal<MatteUiState>) {
+    let tx = state.read().tx.clone();
+    std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let res = Backend::call(Action::LoadDevices, &cancel, |_, _| {}).map(|reply| match reply {
+            Reply::Devices(devices) => devices,
+            _ => Vec::new(),
+        });
+        let _ = tx.send(UiEvent::DevicesLoaded(res));
+    });
+}
+
+fn spawn_background_receiver(mut state: Signal<MatteUiState>, target: String, device_name: String) {
+    let (tx, existing) = {
+        let s = state.read();
+        (s.tx.clone(), Arc::clone(&s.receiver))
+    };
+    if let Ok(mut guard) = existing.lock() {
+        *guard = None;
+    }
+    state.write().receiver_port = None;
+    std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let result = (|| -> Result<ActiveFileReceiver, String> {
+            let inbox = files::inbox()?;
+            let resolved = crate::devices::routes::resolve_for_stream(&target, &cancel)?;
+            let route = resolved.tunnel;
+            let tunnel = route.as_ref().and_then(crate::invite::Route::file_route);
+            let session = match resolved.paired_peer {
+                Some(host) => FileSession::from_paired(host, tunnel)?,
+                None => FileSession::open(&resolved.address, tunnel, &cancel)?,
+            };
+            let saved_tx = tx.clone();
+            let listener = session.start_receiver(&inbox, &cancel, move |path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let kind = if path.is_dir() { "文件夹" } else { "文件" };
+                let _ = saved_tx.send(UiEvent::FileStatus(format!("已接收{kind}: {name}")));
+            })?;
+            Ok(ActiveFileReceiver {
+                listener,
+                _route: route,
+            })
+        })();
+        match result {
+            Ok(receiver) => {
+                let _ = tx.send(UiEvent::ReceiverStarted {
+                    device_name,
+                    receiver,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(UiEvent::ReceiverError(err));
+            }
+        }
+    });
+}
+
+fn start_stream(
+    mut state: Signal<MatteUiState>,
+    target: String,
+    app: String,
+    app_id: Option<u32>,
+    route_id: Option<Uuid>,
+) {
+    let mut s = state.write();
+    if s.busy {
+        return;
+    }
+    let dev = s.devices.iter().find(|d| d.target() == target).cloned();
+    let settings = dev
+        .as_ref()
+        .and_then(|d| d.stream_settings.clone())
+        .unwrap_or_default();
+    let display = dev.and_then(|d| d.display_id);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let reconfigure = Arc::new(ReconfigureControl::default());
+    s.active_cancel = Some(cancel.clone());
+    s.active_reconfigure = Some(reconfigure.clone());
+    s.busy = true;
+    s.connecting = true;
+    s.connect_serial += 1;
+    s.progress = 0.16;
+    s.connection_text = "正在查找可用连接线路…".to_string();
+    s.error.clear();
+    s.modal = ModalKind::None;
+    s.menu_open = false;
+
+    let tx = s.tx.clone();
+    let serial = s.connect_serial;
+    std::thread::spawn(move || {
+        let prompt_tx = tx.clone();
+        let status_tx = tx.clone();
+        let activity_tx = tx.clone();
+        let result = Backend::call_with_status(
+            Action::Stream {
+                target,
+                app,
+                app_id,
+                route_id,
+                display,
+                settings,
+                privacy: false,
+                reconfigure_from: None,
+                reconfigure,
+            },
+            &cancel,
+            move |prompt, answer| {
+                let _ = prompt_tx.send(UiEvent::Prompt(prompt, answer));
+            },
+            move |msg| {
+                let _ = status_tx.send(UiEvent::Status(msg));
+            },
+            move |device| {
+                let _ = activity_tx.send(UiEvent::Activity(device));
+            },
+        );
+        settings::record_event(if result.is_err() { "app.error" } else { "app.event" });
+        let _ = tx.send(UiEvent::StreamFinished { serial, result });
+    });
+}
+
+fn spawn_action(mut state: Signal<MatteUiState>, action: Action, status_msg: &str) {
+    let (tx, cancel) = {
+        let mut s = state.write();
+        if s.busy {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        s.active_cancel = Some(cancel.clone());
+        s.busy = true;
+        s.error.clear();
+        s.connection_text = status_msg.to_string();
+        (s.tx.clone(), cancel)
+    };
+    std::thread::spawn(move || {
+        let prompt_tx = tx.clone();
+        let res = Backend::call(action, &cancel, move |prompt, answer| {
+            let _ = prompt_tx.send(UiEvent::Prompt(prompt, answer));
+        });
+        let _ = tx.send(UiEvent::ActionFinished(res));
+    });
+}
+
+fn prompt_status_text(status: &str) -> &'static str {
+    match status {
+        "PasswordRejected" => "远控密码不正确，请重试或请求主机端点击批准。",
+        "ApprovalTimedOut" => "等待主机端批准超时，可重试或使用远控密码。",
+        "ApprovalInterrupted" => "授权连接已中断，可重试或使用远控密码。",
+        "Declined" => "主机端未批准本次连接，可重试或使用远控密码。",
+        _ => "输入 Host 安全密码，或请求主机端点击确认本次连接。",
+    }
+}
+
+#[component]
+fn App() -> Element {
+    let open_host_on_start = use_hook(|| std::env::args_os().any(|arg| arg == "--local-access"));
+    let exe_path = use_hook(|| {
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("PiuLink.Client.Rust.exe"))
+    });
+    let (tx_init, rx_init) = use_hook(|| {
+        let (tx, rx) = tokio_mpsc::unbounded_channel::<UiEvent>();
+        (tx, Arc::new(Mutex::new(Some(rx))))
+    });
+
+    let mut state = use_signal(move || MatteUiState::new(exe_path, tx_init, open_host_on_start));
+
+    // Startup: LoadDevices + background FileReceiver + silent Host startup + local host polling + UiEvent loop
+    use_effect(move || {
+        spawn_load_devices(state);
+
+        let exe = state.read().exe_path.clone();
+        let tx_poll = state.read().tx.clone();
+        if settings::local_host_installed(&exe) {
+            if let Some(host_exe) = host_executable(&exe).filter(|p| p.is_file()) {
+                let _ = std::process::Command::new(&host_exe)
+                    .current_dir(host_exe.parent().unwrap())
+                    .arg("--silent")
+                    .spawn();
+            }
+            std::thread::spawn(move || {
+                loop {
+                    let stop = AtomicBool::new(false);
+                    let summary = settings::query_local_access_summary(&exe, &stop);
+                    if tx_poll.send(UiEvent::LocalHost(summary)).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+            });
+        }
+
+        let rx_opt = rx_init.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut rx) = rx_opt {
+            spawn(async move {
+                let mut auto_receiver_attempted = false;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        UiEvent::DevicesLoaded(res) => match res {
+                            Ok(devices) => {
+                                let first_target = devices
+                                    .first()
+                                    .map(|d| (d.target().to_owned(), d.name.clone()));
+                                {
+                                    let mut s = state.write();
+                                    s.devices = devices;
+                                    if s.selected_id.is_empty()
+                                        || !s.devices.iter().any(|d| d.target() == s.selected_id)
+                                    {
+                                        s.selected_id = s
+                                            .devices
+                                            .first()
+                                            .map(|d| d.target().to_owned())
+                                            .unwrap_or_default();
+                                    }
+                                    s.sync_draft_from_selected();
+                                }
+                                if !auto_receiver_attempted {
+                                    auto_receiver_attempted = true;
+                                    if let Some((target, name)) = first_target {
+                                        spawn_background_receiver(state, target, name);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                state.write().error = err;
+                            }
+                        },
+                        UiEvent::Prompt(mut prompt, tx) => {
+                            if prompt.kind == "clipboard" {
+                                let incoming = prompt.text.take();
+                                let hwnd = current_hwnd();
+                                let mut answer = Answer {
+                                    id: prompt.id,
+                                    decision: "clipboard",
+                                    password: None,
+                                    sequence: None,
+                                    text: None,
+                                    applied: false,
+                                };
+                                if let Some(snap) = unsafe {
+                                    crate::clipboard::exchange(
+                                        hwnd,
+                                        prompt.sequence,
+                                        incoming.as_deref(),
+                                    )
+                                } {
+                                    answer.sequence = Some(snap.sequence);
+                                    answer.text = snap.text;
+                                    answer.applied = snap.applied;
+                                }
+                                let _ = tx.send(answer);
+                            } else {
+                                let mut s = state.write();
+                                s.pending_prompt = Some(PendingPrompt {
+                                    prompt,
+                                    reply: Some(tx),
+                                    password_input: String::new(),
+                                });
+                                s.modal = ModalKind::AuthPrompt;
+                            }
+                        }
+                        UiEvent::Status(msg) => {
+                            let mut s = state.write();
+                            if s.connecting {
+                                s.connection_text = msg;
+                                s.progress = (s.progress + 0.14).min(0.9);
+                            }
+                        }
+                        UiEvent::Activity(updated) => {
+                            let mut s = state.write();
+                            if let Some(id) = updated.id.as_deref() {
+                                if let Some(existing) =
+                                    s.devices.iter_mut().find(|d| d.id.as_deref() == Some(id))
+                                {
+                                    existing.last_connected_at = updated.last_connected_at;
+                                    existing.recent_applications = updated.recent_applications;
+                                    existing.recent_apps = updated.recent_apps;
+                                }
+                            }
+                        }
+                        UiEvent::StreamFinished { serial, result } => {
+                            let is_current = state.read().connect_serial == serial;
+                            if !is_current {
+                                continue;
+                            }
+                            let mut route_retry: Option<(Uuid, String)> = None;
+                            let mut notice: Option<String> = None;
+                            {
+                                let mut s = state.write();
+                                s.active_cancel = None;
+                                s.active_reconfigure = None;
+                                s.pending_prompt = None;
+                                if s.modal == ModalKind::AuthPrompt {
+                                    s.modal = ModalKind::None;
+                                }
+                                s.busy = false;
+                                s.connecting = false;
+                                s.progress = 0.0;
+                                s.connection_text.clear();
+                                match result {
+                                    Ok(Reply::StreamClosed | Reply::StreamReadyToReconfigure(_)) => {
+                                        notice = Some("串流会话已结束".to_string());
+                                    }
+                                    Ok(Reply::Cancelled) => {
+                                        notice = Some("已取消连接".to_string());
+                                    }
+                                    Ok(Reply::StreamRouteUnavailable(reason)) => {
+                                        if let Some(pid) = s
+                                            .selected_device()
+                                            .and_then(|d| d.id.as_deref())
+                                            .and_then(|id| id.parse::<Uuid>().ok())
+                                        {
+                                            route_retry = Some((pid, reason));
+                                        } else {
+                                            s.error = reason;
+                                        }
+                                    }
+                                    Ok(Reply::StreamInterrupted(_)) => {
+                                        s.error = "远端串流已中断".to_string();
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        s.error = err;
+                                    }
+                                }
+                            }
+                            if let Some((pid, reason)) = route_retry {
+                                if let Ok(entries) = routes::connection_history(Some(pid)) {
+                                    let mut s = state.write();
+                                    s.history_entries = entries;
+                                    s.modal = ModalKind::HistoryRoutes {
+                                        profile_filter: Some(pid),
+                                        retry_reason: Some(reason),
+                                    };
+                                } else {
+                                    state.write().error = reason;
+                                }
+                            }
+                            if let Some(msg) = notice {
+                                announce(state, msg);
+                            }
+                            spawn_load_devices(state);
+                        }
+                        UiEvent::ActionFinished(res) => {
+                            let mut toast_msg: Option<String> = None;
+                            let mut refresh_devices = false;
+                            {
+                                let mut s = state.write();
+                                s.active_cancel = None;
+                                s.busy = false;
+                                s.apps_loading = false;
+                                s.displays_loading = false;
+                                s.pair_busy = false;
+                                match res {
+                                    Ok(Reply::Devices(devices)) => {
+                                        s.devices = devices;
+                                        s.sync_draft_from_selected();
+                                    }
+                                    Ok(Reply::Discovered(found)) => {
+                                        s.discovered = found;
+                                        s.modal = ModalKind::Discovered;
+                                    }
+                                    Ok(Reply::Saved(device)) => {
+                                        let target = device.target().to_owned();
+                                        if let Some(entry) =
+                                            s.devices.iter_mut().find(|d| d.id == device.id)
+                                        {
+                                            *entry = device;
+                                        } else {
+                                            s.devices.push(device);
+                                        }
+                                        s.selected_id = target;
+                                        s.sync_draft_from_selected();
+                                        s.new_name_input.clear();
+                                        s.new_addr_input.clear();
+                                        s.new_addr_error.clear();
+                                        s.edit_error.clear();
+                                        s.modal = ModalKind::None;
+                                        refresh_devices = true;
+                                        toast_msg = Some("设备已保存".to_string());
+                                    }
+                                    Ok(Reply::Configured(device)) => {
+                                        if let Some(entry) =
+                                            s.devices.iter_mut().find(|d| d.id == device.id)
+                                        {
+                                            *entry = device;
+                                        }
+                                        s.sync_draft_from_selected();
+                                        toast_msg = Some("设置已保存".to_string());
+                                    }
+                                    Ok(Reply::Removed) => {
+                                        let sel = s.selected_id.clone();
+                                        s.devices.retain(|d| d.target() != sel);
+                                        s.selected_id = s
+                                            .devices
+                                            .first()
+                                            .map(|d| d.target().to_owned())
+                                            .unwrap_or_default();
+                                        s.sync_draft_from_selected();
+                                        s.modal = ModalKind::None;
+                                        refresh_devices = true;
+                                        toast_msg = Some("已移除设备".to_string());
+                                    }
+                                    Ok(Reply::Paired) => {
+                                        s.pair_error.clear();
+                                        s.modal = ModalKind::None;
+                                        toast_msg = Some("配对成功，现在可以连接或打开应用列表".to_string());
+                                    }
+                                    Ok(Reply::Apps { host_id, items }) => {
+                                        s.app_host_id = Some(host_id);
+                                        s.apps = items;
+                                        s.modal = ModalKind::Apps;
+                                    }
+                                    Ok(Reply::AppFavoriteSaved { device, favorite }) => {
+                                        if let Some(entry) =
+                                            s.devices.iter_mut().find(|d| d.id == device.id)
+                                        {
+                                            *entry = device;
+                                        }
+                                        toast_msg = Some(if favorite {
+                                            "已收藏应用".to_string()
+                                        } else {
+                                            "已取消收藏".to_string()
+                                        });
+                                    }
+                                    Ok(Reply::Displays(displays)) => {
+                                        s.displays = displays;
+                                        s.modal = ModalKind::Displays;
+                                    }
+                                    Ok(Reply::Woken) => {
+                                        toast_msg = Some("已发送网络唤醒魔术包".to_string());
+                                    }
+                                    Ok(Reply::ClosedRemoteApp) => {
+                                        toast_msg = Some("已关闭远端当前应用".to_string());
+                                    }
+                                    Ok(Reply::Cancelled) => {
+                                        toast_msg = Some("已取消操作".to_string());
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        match s.modal {
+                                            ModalKind::NewConnection => s.new_addr_error = err,
+                                            ModalKind::EditDevice => s.edit_error = err,
+                                            ModalKind::Pairing => s.pair_error = err,
+                                            _ => {
+                                                s.error = err.clone();
+                                                toast_msg = Some(err);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if refresh_devices {
+                                spawn_load_devices(state);
+                            }
+                            if let Some(msg) = toast_msg {
+                                announce(state, msg);
+                            }
+                        }
+                        UiEvent::QrImported(res) => match res {
+                            Ok(qr_import::Import::Invitation(addr)) => {
+                                state.write().new_addr_input = (*addr).clone();
+                                state.write().new_addr_error.clear();
+                                announce(state, "已识别 PiuLink 邀请二维码");
+                            }
+                            Ok(qr_import::Import::Presentation { authority, address }) => {
+                                let wide_addr = wide(address.as_str());
+                                let wide_open = wide("open");
+                                unsafe {
+                                    ShellExecuteW(
+                                        current_hwnd(),
+                                        wide_open.as_ptr(),
+                                        wide_addr.as_ptr(),
+                                        null(),
+                                        null(),
+                                        SW_SHOWNORMAL,
+                                    );
+                                }
+                                announce(state, format!("已在浏览器打开 {authority} 演示页"));
+                            }
+                            Ok(qr_import::Import::Cancelled) => {}
+                            Err(err) => {
+                                state.write().new_addr_error = err.to_string();
+                                announce(state, err);
+                            }
+                        },
+                        UiEvent::LocalHost(summary) => {
+                            state.write().local_host = summary;
+                        }
+                        UiEvent::LocalInviteUpdated { result, notice } => {
+                            let mut s = state.write();
+                            s.local_host_busy = false;
+                            match result {
+                                Ok(summary) => {
+                                    s.local_host = summary;
+                                    s.local_host_error.clear();
+                                    drop(s);
+                                    announce(state, notice);
+                                }
+                                Err(err) => {
+                                    s.local_host_error = err;
+                                }
+                            }
+                        }
+                        UiEvent::FileStatus(msg) => {
+                            announce(state, msg);
+                        }
+                        UiEvent::FileProgress {
+                            id,
+                            progress,
+                            detail,
+                            status,
+                        } => {
+                            let mut s = state.write();
+                            if let Some(item) = s.transfers.iter_mut().find(|t| t.id == id) {
+                                item.progress = progress;
+                                item.detail = detail;
+                                item.status = status;
+                            }
+                        }
+                        UiEvent::ReceiverStarted {
+                            device_name,
+                            receiver,
+                        } => {
+                            let port = receiver.listener.port();
+                            let slot = Arc::clone(&state.read().receiver);
+                            if let Ok(mut guard) = slot.lock() {
+                                *guard = Some(receiver);
+                            }
+                            let mut s = state.write();
+                            s.receiver_port = Some(port);
+                            s.receiver_device = device_name;
+                        }
+                        UiEvent::ReceiverError(err) => {
+                            if state.read().modal == ModalKind::Transfer {
+                                announce(state, err);
+                            }
+                        }
+                        UiEvent::SshOutput(text) => {
+                            let mut s = state.write();
+                            for line in text.lines() {
+                                s.ssh_lines.push(line.to_string());
+                            }
+                            if s.ssh_lines.len() > 250 {
+                                let drain = s.ssh_lines.len() - 250;
+                                s.ssh_lines.drain(0..drain);
+                            }
+                        }
+                        UiEvent::SshStatus {
+                            connected,
+                            message,
+                            trust_required,
+                        } => {
+                            let mut s = state.write();
+                            s.ssh_connecting = false;
+                            s.ssh_connected = connected;
+                            s.ssh_status = message;
+                            s.ssh_pending_trust = trust_required;
+                            if !connected {
+                                s.ssh_input_tx = None;
+                            }
+                        }
+                        UiEvent::SshPublicKey(res) => match res {
+                            Ok(pub_key) => {
+                                if copy_text(&pub_key) {
+                                    announce(state, "已复制本机 SSH 公钥");
+                                } else {
+                                    announce(state, "无法写入剪贴板");
+                                }
+                            }
+                            Err(err) => announce(state, err),
+                        },
+                        UiEvent::LogsLoaded(res) => {
+                            let mut s = state.write();
+                            s.logs_loading = false;
+                            s.logs_text = match res {
+                                Ok(txt) if txt.trim().is_empty() => "暂无客户端日志。".to_string(),
+                                Ok(txt) => txt,
+                                Err(err) => err,
+                            };
+                        }
+                        UiEvent::DiagnosticsUploaded(res) => {
+                            let mut s = state.write();
+                            s.diag_busy = false;
+                            s.diag_result = match res {
+                                Ok(receipt) => format!("诊断摘要已上传，回执编号：{receipt}"),
+                                Err(err) => err,
+                            };
+                        }
+                        UiEvent::UpdateChecked(res) => {
+                            let mut s = state.write();
+                            s.update_busy = false;
+                            match res {
+                                Ok(Some(rel)) => {
+                                    s.update_status = format!(
+                                        "发现新版本 {}（{:.1} MB）",
+                                        rel.version,
+                                        rel.bytes as f64 / 1_048_576.0
+                                    );
+                                    s.update_release = Some(rel);
+                                }
+                                Ok(None) => {
+                                    s.update_release = None;
+                                    s.update_status = "当前已是最新版本。".to_string();
+                                }
+                                Err(err) => {
+                                    s.update_status = err;
+                                }
+                            }
+                        }
+                        UiEvent::UpdatePrepared(res) => {
+                            let mut s = state.write();
+                            s.update_busy = false;
+                            s.update_status = match res {
+                                Ok(msg) => msg,
+                                Err(err) => err,
+                            };
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let s = state.read();
+    let root_classes = format!(
+        "{}{}",
+        if s.reduced_motion { "p-reduced-motion " } else { "" },
+        if !s.transparent { "p-solid" } else { "" }
+    );
+    let win_classes = if s.connecting {
+        "p-windows p-connecting"
+    } else {
+        "p-windows"
+    };
+    let modal_open = s.modal != ModalKind::None;
+    let menu_open = s.menu_open;
+    let toast = s.toast.clone();
+    let toast_visible = s.toast_visible;
+    let approval_pending = s.local_host.approval_id.is_some();
+    drop(s);
+
+    rsx! {
+        style { "{PIULINK_THEME_CSS}" }
+        div {
+            id: "piulink-demo",
+            class: "{root_classes}",
+            tabindex: "-1",
+            onclick: move |_| {
+                if state.read().menu_open {
+                    state.write().menu_open = false;
+                }
+            },
+            onkeydown: move |e| {
+                if e.key() == Key::Escape {
+                    let has_modal = state.read().modal != ModalKind::None;
+                    let has_menu = state.read().menu_open;
+                    let connecting = state.read().connecting;
+                    if has_modal {
+                        let mut st = state.write();
+                        if st.modal == ModalKind::AuthPrompt {
+                            st.pending_prompt = None;
+                        }
+                        st.modal = ModalKind::None;
+                    } else if has_menu {
+                        state.write().menu_open = false;
+                    } else if connecting {
+                        state.write().cancel_active_work();
+                        announce(state, "已取消连接");
+                    }
+                }
+            },
+            div { id: "p-stage",
+                div { class: "p-wallpaper", "aria-hidden": "true",
+                    div { class: "p-wallpaper-fold p-fold-cool" }
+                    div { class: "p-wallpaper-fold p-fold-light" }
+                    div { class: "p-wallpaper-fold p-fold-warm" }
+                }
+                section { id: "p-window", class: "{win_classes}", "aria-label": "PiuLink",
+                    header {
+                        id: "p-titlebar",
+                        onmousedown: move |_| {
+                            window().drag();
+                        },
+                        ondoubleclick: move |_| {
+                            let win = window();
+                            win.set_maximized(!win.is_maximized());
+                        },
+                        div { class: "p-brand",
+                            span { class: "p-brand-icon",
+                                PiuLinkMark { size: 17 }
+                            }
+                            span { "PiuLink" }
+                            if approval_pending {
+                                span { class: "p-badge p-badge-warn", "有待批准的本机连接" }
+                            }
+                        }
+                        div {
+                            class: "p-window-controls",
+                            onmousedown: move |e| e.stop_propagation(),
+                            onclick: move |e| e.stop_propagation(),
+                            ondoubleclick: move |e| e.stop_propagation(),
+                            button {
+                                r#type: "button",
+                                class: "p-icon-button",
+                                "aria-label": "最小化",
+                                onclick: move |_| {
+                                    window().set_minimized(true);
+                                },
+                                Icon { kind: IconKind::Minus, size: 16 }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-icon-button",
+                                "aria-label": "最大化或还原",
+                                onclick: move |_| {
+                                    let win = window();
+                                    win.set_maximized(!win.is_maximized());
+                                },
+                                Icon { kind: IconKind::Square, size: 14 }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-icon-button",
+                                "aria-label": "关闭",
+                                onclick: move |_| {
+                                    state.write().cancel_active_work();
+                                    if let Ok(mut guard) = state.read().receiver.lock() {
+                                        *guard = None;
+                                    }
+                                    window().close();
+                                },
+                                Icon { kind: IconKind::X, size: 16 }
+                            }
+                        }
+                    }
+
+                    main { id: "p-home",
+                        header { class: "p-homebar",
+                            span { class: "p-home-label", "设备" }
+                            div {
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-ghost",
+                                    "data-act": "new",
+                                    onclick: move |_| {
+                                        let mut st = state.write();
+                                        st.new_addr_error.clear();
+                                        st.menu_open = false;
+                                        st.modal = ModalKind::NewConnection;
+                                    },
+                                    Icon { kind: IconKind::Plus, size: 16 }
+                                    span { "新连接" }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "p-icon-button",
+                                    "data-act": "settings",
+                                    "aria-label": "设置",
+                                    onclick: move |_| {
+                                        let mut st = state.write();
+                                        st.menu_open = false;
+                                        st.sync_draft_from_selected();
+                                        st.settings_tab = SettingsTab::Stream;
+                                        st.modal = ModalKind::Settings;
+                                    },
+                                    Icon { kind: IconKind::Settings2, size: 16 }
+                                }
+                            }
+                        }
+                        HomeContent { state }
+                    }
+
+                    if modal_open {
+                        ModalOverlay { state }
+                    }
+
+                    if menu_open {
+                        ContextMenu { state }
+                    }
+
+                    div {
+                        id: "p-toast",
+                        class: if toast_visible { "is-visible" } else { "" },
+                        role: "status",
+                        "aria-live": "polite",
+                        hidden: !toast_visible && toast.is_empty(),
+                        "{toast}"
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn DeviceArt() -> Element {
+    rsx! {
+        div { class: "p-device-art", "aria-hidden": "true",
+            div { class: "p-display-object",
+                div { class: "p-glass-screen",
+                    PiuLinkMark { size: 48 }
+                }
+                div { class: "p-glass-neck" }
+                div { class: "p-glass-foot" }
+            }
+        }
+    }
+}
+
+#[component]
+fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let active = s.selected_device().cloned();
+    let others: Vec<Device> = active
+        .as_ref()
+        .map(|d| {
+            s.devices
+                .iter()
+                .filter(|x| x.target() != d.target())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let connecting = s.connecting;
+    let busy = s.busy;
+    let progress = s.progress;
+    let connection_text = s.connection_text.clone();
+    let error = s.error.clone();
+    let receiver_port = s.receiver_port;
+    let receiver_dev = s.receiver_device.clone();
+    let approval_label = s.local_host.approval_label.clone();
+    drop(s);
+
+    let Some(d) = active else {
+        return rsx! {
+            div { id: "p-home-content",
+                div { class: "p-empty",
+                    DeviceArt {}
+                    span { class: "p-eyebrow", "从这里开始" }
+                    h1 { "连接第一台电脑" }
+                    p { class: "p-note", "输入 IP 或邀请链接、导入二维码图片，或发现附近的电脑。" }
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-primary",
+                        onclick: move |_| {
+                            let mut st = state.write();
+                            st.new_addr_error.clear();
+                            st.modal = ModalKind::NewConnection;
+                        },
+                        Icon { kind: IconKind::Plus, size: 16 }
+                        span { "新建连接" }
+                    }
+                }
+                HostEntryButton { state, approval_label }
+            }
+        };
+    };
+
+    let target = d.target().to_owned();
+    let target_apps = target.clone();
+    let target_menu = target.clone();
+    let dev_name_menu = d.name.clone();
+    let addr_label = safe_address(&d.address).to_string();
+    let connect_label = if connecting {
+        if connection_text.is_empty() {
+            "正在连接…".to_string()
+        } else {
+            connection_text.clone()
+        }
+    } else if !error.is_empty() {
+        "重新连接".to_string()
+    } else {
+        "连接桌面".to_string()
+    };
+    let progress_pct = (progress * 100.0).round() as i32;
+    let progress_style = format!("transform: scaleX({progress});");
+
+    rsx! {
+        div { id: "p-home-content",
+            div { class: "p-hero",
+                div { class: "p-hero-text",
+                    div { class: "p-eyebrow",
+                        span { "当前设备" }
+                        span { "·" }
+                        span { "{addr_label}" }
+                    }
+                    h1 { "{d.name}" }
+                    span { class: "p-status",
+                        span { class: "p-dot online" }
+                        if let Some(port) = receiver_port {
+                            "已保存 · 文件接收就绪 (:{port} · {receiver_dev})"
+                        } else {
+                            "已保存 · 可直接连接或打开应用"
+                        }
+                    }
+                    div { class: "p-connect-row",
+                        button {
+                            r#type: "button",
+                            id: "p-connect-main",
+                            class: "p-btn p-primary p-connect-button",
+                            disabled: busy,
+                            onclick: move |_| {
+                                start_stream(state, target.clone(), "Desktop".to_string(), None, None);
+                            },
+                            Icon {
+                                kind: if connecting {
+                                    IconKind::LoaderCircle
+                                } else if !error.is_empty() {
+                                    IconKind::RotateCw
+                                } else {
+                                    IconKind::ArrowUpRight
+                                },
+                                size: 17,
+                                class: if connecting { "p-spinner".to_string() } else { String::new() },
+                            }
+                            span { "{connect_label}" }
+                        }
+                        if !connecting {
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary",
+                                disabled: busy,
+                                onclick: move |_| {
+                                    let mut st = state.write();
+                                    st.apps_loading = true;
+                                    st.app_filter = AppFilter::All;
+                                    st.app_search.clear();
+                                    drop(st);
+                                    spawn_action(state, Action::Apps(target_apps.clone()), "正在读取远端应用…");
+                                },
+                                Icon { kind: IconKind::LayoutGrid, size: 16 }
+                                span { "打开应用列表" }
+                            }
+                        }
+                        if connecting || busy {
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-ghost p-cancel",
+                                onclick: move |_| {
+                                    state.write().cancel_active_work();
+                                    announce(state, "已取消当前操作");
+                                },
+                                "取消"
+                            }
+                        } else {
+                            button {
+                                r#type: "button",
+                                id: "p-feature-menu",
+                                class: "p-icon-button",
+                                "aria-label": "{dev_name_menu}的更多操作",
+                                onclick: move |e| {
+                                    e.stop_propagation();
+                                    let coords = e.data().client_coordinates();
+                                    open_device_menu(state, target_menu.clone(), coords.x, coords.y);
+                                },
+                                Icon { kind: IconKind::Ellipsis, size: 18 }
+                            }
+                        }
+                    }
+                    div {
+                        class: if connecting { "p-progress is-active" } else { "p-progress" },
+                        role: "progressbar",
+                        "aria-valuemin": "0",
+                        "aria-valuemax": "100",
+                        "aria-valuenow": "{progress_pct}",
+                        span { style: "{progress_style}" }
+                    }
+                    if !error.is_empty() {
+                        div { class: "p-banner p-error", role: "alert",
+                            Icon { kind: IconKind::CircleAlert, size: 16 }
+                            span { "{error}" }
+                            if let Some(pid) = d.id.as_deref().and_then(|v| v.parse::<Uuid>().ok()) {
+                                button {
+                                    r#type: "button",
+                                    class: "p-text-button",
+                                    onclick: move |_| {
+                                        if let Ok(entries) = routes::connection_history(Some(pid)) {
+                                            let mut st = state.write();
+                                            st.history_entries = entries;
+                                            st.modal = ModalKind::HistoryRoutes {
+                                                profile_filter: Some(pid),
+                                                retry_reason: None,
+                                            };
+                                        }
+                                    },
+                                    "历史线路"
+                                }
+                            }
+                        }
+                    } else {
+                        p { class: "p-connect-status",
+                            if connecting {
+                                "正在通过加密通道启动 PiuLink 串流，可随时取消"
+                            } else {
+                                "打开桌面或应用，接着做你的事。"
+                            }
+                        }
+                    }
+                }
+                DeviceArt {}
+            }
+
+            if !others.is_empty() {
+                div { class: "p-other-head", "其他设备" }
+                div { class: "p-device-list",
+                    for item in others {
+                        DeviceRow {
+                            state,
+                            target: item.target().to_owned(),
+                            name: item.name.clone(),
+                            address: item.address.clone(),
+                        }
+                    }
+                }
+            }
+
+            HostEntryButton { state, approval_label }
+        }
+    }
+}
+
+#[component]
+fn HostEntryButton(mut state: Signal<MatteUiState>, approval_label: Option<String>) -> Element {
+    rsx! {
+        button {
+            r#type: "button",
+            class: "p-host-entry",
+            onclick: move |_| {
+                state.write().modal = ModalKind::Host;
+            },
+            Icon { kind: IconKind::ArrowDownToLine, size: 16 }
+            span { "让此电脑被连接" }
+            if let Some(label) = approval_label {
+                span { class: "p-badge p-badge-warn", "待批准：{label}" }
+            }
+        }
+    }
+}
+
+#[component]
+fn DeviceRow(
+    mut state: Signal<MatteUiState>,
+    target: String,
+    name: String,
+    address: String,
+) -> Element {
+    let target_sel = target.clone();
+    let target_menu = target;
+    let addr_text = safe_address(&address).to_string();
+    let dev_name = name.clone();
+    rsx! {
+        div { class: "p-device-row",
+            button {
+                r#type: "button",
+                class: "p-device-main",
+                onclick: move |_| {
+                    {
+                        let mut st = state.write();
+                        st.selected_id = target_sel.clone();
+                        st.error.clear();
+                        st.sync_draft_from_selected();
+                    }
+                    let dev_name_r = dev_name.clone();
+                    spawn_background_receiver(state, target_sel.clone(), dev_name_r);
+                },
+                Icon { kind: IconKind::Monitor, size: 18 }
+                span { class: "p-device-name", "{name}" }
+                span { class: "p-device-meta", "{addr_text}" }
+            }
+            button {
+                r#type: "button",
+                class: "p-icon-button",
+                "aria-label": "{name}的更多操作",
+                onclick: move |e| {
+                    e.stop_propagation();
+                    let coords = e.data().client_coordinates();
+                    open_device_menu(state, target_menu.clone(), coords.x, coords.y);
+                },
+                Icon { kind: IconKind::Ellipsis, size: 18 }
+            }
+        }
+    }
+}
+
+fn open_device_menu(mut state: Signal<MatteUiState>, target: String, click_x: f64, click_y: f64) {
+    let mut st = state.write();
+    if st.menu_open && st.selected_id == target {
+        st.menu_open = false;
+        return;
+    }
+    st.selected_id = target;
+    st.sync_draft_from_selected();
+    st.menu_pos = (
+        (click_x - 200.0).max(16.0),
+        (click_y + 10.0).clamp(56.0, 420.0),
+    );
+    st.menu_open = true;
+}
+
+#[component]
+fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let dev = s.selected_device().cloned();
+    let (mx, my) = s.menu_pos;
+    let menu_style = format!("left: {mx:.0}px; top: {my:.0}px; right: auto;");
+    drop(s);
+    let Some(dev) = dev else {
+        return rsx! {};
+    };
+    let target = dev.target().to_owned();
+    let t_apps = target.clone();
+    let t_pair = target.clone();
+    let t_disp = target.clone();
+    let t_wake = target.clone();
+    let dev_id_opt = dev.id.clone();
+    let dev_id_ssh = dev.id.clone();
+    let edit_name = dev.name.clone();
+    let edit_addr = dev.address.clone();
+    let ssh_addr = dev.address.clone();
+
+    rsx! {
+        div {
+            id: "p-context",
+            class: "is-open",
+            style: "{menu_style}",
+            role: "menu",
+            "aria-label": "设备操作",
+            onclick: move |e| e.stop_propagation(),
+            button {
+                r#type: "button",
+                role: "menuitem",
+                class: "p-menu-item",
+                onclick: move |_| {
+                    let mut st = state.write();
+                    st.menu_open = false;
+                    st.apps_loading = true;
+                    st.app_filter = AppFilter::All;
+                    st.app_search.clear();
+                    drop(st);
+                    spawn_action(state, Action::Apps(t_apps.clone()), "正在读取远端应用…");
+                },
+                Icon { kind: IconKind::LayoutGrid, size: 16 }
+                span { "打开应用列表" }
+            }
+            button {
+                r#type: "button",
+                role: "menuitem",
+                class: "p-menu-item",
+                onclick: move |_| {
+                    let mut st = state.write();
+                    st.menu_open = false;
+                    st.pair_pin = format!("{:04}", rand::thread_rng().gen_range(1000..10_000));
+                    st.pair_error.clear();
+                    st.modal = ModalKind::Pairing;
+                    let _ = &t_pair;
+                },
+                Icon { kind: IconKind::KeyRound, size: 16 }
+                span { "PIN 配对设备" }
+            }
+            button {
+                r#type: "button",
+                role: "menuitem",
+                class: "p-menu-item",
+                onclick: move |_| {
+                    let mut st = state.write();
+                    st.menu_open = false;
+                    st.edit_name_input = edit_name.clone();
+                    st.edit_addr_input = edit_addr.clone();
+                    st.edit_error.clear();
+                    st.modal = ModalKind::EditDevice;
+                },
+                Icon { kind: IconKind::Pencil, size: 16 }
+                span { "编辑名称与地址" }
+            }
+            button {
+                r#type: "button",
+                role: "menuitem",
+                class: "p-menu-item",
+                onclick: move |_| {
+                    let mut st = state.write();
+                    st.menu_open = false;
+                    st.displays_loading = true;
+                    drop(st);
+                    spawn_action(state, Action::Displays(t_disp.clone()), "正在读取显示器列表…");
+                },
+                Icon { kind: IconKind::Monitor, size: 16 }
+                span { "显示器列表" }
+            }
+            if let Some(pid) = dev_id_opt.clone() {
+                button {
+                    r#type: "button",
+                    role: "menuitem",
+                    class: "p-menu-item",
+                    onclick: move |_| {
+                        state.write().menu_open = false;
+                        match routes::list(&pid) {
+                            Ok((list, fixed)) => {
+                                let mut st = state.write();
+                                st.device_routes = list;
+                                st.device_routes_fixed = fixed;
+                                st.route_add_addr.clear();
+                                st.route_add_label.clear();
+                                st.route_rename_id = None;
+                                st.modal = ModalKind::DeviceRoutes;
+                            }
+                            Err(err) => announce(state, err),
+                        }
+                    },
+                    Icon { kind: IconKind::History, size: 16 }
+                    span { "连接线路管理" }
+                }
+            }
+            button {
+                r#type: "button",
+                role: "menuitem",
+                class: "p-menu-item",
+                onclick: move |_| {
+                    let mut st = state.write();
+                    st.menu_open = false;
+                    st.modal = ModalKind::Transfer;
+                },
+                Icon { kind: IconKind::Send, size: 16 }
+                span { "发送文件" }
+            }
+            button {
+                r#type: "button",
+                role: "menuitem",
+                class: "p-menu-item",
+                onclick: move |_| {
+                    let mut st = state.write();
+                    st.menu_open = false;
+                    let host_fallback = ssh_addr
+                        .split(':')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(uid) = dev_id_ssh.as_deref().and_then(|v| Uuid::parse_str(v).ok()) {
+                        if let Ok(Some(prof)) = ssh_store().and_then(|store| store.profile(uid)) {
+                            st.ssh_host = prof.host().to_string();
+                            st.ssh_port = prof.port().to_string();
+                            st.ssh_user = prof.user().to_string();
+                        } else {
+                            st.ssh_host = host_fallback;
+                            st.ssh_port = "22".to_string();
+                            st.ssh_user = std::env::var("USERNAME").unwrap_or_default();
+                        }
+                    } else {
+                        st.ssh_host = host_fallback;
+                        st.ssh_port = "22".to_string();
+                    }
+                    st.ssh_pending_trust = None;
+                    st.modal = ModalKind::Ssh;
+                },
+                Icon { kind: IconKind::Terminal, size: 16 }
+                span { "SSH 终端" }
+            }
+            button {
+                r#type: "button",
+                role: "menuitem",
+                class: "p-menu-item",
+                onclick: move |_| {
+                    state.write().menu_open = false;
+                    spawn_action(state, Action::Wake(t_wake.clone()), "正在发送网络唤醒…");
+                },
+                Icon { kind: IconKind::Power, size: 16 }
+                span { "网络唤醒" }
+            }
+            div { class: "p-menu-divider" }
+            button {
+                r#type: "button",
+                role: "menuitem",
+                class: "p-menu-item p-danger",
+                onclick: move |_| {
+                    let mut st = state.write();
+                    st.menu_open = false;
+                    st.modal = ModalKind::RemoveDeviceConfirm;
+                },
+                Icon { kind: IconKind::Trash2, size: 16 }
+                span { "移除设备" }
+            }
+        }
+    }
+}
+
+fn ssh_store() -> Result<SshStore, ssh::Error> {
+    let local = std::env::var_os("LOCALAPPDATA").ok_or(ssh::Error::Storage)?;
+    let dir = PathBuf::from(local).join("ATIPiu Labs").join("PiuLink Client");
+    Ok(SshStore::new(&dir))
+}
+
+#[component]
+fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let modal = s.modal.clone();
+    let dev_name = s
+        .selected_device()
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "电脑".to_string());
+    let wide_modal = matches!(
+        modal,
+        ModalKind::Settings | ModalKind::Ssh | ModalKind::Apps | ModalKind::DeviceRoutes
+    );
+    let title = match &modal {
+        ModalKind::NewConnection => "新建连接".to_string(),
+        ModalKind::Discovered => "发现附近的电脑".to_string(),
+        ModalKind::HistoryRoutes { retry_reason: Some(_), .. } => "选择历史线路重试".to_string(),
+        ModalKind::HistoryRoutes { .. } => "连接历史路线".to_string(),
+        ModalKind::DeviceRoutes => format!("{dev_name} · 连接线路"),
+        ModalKind::EditDevice => "编辑名称与地址".to_string(),
+        ModalKind::Pairing => format!("PIN 配对 · {dev_name}"),
+        ModalKind::AuthPrompt => "连接授权".to_string(),
+        ModalKind::Apps => format!("{dev_name} · 应用列表"),
+        ModalKind::Displays => format!("{dev_name} · 显示器"),
+        ModalKind::Ssh => format!("{dev_name} · SSH 终端"),
+        ModalKind::Transfer => format!("文件传输 · {dev_name}"),
+        ModalKind::Settings => "设置".to_string(),
+        ModalKind::Host => "让此电脑被连接".to_string(),
+        ModalKind::RemoveDeviceConfirm => "移除设备？".to_string(),
+        ModalKind::None => String::new(),
+    };
+    drop(s);
+
+    rsx! {
+        div {
+            id: "p-overlay",
+            class: "is-open",
+            onclick: move |_| {
+                let mut st = state.write();
+                if st.modal == ModalKind::AuthPrompt {
+                    st.pending_prompt = None;
+                }
+                st.modal = ModalKind::None;
+            },
+            section {
+                id: "p-modal",
+                class: if wide_modal { "p-modal-wide" } else { "" },
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-label": "{title}",
+                onclick: move |e| e.stop_propagation(),
+                div { id: "p-modal-content",
+                    div { class: "p-modal-head",
+                        h2 { "{title}" }
+                        button {
+                            r#type: "button",
+                            class: "p-icon-button",
+                            "aria-label": "关闭面板",
+                            onclick: move |_| {
+                                let mut st = state.write();
+                                if st.modal == ModalKind::AuthPrompt {
+                                    st.pending_prompt = None;
+                                }
+                                st.modal = ModalKind::None;
+                            },
+                            Icon { kind: IconKind::X, size: 16 }
+                        }
+                    }
+                    ModalBody { state, modal }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ModalBody(mut state: Signal<MatteUiState>, modal: ModalKind) -> Element {
+    match modal {
+        ModalKind::NewConnection => render_new_connection_modal(state),
+        ModalKind::Discovered => render_discovered_modal(state),
+        ModalKind::HistoryRoutes {
+            profile_filter,
+            retry_reason,
+        } => render_history_routes_modal(state, profile_filter, retry_reason),
+        ModalKind::DeviceRoutes => render_device_routes_modal(state),
+        ModalKind::EditDevice => render_edit_device_modal(state),
+        ModalKind::Pairing => render_pairing_modal(state),
+        ModalKind::AuthPrompt => render_auth_prompt_modal(state),
+        ModalKind::Apps => render_apps_modal(state),
+        ModalKind::Displays => render_displays_modal(state),
+        ModalKind::Ssh => render_ssh_modal(state),
+        ModalKind::Transfer => render_transfer_modal(state),
+        ModalKind::Settings => render_settings_modal(state),
+        ModalKind::Host => render_host_modal(state),
+        ModalKind::RemoveDeviceConfirm => render_remove_confirm_modal(state),
+        ModalKind::None => rsx! {},
+    }
+}
+
+fn derive_device_name(name_input: &str, addr: &str) -> String {
+    let trimmed = name_input.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if addr.contains("://") {
+        "受邀电脑".to_string()
+    } else {
+        addr.split(':').next().unwrap_or("新电脑").to_string()
+    }
+}
+
+fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let name_val = s.new_name_input.clone();
+    let addr_val = s.new_addr_input.clone();
+    let err = s.new_addr_error.clone();
+    let busy = s.busy;
+    drop(s);
+
+    rsx! {
+        div { class: "p-modal-body",
+            form {
+                id: "p-new-form",
+                onsubmit: move |e| {
+                    e.prevent_default();
+                    let (name_raw, addr_raw) = {
+                        let st = state.read();
+                        (st.new_name_input.clone(), st.new_addr_input.trim().to_string())
+                    };
+                    if addr_raw.is_empty() || addr_raw.contains(['\r', '\n']) {
+                        state.write().new_addr_error = "请输入有效的 IP 地址、主机名或 PiuLink 邀请链接。".to_string();
+                        return;
+                    }
+                    let final_name = derive_device_name(&name_raw, &addr_raw);
+                    spawn_action(state, Action::Save(final_name, addr_raw), "正在保存连接…");
+                },
+                label { class: "p-form-field", r#for: "p-new-name", "设备名称（可选）" }
+                input {
+                    id: "p-new-name",
+                    class: "p-field",
+                    autocomplete: "off",
+                    placeholder: "留空则自动根据地址命名",
+                    value: "{name_val}",
+                    oninput: move |e| {
+                        state.write().new_name_input = e.value();
+                    },
+                }
+                label { class: "p-form-field", r#for: "p-new-addr", "IP 地址、主机名或 P2P 邀请链接" }
+                input {
+                    id: "p-new-addr",
+                    class: "p-field",
+                    autocomplete: "off",
+                    placeholder: "例如 192.168.1.26 或 https://.../piulink/join#...",
+                    value: "{addr_val}",
+                    oninput: move |e| {
+                        let mut st = state.write();
+                        st.new_addr_input = e.value();
+                        st.new_addr_error.clear();
+                    },
+                }
+                if !err.is_empty() {
+                    p { class: "p-form-error", role: "alert", "{err}" }
+                }
+                button {
+                    r#type: "submit",
+                    class: "p-btn p-primary p-wide",
+                    disabled: busy,
+                    if busy { "正在验证并保存…" } else { "保存连接" }
+                }
+            }
+            div { class: "p-divider-label", span { "或通过以下方式添加" } }
+            button {
+                r#type: "button",
+                class: "p-list-item",
+                disabled: busy,
+                onclick: move |_| {
+                    let hwnd = current_hwnd();
+                    let path = match unsafe { qr_import::pick_image(hwnd) } {
+                        Ok(Some(p)) => p,
+                        Ok(None) => return,
+                        Err(e) => {
+                            state.write().new_addr_error = e.to_string();
+                            return;
+                        }
+                    };
+                    let tx = state.read().tx.clone();
+                    std::thread::spawn(move || {
+                        let cancel = AtomicBool::new(false);
+                        let res = qr_import::import_image(&path, &cancel);
+                        let _ = tx.send(UiEvent::QrImported(res));
+                    });
+                },
+                Icon { kind: IconKind::ImagePlus, size: 17 }
+                span {
+                    strong { "导入二维码图片" }
+                    small { "从本地 PNG / JPEG / BMP 识别 PiuLink 邀请" }
+                }
+                Icon { kind: IconKind::ChevronRight, size: 16 }
+            }
+            button {
+                r#type: "button",
+                class: "p-list-item",
+                disabled: busy,
+                onclick: move |_| {
+                    let hwnd = current_hwnd();
+                    let cancel = AtomicBool::new(false);
+                    let res = unsafe { qr_import::import_clipboard(hwnd, &cancel) };
+                    let _ = state.read().tx.send(UiEvent::QrImported(res));
+                },
+                Icon { kind: IconKind::ClipboardPaste, size: 17 }
+                span {
+                    strong { "从剪贴板识别二维码" }
+                    small { "自动读取剪贴板截图中的二维码或邀请链接" }
+                }
+                Icon { kind: IconKind::ChevronRight, size: 16 }
+            }
+            button {
+                r#type: "button",
+                class: "p-list-item",
+                disabled: busy,
+                onclick: move |_| {
+                    spawn_action(state, Action::Discover, "正在局域网发现电脑…");
+                },
+                Icon { kind: IconKind::Radar, size: 17 }
+                span {
+                    strong { "发现附近的电脑" }
+                    small { "扫描同一局域网内正在运行的 PiuLink Host" }
+                }
+                Icon { kind: IconKind::ChevronRight, size: 16 }
+            }
+            button {
+                r#type: "button",
+                class: "p-list-item",
+                disabled: busy,
+                onclick: move |_| match routes::connection_history(None) {
+                    Ok(entries) => {
+                        let mut st = state.write();
+                        st.history_entries = entries;
+                        st.modal = ModalKind::HistoryRoutes {
+                            profile_filter: None,
+                            retry_reason: None,
+                        };
+                    }
+                    Err(err) => {
+                        state.write().new_addr_error = err;
+                    }
+                },
+                Icon { kind: IconKind::History, size: 17 }
+                span {
+                    strong { "连接历史路线" }
+                    small { "从已保存的局域网或邀请路线快速发起连接" }
+                }
+                Icon { kind: IconKind::ChevronRight, size: 16 }
+            }
+        }
+    }
+}
+
+fn render_discovered_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let found = s.discovered.clone();
+    let busy = s.busy;
+    drop(s);
+
+    rsx! {
+        div { class: "p-modal-body",
+            if found.is_empty() {
+                div { class: "p-empty-state",
+                    Icon { kind: IconKind::MonitorOff, size: 30 }
+                    p { "未在当前局域网发现可用的 PiuLink Host" }
+                    small { class: "p-note", "请确认目标电脑已启动 PiuLink Host 并处于同一子网。" }
+                }
+            } else {
+                p { class: "p-note", "点击下方任意主机将其添加到设备列表：" }
+                for dev in found {
+                    {
+                        let name = dev.name.clone();
+                        let addr = dev.address.clone();
+                        rsx! {
+                            button {
+                                r#type: "button",
+                                class: "p-list-item",
+                                disabled: busy,
+                                onclick: move |_| {
+                                    spawn_action(state, Action::Save(name.clone(), addr.clone()), "正在保存发现的电脑…");
+                                },
+                                Icon { kind: IconKind::Monitor, size: 17 }
+                                span {
+                                    strong { "{dev.name}" }
+                                    small { "{dev.address}" }
+                                }
+                                Icon { kind: IconKind::ArrowRight, size: 16 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-ghost",
+                onclick: move |_| { state.write().modal = ModalKind::NewConnection; },
+                "返回"
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-secondary",
+                disabled: busy,
+                onclick: move |_| spawn_action(state, Action::Discover, "正在重新扫描…"),
+                "重新扫描"
+            }
+        }
+    }
+}
+
+fn render_history_routes_modal(
+    mut state: Signal<MatteUiState>,
+    _profile_filter: Option<Uuid>,
+    retry_reason: Option<String>,
+) -> Element {
+    let entries = state.read().history_entries.clone();
+    rsx! {
+        div { class: "p-modal-body",
+            if let Some(reason) = retry_reason {
+                div { class: "p-banner p-error",
+                    Icon { kind: IconKind::CircleAlert, size: 16 }
+                    span { "{reason}" }
+                }
+            }
+            if entries.is_empty() {
+                div { class: "p-empty-state",
+                    Icon { kind: IconKind::History, size: 28 }
+                    p { "暂无历史连接线路" }
+                    small { class: "p-note", "保存设备或成功连接后，可用路线会记录在这里。" }
+                }
+            } else {
+                for entry in entries {
+                    {
+                        let pid = entry.profile_id.to_string();
+                        let rid = entry.route.id;
+                        let kind_label = match entry.route.kind {
+                            RouteKind::Direct => "直连地址",
+                            RouteKind::Invite => "PiuLink 邀请",
+                        };
+                        let addr_sub = entry
+                            .route
+                            .address
+                            .as_deref()
+                            .filter(|a| !a.contains("://"))
+                            .unwrap_or("加密邀请路线");
+                        let title = if entry.route.label.trim().is_empty() {
+                            format!("{} · {kind_label}", entry.device_name)
+                        } else {
+                            format!("{} · {} ({kind_label})", entry.device_name, entry.route.label)
+                        };
+                        let active_mark = if entry.route.active { " · 默认" } else { "" };
+                        rsx! {
+                            button {
+                                r#type: "button",
+                                class: "p-list-item",
+                                onclick: move |_| {
+                                    state.write().selected_id = pid.clone();
+                                    start_stream(state, pid.clone(), "Desktop".to_string(), None, Some(rid));
+                                },
+                                Icon { kind: IconKind::Link, size: 16 }
+                                span {
+                                    strong { "{title}{active_mark}" }
+                                    small { "{addr_sub}" }
+                                }
+                                Icon { kind: IconKind::ArrowRight, size: 16 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-ghost",
+                onclick: move |_| { state.write().modal = ModalKind::None; },
+                "关闭"
+            }
+        }
+    }
+}
+
+fn render_device_routes_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let profile_id = s.selected_device().and_then(|d| d.id.clone()).unwrap_or_default();
+    let list = s.device_routes.clone();
+    let fixed = s.device_routes_fixed;
+    let add_addr = s.route_add_addr.clone();
+    let add_label = s.route_add_label.clone();
+    drop(s);
+
+    let pid_mode = profile_id.clone();
+    let pid_add = profile_id.clone();
+
+    rsx! {
+        div { class: "p-modal-body",
+            div { class: "p-banner",
+                span {
+                    if fixed { "模式：固定当前默认线路" } else { "模式：自动选线（当前线路优先）" }
+                }
+                button {
+                    r#type: "button",
+                    class: "p-text-button",
+                    onclick: move |_| {
+                        let cancel = AtomicBool::new(false);
+                        match routes::set_fixed(&pid_mode, !fixed, &cancel) {
+                            Ok(()) => {
+                                state.write().device_routes_fixed = !fixed;
+                                announce(state, "线路模式已更新");
+                            }
+                            Err(err) => announce(state, err),
+                        }
+                    },
+                    if fixed { "切换为自动选线" } else { "固定当前线路" }
+                }
+            }
+            for route in list {
+                {
+                    let rid = route.id;
+                    let pid_act = profile_id.clone();
+                    let pid_del = profile_id.clone();
+                    let kind = match route.kind {
+                        RouteKind::Direct => "直连",
+                        RouteKind::Invite => "邀请",
+                    };
+                    let desc = route
+                        .address
+                        .as_deref()
+                        .filter(|a| !a.contains("://"))
+                        .unwrap_or("PiuLink 邀请");
+                    let label = if route.label.trim().is_empty() { kind.to_string() } else { route.label.clone() };
+                    rsx! {
+                        div { class: "p-setting-row",
+                            span {
+                                strong {
+                                    "{label} · {kind}"
+                                    if route.active {
+                                        span { class: "p-badge", " 默认" }
+                                    }
+                                }
+                                small { "{desc}" }
+                            }
+                            div { class: "p-inline-actions",
+                                if !route.active {
+                                    button {
+                                        r#type: "button",
+                                        class: "p-btn p-secondary",
+                                        onclick: move |_| {
+                                            let cancel = AtomicBool::new(false);
+                                            match routes::activate(&pid_act, rid, &cancel) {
+                                                Ok(_) => {
+                                                    if let Ok((next, f)) = routes::list(&pid_act) {
+                                                        let mut st = state.write();
+                                                        st.device_routes = next;
+                                                        st.device_routes_fixed = f;
+                                                    }
+                                                    spawn_load_devices(state);
+                                                    announce(state, "已切换默认线路");
+                                                }
+                                                Err(err) => announce(state, err),
+                                            }
+                                        },
+                                        "设为主线"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "p-btn p-danger",
+                                        onclick: move |_| {
+                                            let cancel = AtomicBool::new(false);
+                                            match routes::remove(&pid_del, rid, &cancel) {
+                                                Ok(next) => {
+                                                    state.write().device_routes = next;
+                                                    announce(state, "备用线路已删除");
+                                                }
+                                                Err(err) => announce(state, err),
+                                            }
+                                        },
+                                        "删除"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "p-divider-label", span { "添加备用线路" } }
+            label { class: "p-form-field", "地址或邀请链接" }
+            input {
+                class: "p-field",
+                placeholder: "例如 192.168.1.26 或 https://.../piulink/join#...",
+                value: "{add_addr}",
+                oninput: move |e| { state.write().route_add_addr = e.value(); },
+            }
+            label { class: "p-form-field", "线路名称（可选）" }
+            input {
+                class: "p-field",
+                placeholder: "例如 客厅 Wi-Fi",
+                value: "{add_label}",
+                oninput: move |e| { state.write().route_add_label = e.value(); },
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-primary p-wide",
+                onclick: move |_| {
+                    let (addr, label) = {
+                        let st = state.read();
+                        (st.route_add_addr.trim().to_string(), st.route_add_label.trim().to_string())
+                    };
+                    if addr.is_empty() {
+                        announce(state, "请输入线路地址或邀请链接");
+                        return;
+                    }
+                    let cancel = AtomicBool::new(false);
+                    match routes::add(&pid_add, &addr, &label, &cancel) {
+                        Ok(next) => {
+                            let mut st = state.write();
+                            st.device_routes = next;
+                            st.route_add_addr.clear();
+                            st.route_add_label.clear();
+                            drop(st);
+                            announce(state, "已添加备用线路");
+                        }
+                        Err(err) => announce(state, err),
+                    }
+                },
+                "添加备用线路"
+            }
+        }
+    }
+}
+
+fn render_edit_device_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let target = s.selected_device().and_then(|d| d.id.clone()).unwrap_or_default();
+    let name_val = s.edit_name_input.clone();
+    let addr_val = s.edit_addr_input.clone();
+    let err = s.edit_error.clone();
+    let busy = s.busy;
+    drop(s);
+
+    rsx! {
+        div { class: "p-modal-body",
+            label { class: "p-form-field", "设备名称" }
+            input {
+                class: "p-field",
+                value: "{name_val}",
+                oninput: move |e| {
+                    let mut st = state.write();
+                    st.edit_name_input = e.value();
+                    st.edit_error.clear();
+                },
+            }
+            label { class: "p-form-field", "地址或连接目标" }
+            input {
+                class: "p-field",
+                value: "{addr_val}",
+                oninput: move |e| {
+                    let mut st = state.write();
+                    st.edit_addr_input = e.value();
+                    st.edit_error.clear();
+                },
+            }
+            if !err.is_empty() {
+                p { class: "p-form-error", "{err}" }
+            }
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-ghost",
+                onclick: move |_| { state.write().modal = ModalKind::None; },
+                "取消"
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-primary",
+                disabled: busy || target.is_empty(),
+                onclick: move |_| {
+                    let (name, addr) = {
+                        let st = state.read();
+                        (st.edit_name_input.trim().to_string(), st.edit_addr_input.trim().to_string())
+                    };
+                    if name.is_empty() || addr.is_empty() {
+                        state.write().edit_error = "请填写名称和地址。".to_string();
+                        return;
+                    }
+                    spawn_action(state, Action::Edit(target.clone(), name, addr), "正在保存设备修改…");
+                },
+                "保存修改"
+            }
+        }
+    }
+}
+
+fn render_pairing_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let target = s.selected_device().map(|d| d.target().to_owned()).unwrap_or_default();
+    let pin = s.pair_pin.clone();
+    let digits: Vec<char> = pin.chars().collect();
+    let busy = s.busy;
+    let err = s.pair_error.clone();
+    drop(s);
+
+    rsx! {
+        div { class: "p-modal-body",
+            p { "请在远端 PiuLink Host 界面输入以下 4 位 PIN 码完成设备配对：" }
+            div { class: "p-pin", "aria-label": "配对码 {pin}",
+                for ch in digits {
+                    span { "{ch}" }
+                }
+            }
+            label { class: "p-form-field", "自定义 4 位 PIN（可选）" }
+            input {
+                class: "p-field",
+                maxlength: 4,
+                value: "{pin}",
+                oninput: move |e| {
+                    let mut st = state.write();
+                    st.pair_pin = e.value().chars().filter(|c| c.is_ascii_digit()).take(4).collect();
+                    st.pair_error.clear();
+                },
+            }
+            if !err.is_empty() {
+                p { class: "p-form-error", "{err}" }
+            }
+            if busy {
+                p { class: "p-note", "正在等待 Host 端输入 PIN 确认…" }
+            }
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-ghost",
+                onclick: move |_| {
+                    state.write().cancel_active_work();
+                    state.write().modal = ModalKind::None;
+                },
+                "取消"
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-primary",
+                disabled: busy || pin.len() != 4,
+                onclick: move |_| {
+                    state.write().pair_busy = true;
+                    spawn_action(state, Action::Pair(target.clone(), pin.clone()), "正在配对…");
+                },
+                if busy { "等待 Host 输入 PIN…" } else { "开始配对" }
+            }
+        }
+    }
+}
+
+fn send_prompt_decision(
+    mut state: Signal<MatteUiState>,
+    decision: &'static str,
+    password: Option<String>,
+) {
+    let mut st = state.write();
+    if let Some(mut p) = st.pending_prompt.take() {
+        if let Some(tx) = p.reply.take() {
+            let _ = tx.send(Answer {
+                id: p.prompt.id,
+                decision,
+                password,
+                sequence: None,
+                text: None,
+                applied: false,
+            });
+        }
+    }
+    st.modal = ModalKind::None;
+}
+
+fn render_auth_prompt_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let Some(pending) = s.pending_prompt.as_ref() else {
+        return rsx! {};
+    };
+    let kind = pending.prompt.kind.clone();
+    let host = pending.prompt.host.clone();
+    let fp = pending.prompt.fingerprint.clone();
+    let status = pending.prompt.status.clone();
+    let pwd = pending.password_input.clone();
+    drop(s);
+
+    if kind == "authorize" {
+        let msg = prompt_status_text(&status);
+        let fp_short: String = fp.chars().take(24).collect();
+        rsx! {
+            div { class: "p-modal-body",
+                div { class: "p-banner",
+                    Icon { kind: IconKind::Shield, size: 17 }
+                    span {
+                        strong { "{host}" }
+                        if !fp_short.is_empty() {
+                            small { " · 指纹 {fp_short}…" }
+                        }
+                    }
+                }
+                p { "{msg}" }
+                label { class: "p-form-field", r#for: "p-auth-pwd", "Host 安全密码" }
+                input {
+                    id: "p-auth-pwd",
+                    class: "p-field",
+                    r#type: "password",
+                    autocomplete: "off",
+                    placeholder: "输入 Host 安全密码",
+                    value: "{pwd}",
+                    oninput: move |e| {
+                        if let Some(p) = state.write().pending_prompt.as_mut() {
+                            p.password_input = e.value();
+                        }
+                    },
+                }
+                p { class: "p-note", "也可直接点击下方「请求 Host 端点击确认」，在对方电脑上批准本次连接。" }
+            }
+            div { class: "p-modal-foot",
+                button {
+                    r#type: "button",
+                    class: "p-btn p-ghost",
+                    onclick: move |_| send_prompt_decision(state, "cancel", None),
+                    "取消"
+                }
+                button {
+                    r#type: "button",
+                    class: "p-btn p-secondary",
+                    onclick: move |_| send_prompt_decision(state, "once", None),
+                    "请求 Host 端点击确认"
+                }
+                button {
+                    r#type: "button",
+                    class: "p-btn p-primary",
+                    disabled: pwd.is_empty(),
+                    onclick: move |_| {
+                        let p = state
+                            .read()
+                            .pending_prompt
+                            .as_ref()
+                            .map(|x| x.password_input.clone())
+                            .unwrap_or_default();
+                        send_prompt_decision(state, "password", Some(p));
+                    },
+                    "使用密码连接"
+                }
+            }
+        }
+    } else if kind == "compare" {
+        let prefix: String = fp.chars().take(16).collect();
+        rsx! {
+            div { class: "p-modal-body",
+                p { "请在对方电脑的「允许连接本机」中核对主机标识是否一致：" }
+                div { class: "p-banner",
+                    Icon { kind: IconKind::Shield, size: 17 }
+                    span {
+                        strong { "{host}" }
+                        small { " · 标识 {prefix}" }
+                    }
+                }
+            }
+            div { class: "p-modal-foot",
+                button {
+                    r#type: "button",
+                    class: "p-btn p-ghost",
+                    onclick: move |_| send_prompt_decision(state, "cancel", None),
+                    "取消"
+                }
+                button {
+                    r#type: "button",
+                    class: "p-btn p-primary",
+                    onclick: move |_| send_prompt_decision(state, "approve", None),
+                    "一致，继续连接"
+                }
+            }
+        }
+    } else {
+        let body = if kind == "streamReplace" {
+            "远端已有其他串流应用正在运行。是否结束它并打开所选应用？"
+        } else {
+            "应用新的屏幕设置需要重启当前远端串流会话，确认继续吗？"
+        };
+        rsx! {
+            div { class: "p-modal-body",
+                p { "{body}" }
+            }
+            div { class: "p-modal-foot",
+                button {
+                    r#type: "button",
+                    class: "p-btn p-ghost",
+                    onclick: move |_| send_prompt_decision(state, "cancel", None),
+                    "取消"
+                }
+                button {
+                    r#type: "button",
+                    class: "p-btn p-primary",
+                    onclick: move |_| send_prompt_decision(state, "approve", None),
+                    "确认继续"
+                }
+            }
+        }
+    }
+}
+
+fn render_apps_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let dev = s.selected_device().cloned();
+    let target = dev.as_ref().map(|d| d.target().to_owned()).unwrap_or_default();
+    let profile_uuid = dev.as_ref().and_then(|d| d.id.as_deref()).and_then(|id| id.parse::<Uuid>().ok());
+    let host_id = s.app_host_id.clone().unwrap_or_default();
+    let fav_set: BTreeSet<u32> = dev
+        .as_ref()
+        .and_then(|d| d.favorite_apps.as_ref())
+        .and_then(|map| map.get(&host_id))
+        .cloned()
+        .unwrap_or_default();
+    let recent_names: Vec<String> = dev
+        .as_ref()
+        .and_then(|d| d.recent_apps.as_ref())
+        .map(|list| list.iter().map(|a| a.name.to_lowercase()).collect())
+        .unwrap_or_default();
+    let filter = s.app_filter;
+    let search = s.app_search.trim().to_lowercase();
+    let apps: Vec<Application> = s
+        .apps
+        .iter()
+        .filter(|app| {
+            let match_q = search.is_empty() || app.name.to_lowercase().contains(&search);
+            let match_tab = match filter {
+                AppFilter::All => true,
+                AppFilter::Recent => recent_names.contains(&app.name.to_lowercase()),
+                AppFilter::Favorites => app.id.is_some_and(|id| fav_set.contains(&id)),
+            };
+            match_q && match_tab
+        })
+        .cloned()
+        .collect();
+    let busy = s.busy;
+    drop(s);
+
+    let t_quit = target.clone();
+    let t_refresh = target.clone();
+
+    rsx! {
+        div { class: "p-modal-body",
+            div { class: "p-tabs",
+                button {
+                    r#type: "button",
+                    class: if filter == AppFilter::All { "p-tab is-active" } else { "p-tab" },
+                    onclick: move |_| { state.write().app_filter = AppFilter::All; },
+                    "全部"
+                }
+                button {
+                    r#type: "button",
+                    class: if filter == AppFilter::Recent { "p-tab is-active" } else { "p-tab" },
+                    onclick: move |_| { state.write().app_filter = AppFilter::Recent; },
+                    "最近"
+                }
+                button {
+                    r#type: "button",
+                    class: if filter == AppFilter::Favorites { "p-tab is-active" } else { "p-tab" },
+                    onclick: move |_| { state.write().app_filter = AppFilter::Favorites; },
+                    "收藏"
+                }
+            }
+            input {
+                class: "p-field",
+                placeholder: "搜索远端应用…",
+                value: "{state.read().app_search}",
+                oninput: move |e| { state.write().app_search = e.value(); },
+            }
+            div { style: "margin-top: 10px;",
+                if apps.is_empty() {
+                    div { class: "p-empty-state",
+                        Icon { kind: IconKind::LayoutGrid, size: 28 }
+                        p { "没有匹配的远端应用" }
+                    }
+                } else {
+                    for app in apps {
+                        {
+                            let app_name = app.name.clone();
+                            let app_id = app.id;
+                            let t_launch = target.clone();
+                            let is_fav = app.id.is_some_and(|id| fav_set.contains(&id));
+                            let hid = host_id.clone();
+                            rsx! {
+                                div { class: "p-app-row",
+                                    button {
+                                        r#type: "button",
+                                        class: "p-list-item",
+                                        disabled: busy,
+                                        onclick: move |_| {
+                                            start_stream(state, t_launch.clone(), app_name.clone(), app_id, None);
+                                        },
+                                        Icon { kind: IconKind::Gamepad2, size: 17 }
+                                        span {
+                                            strong { "{app.name}" }
+                                        }
+                                        Icon { kind: IconKind::ArrowRight, size: 16 }
+                                    }
+                                    if let (Some(pid), Some(aid)) = (profile_uuid, app_id) {
+                                        if !hid.is_empty() {
+                                            button {
+                                                r#type: "button",
+                                                class: if is_fav { "p-icon-button p-star-btn is-fav" } else { "p-icon-button p-star-btn" },
+                                                "aria-label": if is_fav { "取消收藏" } else { "收藏应用" },
+                                                disabled: busy,
+                                                onclick: move |_| {
+                                                    spawn_action(
+                                                        state,
+                                                        Action::SetAppFavorite {
+                                                            profile: pid,
+                                                            host_id: hid.clone(),
+                                                            app_id: aid,
+                                                            favorite: !is_fav,
+                                                        },
+                                                        "正在保存应用收藏…",
+                                                    );
+                                                },
+                                                Icon { kind: IconKind::Star, size: 16, filled: is_fav }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-danger",
+                disabled: busy,
+                onclick: move |_| spawn_action(state, Action::Quit(t_quit.clone()), "正在关闭远端应用…"),
+                Icon { kind: IconKind::Power, size: 15 }
+                span { "关闭远端应用" }
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-secondary",
+                disabled: busy,
+                onclick: move |_| spawn_action(state, Action::Apps(t_refresh.clone()), "正在刷新应用列表…"),
+                Icon { kind: IconKind::RefreshCw, size: 15 }
+                span { "刷新" }
+            }
+        }
+    }
+}
+
+fn render_displays_modal(state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let displays = s.displays.clone();
+    let dev = s.selected_device().cloned();
+    let current_disp = dev.as_ref().and_then(|d| d.display_id.clone());
+    let busy = s.busy;
+    drop(s);
+
+    let dev_id = dev.as_ref().and_then(|d| d.id.clone()).unwrap_or_default();
+    let dev_settings = dev.and_then(|d| d.stream_settings).unwrap_or_default();
+    let dev_id_auto = dev_id.clone();
+    let dev_settings_auto = dev_settings.clone();
+
+    rsx! {
+        div { class: "p-modal-body",
+            button {
+                r#type: "button",
+                class: "p-list-item",
+                disabled: busy || dev_id.is_empty(),
+                onclick: move |_| {
+                    spawn_action(
+                        state,
+                        Action::Configure(dev_id_auto.clone(), dev_settings_auto.clone(), None),
+                        "正在保存显示器设置…",
+                    );
+                },
+                Icon { kind: IconKind::Monitor, size: 17 }
+                span {
+                    strong {
+                        "自动选择显示器"
+                        if current_disp.is_none() {
+                            span { class: "p-badge", " 当前" }
+                        }
+                    }
+                    small { "跟随远端主机默认主屏" }
+                }
+                Icon { kind: IconKind::ChevronRight, size: 16 }
+            }
+            for disp in displays {
+                {
+                    let did = disp.device_id.clone();
+                    let is_curr = current_disp.as_deref() == Some(did.as_str());
+                    let pid = dev_id.clone();
+                    let stgs = dev_settings.clone();
+                    rsx! {
+                        button {
+                            r#type: "button",
+                            class: "p-list-item",
+                            disabled: busy || pid.is_empty(),
+                            onclick: move |_| {
+                                spawn_action(
+                                    state,
+                                    Action::Configure(pid.clone(), stgs.clone(), Some(did.clone())),
+                                    "正在保存显示器设置…",
+                                );
+                            },
+                            Icon { kind: IconKind::Monitor, size: 17 }
+                            span {
+                                strong {
+                                    "{disp.name}"
+                                    if is_curr {
+                                        span { class: "p-badge", " 当前" }
+                                    }
+                                }
+                                small { "{disp.device_id}" }
+                            }
+                            Icon { kind: IconKind::ChevronRight, size: 16 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn start_ssh_worker(mut state: Signal<MatteUiState>, profile: SshProfile, dev_uuid: Option<Uuid>) {
+    let tx = state.read().tx.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (in_tx, mut in_rx) = tokio_mpsc::unbounded_channel::<Vec<u8>>();
+    {
+        let mut s = state.write();
+        s.ssh_connecting = true;
+        s.ssh_connected = false;
+        s.ssh_pending_trust = None;
+        s.ssh_status = "正在建立加密 SSH 会话…".to_string();
+        s.ssh_input_tx = Some(SshInputChannel(in_tx));
+        s.ssh_cancel = Some(cancel.clone());
+    }
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            let _ = tx.send(UiEvent::SshStatus {
+                connected: false,
+                message: "无法创建 SSH 运行时。".to_string(),
+                trust_required: None,
+            });
+            return;
+        };
+        rt.block_on(async move {
+            let store = match ssh_store() {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.send(UiEvent::SshStatus {
+                        connected: false,
+                        message: e.to_string(),
+                        trust_required: None,
+                    });
+                    return;
+                }
+            };
+            if let Some(uid) = dev_uuid {
+                let _ = store.save_profile(uid, &profile);
+            }
+            let pin = match store.host_pin(&profile) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(UiEvent::SshStatus {
+                        connected: false,
+                        message: e.to_string(),
+                        trust_required: None,
+                    });
+                    return;
+                }
+            };
+            let identity = match store.device_identity() {
+                Ok(i) => i,
+                Err(e) => {
+                    let _ = tx.send(UiEvent::SshStatus {
+                        connected: false,
+                        message: e.to_string(),
+                        trust_required: None,
+                    });
+                    return;
+                }
+            };
+            let session = match SshSession::connect(&profile, pin.as_ref(), &identity, &cancel).await {
+                Ok(s) => s,
+                Err(ssh::Error::TrustRequired(new_pin)) => {
+                    let _ = tx.send(UiEvent::SshStatus {
+                        connected: false,
+                        message: format!("请核对主机密钥指纹：{}", new_pin.fingerprint()),
+                        trust_required: Some((profile, new_pin)),
+                    });
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(UiEvent::SshStatus {
+                        connected: false,
+                        message: e.to_string(),
+                        trust_required: None,
+                    });
+                    return;
+                }
+            };
+            let mut terminal = match session.open_terminal(80, 24, &cancel).await {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = session.close(&AtomicBool::new(false)).await;
+                    let _ = tx.send(UiEvent::SshStatus {
+                        connected: false,
+                        message: e.to_string(),
+                        trust_required: None,
+                    });
+                    return;
+                }
+            };
+            let _ = tx.send(UiEvent::SshStatus {
+                connected: true,
+                message: format!("已连接 {}@{}", profile.user(), profile.endpoint()),
+                trust_required: None,
+            });
+            let mut parser = vt100::Parser::new(
+                NonZeroU16::new(24).unwrap(),
+                NonZeroU16::new(80).unwrap(),
+                500,
+            );
+            loop {
+                tokio::select! {
+                    maybe_bytes = in_rx.recv() => match maybe_bytes {
+                        Some(bytes) => {
+                            if terminal.send(&bytes, &cancel).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    ev = terminal.read(&cancel) => match ev {
+                        Ok(ssh::TerminalEvent::Output(bytes)) | Ok(ssh::TerminalEvent::ErrorOutput(bytes)) => {
+                            parser.process(&bytes);
+                            let screen = parser.screen().contents();
+                            let _ = tx.send(UiEvent::SshOutput(screen));
+                        }
+                        Ok(ssh::TerminalEvent::Exit(_)) | Ok(ssh::TerminalEvent::Closed) | Err(_) => break,
+                    }
+                }
+            }
+            let _ = terminal.close(&AtomicBool::new(false)).await;
+            let _ = session.close(&AtomicBool::new(false)).await;
+            let _ = tx.send(UiEvent::SshStatus {
+                connected: false,
+                message: "SSH 会话已断开".to_string(),
+                trust_required: None,
+            });
+        });
+    });
+}
+
+fn render_ssh_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let dev = s.selected_device().cloned();
+    let dev_name = dev.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "主机".to_string());
+    let dev_id = dev.as_ref().and_then(|d| d.id.clone());
+    let host_val = s.ssh_host.clone();
+    let port_val = s.ssh_port.clone();
+    let user_val = s.ssh_user.clone();
+    let connected = s.ssh_connected;
+    let connecting = s.ssh_connecting;
+    let status = s.ssh_status.clone();
+    let trust = s.ssh_pending_trust.clone();
+    let lines = s.ssh_lines.join("\n");
+    let cmd_val = s.ssh_cmd.clone();
+    let exe_path = s.exe_path.clone();
+    drop(s);
+
+    rsx! {
+        div { class: "p-modal-body",
+            div { class: "p-grid-2",
+                div {
+                    label { class: "p-form-field", "SSH 主机" }
+                    input {
+                        class: "p-field",
+                        disabled: connected || connecting,
+                        value: "{host_val}",
+                        oninput: move |e| { state.write().ssh_host = e.value(); },
+                    }
+                }
+                div {
+                    label { class: "p-form-field", "端口" }
+                    input {
+                        class: "p-field",
+                        disabled: connected || connecting,
+                        value: "{port_val}",
+                        oninput: move |e| { state.write().ssh_port = e.value(); },
+                    }
+                }
+            }
+            label { class: "p-form-field", "SSH 用户名" }
+            input {
+                class: "p-field",
+                disabled: connected || connecting,
+                placeholder: "例如 Administrator 或 piulink",
+                value: "{user_val}",
+                oninput: move |e| { state.write().ssh_user = e.value(); },
+            }
+            if !status.is_empty() {
+                div { class: "p-banner",
+                    Icon { kind: IconKind::Terminal, size: 16 }
+                    span { "{status}" }
+                }
+            }
+            if let Some((prof, pin)) = trust {
+                div { class: "p-banner",
+                    Icon { kind: IconKind::Shield, size: 16 }
+                    span { "是否信任并保存该 SSH 主机指纹？" }
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-primary",
+                        onclick: move |_| {
+                            if let Ok(store) = ssh_store() {
+                                if let Err(e) = store.remember_host(&prof, &pin) {
+                                    announce(state, e.to_string());
+                                    return;
+                                }
+                                let uid = dev_id.as_deref().and_then(|v| Uuid::parse_str(v).ok());
+                                start_ssh_worker(state, prof.clone(), uid);
+                            }
+                        },
+                        "信任并连接"
+                    }
+                }
+            }
+            div { class: "p-terminal", style: "margin-top: 12px;",
+                div { class: "p-terminal-top",
+                    span { "{dev_name}" }
+                    small { if connected { "SSH 已连接" } else { "SSH" } }
+                }
+                pre { class: "p-terminal-log", "{lines}" }
+                form {
+                    class: "p-terminal-form",
+                    onsubmit: move |e| {
+                        e.prevent_default();
+                        let cmd = {
+                            let mut st = state.write();
+                            let c = st.ssh_cmd.clone();
+                            st.ssh_cmd.clear();
+                            c
+                        };
+                        if let Some(ch) = state.read().ssh_input_tx.clone() {
+                            let mut bytes = cmd.into_bytes();
+                            bytes.push(b'\r');
+                            let _ = ch.0.send(bytes);
+                        } else {
+                            announce(state, "请先连接 SSH 终端");
+                        }
+                    },
+                    label { "$" }
+                    input {
+                        autocomplete: "off",
+                        placeholder: if connected { "输入命令并回车…" } else { "连接后输入命令…" },
+                        value: "{cmd_val}",
+                        oninput: move |e| { state.write().ssh_cmd = e.value(); },
+                    }
+                }
+            }
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-ghost",
+                onclick: move |_| {
+                    let tx = state.read().tx.clone();
+                    std::thread::spawn(move || {
+                        let res = ssh_store()
+                            .and_then(|s| s.device_identity())
+                            .and_then(|id| id.public_key())
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(UiEvent::SshPublicKey(res));
+                    });
+                },
+                Icon { kind: IconKind::Copy, size: 15 }
+                span { "复制设备公钥" }
+            }
+            if let Some(pid) = dev.as_ref().and_then(|d| d.id.clone()) {
+                button {
+                    r#type: "button",
+                    class: "p-btn p-secondary",
+                    onclick: move |_| {
+                        let hwnd = current_hwnd();
+                        if let Err(err) = unsafe { settings::open_device_ssh(hwnd, &exe_path, &pid) } {
+                            announce(state, err);
+                        }
+                    },
+                    "打开 SFTP 文件"
+                }
+            }
+            if connected || connecting {
+                button {
+                    r#type: "button",
+                    class: "p-btn p-danger",
+                    onclick: move |_| {
+                        let mut st = state.write();
+                        if let Some(c) = st.ssh_cancel.take() {
+                            c.store(true, Ordering::Release);
+                        }
+                        st.ssh_input_tx = None;
+                        st.ssh_connected = false;
+                        st.ssh_connecting = false;
+                    },
+                    "断开连接"
+                }
+            } else {
+                button {
+                    r#type: "button",
+                    class: "p-btn p-primary",
+                    onclick: move |_| {
+                        let (h, p, u, uid) = {
+                            let st = state.read();
+                            (
+                                st.ssh_host.clone(),
+                                st.ssh_port.trim().parse::<u16>().unwrap_or(22),
+                                st.ssh_user.clone(),
+                                st.selected_device()
+                                    .and_then(|d| d.id.as_deref())
+                                    .and_then(|v| Uuid::parse_str(v).ok()),
+                            )
+                        };
+                        match SshProfile::new(&h, p, &u) {
+                            Ok(profile) => start_ssh_worker(state, profile, uid),
+                            Err(err) => announce(state, err.to_string()),
+                        }
+                    },
+                    "连接终端"
+                }
+            }
+        }
+    }
+}
+
+fn start_send_paths(mut state: Signal<MatteUiState>, target: String, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let summary = match files::selection_description(&paths) {
+        Ok(desc) => desc,
+        Err(err) => {
+            announce(state, err);
+            return;
+        }
+    };
+    let (id, tx) = {
+        let mut st = state.write();
+        st.transfer_serial += 1;
+        let id = st.transfer_serial;
+        st.transfers.push(TransferItem {
+            id,
+            name: summary.clone(),
+            detail: "正在连接文件传输服务…".to_string(),
+            progress: 0.0,
+            status: TransferStatus::Sending,
+        });
+        (id, st.tx.clone())
+    };
+    std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let res = (|| -> Result<(), String> {
+            let resolved = crate::devices::routes::resolve_for_stream(&target, &cancel)?;
+            let route = resolved.tunnel;
+            let tunnel = route.as_ref().and_then(crate::invite::Route::file_route);
+            let session = match resolved.paired_peer {
+                Some(host) => FileSession::from_paired(host, tunnel)?,
+                None => FileSession::open(&resolved.address, tunnel, &cancel)?,
+            };
+            session.send(&paths, &cancel, |p| {
+                let pct = if p.size == 0 {
+                    100.0
+                } else {
+                    (p.bytes_sent as f64 / p.size as f64) * 100.0
+                };
+                let phase = if p.saved {
+                    "远端已保存"
+                } else if p.is_directory && p.size == 0 {
+                    "正在打包目录"
+                } else {
+                    "正在发送"
+                };
+                let _ = tx.send(UiEvent::FileProgress {
+                    id,
+                    progress: pct,
+                    detail: format!("{phase} {}/{} · {}", p.number, p.total_files, p.name),
+                    status: TransferStatus::Sending,
+                });
+            })
+        })();
+        match res {
+            Ok(()) => {
+                let _ = tx.send(UiEvent::FileProgress {
+                    id,
+                    progress: 100.0,
+                    detail: "远端已确认保存".to_string(),
+                    status: TransferStatus::Done,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(UiEvent::FileProgress {
+                    id,
+                    progress: 0.0,
+                    detail: err,
+                    status: TransferStatus::Failed,
+                });
+            }
+        }
+    });
+}
+
+fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let dev = s.selected_device().cloned();
+    let target = dev.as_ref().map(|d| d.target().to_owned()).unwrap_or_default();
+    let dev_name = dev.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "设备".to_string());
+    let transfers = s.transfers.clone();
+    let recv_port = s.receiver_port;
+    let recv_dev = s.receiver_device.clone();
+    drop(s);
+
+    let t_file = target.clone();
+    let t_dir = target.clone();
+    let t_recv = target.clone();
+
+    rsx! {
+        div { class: "p-modal-body",
+            div { class: "p-banner",
+                span { class: if recv_port.is_some() { "p-dot online" } else { "p-dot" } }
+                span {
+                    if let Some(port) = recv_port {
+                        "本机接收监听中 · 端口 {port} ({recv_dev})"
+                    } else {
+                        "本机文件接收未启动"
+                    }
+                }
+                if recv_port.is_some() {
+                    button {
+                        r#type: "button",
+                        class: "p-text-button",
+                        onclick: move |_| {
+                            if let Ok(mut guard) = state.read().receiver.lock() {
+                                *guard = None;
+                            }
+                            state.write().receiver_port = None;
+                            announce(state, "已停止接收服务");
+                        },
+                        "停止接收"
+                    }
+                } else {
+                    button {
+                        r#type: "button",
+                        class: "p-text-button",
+                        disabled: target.is_empty(),
+                        onclick: move |_| {
+                            spawn_background_receiver(state, t_recv.clone(), dev_name.clone());
+                            announce(state, "正在开启本机文件接收…");
+                        },
+                        "开启接收"
+                    }
+                }
+            }
+            if transfers.is_empty() {
+                div { class: "p-empty-state",
+                    Icon { kind: IconKind::Files, size: 30 }
+                    p { "还没有文件传输任务" }
+                    small { "选择本地文件或文件夹，通过加密 TLS 通道发送到对方下载目录。" }
+                }
+            } else {
+                div { class: "p-transfer-list",
+                    for item in transfers {
+                        {
+                            let pct = item.progress.round() as i32;
+                            let bar_style = format!("width: {:.0}%;", item.progress);
+                            rsx! {
+                                div { class: "p-queue-item",
+                                    Icon { kind: IconKind::File, size: 17 }
+                                    div { class: "p-queue-body",
+                                        strong { "{item.name}" }
+                                        small { "{item.detail} · {pct}%" }
+                                        div { class: "p-mini-progress",
+                                            span { style: "{bar_style}" }
+                                        }
+                                    }
+                                    if item.status == TransferStatus::Done {
+                                        Icon { kind: IconKind::CircleCheck, size: 18 }
+                                    } else if item.status == TransferStatus::Failed {
+                                        Icon { kind: IconKind::CircleAlert, size: 18 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-ghost",
+                onclick: move |_| match files::inbox() {
+                    Ok(folder) => {
+                        let _ = std::fs::create_dir_all(&folder);
+                        let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
+                    }
+                    Err(e) => announce(state, e),
+                },
+                Icon { kind: IconKind::Folder, size: 15 }
+                span { "打开接收目录" }
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-secondary",
+                disabled: target.is_empty(),
+                onclick: move |_| {
+                    let hwnd = current_hwnd();
+                    match unsafe { files::pick_folders(hwnd) } {
+                        Ok(paths) => start_send_paths(state, t_dir.clone(), paths),
+                        Err(e) => announce(state, e),
+                    }
+                },
+                "发送文件夹…"
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-primary",
+                disabled: target.is_empty(),
+                onclick: move |_| {
+                    let hwnd = current_hwnd();
+                    match unsafe { files::pick_files(hwnd) } {
+                        Ok(paths) => start_send_paths(state, t_file.clone(), paths),
+                        Err(e) => announce(state, e),
+                    }
+                },
+                Icon { kind: IconKind::Plus, size: 15 }
+                span { "发送文件…" }
+            }
+        }
+    }
+}
+
+fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let tab = s.settings_tab;
+    let exe_path = s.exe_path.clone();
+    let dev = s.selected_device().cloned();
+    let dev_id = dev.as_ref().and_then(|d| d.id.clone()).unwrap_or_default();
+    let stgs = s.draft_settings.clone();
+    let transparent = s.transparent;
+    let reduced = s.reduced_motion;
+    let logs_txt = s.logs_text.clone();
+    let logs_loading = s.logs_loading;
+    let diag_desc = s.diag_desc.clone();
+    let diag_busy = s.diag_busy;
+    let diag_res = s.diag_result.clone();
+    let upd_busy = s.update_busy;
+    let upd_status = s.update_status.clone();
+    let upd_rel = s.update_release.clone();
+    let busy = s.busy;
+    drop(s);
+
+    let ver_label = settings::installed_version_label(&exe_path);
+    let exe_diag = exe_path.clone();
+    let exe_upd = exe_path.clone();
+    let exe_dl = exe_path.clone();
+
+    rsx! {
+        div { class: "p-modal-body",
+            div { class: "p-tabs",
+                button {
+                    r#type: "button",
+                    class: if tab == SettingsTab::Stream { "p-tab is-active" } else { "p-tab" },
+                    onclick: move |_| { state.write().settings_tab = SettingsTab::Stream; },
+                    "画面与输入"
+                }
+                button {
+                    r#type: "button",
+                    class: if tab == SettingsTab::Appearance { "p-tab is-active" } else { "p-tab" },
+                    onclick: move |_| { state.write().settings_tab = SettingsTab::Appearance; },
+                    "外观体验"
+                }
+                button {
+                    r#type: "button",
+                    class: if tab == SettingsTab::Diagnostics { "p-tab is-active" } else { "p-tab" },
+                    onclick: move |_| {
+                        {
+                            let mut st = state.write();
+                            st.settings_tab = SettingsTab::Diagnostics;
+                            st.logs_loading = true;
+                        }
+                        let tx = state.read().tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                        });
+                    },
+                    "日志与诊断"
+                }
+                button {
+                    r#type: "button",
+                    class: if tab == SettingsTab::Updates { "p-tab is-active" } else { "p-tab" },
+                    onclick: move |_| { state.write().settings_tab = SettingsTab::Updates; },
+                    "版本与更新"
+                }
+            }
+
+            if tab == SettingsTab::Stream {
+                if let Some(d) = dev {
+                    p { class: "p-note", "当前配置设备：{d.name}" }
+                } else {
+                    p { class: "p-note", "先保存一台设备后可持久化该设备的串流参数。" }
+                }
+                label { class: "p-setting-row",
+                    span { "分辨率" }
+                    select {
+                        class: "p-field",
+                        value: "{stgs.resolution}",
+                        onchange: move |e| { state.write().draft_settings.resolution = e.value(); },
+                        for res_opt in ["1280x720", "1920x1080", "1920x1200", "2560x1440", "2560x1600", "3440x1440", "3840x2160"] {
+                            option { value: "{res_opt}", selected: stgs.resolution == res_opt, "{res_opt}" }
+                        }
+                    }
+                }
+                label { class: "p-setting-row",
+                    span { "目标帧率" }
+                    select {
+                        class: "p-field",
+                        value: "{stgs.frames_per_second}",
+                        onchange: move |e| {
+                            if let Ok(v) = e.value().parse::<u16>() {
+                                state.write().draft_settings.frames_per_second = v;
+                            }
+                        },
+                        for fps_opt in [30u16, 60, 90, 120, 144, 165] {
+                            option { value: "{fps_opt}", selected: stgs.frames_per_second == fps_opt, "{fps_opt} FPS" }
+                        }
+                    }
+                }
+                label { class: "p-form-field",
+                    "目标码率 "
+                    strong { "{stgs.bitrate_kbps / 1000} Mbps ({stgs.bitrate_kbps} Kbps)" }
+                }
+                input {
+                    class: "p-range",
+                    r#type: "range",
+                    min: "5000",
+                    max: "120000",
+                    step: "1000",
+                    value: "{stgs.bitrate_kbps}",
+                    oninput: move |e| {
+                        if let Ok(v) = e.value().parse::<u32>() {
+                            state.write().draft_settings.bitrate_kbps = v;
+                        }
+                    },
+                }
+                label { class: "p-setting-row",
+                    span { "自动码率策略" }
+                    select {
+                        class: "p-field",
+                        value: if !stgs.auto_bitrate { "fixed" } else { stgs.auto_bitrate_preference.as_str() },
+                        onchange: move |e| {
+                            let val = e.value();
+                            let mut st = state.write();
+                            if val == "fixed" {
+                                st.draft_settings.auto_bitrate = false;
+                            } else {
+                                st.draft_settings.auto_bitrate = true;
+                                st.draft_settings.auto_bitrate_preference = val;
+                            }
+                        },
+                        option { value: "balanced", selected: stgs.auto_bitrate && stgs.auto_bitrate_preference == "balanced", "自动 · 均衡" }
+                        option { value: "stable", selected: stgs.auto_bitrate && stgs.auto_bitrate_preference == "stable", "自动 · 稳定" }
+                        option { value: "quality", selected: stgs.auto_bitrate && stgs.auto_bitrate_preference == "quality", "自动 · 画质" }
+                        option { value: "fixed", selected: !stgs.auto_bitrate, "固定码率" }
+                    }
+                }
+                label { class: "p-setting-row",
+                    span { "视频编码" }
+                    select {
+                        class: "p-field",
+                        value: "{stgs.video_codec}",
+                        onchange: move |e| { state.write().draft_settings.video_codec = e.value(); },
+                        for codec in ["auto", "H.264", "HEVC", "AV1"] {
+                            option { value: "{codec}", selected: stgs.video_codec == codec, "{codec}" }
+                        }
+                    }
+                }
+                label { class: "p-setting-row",
+                    span { "窗口模式" }
+                    select {
+                        class: "p-field",
+                        value: "{stgs.display_mode}",
+                        onchange: move |e| { state.write().draft_settings.display_mode = e.value(); },
+                        option { value: "fullscreen", selected: stgs.display_mode == "fullscreen", "全屏" }
+                        option { value: "windowed", selected: stgs.display_mode == "windowed", "窗口" }
+                        option { value: "borderless", selected: stgs.display_mode == "borderless", "无边框全屏" }
+                    }
+                }
+                label { class: "p-setting-row",
+                    span { "桌面绝对鼠标" }
+                    input {
+                        class: "p-switch",
+                        r#type: "checkbox",
+                        checked: stgs.desktop_mouse_mode,
+                        onchange: move |e| { state.write().draft_settings.desktop_mouse_mode = e.checked(); },
+                    }
+                }
+                label { class: "p-setting-row",
+                    span { "启用 HDR" }
+                    input {
+                        class: "p-switch",
+                        r#type: "checkbox",
+                        checked: stgs.enable_hdr,
+                        onchange: move |e| { state.write().draft_settings.enable_hdr = e.checked(); },
+                    }
+                }
+                label { class: "p-setting-row",
+                    span { "文本剪贴板同步" }
+                    input {
+                        class: "p-switch",
+                        r#type: "checkbox",
+                        checked: stgs.share_clipboard,
+                        onchange: move |e| { state.write().draft_settings.share_clipboard = e.checked(); },
+                    }
+                }
+                label { class: "p-setting-row",
+                    span { "显示性能浮层" }
+                    input {
+                        class: "p-switch",
+                        r#type: "checkbox",
+                        checked: stgs.extras.show_performance_overlay,
+                        onchange: move |e| { state.write().draft_settings.extras.show_performance_overlay = e.checked(); },
+                    }
+                }
+                label { class: "p-setting-row",
+                    span { "垂直同步 (VSync)" }
+                    input {
+                        class: "p-switch",
+                        r#type: "checkbox",
+                        checked: stgs.enable_vsync,
+                        onchange: move |e| { state.write().draft_settings.enable_vsync = e.checked(); },
+                    }
+                }
+            } else if tab == SettingsTab::Appearance {
+                label { class: "p-setting-row",
+                    span {
+                        "雾面玻璃透明效果"
+                        small { "关闭后使用更实的雾面底色" }
+                    }
+                    input {
+                        class: "p-switch",
+                        r#type: "checkbox",
+                        checked: transparent,
+                        onchange: move |e| { state.write().transparent = e.checked(); },
+                    }
+                }
+                label { class: "p-setting-row",
+                    span {
+                        "减少动态效果"
+                        small { "减弱弹窗动画与过渡位移" }
+                    }
+                    input {
+                        class: "p-switch",
+                        r#type: "checkbox",
+                        checked: reduced,
+                        onchange: move |e| { state.write().reduced_motion = e.checked(); },
+                    }
+                }
+            } else if tab == SettingsTab::Diagnostics {
+                div { class: "p-inline-actions",
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-secondary",
+                        disabled: logs_loading,
+                        onclick: move |_| {
+                            state.write().logs_loading = true;
+                            let tx = state.read().tx.clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                            });
+                        },
+                        "刷新日志"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-ghost",
+                        onclick: move |_| {
+                            let txt = state.read().logs_text.clone();
+                            if copy_text(&txt) {
+                                announce(state, "已复制日志");
+                            }
+                        },
+                        "复制日志"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-ghost",
+                        onclick: move |_| match settings::log_directory() {
+                            Ok(dir) => {
+                                let _ = std::fs::create_dir_all(&dir);
+                                let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                            }
+                            Err(e) => announce(state, e),
+                        },
+                        "打开日志目录"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-danger",
+                        onclick: move |_| match settings::clear_logs() {
+                            Ok(()) => {
+                                state.write().logs_text = "日志已清空。".to_string();
+                                announce(state, "日志已清空");
+                            }
+                            Err(e) => announce(state, e),
+                        },
+                        "清空"
+                    }
+                }
+                pre { class: "p-log-box",
+                    if logs_loading { "正在读取日志…" } else { "{logs_txt}" }
+                }
+                label { class: "p-form-field", "上传脱敏诊断摘要（可选问题描述）" }
+                input {
+                    class: "p-field",
+                    placeholder: "例如：切换分辨率后连接超时",
+                    value: "{diag_desc}",
+                    oninput: move |e| { state.write().diag_desc = e.value(); },
+                }
+                div { class: "p-inline-actions",
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-primary",
+                        disabled: diag_busy,
+                        onclick: move |_| {
+                            let desc = state.read().diag_desc.clone();
+                            let exe = exe_diag.clone();
+                            let tx = state.read().tx.clone();
+                            state.write().diag_busy = true;
+                            std::thread::spawn(move || {
+                                let res = settings::upload_diagnostics(&exe, &desc);
+                                let _ = tx.send(UiEvent::DiagnosticsUploaded(res));
+                            });
+                        },
+                        Icon { kind: IconKind::Upload, size: 15 }
+                        span { if diag_busy { "正在上传…" } else { "上传诊断" } }
+                    }
+                }
+                if !diag_res.is_empty() {
+                    p { class: "p-note", "{diag_res}" }
+                }
+            } else {
+                div { class: "p-banner",
+                    span { class: "p-dot online" }
+                    span { "当前客户端版本：{ver_label}" }
+                }
+                p { class: "p-note", "支持自动复用本地已有组件进行增量更新下载。" }
+                if !upd_status.is_empty() {
+                    div { class: "p-banner",
+                        Icon { kind: IconKind::CircleCheck, size: 16 }
+                        span { "{upd_status}" }
+                    }
+                }
+                div { class: "p-inline-actions",
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-primary",
+                        disabled: upd_busy,
+                        onclick: move |_| {
+                            state.write().update_busy = true;
+                            let exe = exe_upd.clone();
+                            let tx = state.read().tx.clone();
+                            std::thread::spawn(move || {
+                                let cancel = AtomicBool::new(false);
+                                let res = settings::check_for_update(&exe, &cancel);
+                                let _ = tx.send(UiEvent::UpdateChecked(res));
+                            });
+                        },
+                        if upd_busy { "检查中…" } else { "检查更新" }
+                    }
+                    if let Some(rel) = upd_rel {
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: upd_busy,
+                            onclick: move |_| {
+                                state.write().update_busy = true;
+                                let exe = exe_dl.clone();
+                                let rel_c = rel.clone();
+                                let tx = state.read().tx.clone();
+                                std::thread::spawn(move || {
+                                    let cancel = AtomicBool::new(false);
+                                    let res = settings::prepare_update(&exe, &rel_c, &cancel).and_then(|prep| {
+                                        prep.verify(&cancel)?;
+                                        Ok(format!(
+                                            "更新包已就绪（复用 {:.1} MB / 下载 {:.1} MB）：{}",
+                                            prep.reused as f64 / 1_048_576.0,
+                                            prep.downloaded as f64 / 1_048_576.0,
+                                            prep.path.display()
+                                        ))
+                                    });
+                                    let _ = tx.send(UiEvent::UpdatePrepared(res));
+                                });
+                            },
+                            "下载增量更新"
+                        }
+                    }
+                }
+            }
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-ghost",
+                onclick: move |_| { state.write().modal = ModalKind::None; },
+                "关闭"
+            }
+            if tab == SettingsTab::Stream && !dev_id.is_empty() {
+                button {
+                    r#type: "button",
+                    class: "p-btn p-primary",
+                    disabled: busy,
+                    onclick: move |_| {
+                        let (stgs_save, disp_save) = {
+                            let st = state.read();
+                            (st.draft_settings.clone(), st.draft_display.clone())
+                        };
+                        spawn_action(
+                            state,
+                            Action::Configure(dev_id.clone(), stgs_save, disp_save),
+                            "正在保存串流设置…",
+                        );
+                    },
+                    "保存设置"
+                }
+            }
+        }
+    }
+}
+
+fn render_host_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let exe_path = s.exe_path.clone();
+    let host = s.local_host.clone();
+    let busy = s.local_host_busy;
+    let err = s.local_host_error.clone();
+    drop(s);
+
+    let exe_enable = exe_path.clone();
+    let exe_disable = exe_path.clone();
+    let exe_approve = exe_path.clone();
+    let exe_open_host = exe_path.clone();
+    let exe_access_dlg = exe_path.clone();
+    let link_text = host.link.as_ref().map(|l| (**l).clone());
+    let qr_svg = link_text.as_deref().and_then(qr_svg_markup);
+
+    rsx! {
+        div { class: "p-modal-body",
+            div { class: "p-banner",
+                span { class: if host.ready { "p-dot online" } else { "p-dot" } }
+                span {
+                    if !host.installed {
+                        "未检测到 PiuLink Host 本机接收组件"
+                    } else if host.ready {
+                        if host.enabled { "PiuLink Host 就绪 · 本机邀请已开启" } else { "PiuLink Host 已就绪 · 尚未开启邀请" }
+                    } else {
+                        "已安装 PiuLink Host（等待服务启动）"
+                    }
+                }
+                small { "Host" }
+            }
+            if let (Some(aid), Some(alabel)) = (host.approval_id, host.approval_label.clone()) {
+                div { class: "p-banner",
+                    Icon { kind: IconKind::Shield, size: 17 }
+                    span {
+                        strong { "远端连接请求：{alabel}" }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-primary",
+                        disabled: busy,
+                        onclick: move |_| {
+                            state.write().local_host_busy = true;
+                            let exe = exe_approve.clone();
+                            let tx = state.read().tx.clone();
+                            std::thread::spawn(move || {
+                                let stop = AtomicBool::new(false);
+                                let result = settings::approve_local_request(&exe, aid, &stop);
+                                let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                    result,
+                                    notice: "已批准该设备连接本机",
+                                });
+                            });
+                        },
+                        "允许连接"
+                    }
+                }
+            }
+            if !err.is_empty() {
+                p { class: "p-form-error", "{err}" }
+            }
+            if let Some(link) = link_text {
+                if let Some(svg) = qr_svg {
+                    div { class: "p-qr-box",
+                        div { dangerous_inner_html: "{svg}" }
+                        small { class: "p-note", "另一台设备使用 PiuLink 扫码或粘贴下方邀请即可连接此电脑" }
+                    }
+                }
+                label { class: "p-form-field", "本机 PiuLink 邀请链接" }
+                input {
+                    class: "p-field",
+                    readonly: true,
+                    value: "{link}",
+                }
+                div { class: "p-inline-actions",
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-secondary",
+                        onclick: move |_| {
+                            if copy_text(&link) {
+                                announce(state, "已复制本机邀请链接");
+                            }
+                        },
+                        Icon { kind: IconKind::Copy, size: 15 }
+                        span { "复制邀请" }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-ghost",
+                        disabled: busy,
+                        onclick: move |_| {
+                            state.write().local_host_busy = true;
+                            let exe = exe_disable.clone();
+                            let tx = state.read().tx.clone();
+                            std::thread::spawn(move || {
+                                let stop = AtomicBool::new(false);
+                                let result = settings::disable_local_invite(&exe, &stop);
+                                let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                    result,
+                                    notice: "已关闭本机邀请",
+                                });
+                            });
+                        },
+                        "停止邀请"
+                    }
+                }
+            } else {
+                p { class: "p-note", "生成本机邀请后，可显示二维码或复制连接码给另一台设备远程控制此电脑。" }
+                button {
+                    r#type: "button",
+                    class: "p-btn p-primary p-wide",
+                    disabled: busy || !host.installed,
+                    onclick: move |_| {
+                        if let Some(host_exe) = host_executable(&exe_enable).filter(|p| p.is_file()) {
+                            if !host.ready {
+                                let _ = std::process::Command::new(&host_exe)
+                                    .current_dir(host_exe.parent().unwrap())
+                                    .arg("--silent")
+                                    .spawn();
+                            }
+                        }
+                        state.write().local_host_busy = true;
+                        let exe = exe_enable.clone();
+                        let tx = state.read().tx.clone();
+                        std::thread::spawn(move || {
+                            let stop = AtomicBool::new(false);
+                            let result = settings::enable_local_invite(&exe, &stop);
+                            let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                result,
+                                notice: "本机邀请已就绪",
+                            });
+                        });
+                    },
+                    Icon { kind: IconKind::QrCode, size: 16 }
+                    span { if busy { "正在准备本机邀请…" } else { "生成本机邀请与二维码" } }
+                }
+            }
+        }
+        div { class: "p-modal-foot",
+            if host.installed {
+                button {
+                    r#type: "button",
+                    class: "p-btn p-secondary",
+                    onclick: move |_| {
+                        if let Some(host_exe) = host_executable(&exe_open_host).filter(|p| p.is_file()) {
+                            let _ = std::process::Command::new(&host_exe)
+                                .current_dir(host_exe.parent().unwrap())
+                                .spawn();
+                            announce(state, "正在打开 PiuLink Host");
+                        } else {
+                            announce(state, "未找到 PiuLink.Host.exe");
+                        }
+                    },
+                    "打开 PiuLink.Host.exe"
+                }
+                button {
+                    r#type: "button",
+                    class: "p-btn p-ghost",
+                    onclick: move |_| {
+                        let hwnd = current_hwnd();
+                        if let Err(err) = unsafe { settings::open_local_access(hwnd, &exe_access_dlg) } {
+                            announce(state, err);
+                        }
+                    },
+                    "已授权设备管理"
+                }
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-ghost",
+                onclick: move |_| { state.write().modal = ModalKind::None; },
+                "关闭"
+            }
+        }
+    }
+}
+
+fn render_remove_confirm_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let target = s.selected_device().map(|d| d.target().to_owned()).unwrap_or_default();
+    let name = s.selected_device().map(|d| d.name.clone()).unwrap_or_default();
+    let busy = s.busy;
+    drop(s);
+
+    rsx! {
+        div { class: "p-modal-body",
+            p { "确认从本机设备列表中移除「{name}」吗？" }
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-ghost",
+                onclick: move |_| { state.write().modal = ModalKind::None; },
+                "取消"
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-danger",
+                disabled: busy || target.is_empty(),
+                onclick: move |_| {
+                    spawn_action(state, Action::Remove(target.clone()), "正在移除设备…");
+                },
+                "确认移除"
+            }
+        }
+    }
+}

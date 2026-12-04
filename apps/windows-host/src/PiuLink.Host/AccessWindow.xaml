@@ -20,9 +20,9 @@
 
     <ScrollViewer VerticalScrollBarVisibility="Auto">
       <StackPanel x:Name="RootCard" Margin="20,20,20,14">
-        <!-- Frosted Graphite Centerpiece Pairing Card -->
+        <!-- Matte Glass Centerpiece Pairing Card -->
         <Border Background="{DynamicResource FrostedCardGradientBrush}"
-                BorderBrush="#24FFFFFF"
+                BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="1"
                 CornerRadius="22"
                 Padding="22,22,22,20">
@@ -30,7 +30,7 @@
             <Border Width="52" Height="52" CornerRadius="16"
                     HorizontalAlignment="Center"
                     Background="{Binding PlateBrush, ElementName=InviteArt}"
-                    BorderBrush="#24FFFFFF" BorderThickness="1">
+                    BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
               <art:HostArtwork x:Name="InviteArt" Symbol="Invitation" Width="28" Height="28" HorizontalAlignment="Center" VerticalAlignment="Center" />
             </Border>
 
@@ -72,7 +72,7 @@
         <!-- Legacy Manual PIN Section (hidden automatically on Rust Host) -->
         <Border x:Name="LegacyPinSection"
                 Background="{DynamicResource PanelBrush}"
-                BorderBrush="#24FFFFFF"
+                BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="1"
                 CornerRadius="18"
                 Padding="18,16"

@@ -71,6 +71,7 @@ import javax.microedition.khronos.opengles.GL10;
 
 public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     private com.limelight.piulink.HomeTabs homeTabs;
+    private com.limelight.piulink.MatteHomeController matteHome;
     public static final String ACTION_SHOW_COMPUTERS = "labs.atipiu.piulink.SHOW_COMPUTERS";
     private int savedHomeTab;
     private int savedSettingsSection = -1;
@@ -85,6 +86,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
     public void reloadHomeSettings() {
         if (homeTabs != null) homeTabs.settings.reload();
+        if (matteHome != null) matteHome.reloadSettings();
     }
 
     public void refreshHomePreferences() {
@@ -99,8 +101,18 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             cancelRouteRequest();
             return;
         }
+        if (matteHome != null) {
+            matteHome.onBackPressed(this::performDefaultBack);
+            return;
+        }
         if (homeTabs != null && homeTabs.back()) return;
         super.onBackPressed();
+    }
+
+    private void performDefaultBack() {
+        if (!isFinishing() && !isDestroyed()) {
+            super.onBackPressed();
+        }
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -128,9 +140,17 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     private boolean pairingInProgress;
     private boolean openingLibrary;
     private static final int REQUEST_DESKTOP_ROUTE = 4803;
+    private static final int REQUEST_MATTE_SCAN_QR = 4804;
+    private static final int REQUEST_MATTE_PICK_FILES = 4805;
+    private static final int REQUEST_MATTE_SEND_FILES = 4806;
     private Thread desktopRouteRequest;
     private ReminderNotifications.Progress routeProgress;
     private String manualDesktopId;
+    private String pendingSendFileUuid;
+    private ComputerDetails pendingAccessPc;
+    private String confirmedAccessPin;
+    private Thread accessAuthThread;
+    private android.os.CancellationSignal accessAuthCancellation;
     private volatile boolean pairingCancelled;
     private boolean freezeUpdates, runningPolling, inForeground, completeOnCreateCalled;
     private final java.util.Map<String, String> warmedDisplayRoutes = new java.util.HashMap<>();
@@ -216,21 +236,29 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             getFragmentManager().executePendingTransactions();
         }
         boolean touchHome = UiHelper.isTouchscreenClient(this);
-        setContentView(UiHelper.isTelevision(this) ? R.layout.activity_pc_tv :
-                touchHome ? R.layout.activity_pc_touch : R.layout.activity_pc_view);
-        tvContinue = findViewById(R.id.tvContinue);
         if (touchHome) {
-            View body = findViewById(R.id.computersPage);
-            int maxWidth = Math.round(940 * getResources().getDisplayMetrics().density);
-            ((View) body.getParent()).addOnLayoutChangeListener((page, left, top, right, bottom, ol, ot, or, ob) -> {
-                int width = Math.min(right - left, maxWidth);
-                ViewGroup.LayoutParams params = body.getLayoutParams();
-                if (width > 0 && width != params.width) {
-                    params.width = width;
-                    body.setLayoutParams(params);
-                }
-            });
+            homeTabs = null;
+            noPcFoundLayout = null;
+            tvContinue = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                setShouldDockBigOverlays(false);
+            }
+            PreferenceManager.setDefaultValues(this, R.xml.preferences, false);
+            pcGridAdapter.updateLayoutWithPreferences(this, PreferenceConfiguration.readPreferences(this));
+            UiHelper.notifyStreamEnded(this);
+            if (matteHome == null) {
+                matteHome = new com.limelight.piulink.MatteHomeController(this, createMatteCallbacks());
+            } else if (matteHome.getWebView().getParent() instanceof ViewGroup) {
+                ((ViewGroup) matteHome.getWebView().getParent()).removeView(matteHome.getWebView());
+            }
+            setContentView(matteHome.getWebView());
+            configureMatteEdgeToEdge();
+            matteHome.attachInsets();
+            syncMatteComputers();
+            return;
         }
+        setContentView(UiHelper.isTelevision(this) ? R.layout.activity_pc_tv : R.layout.activity_pc_view);
+        tvContinue = findViewById(R.id.tvContinue);
 
         UiHelper.notifyNewRootView(this);
 
@@ -329,14 +357,21 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         }
         if (invitationOnly && com.limelight.piulink.InviteVpnChoice.offer(this,
                 () -> openSavedDesktop(pc, true))) return;
+        if (matteHome != null) {
+            matteHome.setConnectingState(true,
+                    getString(invitationOnly ? R.string.invite_finding : R.string.route_checking_saved),
+                    pc.uuid);
+        }
         desktopRouteRequest = new Thread(() -> {
             Thread request = Thread.currentThread();
             long started = android.os.SystemClock.elapsedRealtime();
             ComputerDetails peer = null;
             try {
                 java.util.function.IntConsumer progress = stage -> runOnUiThread(() -> {
-                    if (desktopRouteRequest == request && routeProgress != null)
-                        routeProgress.setMessage(getText(stage));
+                    if (desktopRouteRequest == request) {
+                        if (routeProgress != null) routeProgress.setMessage(getText(stage));
+                        if (matteHome != null) matteHome.setConnectingState(true, getString(stage), pc.uuid);
+                    }
                 });
                 peer = invitationOnly ? manager.resolveSavedInvitation(pc.uuid, progress)
                         : manager.resolveDesktopRoute(pc.uuid, progress);
@@ -359,10 +394,12 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 }
             });
         }, "PiuLink desktop route");
-        routeProgress = ReminderNotifications.connectionProgress(this, R.string.conn_establishing_title,
-                getText(R.string.connection_methods),
-                getString(invitationOnly ? R.string.invite_finding : R.string.route_checking_saved),
-                this::cancelRouteRequest);
+        if (matteHome == null) {
+            routeProgress = ReminderNotifications.connectionProgress(this, R.string.conn_establishing_title,
+                    getText(R.string.connection_methods),
+                    getString(invitationOnly ? R.string.invite_finding : R.string.route_checking_saved),
+                    this::cancelRouteRequest);
+        }
         desktopRouteRequest.start();
     }
 
@@ -375,10 +412,42 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             routeProgress.dismiss();
             routeProgress = null;
         }
+        if (matteHome != null) {
+            matteHome.setConnectingState(false, "", "");
+        }
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == REQUEST_MATTE_SCAN_QR) {
+            if (result == RESULT_OK && data != null) {
+                String scanned = data.getStringExtra("SCAN_RESULT");
+                if (scanned != null && !scanned.trim().isEmpty()) {
+                    startActivityForResult(new Intent(this, AddComputerManually.class)
+                            .putExtra(AddComputerManually.EXTRA_AUTO_ADD_HOST, scanned.trim()), REQUEST_DESKTOP_ROUTE);
+                }
+            }
+            return;
+        }
+        if (request == REQUEST_MATTE_PICK_FILES) {
+            String targetUuid = pendingSendFileUuid;
+            pendingSendFileUuid = null;
+            if (result == RESULT_OK && data != null && targetUuid != null) {
+                android.content.ClipData files = data.getClipData();
+                if (files == null && data.getData() != null) {
+                    files = android.content.ClipData.newRawUri("PiuLink", data.getData());
+                }
+                if (files != null) {
+                    Intent transfer = new Intent(this, com.limelight.piulink.ssh.TransferActivity.class)
+                            .setAction(Intent.ACTION_SEND_MULTIPLE)
+                            .putExtra(com.limelight.piulink.ssh.TransferActivity.EXTRA_LIBRARY_HOST, targetUuid);
+                    transfer.setClipData(files);
+                    transfer.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivityForResult(transfer, REQUEST_MATTE_SEND_FILES);
+                }
+            }
+            return;
+        }
         if (request == REQUEST_DESKTOP_ROUTE && result == RESULT_OK && data != null) {
             manualDesktopId = data.getStringExtra(AddComputerManually.EXTRA_ROUTE_HOST);
             openSelectedDesktop();
@@ -500,21 +569,23 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         pcGridAdapter.setDeviceActions(this::showComputerActions);
 
         initializeViews();
-        android.content.SharedPreferences setup = getSharedPreferences("connection_setup", MODE_PRIVATE);
-        if (!setup.getBoolean("introduced", false)) {
-            new Thread(() -> {
-                com.limelight.computers.ComputerDatabaseManager database =
-                        new com.limelight.computers.ComputerDatabaseManager(getApplicationContext());
-                boolean empty;
-                try { empty = database.getAllComputers().isEmpty(); }
-                finally { database.close(); }
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    setup.edit().putBoolean("introduced", true).apply();
-                    if (empty) startActivity(new Intent(PcView.this,
-                            com.limelight.piulink.SetupActivity.class));
-                });
-            }, "PiuLink first connection guide").start();
+        if (!UiHelper.isTouchscreenClient(this)) {
+            android.content.SharedPreferences setup = getSharedPreferences("connection_setup", MODE_PRIVATE);
+            if (!setup.getBoolean("introduced", false)) {
+                new Thread(() -> {
+                    com.limelight.computers.ComputerDatabaseManager database =
+                            new com.limelight.computers.ComputerDatabaseManager(getApplicationContext());
+                    boolean empty;
+                    try { empty = database.getAllComputers().isEmpty(); }
+                    finally { database.close(); }
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        setup.edit().putBoolean("introduced", true).apply();
+                        if (empty) startActivity(new Intent(PcView.this,
+                                com.limelight.piulink.SetupActivity.class));
+                    });
+                }, "PiuLink first connection guide").start();
+            }
         }
     }
 
@@ -567,6 +638,11 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     public void onDestroy() {
         cancelPinPairing();
         dismissPairingPinDialog();
+        cancelMatteDeviceAccess();
+        if (matteHome != null) {
+            matteHome.destroy();
+            matteHome = null;
+        }
         super.onDestroy();
 
         managerBinder = null;
@@ -580,6 +656,10 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         if (announcements != null) announcements.refresh();
         openingLibrary = false;
         if (homeTabs != null) homeTabs.refresh();
+        if (matteHome != null) {
+            matteHome.reloadSettings();
+            syncMatteComputers();
+        }
 
         // Display a decoder crash notification if we've returned after a crash
         UiHelper.showDecoderCrashDialog(this);
@@ -737,7 +817,11 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 showConnectionAssistant(computer);
                 return;
             }
-            openDeviceAccessPairing(computer);
+            if (matteHome != null && matteHome.isPageLoaded()) {
+                startMatteDeviceAccess(computer);
+            } else {
+                openDeviceAccessPairing(computer);
+            }
             return;
         }
         if (computer.state == ComputerDetails.State.OFFLINE || computer.activeAddress == null) {
@@ -910,7 +994,11 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                         }
 
                         if (openAuthorization) {
-                            openDeviceAccessPairing(computer);
+                            if (matteHome != null && matteHome.isPageLoaded() && computer.activeAddress != null) {
+                                startMatteDeviceAccess(computer);
+                            } else {
+                                openDeviceAccessPairing(computer);
+                            }
                         } else if (toastSuccess) {
                             // Open the app list after a successful pairing attempt
                             doAppList(computer, true, false);
@@ -955,6 +1043,13 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
                 dismissPairingPinDialogOnUiThread();
                 pinConnection = request;
+                if (matteHome != null && matteHome.isPageLoaded()) {
+                    matteHome.showPinPairing(pin,
+                            getString(R.string.pair_pairing_title),
+                            getString(R.string.pair_pairing_msg));
+                    shown.countDown();
+                    return;
+                }
                 pairingPinDialog = new TouchDialog(PcView.this)
                         .setTitle(getResources().getString(R.string.pair_pairing_title))
                         .setMessage(getResources().getString(R.string.pair_pairing_msg) + " " + pin + "\n\n" +
@@ -981,6 +1076,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     private void cancelPinPairing() {
         pairingCancelled = true;
         if (pinConnection != null) pinConnection.cancelPairing();
+        cancelMatteDeviceAccess();
     }
 
     private void dismissPairingPinDialog() {
@@ -989,6 +1085,9 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
     private void dismissPairingPinDialogOnUiThread() {
         pinConnection = null;
+        if (matteHome != null) {
+            matteHome.dismissPairing();
+        }
         if (pairingPinDialog != null) {
             pairingPinDialog.setOnShowListener(null);
             if (pairingPinDialog.isShowing()) {
@@ -1309,7 +1408,8 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         for (int i = 0; i < pcGridAdapter.getCount(); i++) {
             ComputerObject computer = (ComputerObject) pcGridAdapter.getItem(i);
 
-            if (details.equals(computer.details)) {
+            if (details.equals(computer.details) ||
+                    (details.uuid != null && details.uuid.equals(computer.details.uuid))) {
                 // Disable or delete shortcuts referencing this PC
                 shortcutHelper.disableComputerShortcut(details,
                         getResources().getString(R.string.scut_deleted_pc));
@@ -1321,7 +1421,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 }
                 pcGridAdapter.notifyDataSetChanged();
 
-                if (pcGridAdapter.getCount() == 0) {
+                if (pcGridAdapter.getCount() == 0 && noPcFoundLayout != null) {
                     // Show the "Discovery in progress" view
                     noPcFoundLayout.setVisibility(View.VISIBLE);
                 }
@@ -1329,6 +1429,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 break;
             }
         }
+        syncMatteComputers();
     }
     
     private void updateComputer(ComputerDetails details) {
@@ -1365,12 +1466,15 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             pcGridAdapter.addComputer(new ComputerObject(details));
 
             // Remove the "Discovery in progress" view
-            noPcFoundLayout.setVisibility(View.INVISIBLE);
+            if (noPcFoundLayout != null) {
+                noPcFoundLayout.setVisibility(View.INVISIBLE);
+            }
         }
 
         // Notify the view that the data has changed
         pcGridAdapter.notifyDataSetChanged();
         refreshTvContinue();
+        syncMatteComputers();
     }
 
     private void refreshTvContinue() {
@@ -1467,6 +1571,341 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         Intent intent = new Intent(this, com.limelight.piulink.ssh.TerminalHub.class);
         if (address != null) intent.putExtra("host", address.address);
         startActivity(intent);
+    }
+
+    private void configureMatteEdgeToEdge() {
+        android.view.Window window = getWindow();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.getAttributes().layoutInDisplayCutoutMode =
+                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false);
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                | android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        window.setStatusBarColor(android.graphics.Color.TRANSPARENT);
+        window.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
+        }
+        androidx.core.view.WindowInsetsControllerCompat controller =
+                androidx.core.view.WindowCompat.getInsetsController(window, window.getDecorView());
+        if (controller != null) {
+            controller.setAppearanceLightStatusBars(true);
+            controller.setAppearanceLightNavigationBars(true);
+        }
+        View content = findViewById(android.R.id.content);
+        if (content != null) {
+            content.setPadding(0, 0, 0, 0);
+        }
+    }
+
+    private com.limelight.piulink.MatteHomeController.Callbacks createMatteCallbacks() {
+        return new com.limelight.piulink.MatteHomeController.Callbacks() {
+            @Override
+            public ComputerDetails findComputer(String uuid) {
+                return findComputerByUuid(uuid);
+            }
+
+            @Override
+            public ComputerManagerService.ComputerManagerBinder getManagerBinder() {
+                return managerBinder;
+            }
+
+            @Override
+            public void connectDesktop(ComputerDetails pc, boolean invitationOnly) {
+                if (pc.serverCert == null && pc.pairState != PairState.PAIRED) {
+                    if (pc.deviceAccessRequired && pc.state == ComputerDetails.State.ONLINE && pc.activeAddress != null) {
+                        if (matteHome != null && matteHome.isPageLoaded()) {
+                            startMatteDeviceAccess(pc);
+                        } else {
+                            openDeviceAccessPairing(pc);
+                        }
+                    } else {
+                        doPair(pc);
+                    }
+                } else {
+                    openSavedDesktop(pc, invitationOnly);
+                }
+            }
+
+            @Override
+            public void cancelConnect() {
+                cancelRouteRequest();
+            }
+
+            @Override
+            public void scanQr(Intent scanIntent) {
+                startActivityForResult(scanIntent, REQUEST_MATTE_SCAN_QR);
+            }
+
+            @Override
+            public void addManual(String raw) {
+                startActivityForResult(new Intent(PcView.this, AddComputerManually.class)
+                        .putExtra(AddComputerManually.EXTRA_AUTO_ADD_HOST, raw), REQUEST_DESKTOP_ROUTE);
+            }
+
+            @Override
+            public void refreshDiscovery() {
+                startComputerUpdates();
+                syncMatteComputers();
+            }
+
+            @Override
+            public void openHistory() {
+                openRoutePicker(null);
+            }
+
+            @Override
+            public void openDeviceRoutes(ComputerDetails pc) {
+                openRoutePicker(pc);
+            }
+
+            @Override
+            public void wakeComputer(ComputerDetails pc) {
+                doWakeOnLan(pc);
+            }
+
+            @Override
+            public void openSsh(ComputerDetails pc) {
+                openTerminal(pc);
+            }
+
+            @Override
+            public void sendFile(ComputerDetails pc) {
+                pendingSendFileUuid = pc.uuid;
+                Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("*/*")
+                        .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                try {
+                    startActivityForResult(picker, REQUEST_MATTE_PICK_FILES);
+                } catch (android.content.ActivityNotFoundException error) {
+                    pendingSendFileUuid = null;
+                    Toast.makeText(PcView.this, R.string.transfer_picker_unavailable, Toast.LENGTH_LONG).show();
+                }
+            }
+
+            @Override
+            public void openAssistant(ComputerDetails pc) {
+                showConnectionAssistant(pc);
+            }
+
+            @Override
+            public void quitRunningApp(ComputerDetails pc) {
+                if (managerBinder == null) {
+                    Toast.makeText(PcView.this, R.string.error_manager_not_running, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                ServerHelper.doQuit(PcView.this, pc, new NvApp("app", pc.runningGameId, false), managerBinder,
+                        () -> runOnUiThread(() -> {
+                            if (managerBinder != null) {
+                                managerBinder.invalidateStateForComputer(pc.uuid);
+                            }
+                        }));
+            }
+
+            @Override
+            public void removeComputer(ComputerDetails pc) {
+                if (managerBinder == null) {
+                    Toast.makeText(PcView.this, R.string.error_manager_not_running, Toast.LENGTH_LONG).show();
+                    return;
+                }
+                PcView.this.removeComputer(pc);
+            }
+
+            @Override
+            public void openAppList(ComputerDetails pc, boolean showHidden) {
+                doAppList(pc, false, showHidden);
+            }
+
+            @Override
+            public void cancelPairing() {
+                cancelPinPairing();
+            }
+
+            @Override
+            public void submitAccessPassword(String password) {
+                if (pendingAccessPc != null) {
+                    attemptMatteDeviceAccess(pendingAccessPc, password, false);
+                }
+            }
+
+            @Override
+            public void requestOwnerApproval() {
+                if (pendingAccessPc != null) {
+                    attemptMatteDeviceAccess(pendingAccessPc, null, true);
+                }
+            }
+
+            @Override
+            public void onComputersSynced() {
+                if (pcGridAdapter != null) pcGridAdapter.notifyDataSetChanged();
+                syncMatteComputers();
+            }
+        };
+    }
+
+    private ComputerDetails findComputerByUuid(String uuid) {
+        if (uuid == null || uuid.isEmpty()) return null;
+        if (pcGridAdapter != null) {
+            for (int i = 0; i < pcGridAdapter.getCount(); i++) {
+                ComputerDetails details = ((ComputerObject) pcGridAdapter.getItem(i)).details;
+                if (uuid.equals(details.uuid)) return details;
+            }
+        }
+        return managerBinder != null ? managerBinder.getComputer(uuid) : null;
+    }
+
+    private void syncMatteComputers() {
+        if (matteHome == null || pcGridAdapter == null) return;
+        java.util.ArrayList<ComputerDetails> list = new java.util.ArrayList<>(pcGridAdapter.getCount());
+        for (int i = 0; i < pcGridAdapter.getCount(); i++) {
+            list.add(((ComputerObject) pcGridAdapter.getItem(i)).details);
+        }
+        matteHome.syncComputers(list);
+    }
+
+    private void startMatteDeviceAccess(ComputerDetails pc) {
+        pendingAccessPc = pc;
+        confirmedAccessPin = com.limelight.piulink.access.DeviceAccessFlow.pinnedKey(this, pc.uuid);
+        attemptMatteDeviceAccess(pc, null, false);
+    }
+
+    private void attemptMatteDeviceAccess(ComputerDetails pc, String password, boolean askOwner) {
+        if (managerBinder == null) {
+            Toast.makeText(this, R.string.error_manager_not_running, Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (pc.activeAddress == null) {
+            showConnectionAssistant(pc);
+            return;
+        }
+        cancelMatteDeviceAccess();
+        pendingAccessPc = pc;
+        final ComputerManagerService.ComputerManagerBinder binder = managerBinder;
+        final String pin = confirmedAccessPin;
+        final android.os.CancellationSignal cancellation = new android.os.CancellationSignal();
+        accessAuthCancellation = cancellation;
+        if (matteHome != null) {
+            matteHome.setConnectingState(true, getString(R.string.pairing), pc.uuid);
+        }
+        Thread thread = new Thread(() -> {
+            Thread current = Thread.currentThread();
+            try {
+                String connectedId = binder.addDirect(pc.activeAddress, pc.uuid, pin, password, askOwner, cancellation);
+                runOnUiThread(() -> {
+                    if (accessAuthThread != current || isFinishing() || isDestroyed()) return;
+                    accessAuthThread = null;
+                    accessAuthCancellation = null;
+                    if (matteHome != null) {
+                        matteHome.setConnectingState(false, "", "");
+                        matteHome.dismissPairing();
+                    }
+                    pendingAccessPc = null;
+                    confirmedAccessPin = null;
+                    if (connectedId != null) {
+                        ComputerDetails peer = managerBinder != null ? managerBinder.getComputer(connectedId) : pc;
+                        if (peer != null && peer.serverCert != null) {
+                            doAppList(peer, true, false, true);
+                        } else {
+                            startComputerUpdates();
+                        }
+                    } else {
+                        if (matteHome != null) matteHome.showToast(getString(R.string.addpc_fail));
+                        startComputerUpdates();
+                    }
+                });
+            } catch (com.limelight.piulink.access.DeviceAccessFlow.ConfirmHost first) {
+                runOnUiThread(() -> {
+                    if (accessAuthThread != current || isFinishing() || isDestroyed()) return;
+                    accessAuthThread = null;
+                    accessAuthCancellation = null;
+                    if (matteHome != null) matteHome.setConnectingState(false, "", "");
+                    new TouchDialog(PcView.this)
+                            .setTitle(R.string.device_host_identity)
+                            .setMessage(getString(R.string.device_verify_host,
+                                    first.fingerprint.substring(0, Math.min(16, first.fingerprint.length()))))
+                            .setNegativeButton(android.R.string.cancel, (d, w) -> {
+                                pendingAccessPc = null;
+                                if (matteHome != null) matteHome.dismissPairing();
+                            })
+                            .setPositiveButton(R.string.device_match, (d, w) -> {
+                                confirmedAccessPin = first.fingerprint;
+                                attemptMatteDeviceAccess(pc, password, askOwner);
+                            })
+                            .show();
+                });
+            } catch (com.limelight.piulink.access.DeviceAccessFlow.AuthRequired auth) {
+                runOnUiThread(() -> {
+                    if (accessAuthThread != current || isFinishing() || isDestroyed()) return;
+                    accessAuthThread = null;
+                    accessAuthCancellation = null;
+                    if (matteHome != null) matteHome.setConnectingState(false, "", "");
+                    int prompt = com.limelight.piulink.access.DeviceAccessFlow.passwordPrompt(auth.status);
+                    if (prompt != 0 && matteHome != null && matteHome.isPageLoaded()) {
+                        String err = "PasswordRequired".equals(auth.status) ? "" : getString(prompt);
+                        matteHome.showAccessPrompt(
+                                getString(R.string.device_host_identity),
+                                getString(R.string.device_access_password),
+                                err,
+                                pc.uuid,
+                                false);
+                    } else {
+                        pendingAccessPc = null;
+                        if (matteHome != null) {
+                            matteHome.dismissPairing();
+                            matteHome.showToast(getString(matteAccessMessage(auth.status)));
+                        }
+                    }
+                });
+            } catch (InterruptedException ignored) {
+            } catch (IOException | RuntimeException error) {
+                runOnUiThread(() -> {
+                    if (accessAuthThread != current || isFinishing() || isDestroyed()) return;
+                    accessAuthThread = null;
+                    accessAuthCancellation = null;
+                    if (matteHome != null) matteHome.setConnectingState(false, "", "");
+                    if (!cancellation.isCanceled()) {
+                        pendingAccessPc = null;
+                        if (matteHome != null) {
+                            matteHome.dismissPairing();
+                            matteHome.showToast(getString(R.string.direct_host_unavailable));
+                        }
+                        startComputerUpdates();
+                    }
+                });
+            }
+        }, "PiuLink Matte access");
+        accessAuthThread = thread;
+        thread.start();
+    }
+
+    private void cancelMatteDeviceAccess() {
+        if (accessAuthThread != null) {
+            accessAuthThread.interrupt();
+            accessAuthThread = null;
+        }
+        if (accessAuthCancellation != null) {
+            accessAuthCancellation.cancel();
+            accessAuthCancellation = null;
+        }
+        if (matteHome != null) {
+            matteHome.setConnectingState(false, "", "");
+        }
+    }
+
+    private static int matteAccessMessage(String status) {
+        int prompt = com.limelight.piulink.access.DeviceAccessFlow.passwordPrompt(status);
+        if (prompt != 0) return prompt;
+        switch (status) {
+            case "InviteRequired": return R.string.device_access_invite_first;
+            case "RateLimited": return R.string.device_access_rate_limited;
+            case "Declined": return R.string.device_owner_declined;
+            case "RouteDisabled": return R.string.invite_public_entry_closed;
+            default: return R.string.device_access_unavailable;
+        }
     }
 
     public static class ComputerObject {
