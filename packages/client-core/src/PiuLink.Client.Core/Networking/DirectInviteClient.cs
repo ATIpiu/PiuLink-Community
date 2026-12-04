@@ -94,6 +94,8 @@ internal static class DirectInviteClient
 
     public static async Task<string> ConnectAsync(HostInvite invite, CancellationToken token, IProgress<InviteConnectionStage>? progress = null)
     {
+        if (invite.IsDirectOnly)
+            throw new IOException("此邀请仅支持局域网或虚拟组网直连。");
         await Gate.WaitAsync(token).ConfigureAwait(false);
         try
         {

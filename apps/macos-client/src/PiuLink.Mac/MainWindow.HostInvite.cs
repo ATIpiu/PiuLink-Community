@@ -154,7 +154,6 @@ public sealed partial class MainWindow
             if (copyable?.Id != active?.Id) copyable = null;
             int httpPort = host.HttpPort;
             bool standardPort = httpPort == MacHostPortConfig.DefaultHttpPort;
-            bool directPort = standardPort || httpPort == MacHostPortConfig.LegacyHttpPort;
             bool canRegister = authorized && hasAccessPassword() && standardPort;
             if (registration is { } current && (current.Id != active?.Id || !canRegister))
             {
@@ -165,14 +164,14 @@ public sealed partial class MainWindow
             bool externalSelected = external.IsChecked == true;
             external.IsEnabled = available && canRegister;
             addressField.IsVisible = !externalSelected;
-            address.IsEnabled = available && authorized && directPort && !externalSelected && snapshot?.Addresses.Length > 0;
+            address.IsEnabled = available && authorized && !externalSelected && snapshot?.Addresses.Length > 0;
             refresh.IsEnabled = available;
             create.IsEnabled = externalSelected ? available && canRegister && snapshot is not null
                 : address.IsEnabled && address.SelectedItem is string;
             create.Content = externalSelected ? "开启外部邀请" : active is null ? "创建直连邀请" : "生成新邀请";
             copy.IsEnabled = available && authorized && copyable is not null && (active?.IsExternal != true || externalReady);
-            copyQuick.IsEnabled = scanQuick.IsEnabled = qrPlaceholder.IsEnabled = available && directPort;
-            qrHint.Text = !running ? "启动主机后可扫码" : !directPort ? "自定义端口请使用连接地址"
+            copyQuick.IsEnabled = scanQuick.IsEnabled = qrPlaceholder.IsEnabled = available;
+            qrHint.Text = !running ? "启动主机后可扫码"
                 : !authorized ? "需要启用设备授权" : "点击显示二维码";
             ShowQr(VisibleHostInviteQr(available && authorized && canShowQr(), active, copyable, externalReady,
                 DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
@@ -180,12 +179,11 @@ public sealed partial class MainWindow
             closeQuick.IsEnabled = revoke.IsEnabled;
             closeQuick.IsVisible = active is not null;
             status.Text = !running ? "启动主机后可创建邀请。"
-                : !directPort ? "自定义端口请在客户端手动添加本机连接地址。"
                 : !authorized ? "请先启用设备授权，再创建邀请。"
                 : snapshot is null ? "请刷新以获取可用地址和邀请状态。"
                 : active is { } invitation
                     ? $"{(invitation.IsExternal ? externalReady ? "外部 P2P 已就绪" : "外部 P2P 尚未就绪"
-                        : $"邀请地址 {invitation.Addresses[0]}")} · {DateTimeOffset.FromUnixTimeSeconds(invitation.ExpiresAtUnixSeconds).ToLocalTime():HH:mm:ss} 到期"
+                        : $"邀请地址 {MacHostPortConfig.FormatEndpoint(invitation.Addresses[0], httpPort)}")} · {DateTimeOffset.FromUnixTimeSeconds(invitation.ExpiresAtUnixSeconds).ToLocalTime():HH:mm:ss} 到期"
                     : snapshot.Addresses.Length == 0 ? "未找到可用于邀请的局域网或虚拟组网 IPv4 地址。"
                     : "当前没有有效的邀请。";
             status.IsVisible = running;

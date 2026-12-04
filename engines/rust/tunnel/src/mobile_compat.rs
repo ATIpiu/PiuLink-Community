@@ -41,6 +41,8 @@ pub struct AccessInvite {
     pub host_key: String,
     pub secret: String,
     pub hints: String,
+    #[serde(default)]
+    pub lan_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +110,30 @@ pub fn certificate_pin(der: &[u8]) -> Result<String, String> {
     Ok(hex_upper(&Sha256::digest(cert.public_key().raw)))
 }
 
+fn parse_local_hint(hint: &str) -> Option<bool> {
+    if hint.contains('%') {
+        return None;
+    }
+    let (ip, explicit_port) = match hint.parse::<IpAddr>() {
+        Ok(ip) => (ip, false),
+        Err(_) => {
+            let address: SocketAddr = hint.parse().ok()?;
+            if !(1024..=65514).contains(&address.port()) {
+                return None;
+            }
+            (address.ip(), true)
+        }
+    };
+    let local = match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private() || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none() && v6.is_unique_local(),
+    };
+    local.then_some(explicit_port)
+}
+
 pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
     let (prefix, fragment) = link
         .split_once("join#")
@@ -131,31 +157,19 @@ pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
             host_key: String::new(),
             secret: String::new(),
             hints: String::new(),
+            lan_only: false,
         });
     }
     if !valid_pin(parts[2]) || !valid_pin(parts[3]) || parts[4].len() > 192 {
         return Err("invalid device invitation".into());
     }
+    let mut lan_only = false;
     if !parts[4].is_empty() {
-        let hints: Vec<&str> = parts[4].split('~').collect();
-        if hints.len() > 4 {
-            return Err("invalid device invitation".into());
-        }
-        for h in hints {
-            if h.contains('%') {
-                return Err("invalid local address hint".into());
+        for (index, hint) in parts[4].split('~').enumerate() {
+            if index >= 4 {
+                return Err("invalid device invitation".into());
             }
-            let ip: IpAddr = h.parse().map_err(|_| "invalid local address hint".to_string())?;
-            let ok = match ip {
-                IpAddr::V4(v4) => {
-                    let o = v4.octets();
-                    v4.is_private() || (o[0] == 100 && (64..=127).contains(&o[1]))
-                }
-                IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none() && v6.is_unique_local(),
-            };
-            if !ok {
-                return Err("invalid local address hint".into());
-            }
+            lan_only |= parse_local_hint(hint).ok_or("invalid local address hint")?;
         }
     }
     Ok(AccessInvite {
@@ -163,6 +177,7 @@ pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
         host_key: parts[2].to_owned(),
         secret: parts[3].to_owned(),
         hints: parts[4].to_owned(),
+        lan_only,
     })
 }
 
@@ -1375,6 +1390,9 @@ pub fn start_invite(
         .ok_or_else(|| "invalid PiuLink invitation".to_string())?;
     let base = service_base(prefix, false).map_err(|_| "invalid PiuLink invitation".to_string())?;
     let details = parse_access_invite(link).map_err(|_| "invalid PiuLink invitation".to_string())?;
+    if details.lan_only {
+        return Err("This invitation is for a direct local connection only".into());
+    }
     let room = fragment
         .split('.')
         .next()
@@ -1970,6 +1988,7 @@ mod tests {
         let parsed = parse_access_invite(&short).unwrap();
         assert_eq!(parsed.host_id, id);
         assert!(parsed.host_key.is_empty());
+        assert!(!parsed.lan_only);
 
         let key = "B".repeat(64);
         let secret = "C".repeat(64);
@@ -1978,5 +1997,40 @@ mod tests {
         assert_eq!(parsed2.host_key, key);
         assert_eq!(parsed2.secret, secret);
         assert_eq!(parsed2.hints, "192.168.1.8~100.70.102.126");
+        assert!(!parsed2.lan_only);
+    }
+
+    #[test]
+    fn extended_invite_addresses_keep_exact_ports_and_require_lan() {
+        let room = "a".repeat(64);
+        let key = "B".repeat(64);
+        let secret = "C".repeat(64);
+        let prefix = format!("https://atipiu.org:8443/piulink/join#{room}.12345678-1234-1234-1234-123456789abc.{key}.{secret}.");
+        let hints = "192.168.1.8:45691~[fd00::8]:65514~100.70.102.126:1024~fd00::14";
+        let invite = format!("{prefix}{hints}");
+        let parsed = parse_access_invite(&invite).unwrap();
+        assert_eq!(parsed.hints, hints);
+        assert!(parsed.lan_only);
+        assert_eq!(
+            start_invite(&invite, b"", b"", b"").err().as_deref(),
+            Some("This invitation is for a direct local connection only")
+        );
+
+        for hint in [
+            "127.0.0.1:45691",
+            "8.8.8.8:45691",
+            "192.168.1.8:1023",
+            "192.168.1.8:65515",
+            "192.168.1.8:+45691",
+            "192.168.1.8:45691/other",
+            "192.168.1.8:45691~",
+            "[fc00::8%0]:45691",
+            "[2001:db8::8]:45691",
+            "[::ffff:192.168.1.8]:45691",
+            "[fd00::8]",
+            "192.168.1.8~192.168.1.9~192.168.1.10~[fd00::8]:45691~192.168.1.12",
+        ] {
+            assert!(parse_access_invite(&format!("{prefix}{hint}")).is_err(), "{hint}");
+        }
     }
 }

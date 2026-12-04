@@ -93,6 +93,7 @@ def main():
         apply_patch("titanium-home", "--unidiff-zero")
         apply_patch("device-remarks", "--unidiff-zero")
         apply_patch("dedicated-host-port", "--unidiff-zero")
+        apply_patch("lan-only-invitations", "--unidiff-zero")
         for name in ("PLAndroidTheme.h", "PLAndroidHome.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m",

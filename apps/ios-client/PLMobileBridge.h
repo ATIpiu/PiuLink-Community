@@ -16,6 +16,7 @@
 @property (nonatomic, copy) NSString *hostKey;
 @property (nonatomic, copy) NSString *secret;
 @property (nonatomic, copy) NSString *hints;
+@property (nonatomic) BOOL lanOnly;
 @end
 
 @interface MobileAccessGrant : NSObject

@@ -242,6 +242,7 @@ MobileAccessInvite *MobileParseAccessInvite(NSString *link, NSError **error) {
     invite.hostKey = result[@"hostKey"];
     invite.secret = result[@"secret"];
     invite.hints = result[@"hints"];
+    invite.lanOnly = [result[@"lanOnly"] boolValue];
     return invite;
 }
 

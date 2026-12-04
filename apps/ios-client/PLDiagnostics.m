@@ -70,9 +70,36 @@ void PLStartDiagnostics(void) {
     appendEvents(@[@{@"time":@(nowSeconds()), @"code":@"app.start"}]);
 }
 
+static NSString *diagnosticEnvironment(void) {
+    NSProcessInfo *info = NSProcessInfo.processInfo;
+    NSOperatingSystemVersion version = info.operatingSystemVersion;
+#if defined(__arm64__)
+    NSString *architecture = @"arm64";
+#elif defined(__x86_64__)
+    NSString *architecture = @"x86_64";
+#else
+    NSString *architecture = @"unknown";
+#endif
+    return [NSString stringWithFormat:@"[env: iOS %ld.%ld.%ld %@ | %luC]",
+        (long)version.majorVersion, (long)version.minorVersion, (long)version.patchVersion,
+        architecture, (unsigned long)info.activeProcessorCount];
+}
+
+static NSString *descriptionWithEnvironment(NSString *description) {
+    NSString *environment = diagnosticEnvironment();
+    if (description.length == 0) return environment;
+    NSUInteger limit = 500 - environment.length - 1;
+    if (description.length > limit) {
+        NSRange last = [description rangeOfComposedCharacterSequenceAtIndex:limit - 1];
+        NSUInteger end = NSMaxRange(last) <= limit ? limit : last.location;
+        description = [description substringToIndex:end];
+    }
+    return description.length == 0 ? environment : [NSString stringWithFormat:@"%@\n%@", description, environment];
+}
+
 static void showUploadForm(UIViewController *owner, NSString *draft) {
     UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"上传诊断日志？"
-        message:@"用了什么设备和功能？当时做了什么？遇到了什么？\n例如：iPad 打开 P2P 邀请，切换网络后提示连接超时。\n描述随日志摘要发送，请勿填写密码、配对码或私人邀请链接。"
+        message:@"用了什么设备和功能？当时做了什么？遇到了什么？\n例如：iPad 打开 P2P 邀请，切换网络后提示连接超时。\n描述与系统版本、架构和 CPU 核心数随日志摘要发送，请勿填写密码、配对码或私人邀请链接。"
         preferredStyle:UIAlertControllerStyleAlert];
     [confirm addTextFieldWithConfigurationHandler:^(UITextField *field) {
         field.placeholder = @"问题描述（可选，最多 500 字）";
@@ -87,7 +114,7 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
         NSArray *events = [NSUserDefaults.standardUserDefaults arrayForKey:EventsKey] ?: @[];
         NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
         NSMutableDictionary *payload = [@{@"schema":@1, @"platform":@"ios", @"version":version, @"events":events} mutableCopy];
-        if (description.length != 0) payload[@"description"] = description;
+        payload[@"description"] = descriptionWithEnvironment(description);
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
             [NSURL URLWithString:@"https://atipiu.org:8443/piulink/v1/diagnostics"]];
         req.HTTPMethod = @"POST";

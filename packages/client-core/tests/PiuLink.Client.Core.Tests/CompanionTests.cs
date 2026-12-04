@@ -921,6 +921,65 @@ internal static class CompanionTests
         catch (OperationCanceledException) { }
     }
 
+    public static async Task VerifyExactInviteEndpoints()
+    {
+        var identity = Guid.NewGuid();
+        var invite = new PiuLink.Rendezvous.HostInvite(new string('0', 64), identity,
+            HostKey: new string('A', 64), AccessSecret: new string('B', 64), LocalHints: "192.168.1.8:49189");
+        var attempts = new List<Uri>();
+        using var direct = new HttpClient(new Handler(request =>
+        {
+            attempts.Add(request.RequestUri!);
+            var uri = request.RequestUri!;
+            var id = uri.Port is 47989 or 48989 or 51200 ? identity : Guid.Empty;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
+                $"<root status_code=\"200\"><uniqueid>{id:D}</uniqueid></root>") });
+        }));
+        using var directory = new HttpClient(new Handler(_ => throw new Exception("LAN invitation contacted the directory.")));
+        Task<string> Punch(CancellationToken _) => throw new Exception("LAN invitation attempted P2P.");
+        try
+        {
+            await invite.ResolveWithClientsAsync("192.168.1.9:48989", default, direct, directory, Punch);
+            throw new Exception("The resolver accepted a different host identity on the advertised port.");
+        }
+        catch (IOException)
+        {
+            Check(attempts.Count == 1 && attempts[0].AbsoluteUri == "http://192.168.1.8:49189/serverinfo",
+                "an explicit invitation must contact only its advertised endpoint even after an identity failure");
+        }
+        attempts.Clear();
+        var mixed = invite with { LocalHints = "192.168.1.8:49189~[fd00::2]:51200" };
+        var exact = await mixed.ResolveWithClientsAsync("192.168.1.9:48989", default, direct, directory, Punch);
+        Check(exact == "[fd00::2]:51200" && attempts.Count == 2 && attempts.All(uri => uri.Port is 49189 or 51200),
+            "the resolver must retain the matching explicitly declared IPv6 route");
+
+        attempts.Clear();
+        mixed = invite with { LocalHints = "192.168.1.8:49189~192.168.2.7" };
+        var standard = await mixed.ResolveWithClientsAsync(null, default, direct, directory, Punch);
+        Check(standard == "192.168.2.7:48989" && attempts.Count == 2,
+            "a legacy bare hint in a mixed invitation must retain standard port probing");
+
+        try
+        {
+            await DirectInviteClient.ConnectAsync(invite, default);
+            throw new Exception("A LAN-only invitation reached the P2P route.");
+        }
+        catch (IOException error) when (error.Message.Contains("直连", StringComparison.Ordinal)) { }
+
+        var stages = new List<InviteConnectionStage>();
+        try
+        {
+            await HostEndpoint.ResolveAsync(invite.Link, "127.0.0.1:48989", new CancellationToken(true),
+                useP2p: true, progress: new RecordProgress<InviteConnectionStage>(stages));
+            throw new Exception("Invitation resolution ignored cancellation.");
+        }
+        catch (OperationCanceledException)
+        {
+            Check(stages.SequenceEqual(new[] { InviteConnectionStage.PublishedAddresses }),
+                "the regular entry point must skip tunnel reuse and P2P, even when explicitly requested");
+        }
+    }
+
     public static async Task VerifyBugfixContracts()
     {
         GameStreamHttpClient.EnsureXmlStatusOk("<root status_code=\"200\"/>");
@@ -1329,6 +1388,11 @@ internal static class CompanionTests
             catch (IOException) { return; }
             throw new Exception("Client accepted " + operation);
         }
+    }
+
+    private sealed class RecordProgress<T>(List<T> values) : IProgress<T>
+    {
+        public void Report(T value) => values.Add(value);
     }
 
     private sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler {

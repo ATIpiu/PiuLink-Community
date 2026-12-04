@@ -32,7 +32,7 @@ internal sealed record MacHostAccessSettings(bool Enabled, bool HasPassword, str
     MacHostTrustedDevice[]? TrustedDevices = null);
 internal sealed record MacHostAccessApproval(Guid Id, string Name, string Address, string? Fingerprint, bool CanTrust);
 internal sealed record MacHostInvitation(Guid Id, Guid HostId, string HostFingerprint, string[] Addresses,
-    long ExpiresAtUnixSeconds, string? Secret, string? Mode)
+    long ExpiresAtUnixSeconds, string? Secret, string? Mode, int? HttpPort = null)
 {
     internal bool IsExternal => Mode == "p2p";
     internal bool IsActive => ExpiresAtUnixSeconds > DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -46,7 +46,10 @@ internal sealed record MacHostInvitation(Guid Id, Guid HostId, string HostFinger
             throw new IOException("邀请已过期或所选地址已不可用。");
         var room = owner is null ? Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant()
             : HostInvite.FromOwner(owner, HostId).Room;
-        var invite = new HostInvite(room, HostId, HostKey: HostFingerprint, AccessSecret: secret, LocalHints: address ?? "");
+        string hint = address ?? string.Empty;
+        if (!IsExternal && HttpPort is int port and not (MacHostPortConfig.DefaultHttpPort or MacHostPortConfig.LegacyHttpPort))
+            hint = MacHostPortConfig.FormatEndpoint(hint, port);
+        var invite = new HostInvite(room, HostId, HostKey: HostFingerprint, AccessSecret: secret, LocalHints: hint);
         return HostInvite.Parse(invite.Link) ?? throw new IOException("主机无法生成有效的邀请链接。");
     }
 }
@@ -951,12 +954,15 @@ internal sealed class MacHostRuntime : IDisposable
             throw new IOException("主机没有及时返回邀请状态。", error);
         }
         if (!reply.Ok) throw new IOException(reply.Error ?? "主机未接受邀请操作。");
+        int port = HttpPort;
         if (reply.Addresses is not { } addresses || addresses.Any(value => !IsDirectInviteAddress(value)) ||
             (reply.Invitation is { } invite &&
             (invite.Id == Guid.Empty || invite.HostId == Guid.Empty || !IsFingerprint(invite.HostFingerprint) ||
              invite.HostFingerprint != invite.HostFingerprint.ToUpperInvariant() ||
              invite.ExpiresAtUnixSeconds is <= 0 or > 253402300799 ||
              invite.Mode is not (null or "direct" or "p2p") ||
+             (invite.HttpPort is { } advertised ? advertised != port :
+                 port is not (MacHostPortConfig.DefaultHttpPort or MacHostPortConfig.LegacyHttpPort)) ||
              (invite.IsExternal ? invite.Addresses is not { Length: 0 }
                  : invite.Addresses is not { Length: 1 } || !IsDirectInviteAddress(invite.Addresses[0])) ||
              (includeSecret ? !IsFingerprint(invite.Secret) || invite.Secret != invite.Secret?.ToUpperInvariant() : invite.Secret is not null))))

@@ -31,7 +31,7 @@ public sealed record HostEndpoint(string Host, int Port)
         httpPort is > 5 and <= ushort.MaxValue ? httpPort - 5 : null;
 
     public static Task DisconnectInviteAsync(string? link) =>
-        link != null && PiuLink.Rendezvous.HostInvite.Parse(link) is { } invite
+        link != null && PiuLink.Rendezvous.HostInvite.Parse(link) is { IsDirectOnly: false } invite
             ? DirectInviteClient.DisconnectAsync(invite) : Task.CompletedTask;
 
     public static async Task<HostEndpoint> ResolveAsync(string input, string? cached = null, CancellationToken token = default, bool useP2p = false,
@@ -48,6 +48,12 @@ public sealed record HostEndpoint(string Host, int Port)
             return available.Any(host => host.Address == legacy.MoonlightTarget) &&
                 !available.Any(host => host.Address == endpoint.MoonlightTarget) ? legacy : endpoint;
         }
+        if (invite.IsDirectOnly)
+        {
+            progress?.Report(InviteConnectionStage.PublishedAddresses);
+            return Parse(await invite.ResolveAsync(null, token).ConfigureAwait(false));
+        }
+
         progress?.Report(InviteConnectionStage.ExistingTunnel);
         var active = await DirectInviteClient.ActiveAddressAsync(invite, token).ConfigureAwait(false);
         if (active != null) return Parse(active);

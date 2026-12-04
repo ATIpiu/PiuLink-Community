@@ -90,6 +90,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Parses bracketed IPv6", ParseIpv6),
     ("Rejects URL input", RejectUrl),
     ("Host invitation matches the directory protocol and supports explicit HTTPS services", TestHostInvitation),
+    ("Explicit LAN invitation ports never use alternate ports, cached routes or P2P", CompanionTests.VerifyExactInviteEndpoints),
     ("Presentation links open only the HTTPS presentation route", TestPresentationInvitation),
     ("Recognizes Tailscale IPv4", RecognizeTailscaleIpv4),
     ("Recognizes Tailscale IPv6", RecognizeTailscaleIpv6),
@@ -447,6 +448,19 @@ static async Task TestHostInvitation()
     True(PiuLink.Rendezvous.HostInvite.Parse(access.Link) == access);
     Equal("192.168.1.8~100.70.102.126~fd7a:115c:a1e0::123", access.LocalHints);
     True(!string.Equals(access.AccessSecret, access.Room, StringComparison.OrdinalIgnoreCase));
+    True(!access.IsDirectOnly);
+    var explicitInvite = access with { LocalHints = "192.168.1.8:1024~[fd7a:115c:a1e0::123]:65514~100.70.102.126" };
+    var parsed = PiuLink.Rendezvous.HostInvite.Parse(explicitInvite.Link);
+    True(explicitInvite == parsed && parsed.IsDirectOnly);
+    foreach (var invalid in new[]
+    {
+        "192.168.1.8:1023", "192.168.1.8:65515", "192.168.1.8:", "192.168.1.8:+49189",
+        "192.168.000.8:49189", "192.168.1.8:%34", "[192.168.1.8]:49189",
+        "fd00::1:65514", "[fd00::1%0]:49189", "fd00::1%7", "[::ffff:192.168.1.8]:49189",
+        "[2001:db8::1]:49189", "127.0.0.1:49189", "203.0.113.4:49189",
+        "192.168.1.8:49189~", string.Join('~', Enumerable.Repeat("192.168.1.8:49189", 5))
+    })
+        Throws<FormatException>(() => PiuLink.Rendezvous.HostInvite.Parse((access with { LocalHints = invalid }).Link));
     Throws<FormatException>(() => PiuLink.Rendezvous.HostInvite.Parse(access.Link.Replace("192.168.1.8", "127.0.0.1")));
     Throws<FormatException>(() => PiuLink.Rendezvous.HostInvite.Parse(access.Link.Replace("192.168.1.8", "example.test")));
     Throws<FormatException>(() => PiuLink.Rendezvous.HostInvite.Parse(invitation.Link[..^1]));

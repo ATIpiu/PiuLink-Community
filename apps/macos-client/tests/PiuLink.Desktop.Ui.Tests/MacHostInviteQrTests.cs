@@ -31,6 +31,22 @@ internal static class MacHostInviteQrTests
             MainWindow.VisibleHostInviteQr(true, active, created, true, active.ExpiresAtUnixSeconds) is not null)
             throw new InvalidOperationException("Only a current, locally created, usable invitation can show its QR code.");
 
+        var generated = active with
+        {
+            ExpiresAtUnixSeconds = DateTimeOffset.UtcNow.AddMinutes(2).ToUnixTimeSeconds(),
+            Secret = link.AccessSecret,
+        };
+        foreach (int port in new[] { 48989, 47989, 45691 })
+        {
+            var issued = (generated with { HttpPort = port }).CreateLink(active.Addresses[0]);
+            string hint = port == 45691 ? "192.168.1.8:45691" : "192.168.1.8";
+            if (HostInvite.Parse(issued.Link) is not { } parsed || parsed.LocalHints != hint ||
+                parsed.HostId != active.HostId || parsed.HostKey != link.HostKey || parsed.AccessSecret != link.AccessSecret ||
+                parsed.IsDirectOnly != (port == 45691))
+                throw new InvalidOperationException("A direct QR must preserve the issued endpoint and protected Host identity.");
+        }
+        Console.WriteLine("PASS Host QR links preserve the issued custom endpoint and existing standard-port format");
+
         byte[] png = MainWindow.EncodeHostInviteQr(link);
         if (!png.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }) ||
             !png.AsSpan(16, 4).SequenceEqual(png.AsSpan(20, 4)) ||

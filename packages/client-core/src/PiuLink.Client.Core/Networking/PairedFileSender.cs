@@ -58,7 +58,7 @@ public sealed class PairedFileSender : IDisposable
 
     public static Task<InviteRoute> GetInviteRouteAsync(HostEndpoint endpoint, string inviteLink, CancellationToken token)
     {
-        if (HostInvite.Parse(inviteLink) is not { } invite)
+        if (HostInvite.Parse(inviteLink) is not { IsDirectOnly: false } invite)
             throw new IOException("邀请链接已失效。请使用当前邀请重新连接。");
         return DirectInviteClient.GetFileRouteAsync(invite, endpoint, token);
     }

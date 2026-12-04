@@ -1842,12 +1842,7 @@ impl Host {
 
     fn invitation_command(&self, command: &str, payload: &str) -> Result<Value> {
         let mut access = self.access.lock().unwrap();
-        let supports_direct = [DEFAULT_GAMESTREAM_PORT, LEGACY_GAMESTREAM_PORT].contains(&self.port);
-        let addresses = if supports_direct {
-            enrollment_transport::invitation_addresses(self.bind.ip())
-        } else {
-            Vec::new()
-        };
+        let addresses = enrollment_transport::invitation_addresses(self.bind.ip());
         if !self.authority.invitation_active()
             || access
                 .invitation
@@ -1898,7 +1893,6 @@ impl Host {
                         .take_if(|lease| lease.route == ChannelRoute::Tunnel);
                     (None, secret)
                 } else {
-                    ensure!(supports_direct, "Direct invitations require a standard Host port");
                     let address: Ipv4Addr =
                         payload.parse().context("Select a Host IPv4 address")?;
                     ensure!(
@@ -1942,6 +1936,7 @@ impl Host {
                 "hostFingerprint": self.authority.host_pin(),
                 "addresses": invite.address.iter().map(Ipv4Addr::to_string).collect::<Vec<_>>(),
                 "mode": if invite.address.is_some() { "direct" } else { "p2p" },
+                "httpPort": self.port,
                 "expiresAtUnixSeconds": invite.expires_at_unix_seconds,
             });
             if let Some(secret) = &secret {

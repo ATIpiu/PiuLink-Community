@@ -18,6 +18,8 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
     public const string Base = "https://atipiu.org:8443/piulink/";
     public string Link => $"{ServiceBase}join#{Room}.{HostId:D}" +
         (HostKey is null ? "" : $".{HostKey}.{AccessSecret}.{LocalHints}");
+    public bool IsDirectOnly => LocalHints?.Split('~').Any(hint => ParseHint(hint) is { Port: > 0 }) == true;
+
     public override string ToString() => HostId.ToString("D");
     public static string NormalizeService(string value)
     {
@@ -50,7 +52,7 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
             if (parts.Length == 2) return new(parts[0], id, service);
             if (Regex.IsMatch(parts[2], "^[0-9A-F]{64}$") && Regex.IsMatch(parts[3], "^[0-9A-F]{64}$") &&
                 parts[4].Length <= 192 && parts[4].Split('~').Length <= 4 &&
-                (parts[4].Length == 0 || parts[4].Split('~').All(hint => IPAddress.TryParse(hint, out var ip) && IsLocalHint(ip))))
+                (parts[4].Length == 0 || parts[4].Split('~').All(hint => ParseHint(hint) is not null)))
                 return new(parts[0], id, service, parts[2], parts[3], parts[4]);
         }
         throw new FormatException("请输入从 PiuLink Host 复制的完整邀请链接。");
@@ -70,6 +72,28 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
             return this with { HostKey = hostKey, AccessSecret = secret, LocalHints = local };
         }
         finally { CryptographicOperations.ZeroMemory(key); }
+    }
+
+    private static IPEndPoint? ParseHint(string hint)
+    {
+        if (hint.Length == 0 || hint.Contains('%') || hint.Any(char.IsWhiteSpace))
+            return null;
+        if (hint[0] != '[' && IPAddress.TryParse(hint, out var bareIp))
+            return IsLocalHint(bareIp) ? new IPEndPoint(bareIp, 0) : null;
+
+        bool bracketed = hint[0] == '[';
+        int separator = hint.LastIndexOf(':');
+        int addressEnd = bracketed ? separator - 1 : separator;
+        if (addressEnd <= 0 || (bracketed && hint[addressEnd] != ']'))
+            return null;
+        string address = hint[(bracketed ? 1 : 0)..addressEnd];
+        string portText = hint[(separator + 1)..];
+        if (!portText.All(char.IsAsciiDigit) || !int.TryParse(portText, out int port) || port is < 1024 or > 65514 ||
+            !IPAddress.TryParse(address, out var ip) || !IsLocalHint(ip) ||
+            (bracketed ? ip.AddressFamily != AddressFamily.InterNetworkV6 :
+                ip.AddressFamily != AddressFamily.InterNetwork || ip.ToString() != address))
+            return null;
+        return new IPEndPoint(ip, port);
     }
 
     private static bool IsLocalHint(IPAddress ip)
@@ -142,39 +166,60 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
         return null;
     }
 
-    public async Task<string> ResolveAsync(string? cached, CancellationToken token,
-        Func<CancellationToken,Task<string>>? punch = null)
+    private async Task<IPEndPoint?> ProbeHintAsync(HttpClient client, IPEndPoint hint, CancellationToken token)
     {
+        if (hint.Port == 0)
+            return await ProbeAsync(client, hint.Address, null, token).ConfigureAwait(false);
+        return await TryReadHostIdAsync(client, hint, token).ConfigureAwait(false) == HostId ? hint : null;
+    }
+
+    public Task<string> ResolveAsync(string? cached, CancellationToken token,
+        Func<CancellationToken,Task<string>>? punch = null) => ResolveWithClientsAsync(cached, token, Direct, DirectoryClient, punch);
+
+    internal async Task<string> ResolveWithClientsAsync(string? cached, CancellationToken token,
+        HttpClient direct, HttpClient directory, Func<CancellationToken,Task<string>>? punch = null)
+    {
+        token.ThrowIfCancellationRequested();
+        var hints = string.IsNullOrEmpty(LocalHints)
+            ? []
+            : LocalHints.Split('~').Select(hint => ParseHint(hint) ??
+                throw new FormatException("邀请包含无效的直连地址。")).ToArray();
+        bool directOnly = hints.Any(hint => hint.Port != 0);
         IPEndPoint? previous = null;
         if (IPAddress.TryParse(cached?.Trim('[', ']'), out var previousIp))
             previous = new IPEndPoint(previousIp, 0);
         else if (cached is not null && IPEndPoint.TryParse(cached, out var explicitEndpoint))
             previous = explicitEndpoint;
-        if (previous is not null && IsCandidate(previous.Address) &&
-            await ProbeAsync(Direct, previous.Address, previous.Port == 0 ? null : previous.Port, token)
+        if (!directOnly && previous is not null && IsCandidate(previous.Address) &&
+            await ProbeAsync(direct, previous.Address, previous.Port == 0 ? null : previous.Port, token)
                 .ConfigureAwait(false) is { } matched)
             return matched.ToString();
 
-        if (!string.IsNullOrEmpty(LocalHints))
+        if (hints.Length > 0)
         {
             using var stopHints = CancellationTokenSource.CreateLinkedTokenSource(token);
-            var hints = LocalHints.Split('~').Select(IPAddress.Parse).Select(ip => ProbeAsync(Direct, ip, null, stopHints.Token)).ToList();
-            while (hints.Count > 0)
+            var pendingHints = hints.Select(hint => ProbeHintAsync(direct, hint, stopHints.Token)).ToList();
+            try
             {
-                var task = await Task.WhenAny(hints).ConfigureAwait(false);
-                hints.Remove(task);
-                if (await task.ConfigureAwait(false) is { } candidate)
+                while (pendingHints.Count > 0)
                 {
-                    stopHints.Cancel();
-                    return candidate.ToString();
+                    var task = await Task.WhenAny(pendingHints).ConfigureAwait(false);
+                    pendingHints.Remove(task);
+                    if (await task.ConfigureAwait(false) is { } candidate)
+                        return candidate.ToString();
                 }
             }
+            finally { stopHints.Cancel(); }
         }
+        token.ThrowIfCancellationRequested();
+        if (directOnly)
+            throw new IOException("无法连接邀请中的主机地址和端口。请确认与主机处于同一局域网或虚拟组网。");
+
         Presence? info;
         try
         {
             using var request = Post("resolve", Room);
-            using var response = await DirectoryClient.SendAsync(request, token).ConfigureAwait(false);
+            using var response = await directory.SendAsync(request, token).ConfigureAwait(false);
             if (response.StatusCode == HttpStatusCode.NotFound)
                 throw new HttpRequestException("邀请已关闭或 Host 离线。请在 Host 上检查邀请状态。", null, response.StatusCode);
             response.EnsureSuccessStatusCode();
@@ -192,7 +237,7 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
             throw new InvalidDataException("邀请与服务返回的 Host 信息不符。");
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         var pending = info.Addresses.Select(s => IPAddress.TryParse(s, out var ip) ? ip : null)
-            .OfType<IPAddress>().Where(IsCandidate).Distinct().Select(ip => ProbeAsync(Direct, ip, null, stop.Token)).ToList();
+            .OfType<IPAddress>().Where(IsCandidate).Distinct().Select(ip => ProbeAsync(direct, ip, null, stop.Token)).ToList();
         try
         {
             while (pending.Count > 0)

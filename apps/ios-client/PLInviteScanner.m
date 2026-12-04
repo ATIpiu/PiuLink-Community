@@ -10,7 +10,11 @@
 static NSString *PLInvitationFromQRCode(NSString *text) {
     NSString *link = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!link.length || link.length > 2048) return nil;
-    NSURLComponents *url = [NSURLComponents componentsWithString:link];
+    // Parse the URL before the fragment. The Rust invitation parser validates
+    // the original fragment, including brackets in explicit IPv6 endpoints.
+    NSRange fragment = [link rangeOfString:@"#"];
+    if (fragment.location == NSNotFound) return nil;
+    NSURLComponents *url = [NSURLComponents componentsWithString:[link substringToIndex:fragment.location]];
     if (![url.scheme isEqualToString:@"https"] || !url.host.length ||
         url.user || url.password || url.query || ![url.percentEncodedPath isEqualToString:@"/piulink/join"]) {
         return nil;

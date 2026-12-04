@@ -68,6 +68,10 @@
         if (error || (invite.hostKey.length && saved.length && ![saved isEqual:invite.hostKey])) {
             [request fail:@"主机身份与保存的配对记录不符。"]; return;
         }
+        if (invite.lanOnly && ![[PiuLinkInvite localAddresses:link] containsObject:request.gameStreamRoute]) {
+            [request fail:@"这台主机的邀请仅用于指定的局域网地址和端口。"];
+            return;
+        }
         request.secret = invite.secret;
         request.pin = saved.length ? saved : invite.hostKey;
         if (request.pin.length) { [request submit:nil once:NO]; return; }
