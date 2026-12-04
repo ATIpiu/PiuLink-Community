@@ -47,7 +47,7 @@ impl Gate {
             "invalid launch binding"
         );
         self.0.lock().unwrap().permit = Some(Permit {
-            id: id.into(),
+            id: id.to_ascii_lowercase(),
             owner,
             address,
             expires: Instant::now() + Duration::from_secs(45),
@@ -82,7 +82,7 @@ impl Gate {
         let same = grants
             .display
             .as_ref()
-            .is_some_and(|l| l.id == id && l.owner == owner);
+            .is_some_and(|l| l.id.eq_ignore_ascii_case(id) && l.owner == owner);
         match obj["action"].as_str().unwrap_or("") {
             "abort" => {
                 if same {
@@ -117,7 +117,7 @@ impl Gate {
             .map_or(now + Duration::from_secs(45), |l| l.expires);
         grants.display = Some(DisplayLease {
             output: output.map(str::to_owned),
-            id: id.into(),
+            id: id.to_ascii_lowercase(),
             owner,
             mode: mode.into(),
             ready,
@@ -137,10 +137,13 @@ impl Gate {
         let owner = <[u8; 32]>::from(Sha256::digest(cert));
         let now = Instant::now();
         let permitted = grants.permit.as_ref().is_some_and(|p| {
-            Some(&p.id) == id && p.address == address && p.expires > now && p.owner == owner
+            id.is_some_and(|requested| p.id.eq_ignore_ascii_case(requested))
+                && p.address == address
+                && p.expires > now
+                && p.owner == owner
         });
         let prepared = grants.display.as_ref().is_some_and(|l| {
-            Some(&l.id) == id
+            id.is_some_and(|requested| l.id.eq_ignore_ascii_case(requested))
                 && l.owner == owner
                 && l.ready
                 && l.expires > now
@@ -897,6 +900,21 @@ mod tests {
             Some(&mode)
         ));
         assert!(attempt(b"paired", scope, Some(&mode)));
+    }
+    #[test]
+    fn launch_matches_uppercase_uuid_from_ios_clients() {
+        let gate = Gate::default();
+        let lower = uuid::Uuid::new_v4().to_string();
+        let upper = lower.to_ascii_uppercase();
+        let peer = "192.0.2.3".parse().unwrap();
+        let mode = String::from("1920x1080x60");
+        gate.arm(&lower, Sha256::digest(b"ios").into(), peer)
+            .unwrap();
+        let display = json!({"requestId": lower, "owner": hex::encode(Sha256::digest(b"ios")), "mode": mode, "ready": true});
+        gate.prepare(&display, || false).unwrap();
+        assert!(gate
+            .launch(Some(&upper), b"ios", peer, Some(&mode), |_| ())
+            .is_some());
     }
     #[test]
     fn accepts_chunked_dotnet_json_and_checks_body_limits() {

@@ -105,7 +105,11 @@
                   ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]Register-ShareTarget.ps1&quot; -Action Unregister"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
     <?endif?>
+    <CustomAction Id="SecureHostInstallFolder" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -Command &quot;$d='[INSTALLFOLDER]'.TrimEnd('\'); $r=[IO.Path]::GetPathRoot($d).TrimEnd('\'); $pf=[Environment]::GetFolderPath('ProgramFiles').TrimEnd('\'); $pf86=[Environment]::GetFolderPath('ProgramFilesX86').TrimEnd('\'); $c=$d; while($c -and $c -ne $r -and (Test-Path -LiteralPath $c)){ &amp; icacls.exe $c /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' /grant:r '*S-1-5-32-544:(OI)(CI)F' /grant:r '*S-1-5-32-545:(OI)(CI)RX' | Out-Null; if($LASTEXITCODE -ne 0){ exit $LASTEXITCODE }; $p=(Split-Path -Parent $c).TrimEnd('\'); if(-not $p -or $p -eq $r -or $p -eq $pf -or $p -eq $pf86){ break }; $c=$p }&quot;"
+                  Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
+      <Custom Action="SecureHostInstallFolder" After="CreateFolders" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <?if $(var.BundleMicrophone) = 1 ?>
       <Custom Action="RollbackBundledMicrophone" After="InstallFiles" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="InstallBundledMicrophone" After="RollbackBundledMicrophone" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
@@ -181,12 +185,12 @@
               <File Id="RustServiceFile" Source="$(var.PublishDir)\engine\piulink-stream-service.exe" KeyPath="yes" />
               <ServiceInstall Id="RustServiceInstall" Name="PiuLinkRustStream" DisplayName="PiuLink Rust Streaming Service" Description="Starts the PiuLink streaming Host in the signed-in console session." Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" />
               <ServiceControl Id="RustServiceControl" Name="PiuLinkRustStream" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
-                <firewall:FirewallException Id="RustEnginePairingTls" Name="PiuLink stream pairing TLS" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="47984" Protocol="tcp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineDiscovery" Name="PiuLink stream discovery" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="47989" Protocol="tcp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineSession" Name="PiuLink stream session" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48010" Protocol="tcp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineVideo" Name="PiuLink video" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="47998" Protocol="udp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineControl" Name="PiuLink stream control" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="47999" Protocol="udp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineAudio" Name="PiuLink audio" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48000" Protocol="udp" Profile="all" Scope="any" />
+                <firewall:FirewallException Id="RustEnginePairingTls" Name="PiuLink stream pairing TLS" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48984" Protocol="tcp" Profile="all" Scope="any" />
+                <firewall:FirewallException Id="RustEngineDiscovery" Name="PiuLink stream discovery" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48989" Protocol="tcp" Profile="all" Scope="any" />
+                <firewall:FirewallException Id="RustEngineSession" Name="PiuLink stream session" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="49010" Protocol="tcp" Profile="all" Scope="any" />
+                <firewall:FirewallException Id="RustEngineVideo" Name="PiuLink video" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48998" Protocol="udp" Profile="all" Scope="any" />
+                <firewall:FirewallException Id="RustEngineControl" Name="PiuLink stream control" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48999" Protocol="udp" Profile="all" Scope="any" />
+                <firewall:FirewallException Id="RustEngineAudio" Name="PiuLink audio" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="49000" Protocol="udp" Profile="all" Scope="any" />
             </Component>
           </Directory>
           <?endif?>

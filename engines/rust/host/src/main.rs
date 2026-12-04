@@ -624,12 +624,42 @@ fn main() -> Result<()> {
     let managed_profile = env::var_os("LOCALAPPDATA")
         .map(|path| std::path::PathBuf::from(path).join("PiuLink").join("RustHost"));
     let standalone_pin_admin = args.get(4).is_some_and(|arg| arg == "--local-pin-admin");
+const DEFAULT_INSTALLED_HTTP_PORT: u16 = 48989;
+
+fn parse_configured_port(config: &str) -> Option<u16> {
+    for raw in config.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("port") {
+            if let Ok(port) = value.trim().parse::<u16>() {
+                if (1024..=65514).contains(&port) {
+                    return Some(port);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn configured_installed_port(profile: &std::path::Path) -> u16 {
+    std::fs::read_to_string(profile.join("sunshine.conf"))
+        .ok()
+        .and_then(|text| parse_configured_port(&text))
+        .unwrap_or(DEFAULT_INSTALLED_HTTP_PORT)
+}
+
     let (profile, port, name, standalone_bind, gated) = if installed {
         let profile = managed_profile.clone().context("missing Windows user profile")?;
         bootstrap::installed(&profile, &env::current_exe()?)?;
+        let port = configured_installed_port(&profile);
         (
             profile,
-            47989,
+            port,
             env::var("COMPUTERNAME")?,
             None,
             true,

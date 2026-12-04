@@ -100,11 +100,23 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
 
     public static async Task<Guid> ReadHostIdAsync(IPAddress ip, CancellationToken token)
     {
-        var url = new UriBuilder("http", ip.ToString(), 47989, "serverinfo").Uri;
-        var xml = XDocument.Parse(await Direct.GetStringAsync(url, token).ConfigureAwait(false));
-        if (xml.Root?.Attribute("status_code")?.Value == "200" &&
-            Guid.TryParse(xml.Root.Element("uniqueid")?.Value, out var id)) return id;
-        throw new InvalidDataException("地址上的服务没有返回有效的 Sunshine 主机标识。");
+        Exception? lastError = null;
+        foreach (var port in new[] { 48989, 47989 })
+        {
+            try
+            {
+                var url = new UriBuilder("http", ip.ToString(), port, "serverinfo").Uri;
+                var xml = XDocument.Parse(await Direct.GetStringAsync(url, token).ConfigureAwait(false));
+                if (xml.Root?.Attribute("status_code")?.Value == "200" &&
+                    Guid.TryParse(xml.Root.Element("uniqueid")?.Value, out var id)) return id;
+            }
+            catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or
+                IOException or InvalidDataException or System.Xml.XmlException)
+            {
+                lastError = ex;
+            }
+        }
+        throw lastError ?? new InvalidDataException("地址上的服务没有返回有效的 Sunshine 主机标识。");
     }
 
     private async Task<IPAddress?> ProbeAsync(IPAddress ip, CancellationToken token)

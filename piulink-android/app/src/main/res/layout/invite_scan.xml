@@ -25,13 +25,26 @@
             android:tint="@color/piulink_text_primary" />
 
         <TextView
-            android:layout_width="wrap_content"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginStart="12dp"
+            android:layout_weight="1"
             android:fontFamily="sans-serif-medium"
             android:text="@string/scan_invite_qr"
             android:textColor="@color/piulink_text_primary"
             android:textSize="19sp" />
+
+        <TextView
+            android:id="@+id/scanGallery"
+            android:layout_width="wrap_content"
+            android:layout_height="40dp"
+            android:background="@drawable/bg_icon_button"
+            android:fontFamily="sans-serif-medium"
+            android:gravity="center"
+            android:paddingHorizontal="14dp"
+            android:text="@string/scan_from_gallery"
+            android:textColor="@color/piulink_text_primary"
+            android:textSize="14sp" />
     </LinearLayout>
 
     <com.journeyapps.barcodescanner.DecoratedBarcodeView

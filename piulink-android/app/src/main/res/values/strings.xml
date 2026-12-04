@@ -14,6 +14,10 @@
     <string name="settings_label">Settings</string>
     <string name="view_logs_title">View logs</string>
     <string name="view_logs_summary">Review connection and streaming diagnostics stored on this device</string>
+    <string name="scan_from_gallery">Choose from gallery</string>
+    <string name="scan_gallery_no_qr">No valid QR code found in the selected image</string>
+    <string name="pcview_menu_set_remark">Set device remark</string>
+    <string name="pcview_remark_reset">Reset name</string>
     <string name="logs_older">Older</string>
     <string name="logs_newer">Newer</string>
     <string name="logs_refresh">Refresh</string>

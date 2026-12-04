@@ -22,7 +22,10 @@ use std::{
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::*,
-    Security::{Authorization::*, SECURITY_ATTRIBUTES},
+    Security::{
+        Authorization::*, DuplicateTokenEx, SecurityImpersonation, SetTokenInformation,
+        TokenPrimary, TokenUIAccess, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
+    },
     System::{Environment::*, JobObjects::*, RemoteDesktop::*, Services::*, Threading::*},
 };
 
@@ -149,6 +152,32 @@ fn launch_in_session(
 }
 
 #[cfg(windows)]
+fn token_with_ui_access(token: &OwnedHandle) -> io::Result<OwnedHandle> {
+    let mut duplicated = null_mut();
+    checked(unsafe {
+        DuplicateTokenEx(
+            token.as_raw_handle(),
+            TOKEN_ALL_ACCESS,
+            null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut duplicated,
+        )
+    })?;
+    let duplicated = unsafe { OwnedHandle::from_raw_handle(duplicated) };
+    let ui_access: u32 = 1;
+    checked(unsafe {
+        SetTokenInformation(
+            duplicated.as_raw_handle(),
+            TokenUIAccess,
+            (&ui_access as *const u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    })?;
+    Ok(duplicated)
+}
+
+#[cfg(windows)]
 const GRACEFUL_STOP_MS: u32 = 20_000;
 
 #[cfg(windows)]
@@ -252,7 +281,19 @@ impl Worker {
         }
         // Create the first pipe instance before revealing the worker generation ID.
         let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token);
-        let child = Child::start(&token, &format!("--installed --service-stop {id}"))?;
+        let ui_token = match token_with_ui_access(&token) {
+            Ok(elevated_ui) => Some(elevated_ui),
+            Err(error) => {
+                eprintln!(
+                    "PiuLink service: could not enable TokenUIAccess for interactive host worker ({error}); elevated prompts may block remote input"
+                );
+                None
+            }
+        };
+        let child = Child::start(
+            ui_token.as_ref().unwrap_or(&token),
+            &format!("--installed --service-stop {id}"),
+        )?;
         // A broker bind error disables device operations for this generation.
         let display_broker = display_pipe
             .and_then(|pipe| pipe.serve(&child.process))
@@ -361,9 +402,9 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         if let Some(session) =
             session.filter(|_| worker.is_none() && std::time::Instant::now() >= retry)
         {
-            if !sunshine_conflict::present() {
-                worker = Worker::start(session).ok();
-            }
+            // PiuLink Rust Host uses its dedicated 48984-49010 port block and can run
+            // side-by-side with an independent Sunshine installation on 47984-48010.
+            worker = Worker::start(session).ok();
             retry = std::time::Instant::now() + Duration::from_secs(5);
         }
         if let Some(worker) = worker.as_ref().filter(|w| Some(w.session) != tray_session) {
@@ -383,14 +424,7 @@ fn main() -> io::Result<()> {
         .nth(1)
         .is_some_and(|arg| arg == "--check-sunshine-conflict")
     {
-        println!(
-            "{}",
-            if sunshine_conflict::present() {
-                "blocked"
-            } else {
-                "clear"
-            }
-        );
+        println!("clear");
         return Ok(());
     }
     ALLOW_SINGLE_ACTIVE_WTS.store(

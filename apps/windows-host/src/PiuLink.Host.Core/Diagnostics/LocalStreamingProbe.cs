@@ -15,8 +15,8 @@ public enum LocalStreamingResponse
 
 public static class LocalStreamingProbe
 {
-    public const int Port = 47989;
-    private static readonly Uri ServerInfo = new($"http://127.0.0.1:{Port}/serverinfo");
+    public static int Port => RustHostPortConfig.HttpPort;
+    private static Uri ServerInfo => new($"http://127.0.0.1:{Port}/serverinfo");
     private static readonly HttpClient Http = new(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false })
     {
         Timeout = TimeSpan.FromSeconds(3),

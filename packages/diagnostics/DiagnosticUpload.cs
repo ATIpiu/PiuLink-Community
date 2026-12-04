@@ -196,13 +196,56 @@ internal static class DiagnosticUpload
 
     internal const int MaxDescriptionLength = 500;
 
+    internal static string CollectDeviceSummary()
+    {
+        var parts = new List<string>
+        {
+            $"{Environment.OSVersion.Version} {System.Runtime.InteropServices.RuntimeInformation.OSArchitecture}",
+            $"{Environment.ProcessorCount}C"
+        };
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
+                if (key is not null)
+                {
+                    var gpus = new List<string>();
+                    foreach (var sub in key.GetSubKeyNames().Where(n => n.Length == 4 && n.All(char.IsDigit)).Take(4))
+                    {
+                        using var card = key.OpenSubKey(sub);
+                        var name = (card?.GetValue("DriverDesc") as string)?.Trim();
+                        if (!string.IsNullOrEmpty(name) && !gpus.Contains(name, StringComparer.OrdinalIgnoreCase))
+                            gpus.Add(name);
+                    }
+                    if (gpus.Count > 0) parts.Add("GPU:" + string.Join("/", gpus.Take(2)));
+                }
+            }
+            catch { /* Best-effort hardware summary only. */ }
+        }
+        var raw = "[env: " + string.Join(" | ", parts) + "]";
+        var clean = new string(raw.Where(c => !char.IsControl(c)).ToArray());
+        return clean.Length <= 140 ? clean : clean[..140];
+    }
+
+    internal static string AttachDeviceSummary(string? userDescription)
+    {
+        var env = CollectDeviceSummary();
+        if (string.IsNullOrWhiteSpace(userDescription)) return env;
+        var budget = MaxDescriptionLength - env.Length - 1;
+        if (budget <= 0) return env;
+        var trimmed = userDescription.Length <= budget ? userDescription : userDescription[..budget];
+        return trimmed + "\n" + env;
+    }
+
     public static async Task<string> SendAsync(string? description = null)
     {
         description = description?.ReplaceLineEndings("\n").Trim();
         if (description?.Length > MaxDescriptionLength ||
             description?.Any(c => char.IsControl(c) && c is not ('\n' or '\t')) == true)
             throw new ArgumentException("请将问题描述控制在 500 字以内，并删除不可显示的控制字符。");
-        if (string.IsNullOrEmpty(description)) description = null;
+        description = AttachDeviceSummary(description);
 
         var events = await Task.Run(Collect).ConfigureAwait(false);
         if (events.Count == 0) throw new InvalidOperationException("没有可上传的诊断记录。");

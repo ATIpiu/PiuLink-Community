@@ -14,6 +14,12 @@
                       Name="InstallLocation" Type="raw" Bitness="always64" />
     </Property>
     <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
+    <CustomAction Id="SecureClientInstallFolder" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -Command &quot;$d='[INSTALLFOLDER]'.TrimEnd('\'); $r=[IO.Path]::GetPathRoot($d).TrimEnd('\'); $pf=[Environment]::GetFolderPath('ProgramFiles').TrimEnd('\'); $pf86=[Environment]::GetFolderPath('ProgramFilesX86').TrimEnd('\'); $c=$d; while($c -and $c -ne $r -and (Test-Path -LiteralPath $c)){ &amp; icacls.exe $c /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' /grant:r '*S-1-5-32-544:(OI)(CI)F' /grant:r '*S-1-5-32-545:(OI)(CI)RX' | Out-Null; if($LASTEXITCODE -ne 0){ exit $LASTEXITCODE }; $p=(Split-Path -Parent $c).TrimEnd('\'); if(-not $p -or $p -eq $r -or $p -eq $pf -or $p -eq $pf86){ break }; $c=$p }&quot;"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="SecureClientInstallFolder" After="CreateFolders" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
+    </InstallExecuteSequence>
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="CompanyFolder" Name="ATIPiu Labs">
         <Directory Id="INSTALLFOLDER" Name="PiuLink Client">

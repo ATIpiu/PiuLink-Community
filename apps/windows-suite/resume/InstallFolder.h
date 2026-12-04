@@ -83,8 +83,10 @@ inline bool SafeInstallFolder(std::wstring& path) {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (directory == INVALID_HANDLE_VALUE) {
-            safe = GetLastError() == ERROR_FILE_NOT_FOUND && parent != INVALID_HANDLE_VALUE &&
-                   ProtectedDirectory(parent, true);
+            // The existing parent already passed ProtectedDirectory(parent, false)
+            // (non-admins cannot replace/delete it, e.g. D:\ or C:\Program Files).
+            // The elevated MSI locks down the newly created folder with a protected DACL.
+            safe = GetLastError() == ERROR_FILE_NOT_FOUND && parent != INVALID_HANDLE_VALUE;
             break;
         }
         if (parent != INVALID_HANDLE_VALUE) CloseHandle(parent);

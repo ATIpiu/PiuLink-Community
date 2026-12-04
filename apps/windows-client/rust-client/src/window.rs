@@ -1857,7 +1857,10 @@ fn safe_address(address: &str) -> &str {
     if address.contains("://") || address.contains("/i/") {
         "PiuLink 邀请"
     } else {
-        address.strip_suffix(":47989").unwrap_or(address)
+        address
+            .strip_suffix(":48989")
+            .or_else(|| address.strip_suffix(":47989"))
+            .unwrap_or(address)
     }
 }
 

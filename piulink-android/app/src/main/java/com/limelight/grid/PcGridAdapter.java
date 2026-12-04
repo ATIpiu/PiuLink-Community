@@ -105,7 +105,8 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
             prgView.setVisibility(View.INVISIBLE);
         }
 
-        txtView.setText(obj.details.name);
+        String displayName = com.limelight.piulink.DeviceRemarks.displayName(context, obj.details);
+        txtView.setText(displayName);
         txtView.setAlpha(1.0f);
 
         String statusText;

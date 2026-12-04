@@ -1,8 +1,12 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using PiuLink.Diagnostics;
 using PiuLink.Host.Core.Diagnostics;
 using PiuLink.Host.Core.Sunshine;
 using PiuLink.Host.Services;
@@ -10,11 +14,15 @@ using PiuLink.Host.Services;
 const string help = """
     PiuLink Host CLI for Windows
 
-    piulink-host doctor [--json]    Check the engine, network, firewall and GPU
-    piulink-host status [--json]    Show pairing and streaming status
-    piulink-host pair <name>       Approve the client's four-digit PIN on this PC
-    piulink-host end-stream        Close the current Host application
-    piulink-host repair-desktop    Run the Host's display recovery
+    piulink-host doctor [--json]               Check the engine, network, firewall and GPU
+    piulink-host check [--json] [--upload]     Run full connection self-check (ports, listeners, services, device)
+    piulink-host probe <host[:port]>           Test TCP reachability and /serverinfo against a target host
+    piulink-host port                          Show active PiuLink base port and derived streaming ports
+    piulink-host set-port <1024-65514|default> Configure a custom base port in sunshine.conf
+    piulink-host status [--json]               Show pairing and streaming status
+    piulink-host pair <name>                   Approve the client's four-digit PIN on this PC
+    piulink-host end-stream                    Close the current Host application
+    piulink-host repair-desktop                Run the Host's display recovery
 
     Run with the Windows account that configured PiuLink Host.
     """;
@@ -34,12 +42,24 @@ Console.CancelKeyPress += (_, e) =>
 try
 {
     for (var i = 0; i < args.Length; i++)
+    {
         if (string.Equals(args[i], "--json", StringComparison.OrdinalIgnoreCase)) args[i] = "--json";
+        if (string.Equals(args[i], "--upload", StringComparison.OrdinalIgnoreCase)) args[i] = "--upload";
+    }
     switch (args)
     {
         case ["-h" or "--help" or "help"]:
             Console.WriteLine(help);
             return 0;
+        case ["port"]:
+            PrintPortTable();
+            return 0;
+        case ["set-port", var portArg]:
+            return SetCustomPort(portArg);
+        case ["check", .. var checkFlags] when checkFlags.All(f => f is "--json" or "--upload"):
+            return await RunSelfCheckAsync(checkFlags.Contains("--json"), checkFlags.Contains("--upload"), token);
+        case ["probe", var target] when !string.IsNullOrWhiteSpace(target) && !target.StartsWith('-'):
+            return await ProbeRemoteHostAsync(target.Trim(), token);
         case [] or ["doctor"] or ["doctor", "--json"] or ["--json"]:
         {
             var snapshot = await HostDiagnosticsService.CreateDefault().CheckAsync(token);
@@ -163,4 +183,226 @@ static async Task<int> RepairDesktopAsync()
     if (helper.ExitCode == 0) Console.WriteLine("Desktop recovery complete.");
     else Console.Error.WriteLine("Desktop recovery did not complete. Check the display settings in PiuLink Host.");
     return helper.ExitCode;
+}
+
+static void PrintPortTable()
+{
+    var http = RustHostPortConfig.HttpPort;
+    Console.WriteLine($"Base HTTP port: {http} (config: {RustHostPortConfig.ConfigPath})");
+    Console.WriteLine($"  TCP {RustHostPortConfig.HttpsPort,-5}  HTTPS pairing & control");
+    Console.WriteLine($"  TCP {http,-5}  HTTP discovery (/serverinfo)");
+    Console.WriteLine($"  TCP {RustHostPortConfig.AdminPort,-5}  Local admin API (127.0.0.1)");
+    Console.WriteLine($"  UDP {RustHostPortConfig.VideoPort,-5}  Video stream");
+    Console.WriteLine($"  UDP {RustHostPortConfig.ControlPort,-5}  Input / ENet control");
+    Console.WriteLine($"  UDP {RustHostPortConfig.AudioPort,-5}  Audio stream");
+    Console.WriteLine($"  TCP/UDP {RustHostPortConfig.RtspPort,-5} RTSP handshake");
+    Console.WriteLine($"  TCP {RustHostPortConfig.CompanionPort,-5}  DeviceAccess & Display companion");
+    Console.WriteLine($"  TCP {RustHostPortConfig.FileTransferPort,-5}  File transfer");
+}
+
+static int SetCustomPort(string raw)
+{
+    if (string.Equals(raw, "default", StringComparison.OrdinalIgnoreCase))
+    {
+        RustHostPortConfig.SetConfiguredHttpPort(null);
+        Console.WriteLine($"Reset PiuLink base port to default ({RustHostPortConfig.DefaultHttpPort}).");
+        Console.WriteLine("Restart the PiuLinkRustStream service (or reboot) and update firewall rules if needed.");
+        return 0;
+    }
+    if (!int.TryParse(raw, out var port) || !RustHostPortConfig.IsValidBasePort(port))
+    {
+        Console.Error.WriteLine($"Port must be an integer between {RustHostPortConfig.MinPort} and {RustHostPortConfig.MaxPort}, or 'default'.");
+        return 64;
+    }
+    RustHostPortConfig.SetConfiguredHttpPort(port);
+    Console.WriteLine($"Saved custom base port {port} to {RustHostPortConfig.ConfigPath}.");
+    PrintPortTable();
+    Console.WriteLine("Restart the PiuLinkRustStream service (e.g. 'Restart-Service PiuLinkRustStream' as Administrator) to apply.");
+    return 0;
+}
+
+static string QueryServiceState(string name)
+{
+    try
+    {
+        using var process = Process.Start(new ProcessStartInfo("sc.exe", $"query \"{name}\"")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        });
+        if (process is null) return "Unknown";
+        var output = process.StandardOutput.ReadToEnd();
+        process.WaitForExit(3000);
+        if (process.ExitCode == 1060) return "NotInstalled";
+        if (output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase)) return "Running";
+        if (output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase)) return "Stopped";
+        if (output.Contains("START_PENDING", StringComparison.OrdinalIgnoreCase)) return "StartPending";
+        if (output.Contains("STOP_PENDING", StringComparison.OrdinalIgnoreCase)) return "StopPending";
+        return process.ExitCode == 0 ? "Present" : $"Exit({process.ExitCode})";
+    }
+    catch (Exception ex) { return $"Error({ex.GetType().Name})"; }
+}
+
+static async Task<int> RunSelfCheckAsync(bool asJson, bool upload, CancellationToken token)
+{
+    var snapshot = await HostDiagnosticsService.CreateDefault().CheckAsync(token);
+    var localStream = await LocalStreamingProbe.CheckAsync();
+    var httpPort = RustHostPortConfig.HttpPort;
+    var listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
+    string ListenerScope(int port)
+    {
+        var matches = listeners.Where(ep => ep.Port == port).ToArray();
+        if (matches.Length == 0) return "NotListening";
+        return matches.Any(ep => !IPAddress.IsLoopback(ep.Address)) ? "Listening(External)" : "Listening(LoopbackOnly)";
+    }
+
+    var ports = new Dictionary<string, string>
+    {
+        [$"TCP/{RustHostPortConfig.HttpsPort}(HTTPS)"] = ListenerScope(RustHostPortConfig.HttpsPort),
+        [$"TCP/{httpPort}(HTTP)"] = ListenerScope(httpPort),
+        [$"TCP/{RustHostPortConfig.AdminPort}(Admin)"] = ListenerScope(RustHostPortConfig.AdminPort),
+        [$"TCP/{RustHostPortConfig.RtspPort}(RTSP)"] = ListenerScope(RustHostPortConfig.RtspPort),
+        [$"TCP/{RustHostPortConfig.CompanionPort}(Companion)"] = ListenerScope(RustHostPortConfig.CompanionPort),
+        [$"TCP/{RustHostPortConfig.FileTransferPort}(FileTransfer)"] = ListenerScope(RustHostPortConfig.FileTransferPort),
+    };
+
+    var rustService = QueryServiceState("PiuLinkRustStream");
+    var sunshineService = QueryServiceState("SunshineService");
+    var credentialPresent = new SunshineManagedIdentity().TryRead() is not null;
+    var device = DiagnosticUpload.CollectDeviceSummary();
+
+    var suggestions = new List<string>();
+    if (rustService != "Running")
+        suggestions.Add("PiuLinkRustStream 服务未运行：请以管理员运行 'Start-Service PiuLinkRustStream' 或修复安装。");
+    if (ports[$"TCP/{httpPort}(HTTP)"] == "NotListening")
+        suggestions.Add($"串流入口 TCP {httpPort} 未监听：若端口被其他程序占用，可运行 'piulink-host set-port <端口>' 更换端口。");
+    if (!credentialPresent)
+        suggestions.Add("本机管理凭据尚未就绪：确认 PiuLinkRustStream 服务已启动并打开一次 PiuLink 被控端。");
+    if (localStream != LocalStreamingResponse.Ready)
+        suggestions.Add($"本机 /serverinfo 检测异常 ({localStream})：检查杀毒软件或防火墙是否拦截 piulink-stream-host.exe。");
+
+    var report = new
+    {
+        Device = device,
+        Ready = snapshot.IsReady && localStream == LocalStreamingResponse.Ready && credentialPresent,
+        BasePort = httpPort,
+        Services = new { PiuLinkRustStream = rustService, SunshineService = sunshineService },
+        CredentialReady = credentialPresent,
+        LocalServerInfo = localStream.ToString(),
+        Listeners = ports,
+        Diagnostics = snapshot,
+        Suggestions = suggestions
+    };
+
+    if (asJson)
+    {
+        PrintJson(report);
+    }
+    else
+    {
+        Console.WriteLine("=== PiuLink Connection Self-Check ===");
+        Console.WriteLine($"Device: {device}");
+        Console.WriteLine($"Services: PiuLinkRustStream={rustService}, SunshineService={sunshineService}");
+        Console.WriteLine($"CredentialReady: {credentialPresent} | Local /serverinfo: {localStream}");
+        Console.WriteLine("TCP Listeners:");
+        foreach (var kv in ports)
+            Console.WriteLine($"  {kv.Key,-24} {kv.Value}");
+        Console.Write(HostDiagnosticsService.FormatReport(snapshot));
+        if (suggestions.Count > 0)
+        {
+            Console.WriteLine("Suggestions:");
+            foreach (var tip in suggestions) Console.WriteLine($"  - {tip}");
+        }
+    }
+
+    if (upload)
+    {
+        var logDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "ATIPiu Labs", "PiuLink Host", "logs");
+        DiagnosticUpload.Initialize(logDir, "windows-host");
+        var summary = $"CLI self-check: svc={rustService} sun={sunshineService} cred={credentialPresent} http={localStream} port={httpPort} listen={ports[$"TCP/{httpPort}(HTTP)"]}";
+        var receipt = await DiagnosticUpload.SendAsync(summary);
+        Console.WriteLine($"Uploaded self-check report. Receipt ID: {receipt}");
+    }
+    return report.Ready ? 0 : 2;
+}
+
+static async Task<int> ProbeRemoteHostAsync(string target, CancellationToken token)
+{
+    var host = target;
+    int? explicitPort = null;
+    if (target.StartsWith('['))
+    {
+        var close = target.IndexOf(']');
+        if (close > 1)
+        {
+            host = target[1..close];
+            if (close + 2 < target.Length && target[close + 1] == ':' && int.TryParse(target[(close + 2)..], out var p))
+                explicitPort = p;
+        }
+    }
+    else if (target.Count(c => c == ':') == 1)
+    {
+        var idx = target.IndexOf(':');
+        host = target[..idx];
+        if (int.TryParse(target[(idx + 1)..], out var p)) explicitPort = p;
+    }
+
+    var candidateBasePorts = explicitPort.HasValue
+        ? new[] { explicitPort.Value }
+        : new[] { RustHostPortConfig.DefaultHttpPort, RustHostPortConfig.LegacyHttpPort };
+
+    Console.WriteLine($"=== PiuLink Remote Probe: {host} ===");
+    var anyServerInfo = false;
+    foreach (var basePort in candidateBasePorts)
+    {
+        var checkPorts = new (string Name, int Port)[]
+        {
+            ("HTTP /serverinfo", basePort),
+            ("HTTPS Pairing", basePort - 5),
+            ("RTSP Handshake", basePort + 21),
+            ("DeviceAccess Companion", RustHostPortConfig.CompanionPort)
+        };
+        Console.WriteLine($"Checking port block (base {basePort}):");
+        foreach (var (name, port) in checkPorts)
+        {
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                using var tcp = new TcpClient();
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(3));
+                await tcp.ConnectAsync(host, port, timeout.Token);
+                sw.Stop();
+                Console.WriteLine($"  [OK]   TCP {port,-5} {name} ({sw.ElapsedMilliseconds} ms)");
+            }
+            catch (Exception ex)
+            {
+                sw.Stop();
+                Console.WriteLine($"  [FAIL] TCP {port,-5} {name} ({ex.GetType().Name}: {ex.Message})");
+            }
+        }
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+            var uri = new UriBuilder("http", host, basePort, "serverinfo").Uri;
+            var xml = await http.GetStringAsync(uri, token);
+            if (xml.Contains("<uniqueid>", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine($"  [OK]   HTTP {uri} returned valid serverinfo XML.");
+                anyServerInfo = true;
+                break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  [FAIL] HTTP /serverinfo on {basePort}: {ex.Message}");
+        }
+    }
+    if (!anyServerInfo)
+        Console.WriteLine("Hint: Check host firewall, verify PiuLinkRustStream is running, or run 'piulink-host check --upload' on the host PC.");
+    return anyServerInfo ? 0 : 2;
 }

@@ -266,9 +266,13 @@ impl Key {
             return Err("已保存的设备列表超出长度限制。".into());
         }
         let mut existing = None;
+        let mut existing_slots = Vec::new();
         for name in hosts.child_names()? {
             let row = Key::open_wide(hosts.0, &name, KEY_READ)?
                 .ok_or("串流组件正在保存设备，请稍后重试。")?;
+            let text = String::from_utf16(&name[..name.len() - 1])
+                .map_err(|_| "本机配对记录无效。")?;
+            existing_slots.push(text.clone());
             if row
                 .string("uuid")?
                 .is_some_and(|uuid| uuid.eq_ignore_ascii_case(&host.host_id))
@@ -290,14 +294,13 @@ impl Key {
                     }
                     return Ok(());
                 }
-                let text = String::from_utf16(&name[..name.len() - 1])
-                    .map_err(|_| "本机配对记录无效。")?;
                 if existing.replace(text).is_some() {
                     return Err("已保存的设备存在重复身份，请重新配对。".into());
                 }
             }
         }
-        let next = count + 1;
+        let next = next_available_slot(count, &existing_slots)
+            .ok_or("已保存的设备列表超出长度限制。")?;
         let create = existing.is_none();
         let next_slot = next.to_string();
         let row = Key::create(hosts.0, existing.as_deref().unwrap_or(&next_slot))?;
@@ -372,6 +375,15 @@ fn count_value(kind: REG_VALUE_TYPE, bytes: &[u8]) -> Option<u32> {
     }
 }
 
+fn next_available_slot(count: u32, existing_slots: &[String]) -> Option<u32> {
+    let highest = existing_slots
+        .iter()
+        .filter_map(|name| name.parse::<u32>().ok())
+        .fold(count, u32::max);
+    let next = highest.checked_add(1)?;
+    (next <= 4096).then_some(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,6 +396,20 @@ mod tests {
         assert_eq!(count_value(REG_SZ, &text), Some(4));
         assert_eq!(count_value(REG_QWORD, &u64::MAX.to_le_bytes()), None);
         assert_eq!(count_value(REG_DWORD, &[]), None);
+    }
+
+    #[test]
+    fn next_available_slot_avoids_colliding_with_stale_subkeys_past_size() {
+        assert_eq!(next_available_slot(0, &[]), Some(1));
+        assert_eq!(
+            next_available_slot(1, &["1".into(), "2".into(), "5".into()]),
+            Some(6)
+        );
+        assert_eq!(
+            next_available_slot(0, &["1".into(), "other".into()]),
+            Some(2)
+        );
+        assert_eq!(next_available_slot(4096, &[]), None);
     }
 }
 

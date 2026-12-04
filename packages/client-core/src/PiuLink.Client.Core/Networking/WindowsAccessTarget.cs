@@ -129,19 +129,25 @@ public sealed class WindowsAccessTarget
                 int count = Convert.ToInt32(hosts.GetValue("size",0), System.Globalization.CultureInfo.InvariantCulture);
                 if (count is < 0 or >= 4096) throw new IOException("已保存的设备列表无效。");
                 string? existing = null;
+                int highestSlot = count;
                 foreach (var slot in hosts.GetSubKeyNames())
                 {
+                    if (int.TryParse(slot, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int numericSlot) &&
+                        numericSlot > highestSlot)
+                        highestSlot = numericSlot;
                     using var row = hosts.OpenSubKey(slot);
                     if (string.Equals(row?.GetValue("uuid") as string, uuid, StringComparison.OrdinalIgnoreCase)) existing = slot;
                 }
-                string next = (count + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                if (highestSlot >= 4096) throw new IOException("已保存的设备列表无效。");
+                int nextIndex = highestSlot + 1;
+                string next = nextIndex.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 using var entry = hosts.CreateSubKey(existing ?? next);
                 entry.SetValue("uuid",uuid);
                 entry.SetValue("manualaddress",endpoint.Host);
                 entry.SetValue("manualport",endpoint.Port);
                 if (entry.GetValue("hostname") == null) entry.SetValue("hostname",endpoint.Host);
                 entry.SetValue("srvcert",certificate.ExportCertificatePem());
-                if (existing == null || existing == next) hosts.SetValue("size",count+1);
+                if (existing == null || existing == next) hosts.SetValue("size", nextIndex);
             }
             using var known = Registry.CurrentUser.CreateSubKey(Known);
             known.SetValue(Guid.Parse(uuid).ToString("D"),Fingerprint);

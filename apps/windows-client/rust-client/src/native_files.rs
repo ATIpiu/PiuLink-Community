@@ -30,7 +30,7 @@ use directory::{is_directory_header, Kind, TemporaryArchive};
 const COMPANION_PORT: u16 = 48011;
 const STANDARD_PORT: u16 = 48012;
 const DESKTOP_PORT: u16 = 48013;
-const GAMESTREAM_PORT: u16 = 47989;
+const GAMESTREAM_PORT: u16 = 48989;
 const TRANSFER_MODE: &str = "tls-v2";
 const MAX_RECEIVERS: usize = 4;
 const POLL_INTERVAL: Duration = Duration::from_millis(400);

@@ -81,7 +81,7 @@ bool ValidateInstallRoot(std::wstring& root, const Role& role) {
 }
 
 bool ConfirmDefaultFolder() {
-    const auto explanation = L"所选目录无法安全安装。是否改用默认安装位置？\n\n";
+    const auto explanation = L"所选目录或其上级目录允许普通用户修改，无法安全安装。建议直接在目标盘新建专用目录（如 D:\\PiuLink），或改用默认安装位置：\n\n";
     const auto message = std::wstring(explanation) + defaultInstallFolder;
     return MessageBoxW(setupWindow, message.c_str(), L"PiuLink Windows",
                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;

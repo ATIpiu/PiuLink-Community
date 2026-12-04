@@ -2,12 +2,16 @@ use std::{io, ptr};
 use windows_sys::Win32::System::{
     StationsAndDesktops::{
         CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
-        SetThreadDesktop, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, HDESK, UOI_NAME,
+        SetThreadDesktop, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, HDESK,
+        UOI_NAME,
     },
     Threading::GetCurrentThreadId,
 };
 
 const CAPTURE_DESKTOP_ACCESS: u32 = DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW;
+#[allow(dead_code)]
+pub(crate) const INPUT_DESKTOP_ACCESS: u32 =
+    DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW;
 
 struct DesktopHandle(HDESK);
 
@@ -77,13 +81,22 @@ impl Binding {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn follow_input(&mut self) {
-        // Use the capture user's own desktop access and leave hook and
+        let _ = self.follow_input_with_access(CAPTURE_DESKTOP_ACCESS);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn follow_input_with_access(&mut self, access: u32) -> bool {
+        // Use the caller's own desktop access and leave hook and
         // inheritance flags clear.
-        let input =
-            DesktopHandle::from_open(unsafe { OpenInputDesktop(0, 0, CAPTURE_DESKTOP_ACCESS) });
-        if let Err(error) = input.and_then(|desktop| self.attach(desktop)) {
-            eprintln!("Synchronizing the Desktop Duplication thread: {error}");
+        let input = DesktopHandle::from_open(unsafe { OpenInputDesktop(0, 0, access) });
+        match input.and_then(|desktop| self.attach(desktop)) {
+            Ok(switched) => switched,
+            Err(error) => {
+                eprintln!("Synchronizing the thread desktop: {error}");
+                false
+            }
         }
     }
 

@@ -643,7 +643,7 @@ final class DisplayInventoryClient {
             }
             if (matched == null || matched.serverCert == null) throw new IOException("Pair this Host before controlling displays");
             com.limelight.nvstream.http.NvHTTP paired = new com.limelight.nvstream.http.NvHTTP(
-                    new com.limelight.nvstream.http.ComputerDetails.AddressTuple(host, 47989), 47984, "",
+                    new com.limelight.nvstream.http.ComputerDetails.AddressTuple(host, 48989), 48984, "",
                     matched.serverCert, com.limelight.binding.PlatformBinding.getCryptoProvider(context));
             paired.configurePairedCompanion((javax.net.ssl.HttpsURLConnection)connection);
         } finally { database.close(); }

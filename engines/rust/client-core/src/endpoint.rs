@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use rustls::pki_types::ServerName;
 
-pub const GAMESTREAM_PORT: u16 = 47989;
+pub const GAMESTREAM_PORT: u16 = 48989;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Endpoint {

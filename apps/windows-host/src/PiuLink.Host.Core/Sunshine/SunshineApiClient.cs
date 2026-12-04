@@ -69,7 +69,8 @@ public sealed record SunshineDisplayState(
 public sealed class SunshineApiClient : IDisposable
 {
     // The local engine binds its management listener to the IPv4 loopback address.
-    public static readonly Uri DefaultEndpoint = new("https://127.0.0.1:47990/");
+    // The bundled Rust Host uses its dedicated 48990 port (or custom configured port + 1) so it never conflicts with Sunshine on 47990.
+    public static Uri DefaultEndpoint => new($"https://127.0.0.1:{Diagnostics.RustHostPortConfig.AdminPort}/");
     private static readonly Regex ActiveSessionsPattern = new(
         @"active sessions:\s*(\d+)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);

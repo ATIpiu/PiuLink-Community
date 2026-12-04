@@ -7,7 +7,7 @@ public enum InviteConnectionStage { ExistingTunnel, PublishedAddresses, HostIden
 
 public sealed record HostEndpoint(string Host, int Port)
 {
-    public const int DefaultSunshineHttpPort = 47989;
+    public const int DefaultSunshineHttpPort = 48989;
     public static Task DisconnectInviteAsync(string? link) =>
         link != null && PiuLink.Rendezvous.HostInvite.Parse(link) is { } invite
             ? DirectInviteClient.DisconnectAsync(invite) : Task.CompletedTask;

@@ -72,8 +72,8 @@ public class NvHTTP {
         if (currentPairingCall != null) currentPairingCall.cancel();
     }
 
-    private static final int DEFAULT_HTTPS_PORT = 47984;
-    public static final int DEFAULT_HTTP_PORT = 47989;
+    private static final int DEFAULT_HTTPS_PORT = 48984;
+    public static final int DEFAULT_HTTP_PORT = 48989;
     public static final int SHORT_CONNECTION_TIMEOUT = 3000;
     public static final int LONG_CONNECTION_TIMEOUT = 5000;
     public static final int READ_TIMEOUT = 7000;

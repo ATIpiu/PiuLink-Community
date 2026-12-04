@@ -373,7 +373,8 @@ public sealed class DisplayCompanionServer : IDisposable
                 await stream.ReadExactlyAsync(leaseBody, readTimeout.Token);
                 try {
                     using var leaseJson = JsonDocument.Parse(leaseBody);
-                    var requestId = leaseJson.RootElement.GetProperty("requestId").GetString() ?? "";
+                    var rawRequestId = leaseJson.RootElement.GetProperty("requestId").GetString() ?? "";
+                    var requestId = Guid.TryParse(rawRequestId, out var parsedLeaseId) ? parsedLeaseId.ToString() : rawRequestId;
                     var action = leaseJson.RootElement.GetProperty("action").GetString() ?? "";
                     var ok = await UpdateLease(DisplayRequestContext.Owner.Value!, requestId, action, cancellationToken);
                     await WriteResponseAsync(stream, ok ? 200 : 409, new { status = ok ? "accepted" : "conflict" }, cancellationToken);
@@ -539,14 +540,15 @@ public sealed class DisplayCompanionServer : IDisposable
                 !root.TryGetProperty("action", out var action) || action.ValueKind != JsonValueKind.String)
                 throw new JsonException();
             var owner = DisplayRequestContext.Owner.Value!;
-            var session = id.GetString()!;
+            var rawSession = id.GetString()!;
+            var session = Guid.TryParse(rawSession, out var parsedSession) ? parsedSession.ToString() : rawSession;
             if (action.GetString() is "viewportCaret" or "viewportPointer") {
                 if (!await OwnsActiveSession(owner, session, token)) {
                     await WriteResponseAsync(stream, 403, new { error = "session_required" }, token);
                     return;
                 }
                 var entry = DisplayRecoveryJournal.Read();
-                var bounds = entry?.Owner == owner && entry.RequestId == session
+                var bounds = entry?.Owner == owner && string.Equals(entry.RequestId, session, StringComparison.OrdinalIgnoreCase)
                     ? DisplayTopologyService.CaptureBounds(entry.CaptureKey) : null;
                 var points = SessionInputStatus.Viewport(bounds, action.GetString() == "viewportCaret");
                 await WriteResponseAsync(stream, 200, points, token);
