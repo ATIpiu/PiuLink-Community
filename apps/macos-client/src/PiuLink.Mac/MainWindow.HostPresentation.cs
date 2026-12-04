@@ -15,6 +15,8 @@ public sealed partial class MainWindow
     private static readonly IBrush HostMuted = HostBrush("#52646C");
     private static readonly IBrush HostText = HostBrush("#24323A");
     private static readonly IBrush HostOnline = HostBrush("#42735D");
+    private const string WorkspaceMarkPath = "M8.75,6.84 L5.94,5.2 C4.77,4.51 3.63,5.35 3.63,6.68 V13.32 C3.63,14.65 4.77,15.49 5.94,14.8 L8.75,13.16 Z " +
+        "M11.25,6.84 L14.06,5.2 C15.23,4.51 16.37,5.35 16.37,6.68 V13.32 C16.37,14.65 15.23,15.49 14.06,14.8 L11.25,13.16 Z M8.75,10 H11.25";
 
     private static IBrush HostBrush(string color) => new SolidColorBrush(Color.Parse(color));
 
@@ -124,8 +126,7 @@ public sealed partial class MainWindow
     private static Path WorkspaceMarkIcon(double size)
     {
         // Same connected portal mark as PLRailMark on iOS, scaled to a 20-point viewbox.
-        var portal = HostNavigationIcon("M8.75,6.84 L5.94,5.2 C4.77,4.51 3.63,5.35 3.63,6.68 V13.32 C3.63,14.65 4.77,15.49 5.94,14.8 L8.75,13.16 Z " +
-            "M11.25,6.84 L14.06,5.2 C15.23,4.51 16.37,5.35 16.37,6.68 V13.32 C16.37,14.65 15.23,15.49 14.06,14.8 L11.25,13.16 Z M8.75,10 H11.25", size);
+        var portal = HostNavigationIcon(WorkspaceMarkPath, size);
         portal.StrokeLineCap = PenLineCap.Round;
         portal.StrokeJoin = PenLineJoin.Round;
         return portal;

@@ -726,6 +726,21 @@ internal static class Program
                     "Mac LAN discovery preserves the selected computer and loaded apps");
                 await CheckEmptyMacLandingAsync(directory, token);
                 await CheckMacAppListAuthorizationAsync(directory, token);
+                Check(MainWindow.ShouldHideMacWindow(true, WindowCloseReason.WindowClosing, false) &&
+                      !MainWindow.ShouldHideMacWindow(false, WindowCloseReason.WindowClosing, false) &&
+                      !MainWindow.ShouldHideMacWindow(true, WindowCloseReason.WindowClosing, true) &&
+                      !MainWindow.ShouldHideMacWindow(true, WindowCloseReason.ApplicationShutdown, false) &&
+                      !MainWindow.ShouldHideMacWindow(true, WindowCloseReason.OSShutdown, false),
+                    "Mac hides only native window-close requests when a menu bar item can reopen it");
+                var closeFromNative = typeof(Window).GetMethod("HandleClosing",
+                    BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+                Check(Field<bool>("macMenuBarReady") &&
+                      Equals(closeFromNative.Invoke(window, [WindowCloseReason.WindowClosing]), true) &&
+                      !window.IsVisible && !Field<CancellationTokenSource>("lifetime").IsCancellationRequested,
+                    "Mac window close leaves the menu bar and host lifetime active");
+                window.RevealMacWindow();
+                Check(window.IsVisible && selected.SelectedIndex == 1,
+                    "reopening PiuLink preserves the selected device");
             }
         }
         finally { window.Close(); }

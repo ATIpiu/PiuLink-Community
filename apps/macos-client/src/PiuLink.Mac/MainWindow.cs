@@ -310,6 +310,7 @@ public sealed partial class MainWindow : Window
         apps.SelectionChanged += (_, _) => UpdateControls();
         Opened += async (_, _) => await Run(async () =>
         {
+            if (loaded) return;
             await LocalLog.WriteAsync($"{DesktopPlatform.Name} client started");
             saved = (await repository.LoadAsync(lifetime.Token)).ToList();
             loaded = true; RenderHosts(saved.MaxBy(h => h.LastConnectedAt)?.Id);

@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Dialogs;
 using Avalonia.Markup.Xaml;
@@ -31,14 +32,34 @@ public sealed partial class App : Application
     public override void Initialize()
     {
         AvaloniaXamlLoader.Load(this);
-        if (OperatingSystem.IsMacOS()) RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Light;
+        if (OperatingSystem.IsMacOS())
+        {
+            Name = "PiuLink";
+            RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Light;
+        }
     }
     public override void OnFrameworkInitializationCompleted()
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
-            desktop.MainWindow = new MainWindow {
+        {
+            var window = new MainWindow {
                 StartupHostProbe = OperatingSystem.IsMacOS() && desktop.Args is ["--check-host", var address] ? address : null
             };
+            desktop.MainWindow = window;
+            if (OperatingSystem.IsMacOS())
+            {
+                desktop.ShutdownMode = ShutdownMode.OnMainWindowClose;
+                if (TryGetFeature(typeof(IActivatableLifetime)) is IActivatableLifetime activation)
+                {
+                    void Reopen(object? sender, ActivatedEventArgs args)
+                    {
+                        if (args.Kind == ActivationKind.Reopen) window.RevealMacWindow();
+                    }
+                    activation.Activated += Reopen;
+                    window.Closed += (_, _) => activation.Activated -= Reopen;
+                }
+            }
+        }
         base.OnFrameworkInitializationCompleted();
     }
 }

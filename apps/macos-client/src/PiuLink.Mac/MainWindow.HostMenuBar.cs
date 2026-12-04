@@ -8,6 +8,8 @@ namespace PiuLink.Mac;
 
 public sealed partial class MainWindow
 {
+    private bool macMenuBarReady;
+
     internal readonly record struct HostMenuState(
         bool Running, bool Changing, bool SessionKnown, MacHostSession? Session,
         bool CanStart, bool CanStop, bool CanDisconnect, bool CanOpenInvites, Guid? PendingApproval = null,
@@ -53,7 +55,7 @@ public sealed partial class MainWindow
         var menu = new HostMenuBar(this, actions);
         Opened += async (_, _) =>
         {
-            try { menu.Attach(); }
+            try { macMenuBarReady = menu.Attach(); }
             catch (Exception error)
             {
                 menu.Dispose();
@@ -64,13 +66,33 @@ public sealed partial class MainWindow
         return menu;
     }
 
+    internal void RevealMacWindow()
+    {
+        if (closed) return;
+        if (!IsVisible) Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+    }
+
+    internal static bool ShouldHideMacWindow(bool hasMenuBar, WindowCloseReason reason, bool programmatic) =>
+        hasMenuBar && !programmatic && reason is WindowCloseReason.WindowClosing or WindowCloseReason.Undefined;
+
+    protected override void OnClosing(WindowClosingEventArgs e)
+    {
+        base.OnClosing(e);
+        if (e.Cancel || !ShouldHideMacWindow(macMenuBarReady, e.CloseReason, e.IsProgrammatic)) return;
+        e.Cancel = true;
+        Hide();
+    }
+
     private sealed class HostMenuBar : IDisposable
     {
         private readonly MainWindow owner;
         private readonly HostMenuActions actions;
 
         private readonly NativeMenuItem status = new() { IsEnabled = false };
-        private readonly NativeMenuItem show = new();
+        private readonly NativeMenuItem show = new() { Header = "打开 PiuLink" };
+        private readonly NativeMenuItem showHost = new();
         private readonly NativeMenuItem hostAction = new();
         private readonly NativeMenuItem disconnect = new() { Header = "断开串流" };
         private readonly NativeMenuItem invitations = new() { Header = "连接邀请…" };
@@ -95,11 +117,13 @@ public sealed partial class MainWindow
             this.actions = actions;
         }
 
-        internal void Attach()
+        internal bool Attach()
         {
-            if (disposed || icon is not null || Application.Current is not { } application) return;
+            if (disposed || Application.Current is not { } application) return false;
+            if (icon is not null) return true;
 
-            show.Click += (_, _) => RevealHost();
+            show.Click += (_, _) => owner.RevealMacWindow();
+            showHost.Click += (_, _) => RevealHost();
             hostAction.Click += async (_, _) => await RunActionAsync(ChangeHostAsync);
             disconnect.Click += async (_, _) => await RunActionAsync(DisconnectAsync);
             void Open(NativeMenuItem item, Action action) => item.Click += (_, _) =>
@@ -133,6 +157,7 @@ public sealed partial class MainWindow
             menu.Items.Add(status);
             menu.Items.Add(new NativeMenuItemSeparator());
             menu.Items.Add(show);
+            menu.Items.Add(showHost);
             menu.Items.Add(hostAction);
             menu.Items.Add(disconnect);
             menu.Items.Add(invitations);
@@ -147,6 +172,8 @@ public sealed partial class MainWindow
             menu.Items.Add(exit);
 
             icon = new TrayIcon { IsVisible = false };
+            if (icon.NativeMenuExporter is null)
+                throw new InvalidOperationException("macOS did not provide a native status item.");
             MacOSProperties.SetIsTemplateIcon(icon, true);
             icon.Icon = CreateIcon();
             icon.Menu = menu;
@@ -159,6 +186,7 @@ public sealed partial class MainWindow
             icons.Add(icon);
             Apply();
             icon.IsVisible = true;
+            return true;
         }
 
         internal void Update(HostMenuState snapshot)
@@ -178,8 +206,8 @@ public sealed partial class MainWindow
         {
             if (icon is null) return;
             var presentation = DescribeHostMenu(state);
-            status.Header = presentation.Status;
-            show.Header = state.Running && state.PendingApproval.HasValue ? "查看连接请求…" : "打开本机被控";
+            status.Header = $"PiuLink · {presentation.Status}";
+            showHost.Header = state.Running && state.PendingApproval.HasValue ? "查看连接请求…" : "本机被控…";
             icon.ToolTipText = $"PiuLink · {presentation.Status}";
             hostAction.Header = presentation.HostAction;
             hostAction.IsEnabled = !actionPending && presentation.HostActionEnabled;
@@ -197,9 +225,7 @@ public sealed partial class MainWindow
         private void RevealHost()
         {
             if (disposed) return;
-            if (!owner.IsVisible) owner.Show();
-            if (owner.WindowState == WindowState.Minimized) owner.WindowState = WindowState.Normal;
-            owner.Activate();
+            owner.RevealMacWindow();
             actions.Show();
         }
 
@@ -263,10 +289,9 @@ public sealed partial class MainWindow
             using var bitmap = new RenderTargetBitmap(new PixelSize(36, 36), new Vector(192, 192));
             using (var drawing = bitmap.CreateDrawingContext())
             {
-                var outline = new Pen(Brushes.Black, 1.5);
-                drawing.DrawRectangle(null, outline, new Rect(2, 3, 14, 10), 1.5, 1.5);
-                drawing.DrawLine(outline, new Point(9, 13), new Point(9, 16));
-                drawing.DrawLine(outline, new Point(5, 16), new Point(13, 16));
+                using var scale = drawing.PushTransform(Matrix.CreateScale(0.9, 0.9));
+                drawing.DrawGeometry(null, new Pen(Brushes.Black, 1.75, lineCap: PenLineCap.Round,
+                    lineJoin: PenLineJoin.Round), Geometry.Parse(WorkspaceMarkPath));
             }
             using var png = new MemoryStream();
             bitmap.Save(png);
