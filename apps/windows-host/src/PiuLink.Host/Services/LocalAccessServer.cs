@@ -210,7 +210,7 @@ internal sealed class LocalAccessServer : IDisposable
                     SunshineApiClient.IsValidPairingPin(pin) &&
                     request.Name is { Length: > 0 and <= 80 } name &&
                     !string.IsNullOrWhiteSpace(name) && !name.Any(char.IsControl):
-                    await _window.AllowNewDeviceAsync(pin, name.Trim());
+                    await _window.AllowNewDeviceAsync(pin, name.Trim(), stop);
                     break;
                 case "approve" when Guid.TryParseExact(request.Approval, "D", out Guid approval) &&
                     _window.ApproveNativeNetworkRequest(approval):
@@ -225,6 +225,16 @@ internal sealed class LocalAccessServer : IDisposable
                 ? new(pending, label.Length <= 140 ? label : label[..140]) : null, presentations), null);
         }
         catch (OperationCanceledException) { throw; }
+        catch (InvalidOperationException error)
+        {
+            return new(1, null, string.IsNullOrWhiteSpace(error.Message)
+                ? "配对码未匹配或已失效，请先在控制端发起配对后再输入 4 位配对码。"
+                : error.Message);
+        }
+        catch (System.Net.Http.HttpRequestException)
+        {
+            return new(1, null, "串流服务暂时无法处理配对码，请确认服务已就绪后重试。");
+        }
         catch (Exception)
         {
             return new(1, null, "本机接收服务没有完成操作。请刷新状态后重试。");

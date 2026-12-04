@@ -18,14 +18,14 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.253](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.253) |
+| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.254](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.254) |
 | Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.370](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.370) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.6) |
 | 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.11) |
 | macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.14](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.14) |
 | Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [整合版 0.1.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) |
 
-Android 0.3.370 与 Windows 0.2.253 进一步精简双端首页与修复桌面托盘体验：Android 0.3.370 采用无边框磨砂玻璃 Hero 布局，移除冗余胶囊与文案并针对竖屏、横屏、折叠屏与平板比例重构响应式断点；Windows 0.2.253 修复 Rust 客户端 `use_effect` 重复拉起多个 `PiuLink.Host` 进程与闪屏弹窗的问题，修正托盘左键唤起主界面、右键菜单二次点击收起及菜单项跳转路径，并将远端应用列表重设计为 2 列磨砂 Bento「应用工作台」。Android 0.3.358 与 Windows 0.2.240 起已全面统一至纯 Rust 直连隧道与增量更新引擎。
+Android 0.3.370 与 Windows 0.2.254 进一步精简双端首页与修复桌面托盘与准入管理体验：Android 0.3.370 采用无边框磨砂玻璃 Hero 布局，移除冗余胶囊与文案并针对竖屏、横屏、折叠屏与平板比例重构响应式断点；Windows 0.2.254 将「已授权设备管理与配对」直接内置到原磨砂玻璃主窗口（彻底替代会卡死的旧版黑色 Win32 弹窗），优化配对码错误提示与取消链路，同时包含 Rust 客户端防重复拉起进程、托盘交互修正与 2 列磨砂 Bento「应用工作台」。Android 0.3.358 与 Windows 0.2.240 起已全面统一至纯 Rust 直连隧道与增量更新引擎。
 
 1. Windows 安装整合版后打开 PiuLink。要连接别人，在首页输入邀请链接或电脑地址。要让别人连接自己，在首页分享邀请，再核对连接请求中的设备标识。Android 手机、平板和电视可选通用版。
 2. 第一次连接建议让两台设备使用同一局域网。在客户端发现或手动添加电脑，按提示在 Host 确认配对。

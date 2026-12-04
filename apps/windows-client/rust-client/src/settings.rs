@@ -148,6 +148,90 @@ pub(crate) fn disable_local_invite(
         .map(LocalHostSummary::from_state)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AuthorizedDeviceSummary {
+    pub fingerprint: String,
+    pub name: String,
+    pub trusted: bool,
+    pub last_connected: String,
+}
+
+impl From<access::AuthorizedDevice> for AuthorizedDeviceSummary {
+    fn from(d: access::AuthorizedDevice) -> Self {
+        Self {
+            fingerprint: d.fingerprint,
+            name: d.name,
+            trusted: d.trusted,
+            last_connected: d.last_connected,
+        }
+    }
+}
+
+pub(crate) fn list_authorized_devices(
+    executable: &Path,
+    stop: &AtomicBool,
+) -> Result<Vec<AuthorizedDeviceSummary>, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    let state = target.request(access::Command::Devices, stop)?;
+    Ok(state
+        .devices
+        .unwrap_or_default()
+        .into_iter()
+        .map(AuthorizedDeviceSummary::from)
+        .collect())
+}
+
+pub(crate) fn change_authorized_device(
+    executable: &Path,
+    fingerprint: &str,
+    command: &str,
+    stop: &AtomicBool,
+) -> Result<Vec<AuthorizedDeviceSummary>, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    let action = match command {
+        "trustDevice" => access::DeviceAction::Trust,
+        "revokeDeviceTrust" => access::DeviceAction::RevokeTrust,
+        "removeDevice" => access::DeviceAction::Remove,
+        _ => return Err("不支持的设备操作。".to_owned()),
+    };
+    let state = target.request(
+        access::Command::ChangeDevice {
+            fingerprint: fingerprint.to_owned(),
+            action,
+        },
+        stop,
+    )?;
+    Ok(state
+        .devices
+        .unwrap_or_default()
+        .into_iter()
+        .map(AuthorizedDeviceSummary::from)
+        .collect())
+}
+
+pub(crate) fn pair_local_device(
+    executable: &Path,
+    pin: &str,
+    name: &str,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    let state = target.request(
+        access::Command::Pair {
+            pin: zeroize::Zeroizing::new(pin.to_owned()),
+            name: name.to_owned(),
+        },
+        stop,
+    )?;
+    Ok(LocalHostSummary::from_state(state))
+}
+
 pub(crate) fn load_logs() -> Result<String, String> {
     logs::recent()
 }

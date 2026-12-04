@@ -133,9 +133,9 @@ public partial class MainWindow
         StopInvite_Click(this, new RoutedEventArgs());
         if (_inviteSession != null) throw new InvalidOperationException();
     }
-    internal async Task AllowNewDeviceAsync(string pin, string name)
+    internal Task AllowNewDeviceAsync(string pin, string name, CancellationToken cancellationToken = default)
     {
-        var credential = ReadSunshineCredential() ?? throw new InvalidOperationException();
-        await _sunshineApi.SubmitPinAsync(pin, name, credential.Username, credential.Secret);
+        var credential = ReadSunshineCredential() ?? throw new InvalidOperationException("串流服务尚未就绪。");
+        return _sunshineApi.SubmitPinAsync(pin, name, credential.Username, credential.Secret, cancellationToken);
     }
 }

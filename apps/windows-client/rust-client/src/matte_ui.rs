@@ -39,7 +39,7 @@ use crate::devices::routes::{self, HistoryEntry, RouteInfo, RouteKind};
 use crate::matte_icons::{Icon, IconKind, PiuLinkMark};
 use crate::matte_theme::PIULINK_THEME_CSS;
 use crate::native_files::{FileReceiver, FileSession};
-use crate::settings::{self, LocalHostSummary, UpdateRelease};
+use crate::settings::{self, AuthorizedDeviceSummary, LocalHostSummary, UpdateRelease};
 use crate::ssh::{self, HostKeyPin, Profile as SshProfile, Session as SshSession, Store as SshStore};
 use crate::stream::ReconfigureControl;
 use crate::window::{files, qr_import, wide};
@@ -87,6 +87,7 @@ enum ModalKind {
     Settings,
     About,
     Host,
+    AuthorizedDevices,
     RemoveDeviceConfirm,
 }
 
@@ -148,6 +149,11 @@ enum UiEvent {
         result: Result<LocalHostSummary, String>,
         notice: &'static str,
     },
+    AuthorizedDevicesLoaded {
+        result: Result<Vec<AuthorizedDeviceSummary>, String>,
+        notice: Option<&'static str>,
+    },
+    LocalPairCompleted(Result<LocalHostSummary, String>),
     FileStatus(String),
     FileProgress {
         id: u64,
@@ -226,6 +232,11 @@ struct MatteUiState {
     local_host: LocalHostSummary,
     local_host_busy: bool,
     local_host_error: String,
+    auth_devices: Vec<AuthorizedDeviceSummary>,
+    auth_devices_loading: bool,
+    auth_devices_error: String,
+    pair_name_input: String,
+    pair_pin_input: String,
 
     // File Transfer & Receiver
     transfers: Vec<TransferItem>,
@@ -323,6 +334,11 @@ impl MatteUiState {
             },
             local_host_busy: false,
             local_host_error: String::new(),
+            auth_devices: Vec::new(),
+            auth_devices_loading: false,
+            auth_devices_error: String::new(),
+            pair_name_input: String::new(),
+            pair_pin_input: String::new(),
             transfers: Vec::new(),
             transfer_serial: 0,
             receiver: Arc::new(Mutex::new(None)),
@@ -1142,6 +1158,41 @@ fn App() -> Element {
                                 }
                                 Err(err) => {
                                     s.local_host_error = err;
+                                }
+                            }
+                        }
+                        UiEvent::AuthorizedDevicesLoaded { result, notice } => {
+                            let mut s = state.write();
+                            s.auth_devices_loading = false;
+                            match result {
+                                Ok(list) => {
+                                    s.auth_devices = list;
+                                    s.auth_devices_error.clear();
+                                    drop(s);
+                                    if let Some(msg) = notice {
+                                        announce(state, msg);
+                                    }
+                                }
+                                Err(err) => {
+                                    s.auth_devices_error = err;
+                                }
+                            }
+                        }
+                        UiEvent::LocalPairCompleted(result) => {
+                            let mut s = state.write();
+                            s.local_host_busy = false;
+                            match result {
+                                Ok(summary) => {
+                                    s.local_host = summary;
+                                    s.auth_devices_error.clear();
+                                    s.pair_pin_input.clear();
+                                    s.pair_name_input.clear();
+                                    drop(s);
+                                    announce(state, "已允许这台设备连接");
+                                    spawn_load_authorized_devices(state);
+                                }
+                                Err(err) => {
+                                    s.auth_devices_error = err;
                                 }
                             }
                         }
@@ -2006,7 +2057,12 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
         .unwrap_or_else(|| "电脑".to_string());
     let wide_modal = matches!(
         modal,
-        ModalKind::Settings | ModalKind::About | ModalKind::Ssh | ModalKind::Apps | ModalKind::DeviceRoutes
+        ModalKind::Settings
+        | ModalKind::About
+        | ModalKind::Ssh
+        | ModalKind::Apps
+        | ModalKind::DeviceRoutes
+        | ModalKind::AuthorizedDevices
     );
     let title = match &modal {
         ModalKind::NewConnection => "新建连接".to_string(),
@@ -2024,6 +2080,7 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
         ModalKind::Settings => "设置".to_string(),
         ModalKind::About => "关于 PiuLink · 开源与交流".to_string(),
         ModalKind::Host => "让此电脑被连接".to_string(),
+        ModalKind::AuthorizedDevices => "本机被控准入与已授权设备".to_string(),
         ModalKind::RemoveDeviceConfirm => "移除设备？".to_string(),
         ModalKind::None => String::new(),
     };
@@ -2091,6 +2148,7 @@ fn ModalBody(mut state: Signal<MatteUiState>, modal: ModalKind) -> Element {
         ModalKind::Settings => render_settings_modal(state),
         ModalKind::About => render_about_modal(state),
         ModalKind::Host => render_host_modal(state),
+        ModalKind::AuthorizedDevices => render_authorized_devices_modal(state),
         ModalKind::RemoveDeviceConfirm => render_remove_confirm_modal(state),
         ModalKind::None => rsx! {},
     }
@@ -4193,7 +4251,6 @@ fn render_host_modal(mut state: Signal<MatteUiState>) -> Element {
     let exe_disable = exe_path.clone();
     let exe_approve = exe_path.clone();
     let exe_open_host = exe_path.clone();
-    let exe_access_dlg = exe_path.clone();
     let link_text = host.link.as_ref().map(|l| (**l).clone());
     let qr_svg = link_text.as_deref().and_then(qr_svg_markup);
 
@@ -4341,13 +4398,208 @@ fn render_host_modal(mut state: Signal<MatteUiState>) -> Element {
                     r#type: "button",
                     class: "p-btn p-ghost",
                     onclick: move |_| {
-                        let hwnd = current_hwnd();
-                        if let Err(err) = unsafe { settings::open_local_access(hwnd, &exe_access_dlg) } {
-                            announce(state, err);
+                        {
+                            let mut st = state.write();
+                            st.auth_devices_error.clear();
+                            st.modal = ModalKind::AuthorizedDevices;
                         }
+                        spawn_load_authorized_devices(state);
                     },
                     "已授权设备管理"
                 }
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-ghost",
+                onclick: move |_| { state.write().modal = ModalKind::None; },
+                "关闭"
+            }
+        }
+    }
+}
+
+fn spawn_load_authorized_devices(mut state: Signal<MatteUiState>) {
+    let exe = state.read().exe_path.clone();
+    let tx = state.read().tx.clone();
+    state.write().auth_devices_loading = true;
+    std::thread::spawn(move || {
+        let stop = AtomicBool::new(false);
+        let result = settings::list_authorized_devices(&exe, &stop);
+        let _ = tx.send(UiEvent::AuthorizedDevicesLoaded {
+            result,
+            notice: None,
+        });
+    });
+}
+
+fn spawn_change_authorized_device(
+    mut state: Signal<MatteUiState>,
+    fingerprint: String,
+    command: &'static str,
+    notice: &'static str,
+) {
+    let exe = state.read().exe_path.clone();
+    let tx = state.read().tx.clone();
+    state.write().auth_devices_loading = true;
+    std::thread::spawn(move || {
+        let stop = AtomicBool::new(false);
+        let result = settings::change_authorized_device(&exe, &fingerprint, command, &stop);
+        let _ = tx.send(UiEvent::AuthorizedDevicesLoaded {
+            result,
+            notice: Some(notice),
+        });
+    });
+}
+
+fn render_authorized_devices_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let host_ready = s.local_host.ready;
+    let devices = s.auth_devices.clone();
+    let loading = s.auth_devices_loading;
+    let busy = s.local_host_busy;
+    let err = s.auth_devices_error.clone();
+    let pair_name = s.pair_name_input.clone();
+    let pair_pin = s.pair_pin_input.clone();
+    let exe = s.exe_path.clone();
+    let tx = s.tx.clone();
+    drop(s);
+
+    rsx! {
+        div { class: "p-modal-body",
+            div { class: "p-banner",
+                span { class: if host_ready { "p-dot online" } else { "p-dot" } }
+                span {
+                    if host_ready {
+                        "本机接收服务已就绪 · 可在此配对新设备或管理已授权设备"
+                    } else {
+                        "本机接收服务尚未就绪，请先确认 PiuLink Host 正在运行"
+                    }
+                }
+            }
+            if !err.is_empty() {
+                p { class: "p-form-error", "{err}" }
+            }
+            div { class: "p-settings-card",
+                h3 { "允许新设备配对" }
+                p { class: "p-note", "在控制端发起配对后，输入对方设备名称与 4 位数字配对码。" }
+                div { class: "p-inline-actions",
+                    input {
+                        class: "p-field",
+                        style: "flex: 1.4; min-width: 150px;",
+                        placeholder: "设备名称（例如：我的手机）",
+                        value: "{pair_name}",
+                        oninput: move |e| { state.write().pair_name_input = e.value(); },
+                    }
+                    input {
+                        class: "p-field",
+                        style: "flex: 0.7; min-width: 110px;",
+                        placeholder: "4 位配对码",
+                        maxlength: 4,
+                        value: "{pair_pin}",
+                        oninput: move |e| { state.write().pair_pin_input = e.value(); },
+                    }
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-primary",
+                        disabled: busy || !host_ready,
+                        onclick: move |_| {
+                            let (pin, name) = {
+                                let st = state.read();
+                                (st.pair_pin_input.trim().to_string(), st.pair_name_input.trim().to_string())
+                            };
+                            if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) || name.is_empty() {
+                                state.write().auth_devices_error = "请填写设备名称和 4 位数字配对码。".to_string();
+                                return;
+                            }
+                            {
+                                let mut st = state.write();
+                                st.local_host_busy = true;
+                                st.auth_devices_error.clear();
+                            }
+                            let exe_c = exe.clone();
+                            let tx_c = tx.clone();
+                            std::thread::spawn(move || {
+                                let stop = AtomicBool::new(false);
+                                let result = settings::pair_local_device(&exe_c, &pin, &name, &stop);
+                                let _ = tx_c.send(UiEvent::LocalPairCompleted(result));
+                            });
+                        },
+                        if busy { "正在配对…" } else { "允许这台设备" }
+                    }
+                }
+            }
+            div { class: "p-settings-card", style: "margin-top: 12px;",
+                div { class: "p-section-head",
+                    span { "已授权设备 ({devices.len()})" }
+                }
+                if loading && devices.is_empty() {
+                    p { class: "p-note", "正在读取已授权设备…" }
+                } else if devices.is_empty() {
+                    p { class: "p-note", "还没有已授权的远端设备。" }
+                } else {
+                    for dev in devices {
+                        {
+                            let fp_trust = dev.fingerprint.clone();
+                            let fp_remove = dev.fingerprint.clone();
+                            let trusted = dev.trusted;
+                            let meta = if dev.last_connected.is_empty() {
+                                if trusted { "自动信任 · 已授权".to_string() } else { "连接前需确认".to_string() }
+                            } else if trusted {
+                                format!("自动信任 · 最近 {}", dev.last_connected)
+                            } else {
+                                format!("连接前需确认 · 最近 {}", dev.last_connected)
+                            };
+                            rsx! {
+                                div { class: "p-setting-row",
+                                    div {
+                                        strong { "{dev.name}" }
+                                        small { "{meta}" }
+                                    }
+                                    div { class: "p-inline-actions", style: "margin-top: 0;",
+                                        button {
+                                            r#type: "button",
+                                            class: if trusted { "p-btn p-secondary" } else { "p-btn p-ghost" },
+                                            disabled: loading,
+                                            onclick: move |_| {
+                                                let (cmd, msg) = if trusted {
+                                                    ("revokeDeviceTrust", "已取消自动信任")
+                                                } else {
+                                                    ("trustDevice", "已设为自动信任")
+                                                };
+                                                spawn_change_authorized_device(state, fp_trust.clone(), cmd, msg);
+                                            },
+                                            if trusted { "取消信任" } else { "设为信任" }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-danger",
+                                            disabled: loading,
+                                            onclick: move |_| {
+                                                spawn_change_authorized_device(state, fp_remove.clone(), "removeDevice", "已移除该设备授权");
+                                            },
+                                            "移除"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-ghost",
+                onclick: move |_| { state.write().modal = ModalKind::Host; },
+                "返回本机邀请"
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-secondary",
+                disabled: loading,
+                onclick: move |_| spawn_load_authorized_devices(state),
+                "刷新"
             }
             button {
                 r#type: "button",
