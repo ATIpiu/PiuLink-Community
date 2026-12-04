@@ -292,6 +292,14 @@ internal static class Program
                 Check(!Control<Button>("创建虚拟屏幕").IsEnabled && !Control<Button>("移除虚拟屏幕").IsEnabled &&
                       !Control<Button>("刷新虚拟屏幕").IsEnabled,
                     "Mac virtual displays require a running and verified Host preview and do not start automatically");
+                var virtualResolution = window.GetVisualDescendants().OfType<ComboBox>()
+                    .Single(box => box.Items.Any(item => item?.ToString() == "2732 × 2048"));
+                var virtualRefresh = window.GetVisualDescendants().OfType<ComboBox>()
+                    .Single(box => box.Items.Any(item => item?.ToString() == "120 Hz"));
+                Check(virtualResolution.ItemCount == 23 && virtualResolution.SelectedItem?.ToString() == "1920 × 1080" &&
+                      virtualRefresh.Items.Select(item => item?.ToString()).SequenceEqual(["30 Hz", "60 Hz", "90 Hz", "120 Hz"]) &&
+                      virtualRefresh.SelectedItem?.ToString() == "60 Hz" && !virtualResolution.IsEnabled && !virtualRefresh.IsEnabled,
+                    "Mac virtual display presets include compatible Windows modes and retain the 1080p60 default");
                 Check(window.GetVisualDescendants().OfType<ComboBox>().Any(combo =>
                         combo.SelectedItem?.ToString() == "主屏幕（自动）"),
                     "Mac capture screen defaults to the automatic main display");
