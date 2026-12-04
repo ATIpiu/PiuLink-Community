@@ -98,11 +98,10 @@ public partial class MainWindow
             map.IsVisible = preview.IsVisible;
 
             int physicalIndex = 0;
-            int virtualIndex = 0;
             foreach (var (display, isVirtual) in sorted)
             {
                 string name;
-                if (isVirtual) name = $"虚拟屏幕 {++virtualIndex}";
+                if (isVirtual) name = VirtualDisplayName(display.Id);
                 else
                 {
                     physicalIndex++;

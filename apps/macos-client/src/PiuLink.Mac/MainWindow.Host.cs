@@ -316,12 +316,13 @@ public sealed partial class MainWindow
             {
                 var displays = await host.ListDisplaysAsync(lifetime.Token);
                 if (closed) return;
+                virtualDisplays.UpdateCaptureInventory(displays);
                 displayInventory = displays;
                 var choices = new List<CaptureDisplayChoice> { automaticDisplay };
                 var activeSelection = (sessionDisplay.SelectedItem as CaptureDisplayChoice)?.Id ?? activeSession?.DisplayId;
                 foreach (var display in displays.OrderByDescending(item => item.Main).ThenBy(item => item.Y).ThenBy(item => item.X))
                 {
-                    string name = virtualDisplays.Contains(display.Id) ? $"虚拟屏幕 {display.Id}"
+                    string name = virtualDisplays.Contains(display.Id) ? VirtualDisplayName(display.Id)
                         : display.Main ? "主屏幕" : $"屏幕 {choices.Count}";
                     choices.Add(new CaptureDisplayChoice(display.Id, $"{name} · {display.Width} × {display.Height}"));
                 }

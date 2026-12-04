@@ -4,6 +4,8 @@ namespace PiuLink.Mac;
 
 public sealed partial class MainWindow
 {
+    private static string VirtualDisplayName(uint id) => $"虚拟屏幕 {id}";
+
     private sealed class HostVirtualDisplayPanel
     {
         private const int MaxDisplays = 4;
@@ -15,7 +17,7 @@ public sealed partial class MainWindow
 
         private sealed record DisplayChoice(MacHostVirtualDisplay Display)
         {
-            public override string ToString() => $"{Display.Width} × {Display.Height} · {Display.Fps} fps · 屏幕 {Display.Id}";
+            public override string ToString() => $"{VirtualDisplayName(Display.Id)} · {Display.Width} × {Display.Height} · {Display.Fps} fps";
         }
 
         private readonly MacHostRuntime host;
@@ -26,6 +28,7 @@ public sealed partial class MainWindow
         private readonly Button refresh = new() { Content = "刷新虚拟屏幕", MinHeight = 40 };
         private readonly Button create = new() { Content = "创建虚拟屏幕", MinHeight = 40 };
         private readonly Button remove = new() { Content = "移除虚拟屏幕", MinHeight = 40 };
+        private readonly HashSet<uint> knownVirtualIds = [];
         private MacHostVirtualDisplayState? snapshot;
         private bool running;
         private bool busy;
@@ -62,7 +65,16 @@ public sealed partial class MainWindow
         internal Control View { get; }
         internal Func<Task>? RefreshCaptureInventory { get; set; }
 
-        internal bool Contains(uint id) => snapshot?.Displays.Any(display => display.Id == id) == true;
+        internal bool Contains(uint id) => knownVirtualIds.Contains(id);
+
+        internal void UpdateCaptureInventory(IReadOnlyList<MacHostDisplay> displays)
+        {
+            // A removed display can remain online until WindowServer finishes updating the topology.
+            var onlineIds = displays.Select(display => display.Id).ToHashSet();
+            if (snapshot is not null)
+                onlineIds.UnionWith(snapshot.Displays.Select(display => display.Id));
+            knownVirtualIds.IntersectWith(onlineIds);
+        }
 
         internal void Sync(bool isRunning, uint? activeDisplay)
         {
@@ -119,6 +131,7 @@ public sealed partial class MainWindow
                 if (!running || !host.IsRunning || lifetime.IsCancellationRequested || revision != generation) return;
                 var selectedId = (displays.SelectedItem as DisplayChoice)?.Display.Id;
                 snapshot = reply;
+                knownVirtualIds.UnionWith(reply.Displays.Select(display => display.Id));
                 var choices = reply.Displays.Select(display => new DisplayChoice(display)).ToArray();
                 displays.ItemsSource = choices;
                 displays.SelectedItem = choices.FirstOrDefault(choice => choice.Display.Id == selectedId) ?? choices.FirstOrDefault();
