@@ -16,7 +16,7 @@
       <Border x:Name="RootCard"
               Margin="20"
               Background="{DynamicResource FrostedCardGradientBrush}"
-              BorderBrush="#24FFFFFF"
+              BorderBrush="{DynamicResource BorderBrush}"
               BorderThickness="1"
               CornerRadius="22"
               Padding="24,22,24,20">
@@ -33,9 +33,9 @@
                      Foreground="{DynamicResource MutedBrush}"
                      FontSize="12.5" />
 
-          <!-- Crisp White QR Pad inside Frosted Graphite Halo -->
-          <Border Background="#2A2C32"
-                  BorderBrush="#2EFFFFFF"
+          <!-- Crisp White QR Pad inside Frosted Matte Glass Halo -->
+          <Border Background="#EBFFFFFF"
+                  BorderBrush="{DynamicResource BorderBrush}"
                   BorderThickness="1"
                   HorizontalAlignment="Center"
                   CornerRadius="20"
@@ -59,7 +59,7 @@
                      Foreground="{DynamicResource PrimaryBrush}" />
 
           <Border Background="{DynamicResource WarningFillBrush}"
-                  BorderBrush="#4DF2C97D"
+                  BorderBrush="#4DA86820"
                   BorderThickness="1"
                   CornerRadius="12"
                   Padding="12,8"

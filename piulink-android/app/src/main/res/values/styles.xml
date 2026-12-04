@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <style name="AppBaseThemeBase" parent="@android:style/Theme.Material.NoActionBar">
+    <style name="AppBaseThemeBase" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/piulink_background</item>
         <item name="android:colorBackground">@color/piulink_background</item>
         <item name="android:colorAccent">@color/piulink_blue</item>
@@ -11,7 +11,7 @@
         <item name="android:fontFamily">sans-serif</item>
         <item name="android:statusBarColor">@color/piulink_background</item>
         <item name="android:navigationBarColor">@color/piulink_background</item>
-        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightStatusBar">true</item>
         <item name="android:buttonStyle">@style/LunarButton</item>
     </style>
 
@@ -36,9 +36,10 @@
         <item name="android:colorAccent">@color/piulink_blue</item>
     </style>
 
-    <style name="StreamBaseTheme" parent="AppBaseTheme">
+    <style name="StreamBaseTheme" parent="@android:style/Theme.Material.NoActionBar">
         <!-- Transparent streaming background to avoid extra overdraw -->
         <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 
     <!-- Stream activity theme -->
@@ -48,7 +49,7 @@
         <item name="android:windowNoTitle">true</item>
     </style>
 
-    <style name="PiuLinkDialogTheme" parent="@android:style/Theme.Material.Dialog.Alert">
+    <style name="PiuLinkDialogTheme" parent="@android:style/Theme.Material.Light.Dialog.Alert">
         <item name="android:windowBackground">@drawable/bg_dialog_surface</item>
         <item name="android:colorAccent">@color/piulink_blue</item>
         <item name="android:fontFamily">sans-serif</item>

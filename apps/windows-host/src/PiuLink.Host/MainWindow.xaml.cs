@@ -85,6 +85,7 @@ public partial class MainWindow : Window
     private bool _exitRequested;
     private WindowState _lastVisibleWindowState = WindowState.Normal;
     private bool _languageSelectorReady;
+    private readonly bool _isUiPreview;
     private HostPage _currentPage = HostPage.Overview;
 
     private sealed record DisplayChoice(
@@ -111,16 +112,20 @@ public partial class MainWindow : Window
 
     public MainWindow()
     {
+        _isUiPreview = string.Equals(Environment.GetEnvironmentVariable("PIULINK_UI_PREVIEW"), "1", StringComparison.Ordinal);
         InitializeComponent();
         ConfigureArtwork();
         InitializeUiEnhancements();
         Loaded += (_, _) => RestoreInvite();
         Closed += (_, _) => _inviteSession?.Cancel();
-        // One-time cleanup for the retired paired PowerShell server preference.
-        using (var preferences = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\ATIPiu Labs\PiuLink Host"))
-            preferences.DeleteValue("NativeTerminalEnabled", throwOnMissingValue: false);
-        Loaded += async (_, _) => await RefreshSshTerminalStatusAsync();
-        _ = VirtualDisplayControlService.EnsureCuratedSettingsAsync();
+        if (!_isUiPreview)
+        {
+            // One-time cleanup for the retired paired PowerShell server preference.
+            using (var preferences = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\ATIPiu Labs\PiuLink Host"))
+                preferences.DeleteValue("NativeTerminalEnabled", throwOnMissingValue: false);
+            Loaded += async (_, _) => await RefreshSshTerminalStatusAsync();
+            _ = VirtualDisplayControlService.EnsureCuratedSettingsAsync();
+        }
 
 
 
@@ -189,12 +194,12 @@ public partial class MainWindow : Window
             _displayCompanion.PrepareAuthorizedDevice = (permit, owner, request, peer, local, apply, token) =>
                 GetDeviceAccess().PrepareAsync(permit, owner, request, peer, local, apply, token);
         }
-        if (!_displayCompanion.Start())
+        if (!_isUiPreview && !_displayCompanion.Start())
             _ = _log.WriteAsync($"Display companion failed to listen on TCP {DisplayCompanionServer.Port}: {_displayCompanion.StartFailure}");
         _fileTransferServer = new FileTransferServer(_fileTransferPairings.Validate, _log,
             PairedDisplaySecurity.IsPaired, PairedDisplaySecurity.LoadServerCertificate,
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "PiuLink"));
-        if (!_fileTransferServer.Start())
+        if (!_isUiPreview && !_fileTransferServer.Start())
         {
             _ = _log.WriteAsync("File transfer listener could not bind TCP 48012.");
             Loaded += (_, _) => PiuLink.Desktop.DesktopDialog.Show(InteractionWindow,
@@ -234,6 +239,7 @@ public partial class MainWindow : Window
         var version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
         VersionText.Text = $"ATIPiu Labs · v{version}";
         (_trayIcon, _trayNetworkStatus, _traySunshineStatus, _trayAutoStart, _trayStartSilently) = CreateTrayMenu();
+        if (_isUiPreview) _trayIcon.Visible = false;
         BindStartupOption(AutoStartCheck, _trayAutoStart);
         BindStartupOption(SilentStartCheck, _trayStartSilently);
         SilentStartCheck.SetBinding(IsEnabledProperty, new System.Windows.Data.Binding("IsChecked") { Source = AutoStartCheck });
@@ -241,6 +247,18 @@ public partial class MainWindow : Window
         ApplyLiteralLocalization();
         Loaded += async (_, _) =>
         {
+            if (_isUiPreview)
+            {
+                try
+                {
+                    _snapshot = await _diagnostics.CheckAsync();
+                    Render(_snapshot);
+                    LoadVirtualDisplayStatus();
+                }
+                catch { }
+                UpdateMatteHomeSummary();
+                return;
+            }
             await RefreshAsync();
             await LoadTailscaleSettingsAsync();
             await InspectSunshinePayloadAsync();
@@ -949,7 +967,7 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closing(object? sender, CancelEventArgs e)
     {
-        if (_exitRequested)
+        if (_exitRequested || _isUiPreview)
         {
             return;
         }
@@ -1077,15 +1095,15 @@ public partial class MainWindow : Window
 
     private sealed class PiuLinkTrayColors : Forms.ProfessionalColorTable
     {
-        public override Drawing.Color ToolStripDropDownBackground => TrayColor("PanelBrush");
-        public override Drawing.Color MenuItemSelected => TrayColor("ControlBrush");
-        public override Drawing.Color MenuItemBorder => TrayColor("BorderBrush");
-        public override Drawing.Color ImageMarginGradientBegin => TrayColor("PanelBrush");
-        public override Drawing.Color ImageMarginGradientMiddle => TrayColor("PanelBrush");
-        public override Drawing.Color ImageMarginGradientEnd => TrayColor("PanelBrush");
-        public override Drawing.Color SeparatorDark => TrayColor("DividerBrush");
-        public override Drawing.Color SeparatorLight => TrayColor("PanelBrush");
-        public override Drawing.Color ToolStripBorder => TrayColor("BorderBrush");
+        public override Drawing.Color ToolStripDropDownBackground => Drawing.Color.FromArgb(0xEE, 0xF4, 0xF3);
+        public override Drawing.Color MenuItemSelected => Drawing.Color.FromArgb(0xDC, 0xE5, 0xE7);
+        public override Drawing.Color MenuItemBorder => Drawing.Color.FromArgb(0xB8, 0xC6, 0xCA);
+        public override Drawing.Color ImageMarginGradientBegin => Drawing.Color.FromArgb(0xEE, 0xF4, 0xF3);
+        public override Drawing.Color ImageMarginGradientMiddle => Drawing.Color.FromArgb(0xEE, 0xF4, 0xF3);
+        public override Drawing.Color ImageMarginGradientEnd => Drawing.Color.FromArgb(0xEE, 0xF4, 0xF3);
+        public override Drawing.Color SeparatorDark => Drawing.Color.FromArgb(0xC8, 0xD4, 0xD6);
+        public override Drawing.Color SeparatorLight => Drawing.Color.FromArgb(0xF7, 0xFA, 0xF8);
+        public override Drawing.Color ToolStripBorder => Drawing.Color.FromArgb(0xB8, 0xC6, 0xCA);
     }
 
     private System.Windows.Media.Brush StateBrush(ComponentState state) => ResourceBrush(StateBrushKey(state));

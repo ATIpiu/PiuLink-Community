@@ -77,12 +77,12 @@ internal static class DesktopDialog
         Grid.SetRow(actions, 2);
         content.Children.Add(actions);
         var cardGradient = new LinearGradientBrush(
-            Color.FromRgb(0x23, 0x25, 0x2A),
-            Color.FromRgb(0x1B, 0x1D, 0x21),
+            Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF),
+            Color.FromArgb(0xCC, 0xF3, 0xF8, 0xF7),
             new Point(0, 0),
             new Point(1, 1));
         cardGradient.Freeze();
-        var rimBrush = new SolidColorBrush(Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF));
+        var rimBrush = new SolidColorBrush(Color.FromArgb(0x26, 0x32, 0x4E, 0x58));
         rimBrush.Freeze();
         var card = new Border
         {

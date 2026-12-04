@@ -27,12 +27,12 @@
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="Surface" Property="Background" Value="#14FFFFFF"/>
+                <Setter TargetName="Surface" Property="Background" Value="#70FFFFFF"/>
                 <Setter TargetName="NavArt" Property="Opacity" Value="0.92"/>
               </Trigger>
               <Trigger Property="IsChecked" Value="True">
                 <Setter TargetName="Surface" Property="Background" Value="{DynamicResource NavigationActiveBrush}"/>
-                <Setter TargetName="Surface" Property="BorderBrush" Value="#20FFFFFF"/>
+                <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource GlassRimBrush}"/>
                 <Setter TargetName="NavArt" Property="Opacity" Value="1"/>
                 <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
                 <Setter Property="FontWeight" Value="SemiBold"/>
@@ -73,7 +73,7 @@
                         </Border>
                         <ControlTemplate.Triggers>
                           <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="Surface" Property="Background" Value="#14FFFFFF"/>
+                            <Setter TargetName="Surface" Property="Background" Value="#66FFFFFF"/>
                           </Trigger>
                           <Trigger Property="IsKeyboardFocused" Value="True">
                             <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource WarmAccentBrush}"/>

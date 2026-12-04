@@ -13,14 +13,14 @@
       <Border x:Name="RootCard"
               Margin="20,20,20,14"
               Background="{DynamicResource FrostedCardGradientBrush}"
-              BorderBrush="#24FFFFFF"
+              BorderBrush="{DynamicResource BorderBrush}"
               BorderThickness="1"
               CornerRadius="20"
               Padding="20,18">
         <StackPanel>
           <DockPanel>
             <Border DockPanel.Dock="Left" Width="40" Height="40" CornerRadius="12" VerticalAlignment="Top"
-                    Background="{Binding PlateBrush, ElementName=WebIcon}" BorderBrush="#24FFFFFF" BorderThickness="1" Margin="0,0,12,0">
+                    Background="{Binding PlateBrush, ElementName=WebIcon}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" Margin="0,0,12,0">
               <art:HostArtwork x:Name="WebIcon" Symbol="Browser" Width="23" Height="23"/>
             </Border>
             <StackPanel VerticalAlignment="Center">
@@ -31,7 +31,7 @@
           </DockPanel>
 
           <Border Visibility="{Binding Visibility, ElementName=Code}" Background="{DynamicResource WarningFillBrush}"
-                  BorderBrush="#4DF2C97D" BorderThickness="1"
+                  BorderBrush="#4DA86820" BorderThickness="1"
                   Padding="16,12" CornerRadius="14" Margin="0,14,0,0">
             <StackPanel HorizontalAlignment="Center">
               <TextBlock Text="双方核对确认码" Foreground="{DynamicResource WarningBrush}" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center"/>
@@ -43,7 +43,7 @@
           <TextBox x:Name="Fallback" AutomationProperties.Name="网页访问链接" Visibility="Collapsed"
                    IsReadOnly="True" IsUndoEnabled="False" TextWrapping="Wrap" Margin="0,12,0,0"/>
 
-          <Border Background="#18191D" BorderBrush="#1CFFFFFF" BorderThickness="1" CornerRadius="13" Padding="14,10" Margin="0,14,0,0">
+          <Border Background="#A6FFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="13" Padding="14,10" Margin="0,14,0,0">
             <CheckBox x:Name="PresentationMode" Content="远程演示模式（默认仅观看）" FontSize="13.5" HorizontalAlignment="Stretch"/>
           </Border>
 

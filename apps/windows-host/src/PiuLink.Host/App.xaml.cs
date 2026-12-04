@@ -81,6 +81,27 @@ public partial class App : System.Windows.Application
             await DisplayRecoveryJournal.RunGuardianAsync();
             Shutdown(); return;
         }
+        var uiPreview = string.Equals(Environment.GetEnvironmentVariable("PIULINK_UI_PREVIEW"), "1", StringComparison.Ordinal);
+        if (uiPreview)
+        {
+            System.Windows.Media.RenderOptions.ProcessRenderMode =
+                System.Windows.Interop.RenderMode.SoftwareOnly;
+            PiuLink.Desktop.WindowChrome.Register();
+            LocalizationService.Instance.SetLanguage(HostPreferences.Language);
+            base.OnStartup(e);
+            var previewWindow = new MainWindow();
+            MainWindow = previewWindow;
+            ShutdownMode = ShutdownMode.OnMainWindowClose;
+            if (string.Equals(Environment.GetEnvironmentVariable("PIULINK_UI_PREVIEW_STAGE"), "console", StringComparison.OrdinalIgnoreCase))
+            {
+                previewWindow.SetConsoleMode(true);
+            }
+            previewWindow.ShowInTaskbar = true;
+            previewWindow.Show();
+            previewWindow.Activate();
+            return;
+        }
+
         var signIn = e.Args.Contains("--sign-in", StringComparer.OrdinalIgnoreCase);
         var silent = e.Args.Contains("--silent", StringComparer.OrdinalIgnoreCase);
         if (signIn)

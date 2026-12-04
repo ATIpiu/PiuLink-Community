@@ -136,6 +136,95 @@ pub(crate) fn approve_local_request(
         .map(LocalHostSummary::from_state)
 }
 
+pub(crate) fn disable_local_invite(
+    executable: &Path,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target
+        .request(access::Command::Disable, stop)
+        .map(LocalHostSummary::from_state)
+}
+
+pub(crate) fn load_logs() -> Result<String, String> {
+    logs::recent()
+}
+
+pub(crate) fn clear_logs() -> Result<(), String> {
+    logs::clear()
+}
+
+pub(crate) fn log_directory() -> Result<PathBuf, String> {
+    logs::directory()
+}
+
+pub(crate) fn installed_version_label(executable: &Path) -> String {
+    if let Some(inst) = system::installation(executable) {
+        inst.version
+    } else {
+        include_str!("../installer-version.txt").trim().to_owned()
+    }
+}
+
+pub(crate) fn upload_diagnostics(executable: &Path, description: &str) -> Result<String, String> {
+    let version = installed_version_label(executable);
+    logs::upload(&version, description)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UpdateRelease {
+    pub version: String,
+    pub bytes: u64,
+    inner: update::Release,
+}
+
+#[derive(Clone)]
+pub(crate) struct PreparedUpdate {
+    pub path: PathBuf,
+    pub downloaded: u64,
+    pub reused: u64,
+    inner: update::Prepared,
+}
+
+impl PreparedUpdate {
+    pub(crate) fn verify(&self, cancelled: &AtomicBool) -> Result<(), String> {
+        self.inner.verify(cancelled)
+    }
+}
+
+pub(crate) fn check_for_update(
+    executable: &Path,
+    cancelled: &AtomicBool,
+) -> Result<Option<UpdateRelease>, String> {
+    let inst = system::installation(executable).ok_or_else(|| {
+        "当前运行为便携版或开发构建，仅 Windows 整合安装版支持在线增量更新。".to_owned()
+    })?;
+    Ok(update::check(&inst, cancelled)?.map(|inner| UpdateRelease {
+        version: inner.version.clone(),
+        bytes: inner.bytes,
+        inner,
+    }))
+}
+
+pub(crate) fn prepare_update(
+    executable: &Path,
+    release: &UpdateRelease,
+    cancelled: &AtomicBool,
+) -> Result<PreparedUpdate, String> {
+    let inst = system::installation(executable).ok_or_else(|| {
+        "当前运行为便携版或开发构建，仅 Windows 整合安装版支持在线增量更新。".to_owned()
+    })?;
+    let prepared = update::prepare(&inst, &release.inner, cancelled)?;
+    Ok(PreparedUpdate {
+        path: prepared.path.clone(),
+        downloaded: prepared.downloaded,
+        reused: prepared.reused,
+        inner: prepared,
+    })
+}
+
 const WORKER_COMPLETE: u32 = WM_APP + 21;
 const WIDTH: i32 = 752;
 const HEIGHT: i32 = 580;

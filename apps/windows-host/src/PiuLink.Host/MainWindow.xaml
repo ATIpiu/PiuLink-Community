@@ -17,7 +17,7 @@
         WindowStartupLocation="CenterScreen"
         UseLayoutRounding="True">
   <shell:WindowChrome.WindowChrome>
-    <shell:WindowChrome CaptionHeight="38"
+    <shell:WindowChrome CaptionHeight="42"
                         ResizeBorderThickness="6"
                         GlassFrameThickness="0"
                         CornerRadius="12"
@@ -74,153 +74,549 @@
         <Setter Property="Padding" Value="13,4" />
         <Setter Property="FontSize" Value="12.5" />
       </Style>
+
+      <Style x:Key="MatteActionRowButtonStyle" TargetType="Button">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="10,11" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="Button">
+              <Border x:Name="RowSurface"
+                      Background="{TemplateBinding Background}"
+                      CornerRadius="12"
+                      Padding="{TemplateBinding Padding}">
+                <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                  VerticalAlignment="Center" />
+              </Border>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                  <Setter TargetName="RowSurface" Property="Background" Value="#143D5964" />
+                </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                  <Setter TargetName="RowSurface" Property="Background" Value="#223D5964" />
+                </Trigger>
+                <Trigger Property="IsKeyboardFocused" Value="True">
+                  <Setter TargetName="RowSurface" Property="BorderBrush" Value="{DynamicResource WarmAccentBrush}" />
+                  <Setter TargetName="RowSurface" Property="BorderThickness" Value="1" />
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
     </ResourceDictionary>
   </Window.Resources>
 
   <Grid x:Name="WindowRootGrid" Background="{DynamicResource BackgroundBrush}">
-    <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="196" />
-      <ColumnDefinition Width="*" />
-    </Grid.ColumnDefinitions>
-
-    <!-- AirBuddy 2 Seamless Vibrancy Sidebar -->
-    <Border Grid.Column="0"
-            Background="{DynamicResource SidebarBrush}"
-            BorderBrush="{DynamicResource DividerBrush}"
-            BorderThickness="0,0,1,0">
+    <!-- Matte Glass Organic Backdrop: 3 Soft-Blurred Folds + Frosted Glass Veil -->
+    <Grid IsHitTestVisible="False" ClipToBounds="True">
+      <Rectangle Fill="#DCE5E7" />
       <Grid>
-        <Grid.RowDefinitions>
-          <RowDefinition Height="Auto" />
-          <RowDefinition Height="*" />
-          <RowDefinition Height="Auto" />
-        </Grid.RowDefinitions>
-
-        <!-- Clean Brand Lockup -->
-        <Grid Margin="18,20,14,18">
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="36" />
-            <ColumnDefinition Width="*" />
-          </Grid.ColumnDefinitions>
-          <Border x:Name="BrandTile" Width="34" Height="34" CornerRadius="10"
-                  shell:WindowChrome.IsHitTestVisibleInChrome="True"
-                  Background="{Binding PlateBrush, ElementName=BrandArtwork}">
-            <art:HostArtwork x:Name="BrandArtwork" Symbol="Brand" Width="28" Height="28"/>
-          </Border>
-          <StackPanel Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center">
-            <TextBlock Text="PiuLink" FontFamily="{StaticResource DisplayFont}" FontSize="15.5" FontWeight="SemiBold" />
-            <TextBlock Text="{i18n:Loc Common.Host}" Foreground="{DynamicResource MutedBrush}" FontSize="11.5" />
-          </StackPanel>
-        </Grid>
-
-        <!-- 5 Clean AirBuddy / macOS Sequoia Navigation Items -->
-        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-          <Grid Margin="10,0">
-            <StackPanel>
-              <RadioButton x:Name="OverviewNavButton" Tag="{x:Static art:HostSymbol.Overview}" Content="{i18n:Loc Nav.Overview}"
-                           GroupName="Navigation"
-                           IsChecked="True"
-                           Style="{StaticResource HostNavigation}"
-                           Checked="OverviewNav_Checked" />
-              <RadioButton x:Name="DisplaysNavButton" Tag="{x:Static art:HostSymbol.Displays}" Content="{i18n:Loc Nav.Displays}"
-                           GroupName="Navigation"
-                           Style="{StaticResource HostNavigation}"
-                           Checked="DisplaysNav_Checked" />
-              <RadioButton x:Name="StreamingNavButton" Tag="{x:Static art:HostSymbol.StreamingHost}" Content="{i18n:Loc Nav.StreamingHost}"
-                           GroupName="Navigation"
-                           Style="{StaticResource HostNavigation}"
-                           Checked="StreamingNav_Checked" />
-              <RadioButton x:Name="NetworkNavButton" Tag="{x:Static art:HostSymbol.PrivateNetwork}" Content="{i18n:Loc Nav.PrivateNetwork}"
-                           GroupName="Navigation"
-                           Style="{StaticResource HostNavigation}"
-                           Checked="NetworkNav_Checked" />
-
-              <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="10,10,10,10" />
-
-              <RadioButton x:Name="DiagnosticsNavButton" Tag="{x:Static art:HostSymbol.Diagnostics}" Content="{i18n:Loc Nav.Diagnostics}"
-                           GroupName="Navigation"
-                           Style="{StaticResource HostNavigation}"
-                           Checked="DiagnosticsNav_Checked" />
-
-              <!-- Collapsed compatibility stubs for programmatic routing -->
-              <RadioButton x:Name="VirtualDisplayNavButton" Tag="{x:Static art:HostSymbol.VirtualDisplay}" Content="{i18n:Loc Nav.VirtualDisplay}"
-                           GroupName="Navigation" Visibility="Collapsed" Checked="VirtualDisplayNav_Checked" />
-              <RadioButton x:Name="WakeOnLanNavButton" Tag="{x:Static art:HostSymbol.WakeOnLan}" Content="{i18n:Loc Nav.WakeOnLan}"
-                           GroupName="Navigation" Visibility="Collapsed" Checked="WakeOnLanNav_Checked" />
-              <RadioButton x:Name="AdvancedSettingsNavButton" Tag="{x:Static art:HostSymbol.AdvancedSettings}" Content="{i18n:Loc Nav.AdvancedSettings}"
-                           GroupName="Navigation" Visibility="Collapsed" Checked="AdvancedSettingsNav_Checked" />
-            </StackPanel>
-
-            <!-- Ultra-subtle invisible NavMarker preserved for programmatic Track() -->
-            <art:NavigationMarker x:Name="NavMarker" Width="0" Height="16" Opacity="0"
-                                  HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False"
-                                  Background="Transparent"/>
-          </Grid>
-        </ScrollViewer>
-
-        <!-- Minimal Sidebar Footer -->
-        <Border Grid.Row="2" Padding="18,12,16,16">
-          <TextBlock Text="ATIPiu Labs" Foreground="{DynamicResource SubtleBrush}" FontSize="11" />
-        </Border>
+        <Grid.Effect>
+          <BlurEffect Radius="88" KernelType="Gaussian" RenderingBias="Performance" />
+        </Grid.Effect>
+        <!-- Fold 1: Cool Teal-Slate Sweep -->
+        <Ellipse Width="780" Height="640" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="-240,-180,0,0" RenderTransformOrigin="0.5,0.5">
+          <Ellipse.RenderTransform>
+            <RotateTransform Angle="-22" />
+          </Ellipse.RenderTransform>
+          <Ellipse.Fill>
+            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+              <GradientStop Offset="0" Color="#385B66" />
+              <GradientStop Offset="0.52" Color="#547680" />
+              <GradientStop Offset="1" Color="#AFC6CC" />
+            </LinearGradientBrush>
+          </Ellipse.Fill>
+        </Ellipse>
+        <!-- Fold 2: Warm Cream-Linen Sweep -->
+        <Ellipse Width="740" Height="560" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-160,-180,0" RenderTransformOrigin="0.5,0.5">
+          <Ellipse.RenderTransform>
+            <RotateTransform Angle="16" />
+          </Ellipse.RenderTransform>
+          <Ellipse.Fill>
+            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+              <GradientStop Offset="0" Color="#EDE9E2" />
+              <GradientStop Offset="0.55" Color="#F6F3ED" />
+              <GradientStop Offset="1" Color="#C4C3BA" />
+            </LinearGradientBrush>
+          </Ellipse.Fill>
+        </Ellipse>
+        <!-- Fold 3: Warm Sand-Taupe Sweep -->
+        <Ellipse Width="820" Height="540" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-160,-220" RenderTransformOrigin="0.5,0.5">
+          <Ellipse.RenderTransform>
+            <RotateTransform Angle="-14" />
+          </Ellipse.RenderTransform>
+          <Ellipse.Fill>
+            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+              <GradientStop Offset="0" Color="#C1B5A7" />
+              <GradientStop Offset="0.52" Color="#E4DCD0" />
+              <GradientStop Offset="1" Color="#F4EEE6" />
+            </LinearGradientBrush>
+          </Ellipse.Fill>
+        </Ellipse>
       </Grid>
-    </Border>
+      <Rectangle Fill="#8CF7FAF8" />
+    </Grid>
 
-    <!-- Main Right Content Area -->
-    <Grid Grid.Column="1">
+    <!-- Main Shell: Unified Header Caption Strip + Stage Viewport -->
+    <Grid>
       <Grid.RowDefinitions>
-        <RowDefinition Height="36" />
-        <RowDefinition Height="Auto" />
+        <RowDefinition Height="42" />
         <RowDefinition Height="*" />
       </Grid.RowDefinitions>
 
-      <!-- Custom Immersive Caption Strip -->
+      <!-- Matte Glass Header Bar -->
       <Grid Grid.Row="0" Background="Transparent">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="*" />
           <ColumnDefinition Width="Auto" />
         </Grid.ColumnDefinitions>
-        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top" Margin="0,2,4,0"
+
+        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0"
                     shell:WindowChrome.IsHitTestVisibleInChrome="True">
-          <Button x:Name="MinimizeWindowButton" Style="{StaticResource CaptionButtonStyle}" Content="&#xE921;"
-                  ToolTip="最小化" AutomationProperties.Name="最小化" Click="MinimizeWindow_Click" />
+          <!-- Official PiuLink Portal Vector Mark (assets/brand/piulink-mark.svg) -->
+          <Border Width="28" Height="28" CornerRadius="8"
+                  Background="#D9FFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                  VerticalAlignment="Center">
+            <Viewbox Width="17" Height="17" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center">
+              <Canvas Width="1024" Height="1024">
+                <Path Data="M 448 350 L 304 266 C 244 231 186 274 186 342 V 682 C 186 750 244 793 304 758 L 448 674 Z"
+                      Stroke="#3D5964" StrokeThickness="88" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                <Path Data="M 576 350 L 720 266 C 780 231 838 274 838 342 V 682 C 838 750 780 793 720 758 L 576 674 Z"
+                      Stroke="#3D5964" StrokeThickness="88" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                <Path Data="M 448 486 H 576 V 538 H 448 Z" Fill="#3D5964" />
+              </Canvas>
+            </Viewbox>
+          </Border>
+          <TextBlock Text="PiuLink Host" FontFamily="{StaticResource DisplayFont}" FontSize="13.5" FontWeight="SemiBold"
+                     Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" Margin="9,0,0,0" />
+          <Button x:Name="BackToMatteHomeButton"
+                  Visibility="Collapsed"
+                  Click="SwitchToMatteHome_Click"
+                  Style="{StaticResource CompactPillButtonStyle}"
+                  MinHeight="27"
+                  Padding="11,3"
+                  FontSize="12"
+                  Margin="14,0,0,0"
+                  VerticalAlignment="Center"
+                  Content="← 返回简洁主页" />
+        </StackPanel>
+
+        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0"
+                    shell:WindowChrome.IsHitTestVisibleInChrome="True">
+          <Button x:Name="MinimizeWindowButton" Style="{StaticResource CaptionButtonStyle}"
+                  ToolTip="最小化" AutomationProperties.Name="最小化" Click="MinimizeWindow_Click">
+            <TextBlock Text="&#xE921;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" />
+          </Button>
           <Button x:Name="MaximizeWindowButton" Style="{StaticResource CaptionButtonStyle}"
                   ToolTip="最大化 / 还原" AutomationProperties.Name="最大化" Click="MaximizeWindow_Click">
             <TextBlock x:Name="MaximizeWindowGlyph" Text="&#xE922;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" />
           </Button>
-          <Button x:Name="CloseWindowButton" Style="{StaticResource CaptionCloseButtonStyle}" Content="&#xE8BB;"
-                  ToolTip="最小化到系统托盘" AutomationProperties.Name="关闭到托盘" Click="CloseWindow_Click" />
+          <Button x:Name="CloseWindowButton" Style="{StaticResource CaptionCloseButtonStyle}"
+                  ToolTip="最小化到系统托盘" AutomationProperties.Name="关闭到托盘" Click="CloseWindow_Click">
+            <TextBlock Text="&#xE8BB;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" />
+          </Button>
         </StackPanel>
       </Grid>
 
-      <!-- Crisp Minimal Page Header -->
-      <Grid x:Name="HeaderBand" Grid.Row="1" Margin="26,0,24,14">
+      <!-- ========================================================================= -->
+      <!-- MATTE GLASS HOST HOME STAGE (Default Initial View)                        -->
+      <!-- ========================================================================= -->
+      <Grid x:Name="MatteHomeStage" Grid.Row="1" Visibility="Visible">
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <Grid MinHeight="520">
+            <Border Width="468"
+                    MaxWidth="500"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    Margin="24,10,24,26"
+                    Background="{DynamicResource FrostedCardGradientBrush}"
+                    BorderBrush="{DynamicResource GlassRimBrush}"
+                    BorderThickness="1.2"
+                    CornerRadius="24"
+                    Padding="24,22,24,18">
+              <Border.Effect>
+                <DropShadowEffect BlurRadius="34" ShadowDepth="8" Direction="270" Opacity="0.16" Color="#324E58" />
+              </Border.Effect>
+              <StackPanel>
+                <!-- Hero Card Header -->
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <TextBlock Text="让此电脑被连接"
+                             FontFamily="{StaticResource DisplayFont}"
+                             FontSize="20"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource TextBrush}"
+                             VerticalAlignment="Center" />
+                  <Border Grid.Column="1"
+                          Background="#EBFFFFFF"
+                          BorderBrush="{DynamicResource BorderBrush}"
+                          BorderThickness="1"
+                          CornerRadius="10"
+                          Padding="10,4"
+                          VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal">
+                      <TextBlock Text="&#xE7F4;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5"
+                                 Foreground="{DynamicResource PrimaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                      <TextBlock x:Name="MatteHostNameText"
+                                 Text="PiuLink Host"
+                                 FontSize="12"
+                                 FontWeight="SemiBold"
+                                 Foreground="{DynamicResource TextBrush}"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Border>
+                </Grid>
+
+                <!-- Live Readiness Status Pill -->
+                <Border Background="#B8EEF4F3"
+                        BorderBrush="{DynamicResource BorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="12,9"
+                        Margin="0,14,0,0">
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Border x:Name="MatteEngineDot" Width="7.5" Height="7.5" CornerRadius="4"
+                            Background="{DynamicResource SubtleBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <TextBlock x:Name="MatteEngineStatusText"
+                               Grid.Column="1"
+                               Text="正在检查被控服务与网络…"
+                               FontSize="12.5"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource TextBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center"
+                               Margin="0,0,8,0" />
+                    <TextBlock Grid.Column="2"
+                               Text="Host"
+                               FontSize="11.5"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource SubtleBrush}"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+
+                <!-- Live Capability & Invite Hint -->
+                <TextBlock x:Name="MatteCapabilityText"
+                           Text="虚拟屏 · OpenSSH · Tailscale · 已授权 0 台设备"
+                           FontSize="11.5"
+                           Foreground="{DynamicResource MutedBrush}"
+                           TextWrapping="Wrap"
+                           Margin="2,10,2,0" />
+                <TextBlock x:Name="MatteInviteHintText"
+                           Text="生成 P2P 邀请，在另一台设备上打开。"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource TextBrush}"
+                           TextWrapping="Wrap"
+                           Margin="2,4,2,0" />
+
+                <!-- Live Stream Pill on Matte Home (visible when streaming) -->
+                <Border x:Name="MatteLiveSessionBanner"
+                        Visibility="Collapsed"
+                        Background="{DynamicResource SuccessFillBrush}"
+                        BorderBrush="#4D2E7D5B"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="12,8"
+                        Margin="0,12,0,0">
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="MatteLiveSessionText"
+                               Text="正在被远程连接"
+                               FontSize="12.5"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource SuccessBrush}"
+                               VerticalAlignment="Center" />
+                    <Button Grid.Column="1"
+                            Content="断开串流"
+                            Style="{StaticResource DangerCompactPillStyle}"
+                            Click="DisconnectActiveStream_Click" />
+                  </Grid>
+                </Border>
+
+                <!-- Incoming Pairing Request Pill on Matte Home -->
+                <Border Visibility="{Binding Visibility, ElementName=PunchApproval}"
+                        Background="{DynamicResource WarningFillBrush}"
+                        BorderBrush="#4DA86820"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="12,9"
+                        Margin="0,12,0,0">
+                  <DockPanel>
+                    <Button DockPanel.Dock="Right" Content="忽略" Style="{StaticResource CompactPillButtonStyle}"
+                            Click="DeclinePunch_Click" Margin="6,0,0,0" VerticalAlignment="Center" />
+                    <Button DockPanel.Dock="Right" Content="{Binding Content, ElementName=PunchApproval}" Style="{StaticResource PrimaryCompactPillStyle}"
+                            Click="ApprovePunch_Click" VerticalAlignment="Center" />
+                    <TextBlock Text="收到远程配对请求" FontSize="12.5" FontWeight="SemiBold"
+                               Foreground="{DynamicResource WarningBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                  </DockPanel>
+                </Border>
+
+                <!-- Primary Invite Actions -->
+                <Button x:Name="MatteGenerateInviteButton"
+                        Style="{StaticResource PrimaryButtonStyle}"
+                        MinHeight="40"
+                        Margin="0,15,0,0"
+                        Click="Invite_Click">
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="&#xE71B;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <TextBlock x:Name="MatteGenerateInviteLabel" Text="生成 P2P 邀请" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+
+                <Grid Margin="0,9,0,0">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="8" />
+                    <ColumnDefinition Width="*" />
+                  </Grid.ColumnDefinitions>
+                  <Button x:Name="MatteShowQrButton" Grid.Column="0" MinHeight="35" Click="ShowInviteQr">
+                    <StackPanel Orientation="Horizontal">
+                      <TextBlock Text="&#xED14;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12.5" Foreground="{DynamicResource PrimaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                      <TextBlock Text="显示二维码" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+                  <Button x:Name="MatteCopyInviteButton" Grid.Column="2" MinHeight="35" Click="Invite_Click">
+                    <StackPanel Orientation="Horizontal">
+                      <TextBlock Text="&#xE8C8;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12.5" Foreground="{DynamicResource PrimaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                      <TextBlock Text="复制邀请" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+                </Grid>
+
+                <Button x:Name="MatteStopInviteButton"
+                        Content="关闭当前邀请"
+                        Style="{StaticResource DangerCompactPillStyle}"
+                        Visibility="{Binding Visibility, ElementName=StopInviteButton}"
+                        Click="StopInvite_Click"
+                        Margin="0,8,0,0" />
+
+                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,16,0,6" />
+
+                <!-- 5 Clean Action Rows -->
+                <Button x:Name="MatteSecurityRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="OpenSecurityAccess_Click">
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="26" />
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="&#xE8D7;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="安全密码与访问授权" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
+                  </Grid>
+                </Button>
+
+                <Button x:Name="MatteWebAccessRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="OpenWebAccess">
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="26" />
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="&#xE774;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="网页访问" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
+                  </Grid>
+                </Button>
+
+                <Button x:Name="MatteSendFilesRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="SendFilesToPhone_Click">
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="26" />
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="&#xE724;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="发送文件到手机" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
+                  </Grid>
+                </Button>
+
+                <Button x:Name="MatteDisplaysRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="OpenDisplaysConsole_Click">
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="26" />
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="&#xE7F4;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1" Text="显示器与虚拟超级屏" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
+                  </Grid>
+                </Button>
+
+                <Button x:Name="MatteAdvancedConsoleRowButton" Style="{StaticResource MatteActionRowButtonStyle}" Click="SwitchToConsole_Click">
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="26" />
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="&#xE713;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Top" Margin="0,2,0,0" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                      <TextBlock Text="高级控制台与诊断" FontSize="13.5" FontWeight="Medium" />
+                      <TextBlock Text="Tailscale / 网络唤醒 / SSH / 日志 / 检查更新" FontSize="11" Foreground="{DynamicResource SubtleBrush}" Margin="0,1.5,0,0" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="2" Text="&#xE76C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" />
+                  </Grid>
+                </Button>
+
+                <!-- Card Footer -->
+                <DockPanel Margin="4,12,4,0">
+                  <TextBlock DockPanel.Dock="Right" Text="对应 Windows Host 功能入口" FontSize="11" Foreground="{DynamicResource SubtleBrush}" />
+                  <TextBlock x:Name="MatteVersionFooterText" Text="ATIPiu Labs" FontSize="11" Foreground="{DynamicResource SubtleBrush}" />
+                </DockPanel>
+              </StackPanel>
+            </Border>
+          </Grid>
+        </ScrollViewer>
+      </Grid>
+
+      <!-- ========================================================================= -->
+      <!-- 8-PAGE DETAIL CONSOLE STAGE (Toggled via "高级控制台与诊断")              -->
+      <!-- ========================================================================= -->
+      <Grid x:Name="ConsoleStage" Grid.Row="1" Visibility="Collapsed">
         <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="196" />
           <ColumnDefinition Width="*" />
-          <ColumnDefinition Width="Auto" />
         </Grid.ColumnDefinitions>
-        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,14,0">
-          <TextBlock x:Name="PageTitle" Text="{i18n:Loc Nav.Overview}" Style="{StaticResource PageTitleStyle}" FontSize="22" LineHeight="28" />
-          <TextBlock x:Name="PageSubtitle"
-                     Text="{i18n:Loc Page.Overview.Subtitle}"
-                     Style="{StaticResource BodyMutedStyle}"
-                     FontSize="12.5"
-                     TextTrimming="CharacterEllipsis"
-                     Margin="0,2,0,0" />
-          <art:HostArtwork x:Name="PageArtwork" Width="0" Height="0" Visibility="Collapsed" Symbol="Overview" />
-        </StackPanel>
-        <Button x:Name="RefreshButton"
-                Grid.Column="1"
-                Content="↻"
-                Style="{StaticResource IconButtonStyle}"
-                FontFamily="{StaticResource SystemFont}"
-                FontSize="17"
-                VerticalAlignment="Center"
-                ToolTip="{i18n:Loc Toolbar.RefreshDiagnostics}"
-                AutomationProperties.Name="{i18n:Loc Toolbar.RefreshDiagnostics}"
-                Click="Refresh_Click" />
-      </Grid>
 
-      <!-- Page Viewport -->
-      <Grid Grid.Row="2" Margin="26,0,24,18" ClipToBounds="True">
+        <!-- Matte Glass Frosted Sidebar -->
+        <Border Grid.Column="0"
+                Background="{DynamicResource SidebarBrush}"
+                BorderBrush="{DynamicResource DividerBrush}"
+                BorderThickness="0,1,1,0">
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="*" />
+              <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Clean Brand Lockup -->
+            <Grid Margin="18,16,14,14">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="36" />
+                <ColumnDefinition Width="*" />
+              </Grid.ColumnDefinitions>
+              <Border x:Name="BrandTile" Width="34" Height="34" CornerRadius="10"
+                      Background="{Binding PlateBrush, ElementName=BrandArtwork}"
+                      BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
+                <art:HostArtwork x:Name="BrandArtwork" Symbol="Brand" Width="28" Height="28"/>
+              </Border>
+              <StackPanel Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center">
+                <TextBlock Text="PiuLink" FontFamily="{StaticResource DisplayFont}" FontSize="15.5" FontWeight="SemiBold" />
+                <TextBlock Text="{i18n:Loc Common.Host}" Foreground="{DynamicResource MutedBrush}" FontSize="11.5" />
+              </StackPanel>
+            </Grid>
+
+            <!-- Navigation Items -->
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+              <Grid Margin="10,0">
+                <StackPanel>
+                  <RadioButton x:Name="OverviewNavButton" Tag="{x:Static art:HostSymbol.Overview}" Content="{i18n:Loc Nav.Overview}"
+                               GroupName="Navigation"
+                               IsChecked="True"
+                               Style="{StaticResource HostNavigation}"
+                               Checked="OverviewNav_Checked" />
+                  <RadioButton x:Name="DisplaysNavButton" Tag="{x:Static art:HostSymbol.Displays}" Content="{i18n:Loc Nav.Displays}"
+                               GroupName="Navigation"
+                               Style="{StaticResource HostNavigation}"
+                               Checked="DisplaysNav_Checked" />
+                  <RadioButton x:Name="StreamingNavButton" Tag="{x:Static art:HostSymbol.StreamingHost}" Content="{i18n:Loc Nav.StreamingHost}"
+                               GroupName="Navigation"
+                               Style="{StaticResource HostNavigation}"
+                               Checked="StreamingNav_Checked" />
+                  <RadioButton x:Name="NetworkNavButton" Tag="{x:Static art:HostSymbol.PrivateNetwork}" Content="{i18n:Loc Nav.PrivateNetwork}"
+                               GroupName="Navigation"
+                               Style="{StaticResource HostNavigation}"
+                               Checked="NetworkNav_Checked" />
+
+                  <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="10,10,10,10" />
+
+                  <RadioButton x:Name="DiagnosticsNavButton" Tag="{x:Static art:HostSymbol.Diagnostics}" Content="{i18n:Loc Nav.Diagnostics}"
+                               GroupName="Navigation"
+                               Style="{StaticResource HostNavigation}"
+                               Checked="DiagnosticsNav_Checked" />
+
+                  <!-- Collapsed compatibility stubs for programmatic routing -->
+                  <RadioButton x:Name="VirtualDisplayNavButton" Tag="{x:Static art:HostSymbol.VirtualDisplay}" Content="{i18n:Loc Nav.VirtualDisplay}"
+                               GroupName="Navigation" Visibility="Collapsed" Checked="VirtualDisplayNav_Checked" />
+                  <RadioButton x:Name="WakeOnLanNavButton" Tag="{x:Static art:HostSymbol.WakeOnLan}" Content="{i18n:Loc Nav.WakeOnLan}"
+                               GroupName="Navigation" Visibility="Collapsed" Checked="WakeOnLanNav_Checked" />
+                  <RadioButton x:Name="AdvancedSettingsNavButton" Tag="{x:Static art:HostSymbol.AdvancedSettings}" Content="{i18n:Loc Nav.AdvancedSettings}"
+                               GroupName="Navigation" Visibility="Collapsed" Checked="AdvancedSettingsNav_Checked" />
+                </StackPanel>
+
+                <!-- Ultra-subtle invisible NavMarker preserved for programmatic Track() -->
+                <art:NavigationMarker x:Name="NavMarker" Width="0" Height="16" Opacity="0"
+                                      HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False"
+                                      Background="Transparent"/>
+              </Grid>
+            </ScrollViewer>
+
+            <!-- Minimal Sidebar Footer -->
+            <Border Grid.Row="2" Padding="18,12,16,16">
+              <TextBlock Text="ATIPiu Labs" Foreground="{DynamicResource SubtleBrush}" FontSize="11" />
+            </Border>
+          </Grid>
+        </Border>
+
+        <!-- Main Right Content Area -->
+        <Border Grid.Column="1" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Background="#38FFFFFF">
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <!-- Crisp Minimal Page Header -->
+            <Grid x:Name="HeaderBand" Grid.Row="0" Margin="26,14,24,14">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,14,0">
+                <TextBlock x:Name="PageTitle" Text="{i18n:Loc Nav.Overview}" Style="{StaticResource PageTitleStyle}" FontSize="22" LineHeight="28" />
+                <TextBlock x:Name="PageSubtitle"
+                           Text="{i18n:Loc Page.Overview.Subtitle}"
+                           Style="{StaticResource BodyMutedStyle}"
+                           FontSize="12.5"
+                           TextTrimming="CharacterEllipsis"
+                           Margin="0,2,0,0" />
+                <art:HostArtwork x:Name="PageArtwork" Width="0" Height="0" Visibility="Collapsed" Symbol="Overview" />
+              </StackPanel>
+              <Button x:Name="RefreshButton"
+                      Grid.Column="1"
+                      Content="↻"
+                      Style="{StaticResource IconButtonStyle}"
+                      FontFamily="{StaticResource SystemFont}"
+                      FontSize="17"
+                      VerticalAlignment="Center"
+                      ToolTip="{i18n:Loc Toolbar.RefreshDiagnostics}"
+                      AutomationProperties.Name="{i18n:Loc Toolbar.RefreshDiagnostics}"
+                      Click="Refresh_Click" />
+            </Grid>
+
+            <!-- Page Viewport -->
+            <Grid Grid.Row="1" Margin="26,0,24,18" ClipToBounds="True">
 
         <!-- ========================================================================= -->
         <!-- PAGE 1: CONNECT / OVERVIEW (AirPods Pairing Hero + Inset Grouped Rows)    -->
@@ -235,7 +631,7 @@
             <Border x:Name="LiveSessionBanner"
                     Visibility="Collapsed"
                     Background="{DynamicResource SuccessFillBrush}"
-                    BorderBrush="#5930D158"
+                    BorderBrush="#4D2E7D5B"
                     BorderThickness="1"
                     CornerRadius="16"
                     Padding="16,12"
@@ -247,7 +643,7 @@
                   <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <Border x:Name="LiveSessionIconSurface" Width="34" Height="34" CornerRadius="10"
-                        Background="#2E30D158" VerticalAlignment="Center" Margin="0,0,12,0">
+                        Background="#242E7D5B" VerticalAlignment="Center" Margin="0,0,12,0">
                   <Border x:Name="LiveSessionDot" Width="10" Height="10" CornerRadius="5"
                           Background="{DynamicResource SuccessBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
                 </Border>
@@ -268,14 +664,14 @@
             <!-- Floating Pairing Request Card -->
             <Border x:Name="IncomingApprovalBanner"
                     Visibility="{Binding Visibility, ElementName=PunchApproval}"
-                    Background="#23252A"
-                    BorderBrush="#4DF2F2F5"
+                    Background="{DynamicResource FrostedCardGradientBrush}"
+                    BorderBrush="{DynamicResource WarmAccentBorderBrush}"
                     BorderThickness="1"
                     CornerRadius="18"
                     Padding="16,13"
                     Margin="0,0,0,12">
               <DockPanel>
-                <Border DockPanel.Dock="Left" Width="36" Height="36" CornerRadius="11" Background="#2A2C32" Margin="0,0,12,0" VerticalAlignment="Center">
+                <Border DockPanel.Dock="Left" Width="36" Height="36" CornerRadius="11" Background="{DynamicResource ControlBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" Margin="0,0,12,0" VerticalAlignment="Center">
                   <art:HostArtwork Symbol="Shield" Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 </Border>
                 <Button x:Name="DeclinePunchButton" DockPanel.Dock="Right" Content="忽略" Style="{StaticResource CompactPillButtonStyle}" Click="DeclinePunch_Click" Margin="8,0,0,0" VerticalAlignment="Center" />
@@ -291,20 +687,14 @@
             <!-- ========================================================= -->
             <!-- Asymmetric Spatial Hero Pairing Pass                      -->
             <!-- ========================================================= -->
-            <Border CornerRadius="22"
-                    BorderBrush="#26FFFFFF"
+            <Border Background="{DynamicResource FrostedCardGradientBrush}"
+                    BorderBrush="{DynamicResource GlassRimBrush}"
                     BorderThickness="1"
+                    CornerRadius="22"
                     Padding="22,20"
                     Margin="0,0,0,12"
                     ClipToBounds="True"
                     SnapsToDevicePixels="True">
-              <Border.Background>
-                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                  <GradientStop Offset="0" Color="#24272D" />
-                  <GradientStop Offset="0.55" Color="#1E2025" />
-                  <GradientStop Offset="1" Color="#191B1F" />
-                </LinearGradientBrush>
-              </Border.Background>
 
               <Grid>
                 <!-- Subtle Ambient Emerald Aura -->
@@ -318,8 +708,8 @@
                          Opacity="0.16">
                   <Ellipse.Fill>
                     <RadialGradientBrush>
-                      <GradientStop Offset="0" Color="#30D158" />
-                      <GradientStop Offset="1" Color="#0030D158" />
+                      <GradientStop Offset="0" Color="#2E7D5B" />
+                      <GradientStop Offset="1" Color="#002E7D5B" />
                     </RadialGradientBrush>
                   </Ellipse.Fill>
                 </Ellipse>
@@ -333,7 +723,7 @@
                   <StackPanel x:Name="InviteRow" Grid.Column="0" VerticalAlignment="Center">
                     <!-- Live Aura Status Pill + Authorized Devices Counter Chip -->
                     <WrapPanel VerticalAlignment="Center" Margin="0,0,0,10">
-                      <Border Background="#141619" BorderBrush="#28FFFFFF" BorderThickness="1"
+                      <Border Background="#EBFFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
                               CornerRadius="12" Padding="10,4" Margin="0,0,8,4" VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal">
                           <Border x:Name="OverallStatusDot"
@@ -351,8 +741,8 @@
                       </Border>
 
                       <Border x:Name="HeroAuthorizedDevicesPill"
-                              Background="#2A2C32"
-                              BorderBrush="#22FFFFFF"
+                              Background="#D9FFFFFF"
+                              BorderBrush="{DynamicResource BorderBrush}"
                               BorderThickness="1"
                               CornerRadius="12"
                               Padding="10,4"
@@ -429,8 +819,8 @@
                   <Grid Grid.Column="1" Margin="14,0,0,0" VerticalAlignment="Center">
                     <Border x:Name="OverviewQrPlaceholder"
                             Width="144"
-                            Background="#25272D"
-                            BorderBrush="#24FFFFFF"
+                            Background="#D9FFFFFF"
+                            BorderBrush="{DynamicResource BorderBrush}"
                             BorderThickness="1"
                             CornerRadius="18"
                             Padding="14,16"
@@ -438,7 +828,7 @@
                             ToolTip="点击立即生成并展示配对二维码"
                             MouseLeftButtonUp="OverviewQrCard_Click">
                       <StackPanel HorizontalAlignment="Center">
-                        <Border Width="48" Height="48" CornerRadius="14" Background="#1C1E22" BorderBrush="#26FFFFFF" BorderThickness="1" HorizontalAlignment="Center">
+                        <Border Width="48" Height="48" CornerRadius="14" Background="#143D5964" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" HorizontalAlignment="Center">
                           <TextBlock Text="&#xED14;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="22" Foreground="{DynamicResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
                         </Border>
                         <TextBlock Text="二维码配对卡" FontSize="12.5" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,10,0,2" />
@@ -448,8 +838,8 @@
 
                     <Border x:Name="OverviewQrCard"
                             Visibility="Collapsed"
-                            Background="#2A2C32"
-                            BorderBrush="#33FFFFFF"
+                            Background="#EBFFFFFF"
+                            BorderBrush="{DynamicResource BorderBrush}"
                             BorderThickness="1"
                             CornerRadius="18"
                             Padding="10"
@@ -519,7 +909,7 @@
                       <TextBlock Text="本机连接地址" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
                     </StackPanel>
                   </DockPanel>
-                  <Border Background="#16181C" BorderBrush="#18FFFFFF" BorderThickness="1" CornerRadius="10" Padding="10,7" Margin="0,10,0,0">
+                  <Border Background="#99FFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="10,7" Margin="0,10,0,0">
                     <TextBlock x:Name="ConnectionText" Text="Waiting for diagnostics…"
                                FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
                                Foreground="{DynamicResource MutedBrush}" FontSize="11.5" TextWrapping="Wrap"/>
@@ -596,15 +986,15 @@
 
             <!-- Monitor Stage -->
             <Border x:Name="DisplayTopologyBoard"
-                    Background="#151619"
-                    BorderBrush="#24FFFFFF"
+                    Background="{DynamicResource PanelBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1"
                     CornerRadius="18"
                     Padding="18,14"
                     Margin="0,0,0,12">
               <StackPanel>
                 <DockPanel Margin="2,0,2,8">
-                  <Border DockPanel.Dock="Right" Background="#23252A" BorderBrush="#20FFFFFF" BorderThickness="1" CornerRadius="11" Padding="10,3">
+                  <Border DockPanel.Dock="Right" Background="#EBFFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="11" Padding="10,3">
                     <StackPanel Orientation="Horizontal">
                       <Border x:Name="DisplayInventoryStatusDot" Width="7" Height="7" CornerRadius="3.5" Background="{DynamicResource SubtleBrush}" Margin="0,0,6,0" VerticalAlignment="Center" />
                       <TextBlock x:Name="DisplayInventoryStatusText" Text="Not loaded" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
@@ -624,7 +1014,7 @@
                   <StackPanel>
                     <WrapPanel VerticalAlignment="Center">
                       <TextBlock Text="超级隐私屏幕 (VDD)" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0" />
-                      <Border Background="#23252A" BorderBrush="#20FFFFFF" BorderThickness="1" CornerRadius="10" Padding="8,2" VerticalAlignment="Center">
+                      <Border Background="#EBFFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="8,2" VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal">
                           <Border x:Name="VirtualDisplayManagerStatusDot" Width="6" Height="6" CornerRadius="3" Background="{DynamicResource SubtleBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
                           <TextBlock x:Name="VirtualDisplayManagerStateLabel" Text="Checking" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
@@ -741,11 +1131,11 @@
                   </Grid.ColumnDefinitions>
                   <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="{i18n:Loc Devices.AuthorizedTitle}" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
-                    <Border Background="#2A2C32" BorderBrush="#22FFFFFF" BorderThickness="1"
+                    <Border Background="#183D5964" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
                             CornerRadius="10" Padding="8,1.5" Margin="8,0,0,0" VerticalAlignment="Center">
                       <TextBlock x:Name="SunshineClientsCountText" Text="0" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource WarmAccentBrush}" />
                     </Border>
-                    <Border Background="#23252A" CornerRadius="10" Padding="8,2" Margin="8,0,0,0" VerticalAlignment="Center">
+                    <Border Background="#EBFFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="8,2" Margin="8,0,0,0" VerticalAlignment="Center">
                       <StackPanel Orientation="Horizontal">
                         <Border x:Name="SunshineNativeStatusDot" Width="6" Height="6" CornerRadius="3" Background="{DynamicResource SubtleBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
                         <TextBlock x:Name="SunshineNativeStatusText" Text="Checking" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
@@ -759,14 +1149,14 @@
                   </WrapPanel>
                 </Grid>
 
-                <Border x:Name="PairedDevicesEmptyPanel" Background="#23252A" BorderBrush="#18FFFFFF" BorderThickness="1" CornerRadius="13" Padding="16,14" Margin="0,12,0,0">
+                <Border x:Name="PairedDevicesEmptyPanel" Background="#99FFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="13" Padding="16,14" Margin="0,12,0,0">
                   <TextBlock x:Name="PairedDevicesEmptyText" Text="{i18n:Loc Devices.Empty}" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" />
                 </Border>
 
                 <ItemsControl x:Name="PairedDevicesItemsControl" Margin="0,10,0,0">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate>
-                      <Border Background="#23252A" BorderBrush="#1EFFFFFF" BorderThickness="1"
+                      <Border Background="#D9FFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
                               CornerRadius="13" Padding="14,10" Margin="0,4">
                         <Grid>
                           <Grid.ColumnDefinitions>
@@ -774,13 +1164,13 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                           </Grid.ColumnDefinitions>
-                          <Border Width="32" Height="32" CornerRadius="10" Background="#2E3037" VerticalAlignment="Center">
+                          <Border Width="32" Height="32" CornerRadius="10" Background="#143D5964" VerticalAlignment="Center">
                             <art:HostArtwork Symbol="Device" Width="17" Height="17" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                           </Border>
                           <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <WrapPanel>
                               <TextBlock Text="{Binding Name}" FontSize="14" FontWeight="SemiBold" Margin="0,0,8,0" VerticalAlignment="Center" />
-                              <Border Background="#2E3037" CornerRadius="8" Padding="7,1.5" VerticalAlignment="Center">
+                              <Border Background="#183D5964" CornerRadius="8" Padding="7,1.5" VerticalAlignment="Center">
                                 <TextBlock Text="{Binding Badge}" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource WarmAccentBrush}" />
                               </Border>
                             </WrapPanel>
@@ -835,7 +1225,7 @@
                   <ColumnDefinition Width="*" />
                   <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <Border Width="34" Height="34" CornerRadius="10" Background="#282A30" BorderBrush="#1EFFFFFF" BorderThickness="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                <Border Width="34" Height="34" CornerRadius="10" Background="#143D5964" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" VerticalAlignment="Center" Margin="0,0,12,0">
                   <art:HostArtwork Symbol="Microphone" Width="18" Height="18" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 </Border>
                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
@@ -936,7 +1326,7 @@
                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,14,0">
                   <WrapPanel VerticalAlignment="Center">
                     <TextBlock Text="Tailscale 私有组网" FontSize="15" FontWeight="SemiBold" Margin="0,0,8,0" VerticalAlignment="Center" />
-                    <Border Background="#23252A" BorderBrush="#20FFFFFF" BorderThickness="1" CornerRadius="10" Padding="8,2" Margin="0,0,8,0" VerticalAlignment="Center">
+                    <Border Background="#EBFFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="8,2" Margin="0,0,8,0" VerticalAlignment="Center">
                       <StackPanel Orientation="Horizontal">
                         <Border x:Name="TailscaleGuideStatusDot" Width="6" Height="6" CornerRadius="3" Background="{DynamicResource SubtleBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
                         <TextBlock x:Name="TailscaleGuideStatusText" Text="Checking" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
@@ -1076,7 +1466,7 @@
                   <WrapPanel VerticalAlignment="Center">
                     <TextBlock Text="{i18n:Loc Language.Label}" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,12,2" />
                     <!-- Primary 4-Option Interactive Frosted Segmented Pill Track -->
-                    <Border Background="#151619" BorderBrush="#24FFFFFF" BorderThickness="1" CornerRadius="12" Padding="3" VerticalAlignment="Center">
+                    <Border Background="#99FFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="12" Padding="3" VerticalAlignment="Center">
                       <WrapPanel>
                         <Button x:Name="LangSystemPill" Content="跟随系统" Tag="system" Click="LanguagePill_Click" MinHeight="27" Padding="12,3" FontSize="12" Margin="1" />
                         <Button x:Name="LangZhCnPill" Content="简体中文" Tag="zh-CN" Click="LanguagePill_Click" MinHeight="27" Padding="12,3" FontSize="12" Margin="1" />
@@ -1164,7 +1554,7 @@
             <!-- Collapsed Expander 1: 展开详细系统与本机自检项 -->
             <Expander Header="展开详细系统与本机自检项" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Diagnostics}">
               <StackPanel>
-                <Border x:Name="LocalHostDiagnosticsPanel" Background="#23252A" BorderBrush="#1CFFFFFF" BorderThickness="1" CornerRadius="12" Padding="14,12" Margin="0,0,0,12">
+                <Border x:Name="LocalHostDiagnosticsPanel" Background="#CCFFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="12" Padding="14,12" Margin="0,0,0,12">
                   <StackPanel>
                     <TextBlock x:Name="LocalHostDiagnosisTitle" Text="正在检查本机连接…" FontSize="14.5" FontWeight="SemiBold" TextWrapping="Wrap" />
                     <TextBlock x:Name="LocalHostDiagnosisDetail" Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,8" />
@@ -1229,7 +1619,7 @@
                 <TextBlock x:Name="AdvancedStatusText" Visibility="Collapsed" />
 
                 <!-- Hardware Summary Footer -->
-                <Border Background="#23252A" CornerRadius="11" Padding="12,9" Margin="0,10,0,0">
+                <Border Background="#CCFFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="11" Padding="12,9" Margin="0,10,0,0">
                   <WrapPanel>
                     <TextBlock x:Name="DeviceText" Text="Detecting device…" FontSize="12.5" FontWeight="SemiBold" Margin="0,0,12,0" />
                     <TextBlock x:Name="SystemText" Text="Detecting Windows and CPU…" Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,0,12,0" />
@@ -1271,6 +1661,9 @@
         <ScrollViewer x:Name="VirtualDisplayPage" Visibility="Collapsed" />
         <ScrollViewer x:Name="WakeOnLanPage" Visibility="Collapsed" />
         <ScrollViewer x:Name="AdvancedSettingsPage" Visibility="Collapsed" />
+            </Grid>
+          </Grid>
+        </Border>
       </Grid>
     </Grid>
   </Grid>

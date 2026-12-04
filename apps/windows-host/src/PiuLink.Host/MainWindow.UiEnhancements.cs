@@ -37,6 +37,16 @@ public partial class MainWindow
         RenderDisplayTopologyVisual(null);
         UpdateHeroConnectionClarity();
 
+        if (MatteHostNameText is not null)
+        {
+            MatteHostNameText.Text = Environment.MachineName;
+        }
+        if (MatteVersionFooterText is not null)
+        {
+            var version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
+            MatteVersionFooterText.Text = $"ATIPiu Labs · v{version}";
+        }
+
         AutoStartCheck.Checked += (_, _) => SyncHomeBentoTiles();
         AutoStartCheck.Unchecked += (_, _) => SyncHomeBentoTiles();
         AutoStartCheck.Click += (_, _) => SyncHomeBentoTiles();
@@ -52,7 +62,135 @@ public partial class MainWindow
         {
             SyncHomeBentoTiles();
             SyncLanguagePills();
+            UpdateMatteHomeSummary();
         };
+    }
+
+    internal void SetConsoleMode(bool showConsole)
+    {
+        if (MatteHomeStage is null || ConsoleStage is null) return;
+        MatteHomeStage.Visibility = showConsole ? Visibility.Collapsed : Visibility.Visible;
+        ConsoleStage.Visibility = showConsole ? Visibility.Visible : Visibility.Collapsed;
+        if (BackToMatteHomeButton is not null)
+        {
+            BackToMatteHomeButton.Visibility = showConsole ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    private void SwitchToConsole_Click(object sender, RoutedEventArgs e)
+    {
+        SetConsoleMode(showConsole: true);
+    }
+
+    private void SwitchToMatteHome_Click(object sender, RoutedEventArgs e)
+    {
+        SetConsoleMode(showConsole: false);
+        UpdateMatteHomeSummary();
+    }
+
+    private void OpenDisplaysConsole_Click(object sender, RoutedEventArgs e)
+    {
+        SetConsoleMode(showConsole: true);
+        DisplaysNavButton.IsChecked = true;
+    }
+
+    private void SendFilesToPhone_Click(object sender, RoutedEventArgs e) =>
+        SendFilesToPhone();
+
+    private void OpenSecurityAccess_Click(object sender, RoutedEventArgs e)
+    {
+        if (DeviceAccessRequested())
+        {
+            var settingsPanel = BuildDeviceAccessSettings();
+            var scroller = new System.Windows.Controls.ScrollViewer
+            {
+                Content = settingsPanel,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                MaxHeight = Math.Max(320, SystemParameters.WorkArea.Height - 140),
+                Padding = new Thickness(20, 16, 20, 20)
+            };
+            var dialog = DesktopDialog.Create(InteractionWindow, "安全密码与访问授权", scroller, width: 560);
+            dialog.ShowDialog();
+            UpdateMatteHomeSummary();
+            return;
+        }
+
+        SetConsoleMode(showConsole: true);
+        StreamingNavButton.IsChecked = true;
+    }
+
+    internal void UpdateMatteHomeSummary()
+    {
+        if (MatteEngineStatusText is null || MatteEngineDot is null) return;
+
+        if (MatteHostNameText is not null)
+        {
+            var hostName = _snapshot?.DeviceName;
+            MatteHostNameText.Text = string.IsNullOrWhiteSpace(hostName) ? Environment.MachineName : hostName;
+        }
+
+        var count = EstimateAuthorizedDeviceCount();
+        var streaming = _sunshineOverview is { HasActiveStreams: true, ActiveStreamCount: > 0 };
+        var companionState = _displayCompanion?.IsListening == true ? "开" : (_isUiPreview ? "预览" : "待机");
+        var fileState = _fileTransferServer?.BoundEndpoint is not null ? "开" : (_isUiPreview ? "预览" : "待机");
+
+        if (streaming)
+        {
+            MatteEngineDot.Background = ResourceBrush("SuccessBrush");
+            MatteEngineStatusText.Text = $"正在串流 · {_sunshineOverview!.ActiveStreamCount} 台设备 · Companion:{companionState} · File:{fileState}";
+        }
+        else if (_snapshot is null)
+        {
+            MatteEngineDot.Background = ResourceBrush(_isUiPreview ? "SuccessBrush" : "SubtleBrush");
+            MatteEngineStatusText.Text = _isUiPreview
+                ? "UI 预览模式 · 被控引擎就绪 · 端口 48989/48990"
+                : $"正在检查被控引擎… · Companion:{companionState} · File:{fileState}";
+        }
+        else if (_snapshot.IsReady)
+        {
+            MatteEngineDot.Background = ResourceBrush("SuccessBrush");
+            MatteEngineStatusText.Text = $"被控引擎已就绪 · 端口 48989/48990 · Companion:{companionState} · File:{fileState}";
+        }
+        else
+        {
+            MatteEngineDot.Background = ResourceBrush("WarningBrush");
+            MatteEngineStatusText.Text = $"被控服务待就绪 · Companion:{companionState} · File:{fileState}";
+        }
+
+        if (MatteCapabilityText is not null)
+        {
+            var vddText = _virtualDisplayStatus?.Installed == true
+                ? (_virtualDisplayStatus.Enabled ? "虚拟屏(VDD):已开启" : "虚拟屏(VDD):已安装")
+                : "虚拟屏(VDD):未安装";
+            var tsText = _snapshot?.Tailscale.State == Core.Models.ComponentState.Ready
+                ? $"Tailscale:{_snapshot.TailscaleIp ?? "已连接"}"
+                : "局域网/P2P直连";
+            MatteCapabilityText.Text = $"{vddText} · {tsText} · 已授权 {count} 台设备";
+        }
+
+        if (MatteGenerateInviteLabel is not null)
+        {
+            MatteGenerateInviteLabel.Text = _publishedInvite is not null ? "复制 P2P 邀请" : "生成 P2P 邀请";
+        }
+
+        if (MatteInviteHintText is not null)
+        {
+            MatteInviteHintText.Text = _publishedInvite is not null
+                ? (string.IsNullOrWhiteSpace(InviteStatus?.Text) ? "P2P 邀请已开启，点击即可复制或展示二维码。" : InviteStatus.Text)
+                : "生成 P2P 邀请，在另一台设备上打开。";
+        }
+
+        if (MatteLiveSessionBanner is not null && MatteLiveSessionText is not null)
+        {
+            MatteLiveSessionBanner.Visibility = streaming ? Visibility.Visible : Visibility.Collapsed;
+            if (streaming)
+            {
+                MatteLiveSessionText.Text = _sunshineOverview!.ActiveStreamCount > 1
+                    ? $"正在被远程连接 · {_sunshineOverview.ActiveStreamCount} 台设备"
+                    : "正在被远程连接";
+            }
+        }
     }
 
     internal void SyncHomeBentoTiles()
@@ -184,6 +322,7 @@ public partial class MainWindow
             HeroStatusGlyph.Foreground = emerald;
             HeroStatusGlyphSurface.Background = ResourceBrush("SuccessFillBrush");
             if (HeroOnlineAura is not null) HeroOnlineAura.Opacity = 0.24;
+            UpdateMatteHomeSummary();
             return;
         }
 
@@ -197,6 +336,7 @@ public partial class MainWindow
             HeroStatusGlyph.Foreground = ResourceBrush("MutedBrush");
             HeroStatusGlyphSurface.Background = ResourceBrush("ControlBrush");
             if (HeroOnlineAura is not null) HeroOnlineAura.Opacity = 0.06;
+            UpdateMatteHomeSummary();
             return;
         }
 
@@ -222,6 +362,7 @@ public partial class MainWindow
             HeroStatusGlyphSurface.Background = ResourceBrush("WarningFillBrush");
             if (HeroOnlineAura is not null) HeroOnlineAura.Opacity = 0.06;
         }
+        UpdateMatteHomeSummary();
     }
 
     private void MinimizeWindow_Click(object sender, RoutedEventArgs e) =>
@@ -306,8 +447,8 @@ public partial class MainWindow
             }
 
             LiveSessionBanner.Background = ResourceBrush("SuccessFillBrush");
-            LiveSessionBanner.BorderBrush = new SolidColorBrush(Color.FromArgb(0x59, 0x30, 0xD1, 0x58));
-            LiveSessionIconSurface.Background = new SolidColorBrush(Color.FromArgb(0x2E, 0x30, 0xD1, 0x58));
+            LiveSessionBanner.BorderBrush = new SolidColorBrush(Color.FromArgb(0x4D, 0x2E, 0x7D, 0x5B));
+            LiveSessionIconSurface.Background = new SolidColorBrush(Color.FromArgb(0x24, 0x2E, 0x7D, 0x5B));
             LiveSessionDot.Background = ResourceBrush("SuccessBrush");
             LiveSessionTitle.Text = overview.ActiveStreamCount > 1
                 ? $"{LocalizationService.Instance.Translate("Session.LiveTitle")} · {overview.ActiveStreamCount} 台设备"
@@ -323,8 +464,8 @@ public partial class MainWindow
         if (overview is { HasRetainedApplication: true })
         {
             LiveSessionBanner.Background = ResourceBrush("WarningFillBrush");
-            LiveSessionBanner.BorderBrush = new SolidColorBrush(Color.FromArgb(0x59, 0xF2, 0xC9, 0x7D));
-            LiveSessionIconSurface.Background = new SolidColorBrush(Color.FromArgb(0x2A, 0xF2, 0xC9, 0x7D));
+            LiveSessionBanner.BorderBrush = new SolidColorBrush(Color.FromArgb(0x4D, 0xA8, 0x68, 0x20));
+            LiveSessionIconSurface.Background = new SolidColorBrush(Color.FromArgb(0x24, 0xA8, 0x68, 0x20));
             LiveSessionDot.Background = ResourceBrush("WarningBrush");
             LiveSessionTitle.Text = LocalizationService.Instance.Translate("Session.RetainedTitle");
             LiveSessionDetail.Text = "客户端已断开，可立即释放残留会话以便新设备重连。";
@@ -428,13 +569,13 @@ public partial class MainWindow
                 Margin = new Thickness(7, 5, 7, 5),
                 Padding = new Thickness(12, 10, 12, 10),
                 Background = isSelected
-                    ? new SolidColorBrush(Color.FromRgb(0x1E, 0x2F, 0x24))
-                    : new SolidColorBrush(Color.FromRgb(0x23, 0x25, 0x2A)),
+                    ? new SolidColorBrush(Color.FromRgb(0xE3, 0xF3, 0xEC))
+                    : new SolidColorBrush(Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF)),
                 BorderBrush = isSelected
                     ? ResourceBrush("SuccessBrush")
                     : display.IsVirtual
-                        ? new SolidColorBrush(Color.FromArgb(0x55, 0xF2, 0xF2, 0xF5))
-                        : new SolidColorBrush(Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF)),
+                        ? new SolidColorBrush(Color.FromArgb(0x55, 0x3D, 0x59, 0x64))
+                        : new SolidColorBrush(Color.FromArgb(0x26, 0x32, 0x4E, 0x58)),
                 BorderThickness = new Thickness(isSelected ? 1.5 : 1)
             };
 
@@ -444,27 +585,27 @@ public partial class MainWindow
             badgeRow.Children.Add(CreateTopologyBadge(
                 $"#{index}",
                 isSelected ? "TextBrush" : "MutedBrush",
-                Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF)));
+                Color.FromArgb(0x18, 0x32, 0x4E, 0x58)));
             if (display.IsVirtual)
             {
                 badgeRow.Children.Add(CreateTopologyBadge(
                     "超级屏",
                     "WarmAccentBrush",
-                    Color.FromArgb(0x26, 0xF2, 0xF2, 0xF5)));
+                    Color.FromArgb(0x20, 0x3D, 0x59, 0x64)));
             }
             else if (display.IsPrimary)
             {
                 badgeRow.Children.Add(CreateTopologyBadge(
                     "主屏",
                     "TextBrush",
-                    Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF)));
+                    Color.FromArgb(0x18, 0x32, 0x4E, 0x58)));
             }
             if (isSelected)
             {
                 badgeRow.Children.Add(CreateTopologyBadge(
                     state.ExclusiveDisplay ? "独占采集" : "正在采集",
                     "SuccessBrush",
-                    Color.FromArgb(0x2E, 0x30, 0xD1, 0x58)));
+                    Color.FromArgb(0x24, 0x2E, 0x7D, 0x5B)));
             }
             stack.Children.Add(badgeRow);
 
