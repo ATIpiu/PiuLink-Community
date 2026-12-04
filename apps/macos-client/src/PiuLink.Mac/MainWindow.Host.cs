@@ -147,6 +147,10 @@ public sealed partial class MainWindow
         Task? captureRefresh = null;
         RadioButton? overviewSection = null;
         RadioButton? deviceSection = null;
+        RadioButton? screenSection = null;
+        RadioButton? networkSection = null;
+        RadioButton? preferencesSection = null;
+        var logCard = HostCard("主机日志", Flow(viewLog));
         var hostFeedback = HostHint(string.Empty);
         var hostFeedbackCard = new Border { Classes = { "host-session" }, Child = hostFeedback, IsVisible = false };
         Avalonia.Automation.AutomationProperties.SetLiveSetting(hostFeedback, Avalonia.Automation.AutomationLiveSetting.Polite);
@@ -156,17 +160,35 @@ public sealed partial class MainWindow
             hostFeedback.Text = message;
             hostFeedbackCard.IsVisible = !string.IsNullOrEmpty(message);
         }
+        static void OpenSection(RadioButton? route, Control? target = null)
+        {
+            if (route is null) return;
+            route.IsChecked = true;
+            if (target is not null) Dispatcher.UIThread.Post(() => target.BringIntoView());
+        }
         HostMenuBar? hostMenu = null;
-        hostMenu = CreateHostMenuBar(
-            () => { if (macHostRoute is { } route) route.IsChecked = true; },
-            () => launch.IsEnabled ? ChangeHostStateAsync(true) : Task.CompletedTask,
-            () => stop.IsEnabled ? ChangeHostStateAsync(false) : Task.CompletedTask,
-            DisconnectSessionAsync,
-            () =>
+        hostMenu = CreateHostMenuBar(new HostMenuActions(
+            Show: () => OpenSection(macHostRoute),
+            Start: () => launch.IsEnabled ? ChangeHostStateAsync(true) : Task.CompletedTask,
+            Stop: () => stop.IsEnabled ? ChangeHostStateAsync(false) : Task.CompletedTask,
+            Disconnect: DisconnectSessionAsync,
+            Release: ReleaseSessionAsync,
+            OpenInvites: () => OpenSection(overviewSection, inviteCard),
+            CopyInvite: () => showLocalQr(true),
+            OpenFiles: () => OpenSection(networkSection, filesCard),
+            OpenScreens: () => OpenSection(screenSection),
+            OpenPreferences: () => OpenSection(preferencesSection),
+            OpenLogs: () => OpenSection(preferencesSection, logCard),
+            SetLogin: enabled =>
             {
-                if (overviewSection is { } inviteRoute) inviteRoute.IsChecked = true;
-                Dispatcher.UIThread.Post(() => inviteCard.BringIntoView());
-            }, SetHostFeedback);
+                OpenSection(overviewSection, startAtLogin);
+                ChangeLoginStartup(enabled);
+            },
+            ReportError: message =>
+            {
+                OpenSection(overviewSection);
+                SetHostFeedback(message);
+            }));
 
         void RefreshHostState()
         {
@@ -279,7 +301,9 @@ public sealed partial class MainWindow
                 !updatingDevices && !submitting && retainedSession.HasValue;
             hostMenu?.Update(new HostMenuState(running, changing, haveSessionState, activeSession,
                 launch.IsEnabled, stop.IsEnabled, disconnectSession.IsEnabled, optedInToAccess,
-                running && optedInToAccess ? host.PendingAccessApproval?.Id : null));
+                running && optedInToAccess ? host.PendingAccessApproval?.Id : null,
+                retainedSession, releaseSession.IsEnabled, loginStartup is not null, startAtLogin.IsChecked == true,
+                startAtLogin.IsVisible && startAtLogin.IsEnabled));
             var activeDisplayId = activeSession is { Phase: "streaming" } ? activeSession.DisplayId : null;
             onlineDot.Background = running ? HostOnline : HostMuted;
             onlineLabel.Text = activeDisplayId.HasValue ? "正在远程串流" : running ? "可连接" : "主机已停止";
@@ -753,14 +777,15 @@ public sealed partial class MainWindow
             }
             RefreshHostState();
         };
-        startAtLogin.Click += (_, _) =>
+        void ChangeLoginStartup(bool enabled)
         {
             if (loginStartup is not { } login) return;
-            try { loginMessage = login.SetEnabled(startAtLogin.IsChecked == true, (captureDisplay.SelectedItem as CaptureDisplayChoice)?.Id); }
+            try { loginMessage = login.SetEnabled(enabled, (captureDisplay.SelectedItem as CaptureDisplayChoice)?.Id); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             { loginMessage = "无法保存主机自启设置。"; }
             RefreshHostState();
-        };
+        }
+        startAtLogin.Click += (_, _) => ChangeLoginStartup(startAtLogin.IsChecked == true);
         loginSettings.Click += (_, _) => loginStartup?.OpenSettings();
         sessionDisplay.SelectionChanged += (_, _) => RefreshHostState();
         switchDisplay.Click += async (_, _) => await SwitchSessionDisplayAsync();
@@ -810,7 +835,7 @@ public sealed partial class MainWindow
             }
         }
         disconnectSession.Click += async (_, _) => await DisconnectSessionAsync();
-        releaseSession.Click += async (_, _) =>
+        async Task ReleaseSessionAsync()
         {
             if (!releaseSession.IsEnabled || retainedSession is not { } session) return;
             confirmingDisconnect = true;
@@ -826,7 +851,8 @@ public sealed partial class MainWindow
                 confirmingDisconnect = false;
                 if (!closed) RefreshHostState();
             }
-        };
+        }
+        releaseSession.Click += async (_, _) => await ReleaseSessionAsync();
         pin.TextChanged += (_, _) => RefreshHostState();
         pin.KeyDown += async (_, input) =>
         {
@@ -933,7 +959,7 @@ public sealed partial class MainWindow
             HostCard("macOS 权限",
                 HostHint("第一次串流时，macOS 可能提示允许屏幕与系统录音。当前串流会随远程键鼠操作重新检查辅助功能权限。"),
                 Flow(accessibility, recording)),
-            HostCard("主机日志", Flow(viewLog)),
+            logCard,
         };
         var tabs = new (string Title, string Subtitle, string Icon, Control[] Controls)[]
         {
@@ -979,9 +1005,17 @@ public sealed partial class MainWindow
                 if (section.IsLoaded) _ = MacPageMotion.EnterAsync(section, lifetime.Token);
             };
             if (ReferenceEquals(children, devices)) deviceSection = tab;
-            if (ReferenceEquals(children, network)) openNetwork.Click += (_, _) => tab.IsChecked = true;
+            if (ReferenceEquals(children, screens)) screenSection = tab;
+            if (ReferenceEquals(children, network))
+            {
+                networkSection = tab;
+                openNetwork.Click += (_, _) => tab.IsChecked = true;
+            }
             if (ReferenceEquals(children, settings))
+            {
+                preferencesSection = tab;
                 navigation.Children.Add(new Border { Height = 1, Background = HostDivider, Margin = new Thickness(10, 9) });
+            }
             navigation.Children.Add(tab);
             if (ReferenceEquals(children, overview))
             {

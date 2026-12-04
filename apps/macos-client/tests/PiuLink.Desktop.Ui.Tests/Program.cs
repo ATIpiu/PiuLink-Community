@@ -272,6 +272,12 @@ internal static class Program
                       MainWindow.DescribeHostMenu(pending with { PendingApproval = null }).Status == "等待客户端连接" &&
                       MainWindow.DescribeHostMenu(pending with { Running = false }).Status == "主机已停止",
                     "Mac menu bar reports only pending approvals from a running Host");
+                var retained = pending with { PendingApproval = null, RetainedSession = Guid.NewGuid(), CanRelease = true };
+                var retainedMenu = MainWindow.DescribeHostMenu(retained);
+                Check(retainedMenu.Status == "有可恢复会话" && retainedMenu.ShowDisconnect &&
+                      retainedMenu.DisconnectLabel == "清除可恢复会话…" && retainedMenu.DisconnectEnabled &&
+                      !MainWindow.DescribeHostMenu(retained with { Changing = true }).DisconnectEnabled,
+                    "Mac menu bar exposes retained session cleanup separately from active stream disconnect");
                 Check(!Control<Button>("切换串流屏幕").IsEffectivelyVisible && !Control<Button>("切换串流屏幕").IsEnabled,
                     "Mac Host only offers the live display switch for a verified active stream");
                 Check(!Control<Button>("创建虚拟屏幕").IsEnabled && !Control<Button>("移除虚拟屏幕").IsEnabled &&

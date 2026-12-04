@@ -10,11 +10,18 @@ public sealed partial class MainWindow
 {
     internal readonly record struct HostMenuState(
         bool Running, bool Changing, bool SessionKnown, MacHostSession? Session,
-        bool CanStart, bool CanStop, bool CanDisconnect, bool CanOpenInvites, Guid? PendingApproval = null);
+        bool CanStart, bool CanStop, bool CanDisconnect, bool CanOpenInvites, Guid? PendingApproval = null,
+        Guid? RetainedSession = null, bool CanRelease = false, bool LoginAvailable = false,
+        bool LoginEnabled = false, bool CanChangeLogin = false);
 
     internal readonly record struct HostMenuPresentation(
         string Status, string HostAction, bool HostActionEnabled,
-        bool ShowDisconnect, bool DisconnectEnabled, bool InvitationsEnabled);
+        bool ShowDisconnect, string DisconnectLabel, bool DisconnectEnabled, bool InvitationsEnabled);
+
+    private sealed record HostMenuActions(
+        Action Show, Func<Task> Start, Func<Task> Stop, Func<Task> Disconnect, Func<Task> Release,
+        Action OpenInvites, Func<Task> CopyInvite, Action OpenFiles, Action OpenScreens,
+        Action OpenPreferences, Action OpenLogs, Action<bool> SetLogin, Action<string> ReportError);
 
     internal static HostMenuPresentation DescribeHostMenu(HostMenuState state)
     {
@@ -26,22 +33,24 @@ public sealed partial class MainWindow
             { Session: { Phase: "streaming" } session } =>
                 $"正在串流 · {session.Width} × {session.Height} · {session.Fps} fps",
             { Session: not null } => "正在启动串流",
+            { RetainedSession: not null } => "有可恢复会话",
             { SessionKnown: true } => "等待客户端连接",
             _ => "正在获取会话状态…",
         };
         bool active = state.Running && state.Session is not null;
+        bool retained = state.Running && !active && state.RetainedSession.HasValue;
         return new HostMenuPresentation(
             status, state.Running ? "停止主机" : "启动主机",
             !state.Changing && (state.Running ? state.CanStop : state.CanStart),
-            active, active && !state.Changing && state.CanDisconnect,
+            active || retained, retained ? "清除可恢复会话…" : "断开串流…",
+            !state.Changing && (active && state.CanDisconnect || retained && state.CanRelease),
             state.Running && !state.Changing && state.CanOpenInvites);
     }
 
-    private HostMenuBar? CreateHostMenuBar(Action showHost, Func<Task> startHost, Func<Task> stopHost,
-        Func<Task> disconnectSession, Action openInvites, Action<string> reportError)
+    private HostMenuBar? CreateHostMenuBar(HostMenuActions actions)
     {
         if (!OperatingSystem.IsMacOS()) return null;
-        var menu = new HostMenuBar(this, showHost, startHost, stopHost, disconnectSession, openInvites, reportError);
+        var menu = new HostMenuBar(this, actions);
         Opened += async (_, _) =>
         {
             try { menu.Attach(); }
@@ -58,18 +67,20 @@ public sealed partial class MainWindow
     private sealed class HostMenuBar : IDisposable
     {
         private readonly MainWindow owner;
-        private readonly Action showHost;
-        private readonly Func<Task> startHost;
-        private readonly Func<Task> stopHost;
-        private readonly Func<Task> disconnectSession;
-        private readonly Action openInvites;
-        private readonly Action<string> reportError;
+        private readonly HostMenuActions actions;
 
         private readonly NativeMenuItem status = new() { IsEnabled = false };
         private readonly NativeMenuItem show = new();
         private readonly NativeMenuItem hostAction = new();
         private readonly NativeMenuItem disconnect = new() { Header = "断开串流" };
         private readonly NativeMenuItem invitations = new() { Header = "连接邀请…" };
+        private readonly NativeMenuItem copyInvite = new() { Header = "复制连接邀请" };
+        private readonly NativeMenuItem files = new() { Header = "发送文件…" };
+        private readonly NativeMenuItem screens = new() { Header = "管理屏幕…" };
+        private readonly NativeMenuItem preferences = new() { Header = "偏好设置…" };
+        private readonly NativeMenuItem logs = new() { Header = "主机日志…" };
+        private readonly NativeMenuItem login = new() { Header = "登录后自动启动主机", ToggleType = NativeMenuItemToggleType.CheckBox };
+        private readonly NativeMenuItem exit = new() { Header = "退出 PiuLink" };
 
         private TrayIcon? icon;
         private TrayIcons? icons;
@@ -78,16 +89,10 @@ public sealed partial class MainWindow
         private bool disposed;
         private nint dockAttention;
 
-        internal HostMenuBar(MainWindow owner, Action showHost, Func<Task> startHost, Func<Task> stopHost,
-            Func<Task> disconnectSession, Action openInvites, Action<string> reportError)
+        internal HostMenuBar(MainWindow owner, HostMenuActions actions)
         {
             this.owner = owner;
-            this.showHost = showHost;
-            this.startHost = startHost;
-            this.stopHost = stopHost;
-            this.disconnectSession = disconnectSession;
-            this.openInvites = openInvites;
-            this.reportError = reportError;
+            this.actions = actions;
         }
 
         internal void Attach()
@@ -97,12 +102,32 @@ public sealed partial class MainWindow
             show.Click += (_, _) => RevealHost();
             hostAction.Click += async (_, _) => await RunActionAsync(ChangeHostAsync);
             disconnect.Click += async (_, _) => await RunActionAsync(DisconnectAsync);
-            invitations.Click += (_, _) =>
+            void Open(NativeMenuItem item, Action action) => item.Click += (_, _) =>
             {
-                if (!invitations.IsEnabled || disposed) return;
+                if (!item.IsEnabled || disposed) return;
                 RevealHost();
-                openInvites();
+                action();
             };
+            Open(invitations, actions.OpenInvites);
+            Open(files, actions.OpenFiles);
+            Open(screens, actions.OpenScreens);
+            Open(preferences, actions.OpenPreferences);
+            Open(logs, actions.OpenLogs);
+            Open(login, () => { actions.SetLogin(!state.LoginEnabled); Apply(); });
+            copyInvite.Click += async (_, _) =>
+            {
+                if (!copyInvite.IsEnabled) return;
+                await RunActionAsync(async () =>
+                {
+                    RevealHost();
+                    actions.OpenInvites();
+                    await actions.CopyInvite();
+                });
+            };
+            exit.Click += async (_, _) => await RunActionAsync(async () =>
+            {
+                if (!state.Running || await ConfirmStopAsync("退出 PiuLink")) owner.Close();
+            });
 
             var menu = new NativeMenu();
             menu.Items.Add(status);
@@ -111,6 +136,15 @@ public sealed partial class MainWindow
             menu.Items.Add(hostAction);
             menu.Items.Add(disconnect);
             menu.Items.Add(invitations);
+            menu.Items.Add(copyInvite);
+            menu.Items.Add(new NativeMenuItemSeparator());
+            menu.Items.Add(files);
+            menu.Items.Add(screens);
+            menu.Items.Add(preferences);
+            menu.Items.Add(logs);
+            menu.Items.Add(login);
+            menu.Items.Add(new NativeMenuItemSeparator());
+            menu.Items.Add(exit);
 
             icon = new TrayIcon { IsVisible = false };
             MacOSProperties.SetIsTemplateIcon(icon, true);
@@ -150,8 +184,14 @@ public sealed partial class MainWindow
             hostAction.Header = presentation.HostAction;
             hostAction.IsEnabled = !actionPending && presentation.HostActionEnabled;
             disconnect.IsVisible = presentation.ShowDisconnect;
+            disconnect.Header = presentation.DisconnectLabel;
             disconnect.IsEnabled = !actionPending && presentation.DisconnectEnabled;
-            invitations.IsEnabled = !actionPending && presentation.InvitationsEnabled;
+            invitations.IsEnabled = copyInvite.IsEnabled = !actionPending && presentation.InvitationsEnabled;
+            files.IsEnabled = screens.IsEnabled = preferences.IsEnabled = logs.IsEnabled = !actionPending;
+            login.IsVisible = state.LoginAvailable;
+            login.IsChecked = state.LoginEnabled;
+            login.IsEnabled = !actionPending && state.CanChangeLogin;
+            exit.IsEnabled = !actionPending && !state.Changing && (!state.Running || state.CanStop);
         }
 
         private void RevealHost()
@@ -160,7 +200,7 @@ public sealed partial class MainWindow
             if (!owner.IsVisible) owner.Show();
             if (owner.WindowState == WindowState.Minimized) owner.WindowState = WindowState.Normal;
             owner.Activate();
-            showHost();
+            actions.Show();
         }
 
         private async Task ChangeHostAsync()
@@ -168,27 +208,28 @@ public sealed partial class MainWindow
             if (!DescribeHostMenu(state).HostActionEnabled) return;
             if (!state.Running)
             {
-                await startHost();
+                await actions.Start();
                 return;
             }
+            if (await ConfirmStopAsync("停止主机")) await actions.Stop();
+        }
 
-            if (!state.SessionKnown || state.Session is not null)
-            {
-                Guid? sessionId = state.Session?.Id;
-                RevealHost();
-                bool approved = await ConfirmAsync(owner, "停止主机",
-                    "停止主机会断开串流。确定停止主机？", "停止主机");
-                if (!approved || disposed || (sessionId.HasValue && state.Session?.Id != sessionId) ||
-                    !state.Running || !DescribeHostMenu(state).HostActionEnabled) return;
-            }
-            await stopHost();
+        private async Task<bool> ConfirmStopAsync(string action)
+        {
+            if (state.SessionKnown && state.Session is null) return true;
+            Guid? sessionId = state.Session?.Id;
+            RevealHost();
+            bool approved = await ConfirmAsync(owner, action, "此操作会停止主机并断开当前串流。", action);
+            return approved && !disposed && state.Running && state.CanStop &&
+                (state.Session is null || state.Session.Id == sessionId);
         }
 
         private async Task DisconnectAsync()
         {
             if (!DescribeHostMenu(state).DisconnectEnabled) return;
             RevealHost();
-            await disconnectSession();
+            if (state.Session is not null) await actions.Disconnect();
+            else await actions.Release();
         }
 
         private async Task RunActionAsync(Func<Task> action)
@@ -207,7 +248,7 @@ public sealed partial class MainWindow
                 if (!disposed)
                 {
                     RevealHost();
-                    reportError("菜单栏操作未完成。请检查主机状态。");
+                    actions.ReportError("菜单栏操作未完成。请检查主机状态。");
                 }
             }
             finally
