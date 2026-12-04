@@ -68,6 +68,14 @@ enum SettingsScope {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum HostSettingsTab {
+    Security,
+    DisplayRuntime,
+    Network,
+    FilesService,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     Stream,
     Appearance,
@@ -155,6 +163,10 @@ enum UiEvent {
     },
     AuthorizedDevicesLoaded {
         result: Result<Vec<AuthorizedDeviceSummary>, String>,
+        notice: Option<&'static str>,
+    },
+    HostLanguagesLoaded {
+        result: Result<settings::HostLanguagesState, String>,
         notice: Option<&'static str>,
     },
     LocalPairCompleted(Result<LocalHostSummary, String>),
@@ -281,6 +293,8 @@ struct MatteUiState {
     // Settings
     settings_scope: SettingsScope,
     settings_tab: SettingsTab,
+    host_tab: HostSettingsTab,
+    host_languages: settings::HostLanguagesState,
     draft_settings: StreamSettings,
     draft_display: Option<String>,
     custom_port_enabled: bool,
@@ -400,6 +414,8 @@ impl MatteUiState {
                 SettingsScope::Client
             },
             settings_tab: SettingsTab::Stream,
+            host_tab: HostSettingsTab::Security,
+            host_languages: settings::HostLanguagesState::default(),
             draft_settings: StreamSettings::default(),
             draft_display: None,
             custom_port_enabled: crate::devices::custom_port().is_some(),
@@ -495,8 +511,8 @@ pub fn run_matte_window() {
     let mut wb = WindowBuilder::new()
         .with_title("PiuLink")
         .with_decorations(false)
-        .with_inner_size(LogicalSize::new(1160.0, 760.0))
-        .with_min_inner_size(LogicalSize::new(860.0, 620.0))
+        .with_inner_size(LogicalSize::new(1120.0, 700.0))
+        .with_min_inner_size(LogicalSize::new(880.0, 600.0))
         .with_theme(Some(Theme::Light))
         .with_resizable(true);
     if let Some(icon) = icon {
@@ -850,7 +866,9 @@ fn prompt_status_text(status: &str) -> &'static str {
 
 #[component]
 fn App() -> Element {
-    let open_host_on_start = use_hook(|| std::env::args_os().any(|arg| arg == "--local-access"));
+    let open_host_on_start = use_hook(|| {
+        std::env::args_os().any(|arg| arg == "--local-access" || arg == "--host")
+    });
     let exe_path = use_hook(|| {
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("PiuLink.Client.Rust.exe"))
     });
@@ -872,6 +890,7 @@ fn App() -> Element {
         spawn_load_devices(state);
         if open_host_on_start {
             spawn_load_authorized_devices(state);
+            spawn_load_host_languages(state);
         }
 
         let exe = exe_path_hook.clone();
@@ -1272,6 +1291,17 @@ fn App() -> Element {
                                 }
                             }
                         }
+                        UiEvent::HostLanguagesLoaded { result, notice } => match result {
+                            Ok(langs) => {
+                                state.write().host_languages = langs;
+                                if let Some(msg) = notice {
+                                    announce(state, msg);
+                                }
+                            }
+                            Err(err) => {
+                                state.write().local_host_error = err;
+                            }
+                        },
                         UiEvent::LocalPairCompleted(result) => {
                             let mut s = state.write();
                             s.local_host_busy = false;
@@ -1605,6 +1635,7 @@ fn App() -> Element {
                                                     st.modal = ModalKind::Settings;
                                                 }
                                                 spawn_load_authorized_devices(state);
+                                                spawn_load_host_languages(state);
                                             },
                                             Icon { kind: IconKind::Shield, size: 16 }
                                             span {
@@ -1617,6 +1648,7 @@ fn App() -> Element {
                             }
                         }
                         HomeContent { state }
+                        HomeFooterBar { state }
                     }
 
                     if modal_open {
@@ -1883,10 +1915,10 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                     }
                 }
 
-                HomeHostCard { state }
+                div { class: "p-home-right",
+                    HomeHostCard { state }
+                }
             }
-
-            HomeFooterBar { state }
         }
     }
 }
@@ -1909,7 +1941,7 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
     let exe_public = exe_path.clone();
     let exe_public_confirm = exe_path;
     let link_text = host.link.as_ref().map(|l| (**l).clone());
-    let qr_svg = link_text.as_deref().and_then(|l| qr_svg_markup_sized(l, 132));
+    let qr_svg = link_text.as_deref().and_then(|l| qr_svg_markup_sized(l, 120));
     let port_label = if host.host_port == 0 {
         crate::devices::DEFAULT_PORT
     } else {
@@ -1920,242 +1952,266 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
         .first()
         .cloned()
         .unwrap_or_else(|| "局域网自动获取".to_string());
+    let vdd_chip = if host.vdd_enabled {
+        "超级屏已开启"
+    } else if host.vdd_installed {
+        "虚拟屏就绪"
+    } else {
+        "物理屏采集"
+    };
+    let net_chip = if let Some(ip) = host.tailscale_ip.as_deref().filter(|_| host.tailscale_ready) {
+        format!("Tailscale · {ip}")
+    } else {
+        format!("LAN · {lan_preview}")
+    };
+    let ssh_chip = if host.ssh_running { "OpenSSH 已启用" } else { "OpenSSH 未开启" };
 
     rsx! {
         section { class: "p-host-home-card",
-            div { class: "p-host-home-head",
-                div {
-                    div { class: "p-eyebrow", style: "margin-bottom: 2px;",
-                        span { class: if host.ready { "p-dot online" } else { "p-dot" } }
-                        span {
-                            if !host.installed {
-                                "未检测到被控组件"
-                            } else if host.ready {
-                                if host.enabled { "被控端 · 邀请已开启" } else { "被控端 · 本机就绪" }
-                            } else {
-                                "被控端 · 正在启动服务"
-                            }
-                        }
-                    }
-                    h2 { "让此电脑被连接" }
-                }
-                span { class: "p-badge", ":{port_label}" }
-            }
-
-            if let (Some(aid), Some(alabel)) = (host.approval_id, host.approval_label.clone()) {
-                div { class: "p-banner", style: "margin: 0;",
-                    Icon { kind: IconKind::Shield, size: 16 }
-                    span { strong { "连接请求：{alabel}" } }
-                    button {
-                        r#type: "button",
-                        class: "p-btn p-primary",
-                        disabled: busy,
-                        onclick: move |_| {
-                            state.write().local_host_busy = true;
-                            let exe = exe_approve.clone();
-                            let tx = state.read().tx.clone();
-                            std::thread::spawn(move || {
-                                let stop = AtomicBool::new(false);
-                                let result = settings::approve_local_request(&exe, aid, &stop);
-                                let _ = tx.send(UiEvent::LocalInviteUpdated {
-                                    result,
-                                    notice: "已批准该设备连接本机",
-                                });
-                            });
-                        },
-                        "允许"
-                    }
-                }
-            }
-
-            if !err.is_empty() {
-                p { class: "p-form-error", style: "margin-top: 0;", "{err}" }
-            }
-
-            if let Some(link) = link_text {
-                div { class: "p-host-qr-wrap",
-                    if let Some(svg) = qr_svg {
-                        div { class: "p-host-qr-svg", dangerous_inner_html: "{svg}" }
-                    }
-                    div { class: "p-host-qr-meta",
-                        strong { style: "font-size: 13px;", "扫码或复制邀请码" }
-                        small { style: "color: var(--muted); font-size: 11px;", "地址：{lan_preview}:{port_label}" }
-                        input {
-                            class: "p-field",
-                            style: "padding: 6px 9px; font-size: 11.5px;",
-                            readonly: true,
-                            value: "{link}",
-                        }
-                        div { class: "p-inline-actions", style: "margin-top: 2px;",
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-secondary",
-                                onclick: move |_| {
-                                    if copy_text(&link) {
-                                        announce(state, "已复制本机邀请链接");
-                                    }
-                                },
-                                Icon { kind: IconKind::Copy, size: 14 }
-                                span { "复制邀请" }
-                            }
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-ghost",
-                                disabled: busy,
-                                onclick: move |_| {
-                                    state.write().local_host_busy = true;
-                                    let exe = exe_disable.clone();
-                                    let tx = state.read().tx.clone();
-                                    std::thread::spawn(move || {
-                                        let stop = AtomicBool::new(false);
-                                        let result = settings::disable_local_invite(&exe, &stop);
-                                        let _ = tx.send(UiEvent::LocalInviteUpdated {
-                                            result,
-                                            notice: "已关闭本机邀请",
-                                        });
-                                    });
-                                },
-                                "停止"
-                            }
-                        }
-                    }
-                }
-            } else {
-                p { class: "p-note", style: "margin-top: 0;", "生成二维码与专属 P2P 邀请码，在另一台 PiuLink 设备扫码即可连接。本机地址：{lan_preview}" }
-                button {
-                    r#type: "button",
-                    class: "p-btn p-primary",
-                    style: "width: 100%;",
-                    disabled: busy || !host.installed,
-                    onclick: move |_| {
-                        if let Some(host_exe) = host_executable(&exe_enable).filter(|p| p.is_file()) {
-                            if !host.ready {
-                                let _ = std::process::Command::new(&host_exe)
-                                    .current_dir(host_exe.parent().unwrap())
-                                    .arg("--silent")
-                                    .spawn();
-                            }
-                        }
-                        state.write().local_host_busy = true;
-                        let exe = exe_enable.clone();
-                        let tx = state.read().tx.clone();
-                        std::thread::spawn(move || {
-                            let stop = AtomicBool::new(false);
-                            let result = settings::enable_local_invite(&exe, &stop);
-                            let _ = tx.send(UiEvent::LocalInviteUpdated {
-                                result,
-                                notice: "本机邀请二维码已生成",
-                            });
-                        });
-                    },
-                    Icon { kind: IconKind::QrCode, size: 16 }
-                    span { if busy { "正在生成邀请…" } else { "生成邀请二维码与链接" } }
-                }
-            }
-
-            div { class: "p-host-quick-list",
-                div { class: "p-host-quick-row",
+            div { class: "p-host-home-top",
+                div { class: "p-host-home-head",
                     div {
-                        strong { "允许公网直连" }
-                        small { if host.public_enabled { "已开启 · 允许跨网 P2P / 公网请求" } else { "仅限同一局域网直连" } }
-                    }
-                    input {
-                        class: "p-switch",
-                        r#type: "checkbox",
-                        disabled: busy || !host.installed || !host.ready,
-                        checked: host.public_enabled,
-                        onchange: move |e| {
-                            let desired = e.checked();
-                            if host.has_password {
-                                let mut st = state.write();
-                                st.host_public_confirm_open = true;
-                                st.host_public_target = desired;
-                                st.local_host_error.clear();
-                                return;
+                        div { class: "p-eyebrow", style: "margin-bottom: 2px;",
+                            span { class: if host.ready { "p-dot online" } else { "p-dot" } }
+                            span {
+                                if !host.installed {
+                                    "未检测到被控组件"
+                                } else if host.ready {
+                                    if host.enabled { "被控端 · 邀请已开启" } else { "被控端 · 本机就绪" }
+                                } else {
+                                    "被控端 · 正在启动服务"
+                                }
                             }
-                            state.write().local_host_busy = true;
-                            let exe = exe_public.clone();
-                            let tx = state.read().tx.clone();
-                            std::thread::spawn(move || {
-                                let stop = AtomicBool::new(false);
-                                let result = settings::set_local_public(&exe, desired, None, &stop);
-                                let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                    result,
-                                    notice: if desired { "已开启公网直连" } else { "已关闭公网直连" },
-                                    clear_passwords: false,
-                                });
-                            });
-                        },
-                    }
-                }
-                if public_confirm_open {
-                    div { class: "p-host-inline-pwd",
-                        input {
-                            class: "p-field",
-                            r#type: "password",
-                            placeholder: if public_target { "输入连接密码以开启公网直连" } else { "输入连接密码以关闭公网直连" },
-                            value: "{public_pwd}",
-                            oninput: move |e| { state.write().host_public_pwd_input = e.value(); },
                         }
+                        h2 { "让此电脑被连接" }
+                    }
+                    span { class: "p-badge", ":{port_label}" }
+                }
+
+                div { class: "p-host-chips",
+                    span { class: if host.vdd_installed { "p-host-chip is-ready" } else { "p-host-chip" }, "{vdd_chip}" }
+                    span { class: if host.tailscale_ready { "p-host-chip is-ready" } else { "p-host-chip" }, "{net_chip}" }
+                    span { class: if host.ssh_running { "p-host-chip is-ready" } else { "p-host-chip" }, "{ssh_chip}" }
+                }
+
+                if let (Some(aid), Some(alabel)) = (host.approval_id, host.approval_label.clone()) {
+                    div { class: "p-banner", style: "margin: 0;",
+                        Icon { kind: IconKind::Shield, size: 16 }
+                        span { strong { "连接请求：{alabel}" } }
                         button {
                             r#type: "button",
                             class: "p-btn p-primary",
                             disabled: busy,
                             onclick: move |_| {
-                                let pwd = state.read().host_public_pwd_input.clone();
                                 state.write().local_host_busy = true;
-                                let exe = exe_public_confirm.clone();
+                                let exe = exe_approve.clone();
                                 let tx = state.read().tx.clone();
                                 std::thread::spawn(move || {
                                     let stop = AtomicBool::new(false);
-                                    let result = settings::set_local_public(&exe, public_target, Some(&pwd), &stop);
-                                    let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                    let result = settings::approve_local_request(&exe, aid, &stop);
+                                    let _ = tx.send(UiEvent::LocalInviteUpdated {
                                         result,
-                                        notice: if public_target { "已开启公网直连" } else { "已关闭公网直连" },
-                                        clear_passwords: true,
+                                        notice: "已批准该设备连接本机",
                                     });
                                 });
                             },
-                            "确认"
-                        }
-                        button {
-                            r#type: "button",
-                            class: "p-btn p-ghost",
-                            onclick: move |_| {
-                                let mut st = state.write();
-                                st.host_public_confirm_open = false;
-                                st.host_public_pwd_input.clear();
-                            },
-                            "取消"
+                            "允许"
                         }
                     }
                 }
-                div { class: "p-host-quick-row",
-                    div {
-                        strong { "连接密码与授权设备" }
-                        small {
-                            if host.has_password {
-                                "密码保护已设置 · 已授权 {host.authorized_device_count} 台设备"
-                            } else {
-                                "未设置密码 · 已授权 {host.authorized_device_count} 台设备"
+
+                if !err.is_empty() {
+                    p { class: "p-form-error", style: "margin-top: 0;", "{err}" }
+                }
+
+                if let Some(link) = link_text {
+                    div { class: "p-host-qr-wrap",
+                        if let Some(svg) = qr_svg {
+                            div { class: "p-host-qr-svg", dangerous_inner_html: "{svg}" }
+                        }
+                        div { class: "p-host-qr-meta",
+                            strong { style: "font-size: 13px;", "扫码或复制邀请码" }
+                            small { style: "color: var(--muted); font-size: 11px;", "地址：{lan_preview}:{port_label}" }
+                            input {
+                                class: "p-field",
+                                style: "padding: 6px 9px; font-size: 11.5px;",
+                                readonly: true,
+                                value: "{link}",
+                            }
+                            div { class: "p-inline-actions", style: "margin-top: 2px;",
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-secondary",
+                                    onclick: move |_| {
+                                        if copy_text(&link) {
+                                            announce(state, "已复制本机邀请链接");
+                                        }
+                                    },
+                                    Icon { kind: IconKind::Copy, size: 14 }
+                                    span { "复制邀请" }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-ghost",
+                                    disabled: busy,
+                                    onclick: move |_| {
+                                        state.write().local_host_busy = true;
+                                        let exe = exe_disable.clone();
+                                        let tx = state.read().tx.clone();
+                                        std::thread::spawn(move || {
+                                            let stop = AtomicBool::new(false);
+                                            let result = settings::disable_local_invite(&exe, &stop);
+                                            let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                                result,
+                                                notice: "已关闭本机邀请",
+                                            });
+                                        });
+                                    },
+                                    "停止"
+                                }
                             }
                         }
                     }
+                } else {
+                    p { class: "p-note", style: "margin-top: 0;", "生成二维码与专属 P2P 邀请码，在另一台 PiuLink 设备扫码即可连接。本机地址：{lan_preview}" }
                     button {
                         r#type: "button",
-                        class: "p-btn p-secondary",
+                        class: "p-btn p-primary",
+                        style: "width: 100%;",
+                        disabled: busy || !host.installed,
                         onclick: move |_| {
-                            {
-                                let mut st = state.write();
-                                st.settings_scope = SettingsScope::Host;
-                                st.auth_devices_error.clear();
-                                st.host_pwd_error.clear();
-                                st.host_port_error.clear();
-                                st.modal = ModalKind::Settings;
+                            if let Some(host_exe) = host_executable(&exe_enable).filter(|p| p.is_file()) {
+                                if !host.ready {
+                                    let _ = std::process::Command::new(&host_exe)
+                                        .current_dir(host_exe.parent().unwrap())
+                                        .arg("--silent")
+                                        .spawn();
+                                }
                             }
-                            spawn_load_authorized_devices(state);
+                            state.write().local_host_busy = true;
+                            let exe = exe_enable.clone();
+                            let tx = state.read().tx.clone();
+                            std::thread::spawn(move || {
+                                let stop = AtomicBool::new(false);
+                                let result = settings::enable_local_invite(&exe, &stop);
+                                let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                    result,
+                                    notice: "本机邀请二维码已生成",
+                                });
+                            });
                         },
-                        "被控设置"
+                        Icon { kind: IconKind::QrCode, size: 16 }
+                        span { if busy { "正在生成邀请…" } else { "生成邀请二维码与链接" } }
+                    }
+                }
+            }
+
+            div { class: "p-host-home-bottom",
+                div { class: "p-host-quick-list",
+                    div { class: "p-host-quick-row",
+                        div {
+                            strong { "允许公网直连" }
+                            small { if host.public_enabled { "已开启 · 允许跨网 P2P / 公网请求" } else { "仅限同一局域网直连" } }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.installed || !host.ready,
+                            checked: host.public_enabled,
+                            onchange: move |e| {
+                                let desired = e.checked();
+                                if host.has_password {
+                                    let mut st = state.write();
+                                    st.host_public_confirm_open = true;
+                                    st.host_public_target = desired;
+                                    st.local_host_error.clear();
+                                    return;
+                                }
+                                state.write().local_host_busy = true;
+                                let exe = exe_public.clone();
+                                let tx = state.read().tx.clone();
+                                std::thread::spawn(move || {
+                                    let stop = AtomicBool::new(false);
+                                    let result = settings::set_local_public(&exe, desired, None, &stop);
+                                    let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                        result,
+                                        notice: if desired { "已开启公网直连" } else { "已关闭公网直连" },
+                                        clear_passwords: false,
+                                    });
+                                });
+                            },
+                        }
+                    }
+                    if public_confirm_open {
+                        div { class: "p-host-inline-pwd",
+                            input {
+                                class: "p-field",
+                                r#type: "password",
+                                placeholder: if public_target { "输入连接密码以开启公网直连" } else { "输入连接密码以关闭公网直连" },
+                                value: "{public_pwd}",
+                                oninput: move |e| { state.write().host_public_pwd_input = e.value(); },
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-primary",
+                                disabled: busy,
+                                onclick: move |_| {
+                                    let pwd = state.read().host_public_pwd_input.clone();
+                                    state.write().local_host_busy = true;
+                                    let exe = exe_public_confirm.clone();
+                                    let tx = state.read().tx.clone();
+                                    std::thread::spawn(move || {
+                                        let stop = AtomicBool::new(false);
+                                        let result = settings::set_local_public(&exe, public_target, Some(&pwd), &stop);
+                                        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                            result,
+                                            notice: if public_target { "已开启公网直连" } else { "已关闭公网直连" },
+                                            clear_passwords: true,
+                                        });
+                                    });
+                                },
+                                "确认"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-ghost",
+                                onclick: move |_| {
+                                    let mut st = state.write();
+                                    st.host_public_confirm_open = false;
+                                    st.host_public_pwd_input.clear();
+                                },
+                                "取消"
+                            }
+                        }
+                    }
+                    div { class: "p-host-quick-row",
+                        div {
+                            strong { "安全密码、显示、网络与服务" }
+                            small {
+                                if host.has_password {
+                                    "已设连接密码 · 已授权 {host.authorized_device_count} 台设备"
+                                } else {
+                                    "未设连接密码 · 已授权 {host.authorized_device_count} 台设备"
+                                }
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            onclick: move |_| {
+                                {
+                                    let mut st = state.write();
+                                    st.settings_scope = SettingsScope::Host;
+                                    st.auth_devices_error.clear();
+                                    st.host_pwd_error.clear();
+                                    st.host_port_error.clear();
+                                    st.modal = ModalKind::Settings;
+                                }
+                                spawn_load_authorized_devices(state);
+                                spawn_load_host_languages(state);
+                            },
+                            "被控设置"
+                        }
                     }
                 }
             }
@@ -4250,6 +4306,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 st.host_port_error.clear();
                             }
                             spawn_load_authorized_devices(state);
+                            spawn_load_host_languages(state);
                         },
                         "被控端设置"
                     }
@@ -4751,6 +4808,8 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
     let exe_path = s.exe_path.clone();
     let tx = s.tx.clone();
     let host = s.local_host.clone();
+    let host_tab = s.host_tab;
+    let host_langs = s.host_languages.clone();
     let busy = s.local_host_busy;
     let cur_pwd = s.host_cur_pwd_input.clone();
     let new_pwd = s.host_new_pwd_input.clone();
@@ -4775,7 +4834,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
     let tx_pub = tx.clone();
     let tx_port_reset = tx.clone();
     let tx_port_save = tx.clone();
-    let tx_pair = tx.clone();
+    let tx_pair = tx;
 
     let port_now = if host.host_port == 0 {
         crate::devices::DEFAULT_PORT
@@ -4795,373 +4854,754 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                 if !host.installed {
                     "未检测到本机被控组件"
                 } else if host.ready {
-                    "本机被控服务已就绪 · 端口 {port_now}/{port_now + 1}"
+                    if host.active_stream_count > 0 {
+                        "正在被远程连接 ({host.active_stream_count}) · 端口 {port_now}/{port_now + 1}"
+                    } else {
+                        "本机被控服务已就绪 · 端口 {port_now}/{port_now + 1}"
+                    }
                 } else {
                     "正在启动本机被控服务…"
                 }
             }
-            if let Some(fp) = host.host_fingerprint.clone() {
-                small { "{fp}" }
-            }
-        }
-
-        section { class: "p-modal-group",
-            div { class: "p-modal-group-title", "本机网络与授权密码" }
-            p { class: "p-note", style: "margin-top: 0;", "本机 IP：{addr_text}" }
-            p { class: "p-note", style: "margin-top: 4px;",
-                if host.has_password {
-                    "当前已设置连接密码（已替代 Windows Hello 验证）。修改关键设置时需核对当前密码。"
-                } else {
-                    "尚未设置连接密码。建议设置 8–128 位密码用于远控与敏感操作授权。"
-                }
-            }
-            if host.has_password {
-                label { class: "p-form-field", "当前连接密码" }
-                input {
-                    class: "p-field",
-                    r#type: "password",
-                    placeholder: "输入当前连接密码",
-                    value: "{cur_pwd}",
-                    oninput: move |e| {
-                        let mut st = state.write();
-                        st.host_cur_pwd_input = e.value();
-                        st.host_pwd_error.clear();
-                    },
-                }
-            }
-            label { class: "p-form-field", if host.has_password { "新连接密码" } else { "设置连接密码" } }
-            div { class: "p-inline-actions", style: "margin-top: 0;",
-                input {
-                    class: "p-field",
-                    style: "flex: 1; min-width: 180px;",
-                    r#type: "password",
-                    placeholder: "8 到 128 个字符",
-                    value: "{new_pwd}",
-                    oninput: move |e| {
-                        let mut st = state.write();
-                        st.host_new_pwd_input = e.value();
-                        st.host_pwd_error.clear();
-                    },
+            div { style: "margin-left: auto; display: inline-flex; align-items: center; gap: 8px;",
+                if let Some(fp) = host.host_fingerprint.clone() {
+                    small { "{fp}" }
                 }
                 button {
                     r#type: "button",
-                    class: "p-btn p-primary",
-                    disabled: busy || !host.ready,
+                    class: "p-text-button",
+                    disabled: busy || !host.installed,
                     onclick: move |_| {
-                        let (cur, next) = {
-                            let st = state.read();
-                            (st.host_cur_pwd_input.clone(), st.host_new_pwd_input.clone())
-                        };
-                        if next.len() < 8 || next.len() > 128 {
-                            state.write().host_pwd_error = "请输入 8 到 128 个字符的连接密码。".to_string();
-                            return;
-                        }
-                        if host.has_password && cur.is_empty() {
-                            state.write().host_pwd_error = "请先输入当前连接密码。".to_string();
-                            return;
-                        }
-                        state.write().local_host_busy = true;
-                        let exe = exe_pwd.clone();
-                        let tx = tx_pwd.clone();
-                        std::thread::spawn(move || {
-                            let stop = AtomicBool::new(false);
-                            let cur_opt = if host.has_password { Some(cur.as_str()) } else { None };
-                            let result = settings::set_local_password(&exe, cur_opt, &next, &stop);
-                            let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                result,
-                                notice: "本机连接密码已更新",
-                                clear_passwords: true,
-                            });
-                        });
+                        spawn_host_action(state, "refreshStatus", "已刷新本机被控状态");
+                        spawn_load_authorized_devices(state);
+                        spawn_load_host_languages(state);
                     },
-                    if host.has_password { "更新密码" } else { "设置密码" }
+                    "刷新"
                 }
-            }
-            if !pwd_err.is_empty() {
-                p { class: "p-form-error", "{pwd_err}" }
             }
         }
 
-        section { class: "p-modal-group",
-            div { class: "p-modal-group-title", "公网访问与被控端口" }
-            if host.has_password {
-                label { class: "p-form-field", style: "margin-top: 2px;", "操作授权密码（用于公网开关、端口与设备管理）" }
-                input {
-                    class: "p-field",
-                    r#type: "password",
-                    placeholder: "输入本机连接密码后直接操作下方开关与设备",
-                    value: "{action_pwd}",
-                    oninput: move |e| {
-                        let mut st = state.write();
-                        st.host_action_pwd_input = e.value();
-                        st.host_port_error.clear();
-                        st.auth_devices_error.clear();
-                    },
-                }
+        div { class: "p-tabs",
+            button {
+                r#type: "button",
+                class: if host_tab == HostSettingsTab::Security { "p-tab is-active" } else { "p-tab" },
+                onclick: move |_| { state.write().host_tab = HostSettingsTab::Security; },
+                "安全与授权"
             }
-            label { class: "p-setting-row",
-                span {
-                    "允许公网直连"
-                    small { "允许从其他网络发起 P2P 或公网连接请求" }
-                }
-                input {
-                    class: "p-switch",
-                    r#type: "checkbox",
-                    disabled: busy || !host.ready,
-                    checked: host.public_enabled,
-                    onchange: move |e| {
-                        let desired = e.checked();
-                        let pwd = state.read().host_action_pwd_input.clone();
-                        if host.has_password && pwd.is_empty() {
-                            state.write().host_port_error = "请先在上方输入本机连接密码。".to_string();
-                            return;
-                        }
-                        state.write().local_host_busy = true;
-                        let exe = exe_pub.clone();
-                        let tx = tx_pub.clone();
-                        std::thread::spawn(move || {
-                            let stop = AtomicBool::new(false);
-                            let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
-                            let result = settings::set_local_public(&exe, desired, pwd_opt, &stop);
-                            let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                result,
-                                notice: if desired { "已开启公网直连" } else { "已关闭公网直连" },
-                                clear_passwords: false,
-                            });
-                        });
-                    },
-                }
+            button {
+                r#type: "button",
+                class: if host_tab == HostSettingsTab::DisplayRuntime { "p-tab is-active" } else { "p-tab" },
+                onclick: move |_| { state.write().host_tab = HostSettingsTab::DisplayRuntime; },
+                "显示与运行"
             }
-            label { class: "p-setting-row",
-                span {
-                    "启用高级自定义被控端口"
-                    small { "默认端口 {crate::devices::DEFAULT_PORT}，修改后会重启本机串流服务" }
-                }
-                input {
-                    class: "p-switch",
-                    r#type: "checkbox",
-                    disabled: busy || !host.ready,
-                    checked: host_port_custom,
-                    onchange: move |e| {
-                        let on = e.checked();
-                        {
-                            let mut st = state.write();
-                            st.host_port_custom_enabled = on;
-                            st.host_port_dirty = true;
-                            st.host_port_error.clear();
-                        }
-                        if !on {
-                            let pwd = state.read().host_action_pwd_input.clone();
-                            if host.has_password && pwd.is_empty() {
-                                state.write().host_port_error = "恢复默认端口需在上方输入本机连接密码。".to_string();
-                                return;
-                            }
-                            state.write().local_host_busy = true;
-                            let exe = exe_port_reset.clone();
-                            let tx = tx_port_reset.clone();
-                            std::thread::spawn(move || {
-                                let stop = AtomicBool::new(false);
-                                let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
-                                let result = settings::set_local_host_port(&exe, None, pwd_opt, &stop);
-                                let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                    result,
-                                    notice: "已恢复默认被控端口，正在重启串流服务",
-                                    clear_passwords: false,
-                                });
-                            });
-                        }
-                    },
-                }
+            button {
+                r#type: "button",
+                class: if host_tab == HostSettingsTab::Network { "p-tab is-active" } else { "p-tab" },
+                onclick: move |_| { state.write().host_tab = HostSettingsTab::Network; },
+                "网络与端口"
             }
-            if host_port_custom {
-                div { class: "p-port-row",
-                    input {
-                        class: "p-field",
-                        placeholder: "{crate::devices::DEFAULT_PORT}",
-                        value: "{host_port_input}",
-                        oninput: move |e| {
-                            let mut st = state.write();
-                            st.host_port_input = e.value();
-                            st.host_port_dirty = true;
-                            st.host_port_error.clear();
-                        },
-                    }
-                    button {
-                        r#type: "button",
-                        class: "p-btn p-secondary",
-                        disabled: busy || !host.ready,
-                        onclick: move |_| {
-                            let (raw, pwd) = {
-                                let st = state.read();
-                                (st.host_port_input.trim().to_string(), st.host_action_pwd_input.clone())
-                            };
-                            let Ok(port) = raw.parse::<u16>() else {
-                                state.write().host_port_error = "请输入有效的数字端口。".to_string();
-                                return;
-                            };
-                            if !(crate::devices::MIN_CUSTOM_PORT..=crate::devices::MAX_CUSTOM_PORT).contains(&port) {
-                                state.write().host_port_error = format!(
-                                    "被控端口须在 {} 到 {} 之间。",
-                                    crate::devices::MIN_CUSTOM_PORT,
-                                    crate::devices::MAX_CUSTOM_PORT
-                                );
-                                return;
-                            }
-                            if host.has_password && pwd.is_empty() {
-                                state.write().host_port_error = "请先在上方输入本机连接密码。".to_string();
-                                return;
-                            }
-                            state.write().local_host_busy = true;
-                            let exe = exe_port_save.clone();
-                            let tx = tx_port_save.clone();
-                            std::thread::spawn(move || {
-                                let stop = AtomicBool::new(false);
-                                let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
-                                let result = settings::set_local_host_port(&exe, Some(port), pwd_opt, &stop);
-                                let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                    result,
-                                    notice: "被控端口已保存，正在重启串流服务",
-                                    clear_passwords: false,
-                                });
-                            });
-                        },
-                        "应用端口"
-                    }
-                }
-            }
-            if !host_port_err.is_empty() {
-                p { class: "p-form-error", "{host_port_err}" }
+            button {
+                r#type: "button",
+                class: if host_tab == HostSettingsTab::FilesService { "p-tab is-active" } else { "p-tab" },
+                onclick: move |_| {
+                    state.write().host_tab = HostSettingsTab::FilesService;
+                    spawn_load_host_languages(state);
+                },
+                "文件与服务"
             }
         }
 
-        section { class: "p-modal-group",
-            div { class: "p-modal-group-title", "新设备 4 位码配对与已授权设备 ({devices.len()})" }
-            div { class: "p-inline-actions", style: "margin-top: 0;",
-                input {
-                    class: "p-field",
-                    style: "flex: 1.3; min-width: 140px;",
-                    placeholder: "设备名称（如：我的手机）",
-                    value: "{pair_name}",
-                    oninput: move |e| { state.write().pair_name_input = e.value(); },
-                }
-                input {
-                    class: "p-field",
-                    style: "flex: 0.7; min-width: 100px;",
-                    placeholder: "4 位配对码",
-                    maxlength: 4,
-                    value: "{pair_pin}",
-                    oninput: move |e| { state.write().pair_pin_input = e.value(); },
-                }
-                button {
-                    r#type: "button",
-                    class: "p-btn p-primary",
-                    disabled: busy || !host.ready,
-                    onclick: move |_| {
-                        let (pin, name) = {
-                            let st = state.read();
-                            (st.pair_pin_input.trim().to_string(), st.pair_name_input.trim().to_string())
-                        };
-                        if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) || name.is_empty() {
-                            state.write().auth_devices_error = "请填写设备名称和 4 位数字配对码。".to_string();
-                            return;
-                        }
-                        {
-                            let mut st = state.write();
-                            st.local_host_busy = true;
-                            st.auth_devices_error.clear();
-                        }
-                        let exe_c = exe_pair.clone();
-                        let tx_c = tx_pair.clone();
-                        std::thread::spawn(move || {
-                            let stop = AtomicBool::new(false);
-                            let result = settings::pair_local_device(&exe_c, &pin, &name, &stop);
-                            let _ = tx_c.send(UiEvent::LocalPairCompleted(result));
-                        });
-                    },
-                    if busy { "配对中…" } else { "允许配对" }
-                }
-            }
-            if !dev_err.is_empty() {
-                p { class: "p-form-error", "{dev_err}" }
-            }
-            if loading && devices.is_empty() {
-                p { class: "p-note", "正在读取已授权设备…" }
-            } else if devices.is_empty() {
-                p { class: "p-note", "还没有已授权的远端设备。" }
-            } else {
-                for dev in devices {
-                    {
-                        let fp_trust = dev.fingerprint.clone();
-                        let fp_remove = dev.fingerprint.clone();
-                        let trusted = dev.trusted;
-                        let has_pwd = host.has_password;
-                        let meta = if dev.last_connected.is_empty() {
-                            if trusted { "自动信任 · 已授权".to_string() } else { "连接前需确认".to_string() }
-                        } else if trusted {
-                            format!("自动信任 · 最近 {}", dev.last_connected)
+        match host_tab {
+            HostSettingsTab::Security => rsx! {
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "本机连接密码（已移除 Windows Hello）" }
+                    p { class: "p-note", style: "margin-top: 0;",
+                        if host.has_password {
+                            "当前已设置连接密码。修改密码、公网开关或设备信任前需核对密码。"
                         } else {
-                            format!("连接前需确认 · 最近 {}", dev.last_connected)
-                        };
-                        rsx! {
-                            div { class: "p-setting-row",
-                                div {
-                                    strong { "{dev.name}" }
-                                    small { "{meta}" }
+                            "尚未设置连接密码。建议设置 8–128 位密码用于远控与敏感操作授权。"
+                        }
+                    }
+                    if host.has_password {
+                        label { class: "p-form-field", "当前连接密码" }
+                        input {
+                            class: "p-field",
+                            r#type: "password",
+                            placeholder: "输入当前连接密码",
+                            value: "{cur_pwd}",
+                            oninput: move |e| {
+                                let mut st = state.write();
+                                st.host_cur_pwd_input = e.value();
+                                st.host_pwd_error.clear();
+                            },
+                        }
+                    }
+                    label { class: "p-form-field", if host.has_password { "新连接密码" } else { "设置连接密码" } }
+                    div { class: "p-inline-actions", style: "margin-top: 0;",
+                        input {
+                            class: "p-field",
+                            style: "flex: 1; min-width: 180px;",
+                            r#type: "password",
+                            placeholder: "8 到 128 个字符",
+                            value: "{new_pwd}",
+                            oninput: move |e| {
+                                let mut st = state.write();
+                                st.host_new_pwd_input = e.value();
+                                st.host_pwd_error.clear();
+                            },
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-primary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| {
+                                let (cur, next) = {
+                                    let st = state.read();
+                                    (st.host_cur_pwd_input.clone(), st.host_new_pwd_input.clone())
+                                };
+                                if next.len() < 8 || next.len() > 128 {
+                                    state.write().host_pwd_error = "请输入 8 到 128 个字符的连接密码。".to_string();
+                                    return;
                                 }
-                                div { class: "p-inline-actions", style: "margin-top: 0;",
-                                    button {
-                                        r#type: "button",
-                                        class: if trusted { "p-btn p-secondary" } else { "p-btn p-ghost" },
-                                        disabled: loading,
-                                        onclick: move |_| {
-                                            let pwd = state.read().host_action_pwd_input.clone();
-                                            if has_pwd && pwd.is_empty() {
-                                                state.write().auth_devices_error = "请在上方「操作授权密码」中输入连接密码。".to_string();
-                                                return;
+                                if host.has_password && cur.is_empty() {
+                                    state.write().host_pwd_error = "请先输入当前连接密码。".to_string();
+                                    return;
+                                }
+                                state.write().local_host_busy = true;
+                                let exe = exe_pwd.clone();
+                                let tx = tx_pwd.clone();
+                                std::thread::spawn(move || {
+                                    let stop = AtomicBool::new(false);
+                                    let cur_opt = if host.has_password { Some(cur.as_str()) } else { None };
+                                    let result = settings::set_local_password(&exe, cur_opt, &next, &stop);
+                                    let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                        result,
+                                        notice: "本机连接密码已更新",
+                                        clear_passwords: true,
+                                    });
+                                });
+                            },
+                            if host.has_password { "更新密码" } else { "设置密码" }
+                        }
+                    }
+                    if !pwd_err.is_empty() {
+                        p { class: "p-form-error", "{pwd_err}" }
+                    }
+                }
+
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "新设备 4 位码配对与已授权设备 ({devices.len()})" }
+                    if host.has_password {
+                        label { class: "p-form-field", style: "margin-top: 2px;", "操作授权密码（用于下方设备信任 / 移除与网络开关）" }
+                        input {
+                            class: "p-field",
+                            r#type: "password",
+                            placeholder: "输入本机连接密码后直接操作授权列表",
+                            value: "{action_pwd}",
+                            oninput: move |e| {
+                                let mut st = state.write();
+                                st.host_action_pwd_input = e.value();
+                                st.host_port_error.clear();
+                                st.auth_devices_error.clear();
+                            },
+                        }
+                    }
+                    div { class: "p-inline-actions", style: "margin-top: 8px;",
+                        input {
+                            class: "p-field",
+                            style: "flex: 1.3; min-width: 140px;",
+                            placeholder: "设备名称（如：我的手机）",
+                            value: "{pair_name}",
+                            oninput: move |e| { state.write().pair_name_input = e.value(); },
+                        }
+                        input {
+                            class: "p-field",
+                            style: "flex: 0.7; min-width: 100px;",
+                            placeholder: "4 位配对码",
+                            maxlength: 4,
+                            value: "{pair_pin}",
+                            oninput: move |e| { state.write().pair_pin_input = e.value(); },
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-primary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| {
+                                let (pin, name) = {
+                                    let st = state.read();
+                                    (st.pair_pin_input.trim().to_string(), st.pair_name_input.trim().to_string())
+                                };
+                                if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) || name.is_empty() {
+                                    state.write().auth_devices_error = "请填写设备名称和 4 位数字配对码。".to_string();
+                                    return;
+                                }
+                                {
+                                    let mut st = state.write();
+                                    st.local_host_busy = true;
+                                    st.auth_devices_error.clear();
+                                }
+                                let exe_c = exe_pair.clone();
+                                let tx_c = tx_pair.clone();
+                                std::thread::spawn(move || {
+                                    let stop = AtomicBool::new(false);
+                                    let result = settings::pair_local_device(&exe_c, &pin, &name, &stop);
+                                    let _ = tx_c.send(UiEvent::LocalPairCompleted(result));
+                                });
+                            },
+                            if busy { "配对中…" } else { "允许配对" }
+                        }
+                    }
+                    if !dev_err.is_empty() {
+                        p { class: "p-form-error", "{dev_err}" }
+                    }
+                    if loading && devices.is_empty() {
+                        p { class: "p-note", "正在读取已授权设备…" }
+                    } else if devices.is_empty() {
+                        p { class: "p-note", "还没有已授权的远端设备。" }
+                    } else {
+                        for dev in devices {
+                            {
+                                let fp_trust = dev.fingerprint.clone();
+                                let fp_remove = dev.fingerprint.clone();
+                                let trusted = dev.trusted;
+                                let has_pwd = host.has_password;
+                                let meta = if dev.last_connected.is_empty() {
+                                    if trusted { "自动信任 · 已授权".to_string() } else { "连接前需确认".to_string() }
+                                } else if trusted {
+                                    format!("自动信任 · 最近 {}", dev.last_connected)
+                                } else {
+                                    format!("连接前需确认 · 最近 {}", dev.last_connected)
+                                };
+                                rsx! {
+                                    div { class: "p-setting-row",
+                                        div {
+                                            strong { "{dev.name}" }
+                                            small { "{meta}" }
+                                        }
+                                        div { class: "p-inline-actions", style: "margin-top: 0;",
+                                            button {
+                                                r#type: "button",
+                                                class: if trusted { "p-btn p-secondary" } else { "p-btn p-ghost" },
+                                                disabled: loading,
+                                                onclick: move |_| {
+                                                    let pwd = state.read().host_action_pwd_input.clone();
+                                                    if has_pwd && pwd.is_empty() {
+                                                        state.write().auth_devices_error = "请在上方「操作授权密码」中输入连接密码。".to_string();
+                                                        return;
+                                                    }
+                                                    let (cmd, msg) = if trusted {
+                                                        ("revokeDeviceTrust", "已取消自动信任")
+                                                    } else {
+                                                        ("trustDevice", "已设为自动信任")
+                                                    };
+                                                    spawn_change_authorized_device(
+                                                        state,
+                                                        fp_trust.clone(),
+                                                        cmd,
+                                                        if pwd.is_empty() { None } else { Some(pwd) },
+                                                        msg,
+                                                    );
+                                                },
+                                                if trusted { "取消信任" } else { "设为信任" }
                                             }
-                                            let (cmd, msg) = if trusted {
-                                                ("revokeDeviceTrust", "已取消自动信任")
-                                            } else {
-                                                ("trustDevice", "已设为自动信任")
-                                            };
-                                            spawn_change_authorized_device(
-                                                state,
-                                                fp_trust.clone(),
-                                                cmd,
-                                                if pwd.is_empty() { None } else { Some(pwd) },
-                                                msg,
-                                            );
-                                        },
-                                        if trusted { "取消信任" } else { "设为信任" }
-                                    }
-                                    button {
-                                        r#type: "button",
-                                        class: "p-btn p-danger",
-                                        disabled: loading,
-                                        onclick: move |_| {
-                                            let pwd = state.read().host_action_pwd_input.clone();
-                                            if has_pwd && pwd.is_empty() {
-                                                state.write().auth_devices_error = "请在上方「操作授权密码」中输入连接密码。".to_string();
-                                                return;
+                                            button {
+                                                r#type: "button",
+                                                class: "p-btn p-danger",
+                                                disabled: loading,
+                                                onclick: move |_| {
+                                                    let pwd = state.read().host_action_pwd_input.clone();
+                                                    if has_pwd && pwd.is_empty() {
+                                                        state.write().auth_devices_error = "请在上方「操作授权密码」中输入连接密码。".to_string();
+                                                        return;
+                                                    }
+                                                    spawn_change_authorized_device(
+                                                        state,
+                                                        fp_remove.clone(),
+                                                        "removeDevice",
+                                                        if pwd.is_empty() { None } else { Some(pwd) },
+                                                        "已移除该设备授权",
+                                                    );
+                                                },
+                                                "移除"
                                             }
-                                            spawn_change_authorized_device(
-                                                state,
-                                                fp_remove.clone(),
-                                                "removeDevice",
-                                                if pwd.is_empty() { None } else { Some(pwd) },
-                                                "已移除该设备授权",
-                                            );
-                                        },
-                                        "移除"
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
+            },
+            HostSettingsTab::DisplayRuntime => rsx! {
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "启动行为与会话保护" }
+                    label { class: "p-setting-row",
+                        span {
+                            "开机自动就绪"
+                            small { "登录 Windows 后自动在后台准备被控服务" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host.auto_start,
+                            onchange: move |e| {
+                                spawn_host_pref(state, "autoStart", e.checked(), "已更新开机自启设置");
+                            },
+                        }
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "静默驻留托盘"
+                            small { "启动时不自动弹出被控端窗口" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host.silent_start,
+                            onchange: move |e| {
+                                spawn_host_pref(state, "silentStart", e.checked(), "已更新静默托盘设置");
+                            },
+                        }
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "离线窗口自动归位"
+                            small { "断开虚拟屏或副屏时自动把应用窗口移回主桌面" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host.recover_windows,
+                            onchange: move |e| {
+                                spawn_host_pref(state, "recoverWindows", e.checked(), "已更新窗口归位设置");
+                            },
+                        }
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "残留会话自动守护"
+                            small { "客户端异常断连后自动清理编码器与会话占用" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host.session_guardian,
+                            onchange: move |e| {
+                                spawn_host_pref(state, "sessionGuardian", e.checked(), "已更新会话守护设置");
+                            },
+                        }
+                    }
+                }
+
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "超级隐私虚拟屏 (MttVDD) 与窗口修复" }
+                    p { class: "p-note", style: "margin-top: 0;",
+                        "状态：{host.vdd_status}。因微软尚未签发 WHQL 目录签名，整合安装包不强制静默写入未经签名验证的虚拟显示驱动；你可下方一键安装或启用。"
+                    }
+                    div { class: "p-inline-actions", style: "margin-top: 8px;",
+                        if host.vdd_installed {
+                            button {
+                                r#type: "button",
+                                class: if host.vdd_enabled { "p-btn p-secondary" } else { "p-btn p-primary" },
+                                disabled: busy || !host.ready,
+                                onclick: move |_| {
+                                    let act = if host.vdd_enabled { "disableVdd" } else { "createVdd" };
+                                    let msg = if host.vdd_enabled { "已关闭超级隐私虚拟屏" } else { "已创建超级隐私虚拟屏" };
+                                    spawn_host_action(state, act, msg);
+                                },
+                                if host.vdd_enabled { "关闭虚拟屏" } else { "创建虚拟屏" }
+                            }
+                        } else {
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-primary",
+                                disabled: busy || !host.ready,
+                                onclick: move |_| { spawn_host_action(state, "wingetVdd", "已打开 winget 安装虚拟屏驱动"); },
+                                "一键安装 VDD (winget)"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "openVddReleases", "已打开官方 MttVDD 下载页"); },
+                            "官方驱动页"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "recoverWindows", "已将屏幕外窗口移回主桌面"); },
+                            "找回窗口"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "repairDesktop", "已执行桌面布局修复"); },
+                            "修复桌面"
+                        }
+                        if host.active_stream_count > 0 {
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-danger",
+                                disabled: busy || !host.ready,
+                                onclick: move |_| { spawn_host_action(state, "disconnectStream", "已断开当前远端串流会话"); },
+                                "断开当前串流"
+                            }
+                        }
+                    }
+                }
+
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "远端麦克风回传驱动 (PiuLinkMic)" }
+                    p { class: "p-note", style: "margin-top: 0;", "状态：{host.mic_status}" }
+                    div { class: "p-inline-actions", style: "margin-top: 8px;",
+                        if host.mic_has_package && !host.mic_ready {
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-primary",
+                                disabled: busy || !host.ready,
+                                onclick: move |_| { spawn_host_action(state, "installMic", "已完成虚拟麦克风安装"); },
+                                "安装虚拟麦克风"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "openSoundSettings", "已打开 Windows 声音设置"); },
+                            "Windows 声音设置"
+                        }
+                    }
+                }
+            },
+            HostSettingsTab::Network => rsx! {
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "本机网络、公网直连与被控端口" }
+                    p { class: "p-note", style: "margin-top: 0;", "局域网 IP：{addr_text}" }
+                    p { class: "p-note", style: "margin-top: 4px;",
+                        if let Some(ip) = host.tailscale_ip.as_deref().filter(|_| host.tailscale_ready) {
+                            "Tailscale 私有组网已连接：{ip}"
+                        } else {
+                            "Tailscale 未连接或未安装（跨网自动通过 P2P 打洞直连）。"
+                        }
+                    }
+                    if host.has_password {
+                        label { class: "p-form-field", style: "margin-top: 8px;", "操作授权密码（修改公网直连与被控端口需验证）" }
+                        input {
+                            class: "p-field",
+                            r#type: "password",
+                            placeholder: "输入本机连接密码",
+                            value: "{action_pwd}",
+                            oninput: move |e| {
+                                let mut st = state.write();
+                                st.host_action_pwd_input = e.value();
+                                st.host_port_error.clear();
+                            },
+                        }
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "允许公网直连"
+                            small { "允许从其他网络发起 P2P 或公网连接请求" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host.public_enabled,
+                            onchange: move |e| {
+                                let desired = e.checked();
+                                let pwd = state.read().host_action_pwd_input.clone();
+                                if host.has_password && pwd.is_empty() {
+                                    state.write().host_port_error = "请先在上方输入本机连接密码。".to_string();
+                                    return;
+                                }
+                                state.write().local_host_busy = true;
+                                let exe = exe_pub.clone();
+                                let tx = tx_pub.clone();
+                                std::thread::spawn(move || {
+                                    let stop = AtomicBool::new(false);
+                                    let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
+                                    let result = settings::set_local_public(&exe, desired, pwd_opt, &stop);
+                                    let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                        result,
+                                        notice: if desired { "已开启公网直连" } else { "已关闭公网直连" },
+                                        clear_passwords: false,
+                                    });
+                                });
+                            },
+                        }
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "启用高级自定义被控端口"
+                            small { "默认端口 {crate::devices::DEFAULT_PORT}，修改后会重启本机串流服务" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host_port_custom,
+                            onchange: move |e| {
+                                let on = e.checked();
+                                {
+                                    let mut st = state.write();
+                                    st.host_port_custom_enabled = on;
+                                    st.host_port_dirty = true;
+                                    st.host_port_error.clear();
+                                }
+                                if !on {
+                                    let pwd = state.read().host_action_pwd_input.clone();
+                                    if host.has_password && pwd.is_empty() {
+                                        state.write().host_port_error = "恢复默认端口需在上方输入本机连接密码。".to_string();
+                                        return;
+                                    }
+                                    state.write().local_host_busy = true;
+                                    let exe = exe_port_reset.clone();
+                                    let tx = tx_port_reset.clone();
+                                    std::thread::spawn(move || {
+                                        let stop = AtomicBool::new(false);
+                                        let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
+                                        let result = settings::set_local_host_port(&exe, None, pwd_opt, &stop);
+                                        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                            result,
+                                            notice: "已恢复默认被控端口，正在重启串流服务",
+                                            clear_passwords: false,
+                                        });
+                                    });
+                                }
+                            },
+                        }
+                    }
+                    if host_port_custom {
+                        div { class: "p-port-row",
+                            input {
+                                class: "p-field",
+                                placeholder: "{crate::devices::DEFAULT_PORT}",
+                                value: "{host_port_input}",
+                                oninput: move |e| {
+                                    let mut st = state.write();
+                                    st.host_port_input = e.value();
+                                    st.host_port_dirty = true;
+                                    st.host_port_error.clear();
+                                },
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary",
+                                disabled: busy || !host.ready,
+                                onclick: move |_| {
+                                    let (raw, pwd) = {
+                                        let st = state.read();
+                                        (st.host_port_input.trim().to_string(), st.host_action_pwd_input.clone())
+                                    };
+                                    let Ok(port) = raw.parse::<u16>() else {
+                                        state.write().host_port_error = "请输入有效的数字端口。".to_string();
+                                        return;
+                                    };
+                                    if !(crate::devices::MIN_CUSTOM_PORT..=crate::devices::MAX_CUSTOM_PORT).contains(&port) {
+                                        state.write().host_port_error = format!(
+                                            "被控端口须在 {} 到 {} 之间。",
+                                            crate::devices::MIN_CUSTOM_PORT,
+                                            crate::devices::MAX_CUSTOM_PORT
+                                        );
+                                        return;
+                                    }
+                                    if host.has_password && pwd.is_empty() {
+                                        state.write().host_port_error = "请先在上方输入本机连接密码。".to_string();
+                                        return;
+                                    }
+                                    state.write().local_host_busy = true;
+                                    let exe = exe_port_save.clone();
+                                    let tx = tx_port_save.clone();
+                                    std::thread::spawn(move || {
+                                        let stop = AtomicBool::new(false);
+                                        let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
+                                        let result = settings::set_local_host_port(&exe, Some(port), pwd_opt, &stop);
+                                        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                            result,
+                                            notice: "被控端口已保存，正在重启串流服务",
+                                            clear_passwords: false,
+                                        });
+                                    });
+                                },
+                                "应用端口"
+                            }
+                        }
+                    }
+                    if !host_port_err.is_empty() {
+                        p { class: "p-form-error", "{host_port_err}" }
+                    }
+                }
+
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "OpenSSH 远端终端与浏览器免安装投屏" }
+                    p { class: "p-note", style: "margin-top: 0;", "{host.ssh_status} · 账户 {host.ssh_username} · 端口 {host.ssh_port}" }
+                    div { class: "p-inline-actions", style: "margin-top: 8px;",
+                        button {
+                            r#type: "button",
+                            class: if host.ssh_running { "p-btn p-secondary" } else { "p-btn p-primary" },
+                            disabled: busy || !host.ready,
+                            onclick: move |_| {
+                                let (act, msg) = if host.ssh_running {
+                                    ("disableSsh", "已停止 OpenSSH 服务")
+                                } else {
+                                    ("enableSsh", "已启用 OpenSSH 远端终端服务")
+                                };
+                                spawn_host_action(state, act, msg);
+                            },
+                            if host.ssh_running { "停止 OpenSSH" } else { "启用 OpenSSH" }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "openWebAccess", "已打开网页投屏窗口"); },
+                            "网页免安装访问…"
+                        }
+                    }
+                }
+            },
+            HostSettingsTab::FilesService => rsx! {
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "文件收发与通道状态" }
+                    p { class: "p-note", style: "margin-top: 0;",
+                        "伴随服务(48011)：",
+                        if host.companion_listening { "监听中" } else { "待机" },
+                        " · 文件传输(48012)：",
+                        if host.file_transfer_listening { "监听中" } else { "待机" }
+                    }
+                    if !host.file_inbox.is_empty() {
+                        p { class: "p-note", style: "margin-top: 4px;", "收件目录：{host.file_inbox}" }
+                    }
+                    div { class: "p-inline-actions", style: "margin-top: 8px;",
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-primary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "openSendFiles", "正在打开文件发送窗口"); },
+                            "发送文件到设备…"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "openInbox", "已打开收件目录"); },
+                            "打开收件目录"
+                        }
+                    }
+                }
+
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "被控端界面语言、日志与完整控制台" }
+                    if !host_langs.options.is_empty() {
+                        label { class: "p-setting-row",
+                            span { "被控端界面语言" }
+                            select {
+                                class: "p-field",
+                                value: "{host_langs.selected}",
+                                onchange: move |e| { spawn_set_host_language(state, e.value()); },
+                                for opt in host_langs.options.iter() {
+                                    option {
+                                        value: "{opt.code}",
+                                        selected: opt.code == host_langs.selected,
+                                        "{opt.display_name}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    div { class: "p-inline-actions", style: "margin-top: 8px;",
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.ready,
+                            onclick: move |_| { spawn_host_action(state, "openHostLogs", "已打开被控端日志目录"); },
+                            "打开被控端日志"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-ghost",
+                            disabled: busy || !host.installed,
+                            onclick: move |_| { spawn_host_action(state, "openHostConsole", "已呼出独立控制台窗口"); },
+                            "展开高级控制台"
+                        }
+                    }
+                }
+            },
         }
     }
+}
+
+fn spawn_host_pref(
+    mut state: Signal<MatteUiState>,
+    name: &'static str,
+    value: bool,
+    notice: &'static str,
+) {
+    let exe = state.read().exe_path.clone();
+    let tx = state.read().tx.clone();
+    state.write().local_host_busy = true;
+    std::thread::spawn(move || {
+        let stop = AtomicBool::new(false);
+        let result = settings::set_local_host_pref(&exe, name, value, &stop);
+        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+            result,
+            notice,
+            clear_passwords: false,
+        });
+    });
+}
+
+fn spawn_host_action(
+    mut state: Signal<MatteUiState>,
+    action: &'static str,
+    notice: &'static str,
+) {
+    let exe = state.read().exe_path.clone();
+    let tx = state.read().tx.clone();
+    state.write().local_host_busy = true;
+    std::thread::spawn(move || {
+        let stop = AtomicBool::new(false);
+        let result = settings::run_local_host_action(&exe, action, &stop);
+        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+            result,
+            notice,
+            clear_passwords: false,
+        });
+    });
+}
+
+fn spawn_load_host_languages(state: Signal<MatteUiState>) {
+    let exe = state.read().exe_path.clone();
+    let tx = state.read().tx.clone();
+    std::thread::spawn(move || {
+        let stop = AtomicBool::new(false);
+        let result = settings::local_host_languages(&exe, &stop);
+        let _ = tx.send(UiEvent::HostLanguagesLoaded {
+            result,
+            notice: None,
+        });
+    });
+}
+
+fn spawn_set_host_language(state: Signal<MatteUiState>, code: String) {
+    let exe = state.read().exe_path.clone();
+    let tx = state.read().tx.clone();
+    std::thread::spawn(move || {
+        let stop = AtomicBool::new(false);
+        let result = settings::set_local_host_language(&exe, &code, &stop);
+        let _ = tx.send(UiEvent::HostLanguagesLoaded {
+            result,
+            notice: Some("已切换被控端语言"),
+        });
+    });
 }
 
 fn spawn_load_authorized_devices(mut state: Signal<MatteUiState>) {

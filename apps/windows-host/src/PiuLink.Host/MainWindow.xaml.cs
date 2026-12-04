@@ -3537,7 +3537,10 @@ public partial class MainWindow : Window
         DisableVirtualDisplayButton.IsEnabled = false;
     }
 
-    private async void CreateVirtualDisplay_Click(object sender, RoutedEventArgs e)
+    private async void CreateVirtualDisplay_Click(object sender, RoutedEventArgs e) =>
+        await RunCreateVirtualDisplayAsync();
+
+    internal async Task RunCreateVirtualDisplayAsync()
     {
         if (_virtualDisplayBusy || _remoteDisplaySettingsBusy || DisplayRecoveryJournal.Read()?.ManagedVirtual != null)
         {
@@ -3587,7 +3590,10 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void DisableVirtualDisplay_Click(object sender, RoutedEventArgs e)
+    private async void DisableVirtualDisplay_Click(object sender, RoutedEventArgs e) =>
+        await RunDisableVirtualDisplayAsync();
+
+    internal async Task RunDisableVirtualDisplayAsync()
     {
         if (_virtualDisplayBusy || _remoteDisplaySettingsBusy || DisplayRecoveryJournal.Read()?.ManagedVirtual != null)
         {

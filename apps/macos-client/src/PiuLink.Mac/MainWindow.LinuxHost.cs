@@ -33,6 +33,14 @@ public sealed partial class MainWindow
         internal bool Tailscale;
         internal string? InviteLink;
         internal Bitmap? InviteQrBitmap;
+        internal string InviteService = "";
+        internal string ClientsSummary = "刷新状态后读取已授权客户端与文件收件设备。";
+        internal string SshUser = "";
+        internal int SshPort = 22;
+        internal string? PendingSshId;
+        internal string? PendingSshFingerprint;
+        internal string PendingSshSummary = "暂无待审批的 SSH 请求。";
+        internal string UpdateSummary = "";
         internal string StatusSummary = "正在检查本机被控状态…";
         internal string Feedback = "";
         internal Action? SyncUi;
@@ -52,6 +60,114 @@ public sealed partial class MainWindow
         linuxHostState.InviteQrBitmap = null;
         linuxHostState.SyncUi?.Invoke();
         previous?.Dispose();
+    }
+
+    private static Border LinuxCard(string title, string badgeText, Control body, Control? footer = null)
+    {
+        var header = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            ColumnSpacing = 10,
+        };
+        header.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 18,
+            FontWeight = FontWeight.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        if (!string.IsNullOrEmpty(badgeText))
+        {
+            var badge = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(200, 255, 255, 255)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(45, 61, 89, 100)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(9, 3),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = badgeText,
+                    FontSize = 11.5,
+                    FontWeight = FontWeight.SemiBold,
+                    Foreground = new SolidColorBrush(Color.FromRgb(61, 89, 100)),
+                },
+            };
+            Grid.SetColumn(badge, 1);
+            header.Children.Add(badge);
+        }
+
+        var layout = new Grid
+        {
+            RowDefinitions = footer is null ? new RowDefinitions("Auto,*") : new RowDefinitions("Auto,*,Auto"),
+            RowSpacing = 12,
+        };
+        layout.Children.Add(header);
+        Grid.SetRow(body, 1);
+        layout.Children.Add(body);
+        if (footer is not null)
+        {
+            Grid.SetRow(footer, 2);
+            layout.Children.Add(footer);
+        }
+        return new Border
+        {
+            Classes = { "card" },
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Child = layout,
+        };
+    }
+
+    private static Avalonia.Controls.Primitives.UniformGrid LinuxButtonBar(int columns, params Button[] buttons)
+    {
+        var bar = new Avalonia.Controls.Primitives.UniformGrid
+        {
+            Columns = columns,
+            ColumnSpacing = 8,
+            RowSpacing = 8,
+        };
+        foreach (var btn in buttons)
+        {
+            btn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            btn.HorizontalContentAlignment = HorizontalAlignment.Center;
+            btn.MinHeight = 36;
+            bar.Children.Add(btn);
+        }
+        return bar;
+    }
+
+    private Border CreateLinuxHomeClientCard()
+    {
+        var addHostBtn = new Button { Content = "添加电脑" };
+        addHostBtn.Click += (_, _) => SelectLinuxRoute("我的设备");
+        var discoverBtn = Action("发现电脑", DiscoverHosts);
+        var streamOptBtn = new Button { Content = "串流设置" };
+        streamOptBtn.Click += (_, _) => SelectLinuxRoute("串流设置");
+
+        var body = new StackPanel
+        {
+            Spacing = 11,
+            Children =
+            {
+                new TextBlock { Classes = { "hint" }, Text = "选择已保存主机发起低延迟串流，未写端口时默认使用 48989。" },
+                Label("电脑", hosts),
+                Label("应用", apps),
+                Flow(connect, refreshApps, pair),
+                accessNotice,
+            },
+        };
+
+        var footer = new StackPanel
+        {
+            Spacing = 10,
+            Children =
+            {
+                new Border { Height = 1, Background = new SolidColorBrush(Color.FromArgb(36, 61, 89, 100)) },
+                LinuxButtonBar(3, addHostBtn, discoverBtn, streamOptBtn),
+            },
+        };
+        return LinuxCard("连接其他电脑", "控制端", body, footer);
     }
 
     private void AttachLinuxHomeHeader(StackPanel home)
@@ -90,11 +206,13 @@ public sealed partial class MainWindow
         var rightCard = CreateLinuxHomeHostCard();
         var split = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("1.15*,0.85*"),
+            ColumnDefinitions = new ColumnDefinitions("1.05*,0.95*"),
             RowDefinitions = new RowDefinitions("Auto,Auto"),
-            ColumnSpacing = 16,
+            ColumnSpacing = 18,
             RowSpacing = 16,
         };
+        leftControls.VerticalAlignment = VerticalAlignment.Stretch;
+        rightCard.VerticalAlignment = VerticalAlignment.Stretch;
         split.Children.Add(leftControls);
         Grid.SetColumn(rightCard, 1);
         Grid.SetRow(rightCard, 0);
@@ -102,10 +220,10 @@ public sealed partial class MainWindow
 
         void UpdateLayout(double width)
         {
-            bool stacked = width > 0 && width < 540;
+            bool stacked = width > 0 && width < 640;
             split.ColumnDefinitions = stacked
                 ? new ColumnDefinitions("*")
-                : new ColumnDefinitions("1.15*,0.85*");
+                : new ColumnDefinitions("1.05*,0.95*");
             Grid.SetColumn(rightCard, stacked ? 0 : 1);
             Grid.SetRow(rightCard, stacked ? 1 : 0);
         }
@@ -116,12 +234,50 @@ public sealed partial class MainWindow
 
     private LinuxHostPanelState EnsureLinuxHostState() => linuxHostState ??= new LinuxHostPanelState();
 
-    private Control CreateLinuxHomeHostCard()
+    private Border CreateLinuxHomeHostCard()
     {
         var state = EnsureLinuxHostState();
-        var portSummary = new TextBlock { FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
-        var serviceSummary = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
-        var qrImage = new Image { Width = 132, Height = 132 };
+        var statusDot = new Border
+        {
+            Width = 8,
+            Height = 8,
+            CornerRadius = new CornerRadius(4),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var portSummary = new TextBlock { FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap, FontSize = 12.5 };
+        var serviceSummary = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap, FontSize = 12 };
+        var portBadgeText = new TextBlock
+        {
+            FontSize = 11.5,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = new SolidColorBrush(Color.FromRgb(61, 89, 100)),
+        };
+
+        var statusPill = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(140, 238, 244, 243)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(40, 61, 89, 100)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(12, 9),
+            Child = new Grid
+            {
+                ColumnDefinitions = new ColumnDefinitions("Auto,*"),
+                ColumnSpacing = 9,
+                Children =
+                {
+                    statusDot,
+                    new StackPanel
+                    {
+                        Spacing = 2,
+                        [Grid.ColumnProperty] = 1,
+                        Children = { portSummary, serviceSummary },
+                    },
+                },
+            },
+        };
+
+        var qrImage = new Image { Width = 124, Height = 124 };
         RenderOptions.SetBitmapInterpolationMode(qrImage, BitmapInterpolationMode.None);
         AutomationProperties.SetName(qrImage, "本机被控邀请二维码");
         var qrContainer = new Border
@@ -143,12 +299,22 @@ public sealed partial class MainWindow
         };
         var feedbackText = new TextBlock { Classes = { "hint" }, IsVisible = false, TextWrapping = TextWrapping.Wrap };
 
-        var generateButton = new Button { Content = "生成邀请与二维码", Classes = { "connect" }, MinHeight = 36 };
-        var copyButton = new Button { Content = "复制邀请", MinHeight = 36, IsVisible = false };
-        var closeButton = new Button { Content = "关闭邀请", MinHeight = 36, IsVisible = false };
-        var refreshButton = new Button { Content = "刷新本机状态", MinHeight = 36 };
-        var fileButton = new Button { Content = "文件传输", MinHeight = 36 };
-        var hostSettingsButton = new Button { Content = "被控端设置", MinHeight = 36 };
+        var generateButton = new Button
+        {
+            Content = "生成邀请与二维码",
+            Classes = { "connect" },
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            MinHeight = 38,
+        };
+        var copyButton = new Button { Content = "复制邀请", MinHeight = 36 };
+        var closeButton = new Button { Content = "关闭邀请", MinHeight = 36 };
+        var activeInviteBar = LinuxButtonBar(2, copyButton, closeButton);
+        activeInviteBar.IsVisible = false;
+
+        var refreshButton = new Button { Content = "刷新状态" };
+        var fileButton = new Button { Content = "文件传输" };
+        var hostSettingsButton = new Button { Content = "被控端设置" };
 
         generateButton.Click += async (_, _) => await GenerateLinuxHostInviteAsync();
         copyButton.Click += async (_, _) => await CopyLinuxHostInviteAsync();
@@ -163,18 +329,22 @@ public sealed partial class MainWindow
             previousSync?.Invoke();
             bool hasTool = state.Available || File.Exists(LinuxFileSendWindow.HostTool);
             bool hasInvite = !string.IsNullOrEmpty(state.InviteLink) && state.InviteQrBitmap is not null;
+            portBadgeText.Text = $":{state.HttpPort}";
+            statusDot.Background = state.EngineReady
+                ? new SolidColorBrush(Color.FromRgb(46, 125, 91))
+                : new SolidColorBrush(Color.FromRgb(140, 152, 156));
             portSummary.Text = state.CustomPort is { } custom
-                ? $"HTTP 端口：{custom}（自定义）"
-                : $"HTTP 端口：{state.HttpPort}（默认）";
+                ? $"HTTP 端口 {custom}（自定义）· {(state.Tailscale ? "Tailscale 在线" : "局域网/P2P")}"
+                : $"HTTP 端口 {state.HttpPort}（默认）· {(state.Tailscale ? "Tailscale 在线" : "局域网/P2P")}";
             serviceSummary.Text = state.StatusSummary;
 
             qrImage.Source = hasInvite ? state.InviteQrBitmap : null;
             qrContainer.IsVisible = hasInvite;
             inviteBox.Text = state.InviteLink ?? "";
             inviteBox.IsVisible = hasInvite;
+            activeInviteBar.IsVisible = hasInvite;
 
             generateButton.IsEnabled = state.Available && !state.Busy;
-            copyButton.IsVisible = closeButton.IsVisible = hasInvite;
             copyButton.IsEnabled = closeButton.IsEnabled = !state.Busy;
             refreshButton.IsEnabled = !state.Busy;
             fileButton.IsEnabled = hasTool && !state.Busy;
@@ -185,28 +355,63 @@ public sealed partial class MainWindow
         };
         state.SyncUi();
 
-        return Card("让此电脑被连接",
-            portSummary,
-            serviceSummary,
-            qrContainer,
-            inviteBox,
-            Flow(generateButton, copyButton, closeButton),
-            Flow(refreshButton, fileButton, hostSettingsButton),
-            feedbackText);
+        var body = new StackPanel
+        {
+            Spacing = 12,
+            Children =
+            {
+                statusPill,
+                qrContainer,
+                inviteBox,
+                generateButton,
+                activeInviteBar,
+                feedbackText,
+            },
+        };
+        var footer = new StackPanel
+        {
+            Spacing = 10,
+            Children =
+            {
+                new Border { Height = 1, Background = new SolidColorBrush(Color.FromArgb(36, 61, 89, 100)) },
+                LinuxButtonBar(3, refreshButton, fileButton, hostSettingsButton),
+            },
+        };
+        var card = LinuxCard("让此电脑被连接", $":{state.HttpPort}", body, footer);
+        if (card.Child is Grid g && g.Children.Count > 0 && g.Children[0] is Grid head && head.Children.Count > 1 && head.Children[1] is Border badge)
+            badge.Child = portBadgeText;
+        return card;
     }
 
     private Control CreateLinuxHostPage()
     {
         var state = EnsureLinuxHostState();
-        var page = Page(HostRoute, "管理本机被控服务、设备配对、连接邀请与监听端口。");
-        page.MaxWidth = 920;
+        var page = Page(HostRoute, "管理本机被控服务、设备配对、连接邀请、中继地址、端口与 SSH 授权。");
+        page.MaxWidth = 1040;
 
         var statusSummary = new TextBlock { FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
         var detailText = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
+        var updateInfoText = new TextBlock { Classes = { "hint" }, IsVisible = false, TextWrapping = TextWrapping.Wrap };
         var refreshStatusButton = new Button { Content = "刷新本机状态", Classes = { "connect" } };
         var transferButton = new Button { Content = "文件传输" };
+        var inboxButton = new Button { Content = "打开收件目录" };
+        var checkHostUpdateButton = new Button { Content = "检查 Host 更新" };
         refreshStatusButton.Click += async (_, _) => await RefreshLinuxHostStatusAsync(quiet: false);
         transferButton.Click += (_, _) => OpenLinuxFileSendWindow();
+        inboxButton.Click += (_, _) =>
+        {
+            var inbox = state.Inbox;
+            if (!string.IsNullOrWhiteSpace(inbox))
+            {
+                try
+                {
+                    Directory.CreateDirectory(inbox);
+                    Process.Start(new ProcessStartInfo("xdg-open", inbox) { UseShellExecute = true });
+                }
+                catch { state.Feedback = $"收件目录：{inbox}"; state.SyncUi?.Invoke(); }
+            }
+        };
+        checkHostUpdateButton.Click += async (_, _) => await CheckLinuxHostUpdateAsync();
 
         var pinBox = new TextBox
         {
@@ -216,7 +421,10 @@ public sealed partial class MainWindow
             HorizontalAlignment = HorizontalAlignment.Left,
         };
         var pairDeviceButton = new Button { Content = "配对设备", Classes = { "connect" } };
+        var refreshClientsButton = new Button { Content = "刷新已授权设备" };
+        var clientsText = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         var pinFeedback = new TextBlock { Classes = { "hint" }, IsVisible = false, TextWrapping = TextWrapping.Wrap };
+        refreshClientsButton.Click += async (_, _) => await RefreshLinuxHostClientsAsync();
         pairDeviceButton.Click += async (_, _) =>
         {
             var code = pinBox.Text?.Trim() ?? "";
@@ -233,6 +441,7 @@ public sealed partial class MainWindow
                 pinBox.Text = "";
                 pinFeedback.Text = "配对请求已提交。";
                 pinFeedback.IsVisible = true;
+                await RefreshLinuxHostClientsAsync();
             }
             else if (!closed && !string.IsNullOrEmpty(state.Feedback))
             {
@@ -241,7 +450,7 @@ public sealed partial class MainWindow
             }
         };
 
-        var qrImage = new Image { Width = 152, Height = 152 };
+        var qrImage = new Image { Width = 140, Height = 140 };
         RenderOptions.SetBitmapInterpolationMode(qrImage, BitmapInterpolationMode.None);
         AutomationProperties.SetName(qrImage, "本机被控邀请二维码");
         var qrContainer = new Border
@@ -265,9 +474,14 @@ public sealed partial class MainWindow
         var copyInviteButton = new Button { Content = "复制邀请", IsVisible = false };
         var closeInviteButton = new Button { Content = "关闭邀请", IsVisible = false };
         var inviteFeedback = new TextBlock { Classes = { "hint" }, IsVisible = false, TextWrapping = TextWrapping.Wrap };
+        var inviteServiceInput = new TextBox { Watermark = "official 或 https://your-relay.example/", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var saveServiceButton = new Button { Content = "保存中继" };
+        var resetServiceButton = new Button { Content = "官方中继" };
         generateInviteButton.Click += async (_, _) => await GenerateLinuxHostInviteAsync();
         copyInviteButton.Click += async (_, _) => await CopyLinuxHostInviteAsync();
         closeInviteButton.Click += async (_, _) => await DisableLinuxHostInviteAsync();
+        saveServiceButton.Click += async (_, _) => await SaveLinuxInviteServiceAsync(inviteServiceInput.Text?.Trim());
+        resetServiceButton.Click += async (_, _) => await SaveLinuxInviteServiceAsync("official");
 
         var customPortToggle = new CheckBox { Content = "启用自定义被控端 HTTP 端口（默认 48989）" };
         var customPortInput = new TextBox
@@ -280,8 +494,14 @@ public sealed partial class MainWindow
         var savePortButton = new Button { Content = "保存端口", Classes = { "connect" } };
         var resetPortButton = new Button { Content = $"恢复默认 {HostEndpoint.DefaultSunshineHttpPort}" };
         var portFeedback = new TextBlock { Classes = { "hint" }, IsVisible = false, TextWrapping = TextWrapping.Wrap };
+        var sshInfoText = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
+        var sshPendingButton = new Button { Content = "检查 SSH 请求" };
+        var sshApproveButton = new Button { Content = "批准 SSH 登录", Classes = { "connect" }, IsEnabled = false };
+        sshPendingButton.Click += async (_, _) => await CheckLinuxSshPendingAsync();
+        sshApproveButton.Click += async (_, _) => await ApproveLinuxSshPendingAsync();
         bool syncingPortControls = false;
         int? lastKnownCustomPort = int.MinValue;
+        string lastKnownService = "";
 
         customPortToggle.IsCheckedChanged += (_, _) =>
         {
@@ -340,12 +560,18 @@ public sealed partial class MainWindow
             if (state.Tailscale) details.Add("Tailscale：在线");
             if (!string.IsNullOrWhiteSpace(state.Inbox)) details.Add($"收件目录：{state.Inbox}");
             detailText.Text = string.Join(" · ", details);
+            updateInfoText.Text = state.UpdateSummary;
+            updateInfoText.IsVisible = !string.IsNullOrEmpty(state.UpdateSummary);
 
             refreshStatusButton.IsEnabled = !state.Busy;
             transferButton.IsEnabled = hasTool && !state.Busy;
+            inboxButton.IsEnabled = !string.IsNullOrWhiteSpace(state.Inbox);
+            checkHostUpdateButton.IsEnabled = state.Available && !state.Busy;
 
             pinBox.IsEnabled = state.Available && !state.Busy;
             pairDeviceButton.IsEnabled = state.Available && !state.Busy;
+            refreshClientsButton.IsEnabled = state.Available && !state.Busy;
+            clientsText.Text = state.ClientsSummary;
 
             qrImage.Source = hasInvite ? state.InviteQrBitmap : null;
             qrContainer.IsVisible = hasInvite;
@@ -356,6 +582,13 @@ public sealed partial class MainWindow
             copyInviteButton.IsEnabled = closeInviteButton.IsEnabled = !state.Busy;
             inviteFeedback.Text = state.Feedback;
             inviteFeedback.IsVisible = !string.IsNullOrEmpty(state.Feedback);
+            if (!string.IsNullOrEmpty(state.InviteService) && lastKnownService != state.InviteService)
+            {
+                lastKnownService = state.InviteService;
+                inviteServiceInput.Text = state.InviteService;
+            }
+            inviteServiceInput.IsEnabled = state.Available && !state.Busy;
+            saveServiceButton.IsEnabled = resetServiceButton.IsEnabled = state.Available && !state.Busy;
 
             if (lastKnownCustomPort != state.CustomPort)
             {
@@ -370,34 +603,96 @@ public sealed partial class MainWindow
             customPortInput.IsEnabled = state.Available && !state.Busy && customEnabled;
             savePortButton.IsEnabled = state.Available && !state.Busy && customEnabled;
             resetPortButton.IsEnabled = state.Available && !state.Busy;
+
+            var sshBase = string.IsNullOrWhiteSpace(state.SshUser)
+                ? "等待从 piulink-host 读取 SSH 信息"
+                : $"SSH 账户：{state.SshUser} · 端口 {state.SshPort}";
+            sshInfoText.Text = $"{sshBase}\n{state.PendingSshSummary}";
+            sshPendingButton.IsEnabled = state.Available && !state.Busy;
+            sshApproveButton.IsEnabled = state.Available && !state.Busy &&
+                !string.IsNullOrWhiteSpace(state.PendingSshId) &&
+                !string.IsNullOrWhiteSpace(state.PendingSshFingerprint);
         };
         state.SyncUi();
 
-        page.Children.Add(Card("服务状态",
-            statusSummary,
-            detailText,
-            Flow(refreshStatusButton, transferButton)));
+        var statusCard = LinuxCard("服务与采集诊断", "Doctor",
+            new StackPanel { Spacing = 10, Children = { statusSummary, detailText, updateInfoText } },
+            LinuxButtonBar(2, refreshStatusButton, transferButton, inboxButton, checkHostUpdateButton));
 
-        page.Children.Add(Card("配对设备",
-            new TextBlock { Classes = { "hint" }, Text = "客户端显示 4 位配对码时，在此输入并确认配对。切勿按陌生人要求远程配对。" },
-            Label("客户端配对码", pinBox),
-            Flow(pairDeviceButton),
-            pinFeedback));
+        var pairCard = LinuxCard("配对与已授权客户端", "4位PIN",
+            new StackPanel
+            {
+                Spacing = 10,
+                Children =
+                {
+                    new TextBlock { Classes = { "hint" }, Text = "客户端显示 4 位配对码时在此确认；下方可查看当前已授权设备与收件授权。" },
+                    Label("客户端配对码", pinBox),
+                    pinFeedback,
+                    clientsText,
+                },
+            },
+            Flow(pairDeviceButton, refreshClientsButton));
 
-        page.Children.Add(Card("连接邀请与二维码",
-            new TextBlock { Classes = { "hint" }, Text = "生成直连或 P2P 邀请链接，供手机、平板或其他电脑扫码或粘贴连接。" },
-            qrContainer,
-            inviteBox,
-            Flow(generateInviteButton, copyInviteButton, closeInviteButton),
-            inviteFeedback));
+        var inviteCard = LinuxCard("连接邀请与中继服务", "P2P",
+            new StackPanel
+            {
+                Spacing = 10,
+                Children =
+                {
+                    new TextBlock { Classes = { "hint" }, Text = "生成直连或 P2P 邀请链接，并可指定官方或自建邀请中继服务。" },
+                    qrContainer,
+                    inviteBox,
+                    Flow(generateInviteButton, copyInviteButton, closeInviteButton),
+                    Label("邀请中继服务 URL", inviteServiceInput),
+                    inviteFeedback,
+                },
+            },
+            Flow(saveServiceButton, resetServiceButton));
 
-        page.Children.Add(Card("被控端端口（高级）",
-            new TextBlock { Classes = { "hint" }, Text = "默认使用 48989（管理端口 48990）。修改后请重启 piulink-host.service 使服务监听新端口。" },
-            customPortToggle,
-            Label("自定义 HTTP 端口", customPortInput),
-            Flow(savePortButton, resetPortButton),
-            portFeedback));
+        var portSshCard = LinuxCard("被控端端口与 SSH 审批", "高级",
+            new StackPanel
+            {
+                Spacing = 10,
+                Children =
+                {
+                    new TextBlock { Classes = { "hint" }, Text = "默认端口 48989（管理端口 48990），修改后请重启 piulink-host.service。" },
+                    customPortToggle,
+                    Label("自定义 HTTP 端口", customPortInput),
+                    Flow(savePortButton, resetPortButton),
+                    portFeedback,
+                    new Border { Height = 1, Background = new SolidColorBrush(Color.FromArgb(36, 61, 89, 100)) },
+                    sshInfoText,
+                },
+            },
+            Flow(sshPendingButton, sshApproveButton));
 
+        var grid = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,*"),
+            RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto"),
+            ColumnSpacing = 16,
+            RowSpacing = 16,
+        };
+        grid.Children.Add(statusCard);
+        Grid.SetColumn(pairCard, 1);
+        grid.Children.Add(pairCard);
+        Grid.SetRow(inviteCard, 1);
+        grid.Children.Add(inviteCard);
+        Grid.SetColumn(portSshCard, 1);
+        Grid.SetRow(portSshCard, 1);
+        grid.Children.Add(portSshCard);
+
+        grid.SizeChanged += (_, change) =>
+        {
+            bool stacked = change.NewSize.Width > 0 && change.NewSize.Width < 760;
+            grid.ColumnDefinitions = stacked ? new ColumnDefinitions("*") : new ColumnDefinitions("*,*");
+            Grid.SetColumn(statusCard, 0); Grid.SetRow(statusCard, 0);
+            Grid.SetColumn(pairCard, stacked ? 0 : 1); Grid.SetRow(pairCard, stacked ? 1 : 0);
+            Grid.SetColumn(inviteCard, 0); Grid.SetRow(inviteCard, stacked ? 2 : 1);
+            Grid.SetColumn(portSshCard, stacked ? 0 : 1); Grid.SetRow(portSshCard, stacked ? 3 : 1);
+        };
+
+        page.Children.Add(grid);
         return page;
     }
 
@@ -601,11 +896,15 @@ public sealed partial class MainWindow
                     status.Text = message;
                 }
             }
-            else if (!quiet)
+            else
             {
-                state.Feedback = state.EngineReady
-                    ? $"本机被控运行中（HTTP {state.HttpPort}）。"
-                    : "已读取本机状态：被控服务当前未运行。";
+                if (!quiet)
+                {
+                    state.Feedback = state.EngineReady
+                        ? $"本机被控运行中（HTTP {state.HttpPort}）。"
+                        : "已读取本机状态：被控服务当前未运行。";
+                }
+                await LoadLinuxHostAuxInfoAsync(state, quiet);
             }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
@@ -660,6 +959,13 @@ public sealed partial class MainWindow
                 ? enc.GetString() : null;
             state.Inbox = root.TryGetProperty("inbox", out var inbox) && inbox.ValueKind == JsonValueKind.String
                 ? inbox.GetString() : null;
+            if (root.TryGetProperty("ssh", out var ssh) && ssh.ValueKind == JsonValueKind.Object)
+            {
+                if (ssh.TryGetProperty("username", out var u) && u.ValueKind == JsonValueKind.String)
+                    state.SshUser = u.GetString() ?? "";
+                if (ssh.TryGetProperty("port", out var sp) && sp.ValueKind == JsonValueKind.Number)
+                    state.SshPort = sp.GetInt32();
+            }
             state.Tailscale = root.TryGetProperty("tailscale", out var ts) && ts.ValueKind == JsonValueKind.True;
             state.StatusSummary = state.EngineReady
                 ? "被控服务运行中 · 可生成邀请或直接连接。"
@@ -929,6 +1235,177 @@ public sealed partial class MainWindow
         {
             return false;
         }
+    }
+
+    private async Task LoadLinuxHostAuxInfoAsync(LinuxHostPanelState state, bool quiet)
+    {
+        try
+        {
+            var svc = await RunLinuxHostCliAsync(["invite-service"], lifetime.Token);
+            if (!closed && svc.ExitCode == 0)
+            {
+                var line = FirstMeaningfulLine(svc.Stdout);
+                if (!string.IsNullOrWhiteSpace(line)) state.InviteService = line;
+            }
+        }
+        catch (Exception error) when (error is IOException or Win32Exception or OperationCanceledException) { }
+        if (!quiet)
+        {
+            await RefreshLinuxHostClientsCoreAsync(state);
+            await CheckLinuxSshPendingCoreAsync(state);
+        }
+    }
+
+    private async Task RefreshLinuxHostClientsAsync()
+    {
+        var state = EnsureLinuxHostState();
+        if (closed || state.Busy || ResolveLinuxHostTool() is null) return;
+        state.Busy = true;
+        state.SyncUi?.Invoke();
+        try { await RefreshLinuxHostClientsCoreAsync(state); }
+        finally { state.Busy = false; if (!closed) state.SyncUi?.Invoke(); }
+    }
+
+    private async Task RefreshLinuxHostClientsCoreAsync(LinuxHostPanelState state)
+    {
+        try
+        {
+            var res = await RunLinuxHostCliAsync(["clients"], lifetime.Token);
+            if (closed) return;
+            if (res.ExitCode == 0 && !string.IsNullOrWhiteSpace(res.Stdout))
+            {
+                using var doc = JsonDocument.Parse(res.Stdout);
+                var count = doc.RootElement.ValueKind == JsonValueKind.Array ? doc.RootElement.GetArrayLength()
+                    : doc.RootElement.TryGetProperty("named_certs", out var arr) && arr.ValueKind == JsonValueKind.Array ? arr.GetArrayLength()
+                    : 0;
+                state.ClientsSummary = count == 0
+                    ? "当前暂无已配对的串流客户端。"
+                    : $"已授权 {count} 台串流客户端。";
+            }
+        }
+        catch (Exception error) when (error is IOException or Win32Exception or JsonException or OperationCanceledException) { }
+    }
+
+    private async Task CheckLinuxHostUpdateAsync()
+    {
+        var state = EnsureLinuxHostState();
+        if (closed || state.Busy || ResolveLinuxHostTool() is null) return;
+        state.Busy = true;
+        state.UpdateSummary = "正在检查 Host 版本更新…";
+        state.SyncUi?.Invoke();
+        try
+        {
+            var res = await RunLinuxHostCliAsync(["update", "check"], lifetime.Token);
+            if (!closed)
+                state.UpdateSummary = FirstMeaningfulLine(res.Stdout) ?? FirstMeaningfulLine(res.Stderr) ?? "已完成版本检查。";
+        }
+        catch (Exception error) when (error is IOException or Win32Exception or OperationCanceledException)
+        {
+            if (!closed) state.UpdateSummary = "检查 Host 更新失败：" + error.Message;
+        }
+        finally { state.Busy = false; if (!closed) state.SyncUi?.Invoke(); }
+    }
+
+    private async Task SaveLinuxInviteServiceAsync(string? service)
+    {
+        var state = EnsureLinuxHostState();
+        if (closed || state.Busy || ResolveLinuxHostTool() is null || string.IsNullOrWhiteSpace(service)) return;
+        state.Busy = true;
+        state.Feedback = "正在更新邀请中继服务…";
+        state.SyncUi?.Invoke();
+        try
+        {
+            var res = await RunLinuxHostCliAsync(["invite-service", service], lifetime.Token);
+            if (!closed)
+            {
+                if (res.ExitCode == 0)
+                {
+                    state.InviteService = FirstMeaningfulLine(res.Stdout) ?? service;
+                    state.Feedback = $"邀请中继已设为：{state.InviteService}";
+                }
+                else
+                {
+                    state.Feedback = FirstMeaningfulLine(res.Stderr) ?? "保存邀请中继服务失败。";
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or Win32Exception or OperationCanceledException)
+        {
+            if (!closed) state.Feedback = "更新邀请中继失败：" + error.Message;
+        }
+        finally { state.Busy = false; if (!closed) state.SyncUi?.Invoke(); }
+    }
+
+    private async Task CheckLinuxSshPendingAsync()
+    {
+        var state = EnsureLinuxHostState();
+        if (closed || state.Busy || ResolveLinuxHostTool() is null) return;
+        state.Busy = true;
+        state.SyncUi?.Invoke();
+        try { await CheckLinuxSshPendingCoreAsync(state); }
+        finally { state.Busy = false; if (!closed) state.SyncUi?.Invoke(); }
+    }
+
+    private async Task CheckLinuxSshPendingCoreAsync(LinuxHostPanelState state)
+    {
+        state.PendingSshId = null;
+        state.PendingSshFingerprint = null;
+        try
+        {
+            var res = await RunLinuxHostCliAsync(["ssh-pending"], lifetime.Token);
+            if (closed || res.ExitCode != 0) return;
+            var raw = res.Stdout?.Trim();
+            if (string.IsNullOrEmpty(raw) || raw == "null")
+            {
+                state.PendingSshSummary = "当前没有待审批的 SSH 密钥请求。";
+                return;
+            }
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                state.PendingSshId = root.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+                state.PendingSshFingerprint = root.TryGetProperty("fingerprint", out var fpEl) ? fpEl.GetString() : null;
+                var dev = root.TryGetProperty("device", out var dEl) ? dEl.GetString() : "远端设备";
+                var addr = root.TryGetProperty("address", out var aEl) ? aEl.GetString() : "";
+                state.PendingSshSummary = !string.IsNullOrWhiteSpace(state.PendingSshId)
+                    ? $"待审批：{dev} ({addr}) · 指纹 {state.PendingSshFingerprint}"
+                    : "当前没有待审批的 SSH 密钥请求。";
+            }
+        }
+        catch (Exception error) when (error is IOException or Win32Exception or JsonException or OperationCanceledException) { }
+    }
+
+    private async Task ApproveLinuxSshPendingAsync()
+    {
+        var state = EnsureLinuxHostState();
+        if (closed || state.Busy || ResolveLinuxHostTool() is null ||
+            string.IsNullOrWhiteSpace(state.PendingSshId) ||
+            string.IsNullOrWhiteSpace(state.PendingSshFingerprint)) return;
+        state.Busy = true;
+        state.SyncUi?.Invoke();
+        try
+        {
+            var res = await RunLinuxHostCliAsync(["ssh-approve", state.PendingSshId, state.PendingSshFingerprint], lifetime.Token);
+            if (!closed)
+            {
+                if (res.ExitCode == 0)
+                {
+                    state.PendingSshSummary = FirstMeaningfulLine(res.Stdout) ?? "已授权该 SSH 公钥。";
+                    state.PendingSshId = null;
+                    state.PendingSshFingerprint = null;
+                }
+                else
+                {
+                    state.PendingSshSummary = FirstMeaningfulLine(res.Stderr) ?? "SSH 审批失败。";
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or Win32Exception or OperationCanceledException)
+        {
+            if (!closed) state.PendingSshSummary = "SSH 审批失败：" + error.Message;
+        }
+        finally { state.Busy = false; if (!closed) state.SyncUi?.Invoke(); }
     }
 
     private static string? FirstMeaningfulLine(string? text)

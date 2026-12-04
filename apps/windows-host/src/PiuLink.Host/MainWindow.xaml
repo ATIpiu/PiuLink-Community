@@ -537,10 +537,23 @@
                           BorderBrush="{DynamicResource BorderBrush}"
                           BorderThickness="1"
                           CornerRadius="14"
-                          Padding="10"
-                          Margin="0,12,0,0"
-                          HorizontalAlignment="Center">
-                    <Image x:Name="MatteInlineQrImage" Width="116" Height="116" Stretch="Uniform" />
+                          Padding="10,9"
+                          Margin="0,10,0,0">
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                      </Grid.ColumnDefinitions>
+                      <Border Background="#FFFFFF" CornerRadius="10" Padding="4" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1">
+                        <Image x:Name="MatteInlineQrImage" Width="92" Height="92" Stretch="Uniform"
+                               RenderOptions.BitmapScalingMode="NearestNeighbor" />
+                      </Border>
+                      <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="12,0,0,0">
+                        <TextBlock Text="本机连接二维码已就绪" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" />
+                        <TextBlock Text="使用手机、平板或另一台电脑上的 PiuLink 扫码即可直接连入。"
+                                   FontSize="11.5" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                      </StackPanel>
+                    </Grid>
                   </Border>
 
                   <Border x:Name="MatteLiveSessionBanner"

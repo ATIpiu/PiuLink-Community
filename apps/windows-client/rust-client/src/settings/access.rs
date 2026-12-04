@@ -29,7 +29,7 @@ use windows_sys::Win32::{
 use zeroize::Zeroizing;
 
 const PIPE: &str = r"\\.\pipe\ATIPiuLabs.PiuLink.Host.LocalAccess.v1";
-const LIMIT: usize = 4096;
+const LIMIT: usize = 16384;
 const DEVICE_LIMIT: usize = 96 * 1024;
 const MAX_DEVICES: usize = 128;
 
@@ -57,7 +57,7 @@ impl Target {
         }
         let budget = match &command {
             Command::Status | Command::Language => Duration::from_secs(3),
-            Command::ChangeDevice { .. } => Duration::from_secs(105),
+            Command::ChangeDevice { .. } | Command::HostAction { .. } => Duration::from_secs(105),
             _ => Duration::from_secs(12),
         };
         let deadline = Instant::now() + budget;
@@ -108,6 +108,13 @@ pub(super) enum Command {
     SetHostPort {
         port: Option<u16>,
         password: Option<Zeroizing<String>>,
+    },
+    SetHostPref {
+        name: String,
+        value: bool,
+    },
+    HostAction {
+        action: String,
     },
 }
 
@@ -176,6 +183,26 @@ pub(super) struct State {
     pub addresses: Vec<String>,
     pub host_fingerprint: Option<String>,
     pub authorized_device_count: u32,
+    pub auto_start: bool,
+    pub silent_start: bool,
+    pub recover_windows: bool,
+    pub session_guardian: bool,
+    pub vdd_installed: bool,
+    pub vdd_enabled: bool,
+    pub vdd_status: String,
+    pub mic_ready: bool,
+    pub mic_has_package: bool,
+    pub mic_status: String,
+    pub tailscale_ready: bool,
+    pub tailscale_ip: Option<String>,
+    pub ssh_running: bool,
+    pub ssh_status: String,
+    pub ssh_username: String,
+    pub ssh_port: u16,
+    pub active_stream_count: u32,
+    pub companion_listening: bool,
+    pub file_transfer_listening: bool,
+    pub file_inbox: String,
 }
 
 #[derive(Deserialize)]
@@ -234,6 +261,46 @@ struct WireState {
     host_fingerprint: Option<String>,
     #[serde(default, rename = "authorizedDeviceCount")]
     authorized_device_count: u32,
+    #[serde(default, rename = "autoStart")]
+    auto_start: bool,
+    #[serde(default, rename = "silentStart")]
+    silent_start: bool,
+    #[serde(default, rename = "recoverWindows")]
+    recover_windows: bool,
+    #[serde(default, rename = "sessionGuardian")]
+    session_guardian: bool,
+    #[serde(default, rename = "vddInstalled")]
+    vdd_installed: bool,
+    #[serde(default, rename = "vddEnabled")]
+    vdd_enabled: bool,
+    #[serde(default, rename = "vddStatus")]
+    vdd_status: String,
+    #[serde(default, rename = "micReady")]
+    mic_ready: bool,
+    #[serde(default, rename = "micHasPackage")]
+    mic_has_package: bool,
+    #[serde(default, rename = "micStatus")]
+    mic_status: String,
+    #[serde(default, rename = "tailscaleReady")]
+    tailscale_ready: bool,
+    #[serde(default, rename = "tailscaleIp")]
+    tailscale_ip: Option<String>,
+    #[serde(default, rename = "sshRunning")]
+    ssh_running: bool,
+    #[serde(default, rename = "sshStatus")]
+    ssh_status: String,
+    #[serde(default, rename = "sshUsername")]
+    ssh_username: String,
+    #[serde(default, rename = "sshPort")]
+    ssh_port: u16,
+    #[serde(default, rename = "activeStreamCount")]
+    active_stream_count: u32,
+    #[serde(default, rename = "companionListening")]
+    companion_listening: bool,
+    #[serde(default, rename = "fileTransferListening")]
+    file_transfer_listening: bool,
+    #[serde(default, rename = "fileInbox")]
+    file_inbox: String,
 }
 
 fn decode(response: &[u8]) -> Result<State, String> {
@@ -306,6 +373,26 @@ fn decode(response: &[u8]) -> Result<State, String> {
         addresses: state.addresses,
         host_fingerprint: state.host_fingerprint,
         authorized_device_count: state.authorized_device_count,
+        auto_start: state.auto_start,
+        silent_start: state.silent_start,
+        recover_windows: state.recover_windows,
+        session_guardian: state.session_guardian,
+        vdd_installed: state.vdd_installed,
+        vdd_enabled: state.vdd_enabled,
+        vdd_status: state.vdd_status,
+        mic_ready: state.mic_ready,
+        mic_has_package: state.mic_has_package,
+        mic_status: state.mic_status,
+        tailscale_ready: state.tailscale_ready,
+        tailscale_ip: state.tailscale_ip,
+        ssh_running: state.ssh_running,
+        ssh_status: state.ssh_status,
+        ssh_username: state.ssh_username,
+        ssh_port: state.ssh_port,
+        active_stream_count: state.active_stream_count,
+        companion_listening: state.companion_listening,
+        file_transfer_listening: state.file_transfer_listening,
+        file_inbox: state.file_inbox,
     })
 }
 
@@ -331,6 +418,12 @@ struct WireRequest<'a> {
     public_enabled: Option<bool>,
     #[serde(rename = "hostPort", skip_serializing_if = "Option::is_none")]
     host_port: Option<u16>,
+    #[serde(rename = "prefName", skip_serializing_if = "Option::is_none")]
+    pref_name: Option<&'a str>,
+    #[serde(rename = "prefValue", skip_serializing_if = "Option::is_none")]
+    pref_value: Option<bool>,
+    #[serde(rename = "actionName", skip_serializing_if = "Option::is_none")]
+    action_name: Option<&'a str>,
 }
 
 fn language_code(code: &str) -> bool {
@@ -353,6 +446,9 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
         new_password: None,
         public_enabled: None,
         host_port: None,
+        pref_name: None,
+        pref_value: None,
+        action_name: None,
     };
     request.command = match command {
         Command::Status => "status",
@@ -393,6 +489,15 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
             request.host_port = Some(port.unwrap_or(0));
             request.password = password.as_ref().map(|p| p.as_str()).filter(|p| !p.is_empty());
             "setHostPort"
+        }
+        Command::SetHostPref { name, value } => {
+            request.pref_name = Some(name.as_str());
+            request.pref_value = Some(*value);
+            "setHostPref"
+        }
+        Command::HostAction { action } => {
+            request.action_name = Some(action.as_str());
+            "hostAction"
         }
         Command::SetLanguage(code) if language_code(code) => {
             request.language_code = Some(code);

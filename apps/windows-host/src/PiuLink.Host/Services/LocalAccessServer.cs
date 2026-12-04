@@ -17,7 +17,7 @@ namespace PiuLink.Host.Services;
 internal sealed class LocalAccessServer : IDisposable
 {
     private const string PipeName = "ATIPiuLabs.PiuLink.Host.LocalAccess.v1";
-    private const int FrameLimit = 4096;
+    private const int FrameLimit = 16384;
     private const int DeviceFrameLimit = 96 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -26,14 +26,22 @@ internal sealed class LocalAccessServer : IDisposable
 
     private sealed record Request(int Version, string Command, string? Pin, string? Name, string? Approval,
         string? LanguageCode, string? DeviceFingerprint, string? Password = null, string? NewPassword = null,
-        bool? PublicEnabled = null, int? HostPort = null);
+        bool? PublicEnabled = null, int? HostPort = null, string? PrefName = null, bool? PrefValue = null,
+        string? ActionName = null);
     private sealed record Approval(Guid Id, string Label);
     private sealed record Languages(string Selected, IReadOnlyList<LanguageOption> Options);
     private sealed record Device(string Fingerprint, string Name, bool Trusted, DateTimeOffset LastConnected);
     private sealed record State(bool Ready, bool Enabled, string? Link, Approval? Approval, ulong InvitationPresentations,
         Languages? Languages = null, Device[]? Devices = null, string? DeviceOutcome = null,
         bool? HasPassword = null, bool? PublicEnabled = null, int? HostPort = null,
-        string[]? Addresses = null, string? HostFingerprint = null, int? AuthorizedDeviceCount = null);
+        string[]? Addresses = null, string? HostFingerprint = null, int? AuthorizedDeviceCount = null,
+        bool? AutoStart = null, bool? SilentStart = null, bool? RecoverWindows = null, bool? SessionGuardian = null,
+        bool? VddInstalled = null, bool? VddEnabled = null, string? VddStatus = null,
+        bool? MicReady = null, bool? MicHasPackage = null, string? MicStatus = null,
+        bool? TailscaleReady = null, string? TailscaleIp = null,
+        bool? SshRunning = null, string? SshStatus = null, string? SshUsername = null, int? SshPort = null,
+        int? ActiveStreamCount = null, bool? CompanionListening = null, bool? FileTransferListening = null,
+        string? FileInbox = null);
     private sealed record Reply(int Version, State? State, string? Error);
 
     private readonly MainWindow _window;
@@ -83,7 +91,7 @@ internal sealed class LocalAccessServer : IDisposable
                     continue;
 
                 var mutation = request.Command is "trustDevice" or "revokeDeviceTrust" or "removeDevice";
-                if (mutation) deadline.CancelAfter(TimeSpan.FromSeconds(100));
+                if (mutation || request.Command == "hostAction") deadline.CancelAfter(TimeSpan.FromSeconds(100));
                 using var watchStop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
                 Task monitor = mutation ? WatchRequesterAsync(pipe, deadline, watchStop.Token) : Task.CompletedTask;
                 Reply reply;
@@ -224,6 +232,12 @@ internal sealed class LocalAccessServer : IDisposable
                 case "setHostPort":
                     await _window.SetNativeHostPortAsync(request.HostPort is > 0 ? request.HostPort : null, request.Password, stop);
                     break;
+                case "setHostPref" when request.PrefName is { Length: > 0 } prefName && request.PrefValue is bool prefVal:
+                    await _window.SetNativeHostPrefAsync(prefName, prefVal, stop);
+                    break;
+                case "hostAction" when request.ActionName is { Length: > 0 } actionName:
+                    await _window.ExecuteNativeHostActionAsync(actionName, stop);
+                    break;
                 case "pair" when initial.Ready && request.Pin is { Length: 4 } pin &&
                     SunshineApiClient.IsValidPairingPin(pin) &&
                     request.Name is { Length: > 0 and <= 80 } name &&
@@ -245,7 +259,19 @@ internal sealed class LocalAccessServer : IDisposable
                 HasPassword: settingsSnapshot.HasPassword, PublicEnabled: settingsSnapshot.PublicEnabled,
                 HostPort: settingsSnapshot.HostPort, Addresses: settingsSnapshot.Addresses,
                 HostFingerprint: settingsSnapshot.HostFingerprint,
-                AuthorizedDeviceCount: settingsSnapshot.AuthorizedDeviceCount), null);
+                AuthorizedDeviceCount: settingsSnapshot.AuthorizedDeviceCount,
+                AutoStart: settingsSnapshot.AutoStart, SilentStart: settingsSnapshot.SilentStart,
+                RecoverWindows: settingsSnapshot.RecoverWindows, SessionGuardian: settingsSnapshot.SessionGuardian,
+                VddInstalled: settingsSnapshot.VddInstalled, VddEnabled: settingsSnapshot.VddEnabled,
+                VddStatus: settingsSnapshot.VddStatus, MicReady: settingsSnapshot.MicReady,
+                MicHasPackage: settingsSnapshot.MicHasPackage, MicStatus: settingsSnapshot.MicStatus,
+                TailscaleReady: settingsSnapshot.TailscaleReady, TailscaleIp: settingsSnapshot.TailscaleIp,
+                SshRunning: settingsSnapshot.SshRunning, SshStatus: settingsSnapshot.SshStatus,
+                SshUsername: settingsSnapshot.SshUsername, SshPort: settingsSnapshot.SshPort,
+                ActiveStreamCount: settingsSnapshot.ActiveStreamCount,
+                CompanionListening: settingsSnapshot.CompanionListening,
+                FileTransferListening: settingsSnapshot.FileTransferListening,
+                FileInbox: settingsSnapshot.FileInbox), null);
         }
         catch (OperationCanceledException) { throw; }
         catch (InvalidOperationException error)

@@ -18,14 +18,14 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.257](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.257) |
+| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.258](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.258) |
 | Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.371](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.371) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.6) |
 | 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.11) |
 | macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.14](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.14) |
 | Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [整合版 0.1.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) |
 
-Android 0.3.371 与 Windows 0.2.257 全面升级一体式控制/被控分栏首页与高级自定义端口：全端（Windows、Android、macOS、iOS、Linux 整合版及鸿蒙控制端）统一默认 PiuLink 端口为 48989（客户端与被控端均支持高级自定义端口，扫描与裸 IP 连接优先采用本机设置，未开启时保持默认 48989）；各端首页均重构为控制/被控一体化分栏布局，顶部设置入口区分“客户端设置”与“被控端设置/指引”；Windows 整合版同时移除所有 Windows Hello 弹窗并改用本机自设连接密码验证，在单个主窗口内直接完成邀请二维码、公网开关、端口、密码与已授权设备管理，并修复普通/管理员跨权限本地管道校验。Android 0.3.358 与 Windows 0.2.240 起已全面统一至纯 Rust 直连隧道与增量更新引擎。
+Android 0.3.371 与 Windows 0.2.258 全面升级一体式控制/被控分栏首页、被控端全量内嵌控制与高级自定义端口：全端（Windows、Android、macOS、iOS、Linux 整合版及鸿蒙控制端）统一默认 PiuLink 端口为 48989（客户端与被控端均支持高级自定义端口，扫描与裸 IP 连接优先采用本机设置，未开启时保持默认 48989）；Windows 客户端、Windows Host 与 Linux 整合版均重构为双栏等高磨砂布局，Windows 客户端新增内嵌被控端 4 分页设置直达虚拟屏/虚拟麦克风/OpenSSH/窗体修复与文件收发；各端同时移除 Windows Hello 弹窗改用本机连接密码并已全面统一至纯 Rust 直连隧道与增量更新引擎。
 
 1. Windows 安装整合版后打开 PiuLink。要连接别人，在首页输入邀请链接或电脑地址。要让别人连接自己，在首页分享邀请，再核对连接请求中的设备标识。Android 手机、平板和电视可选通用版。
 2. 第一次连接建议让两台设备使用同一局域网。在客户端发现或手动添加电脑，按提示在 Host 确认配对。

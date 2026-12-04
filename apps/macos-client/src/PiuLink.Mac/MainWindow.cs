@@ -22,7 +22,7 @@ public sealed partial class MainWindow : Window
     internal string? StartupHostProbe { private get; init; }
     private readonly JsonHostRepository repository;
     private readonly CancellationTokenSource lifetime = new();
-    private readonly StackPanel controls = new() { Spacing = 14 };
+    private readonly Panel controls = OperatingSystem.IsMacOS() ? new StackPanel { Spacing = 14 } : new Grid();
     private readonly ComboBox hosts = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly ComboBox managedHosts = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly ComboBox apps = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -89,13 +89,14 @@ public sealed partial class MainWindow : Window
         this.repository = repository;
         this.useMatteWeb = useMatteWeb;
         bool mac = OperatingSystem.IsMacOS();
+        RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Light;
+        Classes.Add("matte-workspace");
         if (mac)
         {
-            Classes.Add("matte-workspace");
             ReadMacAppearance();
         }
         Title = mac ? "PiuLink" : $"PiuLink · {DesktopPlatform.Name}";
-        Width = mac ? 1040 : 980;
+        Width = mac ? 1040 : 1080;
         Height = 720;
         MinWidth = 640;
         MinHeight = 500;
@@ -147,8 +148,7 @@ public sealed partial class MainWindow : Window
             });
         }
         else
-            controls.Children.Add(Card("电脑与应用", Label("电脑", hosts), Label("应用", apps),
-                Flow(connect, refreshApps, pair), accessNotice));
+            controls.Children.Add(CreateLinuxHomeClientCard());
         if (mac)
         {
             home.Children.Add(controls);

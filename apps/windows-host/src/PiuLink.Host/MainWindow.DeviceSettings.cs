@@ -1,7 +1,10 @@
+using System.Diagnostics;
+using System.IO;
 using System.Net.Http;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using PiuLink.Host.Core;
 using PiuLink.Host.Core.Access;
 using PiuLink.Host.Core.Diagnostics;
 using PiuLink.Host.Core.Sunshine;
@@ -438,7 +441,27 @@ public partial class MainWindow
         int HostPort,
         string[] Addresses,
         string? HostFingerprint,
-        int AuthorizedDeviceCount);
+        int AuthorizedDeviceCount,
+        bool AutoStart,
+        bool SilentStart,
+        bool RecoverWindows,
+        bool SessionGuardian,
+        bool VddInstalled,
+        bool VddEnabled,
+        string VddStatus,
+        bool MicReady,
+        bool MicHasPackage,
+        string MicStatus,
+        bool TailscaleReady,
+        string? TailscaleIp,
+        bool SshRunning,
+        string SshStatus,
+        string SshUsername,
+        int SshPort,
+        int ActiveStreamCount,
+        bool CompanionListening,
+        bool FileTransferListening,
+        string FileInbox);
 
     internal enum NativeDeviceResult { Changed, Declined, Stale }
 
@@ -476,7 +499,195 @@ public partial class MainWindow
         }
         catch { }
 
-        return new(hasPassword, publicEnabled, port, addresses, hostFingerprint, EstimateAuthorizedDeviceCount());
+        bool autoStart = AutoStartCheck?.IsChecked == true;
+        bool silentStart = HostPreferences.StartSilently;
+        bool recoverWindows = HostPreferences.RecoverWindowsWhenDisplayDisappears;
+        bool sessionGuardian = HostPreferences.SessionGuardianEnabled;
+
+        bool vddInstalled = _virtualDisplayStatus?.Installed == true;
+        bool vddEnabled = _virtualDisplayStatus?.Enabled == true;
+        string vddStatus = !string.IsNullOrWhiteSpace(VirtualDisplayManagerStatusText?.Text)
+            ? VirtualDisplayManagerStatusText.Text
+            : vddInstalled
+                ? (vddEnabled ? "超级隐私屏已启用" : "虚拟屏驱动已安装（当前关闭）")
+                : "尚未安装虚拟显示驱动 (MttVDD)";
+
+        bool micHasPackage = VirtualMicrophoneDevice.HasPackage;
+        bool micReady = VirtualMicrophoneDevice.HasNativeDriver &&
+            InstallMicrophoneDeviceButton?.Visibility != Visibility.Visible;
+        string micStatus = !string.IsNullOrWhiteSpace(MicrophoneDeviceStatus?.Text)
+            ? MicrophoneDeviceStatus.Text
+            : micReady
+                ? "虚拟麦克风已就绪"
+                : micHasPackage
+                    ? "已随附安装包，可在下方点击安装虚拟麦克风"
+                    : "尚未签名捆绑，等待微软 WHCP 认证签名";
+
+        bool tailscaleReady = _snapshot?.Tailscale.State == Core.Models.ComponentState.Ready;
+        string? tailscaleIp = _snapshot?.TailscaleIp;
+
+        var sshDefaults = SshDefaults.Read();
+        string sshStatus = !string.IsNullOrWhiteSpace(SshTerminalStatusText?.Text)
+            ? SshTerminalStatusText.Text
+            : "正在检测 OpenSSH 状态…";
+        bool sshRunning = sshStatus.Contains("已启动", StringComparison.Ordinal) ||
+            sshStatus.Contains("Running", StringComparison.OrdinalIgnoreCase);
+
+        int activeStreamCount = _sunshineOverview?.ActiveStreamCount ?? 0;
+        bool companionListening = _displayCompanion?.IsListening == true;
+        bool fileTransferListening = _fileTransferServer?.BoundEndpoint is not null;
+        string fileInbox = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "Downloads",
+            "PiuLink");
+
+        return new(
+            hasPassword,
+            publicEnabled,
+            port,
+            addresses,
+            hostFingerprint,
+            EstimateAuthorizedDeviceCount(),
+            autoStart,
+            silentStart,
+            recoverWindows,
+            sessionGuardian,
+            vddInstalled,
+            vddEnabled,
+            vddStatus,
+            micReady,
+            micHasPackage,
+            micStatus,
+            tailscaleReady,
+            tailscaleIp,
+            sshRunning,
+            sshStatus,
+            sshDefaults.Username,
+            sshDefaults.Port,
+            activeStreamCount,
+            companionListening,
+            fileTransferListening,
+            fileInbox);
+    }
+
+    internal Task SetNativeHostPrefAsync(string name, bool value, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        switch (name)
+        {
+            case "autoStart":
+                if (_trayAutoStart.Checked != value)
+                    _trayAutoStart.PerformClick();
+                if (AutoStartCheck is not null)
+                    AutoStartCheck.IsChecked = _trayAutoStart.Checked;
+                break;
+            case "silentStart":
+                if (_trayStartSilently.Checked != value)
+                    _trayStartSilently.PerformClick();
+                if (SilentStartCheck is not null)
+                    SilentStartCheck.IsChecked = _trayStartSilently.Checked;
+                break;
+            case "recoverWindows":
+                HostPreferences.RecoverWindowsWhenDisplayDisappears = value;
+                if (RecoverWindowsWhenDisplayDisappearsCheckBox is not null)
+                    RecoverWindowsWhenDisplayDisappearsCheckBox.IsChecked = value;
+                break;
+            case "sessionGuardian":
+                HostPreferences.SessionGuardianEnabled = value;
+                if (SessionGuardianCheckBox is not null)
+                    SessionGuardianCheckBox.IsChecked = value;
+                break;
+            default:
+                throw new InvalidOperationException("未知的被控端偏好开关。");
+        }
+        SyncHomeBentoTiles();
+        UpdateMatteHomeSummary();
+        return Task.CompletedTask;
+    }
+
+    internal async Task ExecuteNativeHostActionAsync(string action, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        switch (action)
+        {
+            case "refreshStatus":
+                await RefreshAsync();
+                LoadVirtualDisplayStatus();
+                await RefreshSshTerminalStatusAsync();
+                await ConfigureMicrophoneDeviceAsync(automatic: true);
+                break;
+            case "createVdd":
+                await RunCreateVirtualDisplayAsync();
+                break;
+            case "disableVdd":
+                await RunDisableVirtualDisplayAsync();
+                break;
+            case "wingetVdd":
+                Process.Start(new ProcessStartInfo(
+                    "powershell.exe",
+                    "-NoProfile -Command \"winget install --id=VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements; Write-Host ''; Write-Host '安装完成后请回到 PiuLink 点击刷新状态。'; Pause\"")
+                {
+                    UseShellExecute = true
+                });
+                break;
+            case "openVddReleases":
+                Process.Start(new ProcessStartInfo(OfficialLinks.VirtualDisplayDriverReleases)
+                {
+                    UseShellExecute = true
+                });
+                break;
+            case "recoverWindows":
+                WindowPlacementService.RecoverOffscreenApplicationWindows();
+                break;
+            case "repairDesktop":
+                await DisplayRecoveryJournal.RepairDesktopAsync();
+                break;
+            case "disconnectStream":
+                await DisconnectActiveOrRetainedSessionAsync(confirmWhenStreaming: false);
+                break;
+            case "installMic":
+                await ConfigureMicrophoneDeviceAsync(automatic: false);
+                break;
+            case "openSoundSettings":
+                Process.Start(new ProcessStartInfo("ms-settings:sound") { UseShellExecute = true });
+                break;
+            case "enableSsh":
+                await SshTerminalSetup.SetOpenSshAsync(true);
+                await RefreshSshTerminalStatusAsync();
+                break;
+            case "disableSsh":
+                await SshTerminalSetup.SetOpenSshAsync(false);
+                await RefreshSshTerminalStatusAsync();
+                break;
+            case "openWebAccess":
+                ShowHostWindowFromTray();
+                OpenWebAccess(this, new RoutedEventArgs());
+                break;
+            case "openSendFiles":
+                SendFilesToPhone();
+                break;
+            case "openInbox":
+            {
+                var inbox = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    "Downloads",
+                    "PiuLink");
+                Directory.CreateDirectory(inbox);
+                Process.Start(new ProcessStartInfo("explorer.exe", inbox) { UseShellExecute = true });
+                break;
+            }
+            case "openHostLogs":
+                Directory.CreateDirectory(_log.DirectoryPath);
+                Process.Start(new ProcessStartInfo("explorer.exe", _log.DirectoryPath) { UseShellExecute = true });
+                break;
+            case "openHostConsole":
+                SetConsoleMode(showConsole: true);
+                ShowHostWindowFromTray();
+                break;
+            default:
+                throw new InvalidOperationException("不支持的被控端操作。");
+        }
+        UpdateMatteHomeSummary();
     }
 
     internal async Task SetNativePublicAsync(bool enabled, string? password, CancellationToken token)

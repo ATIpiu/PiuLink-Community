@@ -32,11 +32,8 @@ public sealed partial class App : Application
     public override void Initialize()
     {
         AvaloniaXamlLoader.Load(this);
-        if (OperatingSystem.IsMacOS())
-        {
-            Name = "PiuLink";
-            RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Light;
-        }
+        Name = "PiuLink";
+        RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Light;
     }
     public override void OnFrameworkInitializationCompleted()
     {

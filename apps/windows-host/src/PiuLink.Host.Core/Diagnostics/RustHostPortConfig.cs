@@ -72,7 +72,10 @@ public static class RustHostPortConfig
         File.Move(temp, path, overwrite: true);
     }
 
-    public static int HttpPort => ExecutableLocator.FindBundledRustHost() is not null ? GetConfiguredHttpPort() : LegacyHttpPort;
+    public static int HttpPort => ExecutableLocator.FindBundledRustHost() is not null ||
+        string.Equals(Environment.GetEnvironmentVariable("PIULINK_UI_PREVIEW"), "1", StringComparison.Ordinal)
+        ? GetConfiguredHttpPort()
+        : LegacyHttpPort;
     public static int HttpsPort => HttpPort - 5;
     public static int AdminPort => HttpPort + 1;
     public static int VideoPort => HttpPort + 9;

@@ -247,20 +247,24 @@ html, body, #main {
 
 .p-home-split {
   display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
-  gap: 18px;
-  align-items: start;
-  margin-top: 12px;
+  grid-template-columns: minmax(0, 1.06fr) minmax(0, 0.94fr);
+  gap: 20px;
+  align-items: stretch;
+  margin: auto 0;
 }
 .p-home-left { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-@media (max-width: 780px) {
+.p-home-left > .p-empty { flex: 1; min-height: 368px; padding: 30px 28px; gap: 12px; }
+.p-home-right { display: flex; flex-direction: column; min-width: 0; }
+@media (max-width: 820px) {
   .p-home-split { grid-template-columns: 1fr; }
 }
 #p-home-content {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding-bottom: 24px;
+  display: flex;
+  flex-direction: column;
+  padding: 14px 0 18px;
   scrollbar-width: thin;
   scrollbar-color: #6d858a55 transparent;
 }
@@ -298,17 +302,24 @@ html, body, #main {
   display: grid;
   place-items: center;
   justify-self: center;
-  width: 156px;
-  max-width: 156px;
-  height: 146px;
+  width: 184px;
+  max-width: 100%;
+  height: 140px;
   perspective: 800px;
+  flex: none;
+}
+.p-hero .p-device-art {
+  width: 148px;
+  height: 114px;
 }
 .p-host-home-card {
+  flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  justify-content: space-between;
+  gap: 14px;
   min-width: 0;
-  padding: 20px 22px 18px;
+  padding: 22px 24px;
   border-radius: 22px;
   background: linear-gradient(150deg, rgba(255, 255, 255, 0.60) 0%, rgba(242, 248, 247, 0.42) 100%);
   border: 1px solid rgba(255, 255, 255, 0.84);
@@ -316,11 +327,30 @@ html, body, #main {
   backdrop-filter: blur(18px) saturate(118%);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 14px 34px rgba(24, 46, 56, 0.08);
 }
+.p-host-home-top, .p-host-home-bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
 .p-host-home-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
-.p-host-home-head h2 { font-size: 16px; font-weight: 600; margin-top: 2px; }
+.p-host-home-head h2 { font-size: 17px; font-weight: 600; margin-top: 2px; }
+.p-host-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.p-host-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.84);
+  color: var(--muted); font-size: 11px; font-weight: 500;
+}
+.p-host-chip.is-ready {
+  color: #2f654e;
+  background: rgba(96, 143, 117, 0.13);
+  border-color: rgba(96, 143, 117, 0.24);
+}
 .p-host-qr-wrap {
-  display: flex; align-items: center; gap: 14px; padding: 12px;
-  border-radius: 16px; background: rgba(255, 255, 255, 0.72);
+  display: flex; align-items: center; gap: 14px; padding: 12px 14px;
+  border-radius: 16px; background: rgba(255, 255, 255, 0.76);
   border: 1px solid rgba(255, 255, 255, 0.92);
 }
 .p-host-qr-svg {
@@ -348,17 +378,21 @@ html, body, #main {
 .p-host-inline-pwd .p-field { flex: 1; min-width: 130px; padding: 7px 10px; }
 .p-display-object {
   position: relative;
-  width: 236px;
+  width: 184px;
   max-width: 100%;
-  height: 182px;
-  transform: rotateY(-12deg) rotateX(6deg);
+  height: 140px;
+  transform: rotateY(-10deg) rotateX(5deg);
+}
+.p-hero .p-display-object {
+  width: 148px;
+  height: 114px;
 }
 .p-glass-screen {
   position: absolute;
-  inset: 0 5px 35px;
+  inset: 0 4px 26px;
   display: grid;
   place-items: center;
-  border-radius: 18px;
+  border-radius: 16px;
   overflow: hidden;
   border: 1px solid #ffffffe0;
   background: linear-gradient(140deg, #ffffff52, #eef7f31f 65%, #ffffff47);
@@ -366,6 +400,10 @@ html, body, #main {
   backdrop-filter: blur(8px) saturate(108%);
   box-shadow: inset 2px 2px 0 #ffffffab, inset -2px -2px 0 #ffffff38, 0 11px 22px #2f525d1f;
   color: #3a596a9c;
+}
+.p-hero .p-glass-screen {
+  inset: 0 3px 22px;
+  border-radius: 14px;
 }
 .p-glass-screen::after {
   content: "";
@@ -379,17 +417,23 @@ html, body, #main {
   pointer-events: none;
 }
 .p-glass-neck {
-  position: absolute; left: calc(50% - 17px); bottom: 8px; width: 34px; height: 30px;
+  position: absolute; left: calc(50% - 13px); bottom: 6px; width: 26px; height: 22px;
   background: linear-gradient(90deg, #ffffff21, #f9ffff85 47%, #ffffff28);
   border-inline: 1px solid #ffffff8c;
   border-radius: 0 0 7px 7px;
 }
+.p-hero .p-glass-neck {
+  left: calc(50% - 11px); bottom: 5px; width: 22px; height: 18px;
+}
 .p-glass-foot {
-  position: absolute; left: calc(50% - 49px); bottom: 0; width: 98px; height: 11px;
+  position: absolute; left: calc(50% - 38px); bottom: 0; width: 76px; height: 8px;
   background: linear-gradient(#ffffffb3, #ffffff4d);
   border: 1px solid #ffffffb3;
   border-radius: 50% 50% 35% 35%;
   box-shadow: 0 7px 12px #334f5524;
+}
+.p-hero .p-glass-foot {
+  left: calc(50% - 30px); bottom: 0; width: 60px; height: 7px;
 }
 
 .p-connect-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 20px; }
@@ -472,13 +516,14 @@ html, body, #main {
 .p-device-meta { display: flex; align-items: center; gap: 6px; color: var(--muted); white-space: nowrap; }
 
 .p-footer-bar {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px 16px;
-  margin-top: 18px;
-  padding-top: 14px;
+  margin-top: 0;
+  padding: 12px 0 16px;
   border-top: 1px solid rgba(255, 255, 255, 0.48);
 }
 #piulink-demo .p-host-entry {
@@ -594,7 +639,7 @@ html, body, #main {
   box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.98), inset 0 -1px 0 rgba(255, 255, 255, 0.50), 0 28px 72px rgba(16, 32, 42, 0.24), 0 4px 16px rgba(16, 32, 42, 0.08);
   animation: p-matte-sheet .22s both;
 }
-#p-modal.p-modal-wide { max-width: 660px; }
+#p-modal.p-modal-wide { max-width: 700px; }
 #p-modal-content { display: flex; flex-direction: column; min-height: 0; max-height: 100%; }
 .p-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 15px; padding: 20px 24px 10px; flex: none; }
 .p-modal-head h2 { font-size: 18px; font-weight: 600; line-height: 1.3; }

@@ -70,6 +70,26 @@ pub(crate) struct LocalHostSummary {
     pub addresses: Vec<String>,
     pub host_fingerprint: Option<String>,
     pub authorized_device_count: u32,
+    pub auto_start: bool,
+    pub silent_start: bool,
+    pub recover_windows: bool,
+    pub session_guardian: bool,
+    pub vdd_installed: bool,
+    pub vdd_enabled: bool,
+    pub vdd_status: String,
+    pub mic_ready: bool,
+    pub mic_has_package: bool,
+    pub mic_status: String,
+    pub tailscale_ready: bool,
+    pub tailscale_ip: Option<String>,
+    pub ssh_running: bool,
+    pub ssh_status: String,
+    pub ssh_username: String,
+    pub ssh_port: u16,
+    pub active_stream_count: u32,
+    pub companion_listening: bool,
+    pub file_transfer_listening: bool,
+    pub file_inbox: String,
 }
 
 impl LocalHostSummary {
@@ -95,6 +115,54 @@ impl LocalHostSummary {
             addresses: state.addresses,
             host_fingerprint: state.host_fingerprint,
             authorized_device_count: state.authorized_device_count,
+            auto_start: state.auto_start,
+            silent_start: state.silent_start,
+            recover_windows: state.recover_windows,
+            session_guardian: state.session_guardian,
+            vdd_installed: state.vdd_installed,
+            vdd_enabled: state.vdd_enabled,
+            vdd_status: state.vdd_status,
+            mic_ready: state.mic_ready,
+            mic_has_package: state.mic_has_package,
+            mic_status: state.mic_status,
+            tailscale_ready: state.tailscale_ready,
+            tailscale_ip: state.tailscale_ip,
+            ssh_running: state.ssh_running,
+            ssh_status: state.ssh_status,
+            ssh_username: state.ssh_username,
+            ssh_port: if state.ssh_port == 0 { 22 } else { state.ssh_port },
+            active_stream_count: state.active_stream_count,
+            companion_listening: state.companion_listening,
+            file_transfer_listening: state.file_transfer_listening,
+            file_inbox: state.file_inbox,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostLanguageOption {
+    pub code: String,
+    pub display_name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostLanguagesState {
+    pub selected: String,
+    pub options: Vec<HostLanguageOption>,
+}
+
+impl From<access::Languages> for HostLanguagesState {
+    fn from(value: access::Languages) -> Self {
+        Self {
+            selected: value.selected,
+            options: value
+                .options
+                .into_iter()
+                .map(|o| HostLanguageOption {
+                    code: o.code,
+                    display_name: o.display_name,
+                })
+                .collect(),
         }
     }
 }
@@ -289,6 +357,67 @@ pub(crate) fn set_local_host_port(
             stop,
         )
         .map(LocalHostSummary::from_state)
+}
+
+pub(crate) fn set_local_host_pref(
+    executable: &Path,
+    name: &str,
+    value: bool,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target
+        .request(
+            access::Command::SetHostPref {
+                name: name.to_owned(),
+                value,
+            },
+            stop,
+        )
+        .map(LocalHostSummary::from_state)
+}
+
+pub(crate) fn run_local_host_action(
+    executable: &Path,
+    action: &str,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target
+        .request(
+            access::Command::HostAction {
+                action: action.to_owned(),
+            },
+            stop,
+        )
+        .map(LocalHostSummary::from_state)
+}
+
+pub(crate) fn local_host_languages(
+    executable: &Path,
+    stop: &AtomicBool,
+) -> Result<HostLanguagesState, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    let state = target.request(access::Command::Language, stop)?;
+    Ok(state.languages.map(HostLanguagesState::from).unwrap_or_default())
+}
+
+pub(crate) fn set_local_host_language(
+    executable: &Path,
+    code: &str,
+    stop: &AtomicBool,
+) -> Result<HostLanguagesState, String> {
+    let target = access::Target::beside(executable)
+        .filter(|t| t.is_installed())
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    let state = target.request(access::Command::SetLanguage(code.to_owned()), stop)?;
+    Ok(state.languages.map(HostLanguagesState::from).unwrap_or_default())
 }
 
 pub(crate) fn pair_local_device(

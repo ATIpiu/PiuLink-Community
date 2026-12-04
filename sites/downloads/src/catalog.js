@@ -1,7 +1,7 @@
 export const repository = "https://github.com/ATIpiu/PiuLink-Community";
 export const edition = {
-  date: "2026-12-04",
-  displayDate: "2026.12.04",
+  date: "2026-12-05",
+  displayDate: "2026.12.05",
   channel: "Windows Rust 串流主线",
 };
 
@@ -22,11 +22,11 @@ export const platforms = [
         title: "Windows 整合版",
         role: "windows",
         description: "包含控制端和被控端。支持普通远控和仅观看的远程演示。演示访客可以通话、聊天和申请控制。",
-        version: "0.2.257",
+        version: "0.2.258",
         arch: "x64",
         format: "EXE",
-        bytes: 113494491,
-        url: published("windows-0.2.257", "PiuLink-Windows-0.2.257-win-x64.exe"),
+        bytes: 113514809,
+        url: published("windows-0.2.258", "PiuLink-Windows-0.2.258-win-x64.exe"),
       },
     ],
   },
