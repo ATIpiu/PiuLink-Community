@@ -84,6 +84,7 @@ def main():
         apply_patch("picture-in-picture-opt-in", "--unidiff-zero")
         apply_patch("picture-in-picture-manual", "--unidiff-zero")
         apply_patch("prepared-resume", "--unidiff-zero")
+        apply_patch("library-layout", "--unidiff-zero")
         for name in ("PLAndroidTheme.h", "PLAndroidHome.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m",
