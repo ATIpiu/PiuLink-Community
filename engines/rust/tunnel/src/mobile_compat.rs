@@ -971,6 +971,30 @@ pub fn prepare_desktop_on_display(
     )
 }
 
+// The Windows and macOS Hosts can retain a disconnected session for 12 seconds.
+const DESKTOP_PREPARE_RETRY_LIMIT: Duration = Duration::from_secs(16);
+const DESKTOP_PREPARE_REQUEST_LIMIT: Duration = Duration::from_secs(19);
+const DESKTOP_PREPARE_POLL_INTERVAL: Duration = Duration::from_millis(350);
+
+fn desktop_prepare_conflict(status: u16, error: &str) -> Option<&'static str> {
+    match (status, error) {
+        (409, "display_recovering") => Some("display_recovering"),
+        (409, "stream_active") => Some("stream_active"),
+        (409, "display_preparing") => Some("display_preparing"),
+        _ => None,
+    }
+}
+
+fn retry_prepared_desktop(
+    elapsed: Duration,
+    conflict: Option<&'static str>,
+    retry_same_permit: bool,
+) -> bool {
+    conflict.is_some()
+        && retry_same_permit
+        && elapsed.saturating_add(DESKTOP_PREPARE_POLL_INTERVAL) < DESKTOP_PREPARE_RETRY_LIMIT
+}
+
 pub fn prepare_desktop_on_display_at(
     host: &str,
     companion_port: u16,
@@ -1022,7 +1046,7 @@ pub fn prepare_desktop_on_display_at(
     );
     let start = std::time::Instant::now();
     loop {
-        let timeout = Duration::from_secs(15).saturating_sub(start.elapsed());
+        let timeout = DESKTOP_PREPARE_REQUEST_LIMIT.saturating_sub(start.elapsed());
         if timeout.is_zero() {
             return Err("Host did not confirm this desktop request".into());
         }
@@ -1039,18 +1063,15 @@ pub fn prepare_desktop_on_display_at(
             4096,
         )?;
         let reply = serde_json::from_slice::<Reply>(&response).ok();
-        if status == 409
-            && start.elapsed() < Duration::from_secs(10)
-            && reply.as_ref().is_some_and(|reply| {
-                reply.retry_same_permit
-                    && matches!(
-                        reply.error.as_str(),
-                        "display_recovering" | "stream_active" | "display_preparing"
-                    )
-            })
-        {
-            std::thread::sleep(Duration::from_millis(350));
-            continue;
+        if let Some(reply) = &reply {
+            let conflict = desktop_prepare_conflict(status, &reply.error);
+            if retry_prepared_desktop(start.elapsed(), conflict, reply.retry_same_permit) {
+                std::thread::sleep(DESKTOP_PREPARE_POLL_INTERVAL);
+                continue;
+            }
+            if let Some(reason) = conflict {
+                return Err(format!("Host could not prepare the desktop ({status}: {reason})"));
+            }
         }
         if status != 200 {
             return Err(format!("Host could not prepare the desktop ({status})"));
@@ -1267,6 +1288,29 @@ pub fn start_invite(
 mod tests {
     use super::*;
 
+    #[test]
+    fn desktop_preparation_waits_past_session_grace_only_for_host_approved_conflicts() {
+        let at_grace = Duration::from_secs(12);
+        for reason in ["stream_active", "display_recovering", "display_preparing"] {
+            let conflict = desktop_prepare_conflict(409, reason);
+            assert_eq!(conflict, Some(reason));
+            assert!(retry_prepared_desktop(at_grace, conflict, true));
+            assert!(!retry_prepared_desktop(at_grace, conflict, false));
+            assert!(!retry_prepared_desktop(
+                DESKTOP_PREPARE_RETRY_LIMIT,
+                conflict,
+                true,
+            ));
+        }
+        for (status, reason) in [(409, "retained_application"), (403, "stream_active"), (200, "")] {
+            assert!(!retry_prepared_desktop(
+                at_grace,
+                desktop_prepare_conflict(status, reason),
+                true,
+            ));
+        }
+    }
+
     fn mac_live_display_fixture(second: bool, capture_allowed: bool) -> serde_json::Value {
         serde_json::json!({
             "outputs":[
@@ -1440,15 +1484,21 @@ mod tests {
                 r#"<root status_code="200"><uniqueid>{request_id}</uniqueid><PiuLinkCompanionPort>{port}</PiuLinkCompanionPort></root>"#
             );
             let replies = [
-                ("GET /serverinfo?uniqueid=0123456789ABCDEF HTTP/1.1", info),
-                ("GET /v1/displays HTTP/1.1", inventory),
-                ("POST /v1/displays/select HTTP/1.1", ready),
+                ("GET /serverinfo?uniqueid=0123456789ABCDEF HTTP/1.1", "200 OK", info),
+                ("GET /v1/displays HTTP/1.1", "200 OK", inventory),
+                (
+                    "POST /v1/displays/select HTTP/1.1",
+                    "409 Conflict",
+                    r#"{"error":"stream_active","retrySamePermit":true}"#.to_string(),
+                ),
+                ("POST /v1/displays/select HTTP/1.1", "200 OK", ready),
                 (
                     "POST /v1/displays/lease HTTP/1.1",
+                    "200 OK",
                     r#"{"status":"accepted"}"#.to_string(),
                 ),
             ];
-            for (expected, reply) in replies {
+            for (expected, status, reply) in replies {
                 let (socket, _) = listener.accept().unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1492,7 +1542,7 @@ mod tests {
                 }
                 write!(
                     input.get_mut(),
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                     reply.len()
                 )
                 .unwrap();
