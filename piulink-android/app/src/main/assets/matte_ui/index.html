@@ -248,7 +248,7 @@ html, body {
   color: var(--muted);
   font-size: 13px;
   line-height: 1.5;
-  margin: 12px 0 0;
+  margin: 16px 0 0;
 }
 .p-dot { display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%; background: #9ba5a8; }
 .p-dot.online { background: #3f8a68; }
@@ -437,20 +437,22 @@ html, body {
   .p-display-object { width: 152px; height: 112px; }
   .p-glass-screen { inset: 0 3px 21px; border-radius: 13px; }
   .p-glass-mark { width: 46px; height: 46px; }
+  .p-empty { min-height: 0; padding: 8px 12px 16px; gap: 10px; }
+  .p-empty h1 { font-size: 22px; }
 }
 
 /* Foldables, square & medium tablets */
 @media (min-width: 640px) and (min-height: 541px) {
   #p-topbar { padding: 0 40px; }
-  #p-home-scroll { padding: 14px 40px 32px; }
-  .p-home-inner { gap: 24px; }
+  #p-home-scroll { padding: 18px 40px 36px; }
+  .p-home-inner { gap: 26px; }
   .p-hero {
     display: grid; grid-template-columns: 1.12fr 0.88fr;
     align-items: center; text-align: left; gap: 28px;
-    min-height: 270px; padding: 18px 0 26px;
+    min-height: 292px; padding: 26px 0 28px;
   }
   .p-status { justify-content: flex-start; }
-  .p-connect-row { justify-content: flex-start; margin-top: 22px; }
+  .p-connect-row { justify-content: flex-start; margin-top: 24px; }
   .p-progress { margin: 14px 0 0; }
   .p-hero-text h1 { font-size: clamp(30px, 3.6vw, 38px); margin: 8px 0 8px; }
   #piulink-app .p-connect-button { min-width: 176px; }
@@ -465,13 +467,13 @@ html, body {
 /* Large tablets & wide screens */
 @media (min-width: 900px) and (min-height: 580px) {
   #p-topbar { padding: 0 54px; }
-  #p-home-scroll { padding: 18px 54px 36px; }
-  .p-hero { min-height: 308px; gap: 36px; padding: 22px 0 30px; }
+  #p-home-scroll { padding: 24px 54px 40px; }
+  .p-hero { min-height: 332px; gap: 40px; padding: 34px 0 34px; }
   .p-hero-text h1 { font-size: clamp(34px, 3.4vw, 42px); }
-  .p-device-art { width: 248px; height: 186px; }
-  .p-display-object { width: 230px; height: 172px; }
-  .p-glass-mark { width: 66px; height: 66px; }
-  .p-device-row { padding: 8px 0; }
+  .p-device-art { width: 256px; height: 192px; }
+  .p-display-object { width: 238px; height: 178px; }
+  .p-glass-mark { width: 68px; height: 68px; }
+  .p-device-row { padding: 9px 0; }
 }
 
 /* Frosted bottom-sheet / modal */
@@ -493,7 +495,7 @@ html, body {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
-@media (min-width: 660px) {
+@media (min-width: 640px) {
   #p-overlay { align-items: center; padding: 24px; }
 }
 #p-modal {
@@ -787,7 +789,7 @@ const state = {
     perfOverlay: false,
     transparent: true,
     reducedMotion: false,
-    version: '0.3.368'
+    version: '0.3.369'
   },
   toastTimer: null,
 };
