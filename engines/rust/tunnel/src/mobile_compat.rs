@@ -899,19 +899,44 @@ const WINDOWS_MANAGED_DISPLAY: &str = "2be77985-808d-4ab4-8d1a-4428aa45642c";
 #[serde(rename_all = "camelCase")]
 pub struct WindowsSuperScreenState {
     enabled: bool,
+    super_screen_available: bool,
     display_name: String,
     video: MacEncodedMode,
     #[serde(skip)]
     virtual_capture: bool,
+    physical_desktop: Option<WindowsPhysicalDesktop>,
 }
 
-fn windows_super_screen_exclusive(body: &[u8]) -> Result<bool, String> {
+#[derive(Deserialize, Serialize)]
+struct WindowsPhysicalDesktop {
+    key: String,
+    current: WindowsDesktopMode,
+    modes: Vec<WindowsDesktopMode>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+pub struct WindowsDesktopMode {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl WindowsDesktopMode {
+    fn valid(self) -> bool {
+        (320..=8192).contains(&self.width) && self.width % 2 == 0
+            && (240..=8192).contains(&self.height) && self.height % 2 == 0
+            && (15..=240).contains(&self.fps)
+    }
+}
+
+fn windows_display_capabilities(body: &[u8]) -> Result<(bool, bool), String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Inventory {
         exclusive_display: bool,
         supports_session_displays: bool,
-        managed_virtual_display: ManagedDisplay,
+        supports_session_output_keys: Option<bool>,
+        managed_virtual_display: Option<ManagedDisplay>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -920,21 +945,23 @@ fn windows_super_screen_exclusive(body: &[u8]) -> Result<bool, String> {
     }
     let unavailable = || "Windows Host Super Screen is unavailable".to_string();
     let inventory: Inventory = serde_json::from_slice(body).map_err(|_| unavailable())?;
-    if !inventory.supports_session_displays
-        || !inventory.managed_virtual_display.device_id.eq_ignore_ascii_case(WINDOWS_MANAGED_DISPLAY)
-    {
+    if !inventory.supports_session_displays || inventory.supports_session_output_keys.is_none() {
         return Err(unavailable());
     }
-    Ok(inventory.exclusive_display)
+    let managed = inventory.managed_virtual_display.is_some_and(|display| {
+        display.device_id.eq_ignore_ascii_case(WINDOWS_MANAGED_DISPLAY)
+    });
+    Ok((inventory.exclusive_display, managed))
 }
 
-fn decode_windows_super_screen(body: &[u8], exclusive: bool) -> Result<WindowsSuperScreenState, String> {
+fn decode_windows_super_screen(body: &[u8], exclusive: bool, managed: bool) -> Result<WindowsSuperScreenState, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Reply {
         create_status: String,
         outputs: Vec<Output>,
         encoded_video: MacEncodedMode,
+        capture_desktop: Option<WindowsPhysicalDesktop>,
     }
     #[derive(Deserialize)]
     struct Output {
@@ -949,8 +976,7 @@ fn decode_windows_super_screen(body: &[u8], exclusive: bool) -> Result<WindowsSu
     let invalid = || "Windows Host did not confirm the Super Screen state".to_string();
     let reply: Reply = serde_json::from_slice(body).map_err(|_| invalid())?;
     let video = reply.encoded_video;
-    if reply.create_status != "managed"
-        || reply.outputs.len() > 32
+    if reply.outputs.len() > 32
         || !(320..=8192).contains(&video.width)
         || !(240..=8192).contains(&video.height)
         || video.width % 2 != 0
@@ -975,10 +1001,25 @@ fn decode_windows_super_screen(body: &[u8], exclusive: bool) -> Result<WindowsSu
     }
     Ok(WindowsSuperScreenState {
         enabled: exclusive,
+        super_screen_available: managed && reply.create_status == "managed",
         display_name: capture.name.clone(),
         video,
         virtual_capture: capture.virtual_display,
+        physical_desktop: reply.capture_desktop.filter(|desktop| {
+            !capture.virtual_display && !exclusive && desktop.key == capture.key
+                && desktop.current.valid() && desktop.modes.len() <= 1024
+        }).map(|mut desktop| {
+            desktop.modes.retain(|mode| mode.valid());
+            desktop.modes.sort_unstable_by_key(|mode| (mode.width, mode.height, mode.fps));
+            desktop.modes.dedup();
+            desktop
+        }),
     })
+}
+
+pub enum WindowsDisplayChange<'a> {
+    SuperScreen(bool),
+    PhysicalMode { key: &'a str, mode: WindowsDesktopMode },
 }
 
 pub fn windows_super_screen(
@@ -988,7 +1029,7 @@ pub fn windows_super_screen(
     cert: &[u8],
     key: &[u8],
     session: &str,
-    switch_to: Option<bool>,
+    change: Option<WindowsDisplayChange<'_>>,
 ) -> Result<WindowsSuperScreenState, String> {
     if !host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_private())
         || companion_port == 0
@@ -997,7 +1038,7 @@ pub fn windows_super_screen(
     {
         return Err("invalid Windows Host session route".into());
     }
-    windows_super_screen_on_route(host, companion_port, pin, cert, key, session, switch_to)
+    windows_super_screen_on_route(host, companion_port, pin, cert, key, session, change)
 }
 
 fn windows_super_screen_on_route(
@@ -1007,7 +1048,7 @@ fn windows_super_screen_on_route(
     cert: &[u8],
     key: &[u8],
     session: &str,
-    switch_to: Option<bool>,
+    change: Option<WindowsDisplayChange<'_>>,
 ) -> Result<WindowsSuperScreenState, String> {
     let read_inventory = || {
         let (status, reply) = pinned_http_call(host, companion_port, pin, cert, key,
@@ -1015,12 +1056,17 @@ fn windows_super_screen_on_route(
         if status != 200 {
             return Err(format!("Windows Host display inventory request rejected ({status})"));
         }
-        windows_super_screen_exclusive(&reply)
+        windows_display_capabilities(&reply)
     };
-    let request = |action: &str, target: Option<&str>, timeout| {
+    let request = |action: &str, target: Option<&str>, mode: Option<WindowsDesktopMode>, timeout| {
         let mut payload = serde_json::json!({"sessionId": session, "action": action});
         if let Some(target) = target {
             payload["key"] = serde_json::Value::String(target.into());
+        }
+        if let Some(mode) = mode {
+            payload["width"] = mode.width.into();
+            payload["height"] = mode.height.into();
+            payload["fps"] = mode.fps.into();
         }
         let body = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
         let (status, reply) = pinned_http_call(host, companion_port, pin, cert, key,
@@ -1030,19 +1076,42 @@ fn windows_super_screen_on_route(
         }
         Ok(reply)
     };
-    let exclusive = read_inventory()?;
-    let current = request("list", None, Duration::from_secs(5))?;
-    let before = decode_windows_super_screen(&current, exclusive)?;
-    let Some(enabled) = switch_to.filter(|enabled| *enabled != before.enabled) else {
-        return Ok(before);
+    let (exclusive, managed) = read_inventory()?;
+    let current = request("list", None, None, Duration::from_secs(5))?;
+    let before = decode_windows_super_screen(&current, exclusive, managed)?;
+    let enabled = match change {
+        Some(WindowsDisplayChange::PhysicalMode { key, mode }) => {
+            let desktop = before.physical_desktop.as_ref().ok_or("Physical display mode is unavailable")?;
+            if desktop.key != key || !desktop.modes.contains(&mode) {
+                return Err("The selected physical display mode is no longer available".into());
+            }
+            if desktop.current == mode && before.video.width == mode.width && before.video.height == mode.height {
+                return Ok(before);
+            }
+            let reply = request("resize-display-stream", Some(key), Some(mode), Duration::from_secs(15))?;
+            let after = decode_windows_super_screen(&reply, false, managed)?;
+            let confirmed = after.physical_desktop.as_ref()
+                .is_some_and(|desktop| desktop.key == key && desktop.current == mode);
+            if !confirmed || after.video.width != mode.width || after.video.height != mode.height {
+                return Err("Windows Host did not confirm the physical desktop and video resolution".into());
+            }
+            return Ok(after);
+        }
+        Some(WindowsDisplayChange::SuperScreen(enabled)) if enabled != before.enabled => {
+            if !before.super_screen_available {
+                return Err("Windows Host Super Screen is unavailable".into());
+            }
+            enabled
+        }
+        _ => return Ok(before),
     };
     let reply = if enabled {
-        request("enter-super-screen", Some(WINDOWS_MANAGED_DISPLAY), Duration::from_secs(30))?
+        request("enter-super-screen", Some(WINDOWS_MANAGED_DISPLAY), None, Duration::from_secs(30))?
     } else {
-        request("exit-super-screen", None, Duration::from_secs(30))?
+        request("exit-super-screen", None, None, Duration::from_secs(30))?
     };
-    let confirmed = read_inventory()?;
-    let after = decode_windows_super_screen(&reply, confirmed)?;
+    let (confirmed, managed) = read_inventory()?;
+    let after = decode_windows_super_screen(&reply, confirmed, managed)?;
     if confirmed != enabled || after.virtual_capture != enabled {
         return Err("Windows Host did not confirm the requested desktop topology".into());
     }
@@ -1445,29 +1514,36 @@ mod tests {
     use super::*;
 
     fn windows_super_inventory(exclusive: bool) -> serde_json::Value {
-        serde_json::json!({"exclusiveDisplay": exclusive, "supportsSessionDisplays": true,
+        serde_json::json!({"exclusiveDisplay": exclusive, "supportsSessionDisplays": true, "supportsSessionOutputKeys": true,
             "managedVirtualDisplay": {"deviceId": WINDOWS_MANAGED_DISPLAY, "enabled": exclusive}})
     }
 
     fn windows_super_reply(exclusive: bool) -> serde_json::Value {
-        serde_json::json!({"createStatus": "managed", "encodedVideo": {"width": 1920, "height": 1200, "fps": 60},
+        let mut value = serde_json::json!({"createStatus": "managed", "encodedVideo": {"width": 1920, "height": 1200, "fps": 60},
             "outputs": [
                 {"key": "a".repeat(64), "name": "Physical", "active": !exclusive, "capture": !exclusive, "virtual": false},
                 {"key": "b".repeat(64), "name": "Super Screen", "active": exclusive, "capture": exclusive, "virtual": true},
-            ]})
+            ]});
+        if !exclusive {
+            value["captureDesktop"] = serde_json::json!({"key": "a".repeat(64),
+                "current": {"width": 1920,"height": 1200,"fps": 60},
+                "modes": [{"width": 1920,"height": 1200,"fps": 60},{"width": 1600,"height": 900,"fps": 60}]});
+        }
+        value
     }
 
     #[test]
     fn windows_super_screen_requires_a_managed_target_and_confirmed_topology() {
-        assert!(!windows_super_screen_exclusive(windows_super_inventory(false).to_string().as_bytes()).unwrap());
-        assert!(windows_super_screen_exclusive(br#"{"exclusiveDisplay":false}"#).is_err());
+        assert_eq!(windows_display_capabilities(windows_super_inventory(false).to_string().as_bytes()).unwrap(), (false, true));
+        assert!(windows_display_capabilities(br#"{"exclusiveDisplay":false}"#).is_err());
+        assert_eq!(windows_display_capabilities(br#"{"exclusiveDisplay":false,"supportsSessionDisplays":true,"supportsSessionOutputKeys":true}"#).unwrap(), (false, false));
         let mut reply = windows_super_reply(true);
-        assert!(decode_windows_super_screen(reply.to_string().as_bytes(), true).unwrap().enabled);
+        assert!(decode_windows_super_screen(reply.to_string().as_bytes(), true, true).unwrap().enabled);
         reply["outputs"][0]["active"] = serde_json::json!(true);
-        assert!(decode_windows_super_screen(reply.to_string().as_bytes(), true).is_err());
+        assert!(decode_windows_super_screen(reply.to_string().as_bytes(), true, true).is_err());
         let mut reply = windows_super_reply(false);
         reply["encodedVideo"]["width"] = serde_json::json!(1919);
-        assert!(decode_windows_super_screen(reply.to_string().as_bytes(), false).is_err());
+        assert!(decode_windows_super_screen(reply.to_string().as_bytes(), false, false).is_err());
     }
 
     #[test]
@@ -1665,6 +1741,9 @@ mod tests {
             let info = format!(
                 r#"<root status_code="200"><uniqueid>{request_id}</uniqueid><PiuLinkCompanionPort>{port}</PiuLinkCompanionPort></root>"#
             );
+            let mut resized = windows_super_reply(false);
+            resized["captureDesktop"]["current"] = serde_json::json!({"width": 1600, "height": 900, "fps": 60});
+            resized["encodedVideo"] = resized["captureDesktop"]["current"].clone();
             let replies = [
                 ("GET /serverinfo?uniqueid=0123456789ABCDEF HTTP/1.1", "200 OK", info),
                 ("GET /v1/displays HTTP/1.1", "200 OK", inventory),
@@ -1687,8 +1766,13 @@ mod tests {
                 ("POST /v1/displays/session HTTP/1.1", "200 OK", windows_super_reply(true).to_string()),
                 ("POST /v1/displays/session HTTP/1.1", "200 OK", windows_super_reply(false).to_string()),
                 ("GET /v1/displays HTTP/1.1", "200 OK", windows_super_inventory(false).to_string()),
+                ("GET /v1/displays HTTP/1.1", "200 OK", windows_super_inventory(false).to_string()),
+                ("POST /v1/displays/session HTTP/1.1", "200 OK", windows_super_reply(false).to_string()),
+                ("POST /v1/displays/session HTTP/1.1", "200 OK", resized.to_string()),
+                ("GET /v1/displays HTTP/1.1", "200 OK", windows_super_inventory(false).to_string()),
+                ("POST /v1/displays/session HTTP/1.1", "200 OK", resized.to_string()),
             ];
-            let mut windows_actions = ["list", "enter-super-screen", "list", "exit-super-screen"].into_iter();
+            let mut windows_actions = ["list", "enter-super-screen", "list", "exit-super-screen", "list", "resize-display-stream", "list"].into_iter();
             for (expected, status, reply) in replies {
                 let (socket, _) = listener.accept().unwrap();
                 socket
@@ -1729,6 +1813,11 @@ mod tests {
                         assert_eq!(json["action"], action);
                         if action == "enter-super-screen" {
                             assert_eq!(json["key"], WINDOWS_MANAGED_DISPLAY);
+                        } else if action == "resize-display-stream" {
+                            assert_eq!(json["key"], "a".repeat(64));
+                            assert_eq!(json["width"], 1600);
+                            assert_eq!(json["height"], 900);
+                            assert_eq!(json["fps"], 60);
                         } else {
                             assert!(json.get("key").is_none());
                         }
@@ -1806,12 +1895,21 @@ mod tests {
         abort_desktop_at("127.0.0.1", port, &pin, cert, key, request_id).unwrap();
         // Production restricts mutation to a private LAN. Verify the typed Windows
         // state and request construction independently of that address fence.
-        assert!(windows_super_screen("127.0.0.1", port, &pin, cert, key, request_id, Some(true)).is_err());
-        let switched = windows_super_screen_on_route("127.0.0.1", port, &pin, cert, key, request_id, Some(true)).unwrap();
+        let enter = || Some(WindowsDisplayChange::SuperScreen(true));
+        assert!(windows_super_screen("127.0.0.1", port, &pin, cert, key, request_id, enter()).is_err());
+        let switched = windows_super_screen_on_route("127.0.0.1", port, &pin, cert, key, request_id, enter()).unwrap();
         assert!(switched.enabled && switched.virtual_capture);
         assert_eq!(switched.video.width, 1920);
-        let restored = windows_super_screen_on_route("127.0.0.1", port, &pin, cert, key, request_id, Some(false)).unwrap();
+        let restored = windows_super_screen_on_route("127.0.0.1", port, &pin, cert, key, request_id,
+            Some(WindowsDisplayChange::SuperScreen(false))).unwrap();
         assert!(!restored.enabled && !restored.virtual_capture);
+        let mode = WindowsDesktopMode { width: 1600, height: 900, fps: 60 };
+        let resized = windows_super_screen_on_route("127.0.0.1", port, &pin, cert, key, request_id,
+            Some(WindowsDisplayChange::PhysicalMode { key: &"a".repeat(64), mode })).unwrap();
+        assert_eq!(resized.video.width, 1600);
+        let stale = windows_super_screen_on_route("127.0.0.1", port, &pin, cert, key, request_id,
+            Some(WindowsDisplayChange::PhysicalMode { key: &"c".repeat(64), mode }));
+        assert_eq!(stale.err().as_deref(), Some("The selected physical display mode is no longer available"));
         let grant = authorize_device_at(
             "127.0.0.1", port, &pin, cert, key, &[1, 2, 3],
             |transcript| {

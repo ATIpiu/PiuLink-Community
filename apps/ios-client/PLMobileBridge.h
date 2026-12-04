@@ -52,8 +52,10 @@
 
 @interface PLWindowsSuperScreenState : NSObject
 @property (nonatomic, readonly, getter=isEnabled) BOOL enabled;
+@property (nonatomic, readonly) BOOL superScreenAvailable;
 @property (nonatomic, copy, readonly) NSString *displayName;
 @property (nonatomic, readonly) NSInteger width, height, frameRate;
+@property (nonatomic, copy, readonly) NSDictionary *physicalDesktop;
 @end
 
 @interface PLLiveMacDisplays : NSObject
@@ -63,6 +65,8 @@
 - (NSArray<PLLiveMacOutput *> *)capture:(NSString *)key from:(NSString *)current error:(NSError **)error;
 - (PLWindowsSuperScreenState *)windowsSuperScreen:(NSError **)error;
 - (PLWindowsSuperScreenState *)switchWindowsSuperScreen:(BOOL)enabled error:(NSError **)error;
+- (PLWindowsSuperScreenState *)resizeWindowsPhysicalDisplay:(NSString *)output
+    mode:(NSDictionary *)mode error:(NSError **)error;
 @end
 
 MobileSession *MobileStartInvite(NSString *link, NSData *certificate, NSData *key, NSData *pin, NSError **error);

@@ -499,7 +499,7 @@ pub unsafe extern "C" fn pl_mobile_mac_session_displays(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn pl_mobile_windows_super_screen(
+pub unsafe extern "C" fn pl_mobile_windows_session_display(
     host: *const c_char,
     companion_port: u16,
     pin: *const c_char,
@@ -509,14 +509,22 @@ pub unsafe extern "C" fn pl_mobile_windows_super_screen(
     key_len: usize,
     session: *const c_char,
     switch_to: std::os::raw::c_int,
+    output: *const c_char,
+    width: u32,
+    height: u32,
+    fps: u32,
     error_out: *mut *mut c_char,
 ) -> *mut c_char {
     let result = (|| {
         let mode = match switch_to {
             -1 => None,
-            0 => Some(false),
-            1 => Some(true),
-            _ => return Err("invalid Windows Super Screen action".to_string()),
+            0 => Some(mobile_compat::WindowsDisplayChange::SuperScreen(false)),
+            1 => Some(mobile_compat::WindowsDisplayChange::SuperScreen(true)),
+            2 => Some(mobile_compat::WindowsDisplayChange::PhysicalMode {
+                key: cstr_to_str(output)?,
+                mode: mobile_compat::WindowsDesktopMode { width, height, fps },
+            }),
+            _ => return Err("invalid Windows session display action".to_string()),
         };
         let state = mobile_compat::windows_super_screen(
             cstr_to_str(host)?,
