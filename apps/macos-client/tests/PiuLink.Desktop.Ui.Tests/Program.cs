@@ -266,6 +266,12 @@ internal static class Program
                     false, true, true, true));
                 Check(live.Status.Contains("1920 × 1080") && live.ShowDisconnect && live.DisconnectEnabled &&
                       live.HostAction == "停止主机", "Mac menu bar reports the verified live Host session");
+                var pending = new MainWindow.HostMenuState(true, false, true, null,
+                    false, true, false, true, Guid.NewGuid());
+                Check(MainWindow.DescribeHostMenu(pending).Status == "有远程连接请求" &&
+                      MainWindow.DescribeHostMenu(pending with { PendingApproval = null }).Status == "等待客户端连接" &&
+                      MainWindow.DescribeHostMenu(pending with { Running = false }).Status == "主机已停止",
+                    "Mac menu bar reports only pending approvals from a running Host");
                 Check(!Control<Button>("切换串流屏幕").IsEffectivelyVisible && !Control<Button>("切换串流屏幕").IsEnabled,
                     "Mac Host only offers the live display switch for a verified active stream");
                 Check(!Control<Button>("创建虚拟屏幕").IsEnabled && !Control<Button>("移除虚拟屏幕").IsEnabled &&

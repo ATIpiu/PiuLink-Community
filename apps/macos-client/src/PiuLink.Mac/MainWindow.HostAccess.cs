@@ -143,6 +143,8 @@ public sealed partial class MainWindow
                 return;
             }
             if (closed || !host.IsRunning || verified?.Enabled != true || active is null || active.Id == shownApproval) return;
+            // The status menu brings this window forward before presenting a modal approval.
+            if (!IsActive || WindowState == WindowState.Minimized) return;
 
             shownApproval = active.Id;
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);

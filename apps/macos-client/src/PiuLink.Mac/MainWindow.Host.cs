@@ -278,7 +278,8 @@ public sealed partial class MainWindow
             releaseSession.IsEnabled = running && !changing && !readingSession && !confirmingDisconnect &&
                 !updatingDevices && !submitting && retainedSession.HasValue;
             hostMenu?.Update(new HostMenuState(running, changing, haveSessionState, activeSession,
-                launch.IsEnabled, stop.IsEnabled, disconnectSession.IsEnabled, optedInToAccess));
+                launch.IsEnabled, stop.IsEnabled, disconnectSession.IsEnabled, optedInToAccess,
+                running && optedInToAccess ? host.PendingAccessApproval?.Id : null));
             var activeDisplayId = activeSession is { Phase: "streaming" } ? activeSession.DisplayId : null;
             onlineDot.Background = running ? HostOnline : HostMuted;
             onlineLabel.Text = activeDisplayId.HasValue ? "正在远程串流" : running ? "可连接" : "主机已停止";
