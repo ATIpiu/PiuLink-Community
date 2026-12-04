@@ -22,7 +22,12 @@ public sealed partial class MainWindow
     internal static byte[] EncodeHostInviteQr(HostInvite invite) =>
         PngByteQRCodeHelper.GetQRCode(invite.Link, QRCodeGenerator.ECCLevel.M, 8);
 
-    private (Control View, Control QrCard, Action<bool> Sync, Func<Task> Refresh, Func<Task> StopExternalAsync, Action<Action> SetAccessRoute) CreateHostInviteCard(
+    internal static string? ChooseDirectInviteAddress(IReadOnlyList<string> addresses, string? current, IReadOnlyList<string> preferred) =>
+        current is not null && addresses.Contains(current, StringComparer.Ordinal) ? current :
+        preferred.FirstOrDefault(candidate => addresses.Contains(candidate, StringComparer.Ordinal)) ?? addresses.FirstOrDefault();
+
+    private (Control View, Control QrCard, Action<bool> Sync, Func<Task> Refresh, Func<Task> StopExternalAsync,
+        Action<Action<bool>> SetAccessRoute, Func<bool, Task> ShowLocalQr) CreateHostInviteCard(
         MacHostRuntime host, Func<bool> accessEnabled, Func<bool> hasAccessPassword, Func<bool> canShowQr,
         SemaphoreSlim inviteChanges)
     {
@@ -37,6 +42,7 @@ public sealed partial class MainWindow
         var revoke = new Button { Content = "撤销邀请" };
         var copyQuick = new Button { Content = "复制连接邀请", Classes = { "connect" }, MinHeight = 36 };
         var scanQuick = new Button { Content = "扫码配对", MinHeight = 36 };
+        var closeQuick = new Button { Content = "关闭邀请", MinHeight = 36, IsVisible = false };
         var qrTitle = new TextBlock { Text = "二维码配对卡", FontWeight = FontWeight.SemiBold, TextAlignment = TextAlignment.Center };
         var qrPlaceholder = new Button
         {
@@ -67,7 +73,7 @@ public sealed partial class MainWindow
             BorderThickness = new Thickness(1), Child = qrContent,
         };
         var details = new Expander { Header = "邀请设置" };
-        Action showAccess = () => details.IsExpanded = true;
+        Action<bool> showAccess = _ => details.IsExpanded = true;
         HostInvite? displayedQr = null;
         Bitmap? qrBitmap = null;
         MacHostInviteState? snapshot = null;
@@ -163,6 +169,8 @@ public sealed partial class MainWindow
             ShowQr(VisibleHostInviteQr(available && authorized && canShowQr(), active, copyable, externalReady,
                 DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
             revoke.IsEnabled = available && active is not null;
+            closeQuick.IsEnabled = revoke.IsEnabled;
+            closeQuick.IsVisible = active is not null;
             status.Text = !running ? "启动主机后可创建邀请。"
                 : !authorized ? "请先启用设备授权，再创建邀请。"
                 : snapshot is null ? "请刷新以获取可用地址和邀请状态。"
@@ -217,7 +225,7 @@ public sealed partial class MainWindow
             var selected = address.SelectedItem as string;
             snapshot = next;
             address.ItemsSource = next.Addresses.Distinct(StringComparer.Ordinal).ToList();
-            address.SelectedItem = next.Addresses.Contains(selected, StringComparer.Ordinal) ? selected : null;
+            address.SelectedItem = ChooseDirectInviteAddress(next.Addresses, selected, MacHostRuntime.GetConnectionAddresses().Preferred);
         }
 
         async Task RunAsync(Func<Task> action, string progress)
@@ -336,7 +344,7 @@ public sealed partial class MainWindow
             if (!host.IsRunning || busy || closed) return;
             if (!accessEnabled())
             {
-                showAccess();
+                showAccess(copyLink);
                 return;
             }
             if (snapshot is null) await Refresh();
@@ -353,7 +361,7 @@ public sealed partial class MainWindow
         copyQuick.Click += async (_, _) => await QuickInviteAsync(copyLink: true);
         scanQuick.Click += async (_, _) => await QuickInviteAsync(copyLink: false);
         qrPlaceholder.Click += async (_, _) => await QuickInviteAsync(copyLink: false);
-        revoke.Click += async (_, _) =>
+        async Task RevokeAsync()
         {
             if (!revoke.IsEnabled || ActiveInvitation() is not { } invite ||
                 !await ConfirmAsync(this, "撤销邀请", "撤销后，已复制的邀请链接会立即失效。", "撤销邀请") ||
@@ -367,15 +375,17 @@ public sealed partial class MainWindow
                 copyable = null;
                 feedback.Text = "已撤销邀请。";
             }, "正在撤销邀请…");
-        };
+        }
+        revoke.Click += async (_, _) => await RevokeAsync();
+        closeQuick.Click += async (_, _) => await RevokeAsync();
 
         details.Content = new StackPanel { Spacing = 8, Children =
         {
             HostHint("直连邀请使用局域网或虚拟组网。外部 P2P 使用邀请服务。邀请有效期为两分钟。"),
             addressField, external, Flow(create, copy, revoke, refresh),
         } };
-        var view = new StackPanel { Spacing = 8, Children = { status, Flow(copyQuick, scanQuick), feedback, details } };
+        var view = new StackPanel { Spacing = 8, Children = { status, Flow(copyQuick, scanQuick, closeQuick), feedback, details } };
         Sync();
-        return (view, qrCard, UpdateControls, Refresh, StopRegistrationAsync, action => showAccess = action);
+        return (view, qrCard, UpdateControls, Refresh, StopRegistrationAsync, action => showAccess = action, QuickInviteAsync);
     }
 }

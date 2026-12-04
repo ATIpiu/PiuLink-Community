@@ -5,6 +5,14 @@ internal static class MacHostInviteQrTests
 {
     internal static void Check()
     {
+        string[] addresses = ["10.0.0.4", "192.168.1.8"];
+        if (MainWindow.ChooseDirectInviteAddress(addresses, null, ["192.168.1.8"]) != "192.168.1.8" ||
+            MainWindow.ChooseDirectInviteAddress(addresses, "10.0.0.4", ["192.168.1.8"]) != "10.0.0.4" ||
+            MainWindow.ChooseDirectInviteAddress(addresses, "10.0.0.99", []) != "10.0.0.4" ||
+            MainWindow.ChooseDirectInviteAddress([], "10.0.0.4", ["10.0.0.4"]) is not null)
+            throw new InvalidOperationException("Direct invitations must select a currently advertised address and preserve a valid selection.");
+        Console.WriteLine("PASS Host invite selects the live local address and preserves a valid manual selection");
+
         const long now = 2000;
         var active = new MacHostInvitation(Guid.NewGuid(), Guid.NewGuid(), new string('A', 64),
             ["192.168.1.8"], now + 120, null, "direct");

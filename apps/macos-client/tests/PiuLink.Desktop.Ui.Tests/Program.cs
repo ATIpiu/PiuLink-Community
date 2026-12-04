@@ -188,6 +188,7 @@ internal static class Program
                 Check(hostSections.Select(HostSectionName).SequenceEqual(["连接", "屏幕", "设备", "网络", "偏好设置"]),
                     "Mac Host uses the upstream five-section sidebar");
                 Check(!ClientFooter().IsVisible && Control<Button>("启动主机").IsEffectivelyVisible &&
+                      Control<Button>("连接密码与授权").IsEffectivelyVisible &&
                       window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "快捷控制中心" && text.IsEffectivelyVisible),
                     "Mac Host opens to its connection hero and control center");
                 Check(!Control<Button>("扫码配对").IsEnabled && !Control<Button>("复制连接邀请").IsEnabled,

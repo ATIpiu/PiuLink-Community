@@ -38,10 +38,12 @@ public sealed partial class MainWindow
         }
         var (page, navigation, viewport, pageTitle, pageSubtitle, scroll, refreshStatus) = CreateHostWorkspace();
         var (publishedAppsCard, syncPublishedApps, refreshPublishedApps) = CreatePublishedAppsCard(host);
-        var (accessCard, syncDeviceAccess, hasAccessPassword, refreshDeviceAccess, pollAccessApproval) = CreateHostAccessCard(host, SaveAccessAsync);
+        Func<MacHostAccessSettings, Task> onAccessSaved = _ => Task.CompletedTask;
+        var (accessCard, syncDeviceAccess, hasAccessPassword, refreshDeviceAccess, pollAccessApproval, setAccessHint) =
+            CreateHostAccessCard(host, SaveAccessAsync, settings => onAccessSaved(settings));
         bool changing = false;
         bool updatingDevices = false;
-        var (inviteCard, inviteQrCard, syncInvites, refreshInvites, stopInviteAsync, setInviteAccessRoute) = CreateHostInviteCard(
+        var (inviteCard, inviteQrCard, syncInvites, refreshInvites, stopInviteAsync, setInviteAccessRoute, showLocalQr) = CreateHostInviteCard(
             host, syncDeviceAccess, hasAccessPassword, () => !closed && !changing && !updatingDevices, inviteChanges);
         var (filesCard, syncFiles, refreshFiles) = CreateHostFilesCard(host);
         var (diagnosticsCard, syncDiagnostics) = CreateHostDiagnosticsCard(host);
@@ -61,6 +63,7 @@ public sealed partial class MainWindow
         var copyAddress = new Button { Content = "复制连接地址" };
         var launch = new Button { Content = "启动主机", MinHeight = 40, Classes = { "connect" } };
         var stop = new Button { Content = "停止主机", MinHeight = 40 };
+        var configureAccess = new Button { Content = "连接密码与授权", MinHeight = 40 };
         var startAtLogin = new CheckBox { Content = "登录后自动启动主机", IsVisible = loginStartup is not null };
         var loginSettings = new Button { Content = "打开登录项设置", IsVisible = false };
         var loginHint = HostHint(string.Empty);
@@ -808,7 +811,7 @@ public sealed partial class MainWindow
         var hero = HostHero(new StackPanel
         {
             Spacing = 8,
-            Children = { Flow(heroStatus, deviceCount), heroHeading, Flow(launch, stop), inviteCard },
+            Children = { Flow(heroStatus, deviceCount), heroHeading, Flow(launch, stop, configureAccess), inviteCard },
         }, inviteQrCard);
         var addressPass = new Border
         {
@@ -830,11 +833,26 @@ public sealed partial class MainWindow
         }
         openDevices.Click += (_, _) => OpenDevices();
         deviceCount.Click += (_, _) => OpenDevices();
-        setInviteAccessRoute(() =>
+        bool? inviteAfterAccess = null;
+        void OpenAccess(bool? finishInvite)
         {
+            inviteAfterAccess = finishInvite;
+            setAccessHint(finishInvite.HasValue
+                ? "勾选「启用设备授权」并保存，PiuLink 会返回连接页生成局域网二维码。连接密码可留空，由机主在 Mac 上批准连接。"
+                : null);
             OpenDevices();
             Dispatcher.UIThread.Post(() => accessCard.BringIntoView());
-        });
+        }
+        configureAccess.Click += (_, _) => OpenAccess(null);
+        setInviteAccessRoute(copyLink => OpenAccess(copyLink));
+        onAccessSaved = async settings =>
+        {
+            if (!settings.Enabled || inviteAfterAccess is not { } copyLink || deviceSection?.IsChecked != true) return;
+            inviteAfterAccess = null;
+            setAccessHint(null);
+            if (overviewSection is { } overviewRoute) overviewRoute.IsChecked = true;
+            await showLocalQr(copyLink);
+        };
         var loginTile = HostCard("开机自动就绪", startAtLogin, loginHint, loginSettings);
         loginTile.IsVisible = loginStartup is not null;
         var overview = new Control[]
@@ -897,7 +915,15 @@ public sealed partial class MainWindow
             AutomationProperties.SetName(tab, title);
             tab.IsCheckedChanged += (_, _) =>
             {
-                if (tab.IsChecked != true) return;
+                if (tab.IsChecked != true)
+                {
+                    if (ReferenceEquals(children, devices))
+                    {
+                        inviteAfterAccess = null;
+                        setAccessHint(null);
+                    }
+                    return;
+                }
                 pageTitle.Text = title;
                 pageSubtitle.Text = subtitle;
                 viewport.Content = section;

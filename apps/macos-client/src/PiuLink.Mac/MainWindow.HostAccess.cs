@@ -8,13 +8,16 @@ namespace PiuLink.Mac;
 
 public sealed partial class MainWindow
 {
-    private (Control View, Func<bool> Sync, Func<bool> HasPassword, Func<Task> Refresh, Func<Task> PollApproval) CreateHostAccessCard(
-        MacHostRuntime host, Func<bool, string?, CancellationToken, Task<MacHostAccessSettings>> saveAccessAsync)
+    private (Control View, Func<bool> Sync, Func<bool> HasPassword, Func<Task> Refresh, Func<Task> PollApproval, Action<string?> SetHint) CreateHostAccessCard(
+        MacHostRuntime host, Func<bool, string?, CancellationToken, Task<MacHostAccessSettings>> saveAccessAsync,
+        Func<MacHostAccessSettings, Task> saved)
     {
         var enabled = new CheckBox { Content = "启用设备授权", IsChecked = false };
         var password = new TextBox { PasswordChar = '●', MaxLength = 128, Watermark = "新密码（留空保留当前密码）" };
         var status = HostHint("启动主机后可管理设备授权。");
         var feedback = HostHint("");
+        var routeHint = HostHint("");
+        var validation = HostHint("");
         var fingerprint = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
         var fingerprintField = Label("主机标识", fingerprint);
         var save = new Button { Content = "保存授权设置", MinHeight = 40 };
@@ -54,7 +57,10 @@ public sealed partial class MainWindow
                 : verified is null ? "正在核对主机的设备授权状态。"
                 : verified.Enabled ? verified.HasPassword ? "已启用设备授权，已设置连接密码。"
                     : "已启用设备授权，可在 Mac 上批准连接。"
+                    : verified.HasPassword ? "已保存连接密码。启用设备授权并保存后，密码才会用于连接。"
                     : "当前使用 PIN 配对。";
+            validation.Text = changingPassword && !validPassword ? "密码须为 8 至 128 个字符，且不能全为空白或含控制字符。" : "";
+            validation.IsVisible = !string.IsNullOrEmpty(validation.Text);
             fingerprintField.IsVisible = verified?.Enabled == true;
             fingerprint.Text = verified?.HostFingerprint;
             feedback.IsVisible = !string.IsNullOrEmpty(feedback.Text);
@@ -75,30 +81,32 @@ public sealed partial class MainWindow
             return verified?.Enabled == true;
         }
 
-        async Task UpdateAsync(Func<CancellationToken, Task<MacHostAccessSettings>> action, string? progress)
+        async Task<MacHostAccessSettings?> UpdateAsync(Func<CancellationToken, Task<MacHostAccessSettings>> action,
+            string? progress, bool saving = false)
         {
-            if (closed || !host.IsRunning || updating) return;
+            if (closed || !host.IsRunning || updating) return null;
             updating = true;
             if (progress is not null) feedback.Text = progress;
             Sync();
             try
             {
                 var settings = await action(lifetime.Token);
-                if (closed) return;
+                if (closed) return null;
                 verified = settings;
                 if (progress is not null)
                 {
                     enabled.IsChecked = settings.Enabled;
                     feedback.Text = "";
                 }
+                return settings;
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             catch (Exception error)
             {
                 if (!closed && progress is not null)
                 {
-                    verified = null;
-                    feedback.Text = "无法核对设备授权状态。" + error.Message;
+                    if (!saving) verified = null;
+                    feedback.Text = (saving ? "未能保存授权设置。请重试。" : "无法核对设备授权状态。") + error.Message;
                 }
             }
             finally
@@ -106,6 +114,7 @@ public sealed partial class MainWindow
                 updating = false;
                 if (!closed) Sync();
             }
+            return null;
         }
 
         Task Refresh() => UpdateAsync(host.ReadDeviceAccessAsync, "正在读取授权设置…");
@@ -244,12 +253,22 @@ public sealed partial class MainWindow
             if (!save.IsEnabled) return;
             bool useAccess = enabled.IsChecked == true;
             string? replacement = string.IsNullOrEmpty(password.Text) ? null : password.Text;
+            var result = await UpdateAsync(token => saveAccessAsync(useAccess, replacement, token), "正在保存授权设置…", saving: true);
+            if (result is null) return;
             password.Text = "";
-            await UpdateAsync(token => saveAccessAsync(useAccess, replacement, token), "正在保存授权设置…");
+            feedback.Text = replacement is null ? "已保存授权设置。" : "连接密码已保存。";
+            Sync();
+            await saved(result);
         };
         var view = HostCard("设备授权", status, enabled,
-            Label("连接密码（8 至 128 字符）", password), fingerprintField, trustedField, feedback, Flow(save, refresh));
+            routeHint, Label("连接密码（8 至 128 字符）", password), validation,
+            Flow(save, refresh), feedback, fingerprintField, trustedField);
+        routeHint.IsVisible = false;
         Sync();
-        return (view, Sync, () => verified is { Enabled: true, HasPassword: true }, Refresh, PollApproval);
+        return (view, Sync, () => verified is { Enabled: true, HasPassword: true }, Refresh, PollApproval, message =>
+        {
+            routeHint.Text = message;
+            routeHint.IsVisible = !string.IsNullOrEmpty(message);
+        });
     }
 }
