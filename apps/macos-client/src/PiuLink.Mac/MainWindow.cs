@@ -32,8 +32,10 @@ public sealed partial class MainWindow : Window
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Text = "正在读取主机…" };
     private readonly TextBlock accessNotice = new() { IsVisible = false, TextWrapping = TextWrapping.Wrap };
     private readonly ComboBox resolution = Options("1920x1080", "1280x720", "2560x1440", "3840x2160");
-    private readonly ComboBox fps = Options("60", "30", "120");
+    private readonly ComboBox fps = OperatingSystem.IsMacOS() ? Options("60", "30", "90", "120") : Options("60", "30", "120");
     private readonly ComboBox bitrate = Options("20000", "10000", "40000", "80000");
+    private readonly ComboBox bitrateMode = LabeledOptions(("fixed", "固定"), ("balanced", "自动 · 均衡"),
+        ("stable", "自动 · 稳定"), ("quality", "自动 · 画质"));
     private readonly ComboBox displayMode = LabeledOptions(("windowed", "窗口"), ("fullscreen", "全屏"), ("borderless", "无边框窗口"));
     private readonly ComboBox codec = LabeledOptions(("auto", "自动"), ("H.264", "H.264（兼容）"), ("HEVC", "HEVC"), ("AV1", "AV1"));
     private readonly ComboBox audioMode = LabeledOptions(("stereo", "立体声"), ("5.1-surround", "5.1 环绕声"), ("7.1-surround", "7.1 环绕声"));
@@ -81,11 +83,14 @@ public sealed partial class MainWindow : Window
     private MainWindow(JsonHostRepository repository, MacHostLoginStartup? loginStartup)
     {
         this.repository = repository;
-        Title = $"PiuLink · {DesktopPlatform.Name}"; Width = 980; Height = 720; MinWidth = 640; MinHeight = 500;
-        var home = Page("远程控制", OperatingSystem.IsMacOS() ? "" : "选择已保存的电脑和应用，开始远程连接。");
+        bool mac = OperatingSystem.IsMacOS();
+        Title = $"PiuLink · {DesktopPlatform.Name}"; Width = mac ? 1040 : 980; Height = 720; MinWidth = 640; MinHeight = 500;
+        var home = Page(mac ? "连接" : "远程控制", mac
+            ? "允许其他设备连接这台电脑，或立即连接远端桌面"
+            : "选择已保存的电脑和应用，开始远程连接。");
         var devices = Page("我的设备", "添加主机、发现局域网设备或管理保存的记录。");
-        var settings = Page("画面、声音与输入", "为所选电脑选择串流参数。");
-        var support = Page("帮助与更新", $"PiuLink for {DesktopPlatform.Name} · {typeof(MainWindow).Assembly.GetName().Version?.ToString(3)} 预览版");
+        var settings = Page(mac ? "画面与输入" : "画面、声音与输入", "为所选电脑选择串流参数。");
+        var support = Page(mac ? "应用设置" : "帮助与更新", $"PiuLink for {DesktopPlatform.Name} · {typeof(MainWindow).Assembly.GetName().Version?.ToString(3)} 预览版");
         var deviceControls = new StackPanel { Spacing = 14 };
 
         deviceControls.Children.Add(Card("添加电脑", Label("主机地址或邀请链接", address), Label("显示名称", name),
@@ -105,14 +110,22 @@ public sealed partial class MainWindow : Window
         connect = Action("开始串流", Stream, "stream", primary: true);
         refreshApps = Action("刷新应用", RefreshApps, "host");
         pair = Action("首次配对", Pair, "pair");
-        if (OperatingSystem.IsMacOS())
-            controls.Children.Add(CreateMacClientControls());
+        if (mac)
+        {
+            sendToHost = Action("发送文件到所选电脑", () => OpenClientFileSender());
+            sendFolderToHost = Action("发送文件夹", () => OpenClientFileSender(directory: true));
+            sendFolderToHost.IsVisible = MacDirectoryTransfer.IsAvailable;
+            controls.Children.Add(CreateMacClientControls(sendToHost, sendFolderToHost));
+            SetClientPageHeader(home,
+                ClientButton("连接历史", ShowMacClientHistory), ClientButton("添加设备", OpenMacAddDevice, primary: true));
+        }
         else
             controls.Children.Add(Card("电脑与应用", Label("电脑", hosts), Label("应用", apps),
                 Flow(connect, refreshApps, pair), accessNotice));
         home.Children.Add(controls);
-        if (OperatingSystem.IsMacOS()) home.Children.Add(liveStreamModeButton);
+        if (mac) home.Children.Add(liveStreamModeButton);
         status.Classes.Add("hint");
+        if (mac) status.Classes.Add("client-status-text");
         Avalonia.Automation.AutomationProperties.SetLiveSetting(status, Avalonia.Automation.AutomationLiveSetting.Polite);
         var updateButton = new Button { Content = "检查更新" };
         PiuLink.Updates.UpdateInfo? offeredUpdate = null;
@@ -193,48 +206,27 @@ public sealed partial class MainWindow : Window
             Activated += (_, _) => CheckLocalHost();
             home.Children.Add(Card("文件传输", fileHint, fileButton));
         }
-        if (OperatingSystem.IsMacOS())
-        {
-            sendToHost = Action("发送文件到所选电脑", () => OpenClientFileSender());
-            sendFolderToHost = Action("发送文件夹", () => OpenClientFileSender(directory: true));
-            sendFolderToHost.IsVisible = MacDirectoryTransfer.IsAvailable;
-            home.Children.Add(Card("文件传输", Flow(sendToHost, sendFolderToHost)));
-        }
-
         var options = new StackPanel { Spacing = 12 };
         saveSettings = Action("保存到所选电脑", SaveStreamSettings, primary: true);
         refreshDisplays = Action("读取主机屏幕", RefreshDisplays, "host");
         var displays = Card("主机屏幕", Label("连接时使用的屏幕", hostDisplay), displayHint, Flow(refreshDisplays));
-        var videoFormat = Flow(Label("分辨率", resolution), Label("帧率", fps), Label("码率 kbps", bitrate));
-        var videoOptions = Flow(Label("窗口模式", displayMode), Label("视频编解码器", codec));
-        var sound = Label("声道", audioMode);
-        var soundOptions = Flow(audioOnHost, muteOnBlur);
-        var inputOptions = Flow(desktopMouse, multipleGamepads);
-        var mappings = Flow(keyMappingsButton);
-        if (OperatingSystem.IsMacOS())
+        if (mac)
         {
             ToolTip.SetTip(yuv444, "在主机和解码器支持时，保留彩色文字和图形的边缘细节。");
             ToolTip.SetTip(macClipboard, "仅与支持此功能的主机同步串流期间新复制的文字。");
-            options.Children.Add(Card("画面", videoFormat, videoOptions, Flow(hdr, yuv444, vsync, framePacing)));
-            options.Children.Add(displays);
-            options.Children.Add(Card("声音", sound, soundOptions));
-            options.Children.Add(Card("输入", inputOptions, macClipboard, mappings));
-            options.Children.Add(Card("接收器", sharedRustReceiver, new TextBlock
-            {
-                Classes = { "hint" }, Text = "已验证的 PiuLink 局域网连接优先使用共享 Rust，支持 H.264 或 HEVC SDR 和立体声。其他串流模式自动使用兼容接收器。"
-            }, Label($"{EngineName}路径", engine)));
-            options.Children.Add(Flow(saveSettings));
+            SetClientPageHeader(settings, saveSettings);
+            options.Children.Add(CreateMacClientSettings(keyMappingsButton, displays));
             settings.Children.Add(options);
         }
         else
         {
-            options.Children.Add(videoFormat);
-            options.Children.Add(videoOptions);
+            options.Children.Add(Flow(Label("分辨率", resolution), Label("帧率", fps), Label("码率 kbps", bitrate)));
+            options.Children.Add(Flow(Label("窗口模式", displayMode), Label("视频编解码器", codec)));
             options.Children.Add(Flow(hdr, vsync, framePacing));
-            options.Children.Add(sound);
-            options.Children.Add(soundOptions);
-            options.Children.Add(inputOptions);
-            options.Children.Add(mappings);
+            options.Children.Add(Label("声道", audioMode));
+            options.Children.Add(Flow(audioOnHost, muteOnBlur));
+            options.Children.Add(Flow(desktopMouse, multipleGamepads));
+            options.Children.Add(Flow(keyMappingsButton));
             options.Children.Add(new TextBlock { Text = $"{EngineName}路径", FontWeight = FontWeight.SemiBold });
             options.Children.Add(new TextBlock { Classes = { "hint" },
                 Text = "整合版默认使用随包安装的接收引擎，也可填写其他兼容引擎的绝对路径。" });
@@ -251,9 +243,12 @@ public sealed partial class MainWindow : Window
                 options.IsEnabled = displays.IsEnabled = deviceControls.IsEnabled = controls.IsEnabled;
         };
         Closed += (_, _) => { closed = true; lifetime.Cancel(); };
-        var pages = new List<(string Label, Control Page)> { ("远程控制", home) };
-        if (OperatingSystem.IsMacOS()) pages.Add((HostRoute, CreateMacHostPage(loginStartup)));
-        pages.AddRange([("我的设备", devices), ("串流设置", settings), ("帮助与更新", support)]);
+        var pages = new List<(string Label, Control Page)> { (mac ? "连接" : "远程控制", home) };
+        if (mac)
+            pages.AddRange([("画面与输入", settings), ("我的设备", devices), (HostRoute, CreateMacHostPage(loginStartup)),
+                ("应用设置", support)]);
+        else
+            pages.AddRange([("我的设备", devices), ("串流设置", settings), ("帮助与更新", support)]);
         Content = Workspace(pages.ToArray());
 
         hosts.SelectionChanged += (_, _) =>
@@ -314,40 +309,29 @@ public sealed partial class MainWindow : Window
 
     private Control Workspace(params (string Label, Control Page)[] pages)
     {
+        bool mac = OperatingSystem.IsMacOS();
+        if (mac) return MacClientWorkspace(pages);
         var viewport = new ScrollViewer { Content = pages[0].Page };
         var panel = new Grid { ColumnDefinitions = new ColumnDefinitions("172,*"), RowDefinitions = new RowDefinitions("*,Auto") };
         var nav = new StackPanel { Spacing = 7 };
         nav.Children.Add(new TextBlock { Text = "PiuLink", Classes = { "brand" } });
         var sidebar = new Border { Classes = { "sidebar" }, Child = nav };
-        bool mac = OperatingSystem.IsMacOS();
         var footer = new Border
         {
             Classes = { "status" },
-            Child = new ScrollViewer { MaxHeight = 96, Content = status },
-            IsVisible = !mac
+            Child = new ScrollViewer { MaxHeight = 96, Content = status }
         };
-        if (mac) sidebar.Classes.Add("mac-sidebar");
         Grid.SetRowSpan(sidebar, 2);
         panel.Children.Add(sidebar);
         foreach (var (label, page) in pages)
         {
             var item = new RadioButton { Classes = { "route" }, Content = label, GroupName = "Workspace",
                 IsChecked = ReferenceEquals(page, pages[0].Page) };
-            if (mac)
-            {
-                item.Classes.Add("mac-route");
-                if (label == "我的设备") macDevicesRoute = item;
-                if (label == HostRoute) macHostRoute = item;
-            }
             item.IsCheckedChanged += (_, _) =>
             {
                 if (item.IsChecked != true) return;
                 viewport.Content = page;
                 viewport.Offset = default;
-                bool macHome = mac && ReferenceEquals(page, pages[0].Page);
-                footer.IsVisible = !macHome && !(mac && label == HostRoute);
-                if (macHome && loaded && !busy) status.Text = MacClientIdleStatus();
-                if (mac) _ = MacPageMotion.EnterAsync(page, lifetime.Token);
             };
             nav.Children.Add(item);
         }
@@ -486,7 +470,7 @@ public sealed partial class MainWindow : Window
     {
         var path = engine.Text?.Trim();
         if (string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path) || !File.Exists(path))
-            throw new IOException($"找不到{EngineName}。请在「串流设置」中填写可执行文件的完整路径。");
+            throw new IOException($"找不到{EngineName}。请在「{(OperatingSystem.IsMacOS() ? "画面与输入" : "串流设置")}」中填写可执行文件的完整路径。");
         return new(path);
     }
     private void RenderHosts(Guid? selected = null)
@@ -495,6 +479,7 @@ public sealed partial class MainWindow : Window
         hosts.ItemsSource = managedHosts.ItemsSource = names;
         hosts.SelectedIndex = selected.HasValue ? saved.FindIndex(h => h.Id == selected) : saved.Count > 0 ? 0 : -1;
         managedHosts.SelectedIndex = hosts.SelectedIndex;
+        RefreshMacClientRecent();
         UpdateControls();
     }
 
@@ -907,6 +892,7 @@ public sealed partial class MainWindow : Window
                 await LocalLog.WriteAsync("Could not save stream preferences: " + error.Message);
             }
             liveMode?.EnableSaving();
+            RefreshMacClientRecent();
             if (canUseClipboard && control is not null && !string.IsNullOrEmpty(lease))
                 await WaitForStreamWithClipboardAsync(exit, companion.OpenClipboard(control, lease));
             else await exit;
@@ -990,6 +976,7 @@ public sealed partial class MainWindow : Window
         SelectOption(resolution, profile.Resolution);
         SelectOption(fps, profile.FramesPerSecond.ToString());
         SelectOption(bitrate, profile.BitrateKbps.ToString());
+        SelectOption(bitrateMode, profile.AutoBitrate ? profile.AutoBitratePreference : "fixed");
         SelectOption(displayMode, profile.DisplayMode);
         SelectOption(codec, profile.VideoCodec);
         SelectOption(audioMode, profile.AudioConfiguration);
@@ -1007,11 +994,15 @@ public sealed partial class MainWindow : Window
 
     private StreamProfile ReadStreamSettings(HostProfile host)
     {
-        var profile = (host.StreamSettings ?? StreamProfile.Default) with
+        var previous = host.StreamSettings ?? StreamProfile.Default;
+        string? rate = OperatingSystem.IsMacOS() ? OptionValue(bitrateMode.SelectedItem) : null;
+        var profile = previous with
         {
             Resolution = (string)resolution.SelectedItem!,
             FramesPerSecond = int.Parse((string)fps.SelectedItem!),
             BitrateKbps = int.Parse((string)bitrate.SelectedItem!),
+            AutoBitrate = rate is null ? previous.AutoBitrate : rate != "fixed",
+            AutoBitratePreference = rate is null or "fixed" ? previous.AutoBitratePreference : rate,
             DisplayMode = OptionValue(displayMode.SelectedItem)!,
             VideoCodec = OptionValue(codec.SelectedItem)!,
             AudioConfiguration = OptionValue(audioMode.SelectedItem)!,

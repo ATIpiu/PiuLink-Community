@@ -59,6 +59,7 @@ internal static class Program
             "a reachable Host rejecting the stored pairing offers authorization, while connection failures stay distinct");
         var repository = new JsonHostRepository(Path.Combine(directory, "hosts.json"));
         var first = new HostProfile(Guid.NewGuid(), "示例主机 A", "192.0.2.1", DateTimeOffset.UtcNow,
+            LastConnectedAt: DateTimeOffset.UtcNow,
             RecentApplications: ["Desktop"], DisplayId: "previous-screen",
             StreamSettings: StreamProfile.Default with { DisplayMode = "borderless", VideoCodec = "AV1", EnableHdr = true, EnableYuv444 = true },
             MacAddress: "02:11:22:AA:BB:CC");
@@ -72,7 +73,16 @@ internal static class Program
             T Field<T>(string name) => (T)typeof(MainWindow).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!;
             T Control<T>(string label) where T : ContentControl =>
                 window.GetVisualDescendants().OfType<T>().Single(item => Equals(item.Content, label));
-            void Route(string label) => Control<RadioButton>(label).IsChecked = true;
+            string RouteLabel(string label) => OperatingSystem.IsMacOS() ? label switch
+            {
+                "远程控制" => "连接",
+                "串流设置" => "画面与输入",
+                "帮助与更新" => "应用设置",
+                _ => label
+            } : label;
+            void Route(string label) => window.GetVisualDescendants().OfType<RadioButton>()
+                .Single(item => Equals(item.Content, RouteLabel(label)) && item.GroupName is "MacWorkspace" or "Workspace")
+                .IsChecked = true;
             Border ClientFooter() => ((Grid)window.Content!).Children.OfType<Border>().Single(border => border.Classes.Contains("status"));
             await WaitAsync(() => Field<Button>("connect").IsEffectivelyEnabled, token);
             Check(Field<ComboBox>("hosts").SelectedIndex == 0, "recent computer and app restore");
@@ -110,7 +120,7 @@ internal static class Program
                 Check(!Control<Button>("发送唤醒包").IsEnabled && string.IsNullOrEmpty(Field<TextBox>("wakeAddress").Text),
                     "switching hosts never inherits the previous Wake-on-LAN MAC");
                 Field<ComboBox>("hosts").SelectedIndex = 0;
-                Route("远程控制");
+                Route("连接");
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
                 var run = typeof(MainWindow).GetMethod("Run", BindingFlags.NonPublic | BindingFlags.Instance)!;
                 var routeError = new HttpRequestException("Simulated local route failure",
@@ -145,60 +155,90 @@ internal static class Program
                 Check(window.GetVisualDescendants().OfType<TextBlock>().Any(text =>
                         text.Classes.Contains("client-status-text") && text.Text == Field<TextBlock>("status").Text),
                     "Mac landing displays the live connection status");
+                var remoteApps = Field<ComboBox>("apps");
+                remoteApps.ItemsSource = new[] { "Desktop", "Steam" };
+                remoteApps.SelectedItem = "Desktop";
+                var search = window.GetVisualDescendants().OfType<TextBox>()
+                    .Single(field => field.Watermark == "搜索应用");
+                var appList = window.GetVisualDescendants().OfType<ListBox>()
+                    .Single(list => list.Classes.Contains("client-app-list"));
+                search.Text = "steam";
+                await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                Check(appList.Items.OfType<string>().SequenceEqual(["Steam"]) && Equals(remoteApps.SelectedItem, "Steam"),
+                    "Mac app search filters the remote list and synchronizes the launch selection");
+                search.Text = "";
+                Control<RadioButton>("最近").IsChecked = true;
+                Check(appList.Items.OfType<string>().SequenceEqual(["Desktop"]) && Equals(remoteApps.SelectedItem, "Desktop"),
+                    "Mac recent apps use the selected computer's saved app history");
+                Control<RadioButton>("全部").IsChecked = true;
                 Field<ComboBox>("hosts").SelectedIndex = 1;
                 Check(Control<Button>("配对或授权").Classes.Contains("client-primary") && !Field<Button>("connect").IsVisible,
                     "Mac landing prioritizes pairing or authorization when no app is selected");
                 Field<ComboBox>("hosts").SelectedIndex = 0;
                 Route("本机被控");
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
-                Check(window.GetVisualDescendants().OfType<TextBlock>().Any(text =>
-                        text.Classes.Contains("page-title") && text.Text == "本机被控"),
-                    "navigation opens the local Mac host page");
-                Check(!ClientFooter().IsVisible &&
-                      window.GetVisualDescendants().OfType<TextBlock>().Any(text =>
-                          text.IsEffectivelyVisible && text.Text == "主机状态"),
-                    "Mac Host shows its own status card without the client footer");
-                Check(!Control<Button>("停止主机").IsEnabled && !Control<Button>("确认配对").IsEnabled,
-                    "opening the app leaves Mac hosting and pairing stopped");
+                var hostSections = window.GetVisualDescendants().OfType<RadioButton>()
+                    .Where(button => button.GroupName == "MacHostSections").ToArray();
+                string? HostSectionName(RadioButton button) => Avalonia.Automation.AutomationProperties.GetName(button);
+                void HostSection(string name)
+                {
+                    hostSections.Single(button => HostSectionName(button) == name).IsChecked = true;
+                    Dispatcher.UIThread.RunJobs(DispatcherPriority.Background);
+                }
+                Check(hostSections.Select(HostSectionName).SequenceEqual(["连接", "屏幕", "设备", "网络", "偏好设置"]),
+                    "Mac Host uses the upstream five-section sidebar");
+                Check(!ClientFooter().IsVisible && Control<Button>("启动主机").IsEffectivelyVisible &&
+                      window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "快捷控制中心" && text.IsEffectivelyVisible),
+                    "Mac Host opens to its connection hero and control center");
+                Check(!Control<Button>("扫码配对").IsEnabled && !Control<Button>("复制连接邀请").IsEnabled,
+                    "Mac Host invitation shortcuts require a running host");
+                var inviteDetails = window.GetVisualDescendants().OfType<Expander>().Single(item => Equals(item.Header, "邀请设置"));
+                inviteDetails.IsExpanded = true;
+                await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                Check(!Control<Button>("创建直连邀请").IsEnabled && !Control<Button>("复制邀请链接").IsEnabled &&
+                      !Control<Button>("撤销邀请").IsEnabled && !Control<Button>("刷新邀请状态").IsEnabled,
+                    "Mac advanced invitation actions require a running host");
+                var externalInvite = Control<CheckBox>("外部 P2P 邀请");
+                Check(externalInvite.IsChecked == false && !externalInvite.IsEnabled,
+                    "Mac external P2P invitation requires explicit opt-in and a verified running Host");
+                Check(!Control<Button>("断开串流").IsEnabled && !Control<Button>("断开串流").IsEffectivelyVisible &&
+                      !Control<Button>("清除可恢复会话").IsEffectivelyVisible,
+                    "the session banner remains hidden without active or retained session state");
+                foreach (var (section, representative) in new (string, string)[]
+                {
+                    ("连接", "启动主机"), ("屏幕", "刷新屏幕"), ("设备", "刷新发布列表"),
+                    ("网络", "刷新收件设备"), ("偏好设置", "打开主机日志")
+                })
+                {
+                    HostSection(section);
+                    Check(Control<Button>(representative).IsEffectivelyVisible,
+                        $"the {section} section shows its Host controls");
+                }
+                Check(Control<Button>("辅助功能设置").IsEnabled,
+                    "Mac exposes system input authorization settings from Host preferences");
+                HostSection("设备");
+                Check(!Control<Button>("确认配对").IsEnabled,
+                    "opening the app leaves Mac pairing stopped");
                 Check(Control<CheckBox>("允许客户端回传麦克风").IsChecked == false &&
                       window.GetVisualDescendants().OfType<ComboBox>().Any(combo =>
                           combo.PlaceholderText == "选择虚拟音频设备" && combo.SelectedItem is null && !combo.IsEnabled),
                     "Mac Host microphone return is off and does not select a device by default");
-                Check(!Control<Button>("选择文件并发送").IsEnabled && !Control<Button>("刷新收件设备").IsEnabled &&
-                      !Control<Button>("停止发送").IsVisible,
-                    "Mac Host file sending remains unavailable until a running Host verifies a file recipient");
-                Check(!Control<Button>("请求辅助功能权限").IsEnabled && Control<Button>("辅助功能设置").IsEnabled &&
+                Check(!Control<Button>("请求辅助功能权限").IsEnabled &&
                       window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "启动主机后可检查远程键盘和鼠标权限。"),
                     "Mac remote input status remains unknown while stopped and the system prompt requires a running Host");
                 var accessMode = Control<CheckBox>("启用设备授权");
                 Check(accessMode.IsChecked == false && !accessMode.IsEnabled && !Control<Button>("保存授权设置").IsEnabled,
                     "Mac Host device access is opt-in and only editable for a verified running Host");
-                Check(!Control<Button>("创建直连邀请").IsEnabled && !Control<Button>("复制邀请链接").IsEnabled &&
-                      !Control<Button>("撤销邀请").IsEnabled && !Control<Button>("刷新邀请状态").IsEnabled,
-                    "Mac direct invitations require a running host and do not create or copy a link on startup");
-                var externalInvite = Control<CheckBox>("外部 P2P 邀请");
-                Check(externalInvite.IsChecked == false && !externalInvite.IsEnabled,
-                    "Mac external P2P invitation requires explicit opt-in and a verified running Host");
-                Check(!Control<Button>("断开串流").IsEnabled && !Control<Button>("断开串流").IsEffectivelyVisible,
-                    "the live banner stays hidden without a current session");
-                Check(!Control<Button>("清除可恢复会话").IsEnabled && !Control<Button>("清除可恢复会话").IsEffectivelyVisible,
-                    "Mac Host hides session cleanup until it receives an exact retained session ID");
-                var hostSections = window.GetVisualDescendants().OfType<RadioButton>()
-                    .Where(button => button.GroupName == "MacHostSections").ToArray();
-                Check(hostSections.Select(button => button.Content?.ToString())
-                    .SequenceEqual(["概览", "显示器", "串流主机", "网络与设备", "诊断"]),
-                    "Mac Host exposes the five main Host sections");
-                foreach (var (section, representative) in new (string, string)[]
-                {
-                    ("概览", "启动主机"), ("显示器", "刷新屏幕"), ("串流主机", "刷新发布列表"),
-                    ("网络与设备", "刷新设备"), ("诊断", "打开主机日志")
-                })
-                {
-                    Control<RadioButton>(section).IsChecked = true;
-                    Check(Control<Button>(representative).IsEffectivelyVisible,
-                        $"the {section} section shows its existing Host controls");
-                }
-                Control<RadioButton>("概览").IsChecked = true;
+                Check(!Control<Button>("刷新发布列表").IsEnabled && !Control<Button>("发布应用").IsEnabled &&
+                      !Control<Button>("取消发布").IsEnabled,
+                    "Mac published-app management requires a running Host");
+                Check(!Control<Button>("刷新设备").IsEnabled && !Control<Button>("撤销全部配对").IsEnabled,
+                    "paired-device management requires a running host");
+                HostSection("网络");
+                Check(!Control<Button>("选择文件并发送").IsEnabled && !Control<Button>("刷新收件设备").IsEnabled &&
+                      !Control<Button>("停止发送").IsVisible,
+                    "Mac Host file sending remains unavailable until a running Host verifies a file recipient");
+                HostSection("屏幕");
                 var live = MainWindow.DescribeHostMenu(new MainWindow.HostMenuState(true, false, true,
                     new MacHostSession(Guid.NewGuid(), "127.0.0.1", 1920, 1080, 60, "streaming"),
                     false, true, true, true));
@@ -209,12 +249,6 @@ internal static class Program
                 Check(!Control<Button>("创建虚拟屏幕").IsEnabled && !Control<Button>("移除虚拟屏幕").IsEnabled &&
                       !Control<Button>("刷新虚拟屏幕").IsEnabled,
                     "Mac virtual displays require a running and verified Host preview and do not start automatically");
-                Check(!Control<Button>("刷新发布列表").IsEnabled && !Control<Button>("发布应用").IsEnabled &&
-                      !Control<Button>("取消发布").IsEnabled,
-                    "Mac published-app management requires a running Host");
-                Check(!Control<Button>("刷新设备").IsEnabled && !Control<Button>("停用设备").IsEnabled &&
-                      !Control<Button>("撤销配对").IsEnabled && !Control<Button>("撤销全部配对").IsEnabled,
-                    "paired-device management requires a running host and a selected device");
                 Check(window.GetVisualDescendants().OfType<ComboBox>().Any(combo =>
                         combo.SelectedItem?.ToString() == "主屏幕（自动）"),
                     "Mac capture screen defaults to the automatic main display");
@@ -229,8 +263,9 @@ internal static class Program
             {
                 Route(route);
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
-                Check(window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Classes.Contains("page-title") && text.Text == heading),
-                    "navigation displays " + heading);
+                var expected = OperatingSystem.IsMacOS() ? RouteLabel(route) : heading;
+                Check(window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Classes.Contains("page-title") && text.Text == expected),
+                    "navigation displays " + expected);
             }
             Route("我的设备");
             Field<ComboBox>("managedHosts").SelectedIndex = 1;
@@ -239,10 +274,14 @@ internal static class Program
             Route("串流设置");
             if (OperatingSystem.IsMacOS())
             {
+                Field<ComboBox>("bitrateMode").SelectedIndex = 2;
+                Control<Button>("90").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                 var clipboard = Control<CheckBox>("串流时双向同步文字剪贴板");
                 Check(clipboard.IsChecked == false, "Mac clipboard sharing defaults off for previously saved settings");
                 clipboard.IsChecked = true;
-                var rust = Control<CheckBox>("优先使用共享 Rust 接收器");
+                window.GetVisualDescendants().OfType<Expander>()
+                    .Single(control => Equals(control.Header, "高级接收器设置")).IsExpanded = true;
+                var rust = Field<CheckBox>("sharedRustReceiver");
                 Check(rust.IsChecked == true, "Mac shared Rust receiver defaults on for previously saved settings without a preference");
                 rust.IsChecked = false;
             }
@@ -265,9 +304,13 @@ internal static class Program
                       saved.Single(host => host.Id == second.Id).StreamSettings?.MacClipboardOptIn == true,
                     "Mac clipboard opt-in is stored only for the selected Host");
             if (OperatingSystem.IsMacOS())
-                Check(Control<CheckBox>("优先使用共享 Rust 接收器").IsChecked == true &&
+                Check(Field<CheckBox>("sharedRustReceiver").IsChecked == true &&
                       saved.Single(host => host.Id == second.Id).StreamSettings?.MacSharedRustReceiver == false,
                     "Mac shared Rust receiver opt-out is stored only for the selected host");
+            if (OperatingSystem.IsMacOS())
+                Check(saved.Single(host => host.Id == second.Id).StreamSettings is
+                    { FramesPerSecond: 90, AutoBitrate: true, AutoBitratePreference: "stable" },
+                    "Mac frame-rate preset and bitrate mode are applied to the selected host");
             var displayPicker = Field<ComboBox>("hostDisplay");
             Check(!displayPicker.IsEnabled && displayPicker.SelectedItem?.ToString() == "上次保存的屏幕",
                 "stored explicit screen remains selected until host inventory is available");
@@ -326,8 +369,12 @@ internal static class Program
                 if (OperatingSystem.IsMacOS() && section == "我的设备")
                     Check(ClientFooter().IsVisible, "Client device management retains its status footer");
                 var viewport = grid.Children.OfType<ScrollViewer>().Single();
-                Check(viewport.Bounds.Right <= size.Width + 1 && viewport.Extent.Width <= viewport.Viewport.Width + 1,
-                    section + " fits the compact content column");
+                if (section == "本机被控")
+                    Check(!viewport.IsVisible && Control<Button>("返回连接").IsEffectivelyVisible,
+                        "the native Host workspace receives the full viewport and exposes the client switch");
+                else
+                    Check(viewport.Bounds.Right <= size.Width + 1 && viewport.Extent.Width <= viewport.Viewport.Width + 1,
+                        section + " fits the compact content column");
                 using var image = new RenderTargetBitmap(PixelSize.FromSize(size, 1), new Vector(96, 96));
                 image.Render(window);
                 image.Save(Path.Combine(directory, imageName + ".png"));
