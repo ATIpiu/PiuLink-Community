@@ -90,6 +90,7 @@ def main():
         apply_patch("windows-physical-mode", "--unidiff-zero")
         apply_patch("windows-capture-feedback")
         apply_patch("stream-keyboard-accessibility", "--unidiff-zero")
+        apply_patch("titanium-home", "--unidiff-zero")
         for name in ("PLAndroidTheme.h", "PLAndroidHome.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m",
