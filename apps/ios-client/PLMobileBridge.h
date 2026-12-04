@@ -79,6 +79,7 @@ extern NSString *const PLMobileBridgeErrorDomain;
 typedef NS_ENUM(NSInteger, PLMobileBridgeErrorCode) {
     PLMobileBridgeErrorGeneric = 1,
     PLMobileBridgeErrorDeviceAccessUnreachable = 2,
+    PLMobileBridgeErrorWindowsCaptureUnidentified = 3,
 };
 uint16_t PLResolveCompanionPort(NSString *host, uint16_t httpsPort, NSString *expectedHostID,
     NSString *pin, NSData *certificate, NSData *key, NSError **error);

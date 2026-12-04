@@ -88,6 +88,7 @@ def main():
         apply_patch("titanium-stream-menu", "--unidiff-zero")
         apply_patch("windows-live-super-screen", "--unidiff-zero")
         apply_patch("windows-physical-mode", "--unidiff-zero")
+        apply_patch("windows-capture-feedback")
         for name in ("PLAndroidTheme.h", "PLAndroidHome.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m",

@@ -47,8 +47,9 @@ NSString *const PLMobileBridgeErrorDomain = @"PiuLinkRust";
 static void PLFinishCall(char *rawError, BOOL success, NSError **error) {
     NSString *text = PLTakeRustString(rawError);
     if (!success && error) {
-        PLMobileBridgeErrorCode code = [text isEqualToString:@"device_access_unreachable"]
-            ? PLMobileBridgeErrorDeviceAccessUnreachable : PLMobileBridgeErrorGeneric;
+        PLMobileBridgeErrorCode code = PLMobileBridgeErrorGeneric;
+        if ([text isEqualToString:@"device_access_unreachable"]) code = PLMobileBridgeErrorDeviceAccessUnreachable;
+        if ([text isEqualToString:@"windows_capture_unidentified"]) code = PLMobileBridgeErrorWindowsCaptureUnidentified;
         *error = [NSError errorWithDomain:PLMobileBridgeErrorDomain code:code userInfo:@{
             NSLocalizedDescriptionKey: text ?: @"PiuLink could not complete the request."
         }];

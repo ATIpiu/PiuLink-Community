@@ -894,6 +894,7 @@ pub fn mac_session_displays(
 }
 
 const WINDOWS_MANAGED_DISPLAY: &str = "2be77985-808d-4ab4-8d1a-4428aa45642c";
+const WINDOWS_CAPTURE_UNIDENTIFIED: &str = "windows_capture_unidentified";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -986,7 +987,9 @@ fn decode_windows_super_screen(body: &[u8], exclusive: bool, managed: bool) -> R
         return Err(invalid());
     }
     let mut captures = reply.outputs.iter().filter(|row| row.capture);
-    let capture = captures.next().ok_or_else(invalid)?;
+    let capture = captures
+        .next()
+        .ok_or_else(|| WINDOWS_CAPTURE_UNIDENTIFIED.to_string())?;
     let physical_active = reply.outputs.iter().any(|row| row.active && !row.virtual_display);
     if captures.next().is_some()
         || !capture.active
@@ -1544,6 +1547,16 @@ mod tests {
         let mut reply = windows_super_reply(false);
         reply["encodedVideo"]["width"] = serde_json::json!(1919);
         assert!(decode_windows_super_screen(reply.to_string().as_bytes(), false, false).is_err());
+    }
+
+    #[test]
+    fn windows_automatic_capture_does_not_infer_an_output_from_the_active_topology() {
+        let mut reply = windows_super_reply(false);
+        reply["outputs"][0]["capture"] = serde_json::json!(false);
+        assert_eq!(
+            decode_windows_super_screen(reply.to_string().as_bytes(), false, true).err().as_deref(),
+            Some(WINDOWS_CAPTURE_UNIDENTIFIED)
+        );
     }
 
     #[test]
