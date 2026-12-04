@@ -53,6 +53,11 @@ internal static class Program
         MacHostInviteQrTests.Check();
         await MacHostLoginStartupTests.CheckAsync();
         await MacHostLocalProbeTests.CheckAsync(token);
+        Check(MacHostRuntime.DescribeExit(80).Contains("47989") &&
+              MacHostRuntime.DescribeExit(81).Contains("47984") &&
+              MacHostRuntime.DescribeExit(82).Contains("48011") &&
+              MacHostRuntime.DescribeExit(1).Contains("查看主机日志"),
+            "Mac Host explains each required port conflict and reports other failures generically");
         Check(MainWindow.IsPairingRejected(new HttpRequestException(HttpRequestError.SecureConnectionError)) &&
             MainWindow.IsPairingRejected(new HttpRequestException(null, null, HttpStatusCode.Forbidden)) &&
             !MainWindow.IsPairingRejected(new HttpRequestException(HttpRequestError.ConnectionError)),

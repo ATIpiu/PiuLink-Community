@@ -370,7 +370,7 @@ internal sealed class MacHostRuntime : IDisposable
                     pairedAddress = null;
                     accessApproval = null;
                     pinResult?.TrySetResult(false);
-                    lastError = $"主机进程已退出（退出码 {process.ExitCode}）。请查看主机日志。";
+                    lastError = DescribeExit(process.ExitCode);
                     started.TrySetException(new InvalidOperationException(lastError));
                     adminReply?.TrySetException(new InvalidOperationException(lastError));
                     fileSend?.Completion.TrySetException(new IOException(lastError));
@@ -403,6 +403,21 @@ internal sealed class MacHostRuntime : IDisposable
             }
         }
         finally { lifecycle.Release(); }
+    }
+
+    internal static string DescribeExit(int exitCode)
+    {
+        // These startup statuses come from the Rust Host's RequiredListener.
+        int? occupiedPort = exitCode switch
+        {
+            80 => Port,
+            81 => Port - 5,
+            82 => Port + 22,
+            _ => null,
+        };
+        return occupiedPort is { } port
+            ? $"TCP 端口 {port} 已被占用。请退出占用该端口的串流主机（例如 Sunshine），再启动 PiuLink。"
+            : $"主机进程已退出（退出码 {exitCode}）。请查看主机日志。";
     }
 
     internal async Task StopAsync(CancellationToken cancellationToken)

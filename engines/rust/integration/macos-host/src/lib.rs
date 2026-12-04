@@ -114,6 +114,19 @@ pub fn run_host() -> anyhow::Result<()> {
     server::run()
 }
 
+#[cfg(target_os = "macos")]
+pub fn host_exit_status(error: &anyhow::Error) -> u8 {
+    match (
+        error.downcast_ref::<server::RequiredListener>(),
+        error.downcast_ref::<io::Error>(),
+    ) {
+        (Some(listener), Some(source)) if source.kind() == io::ErrorKind::AddrInUse => {
+            listener.occupied_status()
+        }
+        _ => 1,
+    }
+}
+
 const MAX_ACCESS_UNIT_BYTES: u32 = 32 * 1024 * 1024;
 
 pub struct Capture {

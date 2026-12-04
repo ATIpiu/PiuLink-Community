@@ -78,6 +78,41 @@ const BULK_UNPAIR_MARKER: &str = "unpair-all.pending";
 const BULK_UNPAIR_PENDING: &str = "bulk_revocation_pending";
 static INPUT_ACCESS_PROMPT: AtomicBool = AtomicBool::new(false);
 
+#[derive(Debug)]
+pub(crate) enum RequiredListener {
+    GameStreamHttp,
+    GameStreamTls,
+    Companion,
+}
+
+impl RequiredListener {
+    // Keep these startup statuses in sync with MacHostRuntime.DescribeExit.
+    pub(crate) fn occupied_status(&self) -> u8 {
+        match self {
+            Self::GameStreamHttp => 80,
+            Self::GameStreamTls => 81,
+            Self::Companion => 82,
+        }
+    }
+
+    fn listen(self, bind: HostAddress, port: u16) -> Result<TcpListener> {
+        let address = bind.with_port(port);
+        network::listen(address, 128)
+            .with_context(|| format!("binding {address}"))
+            .context(self)
+    }
+}
+
+impl std::fmt::Display for RequiredListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::GameStreamHttp => "GameStream HTTP",
+            Self::GameStreamTls => "GameStream TLS",
+            Self::Companion => "Host Companion TLS",
+        })
+    }
+}
+
 struct Options {
     profile: PathBuf,
     capture: PathBuf,
@@ -258,6 +293,13 @@ pub(crate) fn run() -> Result<()> {
             "Headless capture requires the matching generated display helper"
         );
     }
+    let http = RequiredListener::GameStreamHttp.listen(options.bind, options.port)?;
+    let https = RequiredListener::GameStreamTls.listen(options.bind, options.port - 5)?;
+    let companion =
+        RequiredListener::Companion.listen(options.bind, options.port + COMPANION_OFFSET)?;
+    for listener in [&http, &https, &companion] {
+        listener.set_nonblocking(true)?;
+    }
     let identity = prepare_profile(&options.profile)?;
     let authority = Authority::open(
         &options.profile,
@@ -265,18 +307,6 @@ pub(crate) fn run() -> Result<()> {
     )?;
     recover_bulk_unpair(&options.profile, &identity, &authority)
         .context("Resume interrupted device revocation")?;
-    let http = network::listen(options.bind.with_port(options.port), 128)
-        .context("GameStream HTTP listener")?;
-    let https = network::listen(options.bind.with_port(options.port - 5), 128)
-        .context("GameStream TLS listener")?;
-    let companion = network::listen(
-        options.bind.with_port(options.port + COMPANION_OFFSET),
-        128,
-    )
-    .context("Host Companion TLS listener")?;
-    for listener in [&http, &https, &companion] {
-        listener.set_nonblocking(true)?;
-    }
     let codecs = probe_codecs(&options.capture);
     let clipboard = options
         .clipboard

@@ -324,9 +324,10 @@ public sealed partial class MainWindow
                 .Where(display => virtualDisplays.Contains(display.Id)).Select(display => display.Id).ToHashSet());
             state.Text = actionMessage ?? host.LastError ?? (running
                 ? "主机正在运行。退出 PiuLink 会停止主机。"
-                : host.IsAvailable ? "主机已停止。"
+                : host.IsAvailable ? null
                 : OperatingSystem.IsMacOSVersionAtLeast(13) ? "此安装包缺少内置的 Rust 主机。"
                 : "本机被控需要 macOS 13 或更新版本。");
+            state.IsVisible = !string.IsNullOrEmpty(state.Text);
         }
 
         void RefreshAddresses()
@@ -903,7 +904,7 @@ public sealed partial class MainWindow
         var hero = HostOverview(new StackPanel
         {
             Spacing = 10,
-            Children = { heroStatus, heroHeading, Flow(launch, stop, configureAccess), addressInfo },
+            Children = { heroStatus, heroHeading, Flow(launch, stop, configureAccess), state, addressInfo },
         }, inviteQrCard, inviteCard, inviteOptions);
         var openNetwork = new Button { Content = "查看网络" };
         void OpenDevices()
@@ -940,8 +941,8 @@ public sealed partial class MainWindow
         {
             liveSession, hostFeedbackCard, pendingPairing, hero,
             controlHeading, loginTile, guardianTile,
-            HostGroupHeader("服务与设备"),
-            HostCard("串流引擎与准入", state, Flow(deviceCount)),
+            HostGroupHeader("设备与网络"),
+            HostCard("设备授权", Flow(deviceCount)),
             HostCard("网络", HostHint("在同一网络下连接，或从客户端唤醒已配置的主机。"), Flow(openNetwork)),
         };
         var screens = new Control[]
