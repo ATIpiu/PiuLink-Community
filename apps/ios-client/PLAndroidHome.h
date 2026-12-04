@@ -57,12 +57,6 @@ static inline UIButton *PLHomeButton(NSString *title, NSString *symbol, BOOL pri
 @interface PLHomeCoverImageView : UIImageView
 @end
 
-@implementation PLHomeCoverImageView
-- (CGSize)intrinsicContentSize {
-    return CGSizeMake(UIViewNoIntrinsicMetric, UIViewNoIntrinsicMetric);
-}
-@end
-
 @interface PLHomeCard : UIStackView
 @property (nonatomic) BOOL available;
 @property (nonatomic) BOOL emphasized;
@@ -75,6 +69,12 @@ static inline UIButton *PLHomeButton(NSString *title, NSString *symbol, BOOL pri
 @end
 
 #if defined(PL_ANDROID_HOME_IMPLEMENTATION)
+@implementation PLHomeCoverImageView
+- (CGSize)intrinsicContentSize {
+    return CGSizeMake(UIViewNoIntrinsicMetric, UIViewNoIntrinsicMetric);
+}
+@end
+
 @implementation PLHomeCard
 - (void)configureSurface {
     self.layer.cornerRadius = 24;
