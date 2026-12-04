@@ -21,7 +21,7 @@ internal static class MacPageMotion
                 new KeyFrame { Cue = new Cue(1), Setters = { new Setter(Avalonia.Visual.OpacityProperty, 1.0) } }
             }
         };
-        try { await entrance.RunAsync(page, null, cancellationToken); }
+        try { await ((IAnimation)entrance).RunAsync(page, null, cancellationToken); }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
     }
 
