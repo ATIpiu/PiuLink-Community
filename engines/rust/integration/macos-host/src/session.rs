@@ -45,6 +45,7 @@ const DESKTOP_MODE_TIMEOUT: Duration = Duration::from_millis(1800);
 const VIDEO_FEC_PERCENTAGE: u32 = 20;
 const MIN_VIDEO_KBPS: i64 = 100;
 const MAX_VIDEO_KBPS: i64 = 70_000;
+const RETAINED_SESSION_GRACE: Duration = Duration::from_secs(12);
 pub(crate) const HEADLESS_DISPLAY: u32 = 314159265;
 
 pub(crate) struct Sessions {
@@ -62,6 +63,8 @@ pub(crate) struct Sessions {
 struct Registry {
     active: Option<Active>,
     last_launch: Option<RetainedLaunch>,
+    guardian_enabled: bool,
+    guardian_observation: Option<(Uuid, Instant)>,
     used_keys: HashSet<[u8; 32]>,
     stopping: bool,
 }
@@ -352,6 +355,44 @@ impl Sessions {
     pub(crate) fn with_virtual_displays(mut self, manager: Arc<Mutex<VirtualDisplays>>) -> Self {
         self.virtual_displays = Some(manager);
         self
+    }
+
+    pub(crate) fn set_guardian(&self, enabled: bool) {
+        let mut registry = self.registry.lock().unwrap();
+        if registry.guardian_enabled != enabled {
+            registry.guardian_enabled = enabled;
+            registry.guardian_observation = None;
+        }
+    }
+
+    pub(crate) fn guardian_enabled(&self) -> bool {
+        self.registry.lock().unwrap().guardian_enabled
+    }
+
+    pub(crate) fn poll_guardian(&self, now: Instant) -> Option<Uuid> {
+        let mut registry = self.registry.try_lock().ok()?;
+        if !registry.guardian_enabled {
+            return None;
+        }
+        registry.reap();
+        let Some(id) = registry.retained_session_id() else {
+            registry.guardian_observation = None;
+            return None;
+        };
+        if !registry
+            .guardian_observation
+            .is_some_and(|(observed, _)| observed == id)
+        {
+            registry.guardian_observation = Some((id, now));
+            return None;
+        }
+        let (_, observed_at) = registry.guardian_observation?;
+        if now.saturating_duration_since(observed_at) < RETAINED_SESSION_GRACE {
+            return None;
+        }
+        registry.last_launch = None;
+        registry.guardian_observation = None;
+        Some(id)
     }
 
     fn display_available(&self, id: u32) -> bool {
@@ -2036,6 +2077,53 @@ pub(crate) mod tests {
         let unencrypted = av1_offer.replace("encryptionEnabled:7", "encryptionEnabled:1");
         assert_ne!(unencrypted, av1_offer);
         assert_eq!(mode.negotiate(&unencrypted, av1_support).err(), Some(403));
+    }
+
+    #[test]
+    fn session_guardian_preserves_the_grace_period_for_each_retained_session() {
+        let sessions = Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None);
+        let owner = b"device certificate";
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let start = Instant::now();
+        sessions.registry.lock().unwrap().last_launch = Some(test_launch(first, owner));
+        assert_eq!(sessions.poll_guardian(start), None);
+        sessions.set_guardian(true);
+        assert_eq!(sessions.poll_guardian(start), None);
+        assert_eq!(
+            sessions.poll_guardian(start + Duration::from_secs(11)),
+            None
+        );
+        assert_eq!(sessions.resume_application(owner), Some(DESKTOP));
+
+        let (active, drained) = test_active(second, owner);
+        let stop = active.stop.clone();
+        {
+            let mut registry = sessions.registry.lock().unwrap();
+            registry.active = Some(active);
+            registry.last_launch = Some(test_launch(second, owner));
+        }
+        let later = start + RETAINED_SESSION_GRACE;
+        assert_eq!(sessions.poll_guardian(later), None);
+        assert!(!stop.load(Ordering::Acquire));
+        stop.store(true, Ordering::Release);
+        assert_eq!(drained.recv_timeout(Duration::from_secs(1)), Ok(()));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while sessions.overview().0.is_some() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(sessions.poll_guardian(later), None);
+        sessions.set_guardian(false);
+        assert_eq!(sessions.poll_guardian(later + RETAINED_SESSION_GRACE), None);
+        assert_eq!(sessions.overview().1, Some(second));
+        sessions.set_guardian(true);
+        assert_eq!(sessions.poll_guardian(later), None);
+        assert_eq!(
+            sessions.poll_guardian(later + RETAINED_SESSION_GRACE),
+            Some(second)
+        );
+        assert_eq!(sessions.resume_application(owner), None);
     }
 
     #[test]

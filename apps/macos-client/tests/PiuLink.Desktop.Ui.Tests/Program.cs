@@ -206,6 +206,9 @@ internal static class Program
                 Check(!ClientFooter().IsVisible && Control<Button>("启动主机").IsEffectivelyVisible &&
                       Control<Button>("连接密码与授权").IsEffectivelyVisible,
                     "Mac Host opens to its connection hero with access settings");
+                var guardian = Control<CheckBox>("自动清理残留会话");
+                Check(guardian.IsEffectivelyVisible && !guardian.IsEffectivelyEnabled && guardian.IsChecked == true,
+                    "Mac Host shows the guardian default and waits for an actual Host status before editing");
                 Check(Grid.GetColumn(HostQr()) == 1 && Control<Button>("返回连接").IsEffectivelyVisible,
                     "the wide Host places the invitation alongside the controls and the return action in the sidebar");
                 SaveWorkspaceImage("desktop-host-connection-wide");

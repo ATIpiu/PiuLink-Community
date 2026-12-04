@@ -10,7 +10,7 @@ use crate::{
     displays::{self, Inventory, SessionAction},
     enrollment::{Enrollment, Query},
     enrollment_transport::{self, AUTHENTICATE, DISCOVER, TLS_HANDSHAKE},
-    identity::Identity,
+    identity::{self, Identity},
     input::Input,
     listener::HostAddress,
     microphone, network, paired_clients,
@@ -51,7 +51,8 @@ mod transfer_peers;
 use transfer_peers::{PairRequest, TransferPeers};
 
 const HELP: &str =
-    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false] [--file-inbox DIR] [--microphone-device UID] [--microphone-default-input true|false] [--virtual-displays true|false] [--headless-capture]";
+    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false] [--session-guardian-default true|false] [--file-inbox DIR] [--microphone-device UID] [--microphone-default-input true|false] [--virtual-displays true|false] [--headless-capture]";
+const GUARDIAN_POLL: Duration = Duration::from_millis(250);
 const DESKTOP_ART: &[u8] = include_bytes!("../../../host/assets/desktop.png");
 const MAX_CLIENTS: usize = 48;
 const MAX_ACCESS_CLIENTS: usize = 8;
@@ -85,6 +86,7 @@ struct Options {
     name: String,
     display: Option<u32>,
     clipboard: bool,
+    session_guardian_default: bool,
     file_inbox: Option<PathBuf>,
     microphone_device: Option<String>,
     microphone_default_input: bool,
@@ -102,6 +104,7 @@ impl Options {
         let mut name = String::from("PiuLink Mac");
         let mut display = None;
         let mut clipboard = false;
+        let mut session_guardian_default = false;
         let mut file_inbox = None;
         let mut microphone_device = None;
         let mut microphone_default_input = false;
@@ -135,6 +138,10 @@ impl Options {
                 }
                 "--clipboard" => {
                     clipboard = value.parse().context("Clipboard must be true or false")?
+                }
+                "--session-guardian-default" => {
+                    session_guardian_default =
+                        value.parse().context("Session guardian must be true or false")?
                 }
                 "--display-id" => {
                     let id = value.parse::<u32>().context("Invalid display ID")?;
@@ -193,6 +200,7 @@ impl Options {
             name,
             display,
             clipboard,
+            session_guardian_default,
             file_inbox,
             microphone_device,
             microphone_default_input,
@@ -312,6 +320,12 @@ pub(crate) fn run() -> Result<()> {
         &options.capture,
         options.virtual_displays,
     )));
+    let guardian_path = options.profile.join("session-guardian.json");
+    let guardian_enabled = match fs::read(&guardian_path) {
+        Ok(value) => serde_json::from_slice(&value).unwrap_or(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => options.session_guardian_default,
+        Err(_) => false,
+    };
     let host = Arc::new(Host {
         enrollment_tls: enrollment_transport::tls(&identity)?,
         identity,
@@ -325,6 +339,7 @@ pub(crate) fn run() -> Result<()> {
             Sessions::new(options.capture, options.port, codecs, options.display)
         })
         .with_virtual_displays(virtual_displays.clone()),
+        guardian_path,
         clipboard,
         microphone,
         virtual_displays,
@@ -338,6 +353,7 @@ pub(crate) fn run() -> Result<()> {
         revocation_pending: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
     });
+    host.sessions.set_guardian(guardian_enabled);
     let receiver = host
         .files
         .as_ref()
@@ -370,6 +386,7 @@ pub(crate) fn run() -> Result<()> {
     println!("Host ready: {}", options.bind.with_port(options.port));
     let command_host = host.clone();
     thread::spawn(move || command_host.commands(diagnostics));
+    let mut next_guardian_poll = Instant::now();
     while !host.stopped.load(Ordering::Acquire) {
         for (listener, protocol) in [
             (&http, Protocol::Http),
@@ -384,6 +401,13 @@ pub(crate) fn run() -> Result<()> {
         }
         host.accept_tunnel()?;
         host.reap_file_tunnels();
+        let now = Instant::now();
+        if now >= next_guardian_poll {
+            if let Some(id) = host.sessions.poll_guardian(now) {
+                println!("Session guardian released {id}");
+            }
+            next_guardian_poll = now + GUARDIAN_POLL;
+        }
         thread::sleep(Duration::from_millis(10));
     }
     host.sessions.shutdown();
@@ -596,6 +620,7 @@ struct Host {
     authority: Authority,
     access: Mutex<AccessState>,
     sessions: Sessions,
+    guardian_path: PathBuf,
     clipboard: Option<PathBuf>,
     microphone: Option<RemoteMicrophone>,
     virtual_displays: Arc<Mutex<VirtualDisplays>>,
@@ -1063,7 +1088,7 @@ impl Host {
                         }
                     }
                 }
-                Some(command @ ("session" | "disconnect-session" | "release-session")) => {
+                Some(command @ ("session" | "disconnect-session" | "release-session" | "session-guardian")) => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         let reply = self.session_command(command, parts);
                         println!("Session reply {request} {reply}");
@@ -1851,6 +1876,13 @@ impl Host {
         let _access = self.access.lock().unwrap();
         let result = match (command, arguments.next(), arguments.next()) {
             ("session", None, None) => Ok(()),
+            ("session-guardian", Some(value), None) => value.parse::<bool>()
+                .context("Invalid session guardian setting")
+                .and_then(|enabled| {
+                    identity::save(&self.guardian_path, &json!(enabled))?;
+                    self.sessions.set_guardian(enabled);
+                    Ok(())
+                }),
             ("disconnect-session", Some(id), None) if valid_command_id(id) => Uuid::parse_str(id)
                 .context("Invalid session ID")
                 .and_then(|id| {
@@ -1867,9 +1899,10 @@ impl Host {
         };
         let (session, retained) = self.sessions.overview();
         let retained = retained.map(|id| id.to_string());
+        let guardian_enabled = self.sessions.guardian_enabled();
         match result {
-            Ok(()) => json!({"ok": true, "session": session, "retainedSessionId": retained}),
-            Err(error) => json!({"ok": false, "error": error.to_string(), "session": session, "retainedSessionId": retained}),
+            Ok(()) => json!({"ok": true, "session": session, "retainedSessionId": retained, "guardianEnabled": guardian_enabled}),
+            Err(error) => json!({"ok": false, "error": error.to_string(), "session": session, "retainedSessionId": retained, "guardianEnabled": guardian_enabled}),
         }
     }
 
@@ -4199,6 +4232,7 @@ mod tests {
             enrollment: Enrollment::default(),
             access: Mutex::new(AccessState::default()),
             sessions: Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None),
+            guardian_path: profile.join("session-guardian.json"),
             clipboard: None,
             microphone: None,
             virtual_displays: Arc::new(Mutex::new(VirtualDisplays::new(Path::new(""), false))),

@@ -170,6 +170,8 @@ def main():
                         help="disable, re-enable, and revoke the temporary paired client")
     parser.add_argument("--verify-session-management", action="store_true",
                         help="check active-session details and disconnect the temporary stream")
+    parser.add_argument("--verify-session-guardian", action="store_true",
+                        help="observe the automatic cleanup of a disconnected loopback stream")
     parser.add_argument("--verify-protected-access", action="store_true",
                         help="use temporary protected approvals and reject a replayed streaming lease")
     parser.add_argument("--verify-physical-display-mode", action="store_true",
@@ -202,6 +204,8 @@ def main():
     verify_headless_audio = args.verify_audio or args.shared_rust_client or audio_channels > 2
     if args.verify_protected_access and not args.headless:
         parser.error("Protected-access verification requires --headless and a temporary profile.")
+    if args.verify_session_guardian and (not args.headless or not args.verify_protected_access):
+        parser.error("Session guardian verification requires --headless and --verify-protected-access.")
     if args.verify_physical_display_mode and not args.verify_protected_access:
         parser.error("Physical mode verification requires --headless and --verify-protected-access.")
     if args.verify_virtual_displays and not args.verify_protected_access:
@@ -414,12 +418,44 @@ def main():
                 playback.expect(r"Received first audio packet", 12)
                 print("Loopback Client received system audio packets", flush=True)
 
-            if args.verify_session_management or protected_access is not None:
-                def session_reply(command, target=""):
-                    request = str(uuid.uuid4())
-                    server.send(f"{command} {request} {target}".rstrip())
-                    return json.loads(server.expect(rf"^Session reply {request} (.+)$", 12)[1])
+            def session_reply(command, target=""):
+                request = str(uuid.uuid4())
+                server.send(f"{command} {request} {target}".rstrip())
+                return json.loads(server.expect(rf"^Session reply {request} (.+)$", 12)[1])
 
+            if args.verify_session_guardian:
+                reply = session_reply("session-guardian", "true")
+                preference = home / "host/session-guardian.json"
+                if not reply.get("ok") or reply.get("guardianEnabled") is not True or json.loads(preference.read_text()) is not True:
+                    raise RuntimeError(f"Host did not enable the session guardian: {reply}")
+                active = reply.get("session")
+                if not active or active["phase"] != "streaming":
+                    raise RuntimeError("Enabling the guardian affected the active session")
+                playback.close()
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    overview = session_reply("session")
+                    if overview.get("retainedSessionId") == active["id"]:
+                        break
+                    time.sleep(0.2)
+                else:
+                    raise RuntimeError(f"Disconnected session was never retained: {overview}")
+                observed_at = time.monotonic()
+                server.expect(rf"^Session guardian released {active['id']}$", 14)
+                elapsed = time.monotonic() - observed_at
+                if elapsed < 11.5 or session_reply("session").get("retainedSessionId") is not None:
+                    raise RuntimeError(f"Guardian did not clear the matching retained session after its grace period: {elapsed:.2f}s")
+                print(f"Session guardian cleared the same retained session after {elapsed:.2f}s", flush=True)
+                disabled = session_reply("session-guardian", "false")
+                if not disabled.get("ok") or json.loads(preference.read_text()) is not False:
+                    raise RuntimeError(f"Host could not disable and save the session guardian: {disabled}")
+                playback, lease = start_desktop()
+                new_session = session_reply("session")
+                if new_session.get("guardianEnabled") is not False or new_session["session"]["id"] == active["id"]:
+                    raise RuntimeError(f"Host did not create a new independent session: {new_session}")
+                print("Disabling the guardian and reconnecting after cleanup passed", flush=True)
+
+            if args.verify_session_management or protected_access is not None:
                 overview = session_reply("session")
                 active = overview.get("session")
                 if not overview.get("ok") or active is None or active["phase"] != "streaming":

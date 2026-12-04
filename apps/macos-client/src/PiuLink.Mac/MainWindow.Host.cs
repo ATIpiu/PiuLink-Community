@@ -94,6 +94,8 @@ public sealed partial class MainWindow
         var sessionHint = HostHint(string.Empty);
         var disconnectSession = new Button { Content = "断开串流", MinHeight = 40 };
         var releaseSession = new Button { Content = "清除可恢复会话", MinHeight = 40 };
+        var sessionGuardian = new CheckBox { Content = "自动清理残留会话", IsChecked = true };
+        bool? guardianEnabled = null;
         var liveSession = new Border
         {
             Classes = { "host-session" },
@@ -188,6 +190,8 @@ public sealed partial class MainWindow
             captureDisplay.IsEnabled = selectDisplay;
             refreshDisplays.IsEnabled = !changing && !refreshingDisplays && host.CanListDisplays;
             shareClipboard.IsEnabled = !running && !changing && !preparingLoginStart && host.IsAvailable && host.CanShareClipboard;
+            if (!running) guardianEnabled = null;
+            sessionGuardian.IsEnabled = running && !changing && !readingSession && guardianEnabled.HasValue;
             launch.IsEnabled = !changing && !running && !refreshingDisplays && !preparingLoginStart && host.IsAvailable && microphone.CanStart &&
                 selectedDisplay is { Available: true };
             stop.IsEnabled = !changing && running;
@@ -434,6 +438,8 @@ public sealed partial class MainWindow
                 bool enteredStream = reply.Session is { Phase: "streaming", DisplayId: not null } next &&
                     (activeSession is not { Phase: "streaming", DisplayId: not null } current || current.Id != next.Id);
                 ApplySession(reply.Session, reply.RetainedSessionId);
+                guardianEnabled = reply.GuardianEnabled;
+                sessionGuardian.IsChecked = guardianEnabled ?? true;
                 haveSessionState = true;
                 if (reply.Ok)
                     sessionMessage = !target.HasValue ? null : releaseRetained ? "已清除可恢复会话。" : "已断开这次串流。";
@@ -474,6 +480,39 @@ public sealed partial class MainWindow
             if (previous?.Id != snapshot?.Id || previous?.DisplayId != snapshot?.DisplayId)
                 sessionDisplay.SelectedItem = availableDisplays.FirstOrDefault(choice => choice.Id == snapshot?.DisplayId);
         }
+
+        sessionGuardian.Click += async (_, _) =>
+        {
+            if (guardianEnabled is not { } previous || !sessionGuardian.IsEnabled) return;
+            bool requested = sessionGuardian.IsChecked == true;
+            readingSession = true;
+            RefreshHostState();
+            try
+            {
+                var reply = await host.SetSessionGuardianAsync(requested, lifetime.Token);
+                if (closed) return;
+                guardianEnabled = reply.GuardianEnabled;
+                ApplySession(reply.Session, reply.RetainedSessionId);
+                if (!reply.Ok || guardianEnabled != requested)
+                    SetHostFeedback("主机未能保存会话守护设置。");
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception)
+            {
+                if (!closed) SetHostFeedback("暂时无法确认会话守护设置。");
+                guardianEnabled = null;
+            }
+            finally
+            {
+                readingSession = false;
+                lastSessionUpdate = 0;
+                if (!closed)
+                {
+                    sessionGuardian.IsChecked = guardianEnabled ?? previous;
+                    RefreshHostState();
+                }
+            }
+        };
 
         async Task SwitchSessionDisplayAsync()
         {
@@ -861,11 +900,12 @@ public sealed partial class MainWindow
         var loginTile = HostCard("开机自动就绪", startAtLogin, loginHint, loginSettings);
         loginTile.IsVisible = loginStartup is not null;
         var controlHeading = HostGroupHeader("快捷控制中心");
-        controlHeading.IsVisible = loginTile.IsVisible;
+        var guardianTile = HostCard("会话守护", sessionGuardian,
+            HostHint("断开后保留 12 秒供客户端重连。超时后清除恢复记录。"));
         var overview = new Control[]
         {
             liveSession, hostFeedbackCard, pendingPairing, hero,
-            controlHeading, loginTile,
+            controlHeading, loginTile, guardianTile,
             HostGroupHeader("直连通道与服务状态"),
             HostCard("本机连接地址", addressPass, Flow(copyAddress), otherConnections),
             HostCard("串流引擎与准入", state, Flow(openDevices)),

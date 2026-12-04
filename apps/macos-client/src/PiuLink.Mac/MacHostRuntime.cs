@@ -16,7 +16,8 @@ internal sealed record MacHostDevice(Guid Id, string Name, bool Enabled)
 
 internal sealed record MacHostDisplay(uint Id, int Width, int Height, bool Main, double X, double Y);
 internal sealed record MacHostSession(Guid Id, string Address, int Width, int Height, int Fps, string Phase, uint? DisplayId = null);
-internal sealed record MacHostSessionReply(bool Ok, MacHostSession? Session, string? Error, Guid? RetainedSessionId = null);
+internal sealed record MacHostSessionReply(bool Ok, MacHostSession? Session, string? Error,
+    Guid? RetainedSessionId = null, bool? GuardianEnabled = null);
 internal sealed record MacHostMicrophoneDevice(string Id, string Name);
 internal sealed record MacHostMicrophoneStatus(bool Enabled, string? DeviceId, string? DeviceName, bool Active);
 internal sealed record MacHostVirtualDisplay(uint Id, int Width, int Height, int Fps);
@@ -324,7 +325,7 @@ internal sealed class MacHostRuntime : IDisposable
                 {
                     "--profile", profile, "--capture", CapturePath, "--bind", "::",
                     "--port", Port.ToString(System.Globalization.CultureInfo.InvariantCulture), "--name", Dns.GetHostName(),
-                    "--file-inbox", FileInbox
+                    "--file-inbox", FileInbox, "--session-guardian-default", "true"
                 }
             };
             if (shareClipboard)
@@ -500,6 +501,10 @@ internal sealed class MacHostRuntime : IDisposable
         return RequestSessionAsync(request => $"release-session {request:D} {sessionId:D}",
             TimeSpan.FromSeconds(3), cancellationToken);
     }
+
+    internal Task<MacHostSessionReply> SetSessionGuardianAsync(bool enabled, CancellationToken cancellationToken) =>
+        RequestSessionAsync(request => $"session-guardian {request:D} {(enabled ? "true" : "false")}",
+            TimeSpan.FromSeconds(3), cancellationToken);
 
     internal Task<MacHostSessionReply> SwitchSessionDisplayAsync(Guid sessionId, uint displayId, CancellationToken cancellationToken)
     {
