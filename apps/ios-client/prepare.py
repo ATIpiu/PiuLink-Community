@@ -75,6 +75,7 @@ def main():
         apply_patch("live-host-display", "--unidiff-zero")
         apply_patch("shared-rust-eligible", "--unidiff-zero")
         apply_patch("space-gray-bento", "--unidiff-zero")
+        apply_patch("bento-accessibility", "--unidiff-zero")
         for name in ("PLAndroidTheme.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m"):
