@@ -31,31 +31,29 @@ public sealed partial class MainWindow
         HorizontalAlignment = HorizontalAlignment.Center,
     };
 
-    private Border HostHero(Control leading, Control qr)
+    private static Control HostOverview(Control controls, Control qr, Control inviteActions, Control inviteOptions)
     {
-        var layout = new Grid
-        {
-            RowDefinitions = new RowDefinitions("Auto,Auto"),
-            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
-            Classes = { "client-hero-content" },
-            Children = { leading, qr },
-        };
-        qr.VerticalAlignment = VerticalAlignment.Center;
+        var inviteHeading = new TextBlock { Text = "邀请连接", Classes = { "client-section-title" } };
         qr.HorizontalAlignment = HorizontalAlignment.Left;
-        Grid.SetColumn(qr, 1);
-        qr.Margin = new Thickness(22, 0, 0, 0);
-        var hero = MacLunarHero(layout);
-        hero.SizeChanged += (_, args) =>
+        qr.VerticalAlignment = VerticalAlignment.Center;
+        var actions = new MacBentoPanel([], twoColumnWidth: 306)
         {
-            bool narrow = args.NewSize.Width < 520;
-            int column = narrow ? 0 : 1;
-            if (Grid.GetColumn(qr) == column) return;
-            Grid.SetColumn(qr, column);
-            Grid.SetRow(qr, narrow ? 1 : 0);
-            qr.HorizontalAlignment = narrow ? HorizontalAlignment.Center : HorizontalAlignment.Left;
-            qr.Margin = narrow ? new Thickness(0, 12, 0, 0) : new Thickness(22, 0, 0, 0);
+            Children = { qr, inviteActions },
         };
-        return hero;
+        var invite = new Border
+        {
+            Classes = { "card", "host-overview" },
+            Child = new StackPanel { Spacing = 10, Children = { inviteHeading, actions, inviteOptions } },
+        };
+        var host = new Border
+        {
+            Classes = { "card", "host-overview" },
+            Child = controls,
+        };
+        return new MacBentoPanel([], twoColumnWidth: 620, leftRatio: 0.54)
+        {
+            Children = { host, invite },
+        };
     }
 
     private static TextBlock HostGroupHeader(string text) => new()
@@ -181,7 +179,8 @@ public sealed partial class MainWindow
         };
         DockPanel.SetDock(heading, Dock.Top);
         var content = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        var scroll = new ScrollViewer { Content = content, Margin = new Thickness(26, 0, 24, 18) };
+        var scroll = new ScrollViewer { Content = content, Margin = new Thickness(26, 0, 24, 18),
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
         var viewport = new DockPanel { Children = { heading, scroll } };
         var workspace = new Grid
         {

@@ -93,7 +93,7 @@
     </Style>
     <Style Selector="Border.mac-sidebar">
       <Setter Property="Background" Value="#151619" />
-      <Setter Property="BorderBrush" Value="#34363C" />
+      <Setter Property="BorderBrush" Value="#282A30" />
       <Setter Property="Padding" Value="14,24" />
     </Style>
     <Style Selector="RadioButton.mac-route">
@@ -104,7 +104,7 @@
       <Setter Property="Background" Value="#2A2C32" />
     </Style>
     <Style Selector="RadioButton.mac-route:checked">
-      <Setter Property="Background" Value="#383B43" />
+      <Setter Property="Background" Value="#2D3037" />
       <Setter Property="Foreground" Value="#F4F4F6" />
     </Style>
     <Style Selector="RadioButton.route.client-route">
@@ -121,6 +121,9 @@
           </Border>
         </ControlTemplate>
       </Setter>
+    </Style>
+    <Style Selector="RadioButton.route.client-route:checked /template/ Path">
+      <Setter Property="Stroke" Value="#F4F4F6" />
     </Style>
     <Style Selector="TextBlock.client-label">
       <Setter Property="Foreground" Value="#92949C" />
@@ -185,17 +188,12 @@
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="CornerRadius" Value="9" />
     </Style>
-    <Style Selector="Border.client-local">
-      <Setter Property="Padding" Value="15,10" />
-      <Setter Property="Background" Value="#181A1E" />
-      <Setter Property="CornerRadius" Value="14" />
-    </Style>
     <Style Selector="TextBlock.client-section-title">
       <Setter Property="FontWeight" Value="SemiBold" />
-      <Setter Property="FontSize" Value="15" />
+      <Setter Property="FontSize" Value="18" />
     </Style>
     <Style Selector="Border.card.client-library">
-      <Setter Property="Padding" Value="18,16" />
+      <Setter Property="Padding" Value="18,14" />
       <Setter Property="Background" Value="#181A1E" />
       <Setter Property="BorderBrush" Value="#303239" />
     </Style>
@@ -271,38 +269,37 @@
       <Setter Property="Padding" Value="16,12" />
     </Style>
     <Style Selector="Border.client-target">
-      <Setter Property="Background" Value="#181A1F" />
-      <Setter Property="BorderBrush" Value="#363943" />
+      <Setter Property="Background" Value="#17191E" />
+      <Setter Property="BorderBrush" Value="#303239" />
       <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="CornerRadius" Value="22" />
-      <Setter Property="MinHeight" Value="218" />
+      <Setter Property="CornerRadius" Value="18" />
+      <Setter Property="MinHeight" Value="190" />
     </Style>
     <Style Selector="Border.client-hero-art">
-      <Setter Property="Opacity" Value="0.82" />
+      <Setter Property="Opacity" Value="0.7" />
     </Style>
     <Style Selector="Border.client-hero-scrim">
       <Setter Property="Background">
-        <LinearGradientBrush StartPoint="0%,50%" EndPoint="100%,50%">
-          <GradientStop Color="#181A1F" Offset="0" />
-          <GradientStop Color="#181A1F" Offset="0.27" />
-          <GradientStop Color="#CC181A1F" Offset="0.48" />
-          <GradientStop Color="#1C181A1F" Offset="0.83" />
-          <GradientStop Color="#00181A1F" Offset="1" />
+        <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
+          <GradientStop Color="#17191E" Offset="0" />
+          <GradientStop Color="#EB17191E" Offset="0.38" />
+          <GradientStop Color="#A817191E" Offset="0.68" />
+          <GradientStop Color="#2B17191E" Offset="1" />
         </LinearGradientBrush>
       </Setter>
     </Style>
-    <Style Selector="StackPanel.client-hero-content, Grid.client-hero-content">
-      <Setter Property="Margin" Value="24,20" />
+    <Style Selector="StackPanel.client-hero-content">
+      <Setter Property="Margin" Value="20,18" />
       <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
     <Style Selector="TextBlock.client-target-name">
-      <Setter Property="FontSize" Value="34" />
+      <Setter Property="FontSize" Value="28" />
       <Setter Property="FontWeight" Value="SemiBold" />
       <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
     <Style Selector="SelectableTextBlock.client-target-address">
       <Setter Property="Foreground" Value="#B4B6BE" />
-      <Setter Property="FontSize" Value="15" />
+      <Setter Property="FontSize" Value="13" />
       <Setter Property="TextWrapping" Value="Wrap" />
       <Setter Property="Margin" Value="0,0,0,6" />
     </Style>
@@ -316,11 +313,19 @@
       <Setter Property="Foreground" Value="#141517" />
     </Style>
     <Style Selector="Border.status.client-footer">
-      <Setter Property="Padding" Value="26,10" />
+      <Setter Property="Background" Value="#101113" />
+      <Setter Property="BorderBrush" Value="#27292E" />
+      <Setter Property="Padding" Value="26,9" />
     </Style>
     <Style Selector="TextBlock.client-status-text">
       <Setter Property="Foreground" Value="#B4B6BE" />
+      <Setter Property="FontSize" Value="12" />
       <Setter Property="TextWrapping" Value="Wrap" />
+    </Style>
+    <Style Selector="Border.card.host-overview">
+      <Setter Property="Background" Value="#191B20" />
+      <Setter Property="BorderBrush" Value="#32353D" />
+      <Setter Property="Padding" Value="22,18" />
     </Style>
   </Application.Styles>
 </Application>

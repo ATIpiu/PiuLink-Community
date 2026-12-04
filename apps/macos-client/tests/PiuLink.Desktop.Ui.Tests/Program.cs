@@ -85,6 +85,11 @@ internal static class Program
                 .IsChecked = true;
             Border ClientFooter() => ((Grid)window.Content!).Children.OfType<Border>().Single(border => border.Classes.Contains("status"));
             Border HostQr() => window.GetVisualDescendants().OfType<Border>().Single(border => border.Name == "HostInviteQrCard");
+            Point Position(Control element) => element.TranslatePoint(default, window) ??
+                throw new InvalidOperationException("Expected a control in the visible workspace.");
+            (Border Computer, Border Library) ClientCards() => (
+                window.GetVisualDescendants().OfType<Border>().Single(card => card.Classes.Contains("client-target")),
+                window.GetVisualDescendants().OfType<Border>().Single(card => card.Classes.Contains("client-library")));
             void SaveWorkspaceImage(string name)
             {
                 using var image = new RenderTargetBitmap(PixelSize.FromSize(window.ClientSize, 1), new Vector(96, 96));
@@ -168,6 +173,9 @@ internal static class Program
                 Check(window.GetVisualDescendants().OfType<TextBlock>().Any(text =>
                         text.Classes.Contains("client-status-text") && text.Text == Field<TextBlock>("status").Text),
                     "Mac landing displays the live connection status");
+                var (computer, library) = ClientCards();
+                Check(Position(library).X > Position(computer).X && Position(library).Y == Position(computer).Y,
+                    "the wide Client puts its app library beside the selected computer");
                 var remoteApps = Field<ComboBox>("apps");
                 remoteApps.ItemsSource = new[] { "Desktop", "Steam" };
                 remoteApps.SelectedItem = "Desktop";
@@ -209,7 +217,8 @@ internal static class Program
                 var guardian = Control<CheckBox>("自动清理残留会话");
                 Check(guardian.IsEffectivelyVisible && !guardian.IsEffectivelyEnabled && guardian.IsChecked == true,
                     "Mac Host shows the guardian default and waits for an actual Host status before editing");
-                Check(Grid.GetColumn(HostQr()) == 1 && Control<Button>("返回连接").IsEffectivelyVisible,
+                Check(Position(HostQr()).X > Position(Control<Button>("启动主机")).X &&
+                      Control<Button>("返回连接").IsEffectivelyVisible,
                     "the wide Host places the invitation alongside the controls and the return action in the sidebar");
                 SaveWorkspaceImage("desktop-host-connection-wide");
                 Check(!Control<Button>("扫码配对").IsEnabled && !Control<Button>("复制连接邀请").IsEnabled,
@@ -409,7 +418,7 @@ internal static class Program
                 {
                     Check(!viewport.IsVisible && Control<Button>("返回连接").IsEffectivelyVisible,
                         "the native Host workspace receives the full viewport and exposes the client switch");
-                    Check(Grid.GetRow(HostQr()) == 1 && Grid.GetColumn(HostQr()) == 0,
+                    Check(Position(HostQr()).Y > Position(Control<Button>("连接密码与授权")).Y,
                         "the narrow Host stacks the invitation below the controls");
                 }
                 else
@@ -419,6 +428,9 @@ internal static class Program
                 {
                     viewport.Offset = default;
                     await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                    var (computer, library) = ClientCards();
+                    Check(Position(library).Y > Position(computer).Y && Position(library).X == Position(computer).X,
+                        "the narrow Client stacks its app library below the selected computer");
                 }
                 SaveWorkspaceImage(imageName);
             }

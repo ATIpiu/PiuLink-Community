@@ -44,7 +44,7 @@ public sealed partial class MainWindow
             CreateHostAccessCard(host, SaveAccessAsync, settings => onAccessSaved(settings));
         bool changing = false;
         bool updatingDevices = false;
-        var (inviteCard, inviteQrCard, syncInvites, refreshInvites, stopInviteAsync, setInviteAccessRoute, showLocalQr) = CreateHostInviteCard(
+        var (inviteCard, inviteQrCard, inviteOptions, syncInvites, refreshInvites, stopInviteAsync, setInviteAccessRoute, showLocalQr) = CreateHostInviteCard(
             host, syncDeviceAccess, hasAccessPassword, () => !closed && !changing && !updatingDevices, inviteChanges);
         var (filesCard, syncFiles, refreshFiles) = CreateHostFilesCard(host);
         var (diagnosticsCard, syncDiagnostics) = CreateHostDiagnosticsCard(host);
@@ -57,7 +57,7 @@ public sealed partial class MainWindow
         Avalonia.Automation.AutomationProperties.SetLiveSetting(state, Avalonia.Automation.AutomationLiveSetting.Polite);
         var onlineDot = new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(4), VerticalAlignment = VerticalAlignment.Center };
         var onlineLabel = new TextBlock { FontSize = 12, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center };
-        var deviceCount = new Button { Classes = { "host-compact" }, Content = "已授权 0 台设备" };
+        var deviceCount = new Button { Classes = { "host-compact", "client-secondary" }, Content = "已授权 0 台设备" };
         var address = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
         var otherAddresses = new SelectableTextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         var otherConnections = new Expander
@@ -65,10 +65,10 @@ public sealed partial class MainWindow
             Header = "其他连接地址", Content = otherAddresses, IsVisible = false,
             Classes = { "host-disclosure" },
         };
-        var copyAddress = new Button { Content = "复制连接地址" };
+        var copyAddress = new Button { Content = "复制连接地址", Classes = { "host-compact", "client-secondary" } };
         var launch = new Button { Content = "启动主机", Classes = { "connect", "host-compact" } };
         var stop = new Button { Content = "停止主机", Classes = { "host-compact" } };
-        var configureAccess = new Button { Content = "连接密码与授权", Classes = { "host-compact" } };
+        var configureAccess = new Button { Content = "连接密码与授权", Classes = { "host-compact", "client-secondary" } };
         var startAtLogin = new CheckBox { Content = "登录后自动启动主机", IsVisible = loginStartup is not null };
         var loginSettings = new Button { Content = "打开登录项设置", IsVisible = false };
         var loginHint = HostHint(string.Empty);
@@ -879,11 +879,6 @@ public sealed partial class MainWindow
             Text = Environment.MachineName, FontSize = 30, FontWeight = FontWeight.SemiBold,
             TextWrapping = TextWrapping.Wrap,
         };
-        var hero = HostHero(new StackPanel
-        {
-            Spacing = 5,
-            Children = { Flow(heroStatus, deviceCount), heroHeading, Flow(launch, stop, configureAccess), inviteCard },
-        }, inviteQrCard);
         var addressPass = new Border
         {
             Background = HostBrush("#16181C"), BorderBrush = HostBrush("#18FFFFFF"), BorderThickness = new Thickness(1),
@@ -896,6 +891,19 @@ public sealed partial class MainWindow
             await clipboard.SetTextAsync(current);
             SetHostFeedback("已复制连接地址。");
         };
+        var addressRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8,
+            Children = { addressPass, copyAddress } };
+        Grid.SetColumn(copyAddress, 1);
+        var addressInfo = new StackPanel
+        {
+            Spacing = 8,
+            Children = { HostGroupHeader("本机连接地址"), addressRow, otherConnections },
+        };
+        var hero = HostOverview(new StackPanel
+        {
+            Spacing = 12,
+            Children = { heroHeading, Flow(heroStatus, deviceCount), Flow(launch, stop, configureAccess), addressInfo },
+        }, inviteQrCard, inviteCard, inviteOptions);
         var openDevices = new Button { Content = "管理设备" };
         var openNetwork = new Button { Content = "查看网络" };
         void OpenDevices()
@@ -934,7 +942,6 @@ public sealed partial class MainWindow
             liveSession, hostFeedbackCard, pendingPairing, hero,
             controlHeading, loginTile, guardianTile,
             HostGroupHeader("直连通道与服务状态"),
-            HostCard("本机连接地址", addressPass, Flow(copyAddress), otherConnections),
             HostCard("串流引擎与准入", state, Flow(openDevices)),
             HostCard("网络", HostHint("在同一网络下连接，或从客户端唤醒已配置的主机。"), Flow(openNetwork)),
         };
@@ -963,7 +970,7 @@ public sealed partial class MainWindow
         };
         var tabs = new (string Title, string Subtitle, string Icon, Control[] Controls)[]
         {
-            ("连接", "扫码或复制邀请直连此电脑，实时管理远控状态。", "M3,3 H17 V13 H3 Z M10,13 V17 M6,17 H14", overview),
+            ("连接", "管理这台 Mac 的远程访问。", "M3,3 H17 V13 H3 Z M10,13 V17 M6,17 H14", overview),
             ("屏幕", "查看多显示器采集拓扑，管理物理显示器和虚拟屏幕。", "M2,3 H14 V13 H2 Z M6,17 H18 V8 H14", screens),
             ("设备", "管理已配对授信设备、串流应用与远端麦克风。", "M3,4 H15 V13 H3 Z M11,16 H17 V8 H15", devices),
             ("网络", "查看本机连接地址，管理文件传输和远程唤醒。", "M3,8 Q10,1 17,8 M6,11 Q10,7 14,11 M9,14 Q10,13 11,14 M10,16 V17", network),
@@ -998,7 +1005,7 @@ public sealed partial class MainWindow
                     }
                     return;
                 }
-                pageTitle.Text = title;
+                pageTitle.Text = ReferenceEquals(children, overview) ? HostRoute : title;
                 pageSubtitle.Text = subtitle;
                 viewport.Content = section;
                 scroll.Offset = default;

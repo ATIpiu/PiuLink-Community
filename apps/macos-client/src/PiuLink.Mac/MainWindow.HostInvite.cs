@@ -26,7 +26,7 @@ public sealed partial class MainWindow
         current is not null && addresses.Contains(current, StringComparer.Ordinal) ? current :
         preferred.FirstOrDefault(candidate => addresses.Contains(candidate, StringComparer.Ordinal)) ?? addresses.FirstOrDefault();
 
-    private (Control View, Control QrCard, Action<bool> Sync, Func<Task> Refresh, Func<Task> StopExternalAsync,
+    private (Control View, Control QrCard, Control Options, Action<bool> Sync, Func<Task> Refresh, Func<Task> StopExternalAsync,
         Action<Action<bool>> SetAccessRoute, Func<bool, Task> ShowLocalQr) CreateHostInviteCard(
         MacHostRuntime host, Func<bool> accessEnabled, Func<bool> hasAccessPassword, Func<bool> canShowQr,
         SemaphoreSlim inviteChanges)
@@ -40,10 +40,10 @@ public sealed partial class MainWindow
         var create = new Button { Content = "创建直连邀请" };
         var copy = new Button { Content = "复制邀请链接" };
         var revoke = new Button { Content = "撤销邀请" };
-        var copyQuick = new Button { Content = "复制连接邀请", Classes = { "host-compact" } };
+        var copyQuick = new Button { Content = "复制连接邀请", Classes = { "host-compact", "client-secondary" } };
         var scanQuick = new Button { Content = "扫码配对", Classes = { "connect", "host-compact" } };
         var closeQuick = new Button { Content = "关闭邀请", Classes = { "host-compact" }, IsVisible = false };
-        var qrTitle = new TextBlock { Text = "二维码配对卡", FontWeight = FontWeight.SemiBold, TextAlignment = TextAlignment.Center };
+        var qrTitle = new TextBlock { Text = "连接二维码", FontWeight = FontWeight.SemiBold, TextAlignment = TextAlignment.Center };
         var qrHint = new TextBlock { Classes = { "hint" }, FontSize = 11, TextAlignment = TextAlignment.Center };
         var qrPlaceholder = new Button
         {
@@ -183,6 +183,7 @@ public sealed partial class MainWindow
                         : $"邀请地址 {invitation.Addresses[0]}")} · {DateTimeOffset.FromUnixTimeSeconds(invitation.ExpiresAtUnixSeconds).ToLocalTime():HH:mm:ss} 到期"
                     : snapshot.Addresses.Length == 0 ? "未找到可用于邀请的局域网或虚拟组网 IPv4 地址。"
                     : "当前没有有效的邀请。";
+            status.IsVisible = running;
             external.Content = authorized && !canRegister ? "外部 P2P 邀请（需设置连接密码）" : "外部 P2P 邀请";
             feedback.IsVisible = !string.IsNullOrEmpty(feedback.Text);
         }
@@ -388,8 +389,9 @@ public sealed partial class MainWindow
             HostHint("直连邀请使用局域网或虚拟组网。外部 P2P 使用邀请服务。邀请有效期为两分钟。"),
             addressField, external, Flow(create, copy, revoke, refresh),
         } };
-        var view = new StackPanel { Spacing = 5, Children = { status, Flow(scanQuick, copyQuick, closeQuick), feedback, details } };
+        var view = new StackPanel { Spacing = 5, VerticalAlignment = VerticalAlignment.Center,
+            Children = { Flow(scanQuick, copyQuick, closeQuick), status, feedback } };
         Sync();
-        return (view, qrCard, UpdateControls, Refresh, StopRegistrationAsync, action => showAccess = action, QuickInviteAsync);
+        return (view, qrCard, details, UpdateControls, Refresh, StopRegistrationAsync, action => showAccess = action, QuickInviteAsync);
     }
 }

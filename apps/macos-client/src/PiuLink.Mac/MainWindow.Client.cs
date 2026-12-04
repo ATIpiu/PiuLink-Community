@@ -124,7 +124,7 @@ public sealed partial class MainWindow
                 }
                 if (page.IsLoaded) _ = MacPageMotion.EnterAsync(page, lifetime.Token);
             };
-            (label is HostRoute or "应用设置" ? tools : nav).Children.Add(route);
+            (label == "应用设置" ? tools : nav).Children.Add(route);
             if (ReferenceEquals(page, pages[0].Page)) route.IsChecked = true;
         }
 
@@ -157,22 +157,10 @@ public sealed partial class MainWindow
         var transferTray = new Border { Classes = { "client-file-actions" }, Child = transfers };
         liveStreamModeButton.Click += async (_, _) => await OpenActiveStreamModeAsync();
 
-        var localAction = ClientButton("打开被控管理", () => { if (macHostRoute is { } route) route.IsChecked = true; });
-        localAction.Classes.Add("client-secondary");
-        var localContent = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 12 };
-        localContent.Children.Add(ClientTileIcon("M2,3 H16 V13 H2 Z M5,16 H13 M9,13 V16", 36));
-        var localTitle = new TextBlock { Text = "本机被控", Classes = { "client-section-title" },
-            VerticalAlignment = VerticalAlignment.Center };
-        Grid.SetColumn(localTitle, 1);
-        localContent.Children.Add(localTitle);
-        Grid.SetColumn(localAction, 2);
-        localContent.Children.Add(localAction);
-        var local = new Border { Classes = { "card", "client-local" }, Child = localContent };
-
         var heroContent = new StackPanel
         {
             Classes = { "client-hero-content" },
-            Spacing = 8,
+            Spacing = 9,
             Children =
             {
                 ClientTileIcon("M2,3 H16 V13 H2 Z M5,16 H13 M9,13 V16", 40),
@@ -211,14 +199,20 @@ public sealed partial class MainWindow
         var appHint = new TextBlock { Classes = { "hint", "client-library-empty" } };
         refreshApps.Classes.Add("client-secondary");
         var filters = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, Children = { all, recent } };
-        var libraryToolbar = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 10 };
+        var libraryToolbar = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 10 };
         libraryToolbar.Children.Add(filters);
         Grid.SetColumn(search, 1);
         libraryToolbar.Children.Add(search);
-        Grid.SetColumn(refreshApps, 2);
-        libraryToolbar.Children.Add(refreshApps);
-        var appStage = ClientCard("应用库", libraryToolbar, appList, appHint, transferTray);
-        appStage.Classes.Add("client-library");
+        var libraryHeading = new DockPanel { LastChildFill = true };
+        DockPanel.SetDock(refreshApps, Dock.Right);
+        libraryHeading.Children.Add(refreshApps);
+        libraryHeading.Children.Add(new TextBlock { Text = "应用库", Classes = { "client-section-title" },
+            VerticalAlignment = VerticalAlignment.Center });
+        var appStage = new Border
+        {
+            Classes = { "card", "client-library" },
+            Child = new StackPanel { Spacing = 12, Children = { libraryHeading, libraryToolbar, appList, appHint, transferTray } }
+        };
 
         bool updatingList = false;
 
@@ -279,10 +273,9 @@ public sealed partial class MainWindow
         };
         RefreshTarget();
 
-        return new StackPanel
+        return new MacBentoPanel([], twoColumnWidth: 684, leftRatio: 0.41)
         {
-            Spacing = 14,
-            Children = { target, appStage, local }
+            Children = { target, appStage }
         };
     }
 
@@ -299,14 +292,11 @@ public sealed partial class MainWindow
             Classes = { "client-hero-art" },
             Background = new ImageBrush(macLunarArtwork) { Stretch = Stretch.UniformToFill, AlignmentX = AlignmentX.Right }
         };
-        var backdrop = new Grid { ColumnDefinitions = new ColumnDefinitions("*,3*") };
-        Grid.SetColumn(image, 1);
-        backdrop.Children.Add(image);
         return new Border
         {
             Classes = { "client-target" },
             ClipToBounds = true,
-            Child = new Panel { Children = { backdrop, new Border { Classes = { "client-hero-scrim" } }, content } }
+            Child = new Panel { Children = { image, new Border { Classes = { "client-hero-scrim" } }, content } }
         };
     }
 
