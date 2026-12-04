@@ -7,7 +7,7 @@
     <ui:WixUI Id="WixUI_Minimal" />
     <UIRef Id="WixUI_ErrorProgressText" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
-    <MediaTemplate EmbedCab="yes" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <Icon Id="PiuLinkIcon" SourceFile="$(var.PublishDir)\PiuLink.ico" />
     <Property Id="INSTALLFOLDER" Secure="yes">
       <RegistrySearch Id="PreviousClientInstallFolder" Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Client"

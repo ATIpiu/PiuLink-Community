@@ -29,7 +29,7 @@
     <?endif?>
     <!-- Keep the Host and ShareTarget runtimes in the same cabinet so WiX can
          reuse identical file data while MSI tracks both installed paths. -->
-    <MediaTemplate EmbedCab="yes" MaximumUncompressedMediaSize="1024" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" MaximumUncompressedMediaSize="1024" />
     <Property Id="INSTALLFOLDER" Secure="yes">
       <RegistrySearch Id="PreviousHostInstallFolder" Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Host"
                       Name="InstallLocation" Type="raw" Bitness="always64" />
