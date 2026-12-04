@@ -206,6 +206,7 @@ public sealed partial class HostCompanionClient : IDisposable
         public LiveDesktopDisplay? Virtual { get; init; }
         public IReadOnlyList<LiveSessionOutput> Outputs { get; init; } = [];
         public string? CaptureKey { get; init; }
+        public bool CaptureUnidentified { get; init; }
         public int? VirtualCount { get; init; }
         public string? CreateStatus { get; init; }
         public bool CanCreateVirtualDisplay => CreateStatus == "available" && VirtualCount is >= 0 and < 16 &&
@@ -241,7 +242,8 @@ public sealed partial class HostCompanionClient : IDisposable
         if (response.StatusCode == HttpStatusCode.Conflict &&
             await ReadSessionErrorAsync(response, deadline.Token).ConfigureAwait(false) is "display_switching" or "outputs_changed") return null;
         CheckResponse(response);
-        return ParseLiveSessionModes(await ReadBounded(response, 128 * 1024, deadline.Token).ConfigureAwait(false));
+        return ParseLiveSessionModes(await ReadBounded(response, 128 * 1024, deadline.Token).ConfigureAwait(false),
+            reportUnidentifiedCapture: true);
     }
 
     public async Task<LiveStreamMode> ChangeLiveStreamModeAsync(Streaming.GameStreamSessionControl control,
@@ -462,7 +464,7 @@ public sealed partial class HostCompanionClient : IDisposable
         catch (JsonException) { return null; }
     }
 
-    private static LiveSessionModes? ParseLiveSessionModes(string body)
+    private static LiveSessionModes? ParseLiveSessionModes(string body, bool reportUnidentifiedCapture = false)
     {
         var invalid = () => new IOException("Host 返回的当前串流模式无效。");
         try
@@ -497,7 +499,12 @@ public sealed partial class HostCompanionClient : IDisposable
                 if (capture.HasValue) throw invalid();
                 capture = output;
             }
-            if (capture is not { } active || !active.TryGetProperty("active", out var enabled) ||
+            if (capture is not { } active)
+                return reportUnidentifiedCapture && sessionOutputs.Count == outputs.GetArrayLength() &&
+                    sessionOutputs.Any(output => output.Active)
+                    ? new LiveSessionModes(null, null) { CaptureUnidentified = true }
+                    : null;
+            if (!active.TryGetProperty("active", out var enabled) ||
                 enabled.ValueKind != JsonValueKind.True || !active.TryGetProperty("key", out var id) ||
                 id.ValueKind != JsonValueKind.String || !IsOutputKey(id.GetString()))
                 return null;

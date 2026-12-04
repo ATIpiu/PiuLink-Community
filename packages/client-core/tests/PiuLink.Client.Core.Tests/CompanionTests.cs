@@ -336,6 +336,19 @@ internal static class CompanionTests
             });
 
         var paired = before with { Fps = 30 };
+        var automatic = JsonNode.Parse(State(before, paired))!;
+        automatic["outputs"]![0]!["capture"] = false;
+        automatic["outputs"]![0]!["captureAllowed"] = true;
+        automatic["outputs"]![0]!["removeAllowed"] = true;
+        replies.Enqueue((false, HttpStatusCode.OK, automatic.ToJsonString()));
+        var unidentified = await companion.ReadLiveSessionModesAsync(control, session, default);
+        Check(unidentified is { CaptureUnidentified: true, CaptureKey: null, Stream: null, Physical: null,
+                Virtual: null, CanCreateVirtualDisplay: false } && unidentified.Outputs.Count == 0,
+            "an active Windows topology without a marked capture can inform the UI without enabling mutations");
+        automatic["outputs"]![0]!["key"] = "invalid";
+        replies.Enqueue((false, HttpStatusCode.OK, automatic.ToJsonString()));
+        Check(await companion.ReadLiveSessionModesAsync(control, session, default) is null,
+            "a malformed topology does not produce an unidentified-capture state");
         foreach (var body in new[] { State(before, paired, desktopKey: otherKey), State(before, paired, virtualDisplay: true),
             State(before, paired, advertise: false) })
         {

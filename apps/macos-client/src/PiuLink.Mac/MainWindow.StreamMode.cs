@@ -118,7 +118,8 @@ public sealed partial class MainWindow
                             owner.liveStreamModeButton.IsEnabled = true;
                         }
                     }
-                    if (snapshot.Stream is not null || HasSessionOutputs(snapshot)) owner.liveStreamModeButton.IsVisible = true;
+                    if (snapshot.CaptureUnidentified || snapshot.Stream is not null || HasSessionOutputs(snapshot))
+                        owner.liveStreamModeButton.IsVisible = true;
                     return;
                 }
             }
@@ -270,7 +271,9 @@ public sealed partial class MainWindow
                 }
                 if (snapshot?.Stream is not { Mode: { } mode })
                 {
-                    detail.Text = screen is not null
+                    detail.Text = snapshot?.CaptureUnidentified == true
+                        ? "主机未报告当前采集的屏幕。请退出串流，在「画面与输入」读取主机屏幕，指定屏幕后再连接。"
+                        : screen is not null
                         ? prefix + $"{desktopName} {DesktopModeLabel(screen.Current)}"
                         : snapshot?.Outputs.Count > 0
                             ? prefix + "会话屏幕"

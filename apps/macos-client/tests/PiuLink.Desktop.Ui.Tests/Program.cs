@@ -10,6 +10,7 @@ using Avalonia.VisualTree;
 using PiuLink.Client.Core.Models;
 using PiuLink.Client.Core.Networking;
 using PiuLink.Client.Core.Storage;
+using PiuLink.Client.Core.Streaming;
 using PiuLink.Mac;
 
 internal static class Program
@@ -178,6 +179,26 @@ internal static class Program
                     liveAction.IsVisible = false;
                     waitForStreamExit.SetResult();
                     await activeOperation;
+                }
+                using (var source = new StreamReader(new MemoryStream()))
+                using (var companion = new HostCompanionClient())
+                using (var control = (GameStreamSessionControl)Activator.CreateInstance(typeof(GameStreamSessionControl),
+                    BindingFlags.Instance | BindingFlags.NonPublic, null,
+                    [HostEndpoint.Parse(first.Address), "test-host", null, new HttpClient(new UnidentifiedCaptureResponse()), 48011], null)!)
+                using (var unidentifiedSession = (IDisposable)Activator.CreateInstance(
+                    typeof(MainWindow).GetNestedType("LiveModeSession", BindingFlags.NonPublic)!,
+                    [window, first.Id, companion, control, Guid.NewGuid().ToString("D"), source])!)
+                {
+                    var adjust = (Task)unidentifiedSession.GetType().GetMethod("OpenAsync")!.Invoke(unidentifiedSession, null)!;
+                    await WaitAsync(() => window.OwnedWindows.Count == 1, token);
+                    var displayDialog = window.OwnedWindows.Single();
+                    await WaitAsync(() => displayDialog.GetVisualDescendants().OfType<TextBlock>().Any(
+                        text => text.Text?.Contains("主机未报告当前采集的屏幕", StringComparison.Ordinal) == true), token);
+                    Check(!displayDialog.GetVisualDescendants().OfType<Button>().Any(button => button.IsEffectivelyVisible &&
+                        button.Content is "切换到超级屏幕" or "创建虚拟屏幕" or "切换串流到此屏幕"),
+                        "Mac explains an unidentified capture in the live dialog without offering display mutations");
+                    displayDialog.Close();
+                    await adjust;
                 }
                 Check(window.GetVisualDescendants().OfType<TextBlock>().Any(text =>
                           text.Classes.Contains("client-target-name") && text.Text == first.Name) &&
@@ -485,6 +506,23 @@ internal static class Program
             }
         }
         finally { window.Close(); }
+    }
+
+    private sealed class UnidentifiedCaptureResponse : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Method != HttpMethod.Post || request.RequestUri?.AbsolutePath != "/v1/displays/session")
+                throw new InvalidOperationException("Expected a display session read.");
+            string outputId = new('a', 64);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($$$"""
+                    {"outputs":[{"key":"{{{outputId}}}","active":true,"virtual":false,"capture":false}],
+                     "encodedVideo":{"width":1280,"height":720,"fps":60}}
+                    """)
+            });
+        }
     }
 
     private static async Task CheckMacAppListAuthorizationAsync(string directory, CancellationToken token)
