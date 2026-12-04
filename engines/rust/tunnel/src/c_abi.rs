@@ -3,6 +3,7 @@
 use crate::{mobile_compat, updates, Config, InputConfig, Role, TunnelSession};
 use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
+    path::Path,
     ptr, slice,
 };
 
@@ -218,6 +219,45 @@ pub unsafe extern "C" fn pl_mobile_authorize_device(
     once: c_int,
     error_out: *mut *mut c_char,
 ) -> *mut c_char {
+    pl_mobile_authorize_device_at(
+        host,
+        mobile_compat::DEFAULT_COMPANION_PORT,
+        pin,
+        cert_pem,
+        cert_len,
+        key_pem,
+        key_len,
+        pub_key,
+        pub_len,
+        sign_cb,
+        sign_ctx,
+        name,
+        password,
+        secret,
+        once,
+        error_out,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_authorize_device_at(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert_pem: *const u8,
+    cert_len: usize,
+    key_pem: *const u8,
+    key_len: usize,
+    pub_key: *const u8,
+    pub_len: usize,
+    sign_cb: PlSignCallback,
+    sign_ctx: *mut c_void,
+    name: *const c_char,
+    password: *const c_char,
+    secret: *const c_char,
+    once: c_int,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
     let res = (|| -> Result<mobile_compat::AccessGrant, String> {
         let host_s = cstr_to_str(host)?;
         let pin_s = cstr_to_str(pin)?;
@@ -240,8 +280,9 @@ pub unsafe extern "C" fn pl_mobile_authorize_device(
             slice::from_raw_parts(pub_key, pub_len)
         };
         let cb = sign_cb.ok_or_else(|| "missing device signer".to_string())?;
-        mobile_compat::authorize_device(
+        mobile_compat::authorize_device_at(
             host_s,
+            companion_port,
             pin_s,
             cert,
             key,
@@ -362,6 +403,376 @@ pub unsafe extern "C" fn pl_mobile_prepare_update(
         Err(e) => {
             write_out_cstr(error_out, &e);
             ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_read_display_inventory(
+    host: *const c_char,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    pl_mobile_read_display_inventory_at(
+        host,
+        mobile_compat::DEFAULT_COMPANION_PORT,
+        pin,
+        cert,
+        cert_len,
+        key,
+        key_len,
+        error_out,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_read_display_inventory_at(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let result = (|| {
+        let inventory = mobile_compat::read_display_inventory_at(
+            cstr_to_str(host)?,
+            companion_port,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len),
+            mobile_bytes(key, key_len),
+        )?;
+        serde_json::to_string(&inventory).map_err(|err| err.to_string())
+    })();
+    match result {
+        Ok(json) => CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut()),
+        Err(err) => {
+            write_out_cstr(error_out, &err);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_mac_session_displays(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    session: *const c_char,
+    expected: *const c_char,
+    target: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let result = (|| {
+        let outputs = mobile_compat::mac_session_displays(
+            cstr_to_str(host)?,
+            companion_port,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len),
+            mobile_bytes(key, key_len),
+            cstr_to_str(session)?,
+            cstr_to_str(expected)?,
+            cstr_to_str(target)?,
+        )?;
+        serde_json::to_string(&outputs).map_err(|error| error.to_string())
+    })();
+    match result {
+        Ok(json) => CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut()),
+        Err(error) => {
+            write_out_cstr(error_out, &error);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_windows_session_display(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    session: *const c_char,
+    switch_to: std::os::raw::c_int,
+    output: *const c_char,
+    width: u32,
+    height: u32,
+    fps: u32,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let result = (|| {
+        let mode = match switch_to {
+            -1 => None,
+            0 => Some(mobile_compat::WindowsDisplayChange::SuperScreen(false)),
+            1 => Some(mobile_compat::WindowsDisplayChange::SuperScreen(true)),
+            2 => Some(mobile_compat::WindowsDisplayChange::PhysicalMode {
+                key: cstr_to_str(output)?,
+                mode: mobile_compat::WindowsDesktopMode { width, height, fps },
+            }),
+            _ => return Err("invalid Windows session display action".to_string()),
+        };
+        let state = mobile_compat::windows_super_screen(
+            cstr_to_str(host)?,
+            companion_port,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len),
+            mobile_bytes(key, key_len),
+            cstr_to_str(session)?,
+            mode,
+        )?;
+        serde_json::to_string(&state).map_err(|error| error.to_string())
+    })();
+    match result {
+        Ok(json) => CString::new(json).map(CString::into_raw).unwrap_or(ptr::null_mut()),
+        Err(error) => {
+            write_out_cstr(error_out, &error);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_prepare_desktop_on_display(
+    host: *const c_char,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    permit: *const c_char,
+    request_id: *const c_char,
+    display_id: *const c_char,
+    exclusive: c_int,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    pl_mobile_prepare_desktop_on_display_at(
+        host,
+        mobile_compat::DEFAULT_COMPANION_PORT,
+        pin,
+        cert,
+        cert_len,
+        key,
+        key_len,
+        permit,
+        request_id,
+        display_id,
+        exclusive,
+        error_out,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_prepare_desktop_on_display_at(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    permit: *const c_char,
+    request_id: *const c_char,
+    display_id: *const c_char,
+    exclusive: c_int,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        mobile_compat::prepare_desktop_on_display_at(
+            cstr_to_str(host)?,
+            companion_port,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len),
+            mobile_bytes(key, key_len),
+            cstr_to_str(permit)?,
+            cstr_to_str(request_id)?,
+            cstr_to_str(display_id)?,
+            exclusive != 0,
+        )
+    })();
+    mobile_result(result, error_out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_abort_desktop(
+    host: *const c_char,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    request_id: *const c_char,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    pl_mobile_abort_desktop_at(
+        host,
+        mobile_compat::DEFAULT_COMPANION_PORT,
+        pin,
+        cert,
+        cert_len,
+        key,
+        key_len,
+        request_id,
+        error_out,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_abort_desktop_at(
+    host: *const c_char,
+    companion_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    request_id: *const c_char,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        mobile_compat::abort_desktop_at(
+            cstr_to_str(host)?,
+            companion_port,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len),
+            mobile_bytes(key, key_len),
+            cstr_to_str(request_id)?,
+        )
+    })();
+    mobile_result(result, error_out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_read_pinned_server_info(
+    host: *const c_char,
+    https_port: u16,
+    pin: *const c_char,
+    cert: *const u8,
+    cert_len: usize,
+    key: *const u8,
+    key_len: usize,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let result = (|| {
+        mobile_compat::read_pinned_server_info(
+            cstr_to_str(host)?,
+            https_port,
+            cstr_to_str(pin)?,
+            mobile_bytes(cert, cert_len),
+            mobile_bytes(key, key_len),
+        )
+    })();
+    match result {
+        Ok(xml) => CString::new(xml)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut()),
+        Err(err) => {
+            write_out_cstr(error_out, &err);
+            ptr::null_mut()
+        }
+    }
+}
+
+unsafe fn mobile_bytes<'a>(bytes: *const u8, length: usize) -> &'a [u8] {
+    if bytes.is_null() || length == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(bytes, length)
+    }
+}
+
+fn mobile_result(result: Result<(), String>, error_out: *mut *mut c_char) -> c_int {
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            write_out_cstr(error_out, &err);
+            -1
+        }
+    }
+}
+
+/// Sends a regular file to a previously paired receiver. The caller owns the supplied
+/// bytes, opaque context and callbacks until this synchronous call has returned.
+/// Returns 0 for a positive receipt, -1 for a transfer failure or explicit rejection,
+/// and -2 if the receiver may have saved the file but did not confirm doing so.
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_send_file(
+    host: *const c_char,
+    companion_port: u16,
+    tunnel_file_port: u16,
+    host_certificate: *const u8,
+    host_certificate_len: usize,
+    client_certificate: *const u8,
+    client_certificate_len: usize,
+    client_key: *const u8,
+    client_key_len: usize,
+    device_name: *const c_char,
+    path: *const c_char,
+    active: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    progress: Option<unsafe extern "C" fn(*mut c_void, u64, u64)>,
+    context: *mut c_void,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        if host_certificate.is_null()
+            || client_certificate.is_null()
+            || client_key.is_null()
+            || !(1..=64 * 1024).contains(&host_certificate_len)
+            || !(1..=64 * 1024).contains(&client_certificate_len)
+            || !(1..=64 * 1024).contains(&client_key_len)
+        {
+            return Err("A saved host certificate and a valid client identity are required.".into());
+        }
+        let request = mobile_compat::FileSend {
+            host: cstr_to_str(host)?,
+            companion_port,
+            tunnel_file_port,
+            host_certificate: slice::from_raw_parts(host_certificate, host_certificate_len),
+            client_certificate_pem: slice::from_raw_parts(
+                client_certificate,
+                client_certificate_len,
+            ),
+            client_key_pem: slice::from_raw_parts(client_key, client_key_len),
+            device_name: cstr_to_str(device_name)?,
+            path: Path::new(cstr_to_str(path)?),
+        };
+        mobile_compat::send_file(
+            request,
+            || active.is_none_or(|callback| callback(context) != 0),
+            |sent, total| {
+                if let Some(callback) = progress {
+                    callback(context, sent, total);
+                }
+            },
+        )
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(mobile_compat::FileSendError::Failed(error)) => {
+            write_out_cstr(error_out, &error);
+            -1
+        }
+        Err(mobile_compat::FileSendError::SaveUnconfirmed) => {
+            write_out_cstr(
+                error_out,
+                "The host did not confirm saving. Check its Downloads folder before retrying.",
+            );
+            -2
         }
     }
 }

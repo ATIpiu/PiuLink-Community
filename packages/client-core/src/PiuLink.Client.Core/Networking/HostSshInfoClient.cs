@@ -12,8 +12,8 @@ public sealed class HostSshInfoClient
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(12));
         token = deadline.Token;
-        using var client = await QtCompanionIdentity.CreateClientAsync(endpoint, token);
-        using var response = await client.GetAsync(new UriBuilder("https", endpoint.Host, 48011, "v1/ssh").Uri,
+        using var control = await GameStreamSessionControl.ConnectAsync(endpoint, token);
+        using var response = await control.Client.GetAsync(new UriBuilder("https", endpoint.Host, control.CompanionPort, "v1/ssh").Uri,
             HttpCompletionOption.ResponseHeadersRead, token);
         response.EnsureSuccessStatusCode();
         await using var input = await response.Content.ReadAsStreamAsync(token);

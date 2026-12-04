@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Win32;
@@ -7,34 +8,51 @@ namespace PiuLink.Client.Core.Streaming;
 /// <summary>Use the same locally stored identity and pinned Host certificate as the packaged Qt streamer.</summary>
 internal static class QtCompanionIdentity
 {
-    public static async Task<HttpClient> CreateClientAsync(Networking.HostEndpoint endpoint, CancellationToken token)
-    {
-        return CreateClient(await ReadHostIdAsync(endpoint, token).ConfigureAwait(false));
-    }
-
     internal static async Task<string> ReadHostIdAsync(Networking.HostEndpoint endpoint, CancellationToken token)
         => (await ReadIdentityAdvertisementAsync(endpoint, token)).Id;
 
-    internal static async Task<(string Id, bool DeviceAccess, int? HttpsPort)> ReadIdentityAdvertisementAsync(Networking.HostEndpoint endpoint, CancellationToken token)
+    internal static async Task<(string Id, bool DeviceAccess, int? HttpsPort, int CompanionPort)> ReadIdentityAdvertisementAsync(Networking.HostEndpoint endpoint, CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
             using var discovery = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
-            using var response = await discovery.GetAsync(new UriBuilder("http", endpoint.Host, endpoint.Port, "serverinfo").Uri, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            using var response = await FetchAdvertisementAsync(discovery,
+                new UriBuilder("http", endpoint.Host, endpoint.Port, "serverinfo").Uri, deadline.Token);
             response.EnsureSuccessStatusCode();
             var document = System.Xml.Linq.XDocument.Parse(await ReadXmlBodyAsync(response, deadline.Token));
             var hostId = document.Descendants("uniqueid").FirstOrDefault()?.Value;
             if (string.IsNullOrEmpty(hostId)) throw new IOException("Host did not advertise a device identity.");
-            var httpsPort = document.Descendants("HttpsPort").FirstOrDefault()?.Value;
-            // Discovery supplies routing hints. The HTTPS requests must prove the stored certificate.
+            static int? ReadPort(System.Xml.Linq.XDocument document, string field)
+            {
+                var value = document.Descendants(field).FirstOrDefault()?.Value;
+                return int.TryParse(value, System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out int port) && port is > 0 and <= ushort.MaxValue ? port : null;
+            }
+            // Ports are routing hints on the same host. The protected connection still proves the stored certificate.
             return (hostId, document.Descendants("PiuLinkDeviceAccess").FirstOrDefault()?.Value == "1",
-                int.TryParse(httpsPort, out int port) && port is > 0 and <= ushort.MaxValue ? port : null);
+                ReadPort(document, "HttpsPort"),
+                ReadPort(document, "PiuLinkCompanionPort") ?? Networking.HostCompanionClient.DefaultPort);
         }
         catch (OperationCanceledException error) when (!token.IsCancellationRequested)
         {
             throw new TimeoutException("读取主机信息超时。请确认对方已打开 PiuLink，然后重新连接。", error);
+        }
+    }
+
+    internal static async Task<HttpResponseMessage> FetchAdvertisementAsync(HttpClient client, Uri uri, CancellationToken token)
+    {
+        try
+        {
+            return await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+        }
+        catch (HttpRequestException error) when (OperatingSystem.IsMacOS() &&
+            error.InnerException is SocketException { SocketErrorCode: SocketError.HostUnreachable })
+        {
+            // After an update, macOS may refresh the allowed app's network identity after the first SYN.
+            await Task.Delay(TimeSpan.FromMilliseconds(350), token).ConfigureAwait(false);
+            return await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
         }
     }
 
@@ -52,11 +70,16 @@ internal static class QtCompanionIdentity
     internal static HttpClient CreateClient(string hostId)
     {
         var (certificate, pin) = ReadIdentity(hostId, true);
+        return new PairedClient(CreateHandler(certificate, pin), certificate) { Timeout = TimeSpan.FromSeconds(25) };
+    }
+
+    internal static HttpClientHandler CreateHandler(X509Certificate2 certificate, byte[]? pin)
+    {
         var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false };
         handler.ClientCertificates.Add(certificate);
         handler.ServerCertificateCustomValidationCallback = (_, peer, _, _) => peer != null && pin != null &&
             CryptographicOperations.FixedTimeEquals(peer.RawData, pin);
-        return new PairedClient(handler, certificate) { Timeout = TimeSpan.FromSeconds(25) };
+        return handler;
     }
 
     internal static (X509Certificate2 Certificate, byte[]? Pin) ReadIdentity(string hostId, bool requirePair)

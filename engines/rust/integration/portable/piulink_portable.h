@@ -101,10 +101,25 @@ typedef struct {
     int32_t color_range;
 } PlClientStartConfig;
 
+/* Apple direct-LAN eligibility. Call verified_lan_route only after the
+ * caller has authenticated the host and launch response through pinned HTTPS.
+ * These functions do not perform network I/O or authenticate the caller. */
+bool pl_client_engine_direct_lan_route(const char *address, uint16_t http_port, uint16_t https_port);
+bool pl_client_engine_verified_lan_route(const char *address, uint16_t http_port, uint16_t https_port,
+                                        const char *rtsp_session_url);
+
+/* Register a copied callback table while idle. Serialize registration, start,
+ * and stop. Keep context valid until stop returns. Interrupt may be called
+ * from another thread while start is pending. */
 bool pl_client_engine_register_callbacks(const PlClientCallbacks *callbacks);
 int32_t pl_client_engine_start(const PlClientStartConfig *cfg);
+// -1 keeps the fixed rate; 0 balances, 1 favors quality, and 2 favors stability.
+// Enable automatic tuning only after selecting a verified LAN route.
+int32_t pl_client_engine_start_with_bitrate(const PlClientStartConfig *cfg, int32_t tuning);
 void pl_client_engine_stop(void);
 void pl_client_engine_interrupt(void);
+void pl_client_engine_request_idr(void);
+int64_t pl_client_engine_estimated_rtt(void);
 void pl_client_engine_send_mouse_move(int16_t dx, int16_t dy);
 void pl_client_engine_send_mouse_position(int16_t x, int16_t y, int16_t ref_w, int16_t ref_h);
 void pl_client_engine_send_mouse_button(uint8_t event, uint8_t button);
@@ -112,6 +127,17 @@ void pl_client_engine_send_keyboard(int16_t code, uint8_t action, uint8_t modifi
 void pl_client_engine_send_scroll(int16_t clicks);
 void pl_client_engine_send_hscroll(int16_t clicks);
 void pl_client_engine_send_utf8(const uint8_t *text, size_t len);
+uint32_t pl_client_engine_host_feature_flags(void);
+int32_t pl_client_engine_send_touch(uint8_t event, uint32_t pointer, float x, float y,
+                                   float pressure, float major, float minor, uint16_t rotation);
+int32_t pl_client_engine_send_pen(uint8_t event, uint8_t tool, uint8_t buttons, float x, float y,
+                                 float pressure, float major, float minor, uint16_t rotation, uint8_t tilt);
+int32_t pl_client_engine_send_controller_arrival(uint8_t slot, uint16_t active_mask, uint8_t controller_type,
+                                                uint32_t buttons, uint16_t capabilities);
+int32_t pl_client_engine_send_controller_battery(uint8_t slot, uint8_t battery_state, uint8_t battery_percentage);
+int32_t pl_client_engine_send_controller_motion(uint8_t slot, uint8_t motion_type, float x, float y, float z);
+int32_t pl_client_engine_send_controller_touch(uint8_t slot, uint8_t event, uint32_t pointer,
+                                              float x, float y, float pressure);
 void pl_client_engine_send_multi_controller(int16_t slot, int16_t active_mask, int32_t buttons,
                                             uint8_t lt, uint8_t rt, int16_t lx, int16_t ly,
                                             int16_t rx, int16_t ry);

@@ -78,6 +78,7 @@ impl PortableHost {
             hevc: 2,
             av1: 1,
             yuv444: [false; 3],
+            yuv444_10: [false; 3],
             invalidate: false,
         };
         let displays = self.platform.enumerate_displays();

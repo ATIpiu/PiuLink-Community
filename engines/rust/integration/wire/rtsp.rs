@@ -40,7 +40,7 @@ pub struct Message {
 type Allocate = unsafe extern "C" fn(usize) -> *mut c_void;
 type Free = unsafe extern "C" fn(*mut c_void);
 
-// The Windows client borrows every field during its synchronous exchange.
+// The client borrows every field during its synchronous exchange.
 // No ownership flags are set, so the native request never frees these fields.
 #[allow(dead_code)]
 pub fn with_borrowed_request<const N: usize, R>(

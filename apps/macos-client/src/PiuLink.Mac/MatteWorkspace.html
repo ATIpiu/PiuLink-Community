@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+/* PIULINK_CANONICAL_THEME */
+</style>
+<style>
+/* WebKit isolates the wallpaper behind #p-window's backdrop root. Filter that
+   layer directly so the Windows 23px frosted backdrop retains the same edge falloff. */
+#piulink-demo:not(.p-solid) .p-wallpaper { filter: blur(23px) saturate(112%); }
+#piulink-demo .p-tab.is-active { color: #fff; }
+#p-context { max-height: calc(100% - 72px); overflow-y: auto; }
+</style>
+</head>
+<body>
+<div id="main">
+<div id="piulink-demo">
+<div id="p-stage">
+<div class="p-wallpaper" aria-hidden="true">
+<div class="p-wallpaper-fold p-fold-cool"></div><div class="p-wallpaper-fold p-fold-light"></div><div class="p-wallpaper-fold p-fold-warm"></div>
+</div>
+<section id="p-window" class="p-windows" aria-label="PiuLink">
+<header id="p-titlebar"></header>
+<main id="p-home"><header class="p-homebar"></header><div id="p-home-content"></div></main>
+<div id="p-overlay" hidden><section id="p-modal" role="dialog" aria-modal="true"><div id="p-modal-content"></div></section></div>
+<div id="p-context" hidden role="menu"></div>
+<div id="p-toast" role="status" aria-live="polite" hidden></div>
+</section></div></div></div>
+<script>
+'use strict';
+const names = /* PIULINK_CANONICAL_ICONS */;
+const $ = selector => document.querySelector(selector);
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const glyph = (name, size = 17) => '<svg width="' + size + '" height="' + size + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (names[name] || '') + '</svg>';
+const mark = size => '<svg width="' + size + '" height="' + size + '" viewBox="0 0 1024 1024" role="img" aria-label="PiuLink">' + names.Mark + '</svg>';
+const msg = (action, fields = {}) => window.webkit?.messageHandlers.piulink.postMessage(JSON.stringify({ action, ...fields }));
+const seen = new WeakMap();
+const focusable = 'button:not(:disabled),input:not(:disabled),select:not(:disabled),[tabindex="0"]';
+const focusKey = node => node?.id || (node?.dataset.setting ? 'setting:'+node.dataset.setting :
+  node?.dataset.action ? [node.dataset.action,node.dataset.id,node.dataset.tab,node.dataset.app].join(':') : '');
+const findFocus = (node, key) => key && [...node.querySelectorAll(focusable)].find(item => focusKey(item) === key);
+function paint(selector, html) {
+  const node = $(selector);
+  if (seen.get(node) === html) return;
+  const active = node.contains(document.activeElement) ? focusKey(document.activeElement) : '';
+  node.innerHTML = html;
+  seen.set(node, html);
+  if (active) findFocus(node, active)?.focus({preventScroll:true});
+}
+const withAction = (action, text, icon, style = 'p-btn p-secondary', extra = '') =>
+  '<button type="button" class="' + style + '" data-action="' + action + '" ' + extra + '>' +
+  (icon ? glyph(icon, style.startsWith('p-community') ? 14 : ['minimize','quit','new','settings','close'].includes(action) ? 16 : action==='maximize' ? 14 : 17) : '') + (text ? '<span>' + esc(text) + '</span>' : '') + '</button>';
+const disabled = disabled => disabled ? 'disabled' : '';
+const label = (title, description) => '<span><strong>' + esc(title) + '</strong><small>' + esc(description) + '</small></span>';
+const row = (action, title, description, icon, attrs = '', tail = 'ChevronRight') =>
+  '<button type="button" class="p-list-item" data-action="' + action + '" ' + attrs + '>' +
+  glyph(icon) + label(title, description) + glyph(tail, 16) + '</button>';
+const foot = html => '<div class="p-modal-foot">' + html + '</div>';
+const group = (title, html) => '<section class="p-modal-group"><div class="p-modal-group-title">' + esc(title) + '</div>' + html + '</section>';
+const close = () => withAction('close', '关闭', null, 'p-btn p-primary');
+const formError = () => state.formError ? '<p class="p-form-error" role="alert">'+esc(state.formError)+'</p>' : '';
+const field = (title, id, value, placeholder, max = 2048) =>
+  '<label class="p-form-field" for="' + id + '">' + esc(title) + '</label>' +
+  '<input class="p-field" id="' + id + '" value="' + esc(value) + '" placeholder="' + esc(placeholder) + '" maxlength="' + max + '" autocomplete="off">';
+const deviceArt = '<div class="p-device-art" aria-hidden="true"><div class="p-display-object"><div class="p-glass-screen">' + mark(48) + '</div><div class="p-glass-neck"></div><div class="p-glass-foot"></div></div></div>';
+const links = [
+  ['GitHub 开源仓库','ATIpiu/PiuLink-Community · 源代码、发布版本与 GPL-3.0 协议','Github'],
+  ['QQ 交流与 BUG 反馈群','blog.atipiu.org/community · 玩家交流、联机答疑与问题反馈','MessageCircle'],
+  ['提交 GitHub Issue','报告客户端 / 被控端 BUG 或提交新功能建议','CircleAlert'],
+  ['ATIPIU 个人博客','blog.atipiu.org','Globe'], ['哔哩哔哩','B 站主页 · 演示与教程','Sparkles'],
+  ['小红书','@ATIPIU · 桌面与日常动态','Sparkles'], ['抖音','@ATIPIU · 更新速览','Globe']
+];
+function community() {
+  return group('开源仓库与交流反馈', links.slice(0,3).map(([title, desc, icon],index) => row('link',title,desc,icon,'data-index="'+index+'"','ArrowUpRight')).join('')) +
+    group('作者博客与社交媒体','<div class="p-social-grid">' +
+      links.slice(3).map(([title,desc,icon],index)=>'<button type="button" class="p-social-card" data-action="link" data-index="'+(index+3)+'"><span class="p-social-card-icon">'+glyph(icon,16)+'</span><span class="p-social-card-body"><strong>'+esc(title)+'</strong><small>'+esc(desc)+'</small></span>'+glyph('ArrowUpRight',14)+'</button>').join('') + '</div>');
+}
+let state = {}, tab = 'stream', filter = 'all', search = '', lastModal = '';
+let seenToast = '', toastTimeout;
+let streamDraft, newName = '', newAddress = '', inputRevision;
+let routeAddress = '', routeName = '', routeTunnel = false, renameRouteId = '', renameRouteValue = '';
+let remarkDraft = '', addressDraft = '', pairPin = '', opener = '', lastMenu = false;
+function home() {
+  const d = state.selected;
+  let content;
+  if (!d) {
+    content = '<div class="p-empty">' + deviceArt + '<h1>连接第一台电脑</h1>' +
+      withAction('new','新建连接','Plus','p-btn p-primary') + '</div>';
+  } else {
+    const connecting = state.connecting;
+    const title = connecting ? '正在连接…' : state.error ? '重新连接' : '连接桌面';
+    const buttons = withAction('connect',title,connecting ? 'LoaderCircle' : state.error ? 'RotateCw' : 'ArrowUpRight',
+      'p-btn p-primary p-connect-button','id="p-connect-main" '+disabled(state.busy)) +
+      (connecting ? withAction('cancel-startup','取消',null,'p-btn p-ghost p-cancel') :
+        withAction('menu','','Ellipsis','p-icon-button','id="p-feature-menu" aria-label="设备操作" aria-haspopup="menu" aria-expanded="'+!!state.menu+'" '+disabled(state.busy)));
+    const live = connecting
+      ? '<div class="p-connect-status" role="status">'+esc(state.status || '正在连接…')+'</div>'
+      : d.authorizationRequired ? '<span class="p-status pending" role="status"><span class="p-dot pending"></span>等待配对或授权</span>' : '';
+    const failure = state.error ? '<div class="p-banner p-error" role="alert">'+glyph('CircleAlert')+'<span>'+esc(state.error)+'</span></div>' : '';
+    content = '<section class="p-hero-card"><div class="p-hero"><div class="p-hero-text">'+
+      (d.recent ? '<div class="p-eyebrow"><span>最近使用</span></div>' : '')+
+      '<h1>'+esc(d.name)+'</h1>'+live+'<div class="p-connect-row">'+buttons+'</div>'+
+      (connecting ? '<div class="p-progress is-active" role="progressbar" aria-label="正在连接"><span style="transform:scaleX(.45)"></span></div>' : '')+
+      failure+'</div>'+deviceArt+'</div></section>';
+    const others = (state.devices || []).filter(item => item.id !== d.id);
+    if (others.length) content += '<section class="p-device-group"><div class="p-other-head">其他设备</div><div class="p-device-list">'+
+      others.map(item => '<div class="p-device-row"><button type="button" class="p-device-main" data-action="select" data-id="'+esc(item.id)+'" '+disabled(state.busy)+'>'+
+        glyph('Monitor',18)+'<span class="p-device-name">'+esc(item.name)+'</span>'+glyph('ChevronRight',15)+'</button></div>').join('')+'</div></section>';
+  }
+  return content + '<footer class="p-footer-bar">'+withAction('host','让此电脑被连接','ArrowDownToLine','p-host-entry')+'</footer>';
+}
+function inputNew() {
+  return '<div class="p-modal-body"><form id="p-new-form">'+field('设备名称（可选）','p-new-name',newName,'',128)+
+    field('地址或邀请链接','p-new-addr',newAddress,'192.168.1.26')+
+    formError()+
+    '<button type="submit" class="p-btn p-primary p-wide" '+disabled(state.busy)+'>'+(state.busy?'正在验证并保存…':'保存连接')+'</button></form>'+
+    row('qr','导入二维码','','ImagePlus',disabled(state.busy))+
+    row('paste','粘贴邀请','','ClipboardPaste',disabled(state.busy))+
+    row('discover','发现附近电脑','','Radar',disabled(state.busy))+
+    row('history','连接历史','','History')+'</div>';
+}
+function about() {
+  return '<div class="p-modal-body">'+group('', '<div class="p-about-hero"><div class="p-about-id"><span class="p-about-mark">'+mark(22)+
+    '</span><div class="p-about-meta"><h3>PiuLink macOS 客户端</h3><p>开源跨平台低延迟远程桌面与游戏串流 · GPL-3.0</p></div></div><span class="p-badge">v'+
+    esc(state.version)+'</span></div>')+community()+'</div>'+foot(withAction('open-updates','检查版本更新')+close());
+}
+function toggle(key, title, on, description = '') {
+  return '<label class="p-setting-row"><span>'+esc(title)+(description?'<small>'+esc(description)+'</small>':'')+
+    '</span><input class="p-switch" type="checkbox" data-setting="'+key+'" '+(on?'checked':'')+'></label>';
+}
+function choice(key, title, value, options) {
+  const normalized = options.map(item => Array.isArray(item) ? item : [item,item]);
+  if (value != null && !normalized.some(item => String(item[0]) === String(value))) normalized.push([value,value]);
+  return '<label class="p-setting-row"><span>'+esc(title)+'</span><select class="p-field" data-setting="'+key+'">'+
+    normalized.map(([option,label])=>'<option value="'+esc(option)+'" '+(String(option)===String(value)?'selected':'')+'>'+esc(label)+'</option>').join('')+'</select></label>';
+}
+function settings() {
+  const tabs = [['stream','画面与输入'],['appearance','外观体验'],['diagnostics','日志与诊断'],['updates','版本与更新'],['community','社区与反馈']];
+  let body;
+  if (tab === 'appearance') body = group('雾面玻璃与动效',
+    toggle('transparent','透明效果',state.transparent)+
+    toggle('reducedMotion','减少动态效果',state.reducedMotion));
+  else if (tab === 'diagnostics') body = group('客户端运行日志',withAction('logs','打开日志与诊断','File'))+
+    group('上传脱敏诊断摘要',withAction('diagnostics','上传诊断摘要','Upload'));
+  else if (tab === 'updates') body = group('客户端版本','<p class="p-note">当前版本 '+esc(state.version)+'</p>'+withAction('updates','检查更新','RefreshCw','p-btn p-primary'));
+  else if (tab === 'community') body = community()+foot(withAction('about','关于 PiuLink'));
+  else {
+    const s = streamDraft || {};
+    body = group('画面与码率',
+      '<p class="p-note" style="margin-top:0">'+ (state.selected?'当前配置设备：'+esc(state.selected.name):'先保存一台设备后可持久化该设备的串流参数。')+'</p>'+
+      choice('resolution','分辨率',s.resolution,['1280x720','1920x1080','1920x1200','2560x1440','2560x1600','3440x1440','3840x2160'])+
+      choice('fps','目标帧率',s.fps,[30,60,90,120,144,165].map(fps=>[fps,fps+' FPS']))+
+      choice('bitrate','视频码率',s.bitrate,[10000,20000,40000,80000].map(kbps=>[kbps,kbps/1000+' Mbps']))+
+      choice('bitrateMode','码率模式',s.bitrateMode,[['fixed','固定'],['balanced','均衡'],['quality','画质优先'],['stable','稳定优先']])+
+      choice('codec','视频编码',s.codec,['auto','H.264','HEVC','AV1'])+
+      toggle('hdr','高动态范围画面（HDR）',s.hdr)+toggle('yuv444','4:4:4 色度采样',s.yuv444))+
+      group('输入与体验',choice('displayMode','窗口模式',s.displayMode,[['windowed','窗口'],['fullscreen','全屏'],['borderless','无边框']])+
+        toggle('desktopMouse','桌面鼠标模式',s.desktopMouse)+toggle('vsync','垂直同步 (VSync)',s.vsync)+toggle('sharedRust','优先使用共享 Rust 接收器',s.sharedRust)+
+        withAction('native-settings','更多 macOS 串流选项'));
+  }
+  return '<div class="p-modal-body"><div class="p-tabs">'+tabs.map(([key,text])=>withAction('settings-tab',text,null,'p-tab'+(key===tab?' is-active':''),'data-tab="'+key+'"')).join('')+
+    '</div>'+body+'</div>'+foot(tab==='stream'?withAction('close','关闭')+
+      withAction('save-settings','保存设置',null,'p-btn p-primary',disabled(!state.selected||state.busy)):close());
+}
+function apps() {
+  if (!state.appsVerified) {
+    const recovery = !state.busy && state.appsError;
+    return '<div class="p-modal-body"><p class="p-note" role="status">'+esc(recovery||'正在读取远端应用…')+'</p></div>'+
+      foot((recovery?withAction('pair','配对或重新授权','KeyRound','p-btn p-primary')+
+        withAction('refresh-apps','刷新应用','RefreshCw','p-btn p-secondary'):'')+close());
+  }
+  const values = state.apps || [];
+  const matches = values.filter(item => item.name.toLowerCase().includes(search.toLowerCase()) &&
+    (filter==='all'||(filter==='recent'?item.recent:item.favorite)));
+  return '<div class="p-modal-body"><div class="p-tabs">'+[['all','全部'],['recent','最近'],['favorites','收藏']].map(([key,text])=>
+    withAction('app-filter',text,null,'p-tab'+(filter===key?' is-active':''),'data-filter="'+key+'"')).join('')+'</div>'+
+    '<input class="p-field" id="p-app-search" placeholder="搜索应用" value="'+esc(search)+'" aria-label="搜索应用">'+
+    '<div id="p-app-results">'+ appResults(matches) + '</div></div>'+foot(withAction('refresh-apps','刷新应用','RefreshCw','p-btn p-secondary',disabled(state.busy))+close());
+}
+function appResults(items) {
+  return items.length ? items.map(item=>'<div class="p-connection-row">'+row('open-app',item.name,'','LayoutGrid','data-app="'+esc(item.name)+'" '+disabled(state.busy),'ArrowRight')+
+      withAction('toggle-favorite',item.favorite?'已收藏':'收藏','Star','p-icon-button','data-app="'+esc(item.name)+'" '+disabled(state.busy))+'</div>').join('') :
+    '<div class="p-empty-state">'+glyph('LayoutGrid',30)+'<p>没有符合筛选的应用</p></div>';
+}
+function routeList() {
+  const routes = state.routes || [];
+  return '<div class="p-modal-body">'+
+    '<div class="p-setting-row"><span><strong>默认线路'+(!state.selected?.preferredRouteId?'<span class="p-badge">默认</span>':'')+
+    '</strong><small>'+esc(state.selected?.address)+'</small></span><div class="p-inline-actions">'+
+      (!state.selected?.invite?withAction('edit-address','编辑地址',null,'p-btn p-secondary',disabled(state.busy)):'')+
+      (state.selected?.preferredRouteId?withAction('route-select','设为主线',null,'p-btn p-secondary'):'')+'</div></div>'+
+    routes.map(route=>'<div class="p-setting-row"><span><strong>'+esc(route.label)+' · '+(route.invite?'邀请':'直连')+
+      (route.active?'<span class="p-badge">默认</span>':'')+'</strong><small>'+esc(route.detail)+'</small></span><div class="p-inline-actions">'+
+      (!route.active?withAction('route-select','设为主线',null,'p-btn p-secondary','data-id="'+esc(route.id)+'"'):'')+
+      withAction('rename-route','重命名',null,'p-btn p-secondary','data-id="'+esc(route.id)+'"')+
+      withAction('delete-route','删除',null,'p-btn p-danger','data-id="'+esc(route.id)+'"')+'</div></div>').join('')+
+    '<div class="p-divider-label"><span>添加备用线路</span></div><form id="p-route-form">'+
+    field('地址或邀请链接','p-route-addr',routeAddress,'例如 192.168.1.26 或 https://…/piulink/join#…')+
+    field('线路名称（可选）','p-route-label',routeName,'例如 客厅 Wi-Fi',80)+
+    '<label class="p-setting-row"><span>优先使用 P2P 直连</span><input type="checkbox" class="p-switch" id="p-route-tunnel" '+(routeTunnel?'checked':'')+'></label>'+
+    formError()+
+    '<button type="submit" class="p-btn p-primary p-wide" '+disabled(state.busy)+'>添加备用线路</button></form></div>'+foot(close());
+}
+function pairing() {
+  return '<div class="p-modal-body"><form id="p-pair-form"><p>请在远端 PiuLink Host 界面输入以下 4 位 PIN 码完成设备配对：</p>'+
+    '<div class="p-pin" aria-hidden="true">'+[...pairPin].map(digit=>'<span>'+esc(digit)+'</span>').join('')+
+    '</div><label class="p-form-field" for="p-pair-pin">自定义 4 位 PIN（可选）</label><input class="p-field" id="p-pair-pin" inputmode="numeric" maxlength="4" value="'+
+    esc(pairPin)+'">'+formError()+'</form></div>'+
+    foot(withAction('close','取消',null,'p-btn p-ghost')+'<button type="submit" form="p-pair-form" class="p-btn p-primary" data-action="pair-submit" '+disabled(state.busy)+'>开始配对</button>');
+}
+function prompt() {
+  const info = state.prompt || {};
+  const auth = state.modal === 'authorization';
+  return '<div class="p-modal-body">'+(auth?'<div class="p-banner">'+glyph('Shield')+'<span><strong>'+esc(info.host)+'</strong><small> · 指纹 '+esc(info.fingerprint)+'…</small></span></div>':'')+
+    '<p>'+esc(info.message).replace(/\n/g,'<br>')+'</p>' + (auth?
+      '<form id="p-auth-form"><label class="p-form-field" for="p-auth-password">连接密码</label><input class="p-field" id="p-auth-password" name="password" maxlength="128" type="password" autocomplete="off" required></form>' : '')+'</div>'+
+    foot(withAction('answer-cancel','取消',null,'p-btn p-ghost')+(auth && info.canRequestOwner?withAction('answer-once','请求 Host 端点击确认'):'' )+
+      (auth?'<button type="submit" form="p-auth-form" data-action="answer-password" class="p-btn p-primary">使用密码连接</button>':withAction('answer-confirm',info.confirm||'确认',null,'p-btn p-primary')));
+}
+function modal() {
+  const mode=state.modal||'';
+  $('#p-overlay').hidden=!mode;
+  $('#p-window').className='p-windows'+(state.connecting?' p-connecting':'')+(mode?' is-modal-open':'')+(['about','settings'].includes(mode)?' is-heavy-modal':'');
+  if (!mode) { paint('#p-modal-content',''); return; }
+  const title={new:'新建连接',about:'关于 PiuLink · 开源与交流',settings:'设置',apps:(state.selected?.name||'电脑')+' · 应用列表',
+    discovered:'发现附近的电脑',history:'连接历史路线',routes:(state.selected?.name||'电脑')+' · 连接线路',
+    renaming:'重命名线路',remark:'编辑设备备注','edit-address':'编辑默认地址',pairing:'PIN 配对 · '+(state.selected?.name||'电脑'),
+    'pair-progress':'正在配对 · '+(state.selected?.name||'电脑'),
+    authorization:'连接授权',confirm:state.prompt?.title,displays:(state.selected?.name||'电脑')+' · 显示器'}[mode]||'PiuLink';
+  $('#p-modal').className=['about','settings','apps','routes'].includes(mode)?'p-modal-wide':'';
+  $('#p-modal').setAttribute('aria-label',title);
+  let body;
+  if (mode==='new') body=inputNew();
+  else if (mode==='about') body=about();
+  else if (mode==='settings') body=settings();
+  else if (mode==='apps') body=apps();
+  else if (mode==='routes') body=routeList();
+  else if (mode==='renaming') body='<div class="p-modal-body"><form id="p-route-rename">'+
+    field('线路名称','p-route-rename-value',renameRouteValue,'输入线路名称',80)+formError()+
+    '<button type="submit" class="p-btn p-primary p-wide" '+disabled(state.busy)+'>保存修改</button></form></div>'+foot(withAction('back-routes','返回'));
+  else if (mode==='edit-address') body='<div class="p-modal-body"><form id="p-address-form">'+
+    field('默认地址','p-default-address',addressDraft,'192.168.1.26:48989')+formError()+
+    '<button type="submit" class="p-btn p-primary p-wide" '+disabled(state.busy)+'>保存地址</button></form></div>'+foot(withAction('back-routes','返回'));
+  else if (mode==='remark') body='<div class="p-modal-body"><form id="p-remark-form">'+
+    field('设备名称','p-remark-value',remarkDraft,state.selected?.name || '',64)+formError()+
+    '<button type="submit" class="p-btn p-primary p-wide" '+disabled(state.busy)+'>保存修改</button></form></div>'+foot(withAction('routes','连接线路管理','History'));
+  else if (mode==='pairing') body=pairing();
+  else if (mode==='pair-progress') body='<div class="p-modal-body"><p role="status">'+esc(state.status)+'</p></div>'+
+    foot(withAction('close','取消配对',null,'p-btn p-secondary'));
+  else if (mode==='authorization'||mode==='confirm') body=prompt();
+  else if (mode==='displays') body='<div class="p-modal-body">'+((state.displays||[]).map(item=>
+    row('select-display',item.label,item.selected?'当前设置':'','Monitor','data-id="'+esc(item.id||'')+'"','ArrowRight')).join('')||
+    '<div class="p-empty-state">'+glyph('MonitorOff',28)+'<p>尚未读取主机显示器</p></div>')+'</div>'+
+    foot(withAction('displays','刷新列表','RefreshCw','p-btn p-secondary',disabled(state.busy))+close());
+  else if (mode==='discovered') body='<div class="p-modal-body">'+
+    (state.busy?'<p class="p-note">正在局域网发现电脑…</p>': (state.discovered||[]).length?
+      '<p class="p-note">点击下方任意主机将其添加到设备列表：</p>'+state.discovered.map((d,i)=>row('save-found',d.name,d.address,'Monitor','data-index="'+i+'"','ArrowRight')).join('') :
+      '<div class="p-empty-state">'+glyph('MonitorOff',30)+'<p>未在当前局域网发现可用的 PiuLink Host</p><small class="p-note">请确认目标电脑已启动 PiuLink Host 并处于同一子网。</small></div>')+
+    formError()+'</div>'+foot(withAction('new','返回',null,'p-btn p-ghost')+withAction('discover','重新扫描',null,'p-btn p-secondary',disabled(state.busy)));
+  else if (mode==='history') body='<div class="p-modal-body">'+((state.history||[]).map((item,i)=>
+    row('use-history',item.name,item.detail+(item.available?'':' · 线路已删除'),'Link','data-index="'+i+'" '+disabled(!item.available||state.busy),'ArrowRight')).join('')||
+    '<div class="p-empty-state">'+glyph('History',28)+'<p>暂无历史连接线路</p></div>')+formError()+'</div>'+foot(close());
+  else return;
+  paint('#p-modal-content','<div class="p-modal-head"><h2>'+esc(title)+'</h2>'+
+    withAction('close','','X','p-icon-button','aria-label="关闭面板"')+'</div>'+body);
+}
+function context() {
+  const context=$('#p-context');
+  context.hidden=!state.menu;
+  if (!state.menu) return;
+  context.className='is-open';
+  paint('#p-context', [
+    ['apps','打开应用列表','LayoutGrid'],['pair','PIN 配对设备','KeyRound'],['remark','编辑备注','Pencil'],
+    ['displays','显示器列表','Monitor'],['routes','连接线路管理','History'],['wake','发送唤醒包','Power'],
+    ['ssh','SSH 终端','Terminal'],['transfer','发送文件','Send'],['transfer-folder','发送文件夹','Folder'],
+    ...(state.selected?.canDisconnectP2p?[['disconnect-p2p','断开 P2P 连接','Power']]:[]),['remove','移除设备','Trash2'],
+  ].map(([action,text,icon])=>withAction(action,text,icon,'p-menu-item','role="menuitem"')).join(''));
+  const bounds=$('#p-window').getBoundingClientRect();
+  context.style.left=Math.max(16, Math.min(state.menu.x-bounds.left-200, bounds.width-context.offsetWidth-16))+'px';
+  context.style.top=Math.max(56, Math.min(state.menu.y-bounds.top+10, bounds.height-context.offsetHeight-16))+'px';
+}
+window.PiuLinkRender = next => {
+  const nextMode=next.modal||'';
+  const nextMenu=!!next.menu;
+  const focusChanged=nextMode!==lastModal || nextMenu!==lastMenu;
+  if (focusChanged && !lastModal && !lastMenu) opener=focusKey(document.activeElement);
+  const routeModes=['routes','renaming','edit-address'];
+  if (!routeModes.includes(nextMode) || next.selected?.id !== state.selected?.id ||
+      next.routes?.length > state.routes?.length) {
+    routeAddress='';routeName='';routeTunnel=false;
+  }
+  if (nextMode!==lastModal) {
+    if(nextMode==='settings') { tab=next.settingsTab||'stream'; streamDraft={...next.stream}; }
+    if(nextMode==='apps') { filter='all'; search=''; }
+    if(nextMode==='new' && lastModal!=='discovered') { newName=''; newAddress=''; }
+    if(nextMode==='pairing') pairPin=next.pin||'';
+    if(nextMode==='remark') remarkDraft=next.selected?.remark||'';
+    if(nextMode==='edit-address') addressDraft=next.selected?.address||'';
+    lastModal=nextMode;
+  }
+  lastMenu=nextMenu;
+  if(inputRevision!==next.inputRevision) { inputRevision=next.inputRevision; if(next.inputAddress) newAddress=next.inputAddress; }
+  state=next;
+  $('#piulink-demo').className=(state.transparent===false?'p-solid ':'')+(state.reducedMotion?'p-reduced-motion':'');
+  paint('#p-titlebar','<div class="p-brand"><span>PiuLink</span></div>');
+  paint('.p-homebar','<span class="p-home-label">设备</span><div>'+
+    withAction('new','新连接','Plus','p-btn p-ghost','data-act="new" '+disabled(state.busy))+
+    withAction('settings','','Settings2','p-icon-button','data-act="settings" aria-label="设置"')+'</div>');
+  paint('#p-home-content',home());
+  modal();
+  context();
+  $('#p-home').inert=!!nextMode || nextMenu;
+  if (focusChanged) {
+    if (nextMode) {
+      const initial = $('#p-modal [data-action=answer-cancel]') && nextMode==='confirm' ? $('#p-modal [data-action=answer-cancel]') :
+        $('#p-modal input:not([readonly]):not([type=checkbox]), #p-modal select') || $('#p-modal '+focusable.split(',').join(', #p-modal '));
+      initial?.focus({preventScroll:true});
+    } else if (nextMenu) $('#p-context [role=menuitem]')?.focus({preventScroll:true});
+    else (findFocus($('#p-home'),opener)||$('#p-feature-menu')||$('#p-home [data-act=new]'))?.focus({preventScroll:true});
+  }
+  const nextToast=state.toast||'';
+  if (nextToast!==seenToast) {
+    seenToast=nextToast;
+    clearTimeout(toastTimeout);
+    const toast=$('#p-toast');
+    toast.hidden=!nextToast;
+    toast.classList.toggle('is-visible',!!nextToast);
+    toast.textContent=nextToast;
+    if (nextToast) toastTimeout=setTimeout(()=>{toast.hidden=true;toast.classList.remove('is-visible');},3400);
+  }
+};
+document.addEventListener('click', event => {
+  const button=event.target.closest('button[data-action]');
+  if(!button) { if(event.target.id==='p-overlay'||state.menu&&!event.target.closest('#p-context')) msg('close'); return; }
+  const action=button.dataset.action;
+  if(action==='menu') {
+    const rect=button.getBoundingClientRect();
+    msg(action,{id:button.dataset.id,x:event.detail?event.clientX:rect.right,y:event.detail?event.clientY:rect.bottom});
+    return;
+  }
+  if(action==='settings-tab') { tab=button.dataset.tab;modal();return; }
+  if(action==='app-filter') { filter=button.dataset.filter;modal();return; }
+  if(action==='save-settings') { msg(action,{draft:streamDraft});return; }
+  if(action==='rename-route') { const route=(state.routes||[]).find(item=>item.id===button.dataset.id); if(route) { renameRouteId=route.id; renameRouteValue=route.label; msg(action); } return; }
+  if(action==='pair-submit'||action==='answer-password') return;
+  msg(action,{id:button.dataset.id,index:button.dataset.index,app:button.dataset.app});
+});
+document.addEventListener('change', event => {
+  if(event.target.id==='p-route-tunnel') routeTunnel=event.target.checked;
+  const key=event.target.dataset.setting;
+  if(!key) return;
+  const value=event.target.type==='checkbox'?event.target.checked:event.target.value;
+  if(key==='transparent'||key==='reducedMotion') msg('appearance',{key,value});
+  else if(streamDraft) streamDraft[key]=value;
+});
+document.addEventListener('input', event => {
+  if(event.target.id==='p-new-name') newName=event.target.value;
+  if(event.target.id==='p-new-addr') newAddress=event.target.value;
+  if(event.target.id==='p-route-addr') routeAddress=event.target.value;
+  if(event.target.id==='p-route-label') routeName=event.target.value;
+  if(event.target.id==='p-route-rename-value') renameRouteValue=event.target.value;
+  if(event.target.id==='p-default-address') addressDraft=event.target.value;
+  if(event.target.id==='p-remark-value') remarkDraft=event.target.value;
+  if(event.target.id==='p-pair-pin') {
+    pairPin=event.target.value;
+    paint('.p-pin',[...pairPin].map(digit=>'<span>'+esc(digit)+'</span>').join(''));
+  }
+  if(event.target.id==='p-app-search') {
+    search=event.target.value;
+    paint('#p-app-results',appResults((state.apps||[]).filter(item=>item.name.toLowerCase().includes(search.toLowerCase())&&
+      (filter==='all'||(filter==='recent'?item.recent:item.favorite)))));
+  }
+});
+document.addEventListener('submit', event => {
+  event.preventDefault();
+  if(event.target.id==='p-new-form') msg('save-new',{name:newName,address:newAddress});
+  if(event.target.id==='p-route-form') msg('route-add',{name:routeName,address:routeAddress,tunnel:routeTunnel});
+  if(event.target.id==='p-route-rename') msg('route-rename',{id:renameRouteId,name:renameRouteValue});
+  if(event.target.id==='p-remark-form') msg('save-remark',{name:remarkDraft});
+  if(event.target.id==='p-address-form') msg('save-address',{address:addressDraft});
+  if(event.target.id==='p-pair-form') msg('pair-submit',{pin:pairPin});
+  if(event.target.id==='p-auth-form') {
+    const input=$('#p-auth-password');
+    if(input.value) msg('answer-password',{password:input.value});
+    input.value='';
+  }
+});
+document.addEventListener('keydown', event => {
+  if(event.isComposing) return;
+  if(event.key==='Escape') { event.preventDefault();msg(state.modal||state.menu?'close':'cancel-startup');return; }
+  const surface=state.modal?$('#p-modal'):state.menu?$('#p-context'):null;
+  const arrows=state.menu && ['ArrowUp','ArrowDown','Home','End'].includes(event.key);
+  if(!surface || (event.key!=='Tab' && !arrows)) return;
+  const items=[...surface.querySelectorAll(focusable)].filter(node=>node.getClientRects().length);
+  if(!items.length) return;
+  event.preventDefault();
+  const index=items.indexOf(document.activeElement);
+  const backwards=event.shiftKey||event.key==='ArrowUp';
+  const next=event.key==='Home'?0:event.key==='End'?items.length-1:
+    index<0?(backwards?items.length-1:0):(index+(backwards?-1:1)+items.length)%items.length;
+  items[next].focus();
+});
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 pub trait VideoSink {
     #[allow(clippy::too_many_arguments)]
@@ -53,14 +53,20 @@ pub trait ClientPlatformBridge: Send + Sync + 'static {
     }
 }
 
-static PLATFORM_BRIDGE: OnceLock<Arc<dyn ClientPlatformBridge>> = OnceLock::new();
+static PLATFORM_BRIDGE: Mutex<Option<Arc<dyn ClientPlatformBridge>>> = Mutex::new(None);
 
-pub fn register_platform_bridge(bridge: Arc<dyn ClientPlatformBridge>) {
-    let _ = PLATFORM_BRIDGE.set(bridge);
+pub fn register_platform_bridge(bridge: Arc<dyn ClientPlatformBridge>) -> bool {
+    crate::session::with_idle_lifecycle(|| {
+        let Ok(mut current) = PLATFORM_BRIDGE.lock() else {
+            return false;
+        };
+        *current = Some(bridge);
+        true
+    })
 }
 
-pub fn bridge() -> Option<&'static Arc<dyn ClientPlatformBridge>> {
-    PLATFORM_BRIDGE.get()
+pub fn bridge() -> Option<Arc<dyn ClientPlatformBridge>> {
+    PLATFORM_BRIDGE.lock().ok()?.clone()
 }
 
 pub fn cl_stage_starting(stage: i32) {

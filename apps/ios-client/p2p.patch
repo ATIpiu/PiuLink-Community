@@ -7,7 +7,7 @@ index 49c4417..0b6a9ad 100644
  #import "DiscoveryManager.h"
  #import "PiuLinkInvite.h"
 +#if !TARGET_OS_TV
-+#import <Mobile/Mobile.h>
++#import "../PLMobileBridge.h"
 +static MobileSession* directSession;
 +static NSString* directHost;
 +#endif

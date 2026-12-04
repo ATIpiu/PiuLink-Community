@@ -1,4 +1,4 @@
-#[path = "../../integration/wire/layout.rs"]
+#[path = "layout.rs"]
 mod layout;
 
 /// GameStream carries a two-bit block number and ten bits for the source count.

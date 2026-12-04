@@ -17,6 +17,9 @@ public sealed record DeviceAccessClientResult(string Status, string? LaunchPermi
 
 public static class DeviceAccessClient
 {
+    private static readonly TimeSpan OwnerApprovalResponseTimeout = TimeSpan.FromSeconds(70);
+    private static readonly TimeSpan LegacyApprovalCloseThreshold = TimeSpan.FromSeconds(24);
+
     [SupportedOSPlatform("windows")]
     public static Task<DeviceAccessClientResult> AuthorizeAsync(Stream transport, string hostKey,
         X509Certificate2 streamIdentity, WindowsDeviceKey deviceKey, string? deviceName, string? password,
@@ -55,11 +58,13 @@ public static class DeviceAccessClient
         var signed = await sign(challenge.Nonce, streamFingerprint, token).ConfigureAwait(false);
         var proof = new DeviceAccessProtocol.Proof(signed.Key, signed.Signature, deviceName, password, invitation, requestApproval, directAddress);
         await DeviceAccessProtocol.WriteAsync(tls, proof, token).ConfigureAwait(false);
+        using var approvalDeadline = requestApproval ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
+        approvalDeadline?.CancelAfter(OwnerApprovalResponseTimeout);
         var waitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         DeviceAccessProtocol.Reply reply;
         try
         {
-            reply = await DeviceAccessProtocol.ReadAsync<DeviceAccessProtocol.Reply>(tls, token).ConfigureAwait(false);
+            reply = await DeviceAccessProtocol.ReadAsync<DeviceAccessProtocol.Reply>(tls, approvalDeadline?.Token ?? token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (requestApproval && !cancellationToken.IsCancellationRequested)
         {
@@ -67,8 +72,8 @@ public static class DeviceAccessClient
         }
         catch (IOException) when (requestApproval && !cancellationToken.IsCancellationRequested)
         {
-            // Older hosts close TLS when their 28-second approval window expires.
-            var expired = System.Diagnostics.Stopwatch.GetElapsedTime(waitStarted) >= TimeSpan.FromSeconds(27);
+            // Older hosts may close TLS without writing an explicit result.
+            var expired = System.Diagnostics.Stopwatch.GetElapsedTime(waitStarted) >= LegacyApprovalCloseThreshold;
             return new(expired ? "ApprovalTimedOut" : "ApprovalInterrupted", null);
         }
         if (reply.Status == "Authorized" ? !DeviceProof.IsFingerprint(reply.LaunchPermit) : reply.LaunchPermit is not null)

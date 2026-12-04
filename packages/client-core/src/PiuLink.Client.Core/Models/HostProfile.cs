@@ -1,5 +1,10 @@
 namespace PiuLink.Client.Core.Models;
 
+public sealed record HostPhysicalModePreference(string OutputKey, int Width, int Height, int RefreshRate);
+
+public sealed record HostConnectionRoute(Guid Id, string Label, string Address, bool UseP2p = false);
+public sealed record HostConnectionHistory(DateTimeOffset ConnectedAt, string Address, Guid? RouteId = null);
+
 public sealed record HostProfile(
     Guid Id,
     string Name,
@@ -11,7 +16,21 @@ public sealed record HostProfile(
     string[]? RecentApplications = null,
     string? MacAddress = null,
     string? InviteLink = null,
-    string? AccessHostKey = null);
+    string? AccessHostKey = null,
+    bool AppAuthorizationRequired = false,
+    HostPhysicalModePreference? PhysicalMode = null,
+    string? Remark = null,
+    HostConnectionRoute[]? ConnectionRoutes = null,
+    Guid? PreferredRouteId = null,
+    HostConnectionHistory[]? ConnectionHistory = null,
+    string[]? FavoriteApplications = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? PairedHostId { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string DisplayName => string.IsNullOrWhiteSpace(Remark) ? Name : Remark;
+}
 
 public sealed record HostProbeResult(
     bool IsReachable,

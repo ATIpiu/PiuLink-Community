@@ -19,6 +19,7 @@ use tokio::{
 
 const STREAM_ERROR: VarInt = VarInt::from_u32(0x5049);
 const MAX_ACTIVE_STREAMS: usize = 64;
+const TCP_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct StartedForwarders {
     pub file_transfer_port: u16,
@@ -121,7 +122,9 @@ pub async fn start_forwarders(
                     connection.clone(),
                     forward_ip,
                     allowed,
-                    Some((FILE_TRANSFER_PORT, target_override)),
+                    [(FILE_TRANSFER_PORT, target_override)]
+                        .into_iter()
+                        .collect(),
                     limit.clone(),
                     tcp_streams.clone(),
                 ));
@@ -162,7 +165,7 @@ pub async fn start_forwarders(
                 connection.clone(),
                 forward_ip,
                 allowed,
-                None,
+                cfg.host_tcp_mappings().collect(),
                 limit.clone(),
                 tcp_streams.clone(),
             ));
@@ -226,10 +229,17 @@ async fn accept_local_tcp(
         let streams = tcp_streams.clone();
         tokio::spawn(async move {
             let _admission = admission;
-            if let Ok((mut send, recv)) = conn.open_bi().await {
+            if let Ok(Ok((mut send, recv))) =
+                tokio::time::timeout(TCP_SETUP_TIMEOUT, conn.open_bi()).await
+            {
                 streams.fetch_add(1, Ordering::Relaxed);
                 let [high, low] = port.to_be_bytes();
-                if send.write_all(&[b'P', b'T', 1, high, low]).await.is_ok() {
+                if let Ok(Ok(())) = tokio::time::timeout(
+                    TCP_SETUP_TIMEOUT,
+                    send.write_all(&[b'P', b'T', 1, high, low]),
+                )
+                .await
+                {
                     let _ = proxy_tcp(tcp, send, recv).await;
                     return;
                 }
@@ -243,10 +253,11 @@ async fn accept_remote_tcp(
     connection: Connection,
     forward_ip: IpAddr,
     allowed: HashSet<u16>,
-    remap: Option<(u16, u16)>,
+    remap: HashMap<u16, u16>,
     limit: Arc<Semaphore>,
     tcp_streams: Arc<AtomicU64>,
 ) {
+    let remap = Arc::new(remap);
     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
         let Ok(admission) = limit.clone().try_acquire_owned() else {
             let _ = send.reset(STREAM_ERROR);
@@ -254,20 +265,23 @@ async fn accept_remote_tcp(
             continue;
         };
         let allowed = allowed.clone();
+        let remap = remap.clone();
         let streams = tcp_streams.clone();
         tokio::spawn(async move {
             let _admission = admission;
             let mut header = [0u8; 5];
             let observed =
-                tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut header)).await;
+                tokio::time::timeout(TCP_SETUP_TIMEOUT, recv.read_exact(&mut header)).await;
             if matches!(observed, Ok(Ok(()))) && header[..3] == [b'P', b'T', 1] {
                 let requested = u16::from_be_bytes([header[3], header[4]]);
                 if allowed.contains(&requested) {
-                    let actual_port = match remap {
-                        Some((from, to)) if requested == from => to,
-                        _ => requested,
-                    };
-                    if let Ok(tcp) = TcpStream::connect((forward_ip, actual_port)).await {
+                    let actual_port = remap.get(&requested).copied().unwrap_or(requested);
+                    if let Ok(Ok(tcp)) = tokio::time::timeout(
+                        TCP_SETUP_TIMEOUT,
+                        TcpStream::connect((forward_ip, actual_port)),
+                    )
+                    .await
+                    {
                         streams.fetch_add(1, Ordering::Relaxed);
                         let _ = proxy_tcp(tcp, send, recv).await;
                         return;
@@ -282,17 +296,21 @@ async fn accept_remote_tcp(
 
 async fn proxy_tcp(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream) -> io::Result<()> {
     let (mut local_read, mut local_write) = tcp.into_split();
-    let _ = tokio::join!(
+    let result = tokio::try_join!(
         async {
-            let _ = tokio::io::copy(&mut local_read, &mut send).await;
-            let _ = send.finish();
+            tokio::io::copy(&mut local_read, &mut send).await?;
+            send.finish().map_err(io::Error::other)
         },
         async {
-            let _ = tokio::io::copy(&mut recv, &mut local_write).await;
-            let _ = local_write.shutdown().await;
+            tokio::io::copy(&mut recv, &mut local_write).await?;
+            local_write.shutdown().await
         }
     );
-    Ok(())
+    if result.is_err() {
+        let _ = send.reset(STREAM_ERROR);
+        let _ = recv.stop(STREAM_ERROR);
+    }
+    result.map(|_| ())
 }
 
 async fn read_source_udp(
@@ -344,7 +362,19 @@ async fn read_host_udp(
     raw_out: mpsc::Sender<Vec<u8>>,
 ) {
     let mut packet = vec![0u8; 65535];
-    while let Ok(len) = sock.recv(&mut packet).await {
+    loop {
+        let len = match sock.recv(&mut packet).await {
+            Ok(len) => len,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue
+            }
+            Err(_) => break,
+        };
         if let Some(fragments) = sender.encode(port, &packet[..len]) {
             for fragment in fragments {
                 if raw_out.try_send(fragment).is_err() {

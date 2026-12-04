@@ -399,24 +399,26 @@ public partial class MainWindow
         if ((mode == OwnerConfirmationMode.LocalClick || warnBeforeHello) &&
             !ConfirmAccess(action, description, action, false, cancellationToken, mode: mode)) return false;
         if (cancellationToken.IsCancellationRequested) return false;
-        return await CompleteOwnerConfirmationAsync(mode) && !cancellationToken.IsCancellationRequested;
+        return await CompleteOwnerConfirmationAsync(mode, cancellationToken) && !cancellationToken.IsCancellationRequested;
     }
 
-    private async Task<bool> CompleteOwnerConfirmationAsync(OwnerConfirmationMode mode)
+    private async Task<bool> CompleteOwnerConfirmationAsync(OwnerConfirmationMode mode, CancellationToken cancellationToken)
     {
-        // A local confirmation applies only to the capability shown in that dialog.
-        if (mode == OwnerConfirmationMode.LocalClick)
-            return await OwnerConfirmation.GetModeAsync() == OwnerConfirmationMode.LocalClick;
-        if (mode != OwnerConfirmationMode.WindowsHello || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return false;
         try {
+            cancellationToken.ThrowIfCancellationRequested();
+            // A local confirmation applies only to the capability shown in that dialog.
+            if (mode == OwnerConfirmationMode.LocalClick)
+                return await OwnerConfirmation.GetModeAsync().WaitAsync(cancellationToken) == OwnerConfirmationMode.LocalClick;
+            if (mode != OwnerConfirmationMode.WindowsHello || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return false;
             var handle = new WindowInteropHelper(InteractionWindow).EnsureHandle();
             var verification = await UserConsentVerifierInterop.RequestVerificationForWindowAsync(handle,
-                "验证 Windows 用户身份以更改 PiuLink 连接权限。");
+                "验证 Windows 用户身份以更改 PiuLink 连接权限。").AsTask(cancellationToken);
             if (verification != UserConsentVerificationResult.Verified)
                 _ = _log.InfoAsync("access.hello_result", "access", "Windows Hello did not verify",
                     fields: new Dictionary<string, object?> { ["result"] = verification.ToString() });
             return verification == UserConsentVerificationResult.Verified;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return false; }
         catch (Exception error)
         {
             _ = _log.ErrorAsync("access.hello_failed", "access", "Could not request Windows Hello verification", error,

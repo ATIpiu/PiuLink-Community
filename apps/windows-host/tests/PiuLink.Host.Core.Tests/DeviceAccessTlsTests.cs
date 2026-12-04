@@ -6,10 +6,10 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using PiuLink.Client.Core.Networking;
 using PiuLink.Host.Core.Access;
+using PiuLink.Rendezvous;
 
 namespace PiuLink.Host.Core.Tests;
 
-[SupportedOSPlatform("windows")]
 internal static class DeviceAccessTlsTests
 {
     public static async Task Run()
@@ -24,9 +24,9 @@ internal static class DeviceAccessTlsTests
         {
             using var serverCertificate = Certificate("Host");
             using var clientCertificate = Certificate("Tablet");
-            using var deviceKey = WindowsDeviceKey.OpenOrCreate(name);
-            using var copiedDevice = WindowsDeviceKey.OpenOrCreate($"{name} copy");
             var hostKey = Convert.ToHexString(SHA256.HashData(serverCertificate.PublicKey.ExportSubjectPublicKeyInfo()));
+            using var deviceKey = new TestDeviceKey(name);
+            using var copiedDevice = new TestDeviceKey($"{name} copy");
             var streamCertificate = clientCertificate.GetCertHashString(HashAlgorithmName.SHA256);
             var fingerprint = Convert.ToHexString(SHA256.HashData(deviceKey.GetPublicKey()));
             var clock = new ApprovalClock();
@@ -105,12 +105,13 @@ internal static class DeviceAccessTlsTests
                 "The same invitation could not start a password-authorized session after unanswered approval.");
             Require(authority.RemoveDeviceFromLocalOwner(fingerprint), "Could not reset the password fallback fixture.");
             allow = true;
-            beforeDecision = () => clock.Advance(TimeSpan.FromSeconds(31));
+            beforeDecision = () => clock.Advance(TimeSpan.FromSeconds(61));
             Require((await Connect(deviceKey, hostKey, null, null, true, true)).Status == "ProofRejected", "Expired approval issued a permit.");
             beforeDecision = () => authority.SetPassword(password);
             Require((await Connect(deviceKey, hostKey, null, null, true, true)).Status == "ProofRejected", "Password change did not cancel pending approval.");
-            beforeDecision = null;
+            beforeDecision = () => clock.Advance(TimeSpan.FromSeconds(31));
             var once = await Connect(deviceKey, hostKey, null, null, true, true);
+            beforeDecision = null;
             Require(authority.ConsumeLaunchPermit(once.LaunchPermit, streamCertificate, route), "Owner approval did not issue a permit.");
             Require(!authority.ConsumeLaunchPermit(once.LaunchPermit, streamCertificate, route), "Single approval was reusable.");
             Require((await Connect(deviceKey, hostKey, null, null)).Status == "PasswordRequired", "Single approval trusted the device.");
@@ -151,7 +152,7 @@ internal static class DeviceAccessTlsTests
             Require((await Connect(deviceKey, hostKey, null, null)).Status == "PasswordRequired", "Canceled trust still bypassed password.");
             return;
 
-            async Task<DeviceAccessClientResult> Connect(WindowsDeviceKey key, string expectedHost, string? suppliedPassword, byte[]? suppliedInvite, bool ask = false, bool direct = false,
+            async Task<DeviceAccessClientResult> Connect(TestDeviceKey key, string expectedHost, string? suppliedPassword, byte[]? suppliedInvite, bool ask = false, bool direct = false,
                 CancellationToken cancellation = default)
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -162,7 +163,8 @@ internal static class DeviceAccessTlsTests
                 {
                     await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, timeout.Token);
                     return await DeviceAccessClient.AuthorizeAsync(client.GetStream(), expectedHost,
-                        clientCertificate, key, "Tablet", suppliedPassword, suppliedInvite, clientTimeout.Token, ask, direct);
+                        clientCertificate, (nonce, pin, _) => Task.FromResult((key.GetPublicKey(), key.Sign(expectedHost, nonce, pin))),
+                        "Tablet", suppliedPassword, suppliedInvite, clientTimeout.Token, ask, direct);
                 }
                 finally
                 {
@@ -181,9 +183,31 @@ internal static class DeviceAccessTlsTests
         finally
         {
             listener.Stop();
-            RemoveTestKey(name);
-            RemoveTestKey($"{name} copy");
+            if (OperatingSystem.IsWindows())
+            {
+                RemoveTestKey(name);
+                RemoveTestKey($"{name} copy");
+            }
             if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    private sealed class TestDeviceKey(string name) : IDisposable
+    {
+        private readonly WindowsDeviceKey? windows = OperatingSystem.IsWindows() ? WindowsDeviceKey.OpenOrCreate(name) : null;
+        private readonly ECDsa? portable = OperatingSystem.IsWindows() ? null : ECDsa.Create(ECCurve.NamedCurves.nistP256);
+
+        public byte[] GetPublicKey() => OperatingSystem.IsWindows() ? windows!.GetPublicKey() : portable!.ExportSubjectPublicKeyInfo();
+
+        public byte[] Sign(string host, string nonce, string certificate) => OperatingSystem.IsWindows()
+            ? windows!.SignChallenge(host, nonce, certificate)
+            : portable!.SignData(DeviceProof.Transcript(host, nonce, certificate), HashAlgorithmName.SHA256,
+                DSASignatureFormat.Rfc3279DerSequence);
+
+        public void Dispose()
+        {
+            if (OperatingSystem.IsWindows()) windows!.Dispose();
+            portable?.Dispose();
         }
     }
 
@@ -203,6 +227,7 @@ internal static class DeviceAccessTlsTests
         return new X509Certificate2(issued.Export(X509ContentType.Pkcs12), (string?)null, X509KeyStorageFlags.UserKeySet);
     }
 
+    [SupportedOSPlatform("windows")]
     private static void RemoveTestKey(string name)
     {
         foreach (var provider in new[] { CngProvider.MicrosoftPlatformCryptoProvider, CngProvider.MicrosoftSoftwareKeyStorageProvider })

@@ -5,6 +5,8 @@ pub use piulink_wire::{
     android_feedback as client_feedback,
     android_host_xml as client_host_xml,
     android_input_worker as input_worker,
+    android_stream_settings as stream_settings,
+    android_viewport as viewport,
     android_video_final_gate as client_video_final_gate,
     android_video_header_state as client_video_header_state,
     android_video_packet_sequence as client_video_packet_sequence,

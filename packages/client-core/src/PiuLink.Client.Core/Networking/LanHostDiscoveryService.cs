@@ -5,7 +5,10 @@ using System.Xml.Linq;
 
 namespace PiuLink.Client.Core.Networking;
 
-public sealed record DiscoveredHost(string Name, string Address);
+public sealed record DiscoveredHost(string Name, string Address)
+{
+    public Guid? HostId { get; init; }
+}
 
 public sealed class LanHostDiscoveryService
 {
@@ -19,21 +22,37 @@ public sealed class LanHostDiscoveryService
             .Where(u => u.Address.AddressFamily == AddressFamily.InterNetwork && u.PrefixLength is >= 24 and <= 30 && IsLan(u.Address))
             .SelectMany(u => Candidates(u.Address, u.PrefixLength))
             .Where(address => !local.Contains(address)).Distinct().ToArray();
-        using var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
-        return await ProbeAddressesAsync(client, addresses, cancellationToken).ConfigureAwait(false);
+        return await ProbeEndpointsAsync(addresses.SelectMany(HostEndpoint.StandardEndpoints), cancellationToken).ConfigureAwait(false);
     }
 
-    internal static async Task<IReadOnlyList<DiscoveredHost>> ProbeAddressesAsync(HttpClient client,
-        IEnumerable<string> addresses, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<DiscoveredHost>> ProbeEndpointsAsync(IEnumerable<HostEndpoint> endpoints,
+        CancellationToken cancellationToken = default)
+    {
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
+        return await ProbeEndpointsAsync(client, endpoints, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static Task<IReadOnlyList<DiscoveredHost>> ProbeAddressesAsync(HttpClient client,
+        IEnumerable<string> addresses, CancellationToken cancellationToken) =>
+        ProbeEndpointsAsync(client, addresses.SelectMany(HostEndpoint.StandardEndpoints), cancellationToken);
+
+    internal static async Task<IReadOnlyList<DiscoveredHost>> ProbeEndpointsAsync(HttpClient client,
+        IEnumerable<HostEndpoint> endpoints, CancellationToken cancellationToken)
     {
         using var gate = new SemaphoreSlim(48);
-        var results = await Task.WhenAll(addresses.Select(async address =>
+        var results = await Task.WhenAll(endpoints.Distinct().Select(async endpoint =>
         {
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try { return await ProbeAsync(client, address, cancellationToken).ConfigureAwait(false); }
+            try { return (Endpoint: endpoint, Host: await ProbeAsync(client, endpoint, cancellationToken).ConfigureAwait(false)); }
             finally { gate.Release(); }
         })).ConfigureAwait(false);
-        return results.Where(r => r is not null).Cast<DiscoveredHost>().OrderBy(r => r.Name).ToArray();
+        return results.Where(result => result.Host is not null)
+            .OrderByDescending(result => result.Endpoint.Port == HostEndpoint.DefaultSunshineHttpPort)
+            .DistinctBy(result => (result.Endpoint.Host, result.Host!.HostId,
+                result.Host.HostId.HasValue &&
+                    result.Endpoint.Port is HostEndpoint.DefaultSunshineHttpPort or HostEndpoint.LegacySunshineHttpPort
+                    ? HostEndpoint.DefaultSunshineHttpPort : result.Endpoint.Port))
+            .Select(result => result.Host!).OrderBy(host => host.Name).ToArray();
     }
 
     private static bool IsLan(IPAddress address)
@@ -50,12 +69,13 @@ public sealed class LanHostDiscoveryService
             yield return new IPAddress(BitConverter.GetBytes(candidate).Reverse().ToArray()).ToString();
     }
 
-    private static async Task<DiscoveredHost?> ProbeAsync(HttpClient client, string address, CancellationToken token)
+    private static async Task<DiscoveredHost?> ProbeAsync(HttpClient client, HostEndpoint endpoint, CancellationToken token)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(450);
         try
         {
-            using var response = await client.GetAsync($"http://{address}:{HostEndpoint.DefaultSunshineHttpPort}/serverinfo",
+            var uri = new UriBuilder("http", endpoint.Host, endpoint.Port, "serverinfo").Uri;
+            using var response = await client.GetAsync(uri,
                 HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode) return null;
             await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
@@ -68,10 +88,13 @@ public sealed class LanHostDiscoveryService
                 output.Write(buffer, 0, count);
             }
             var xml = System.Text.Encoding.UTF8.GetString(output.ToArray());
-            var root = XDocument.Parse(xml); var version = root.Descendants("appversion").FirstOrDefault()?.Value;
-            if (string.IsNullOrWhiteSpace(version)) return null;
-            var name = root.Descendants("hostname").FirstOrDefault()?.Value;
-            return new(string.IsNullOrWhiteSpace(name) ? address : name.Trim(), address);
+            var root = XDocument.Parse(xml).Root;
+            if (root?.Name != "root" || root.Attribute("status_code")?.Value is not (null or "200") ||
+                string.IsNullOrWhiteSpace(root.Element("appversion")?.Value)) return null;
+            var name = root.Element("hostname")?.Value;
+            string address = endpoint.MoonlightTarget;
+            var hostId = Guid.TryParse(root.Element("uniqueid")?.Value, out var id) && id != Guid.Empty ? id : (Guid?)null;
+            return new(string.IsNullOrWhiteSpace(name) ? address : name.Trim(), address) { HostId = hostId };
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return null; }
         catch (Exception error) when (error is HttpRequestException or IOException or System.Xml.XmlException) { return null; }

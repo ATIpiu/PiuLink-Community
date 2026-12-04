@@ -111,3 +111,69 @@ pub unsafe extern "C" fn pl_client_opus_sdp(
         .err()
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn negotiate(
+        payload: &CStr,
+        channels: i32,
+    ) -> (i32, OpusConfiguration, OpusConfiguration, bool) {
+        let mut normal = OpusConfiguration::EMPTY;
+        let mut high = OpusConfiguration::EMPTY;
+        let mut high_supported = false;
+        let result = unsafe {
+            pl_client_opus_sdp(
+                payload.as_ptr(),
+                channels,
+                &mut normal,
+                &mut high,
+                &mut high_supported,
+            )
+        };
+        (result, normal, high, high_supported)
+    }
+
+    #[test]
+    fn keeps_stereo_and_legacy_surround_defaults() {
+        let (result, stereo, _, high_supported) = negotiate(c"", 2);
+        assert_eq!(result, 0);
+        assert_eq!(
+            (
+                stereo.sample_rate,
+                stereo.channel_count,
+                stereo.streams,
+                stereo.coupled_streams
+            ),
+            (48000, 2, 1, 1)
+        );
+        assert_eq!(&stereo.mapping[..2], &[0, 1]);
+        assert!(!high_supported);
+
+        let (result, surround, _, high_supported) = negotiate(c"", 6);
+        assert_eq!(result, 0);
+        assert_eq!((surround.streams, surround.coupled_streams), (4, 2));
+        assert_eq!(&surround.mapping[..6], &[0, 4, 1, 5, 2, 3]);
+        assert!(!high_supported);
+    }
+
+    #[test]
+    fn reads_both_surround_modes_and_reorders_only_normal_mapping() {
+        let (result, normal, high, high_supported) = negotiate(
+            c"a=fmtp:97 surround-params=642012345\r\na=fmtp:97 surround-params=660543210\r\n",
+            6,
+        );
+        assert_eq!(result, 0);
+        assert_eq!(&normal.mapping[..6], &[0, 1, 2, 5, 3, 4]);
+        assert_eq!(&high.mapping[..6], &[5, 4, 3, 2, 1, 0]);
+        assert!(high_supported);
+    }
+
+    #[test]
+    fn rejects_truncated_surround_mapping() {
+        let (result, _, _, high_supported) = negotiate(c"a=fmtp:97 surround-params=642012", 6);
+        assert_eq!(result, -3);
+        assert!(!high_supported);
+    }
+}

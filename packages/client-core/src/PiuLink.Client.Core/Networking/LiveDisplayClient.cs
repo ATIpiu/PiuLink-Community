@@ -13,18 +13,19 @@ public sealed record LiveCaptureResult(LiveCaptureTarget Capture, HostDisplayMod
 
 public sealed partial class HostCompanionClient
 {
-    private sealed record LiveSessionDisplayState(LiveSessionOutput[]? Outputs, HostDisplayMode? EncodedVideo,
+    private sealed record LiveSessionDisplayState(LiveSessionOutputResponse[]? Outputs, HostDisplayMode? EncodedVideo,
         VirtualDesktopSettings? CaptureDesktop, VirtualDesktopSettings? VirtualDesktop);
-    private sealed record LiveSessionOutput(string? Key, bool Capture, bool Active, string? Name, bool Virtual);
+    private sealed record LiveSessionOutputResponse(string? Key, bool Capture, bool Active, string? Name, bool Virtual);
 
     public async Task<LiveDisplayMenu> GetLiveDisplayMenuAsync(HostEndpoint endpoint, string sessionId,
         CancellationToken token)
     {
         ValidateLiveSession(sessionId);
-        using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
-        var client = paired ?? _http;
-        var state = await ReadLiveSessionAsync(endpoint, client, new { sessionId, action = "list" }, token);
-        var inventory = await ReadInventoryAsync(endpoint, client, token);
+        using var paired = await OpenPairedAsync(endpoint, token);
+        var client = paired?.Client ?? _http;
+        int port = paired?.CompanionPort ?? DefaultPort;
+        var state = await ReadLiveSessionAsync(endpoint, port, client, new { sessionId, action = "list" }, token);
+        var inventory = await ReadInventoryAsync(endpoint, port, client, token);
         return new LiveDisplayMenu(FindLiveCaptures(state, inventory), FindLiveDesktop(state));
     }
 
@@ -33,17 +34,18 @@ public sealed partial class HostCompanionClient
     {
         ValidateLiveSession(sessionId);
         ArgumentNullException.ThrowIfNull(target);
-        using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
-        var client = paired ?? _http;
-        var state = await ReadLiveSessionAsync(endpoint, client, new { sessionId, action = "list" }, token);
-        var inventory = await ReadInventoryAsync(endpoint, client, token);
+        using var paired = await OpenPairedAsync(endpoint, token);
+        var client = paired?.Client ?? _http;
+        int port = paired?.CompanionPort ?? DefaultPort;
+        var state = await ReadLiveSessionAsync(endpoint, port, client, new { sessionId, action = "list" }, token);
+        var inventory = await ReadInventoryAsync(endpoint, port, client, token);
         var selected = FindLiveCaptures(state, inventory).SingleOrDefault(option =>
             SameId(option.DeviceId, target.DeviceId) && SameId(option.Key, target.Key));
         if (selected is null)
             throw new IOException("显示器状态已更改。请刷新显示器后重新选择。");
         if (!selected.IsCurrent)
         {
-            state = await ReadLiveSessionAsync(endpoint, client,
+            state = await ReadLiveSessionAsync(endpoint, port, client,
                 new { sessionId, action = "capture", key = selected.DeviceId }, token);
             if (FindActiveCapture(state) is not { } capture || !SameId(capture.Key, selected.Key))
                 throw new IOException("主机没有确认切换到所选显示器。");
@@ -58,15 +60,16 @@ public sealed partial class HostCompanionClient
         ValidateLiveSession(sessionId);
         if (!IsCaptureKey(captureKey)) throw new ArgumentException("Invalid capture key.", nameof(captureKey));
         ArgumentNullException.ThrowIfNull(requested);
-        using var paired = _ownsClient ? await Streaming.QtCompanionIdentity.CreateClientAsync(endpoint, token) : null;
-        var client = paired ?? _http;
-        var state = await ReadLiveSessionAsync(endpoint, client, new { sessionId, action = "list" }, token);
+        using var paired = await OpenPairedAsync(endpoint, token);
+        var client = paired?.Client ?? _http;
+        int port = paired?.CompanionPort ?? DefaultPort;
+        var state = await ReadLiveSessionAsync(endpoint, port, client, new { sessionId, action = "list" }, token);
         if (FindLiveDesktop(state) is not { } before || !SameId(before.Key, captureKey) || !before.Modes.Contains(requested))
             throw new IOException("当前采集屏已改变，或主机不再提供此桌面分辨率。");
         if (before.Current == requested && MatchesSize(before.EncodedVideo, requested)) return before;
 
         var action = state.CaptureDesktop is not null ? "resize-display-stream" : "resize-stream";
-        var confirmed = await ReadLiveSessionAsync(endpoint, client,
+        var confirmed = await ReadLiveSessionAsync(endpoint, port, client,
             new { sessionId, action, key = before.Key, requested.Width, requested.Height }, token);
         if (FindLiveDesktop(confirmed) is not { } after || !SameId(after.Key, before.Key) ||
             after.Current != requested || !MatchesSize(after.EncodedVideo, requested))
@@ -80,10 +83,10 @@ public sealed partial class HostCompanionClient
             throw new ArgumentException("Invalid stream session ID.", nameof(sessionId));
     }
 
-    private static async Task<LiveSessionDisplayState> ReadLiveSessionAsync<T>(HostEndpoint endpoint,
+    private static async Task<LiveSessionDisplayState> ReadLiveSessionAsync<T>(HostEndpoint endpoint, int port,
         HttpClient client, T payload, CancellationToken token)
     {
-        var address = new UriBuilder("https", endpoint.Host, 48011, "/v1/displays/session").Uri;
+        var address = HttpsEndpoint(endpoint, port, "/v1/displays/session");
         using var request = new HttpRequestMessage(HttpMethod.Post, address) { Content = JsonContent.Create(payload, options: Json) };
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         if (response.StatusCode == HttpStatusCode.Conflict)
@@ -137,10 +140,10 @@ public sealed partial class HostCompanionClient
             .Where(group => group.Count() == 1).Select(group => group.Single()).ToArray();
     }
 
-    private static bool SameOutputLabel(LiveSessionOutput output, string? name, bool isVirtual) =>
+    private static bool SameOutputLabel(LiveSessionOutputResponse output, string? name, bool isVirtual) =>
         output.Virtual == isVirtual && !string.IsNullOrWhiteSpace(name) && SameId(output.Name, name);
 
-    private static LiveSessionOutput? FindActiveCapture(LiveSessionDisplayState state)
+    private static LiveSessionOutputResponse? FindActiveCapture(LiveSessionDisplayState state)
     {
         if (state.Outputs is not { } outputs) return null;
         var reported = outputs.Where(output => output is { Capture: true, Active: true }).Take(2).ToArray();
