@@ -40,12 +40,13 @@ public sealed partial class MainWindow
         var create = new Button { Content = "创建直连邀请" };
         var copy = new Button { Content = "复制邀请链接" };
         var revoke = new Button { Content = "撤销邀请" };
-        var copyQuick = new Button { Content = "复制连接邀请", Classes = { "connect" }, MinHeight = 36 };
-        var scanQuick = new Button { Content = "扫码配对", MinHeight = 36 };
-        var closeQuick = new Button { Content = "关闭邀请", MinHeight = 36, IsVisible = false };
+        var copyQuick = new Button { Content = "复制连接邀请", Classes = { "host-compact" } };
+        var scanQuick = new Button { Content = "扫码配对", Classes = { "connect", "host-compact" } };
+        var closeQuick = new Button { Content = "关闭邀请", Classes = { "host-compact" }, IsVisible = false };
         var qrTitle = new TextBlock { Text = "二维码配对卡", FontWeight = FontWeight.SemiBold, TextAlignment = TextAlignment.Center };
         var qrPlaceholder = new Button
         {
+            Classes = { "host-qr-placeholder" },
             Content = new StackPanel
             {
                 Spacing = 7,
@@ -53,6 +54,7 @@ public sealed partial class MainWindow
                     new TextBlock { Text = "点击展开手机扫码", Classes = { "hint" }, FontSize = 11, TextAlignment = TextAlignment.Center } },
             },
             HorizontalContentAlignment = HorizontalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalContentAlignment = VerticalAlignment.Center,
             MinHeight = 120,
         };
@@ -68,11 +70,12 @@ public sealed partial class MainWindow
         var qrContent = new Panel { Children = { qrPlaceholder, qrLive } };
         var qrCard = new Border
         {
+            Name = "HostInviteQrCard",
             Width = 144, Padding = new Thickness(9), CornerRadius = new CornerRadius(18),
             Background = new SolidColorBrush(Color.Parse("#25272D")), BorderBrush = new SolidColorBrush(Color.Parse("#24FFFFFF")),
             BorderThickness = new Thickness(1), Child = qrContent,
         };
-        var details = new Expander { Header = "邀请设置" };
+        var details = new Expander { Header = "邀请设置", Classes = { "host-disclosure" } };
         Action<bool> showAccess = _ => details.IsExpanded = true;
         HostInvite? displayedQr = null;
         Bitmap? qrBitmap = null;
@@ -384,7 +387,7 @@ public sealed partial class MainWindow
             HostHint("直连邀请使用局域网或虚拟组网。外部 P2P 使用邀请服务。邀请有效期为两分钟。"),
             addressField, external, Flow(create, copy, revoke, refresh),
         } };
-        var view = new StackPanel { Spacing = 8, Children = { status, Flow(copyQuick, scanQuick, closeQuick), feedback, details } };
+        var view = new StackPanel { Spacing = 5, Children = { status, Flow(scanQuick, copyQuick, closeQuick), feedback, details } };
         Sync();
         return (view, qrCard, UpdateControls, Refresh, StopRegistrationAsync, action => showAccess = action, QuickInviteAsync);
     }

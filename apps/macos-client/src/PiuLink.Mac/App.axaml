@@ -132,15 +132,32 @@
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="BorderBrush" Value="#34363C" />
     </Style>
-    <Style Selector="Border.client-mode-bar">
-      <Setter Property="Background" Value="#151619" />
-      <Setter Property="BorderBrush" Value="#34363C" />
-      <Setter Property="BorderThickness" Value="0,0,0,1" />
+    <Style Selector="Button.host-compact, Button.window-header-action">
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="MinHeight" Value="34" />
       <Setter Property="Padding" Value="12,5" />
     </Style>
-    <Style Selector="Border.client-mode-bar Button">
-      <Setter Property="MinHeight" Value="30" />
-      <Setter Property="Padding" Value="10,3" />
+    <Style Selector="Button.host-qr-placeholder">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Padding" Value="6" />
+    </Style>
+    <Style Selector="Button.host-qr-placeholder /template/ ContentPresenter#PART_ContentPresenter, Button.host-qr-placeholder:disabled /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+    </Style>
+    <Style Selector="Button.host-qr-placeholder:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#34373E" />
+    </Style>
+    <Style Selector="Expander.host-disclosure /template/ ToggleButton#ExpanderHeader">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="#34363C" />
+      <Setter Property="Padding" Value="10,4" />
+      <Setter Property="MinHeight" Value="32" />
+      <Setter Property="FontSize" Value="13" />
+    </Style>
+    <Style Selector="Expander.host-disclosure /template/ ToggleButton#ExpanderHeader /template/ ContentPresenter">
+      <Setter Property="Background" Value="#23252A" />
+      <Setter Property="BorderBrush" Value="#34363C" />
     </Style>
     <Style Selector="Border.card.client-card">
       <Setter Property="Padding" Value="16" />

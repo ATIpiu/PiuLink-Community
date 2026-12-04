@@ -84,10 +84,18 @@ internal static class Program
                 .Single(item => Equals(item.Content, RouteLabel(label)) && item.GroupName is "MacWorkspace" or "Workspace")
                 .IsChecked = true;
             Border ClientFooter() => ((Grid)window.Content!).Children.OfType<Border>().Single(border => border.Classes.Contains("status"));
+            Border HostQr() => window.GetVisualDescendants().OfType<Border>().Single(border => border.Name == "HostInviteQrCard");
+            void SaveWorkspaceImage(string name)
+            {
+                using var image = new RenderTargetBitmap(PixelSize.FromSize(window.ClientSize, 1), new Vector(96, 96));
+                image.Render(window);
+                image.Save(Path.Combine(directory, name + ".png"));
+            }
             await WaitAsync(() => Field<Button>("connect").IsEffectivelyEnabled, token);
             Check(Field<ComboBox>("hosts").SelectedIndex == 0, "recent computer and app restore");
             if (OperatingSystem.IsMacOS())
             {
+                SaveWorkspaceImage("desktop-client-connection-wide");
                 var secret = new SecureEntryTextBox { PasswordChar = '●', Text = "test-fixture-input" };
                 var peer = Avalonia.Automation.Peers.ControlAutomationPeer.CreatePeerForElement(secret);
                 var value = (Avalonia.Automation.Provider.IValueProvider)peer;
@@ -193,9 +201,11 @@ internal static class Program
                 Check(hostSections.Select(HostSectionName).SequenceEqual(["连接", "屏幕", "设备", "网络", "偏好设置"]),
                     "Mac Host uses the upstream five-section sidebar");
                 Check(!ClientFooter().IsVisible && Control<Button>("启动主机").IsEffectivelyVisible &&
-                      Control<Button>("连接密码与授权").IsEffectivelyVisible &&
-                      window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "快捷控制中心" && text.IsEffectivelyVisible),
-                    "Mac Host opens to its connection hero and control center");
+                      Control<Button>("连接密码与授权").IsEffectivelyVisible,
+                    "Mac Host opens to its connection hero with access settings");
+                Check(Grid.GetColumn(HostQr()) == 1 && Control<Button>("返回连接").IsEffectivelyVisible,
+                    "the wide Host places the invitation alongside the controls and the return action in the sidebar");
+                SaveWorkspaceImage("desktop-host-connection-wide");
                 Check(!Control<Button>("扫码配对").IsEnabled && !Control<Button>("复制连接邀请").IsEnabled,
                     "Mac Host invitation shortcuts require a running host");
                 var inviteDetails = window.GetVisualDescendants().OfType<Expander>().Single(item => Equals(item.Header, "邀请设置"));
@@ -258,6 +268,8 @@ internal static class Program
                 Check(window.GetVisualDescendants().OfType<ComboBox>().Any(combo =>
                         combo.SelectedItem?.ToString() == "主屏幕（自动）"),
                     "Mac capture screen defaults to the automatic main display");
+                HostSection("连接");
+                inviteDetails.IsExpanded = false;
             }
             else
             {
@@ -376,14 +388,16 @@ internal static class Program
                     Check(ClientFooter().IsVisible, "Client device management retains its status footer");
                 var viewport = grid.Children.OfType<ScrollViewer>().Single();
                 if (section == "本机被控")
+                {
                     Check(!viewport.IsVisible && Control<Button>("返回连接").IsEffectivelyVisible,
                         "the native Host workspace receives the full viewport and exposes the client switch");
+                    Check(Grid.GetRow(HostQr()) == 1 && Grid.GetColumn(HostQr()) == 0,
+                        "the narrow Host stacks the invitation below the controls");
+                }
                 else
                     Check(viewport.Bounds.Right <= size.Width + 1 && viewport.Extent.Width <= viewport.Viewport.Width + 1,
                         section + " fits the compact content column");
-                using var image = new RenderTargetBitmap(PixelSize.FromSize(size, 1), new Vector(96, 96));
-                image.Render(window);
-                image.Save(Path.Combine(directory, imageName + ".png"));
+                SaveWorkspaceImage(imageName);
             }
             if (OperatingSystem.IsMacOS())
             {

@@ -36,7 +36,8 @@ public sealed partial class MainWindow
             }
             finally { inviteChanges.Release(); }
         }
-        var (page, navigation, viewport, pageTitle, pageSubtitle, scroll, refreshStatus) = CreateHostWorkspace();
+        var (page, navigation, viewport, pageTitle, pageSubtitle, scroll, refreshStatus) =
+            CreateHostWorkspace(() => returnToClientConnection?.Invoke());
         var (publishedAppsCard, syncPublishedApps, refreshPublishedApps) = CreatePublishedAppsCard(host);
         Func<MacHostAccessSettings, Task> onAccessSaved = _ => Task.CompletedTask;
         var (accessCard, syncDeviceAccess, hasAccessPassword, refreshDeviceAccess, pollAccessApproval, setAccessHint) =
@@ -56,14 +57,18 @@ public sealed partial class MainWindow
         Avalonia.Automation.AutomationProperties.SetLiveSetting(state, Avalonia.Automation.AutomationLiveSetting.Polite);
         var onlineDot = new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(4), VerticalAlignment = VerticalAlignment.Center };
         var onlineLabel = new TextBlock { FontSize = 12, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center };
-        var deviceCount = new Button { Content = "已授权 0 台设备", FontSize = 12, Padding = new Thickness(10, 4) };
+        var deviceCount = new Button { Classes = { "host-compact" }, Content = "已授权 0 台设备" };
         var address = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
         var otherAddresses = new SelectableTextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
-        var otherConnections = new Expander { Header = "其他连接地址", Content = otherAddresses, IsVisible = false };
+        var otherConnections = new Expander
+        {
+            Header = "其他连接地址", Content = otherAddresses, IsVisible = false,
+            Classes = { "host-disclosure" },
+        };
         var copyAddress = new Button { Content = "复制连接地址" };
-        var launch = new Button { Content = "启动主机", MinHeight = 40, Classes = { "connect" } };
-        var stop = new Button { Content = "停止主机", MinHeight = 40 };
-        var configureAccess = new Button { Content = "连接密码与授权", MinHeight = 40 };
+        var launch = new Button { Content = "启动主机", Classes = { "connect", "host-compact" } };
+        var stop = new Button { Content = "停止主机", Classes = { "host-compact" } };
+        var configureAccess = new Button { Content = "连接密码与授权", Classes = { "host-compact" } };
         var startAtLogin = new CheckBox { Content = "登录后自动启动主机", IsVisible = loginStartup is not null };
         var loginSettings = new Button { Content = "打开登录项设置", IsVisible = false };
         var loginHint = HostHint(string.Empty);
@@ -810,7 +815,7 @@ public sealed partial class MainWindow
         };
         var hero = HostHero(new StackPanel
         {
-            Spacing = 8,
+            Spacing = 5,
             Children = { Flow(heroStatus, deviceCount), heroHeading, Flow(launch, stop, configureAccess), inviteCard },
         }, inviteQrCard);
         var addressPass = new Border
@@ -855,10 +860,12 @@ public sealed partial class MainWindow
         };
         var loginTile = HostCard("开机自动就绪", startAtLogin, loginHint, loginSettings);
         loginTile.IsVisible = loginStartup is not null;
+        var controlHeading = HostGroupHeader("快捷控制中心");
+        controlHeading.IsVisible = loginTile.IsVisible;
         var overview = new Control[]
         {
             liveSession, hostFeedbackCard, pendingPairing, hero,
-            HostGroupHeader("快捷控制中心"), loginTile,
+            controlHeading, loginTile,
             HostGroupHeader("直连通道与服务状态"),
             HostCard("本机连接地址", addressPass, Flow(copyAddress), otherConnections),
             HostCard("串流引擎与准入", state, Flow(openDevices)),

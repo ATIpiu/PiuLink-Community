@@ -31,40 +31,49 @@ public sealed partial class MainWindow
         HorizontalAlignment = HorizontalAlignment.Center,
     };
 
-    private static Border HostHero(Control leading, Control qr) => new()
+    private static Border HostHero(Control leading, Control qr)
     {
-        Padding = new Thickness(22, 20),
-        CornerRadius = new CornerRadius(22),
-        BorderThickness = new Thickness(1),
-        BorderBrush = HostBrush("#26FFFFFF"),
-        ClipToBounds = true,
-        Background = new LinearGradientBrush
+        var layout = new Grid
         {
-            StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
-            EndPoint = new RelativePoint(1, 1, RelativeUnit.Relative),
-            GradientStops =
-            {
-                new GradientStop(Color.Parse("#24272D"), 0),
-                new GradientStop(Color.Parse("#1E2025"), 0.55),
-                new GradientStop(Color.Parse("#191B1F"), 1),
-            },
-        },
-        Child = new DockPanel
+            RowDefinitions = new RowDefinitions("Auto,Auto"),
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            Children = { leading, qr },
+        };
+        qr.VerticalAlignment = VerticalAlignment.Center;
+        qr.HorizontalAlignment = HorizontalAlignment.Left;
+        Grid.SetColumn(qr, 1);
+        qr.Margin = new Thickness(22, 0, 0, 0);
+        var hero = new Border
         {
-            Children =
+            Padding = new Thickness(20, 16),
+            CornerRadius = new CornerRadius(20),
+            BorderThickness = new Thickness(1),
+            BorderBrush = HostBrush("#26FFFFFF"),
+            ClipToBounds = true,
+            Background = new LinearGradientBrush
             {
-                Right(qr),
-                leading,
+                StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
+                EndPoint = new RelativePoint(1, 1, RelativeUnit.Relative),
+                GradientStops =
+                {
+                    new GradientStop(Color.Parse("#24272D"), 0),
+                    new GradientStop(Color.Parse("#1E2025"), 0.55),
+                    new GradientStop(Color.Parse("#191B1F"), 1),
+                },
             },
-        },
-    };
-
-    private static Control Right(Control control)
-    {
-        DockPanel.SetDock(control, Dock.Right);
-        control.VerticalAlignment = VerticalAlignment.Center;
-        control.Margin = new Thickness(14, 0, 0, 0);
-        return control;
+            Child = layout,
+        };
+        hero.SizeChanged += (_, args) =>
+        {
+            bool narrow = args.NewSize.Width < 520;
+            int column = narrow ? 0 : 1;
+            if (Grid.GetColumn(qr) == column) return;
+            Grid.SetColumn(qr, column);
+            Grid.SetRow(qr, narrow ? 1 : 0);
+            qr.HorizontalAlignment = narrow ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+            qr.Margin = narrow ? new Thickness(0, 12, 0, 0) : new Thickness(22, 0, 0, 0);
+        };
+        return hero;
     }
 
     private static TextBlock HostGroupHeader(string text) => new()
@@ -137,7 +146,7 @@ public sealed partial class MainWindow
     }
 
     private static (Control View, StackPanel Navigation, ContentControl Content, TextBlock Title, TextBlock Subtitle,
-        ScrollViewer Scroll, Button Refresh) CreateHostWorkspace()
+        ScrollViewer Scroll, Button Refresh) CreateHostWorkspace(Action returnToClient)
     {
         var navigation = new StackPanel { Spacing = 3, Margin = new Thickness(10, 0) };
         var mark = new Border
@@ -162,9 +171,13 @@ public sealed partial class MainWindow
                 },
             },
         };
+        var back = ClientButton("返回连接", returnToClient);
+        back.Classes.AddRange(["client-rail-action", "host-compact"]);
+        back.Margin = new Thickness(10, 8, 10, 14);
+        DockPanel.SetDock(back, Dock.Bottom);
         var rail = new DockPanel
         {
-            Children = { brand, new ScrollViewer { Content = navigation } },
+            Children = { brand, back, new ScrollViewer { Content = navigation } },
         };
         DockPanel.SetDock(brand, Dock.Top);
         var sidebar = new Border

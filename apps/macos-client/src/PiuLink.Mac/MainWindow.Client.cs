@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
@@ -11,6 +12,7 @@ namespace PiuLink.Mac;
 public sealed partial class MainWindow
 {
     private RadioButton? macDevicesRoute;
+    private Action? returnToClientConnection;
     private StackPanel? macClientRecent;
 
     private string MacClientIdleStatus() => hosts.SelectedIndex < 0 ? "尚未保存电脑。"
@@ -42,6 +44,12 @@ public sealed partial class MainWindow
         var tools = new StackPanel { Spacing = 5, Children = { discovery } };
         hosts.PlaceholderText = "选择电脑";
         hosts.Classes.Add("client-device-picker");
+        hosts.ItemTemplate = new FuncDataTemplate<string>((name, _) =>
+        {
+            var label = new TextBlock { Text = name, TextTrimming = TextTrimming.CharacterEllipsis };
+            ToolTip.SetTip(label, name);
+            return label;
+        });
         var devices = new StackPanel { Spacing = 8, Children =
         {
             new TextBlock { Text = "已保存的设备", Classes = { "client-label" } }, hosts
@@ -56,42 +64,22 @@ public sealed partial class MainWindow
         Grid.SetRowSpan(sidebar, 2);
         panel.Children.Add(sidebar);
 
-        var hostWorkspace = new Grid
-        {
-            IsVisible = false,
-            RowDefinitions = new RowDefinitions("Auto,*")
-        };
-        var returnButton = ClientButton("返回连接", () =>
+        returnToClientConnection = () =>
         {
             nav.Children.OfType<RadioButton>().First().IsChecked = true;
-        });
-        var hostBar = new Border
-        {
-            Classes = { "client-mode-bar" },
-            Child = new StackPanel
-            {
-                Orientation = Orientation.Horizontal, Spacing = 12,
-                Children =
-                {
-                    returnButton,
-                    new TextBlock { Text = "本机被控", VerticalAlignment = VerticalAlignment.Center }
-                }
-            }
         };
         var hostContent = new ContentControl
         {
+            IsVisible = false,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             VerticalContentAlignment = VerticalAlignment.Stretch
         };
-        hostWorkspace.Children.Add(hostBar);
-        Grid.SetRow(hostContent, 1);
-        hostWorkspace.Children.Add(hostContent);
-        Grid.SetColumn(hostWorkspace, 1);
-        Grid.SetRowSpan(hostWorkspace, 2);
-        panel.Children.Add(hostWorkspace);
+        Grid.SetColumn(hostContent, 1);
+        Grid.SetRowSpan(hostContent, 2);
+        panel.Children.Add(hostContent);
 
         void SizeRail(double width) => panel.ColumnDefinitions[0].Width =
-            new GridLength(hostWorkspace.IsVisible ? 0 : width < 780 ? 174 : 206);
+            new GridLength(hostContent.IsVisible ? 0 : width < 780 ? 174 : 206);
         panel.SizeChanged += (_, change) => SizeRail(change.NewSize.Width);
 
         foreach (var (label, page) in pages)
@@ -120,7 +108,7 @@ public sealed partial class MainWindow
                 if (route.IsChecked != true) return;
                 bool hostMode = label == HostRoute;
                 hostContent.Content = hostMode ? page : null;
-                hostWorkspace.IsVisible = hostMode;
+                hostContent.IsVisible = hostMode;
                 sidebar.IsVisible = viewport.IsVisible = footer.IsVisible = !hostMode;
                 SizeRail(panel.Bounds.Width);
                 if (!hostMode)
@@ -367,13 +355,18 @@ public sealed partial class MainWindow
     {
         var heading = (TextBlock)page.Children[0];
         page.Children.RemoveAt(0);
-        heading.Margin = new Thickness(0, 0, 18, 2);
-        var header = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+        heading.Margin = new Thickness(0, 0, 12, 0);
+        heading.VerticalAlignment = VerticalAlignment.Center;
+        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        var controls = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
         header.Children.Add(heading);
+        header.Children.Add(controls);
+        Grid.SetColumn(controls, 1);
         foreach (var action in actions)
         {
-            action.Margin = new Thickness(0, 0, 8, 4);
-            header.Children.Add(action);
+            action.Margin = new Thickness(6, 0, 0, 0);
+            action.Classes.Add("window-header-action");
+            controls.Children.Add(action);
         }
         page.Children.Insert(0, header);
     }
