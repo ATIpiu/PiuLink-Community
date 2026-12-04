@@ -109,6 +109,80 @@
           </Setter.Value>
         </Setter>
       </Style>
+
+      <Style x:Key="MatteHeaderBrandButtonStyle" TargetType="Button">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Padding" Value="3,3,10,3" />
+        <Setter Property="MinHeight" Value="0" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="Button">
+              <Border x:Name="BrandSurface"
+                      CornerRadius="11"
+                      Background="{TemplateBinding Background}"
+                      BorderBrush="{TemplateBinding BorderBrush}"
+                      BorderThickness="{TemplateBinding BorderThickness}"
+                      Padding="{TemplateBinding Padding}">
+                <ContentPresenter HorizontalAlignment="Left" VerticalAlignment="Center" />
+              </Border>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                  <Setter TargetName="BrandSurface" Property="Background" Value="#99FFFFFF" />
+                  <Setter TargetName="BrandSurface" Property="BorderBrush" Value="{DynamicResource GlassRimBrush}" />
+                </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                  <Setter TargetName="BrandSurface" Property="Background" Value="#CCFFFFFF" />
+                  <Setter TargetName="BrandSurface" Property="Opacity" Value="0.86" />
+                </Trigger>
+                <Trigger Property="IsKeyboardFocused" Value="True">
+                  <Setter TargetName="BrandSurface" Property="BorderBrush" Value="{DynamicResource WarmAccentBrush}" />
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+
+      <Style x:Key="MatteCommunityPillButtonStyle" TargetType="Button" BasedOn="{StaticResource CompactPillButtonStyle}">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
+        <Setter Property="FontSize" Value="11.5" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="MinHeight" Value="26" />
+        <Setter Property="Padding" Value="9,3" />
+        <Setter Property="Margin" Value="2,1" />
+        <Style.Triggers>
+          <Trigger Property="IsMouseOver" Value="True">
+            <Setter Property="Background" Value="#E6FFFFFF" />
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+          </Trigger>
+        </Style.Triggers>
+      </Style>
+
+      <Style x:Key="SidebarCommunityLinkStyle" TargetType="Button" BasedOn="{StaticResource CompactPillButtonStyle}">
+        <Setter Property="Background" Value="#70FFFFFF" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
+        <Setter Property="FontSize" Value="11" />
+        <Setter Property="FontWeight" Value="Medium" />
+        <Setter Property="MinHeight" Value="24" />
+        <Setter Property="Padding" Value="7,2" />
+        <Setter Property="Margin" Value="0,0,5,5" />
+        <Style.Triggers>
+          <Trigger Property="IsMouseOver" Value="True">
+            <Setter Property="Background" Value="#EBFFFFFF" />
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+          </Trigger>
+        </Style.Triggers>
+      </Style>
     </ResourceDictionary>
   </Window.Resources>
 
@@ -179,22 +253,31 @@
 
         <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0"
                     shell:WindowChrome.IsHitTestVisibleInChrome="True">
-          <!-- Official PiuLink Portal Vector Mark (assets/brand/piulink-mark.svg) -->
-          <Border Width="28" Height="28" CornerRadius="8"
-                  Background="#D9FFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+          <Button x:Name="BrandAboutButton"
+                  Style="{StaticResource MatteHeaderBrandButtonStyle}"
+                  Click="OpenAboutCommunity_Click"
+                  ToolTip="关于 PiuLink · GitHub 开源与 BUG 反馈群"
+                  AutomationProperties.Name="关于 PiuLink · GitHub 开源与 BUG 反馈群"
                   VerticalAlignment="Center">
-            <Viewbox Width="17" Height="17" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center">
-              <Canvas Width="1024" Height="1024">
-                <Path Data="M 448 350 L 304 266 C 244 231 186 274 186 342 V 682 C 186 750 244 793 304 758 L 448 674 Z"
-                      Stroke="#3D5964" StrokeThickness="88" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
-                <Path Data="M 576 350 L 720 266 C 780 231 838 274 838 342 V 682 C 838 750 780 793 720 758 L 576 674 Z"
-                      Stroke="#3D5964" StrokeThickness="88" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
-                <Path Data="M 448 486 H 576 V 538 H 448 Z" Fill="#3D5964" />
-              </Canvas>
-            </Viewbox>
-          </Border>
-          <TextBlock Text="PiuLink Host" FontFamily="{StaticResource DisplayFont}" FontSize="13.5" FontWeight="SemiBold"
-                     Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" Margin="9,0,0,0" />
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <!-- Official PiuLink Portal Vector Mark (assets/brand/piulink-mark.svg) -->
+              <Border Width="28" Height="28" CornerRadius="8"
+                      Background="#D9FFFFFF" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                      VerticalAlignment="Center">
+                <Viewbox Width="17" Height="17" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center">
+                  <Canvas Width="1024" Height="1024">
+                    <Path Data="M 448 350 L 304 266 C 244 231 186 274 186 342 V 682 C 186 750 244 793 304 758 L 448 674 Z"
+                          Stroke="#3D5964" StrokeThickness="88" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                    <Path Data="M 576 350 L 720 266 C 780 231 838 274 838 342 V 682 C 838 750 780 793 720 758 L 576 674 Z"
+                          Stroke="#3D5964" StrokeThickness="88" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" />
+                    <Path Data="M 448 486 H 576 V 538 H 448 Z" Fill="#3D5964" />
+                  </Canvas>
+                </Viewbox>
+              </Border>
+              <TextBlock Text="PiuLink Host" FontFamily="{StaticResource DisplayFont}" FontSize="13.5" FontWeight="SemiBold"
+                         Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" Margin="9,0,0,0" />
+            </StackPanel>
+          </Button>
           <Button x:Name="BackToMatteHomeButton"
                   Visibility="Collapsed"
                   Click="SwitchToMatteHome_Click"
@@ -478,6 +561,37 @@
                   </Grid>
                 </Button>
 
+                <!-- Frosted Community Capsule Strip -->
+                <Border x:Name="MatteCommunityStrip"
+                        Background="#99FFFFFF"
+                        BorderBrush="{DynamicResource GlassRimBrush}"
+                        BorderThickness="1"
+                        CornerRadius="14"
+                        Padding="6,5"
+                        Margin="0,12,0,0">
+                  <WrapPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                    <Button Content="GitHub 开源"
+                            Style="{StaticResource MatteCommunityPillButtonStyle}"
+                            Tag="https://github.com/ATIpiu/PiuLink-Community"
+                            Click="OpenCommunityLink_Click"
+                            ToolTip="打开 GitHub 开源仓库" />
+                    <Button Content="BUG 反馈群"
+                            Style="{StaticResource MatteCommunityPillButtonStyle}"
+                            Tag="https://blog.atipiu.org/community/"
+                            Click="OpenCommunityLink_Click"
+                            ToolTip="加入 QQ 交流与 BUG 反馈群" />
+                    <Button Content="B站 @ATIPIU"
+                            Style="{StaticResource MatteCommunityPillButtonStyle}"
+                            Tag="https://space.bilibili.com/113593166"
+                            Click="OpenCommunityLink_Click"
+                            ToolTip="访问哔哩哔哩 @ATIPIU 主页" />
+                    <Button Content="博客与社媒"
+                            Style="{StaticResource MatteCommunityPillButtonStyle}"
+                            Click="OpenAboutCommunity_Click"
+                            ToolTip="查看关于、博客与社媒入口" />
+                  </WrapPanel>
+                </Border>
+
                 <!-- Card Footer -->
                 <DockPanel Margin="4,12,4,0">
                   <TextBlock DockPanel.Dock="Right" Text="对应 Windows Host 功能入口" FontSize="11" Foreground="{DynamicResource SubtleBrush}" />
@@ -572,9 +686,32 @@
               </Grid>
             </ScrollViewer>
 
-            <!-- Minimal Sidebar Footer -->
-            <Border Grid.Row="2" Padding="18,12,16,16">
-              <TextBlock Text="ATIPiu Labs" Foreground="{DynamicResource SubtleBrush}" FontSize="11" />
+            <!-- Sidebar Footer & Community Links -->
+            <Border Grid.Row="2" Padding="14,10,14,14" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0">
+              <StackPanel>
+                <WrapPanel Orientation="Horizontal" Margin="0,0,0,4">
+                  <Button Content="GitHub 开源"
+                          Style="{StaticResource SidebarCommunityLinkStyle}"
+                          Tag="https://github.com/ATIpiu/PiuLink-Community"
+                          Click="OpenCommunityLink_Click"
+                          ToolTip="打开 GitHub 开源仓库" />
+                  <Button Content="BUG 反馈群"
+                          Style="{StaticResource SidebarCommunityLinkStyle}"
+                          Tag="https://blog.atipiu.org/community/"
+                          Click="OpenCommunityLink_Click"
+                          ToolTip="加入 QQ 交流与 BUG 反馈群" />
+                  <Button Content="B站 @ATIPIU"
+                          Style="{StaticResource SidebarCommunityLinkStyle}"
+                          Tag="https://space.bilibili.com/113593166"
+                          Click="OpenCommunityLink_Click"
+                          ToolTip="访问哔哩哔哩 @ATIPIU 主页" />
+                  <Button Content="博客与社媒"
+                          Style="{StaticResource SidebarCommunityLinkStyle}"
+                          Click="OpenAboutCommunity_Click"
+                          ToolTip="查看关于、博客与社媒入口" />
+                </WrapPanel>
+                <TextBlock Text="ATIPiu Labs" Foreground="{DynamicResource SubtleBrush}" FontSize="11" Margin="2,0,0,0" />
+              </StackPanel>
             </Border>
           </Grid>
         </Border>

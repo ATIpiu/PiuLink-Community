@@ -46,6 +46,14 @@ use crate::window::{files, qr_import, wide};
 
 const EMBEDDED_ICO: &[u8] = include_bytes!("../../../../assets/brand/exports/windows/piulink-host.ico");
 
+const URL_GITHUB_REPO: &str = "https://github.com/ATIpiu/PiuLink-Community";
+const URL_QQ_GROUP: &str = "https://blog.atipiu.org/community/";
+const URL_GITHUB_ISSUES: &str = "https://github.com/ATIpiu/PiuLink-Community/issues/new/choose";
+const URL_BLOG: &str = "https://blog.atipiu.org/";
+const URL_BILIBILI: &str = "https://space.bilibili.com/113593166";
+const URL_XHS: &str = "https://www.xiaohongshu.com/user/profile/63610722000000001f01b8ac";
+const URL_DOUYIN: &str = "https://www.douyin.com/user/MS4wLjABAAAAd4xTU3Y2zf-oWyxOcxvolhVusGsPYqmAVfRIlDwt38hJ6WEefz0eEJCE34MAHEtr";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AppFilter {
     All,
@@ -59,6 +67,7 @@ enum SettingsTab {
     Appearance,
     Diagnostics,
     Updates,
+    Community,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -76,6 +85,7 @@ enum ModalKind {
     Ssh,
     Transfer,
     Settings,
+    About,
     Host,
     RemoveDeviceConfirm,
 }
@@ -433,8 +443,21 @@ pub fn run_matte_window() {
         wb = wb.with_window_icon(Some(icon));
     }
 
+    let data_dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ATIPiu Labs")
+        .join("PiuLink")
+        .join("WebView2");
+    let _ = std::fs::create_dir_all(&data_dir);
+
     dioxus::LaunchBuilder::desktop()
-        .with_cfg(Config::new().with_menu(None).with_window(wb))
+        .with_cfg(
+            Config::new()
+                .with_data_directory(data_dir)
+                .with_menu(None)
+                .with_window(wb),
+        )
         .launch(App);
 }
 
@@ -524,6 +547,24 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 
 fn current_hwnd() -> HWND {
     window().window.hwnd() as HWND
+}
+
+fn open_external_url(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    let open_w = wide("open");
+    let url_w = wide(url);
+    unsafe {
+        ShellExecuteW(
+            current_hwnd(),
+            open_w.as_ptr(),
+            url_w.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 fn host_executable(exe_path: &Path) -> Option<PathBuf> {
@@ -1224,12 +1265,14 @@ fn App() -> Element {
         if s.reduced_motion { "p-reduced-motion " } else { "" },
         if !s.transparent { "p-solid" } else { "" }
     );
-    let win_classes = if s.connecting {
-        "p-windows p-connecting"
-    } else {
-        "p-windows"
-    };
     let modal_open = s.modal != ModalKind::None;
+    let heavy_modal = matches!(s.modal, ModalKind::Settings | ModalKind::About);
+    let win_classes = format!(
+        "p-windows{}{}{}",
+        if s.connecting { " p-connecting" } else { "" },
+        if modal_open { " is-modal-open" } else { "" },
+        if heavy_modal { " is-heavy-modal" } else { "" },
+    );
     let menu_open = s.menu_open;
     let toast = s.toast.clone();
     let toast_visible = s.toast_visible;
@@ -1282,11 +1325,25 @@ fn App() -> Element {
                             let win = window();
                             win.set_maximized(!win.is_maximized());
                         },
-                        div { class: "p-brand",
-                            span { class: "p-brand-icon",
-                                PiuLinkMark { size: 17 }
+                        div { class: "p-brand-wrap",
+                            button {
+                                r#type: "button",
+                                class: "p-brand-btn",
+                                "aria-label": "关于 PiuLink · 开源与交流",
+                                onmousedown: move |e| e.stop_propagation(),
+                                ondoubleclick: move |e| e.stop_propagation(),
+                                onclick: move |e| {
+                                    e.stop_propagation();
+                                    let mut st = state.write();
+                                    st.menu_open = false;
+                                    st.modal = ModalKind::About;
+                                },
+                                span { class: "p-brand-icon",
+                                    PiuLinkMark { size: 17 }
+                                }
+                                span { "PiuLink" }
+                                span { class: "p-brand-tag", "开源 · 关于" }
                             }
-                            span { "PiuLink" }
                             if approval_pending {
                                 span { class: "p-badge p-badge-warn", "有待批准的本机连接" }
                             }
@@ -1448,7 +1505,7 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                         span { "新建连接" }
                     }
                 }
-                HostEntryButton { state, approval_label }
+                HomeFooterBar { state, approval_label }
             }
         };
     };
@@ -1474,144 +1531,192 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
 
     rsx! {
         div { id: "p-home-content",
-            div { class: "p-hero",
-                div { class: "p-hero-text",
-                    div { class: "p-eyebrow",
-                        span { "当前设备" }
-                        span { "·" }
-                        span { "{addr_label}" }
-                    }
-                    h1 { "{d.name}" }
-                    span { class: "p-status",
-                        span { class: "p-dot online" }
-                        if let Some(port) = receiver_port {
-                            "已保存 · 文件接收就绪 (:{port} · {receiver_dev})"
-                        } else {
-                            "已保存 · 可直接连接或打开应用"
+            section { class: "p-hero-card",
+                div { class: "p-hero",
+                    div { class: "p-hero-text",
+                        div { class: "p-eyebrow",
+                            span { "当前设备" }
+                            span { "·" }
+                            span { "{addr_label}" }
                         }
-                    }
-                    div { class: "p-connect-row",
-                        button {
-                            r#type: "button",
-                            id: "p-connect-main",
-                            class: "p-btn p-primary p-connect-button",
-                            disabled: busy,
-                            onclick: move |_| {
-                                start_stream(state, target.clone(), "Desktop".to_string(), None, None);
-                            },
-                            Icon {
-                                kind: if connecting {
-                                    IconKind::LoaderCircle
-                                } else if !error.is_empty() {
-                                    IconKind::RotateCw
+                        h1 { "{d.name}" }
+                        span { class: "p-status",
+                            span { class: "p-dot online" }
+                            if let Some(port) = receiver_port {
+                                "已保存 · 文件接收就绪 (:{port} · {receiver_dev})"
+                            } else {
+                                "已保存 · 可直接连接或打开应用"
+                            }
+                        }
+                        if error.is_empty() {
+                            p { class: "p-connect-status",
+                                if connecting {
+                                    "正在通过加密通道启动 PiuLink 串流，可随时取消"
                                 } else {
-                                    IconKind::ArrowUpRight
-                                },
-                                size: 17,
-                                class: if connecting { "p-spinner".to_string() } else { String::new() },
-                            }
-                            span { "{connect_label}" }
-                        }
-                        if !connecting {
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-secondary",
-                                disabled: busy,
-                                onclick: move |_| {
-                                    let mut st = state.write();
-                                    st.apps_loading = true;
-                                    st.app_filter = AppFilter::All;
-                                    st.app_search.clear();
-                                    drop(st);
-                                    spawn_action(state, Action::Apps(target_apps.clone()), "正在读取远端应用…");
-                                },
-                                Icon { kind: IconKind::LayoutGrid, size: 16 }
-                                span { "打开应用列表" }
-                            }
-                        }
-                        if connecting || busy {
-                            button {
-                                r#type: "button",
-                                class: "p-btn p-ghost p-cancel",
-                                onclick: move |_| {
-                                    state.write().cancel_active_work();
-                                    announce(state, "已取消当前操作");
-                                },
-                                "取消"
-                            }
-                        } else {
-                            button {
-                                r#type: "button",
-                                id: "p-feature-menu",
-                                class: "p-icon-button",
-                                "aria-label": "{dev_name_menu}的更多操作",
-                                onclick: move |e| {
-                                    e.stop_propagation();
-                                    let coords = e.data().client_coordinates();
-                                    open_device_menu(state, target_menu.clone(), coords.x, coords.y);
-                                },
-                                Icon { kind: IconKind::Ellipsis, size: 18 }
-                            }
-                        }
-                    }
-                    div {
-                        class: if connecting { "p-progress is-active" } else { "p-progress" },
-                        role: "progressbar",
-                        "aria-valuemin": "0",
-                        "aria-valuemax": "100",
-                        "aria-valuenow": "{progress_pct}",
-                        span { style: "{progress_style}" }
-                    }
-                    if !error.is_empty() {
-                        div { class: "p-banner p-error", role: "alert",
-                            Icon { kind: IconKind::CircleAlert, size: 16 }
-                            span { "{error}" }
-                            if let Some(pid) = d.id.as_deref().and_then(|v| v.parse::<Uuid>().ok()) {
-                                button {
-                                    r#type: "button",
-                                    class: "p-text-button",
-                                    onclick: move |_| {
-                                        if let Ok(entries) = routes::connection_history(Some(pid)) {
-                                            let mut st = state.write();
-                                            st.history_entries = entries;
-                                            st.modal = ModalKind::HistoryRoutes {
-                                                profile_filter: Some(pid),
-                                                retry_reason: None,
-                                            };
-                                        }
-                                    },
-                                    "历史线路"
+                                    "打开桌面或应用，接着做你的事。"
                                 }
                             }
                         }
-                    } else {
-                        p { class: "p-connect-status",
-                            if connecting {
-                                "正在通过加密通道启动 PiuLink 串流，可随时取消"
+                        div { class: "p-connect-row",
+                            button {
+                                r#type: "button",
+                                id: "p-connect-main",
+                                class: "p-btn p-primary p-connect-button",
+                                disabled: busy,
+                                onclick: move |_| {
+                                    start_stream(state, target.clone(), "Desktop".to_string(), None, None);
+                                },
+                                Icon {
+                                    kind: if connecting {
+                                        IconKind::LoaderCircle
+                                    } else if !error.is_empty() {
+                                        IconKind::RotateCw
+                                    } else {
+                                        IconKind::ArrowUpRight
+                                    },
+                                    size: 17,
+                                    class: if connecting { "p-spinner".to_string() } else { String::new() },
+                                }
+                                span { "{connect_label}" }
+                            }
+                            if !connecting {
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-secondary",
+                                    disabled: busy,
+                                    onclick: move |_| {
+                                        let mut st = state.write();
+                                        st.apps_loading = true;
+                                        st.app_filter = AppFilter::All;
+                                        st.app_search.clear();
+                                        drop(st);
+                                        spawn_action(state, Action::Apps(target_apps.clone()), "正在读取远端应用…");
+                                    },
+                                    Icon { kind: IconKind::LayoutGrid, size: 16 }
+                                    span { "打开应用列表" }
+                                }
+                            }
+                            if connecting || busy {
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-ghost p-cancel",
+                                    onclick: move |_| {
+                                        state.write().cancel_active_work();
+                                        announce(state, "已取消当前操作");
+                                    },
+                                    "取消"
+                                }
                             } else {
-                                "打开桌面或应用，接着做你的事。"
+                                button {
+                                    r#type: "button",
+                                    id: "p-feature-menu",
+                                    class: "p-icon-button",
+                                    "aria-label": "{dev_name_menu}的更多操作",
+                                    onclick: move |e| {
+                                        e.stop_propagation();
+                                        let coords = e.data().client_coordinates();
+                                        open_device_menu(state, target_menu.clone(), coords.x, coords.y);
+                                    },
+                                    Icon { kind: IconKind::Ellipsis, size: 18 }
+                                }
+                            }
+                        }
+                        div {
+                            class: if connecting { "p-progress is-active" } else { "p-progress" },
+                            role: "progressbar",
+                            "aria-valuemin": "0",
+                            "aria-valuemax": "100",
+                            "aria-valuenow": "{progress_pct}",
+                            span { style: "{progress_style}" }
+                        }
+                        if !error.is_empty() {
+                            div { class: "p-banner p-error", role: "alert",
+                                Icon { kind: IconKind::CircleAlert, size: 16 }
+                                span { "{error}" }
+                                if let Some(pid) = d.id.as_deref().and_then(|v| v.parse::<Uuid>().ok()) {
+                                    button {
+                                        r#type: "button",
+                                        class: "p-text-button",
+                                        onclick: move |_| {
+                                            if let Ok(entries) = routes::connection_history(Some(pid)) {
+                                                let mut st = state.write();
+                                                st.history_entries = entries;
+                                                st.modal = ModalKind::HistoryRoutes {
+                                                    profile_filter: Some(pid),
+                                                    retry_reason: None,
+                                                };
+                                            }
+                                        },
+                                        "历史线路"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    DeviceArt {}
+                }
+            }
+
+            if !others.is_empty() {
+                section { class: "p-device-group",
+                    div { class: "p-other-head", "其他设备" }
+                    div { class: "p-device-list",
+                        for item in others {
+                            DeviceRow {
+                                state,
+                                target: item.target().to_owned(),
+                                name: item.name.clone(),
+                                address: item.address.clone(),
                             }
                         }
                     }
                 }
-                DeviceArt {}
             }
 
-            if !others.is_empty() {
-                div { class: "p-other-head", "其他设备" }
-                div { class: "p-device-list",
-                    for item in others {
-                        DeviceRow {
-                            state,
-                            target: item.target().to_owned(),
-                            name: item.name.clone(),
-                            address: item.address.clone(),
-                        }
-                    }
+            HomeFooterBar { state, approval_label }
+        }
+    }
+}
+
+#[component]
+fn HomeFooterBar(mut state: Signal<MatteUiState>, approval_label: Option<String>) -> Element {
+    rsx! {
+        footer { class: "p-footer-bar",
+            HostEntryButton { state, approval_label }
+            div { class: "p-community-strip",
+                button {
+                    r#type: "button",
+                    class: "p-community-pill",
+                    onclick: move |_| open_external_url(URL_GITHUB_REPO),
+                    Icon { kind: IconKind::Github, size: 14 }
+                    span { "GitHub 开源" }
+                }
+                button {
+                    r#type: "button",
+                    class: "p-community-pill",
+                    onclick: move |_| open_external_url(URL_QQ_GROUP),
+                    Icon { kind: IconKind::MessageCircle, size: 14 }
+                    span { "BUG 反馈群" }
+                }
+                button {
+                    r#type: "button",
+                    class: "p-community-pill",
+                    onclick: move |_| open_external_url(URL_BILIBILI),
+                    Icon { kind: IconKind::Globe, size: 14 }
+                    span { "B站" }
+                }
+                button {
+                    r#type: "button",
+                    class: "p-community-pill is-accent",
+                    onclick: move |_| {
+                        let mut st = state.write();
+                        st.menu_open = false;
+                        st.modal = ModalKind::About;
+                    },
+                    Icon { kind: IconKind::Sparkles, size: 14 }
+                    span { "博客与社媒" }
                 }
             }
-
-            HostEntryButton { state, approval_label }
         }
     }
 }
@@ -1895,7 +2000,7 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
         .unwrap_or_else(|| "电脑".to_string());
     let wide_modal = matches!(
         modal,
-        ModalKind::Settings | ModalKind::Ssh | ModalKind::Apps | ModalKind::DeviceRoutes
+        ModalKind::Settings | ModalKind::About | ModalKind::Ssh | ModalKind::Apps | ModalKind::DeviceRoutes
     );
     let title = match &modal {
         ModalKind::NewConnection => "新建连接".to_string(),
@@ -1911,6 +2016,7 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
         ModalKind::Ssh => format!("{dev_name} · SSH 终端"),
         ModalKind::Transfer => format!("文件传输 · {dev_name}"),
         ModalKind::Settings => "设置".to_string(),
+        ModalKind::About => "关于 PiuLink · 开源与交流".to_string(),
         ModalKind::Host => "让此电脑被连接".to_string(),
         ModalKind::RemoveDeviceConfirm => "移除设备？".to_string(),
         ModalKind::None => String::new(),
@@ -1977,6 +2083,7 @@ fn ModalBody(mut state: Signal<MatteUiState>, modal: ModalKind) -> Element {
         ModalKind::Ssh => render_ssh_modal(state),
         ModalKind::Transfer => render_transfer_modal(state),
         ModalKind::Settings => render_settings_modal(state),
+        ModalKind::About => render_about_modal(state),
         ModalKind::Host => render_host_modal(state),
         ModalKind::RemoveDeviceConfirm => render_remove_confirm_modal(state),
         ModalKind::None => rsx! {},
@@ -3433,6 +3540,119 @@ fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element {
     }
 }
 
+const COMMUNITY_LINKS: &[(&str, &str, &str, IconKind)] = &[
+    (
+        "GitHub 开源仓库",
+        "ATIpiu/PiuLink-Community · 源代码、发布版本与 GPL-3.0 协议",
+        URL_GITHUB_REPO,
+        IconKind::Github,
+    ),
+    (
+        "QQ 交流与 BUG 反馈群",
+        "blog.atipiu.org/community · 玩家交流、联机答疑与问题反馈",
+        URL_QQ_GROUP,
+        IconKind::MessageCircle,
+    ),
+    (
+        "提交 GitHub Issue",
+        "报告客户端 / 被控端 BUG 或提交新功能建议",
+        URL_GITHUB_ISSUES,
+        IconKind::CircleAlert,
+    ),
+];
+
+const SOCIAL_LINKS: &[(&str, &str, &str, IconKind)] = &[
+    ("ATIPIU 个人博客", "blog.atipiu.org", URL_BLOG, IconKind::Globe),
+    ("哔哩哔哩", "B 站主页 · 演示与教程", URL_BILIBILI, IconKind::Sparkles),
+    ("小红书", "@ATIPIU · 桌面与日常动态", URL_XHS, IconKind::Sparkles),
+    ("抖音", "@ATIPIU · 更新速览", URL_DOUYIN, IconKind::Globe),
+];
+
+#[component]
+fn CommunitySections() -> Element {
+    rsx! {
+        section { class: "p-modal-group",
+            div { class: "p-modal-group-title", "开源仓库与交流反馈" }
+            for (title, desc, url, icon_kind) in COMMUNITY_LINKS.iter().copied() {
+                button {
+                    r#type: "button",
+                    class: "p-list-item",
+                    onclick: move |_| open_external_url(url),
+                    Icon { kind: icon_kind, size: 17 }
+                    span {
+                        strong { "{title}" }
+                        small { "{desc}" }
+                    }
+                    Icon { kind: IconKind::ArrowUpRight, size: 16 }
+                }
+            }
+        }
+        section { class: "p-modal-group",
+            div { class: "p-modal-group-title", "作者博客与社交媒体" }
+            div { class: "p-social-grid",
+                for (title, desc, url, icon_kind) in SOCIAL_LINKS.iter().copied() {
+                    button {
+                        r#type: "button",
+                        class: "p-social-card",
+                        onclick: move |_| open_external_url(url),
+                        span { class: "p-social-card-icon",
+                            Icon { kind: icon_kind, size: 16 }
+                        }
+                        span { class: "p-social-card-body",
+                            strong { "{title}" }
+                            small { "{desc}" }
+                        }
+                        Icon { kind: IconKind::ArrowUpRight, size: 14 }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_about_modal(mut state: Signal<MatteUiState>) -> Element {
+    let exe_path = state.read().exe_path.clone();
+    let ver_label = settings::installed_version_label(&exe_path);
+
+    rsx! {
+        div { class: "p-modal-body",
+            section { class: "p-modal-group",
+                div { class: "p-about-hero",
+                    div { class: "p-about-id",
+                        span { class: "p-about-mark",
+                            PiuLinkMark { size: 22 }
+                        }
+                        div { class: "p-about-meta",
+                            h3 { "PiuLink Windows 客户端" }
+                            p { "开源跨平台低延迟远程桌面与游戏串流 · GPL-3.0" }
+                        }
+                    }
+                    span { class: "p-badge", "v{ver_label}" }
+                }
+            }
+            CommunitySections {}
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-secondary",
+                onclick: move |_| {
+                    let mut st = state.write();
+                    st.settings_tab = SettingsTab::Updates;
+                    st.modal = ModalKind::Settings;
+                },
+                "检查版本更新"
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-primary",
+                onclick: move |_| { state.write().modal = ModalKind::None; },
+                "关闭"
+            }
+        }
+    }
+}
+
 fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
     let tab = s.settings_tab;
@@ -3495,310 +3715,353 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                     onclick: move |_| { state.write().settings_tab = SettingsTab::Updates; },
                     "版本与更新"
                 }
+                button {
+                    r#type: "button",
+                    class: if tab == SettingsTab::Community { "p-tab is-active" } else { "p-tab" },
+                    onclick: move |_| { state.write().settings_tab = SettingsTab::Community; },
+                    "社区与反馈"
+                }
             }
 
-            if tab == SettingsTab::Stream {
-                if let Some(d) = dev {
-                    p { class: "p-note", "当前配置设备：{d.name}" }
-                } else {
-                    p { class: "p-note", "先保存一台设备后可持久化该设备的串流参数。" }
-                }
-                label { class: "p-setting-row",
-                    span { "分辨率" }
-                    select {
-                        class: "p-field",
-                        value: "{stgs.resolution}",
-                        onchange: move |e| { state.write().draft_settings.resolution = e.value(); },
-                        for res_opt in ["1280x720", "1920x1080", "1920x1200", "2560x1440", "2560x1600", "3440x1440", "3840x2160"] {
-                            option { value: "{res_opt}", selected: stgs.resolution == res_opt, "{res_opt}" }
+            match tab {
+                SettingsTab::Stream => rsx! {
+                    section { class: "p-modal-group",
+                        div { class: "p-modal-group-title", "画面与码率" }
+                        if let Some(d) = dev {
+                            p { class: "p-note", style: "margin-top: 0;", "当前配置设备：{d.name}" }
+                        } else {
+                            p { class: "p-note", style: "margin-top: 0;", "先保存一台设备后可持久化该设备的串流参数。" }
                         }
-                    }
-                }
-                label { class: "p-setting-row",
-                    span { "目标帧率" }
-                    select {
-                        class: "p-field",
-                        value: "{stgs.frames_per_second}",
-                        onchange: move |e| {
-                            if let Ok(v) = e.value().parse::<u16>() {
-                                state.write().draft_settings.frames_per_second = v;
+                        label { class: "p-setting-row",
+                            span { "分辨率" }
+                            select {
+                                class: "p-field",
+                                value: "{stgs.resolution}",
+                                onchange: move |e| { state.write().draft_settings.resolution = e.value(); },
+                                for res_opt in ["1280x720", "1920x1080", "1920x1200", "2560x1440", "2560x1600", "3440x1440", "3840x2160"] {
+                                    option { value: "{res_opt}", selected: stgs.resolution == res_opt, "{res_opt}" }
+                                }
                             }
-                        },
-                        for fps_opt in [30u16, 60, 90, 120, 144, 165] {
-                            option { value: "{fps_opt}", selected: stgs.frames_per_second == fps_opt, "{fps_opt} FPS" }
                         }
-                    }
-                }
-                label { class: "p-form-field",
-                    "目标码率 "
-                    strong { "{stgs.bitrate_kbps / 1000} Mbps ({stgs.bitrate_kbps} Kbps)" }
-                }
-                input {
-                    class: "p-range",
-                    r#type: "range",
-                    min: "5000",
-                    max: "120000",
-                    step: "1000",
-                    value: "{stgs.bitrate_kbps}",
-                    oninput: move |e| {
-                        if let Ok(v) = e.value().parse::<u32>() {
-                            state.write().draft_settings.bitrate_kbps = v;
+                        label { class: "p-setting-row",
+                            span { "目标帧率" }
+                            select {
+                                class: "p-field",
+                                value: "{stgs.frames_per_second}",
+                                onchange: move |e| {
+                                    if let Ok(v) = e.value().parse::<u16>() {
+                                        state.write().draft_settings.frames_per_second = v;
+                                    }
+                                },
+                                for fps_opt in [30u16, 60, 90, 120, 144, 165] {
+                                    option { value: "{fps_opt}", selected: stgs.frames_per_second == fps_opt, "{fps_opt} FPS" }
+                                }
+                            }
                         }
-                    },
-                }
-                label { class: "p-setting-row",
-                    span { "自动码率策略" }
-                    select {
-                        class: "p-field",
-                        value: if !stgs.auto_bitrate { "fixed" } else { stgs.auto_bitrate_preference.as_str() },
-                        onchange: move |e| {
-                            let val = e.value();
-                            let mut st = state.write();
-                            if val == "fixed" {
-                                st.draft_settings.auto_bitrate = false;
-                            } else {
-                                st.draft_settings.auto_bitrate = true;
-                                st.draft_settings.auto_bitrate_preference = val;
-                            }
-                        },
-                        option { value: "balanced", selected: stgs.auto_bitrate && stgs.auto_bitrate_preference == "balanced", "自动 · 均衡" }
-                        option { value: "stable", selected: stgs.auto_bitrate && stgs.auto_bitrate_preference == "stable", "自动 · 稳定" }
-                        option { value: "quality", selected: stgs.auto_bitrate && stgs.auto_bitrate_preference == "quality", "自动 · 画质" }
-                        option { value: "fixed", selected: !stgs.auto_bitrate, "固定码率" }
-                    }
-                }
-                label { class: "p-setting-row",
-                    span { "视频编码" }
-                    select {
-                        class: "p-field",
-                        value: "{stgs.video_codec}",
-                        onchange: move |e| { state.write().draft_settings.video_codec = e.value(); },
-                        for codec in ["auto", "H.264", "HEVC", "AV1"] {
-                            option { value: "{codec}", selected: stgs.video_codec == codec, "{codec}" }
+                        label { class: "p-form-field",
+                            "目标码率 "
+                            strong { "{stgs.bitrate_kbps / 1000} Mbps ({stgs.bitrate_kbps} Kbps)" }
                         }
-                    }
-                }
-                label { class: "p-setting-row",
-                    span { "窗口模式" }
-                    select {
-                        class: "p-field",
-                        value: "{stgs.display_mode}",
-                        onchange: move |e| { state.write().draft_settings.display_mode = e.value(); },
-                        option { value: "fullscreen", selected: stgs.display_mode == "fullscreen", "全屏" }
-                        option { value: "windowed", selected: stgs.display_mode == "windowed", "窗口" }
-                        option { value: "borderless", selected: stgs.display_mode == "borderless", "无边框全屏" }
-                    }
-                }
-                label { class: "p-setting-row",
-                    span { "桌面绝对鼠标" }
-                    input {
-                        class: "p-switch",
-                        r#type: "checkbox",
-                        checked: stgs.desktop_mouse_mode,
-                        onchange: move |e| { state.write().draft_settings.desktop_mouse_mode = e.checked(); },
-                    }
-                }
-                label { class: "p-setting-row",
-                    span { "启用 HDR" }
-                    input {
-                        class: "p-switch",
-                        r#type: "checkbox",
-                        checked: stgs.enable_hdr,
-                        onchange: move |e| { state.write().draft_settings.enable_hdr = e.checked(); },
-                    }
-                }
-                label { class: "p-setting-row",
-                    span { "文本剪贴板同步" }
-                    input {
-                        class: "p-switch",
-                        r#type: "checkbox",
-                        checked: stgs.share_clipboard,
-                        onchange: move |e| { state.write().draft_settings.share_clipboard = e.checked(); },
-                    }
-                }
-                label { class: "p-setting-row",
-                    span { "显示性能浮层" }
-                    input {
-                        class: "p-switch",
-                        r#type: "checkbox",
-                        checked: stgs.extras.show_performance_overlay,
-                        onchange: move |e| { state.write().draft_settings.extras.show_performance_overlay = e.checked(); },
-                    }
-                }
-                label { class: "p-setting-row",
-                    span { "垂直同步 (VSync)" }
-                    input {
-                        class: "p-switch",
-                        r#type: "checkbox",
-                        checked: stgs.enable_vsync,
-                        onchange: move |e| { state.write().draft_settings.enable_vsync = e.checked(); },
-                    }
-                }
-            } else if tab == SettingsTab::Appearance {
-                label { class: "p-setting-row",
-                    span {
-                        "雾面玻璃透明效果"
-                        small { "关闭后使用更实的雾面底色" }
-                    }
-                    input {
-                        class: "p-switch",
-                        r#type: "checkbox",
-                        checked: transparent,
-                        onchange: move |e| { state.write().transparent = e.checked(); },
-                    }
-                }
-                label { class: "p-setting-row",
-                    span {
-                        "减少动态效果"
-                        small { "减弱弹窗动画与过渡位移" }
-                    }
-                    input {
-                        class: "p-switch",
-                        r#type: "checkbox",
-                        checked: reduced,
-                        onchange: move |e| { state.write().reduced_motion = e.checked(); },
-                    }
-                }
-            } else if tab == SettingsTab::Diagnostics {
-                div { class: "p-inline-actions",
-                    button {
-                        r#type: "button",
-                        class: "p-btn p-secondary",
-                        disabled: logs_loading,
-                        onclick: move |_| {
-                            state.write().logs_loading = true;
-                            let tx = state.read().tx.clone();
-                            std::thread::spawn(move || {
-                                let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
-                            });
-                        },
-                        "刷新日志"
-                    }
-                    button {
-                        r#type: "button",
-                        class: "p-btn p-ghost",
-                        onclick: move |_| {
-                            let txt = state.read().logs_text.clone();
-                            if copy_text(&txt) {
-                                announce(state, "已复制日志");
-                            }
-                        },
-                        "复制日志"
-                    }
-                    button {
-                        r#type: "button",
-                        class: "p-btn p-ghost",
-                        onclick: move |_| match settings::log_directory() {
-                            Ok(dir) => {
-                                let _ = std::fs::create_dir_all(&dir);
-                                let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
-                            }
-                            Err(e) => announce(state, e),
-                        },
-                        "打开日志目录"
-                    }
-                    button {
-                        r#type: "button",
-                        class: "p-btn p-danger",
-                        onclick: move |_| match settings::clear_logs() {
-                            Ok(()) => {
-                                state.write().logs_text = "日志已清空。".to_string();
-                                announce(state, "日志已清空");
-                            }
-                            Err(e) => announce(state, e),
-                        },
-                        "清空"
-                    }
-                }
-                pre { class: "p-log-box",
-                    if logs_loading { "正在读取日志…" } else { "{logs_txt}" }
-                }
-                label { class: "p-form-field", "上传脱敏诊断摘要（可选问题描述）" }
-                input {
-                    class: "p-field",
-                    placeholder: "例如：切换分辨率后连接超时",
-                    value: "{diag_desc}",
-                    oninput: move |e| { state.write().diag_desc = e.value(); },
-                }
-                div { class: "p-inline-actions",
-                    button {
-                        r#type: "button",
-                        class: "p-btn p-primary",
-                        disabled: diag_busy,
-                        onclick: move |_| {
-                            let desc = state.read().diag_desc.clone();
-                            let exe = exe_diag.clone();
-                            let tx = state.read().tx.clone();
-                            state.write().diag_busy = true;
-                            std::thread::spawn(move || {
-                                let res = settings::upload_diagnostics(&exe, &desc);
-                                let _ = tx.send(UiEvent::DiagnosticsUploaded(res));
-                            });
-                        },
-                        Icon { kind: IconKind::Upload, size: 15 }
-                        span { if diag_busy { "正在上传…" } else { "上传诊断" } }
-                    }
-                }
-                if !diag_res.is_empty() {
-                    p { class: "p-note", "{diag_res}" }
-                }
-            } else {
-                div { class: "p-banner",
-                    span { class: "p-dot online" }
-                    span { "当前客户端版本：{ver_label}" }
-                }
-                p { class: "p-note", "支持自动复用本地已有组件进行增量更新下载。" }
-                if !upd_status.is_empty() {
-                    div { class: "p-banner",
-                        Icon { kind: IconKind::CircleCheck, size: 16 }
-                        span { "{upd_status}" }
-                    }
-                }
-                div { class: "p-inline-actions",
-                    button {
-                        r#type: "button",
-                        class: "p-btn p-primary",
-                        disabled: upd_busy,
-                        onclick: move |_| {
-                            state.write().update_busy = true;
-                            let exe = exe_upd.clone();
-                            let tx = state.read().tx.clone();
-                            std::thread::spawn(move || {
-                                let cancel = AtomicBool::new(false);
-                                let res = settings::check_for_update(&exe, &cancel);
-                                let _ = tx.send(UiEvent::UpdateChecked(res));
-                            });
-                        },
-                        if upd_busy { "检查中…" } else { "检查更新" }
-                    }
-                    if let Some(rel) = upd_rel {
-                        button {
-                            r#type: "button",
-                            class: "p-btn p-secondary",
-                            disabled: upd_busy,
-                            onclick: move |_| {
-                                state.write().update_busy = true;
-                                let exe = exe_dl.clone();
-                                let rel_c = rel.clone();
-                                let tx = state.read().tx.clone();
-                                std::thread::spawn(move || {
-                                    let cancel = AtomicBool::new(false);
-                                    let res = settings::prepare_update(&exe, &rel_c, &cancel).and_then(|prep| {
-                                        prep.verify(&cancel)?;
-                                        Ok(format!(
-                                            "更新包已就绪（复用 {:.1} MB / 下载 {:.1} MB）：{}",
-                                            prep.reused as f64 / 1_048_576.0,
-                                            prep.downloaded as f64 / 1_048_576.0,
-                                            prep.path.display()
-                                        ))
-                                    });
-                                    let _ = tx.send(UiEvent::UpdatePrepared(res));
-                                });
+                        input {
+                            class: "p-range",
+                            r#type: "range",
+                            min: "5000",
+                            max: "120000",
+                            step: "1000",
+                            value: "{stgs.bitrate_kbps}",
+                            oninput: move |e| {
+                                if let Ok(v) = e.value().parse::<u32>() {
+                                    state.write().draft_settings.bitrate_kbps = v;
+                                }
                             },
-                            "下载增量更新"
+                        }
+                        label { class: "p-setting-row",
+                            span { "自动码率策略" }
+                            select {
+                                class: "p-field",
+                                value: if !stgs.auto_bitrate { "fixed" } else { stgs.auto_bitrate_preference.as_str() },
+                                onchange: move |e| {
+                                    let val = e.value();
+                                    let mut st = state.write();
+                                    if val == "fixed" {
+                                        st.draft_settings.auto_bitrate = false;
+                                    } else {
+                                        st.draft_settings.auto_bitrate = true;
+                                        st.draft_settings.auto_bitrate_preference = val;
+                                    }
+                                },
+                                option { value: "balanced", selected: stgs.auto_bitrate && stgs.auto_bitrate_preference == "balanced", "自动 · 均衡" }
+                                option { value: "stable", selected: stgs.auto_bitrate && stgs.auto_bitrate_preference == "stable", "自动 · 稳定" }
+                                option { value: "quality", selected: stgs.auto_bitrate && stgs.auto_bitrate_preference == "quality", "自动 · 画质" }
+                                option { value: "fixed", selected: !stgs.auto_bitrate, "固定码率" }
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "视频编码" }
+                            select {
+                                class: "p-field",
+                                value: "{stgs.video_codec}",
+                                onchange: move |e| { state.write().draft_settings.video_codec = e.value(); },
+                                for codec in ["auto", "H.264", "HEVC", "AV1"] {
+                                    option { value: "{codec}", selected: stgs.video_codec == codec, "{codec}" }
+                                }
+                            }
                         }
                     }
-                }
+                    section { class: "p-modal-group",
+                        div { class: "p-modal-group-title", "窗口与交互" }
+                        label { class: "p-setting-row",
+                            span { "窗口模式" }
+                            select {
+                                class: "p-field",
+                                value: "{stgs.display_mode}",
+                                onchange: move |e| { state.write().draft_settings.display_mode = e.value(); },
+                                option { value: "fullscreen", selected: stgs.display_mode == "fullscreen", "全屏" }
+                                option { value: "windowed", selected: stgs.display_mode == "windowed", "窗口" }
+                                option { value: "borderless", selected: stgs.display_mode == "borderless", "无边框全屏" }
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "桌面绝对鼠标" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.desktop_mouse_mode,
+                                onchange: move |e| { state.write().draft_settings.desktop_mouse_mode = e.checked(); },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "启用 HDR" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.enable_hdr,
+                                onchange: move |e| { state.write().draft_settings.enable_hdr = e.checked(); },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "文本剪贴板同步" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.share_clipboard,
+                                onchange: move |e| { state.write().draft_settings.share_clipboard = e.checked(); },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "显示性能浮层" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.show_performance_overlay,
+                                onchange: move |e| { state.write().draft_settings.extras.show_performance_overlay = e.checked(); },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "垂直同步 (VSync)" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.enable_vsync,
+                                onchange: move |e| { state.write().draft_settings.enable_vsync = e.checked(); },
+                            }
+                        }
+                    }
+                },
+                SettingsTab::Appearance => rsx! {
+                    section { class: "p-modal-group",
+                        div { class: "p-modal-group-title", "雾面玻璃与动效" }
+                        label { class: "p-setting-row",
+                            span {
+                                "雾面玻璃透明效果"
+                                small { "关闭后使用更实的雾面底色" }
+                            }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: transparent,
+                                onchange: move |e| { state.write().transparent = e.checked(); },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span {
+                                "减少动态效果"
+                                small { "减弱弹窗动画与过渡位移" }
+                            }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: reduced,
+                                onchange: move |e| { state.write().reduced_motion = e.checked(); },
+                            }
+                        }
+                    }
+                },
+                SettingsTab::Diagnostics => rsx! {
+                    section { class: "p-modal-group",
+                        div { class: "p-modal-group-title", "客户端运行日志" }
+                        div { class: "p-inline-actions", style: "margin-top: 0;",
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary",
+                                disabled: logs_loading,
+                                onclick: move |_| {
+                                    state.write().logs_loading = true;
+                                    let tx = state.read().tx.clone();
+                                    std::thread::spawn(move || {
+                                        let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                                    });
+                                },
+                                "刷新日志"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-ghost",
+                                onclick: move |_| {
+                                    let txt = state.read().logs_text.clone();
+                                    if copy_text(&txt) {
+                                        announce(state, "已复制日志");
+                                    }
+                                },
+                                "复制日志"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-ghost",
+                                onclick: move |_| match settings::log_directory() {
+                                    Ok(dir) => {
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                                    }
+                                    Err(e) => announce(state, e),
+                                },
+                                "打开日志目录"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-danger",
+                                onclick: move |_| match settings::clear_logs() {
+                                    Ok(()) => {
+                                        state.write().logs_text = "日志已清空。".to_string();
+                                        announce(state, "日志已清空");
+                                    }
+                                    Err(e) => announce(state, e),
+                                },
+                                "清空"
+                            }
+                        }
+                        pre { class: "p-log-box",
+                            if logs_loading { "正在读取日志…" } else { "{logs_txt}" }
+                        }
+                    }
+                    section { class: "p-modal-group",
+                        div { class: "p-modal-group-title", "上传脱敏诊断摘要" }
+                        label { class: "p-form-field", style: "margin-top: 4px;", "问题描述（可选）" }
+                        input {
+                            class: "p-field",
+                            placeholder: "例如：切换分辨率后连接超时",
+                            value: "{diag_desc}",
+                            oninput: move |e| { state.write().diag_desc = e.value(); },
+                        }
+                        div { class: "p-inline-actions",
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-primary",
+                                disabled: diag_busy,
+                                onclick: move |_| {
+                                    let desc = state.read().diag_desc.clone();
+                                    let exe = exe_diag.clone();
+                                    let tx = state.read().tx.clone();
+                                    state.write().diag_busy = true;
+                                    std::thread::spawn(move || {
+                                        let res = settings::upload_diagnostics(&exe, &desc);
+                                        let _ = tx.send(UiEvent::DiagnosticsUploaded(res));
+                                    });
+                                },
+                                Icon { kind: IconKind::Upload, size: 15 }
+                                span { if diag_busy { "正在上传…" } else { "上传诊断" } }
+                            }
+                        }
+                        if !diag_res.is_empty() {
+                            p { class: "p-note", "{diag_res}" }
+                        }
+                    }
+                },
+                SettingsTab::Updates => rsx! {
+                    section { class: "p-modal-group",
+                        div { class: "p-modal-group-title", "版本信息与增量更新" }
+                        div { class: "p-banner",
+                            span { class: "p-dot online" }
+                            span { "当前客户端版本：{ver_label}" }
+                        }
+                        p { class: "p-note", "支持自动复用本地已有组件进行增量更新下载。" }
+                        if !upd_status.is_empty() {
+                            div { class: "p-banner",
+                                Icon { kind: IconKind::CircleCheck, size: 16 }
+                                span { "{upd_status}" }
+                            }
+                        }
+                        div { class: "p-inline-actions",
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-primary",
+                                disabled: upd_busy,
+                                onclick: move |_| {
+                                    state.write().update_busy = true;
+                                    let exe = exe_upd.clone();
+                                    let tx = state.read().tx.clone();
+                                    std::thread::spawn(move || {
+                                        let cancel = AtomicBool::new(false);
+                                        let res = settings::check_for_update(&exe, &cancel);
+                                        let _ = tx.send(UiEvent::UpdateChecked(res));
+                                    });
+                                },
+                                if upd_busy { "检查中…" } else { "检查更新" }
+                            }
+                            if let Some(rel) = upd_rel {
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-secondary",
+                                    disabled: upd_busy,
+                                    onclick: move |_| {
+                                        state.write().update_busy = true;
+                                        let exe = exe_dl.clone();
+                                        let rel_c = rel.clone();
+                                        let tx = state.read().tx.clone();
+                                        std::thread::spawn(move || {
+                                            let cancel = AtomicBool::new(false);
+                                            let res = settings::prepare_update(&exe, &rel_c, &cancel).and_then(|prep| {
+                                                prep.verify(&cancel)?;
+                                                Ok(format!(
+                                                    "更新包已就绪（复用 {:.1} MB / 下载 {:.1} MB）：{}",
+                                                    prep.reused as f64 / 1_048_576.0,
+                                                    prep.downloaded as f64 / 1_048_576.0,
+                                                    prep.path.display()
+                                                ))
+                                            });
+                                            let _ = tx.send(UiEvent::UpdatePrepared(res));
+                                        });
+                                    },
+                                    "下载增量更新"
+                                }
+                            }
+                        }
+                    }
+                },
+                SettingsTab::Community => rsx! {
+                    CommunitySections {}
+                    section { class: "p-modal-group",
+                        div { class: "p-about-hero",
+                            span { class: "p-note", style: "margin-top: 0;", "PiuLink v{ver_label} · 开源免费远程桌面与游戏串流" }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary",
+                                onclick: move |_| { state.write().modal = ModalKind::About; },
+                                "关于 PiuLink"
+                            }
+                        }
+                    }
+                },
             }
         }
         div { class: "p-modal-foot",
