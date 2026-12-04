@@ -15,7 +15,6 @@ public sealed partial class MainWindow
 {
     private RadioButton? macDevicesRoute;
     private Action? returnToClientConnection;
-    private StackPanel? macClientRecent;
     private Bitmap? macLunarArtwork;
 
     private string MacClientIdleStatus() => hosts.SelectedIndex < 0 ? "尚未保存电脑。"
@@ -25,7 +24,7 @@ public sealed partial class MainWindow
 
     private Control MacClientWorkspace((string Label, Control Page)[] pages)
     {
-        var panel = new Grid { ColumnDefinitions = new ColumnDefinitions("206,*"), RowDefinitions = new RowDefinitions("*,Auto") };
+        var panel = new Grid { ColumnDefinitions = new ColumnDefinitions("196,*"), RowDefinitions = new RowDefinitions("*,Auto") };
         var viewport = new ScrollViewer
         {
             Content = pages[0].Page,
@@ -36,15 +35,8 @@ public sealed partial class MainWindow
             Classes = { "status", "client-footer" },
             Child = new ScrollViewer { MaxHeight = 96, Content = status }
         };
-        var nav = new StackPanel { Spacing = 5 };
-        nav.Children.Add(new TextBlock { Text = "PiuLink", Classes = { "brand" } });
-        var discovery = Action("查找局域网设备", DiscoverHosts);
-        discovery.Classes.Add("client-rail-action");
-        controls.PropertyChanged += (_, change) =>
-        {
-            if (change.Property == IsEnabledProperty) discovery.IsEnabled = controls.IsEnabled;
-        };
-        var tools = new StackPanel { Spacing = 5, Children = { discovery } };
+        var nav = new StackPanel { Spacing = 3, Children = { WorkspaceBrand("客户端") } };
+        var tools = new StackPanel { Spacing = 3 };
         hosts.PlaceholderText = "选择电脑";
         hosts.Classes.Add("client-device-picker");
         hosts.ItemTemplate = new FuncDataTemplate<string>((name, _) =>
@@ -53,11 +45,11 @@ public sealed partial class MainWindow
             ToolTip.SetTip(label, name);
             return label;
         });
-        macClientRecent = new StackPanel { Spacing = 6, IsVisible = false, Margin = new Thickness(0, 12, 0, 0) };
-        var devices = new StackPanel { Spacing = 9, Children =
+        var devices = new StackPanel { Spacing = 8, IsVisible = false, Children =
         {
-            new TextBlock { Text = "已保存的设备", Classes = { "client-label" } }, hosts, macClientRecent
+            new TextBlock { Text = "已保存的设备", Classes = { "client-label" }, Margin = new Thickness(8, 0) }, hosts
         } };
+        hosts.SelectionChanged += (_, _) => devices.IsVisible = hosts.SelectedIndex >= 0;
         var rail = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), RowSpacing = 20 };
         rail.Children.Add(nav);
         Grid.SetRow(devices, 1);
@@ -83,11 +75,12 @@ public sealed partial class MainWindow
         panel.Children.Add(hostContent);
 
         void SizeRail(double width) => panel.ColumnDefinitions[0].Width =
-            new GridLength(hostContent.IsVisible ? 0 : width < 780 ? 174 : 206);
+            new GridLength(hostContent.IsVisible ? 0 : width < 780 ? 166 : 196);
         panel.SizeChanged += (_, change) => SizeRail(change.NewSize.Width);
 
         foreach (var (label, page) in pages)
         {
+            if (label != HostRoute) page.Classes.Add("mac-workspace-page");
             var route = new RadioButton
             {
                 Classes = { "route", "mac-route", "client-route" },
@@ -124,6 +117,10 @@ public sealed partial class MainWindow
                 }
                 if (page.IsLoaded) _ = MacPageMotion.EnterAsync(page, lifetime.Token);
             };
+            if (label == HostRoute) nav.Children.Add(new Border
+            {
+                Height = 1, Background = HostDivider, Margin = new Thickness(8, 6)
+            });
             (label == "应用设置" ? tools : nav).Children.Add(route);
             if (ReferenceEquals(page, pages[0].Page)) route.IsChecked = true;
         }
@@ -142,29 +139,31 @@ public sealed partial class MainWindow
         var targetAddress = new SelectableTextBlock { Classes = { "client-target-address" } };
         var emptyHint = new TextBlock
         {
-            Text = "查找局域网设备，或粘贴对方发来的连接码。",
+            Text = "查找同一网络中的电脑，或手动输入对方的地址或邀请链接。",
             Classes = { "hint" }
         };
         var add = ClientButton("添加电脑", OpenMacAddDevice, primary: true);
+        var discover = Action("查找局域网设备", DiscoverHosts);
+        discover.Classes.Add("client-secondary");
+        var emptyActions = Flow(add, discover);
         connect.Classes.Add("client-primary");
         pair.Content = "配对或授权";
+        pair.Classes.Add("client-secondary");
         var primaryActions = Flow(connect, pair);
         sendFile.Content = "发送文件";
         sendFile.Classes.Add("client-secondary");
         sendFolder.Classes.Add("client-secondary");
         var transfers = Flow(sendFile, sendFolder);
-        foreach (var action in transfers.Children) action.Margin = new Thickness(0, 0, 8, 0);
         var transferTray = new Border { Classes = { "client-file-actions" }, Child = transfers };
         liveStreamModeButton.Click += async (_, _) => await OpenActiveStreamModeAsync();
 
         var heroContent = new StackPanel
         {
             Classes = { "client-hero-content" },
-            Spacing = 9,
+            Spacing = 8,
             Children =
             {
-                ClientTileIcon("M2,3 H16 V13 H2 Z M5,16 H13 M9,13 V16", 40),
-                targetName, targetAddress, emptyHint, primaryActions, add, accessNotice
+                targetName, targetAddress, emptyHint, primaryActions, emptyActions, accessNotice
             }
         };
         var target = MacLunarHero(heroContent);
@@ -178,7 +177,7 @@ public sealed partial class MainWindow
             Classes = { "route", "client-filter" } };
         var appList = new ListBox
         {
-            Classes = { "client-app-list" }, MaxHeight = 184,
+            Classes = { "client-app-list" }, MaxHeight = 254,
             ItemTemplate = new FuncDataTemplate<string>((name, _) =>
             {
                 var label = new TextBlock { Text = name, VerticalAlignment = VerticalAlignment.Center,
@@ -198,11 +197,15 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(appList, "远程应用");
         var appHint = new TextBlock { Classes = { "hint", "client-library-empty" } };
         refreshApps.Classes.Add("client-secondary");
-        var filters = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, Children = { all, recent } };
-        var libraryToolbar = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 10 };
-        libraryToolbar.Children.Add(filters);
-        Grid.SetColumn(search, 1);
+        var filters = new Border
+        {
+            Classes = { "client-filter-group" },
+            Child = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, Children = { all, recent } }
+        };
+        var libraryToolbar = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 10 };
         libraryToolbar.Children.Add(search);
+        Grid.SetColumn(filters, 1);
+        libraryToolbar.Children.Add(filters);
         var libraryHeading = new DockPanel { LastChildFill = true };
         DockPanel.SetDock(refreshApps, Dock.Right);
         libraryHeading.Children.Add(refreshApps);
@@ -249,12 +252,12 @@ public sealed partial class MainWindow
             targetName.Text = selectedHost?.Name ?? "添加一台电脑";
             targetAddress.Text = selectedHost?.Address;
             targetAddress.IsVisible = primaryActions.IsVisible = hasHost;
-            transferTray.IsVisible = hasHost;
+            appStage.IsVisible = transferTray.IsVisible = hasHost;
             connect.IsVisible = hasApp;
             pair.Classes.Set("connect", !hasApp);
             pair.Classes.Set("client-primary", !hasApp);
             pair.Classes.Set("client-secondary", hasApp);
-            emptyHint.IsVisible = add.IsVisible = !hasHost;
+            emptyHint.IsVisible = emptyActions.IsVisible = !hasHost;
             RefreshAppList();
         }
 
@@ -273,8 +276,9 @@ public sealed partial class MainWindow
         };
         RefreshTarget();
 
-        return new MacBentoPanel([], twoColumnWidth: 684, leftRatio: 0.41)
+        return new StackPanel
         {
+            Spacing = 18,
             Children = { target, appStage }
         };
     }
@@ -290,7 +294,13 @@ public sealed partial class MainWindow
         var image = new Border
         {
             Classes = { "client-hero-art" },
-            Background = new ImageBrush(macLunarArtwork) { Stretch = Stretch.UniformToFill, AlignmentX = AlignmentX.Right }
+            Background = new ImageBrush(macLunarArtwork)
+            {
+                Stretch = Stretch.UniformToFill,
+                AlignmentX = AlignmentX.Right,
+                SourceRect = new RelativeRect(0, .04, 1, .86, RelativeUnit.Relative),
+                DestinationRect = new RelativeRect(.4, 0, .6, 1, RelativeUnit.Relative)
+            }
         };
         return new Border
         {
@@ -381,28 +391,13 @@ public sealed partial class MainWindow
         });
     }
 
-    private void RefreshMacClientRecent()
-    {
-        if (macClientRecent is null) return;
-        var recent = saved.Where(host => host.LastConnectedAt.HasValue)
-            .OrderByDescending(host => host.LastConnectedAt).Take(3).ToArray();
-        macClientRecent.IsVisible = recent.Length != 0;
-        macClientRecent.Children.Clear();
-        if (recent.Length == 0) return;
-        macClientRecent.Children.Add(new TextBlock { Text = "最近连接", Classes = { "client-label" } });
-        var row = new WrapPanel();
-        foreach (var host in recent)
-        {
-            var choice = ClientButton(host.Name, () => hosts.SelectedIndex = saved.FindIndex(item => item.Id == host.Id));
-            choice.Classes.Add("client-chip");
-            ToolTip.SetTip(choice, host.Address);
-            row.Children.Add(choice);
-        }
-        macClientRecent.Children.Add(row);
-    }
-
     private void ShowMacClientHistory()
     {
+        var dialog = new Window
+        {
+            Title = "连接历史", Width = 440, MaxHeight = 520, SizeToContent = SizeToContent.Height,
+            CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner
+        };
         var list = new StackPanel { Spacing = 8 };
         var recent = saved.Where(host => host.LastConnectedAt.HasValue)
             .OrderByDescending(host => host.LastConnectedAt).ToArray();
@@ -410,17 +405,26 @@ public sealed partial class MainWindow
             list.Children.Add(new TextBlock { Classes = { "hint" }, Text = "还没有连接记录。" });
         foreach (var host in recent)
         {
-            list.Children.Add(new TextBlock
+            var choice = new Button
             {
-                Text = $"{host.Name} · {host.LastConnectedAt!.Value.LocalDateTime:g}",
-                TextWrapping = TextWrapping.Wrap
-            });
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Content = new StackPanel
+                {
+                    Spacing = 4,
+                    Children =
+                    {
+                        new TextBlock { Text = host.Name, TextWrapping = TextWrapping.Wrap },
+                        new TextBlock { Text = $"{host.LastConnectedAt!.Value.LocalDateTime:g}", Classes = { "hint" } }
+                    }
+                }
+            };
+            choice.Click += (_, _) =>
+            {
+                hosts.SelectedIndex = saved.FindIndex(item => item.Id == host.Id);
+                dialog.Close();
+            };
+            list.Children.Add(choice);
         }
-        var dialog = new Window
-        {
-            Title = "连接历史", Width = 440, MaxHeight = 520, SizeToContent = SizeToContent.Height,
-            CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner
-        };
         var close = ClientButton("关闭", () => dialog.Close());
         close.IsCancel = true;
         dialog.Content = new Border
@@ -431,7 +435,7 @@ public sealed partial class MainWindow
                 Spacing = 16,
                 Children =
                 {
-                    new TextBlock { Text = "每台电脑的最近一次连接", Classes = { "dialog-title" } },
+                    new TextBlock { Text = "连接历史", Classes = { "dialog-title" } },
                     new ScrollViewer { Content = list, MaxHeight = 360 },
                     close
                 }

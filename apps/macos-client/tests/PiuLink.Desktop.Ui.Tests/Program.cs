@@ -100,7 +100,6 @@ internal static class Program
             Check(Field<ComboBox>("hosts").SelectedIndex == 0, "recent computer and app restore");
             if (OperatingSystem.IsMacOS())
             {
-                SaveWorkspaceImage("desktop-client-connection-wide");
                 var secret = new SecureEntryTextBox { PasswordChar = '●', Text = "test-fixture-input" };
                 var peer = Avalonia.Automation.Peers.ControlAutomationPeer.CreatePeerForElement(secret);
                 var value = (Avalonia.Automation.Provider.IValueProvider)peer;
@@ -116,6 +115,16 @@ internal static class Program
                 Check(streamSettings.Invoke(window, [first]) is StreamProfile { EnableYuv444: false, VideoCodec: "AV1" },
                     "the next Mac stream keeps its selected codec and 4:4:4 preference");
                 yuv444.IsChecked = true;
+                Field<ComboBox>("hosts").SelectedIndex = 1;
+                Control<Button>("连接历史").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await WaitAsync(() => window.OwnedWindows.Count == 1, token);
+                var history = window.OwnedWindows.Single();
+                var lastComputer = history.GetVisualDescendants().OfType<Button>().Single(button =>
+                    button.Content is StackPanel entry &&
+                    entry.Children.OfType<TextBlock>().Any(text => text.Text == first.Name));
+                lastComputer.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                Check(Field<ComboBox>("hosts").SelectedIndex == 0 && !history.IsVisible,
+                    "Mac connection history switches to the chosen computer");
                 var discoveredId = Guid.NewGuid();
                 var ipv6 = new DiscoveredHost("Advertised computer", "[fe80::2%7]:41715") { HostId = discoveredId };
                 var ipv4 = new DiscoveredHost("Advertised computer", "192.0.2.2:41715") { HostId = discoveredId };
@@ -174,11 +183,16 @@ internal static class Program
                         text.Classes.Contains("client-status-text") && text.Text == Field<TextBlock>("status").Text),
                     "Mac landing displays the live connection status");
                 var (computer, library) = ClientCards();
-                Check(Position(library).X > Position(computer).X && Position(library).Y == Position(computer).Y,
-                    "the wide Client puts its app library beside the selected computer");
+                Check(Position(library).Y > Position(computer).Y && Position(library).X == Position(computer).X &&
+                      Math.Abs(library.Bounds.Width - computer.Bounds.Width) < 1,
+                    "the wide Client aligns the app library with the selected computer");
                 var remoteApps = Field<ComboBox>("apps");
                 remoteApps.ItemsSource = new[] { "Desktop", "Steam" };
                 remoteApps.SelectedItem = "Desktop";
+                Route("我的设备");
+                Route("连接");
+                await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                SaveWorkspaceImage("desktop-client-connection-wide");
                 var search = window.GetVisualDescendants().OfType<TextBox>()
                     .Single(field => field.Watermark == "搜索应用");
                 var appList = window.GetVisualDescendants().OfType<ListBox>()
@@ -551,6 +565,9 @@ internal static class Program
             window.Show();
             var add = window.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "添加电脑"));
             await WaitAsync(() => add.IsEffectivelyEnabled, token);
+            Check(window.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "查找局域网设备")).IsEffectivelyVisible &&
+                  !window.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "添加设备")).IsEffectivelyVisible,
+                "the empty Mac landing shows discovery and a single add action");
             using (var image = new RenderTargetBitmap(PixelSize.FromSize(window.ClientSize, 1), new Vector(96, 96)))
             {
                 image.Render(window);

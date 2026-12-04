@@ -85,7 +85,11 @@ public sealed partial class MainWindow : Window
     {
         this.repository = repository;
         bool mac = OperatingSystem.IsMacOS();
-        Title = $"PiuLink · {DesktopPlatform.Name}"; Width = mac ? 1040 : 980; Height = 720; MinWidth = 640; MinHeight = 500;
+        Title = mac ? "PiuLink" : $"PiuLink · {DesktopPlatform.Name}";
+        Width = mac ? 1040 : 980;
+        Height = 720;
+        MinWidth = 640;
+        MinHeight = 500;
         var home = Page(mac ? "连接" : "远程控制", mac
             ? ""
             : "选择已保存的电脑和应用，开始远程连接。");
@@ -117,8 +121,11 @@ public sealed partial class MainWindow : Window
             sendFolderToHost = Action("发送文件夹", () => OpenClientFileSender(directory: true));
             sendFolderToHost.IsVisible = MacDirectoryTransfer.IsAvailable;
             controls.Children.Add(CreateMacClientControls(sendToHost, sendFolderToHost));
-            SetClientPageHeader(home,
-                ClientButton("连接历史", ShowMacClientHistory), ClientButton("添加设备", OpenMacAddDevice, primary: true));
+            var addDevice = ClientButton("添加设备", OpenMacAddDevice);
+            var history = ClientButton("连接历史", ShowMacClientHistory);
+            addDevice.IsVisible = history.IsVisible = false;
+            hosts.SelectionChanged += (_, _) => addDevice.IsVisible = history.IsVisible = hosts.SelectedIndex >= 0;
+            SetClientPageHeader(home, history, addDevice);
         }
         else
             controls.Children.Add(Card("电脑与应用", Label("电脑", hosts), Label("应用", apps),
@@ -284,7 +291,8 @@ public sealed partial class MainWindow : Window
             await LocalLog.WriteAsync($"{DesktopPlatform.Name} client started");
             saved = (await repository.LoadAsync(lifetime.Token)).ToList();
             loaded = true; RenderHosts(saved.MaxBy(h => h.LastConnectedAt)?.Id);
-            if (saved.Count == 0) status.Text = "添加主机后点击“首次配对”。已配对的主机可直接刷新应用。";
+            if (saved.Count == 0) status.Text = mac ? MacClientIdleStatus()
+                : "添加主机后点击“首次配对”。已配对的主机可直接刷新应用。";
             if (StartupHostProbe is { } requestedHost)
             {
                 var endpoint = HostEndpoint.Parse(requestedHost);
@@ -480,7 +488,6 @@ public sealed partial class MainWindow : Window
         hosts.ItemsSource = managedHosts.ItemsSource = names;
         hosts.SelectedIndex = selected.HasValue ? saved.FindIndex(h => h.Id == selected) : saved.Count > 0 ? 0 : -1;
         managedHosts.SelectedIndex = hosts.SelectedIndex;
-        RefreshMacClientRecent();
         UpdateControls();
     }
 
@@ -534,7 +541,6 @@ public sealed partial class MainWindow : Window
         {
             foreach (var addition in additions)
                 choices.Add(HostChoiceLabel(addition));
-            RefreshMacClientRecent();
             UpdateControls();
         }
         else RenderHosts(additions[0].Id);
@@ -908,7 +914,6 @@ public sealed partial class MainWindow : Window
                 await LocalLog.WriteAsync("Could not save stream preferences: " + error.Message);
             }
             liveMode?.EnableSaving();
-            RefreshMacClientRecent();
             if (canUseClipboard && control is not null && !string.IsNullOrEmpty(lease))
                 await WaitForStreamWithClipboardAsync(exit, companion.OpenClipboard(control, lease));
             else await exit;

@@ -35,14 +35,14 @@ public sealed partial class MainWindow
     {
         var inviteHeading = new TextBlock { Text = "邀请连接", Classes = { "client-section-title" } };
         qr.HorizontalAlignment = HorizontalAlignment.Left;
-        qr.VerticalAlignment = VerticalAlignment.Center;
+        qr.VerticalAlignment = VerticalAlignment.Top;
         var actions = new MacBentoPanel([], twoColumnWidth: 306)
         {
             Children = { qr, inviteActions },
         };
         var invite = new Border
         {
-            Classes = { "card", "host-overview" },
+            Classes = { "card", "host-overview", "host-invitation" },
             Child = new StackPanel { Spacing = 10, Children = { inviteHeading, actions, inviteOptions } },
         };
         var host = new Border
@@ -125,18 +125,17 @@ public sealed partial class MainWindow
         };
     }
 
-    private static (Control View, StackPanel Navigation, ContentControl Content, TextBlock Title, TextBlock Subtitle,
-        ScrollViewer Scroll, Button Refresh) CreateHostWorkspace(Action returnToClient)
+    private static StackPanel WorkspaceBrand(string role)
     {
-        var navigation = new StackPanel { Spacing = 3, Margin = new Thickness(10, 0) };
         var mark = new Border
         {
             Width = 34, Height = 34, CornerRadius = new CornerRadius(10), Background = HostControl,
             Child = HostNavigationIcon("M2,2 H18 V14 H2 Z M10,14 V18 M6,18 H14", 19),
         };
-        var brand = new StackPanel
+        return new StackPanel
         {
-            Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(18, 16, 14, 18),
+            Orientation = Orientation.Horizontal, Spacing = 10,
+            Classes = { "workspace-brand" },
             Children =
             {
                 mark,
@@ -146,11 +145,19 @@ public sealed partial class MainWindow
                     Children =
                     {
                         new TextBlock { Text = "PiuLink", FontSize = 15.5, FontWeight = FontWeight.SemiBold },
-                        new TextBlock { Text = "主机端", FontSize = 11.5, Foreground = HostMuted },
+                        new TextBlock { Text = role, FontSize = 11.5, Foreground = HostMuted },
                     },
                 },
             },
         };
+    }
+
+    private static (Control View, StackPanel Navigation, ContentControl Content, TextBlock Title, TextBlock Subtitle,
+        ScrollViewer Scroll, Button Refresh) CreateHostWorkspace(Action returnToClient)
+    {
+        var navigation = new StackPanel { Spacing = 3, Margin = new Thickness(10, 0) };
+        var brand = WorkspaceBrand("主机端");
+        brand.Margin = new Thickness(18, 16, 14, 18);
         var back = ClientButton("返回连接", returnToClient);
         back.Classes.AddRange(["client-rail-action", "host-compact"]);
         back.Margin = new Thickness(10, 8, 10, 14);

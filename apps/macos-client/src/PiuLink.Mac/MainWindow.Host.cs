@@ -874,9 +874,10 @@ public sealed partial class MainWindow
         {
             Orientation = Orientation.Horizontal, Spacing = 6, Children = { onlineDot, onlineLabel },
         });
+        heroStatus.HorizontalAlignment = HorizontalAlignment.Left;
         var heroHeading = new TextBlock
         {
-            Text = Environment.MachineName, FontSize = 30, FontWeight = FontWeight.SemiBold,
+            Text = Environment.MachineName, FontSize = 26, FontWeight = FontWeight.SemiBold,
             TextWrapping = TextWrapping.Wrap,
         };
         var addressPass = new Border
@@ -901,16 +902,14 @@ public sealed partial class MainWindow
         };
         var hero = HostOverview(new StackPanel
         {
-            Spacing = 12,
-            Children = { heroHeading, Flow(heroStatus, deviceCount), Flow(launch, stop, configureAccess), addressInfo },
+            Spacing = 10,
+            Children = { heroStatus, heroHeading, Flow(launch, stop, configureAccess), addressInfo },
         }, inviteQrCard, inviteCard, inviteOptions);
-        var openDevices = new Button { Content = "管理设备" };
         var openNetwork = new Button { Content = "查看网络" };
         void OpenDevices()
         {
             if (deviceSection is { } route) route.IsChecked = true;
         }
-        openDevices.Click += (_, _) => OpenDevices();
         deviceCount.Click += (_, _) => OpenDevices();
         bool? inviteAfterAccess = null;
         void OpenAccess(bool? finishInvite)
@@ -934,15 +933,15 @@ public sealed partial class MainWindow
         };
         var loginTile = HostCard("开机自动就绪", startAtLogin, loginHint, loginSettings);
         loginTile.IsVisible = loginStartup is not null;
-        var controlHeading = HostGroupHeader("快捷控制中心");
+        var controlHeading = HostGroupHeader("主机运行");
         var guardianTile = HostCard("会话守护", sessionGuardian,
             HostHint("断开后保留 12 秒供客户端重连。超时后清除恢复记录。"));
         var overview = new Control[]
         {
             liveSession, hostFeedbackCard, pendingPairing, hero,
             controlHeading, loginTile, guardianTile,
-            HostGroupHeader("直连通道与服务状态"),
-            HostCard("串流引擎与准入", state, Flow(openDevices)),
+            HostGroupHeader("服务与设备"),
+            HostCard("串流引擎与准入", state, Flow(deviceCount)),
             HostCard("网络", HostHint("在同一网络下连接，或从客户端唤醒已配置的主机。"), Flow(openNetwork)),
         };
         var screens = new Control[]
