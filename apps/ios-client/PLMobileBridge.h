@@ -50,11 +50,19 @@
 @property (nonatomic, readonly, getter=isCurrent) BOOL current;
 @end
 
+@interface PLWindowsSuperScreenState : NSObject
+@property (nonatomic, readonly, getter=isEnabled) BOOL enabled;
+@property (nonatomic, copy, readonly) NSString *displayName;
+@property (nonatomic, readonly) NSInteger width, height, frameRate;
+@end
+
 @interface PLLiveMacDisplays : NSObject
 - (instancetype)initWithAddress:(NSString *)address port:(uint16_t)port pin:(NSString *)pin
     certificate:(NSData *)certificate key:(NSData *)key session:(NSString *)session;
 - (NSArray<PLLiveMacOutput *> *)read:(NSError **)error;
 - (NSArray<PLLiveMacOutput *> *)capture:(NSString *)key from:(NSString *)current error:(NSError **)error;
+- (PLWindowsSuperScreenState *)windowsSuperScreen:(NSError **)error;
+- (PLWindowsSuperScreenState *)switchWindowsSuperScreen:(BOOL)enabled error:(NSError **)error;
 @end
 
 MobileSession *MobileStartInvite(NSString *link, NSData *certificate, NSData *key, NSData *pin, NSError **error);

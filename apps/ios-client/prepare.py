@@ -86,6 +86,7 @@ def main():
         apply_patch("prepared-resume", "--unidiff-zero")
         apply_patch("library-layout", "--unidiff-zero")
         apply_patch("titanium-stream-menu", "--unidiff-zero")
+        apply_patch("windows-live-super-screen", "--unidiff-zero")
         for name in ("PLAndroidTheme.h", "PLAndroidHome.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m",

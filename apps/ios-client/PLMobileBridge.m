@@ -16,6 +16,8 @@ extern void pl_tunnel_stop(PLMobileSession *);
 extern void pl_tunnel_free_string(char *);
 extern char *pl_mobile_mac_session_displays(const char *, uint16_t, const char *,
     const uint8_t *, size_t, const uint8_t *, size_t, const char *, const char *, const char *, char **);
+extern char *pl_mobile_windows_super_screen(const char *, uint16_t, const char *,
+    const uint8_t *, size_t, const uint8_t *, size_t, const char *, int, char **);
 extern char *pl_mobile_parse_access_invite(const char *, char **);
 extern char *pl_mobile_certificate_pin(const uint8_t *, size_t, char **);
 extern char *pl_mobile_read_access_pin(const char *, char **);
@@ -105,6 +107,15 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
 @implementation PLLiveMacOutput
 @end
 
+@interface PLWindowsSuperScreenState ()
+@property (nonatomic, readwrite, getter=isEnabled) BOOL enabled;
+@property (nonatomic, copy, readwrite) NSString *displayName;
+@property (nonatomic, readwrite) NSInteger width, height, frameRate;
+@end
+
+@implementation PLWindowsSuperScreenState
+@end
+
 @implementation PLLiveMacDisplays {
     NSString *_address, *_pin, *_session;
     uint16_t _port;
@@ -150,6 +161,31 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
 }
 - (NSArray<PLLiveMacOutput *> *)capture:(NSString *)key from:(NSString *)current error:(NSError **)error {
     return [self loadFrom:current to:key error:error];
+}
+- (PLWindowsSuperScreenState *)runWindowsSuperScreen:(int)mode error:(NSError **)error {
+    char *rawError = NULL;
+    char *raw = pl_mobile_windows_super_screen(_address.UTF8String, _port, _pin.UTF8String,
+        _certificate.bytes, _certificate.length, _key.bytes, _key.length, _session.UTF8String, mode, &rawError);
+    NSString *reply = PLTakeReply(raw, rawError, error);
+    if (!reply) return nil;
+    NSDictionary *fields = [NSJSONSerialization JSONObjectWithData:[reply dataUsingEncoding:NSUTF8StringEncoding]
+        options:0 error:error];
+    if (![fields isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *video = fields[@"video"];
+    if (![video isKindOfClass:NSDictionary.class]) return nil;
+    PLWindowsSuperScreenState *state = [PLWindowsSuperScreenState new];
+    state.enabled = [fields[@"enabled"] boolValue];
+    state.displayName = fields[@"displayName"];
+    state.width = [video[@"width"] integerValue];
+    state.height = [video[@"height"] integerValue];
+    state.frameRate = [video[@"fps"] integerValue];
+    return state;
+}
+- (PLWindowsSuperScreenState *)windowsSuperScreen:(NSError **)error {
+    return [self runWindowsSuperScreen:-1 error:error];
+}
+- (PLWindowsSuperScreenState *)switchWindowsSuperScreen:(BOOL)enabled error:(NSError **)error {
+    return [self runWindowsSuperScreen:enabled ? 1 : 0 error:error];
 }
 @end
 
