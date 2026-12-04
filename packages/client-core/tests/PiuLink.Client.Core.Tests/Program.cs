@@ -616,7 +616,8 @@ static async Task PersistHosts()
     try
     {
         var repository = new JsonHostRepository(Path.Combine(directory, "hosts.json"));
-        var expected = new HostProfile(Guid.NewGuid(), "Gaming PC", "192.168.1.50", DateTimeOffset.UtcNow);
+        var expected = new HostProfile(Guid.NewGuid(), "Gaming PC", "192.168.1.50", DateTimeOffset.UtcNow,
+            PhysicalMode: new(new string('a', 64), 1920, 1200, 60));
         await repository.SaveAsync([expected]);
         if (!OperatingSystem.IsWindows())
             Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(repository.FilePath));

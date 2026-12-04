@@ -385,8 +385,13 @@ public sealed partial class MainWindow
                         {
                             var mode = physical.Current;
                             var preference = new HostPhysicalModePreference(physical.Key, mode.Width, mode.Height, mode.Fps);
-                            var next = owner.saved.Select(host => host.Id == hostId ? host with { PhysicalMode = preference } : host).ToList();
-                            try { await owner.repository.SaveAsync(next, token); owner.saved = next; }
+                            try
+                            {
+                                await owner.repository.MutateAsync(hosts => hosts.Select(host =>
+                                    host.Id == hostId ? host with { PhysicalMode = preference } : host).ToArray(), token);
+                                int index = owner.saved.FindIndex(host => host.Id == hostId);
+                                if (index >= 0) owner.saved[index] = owner.saved[index] with { PhysicalMode = preference };
+                            }
                             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                             { await LocalLog.WriteAsync("Could not save the confirmed physical display mode: " + error.Message); }
                         }
