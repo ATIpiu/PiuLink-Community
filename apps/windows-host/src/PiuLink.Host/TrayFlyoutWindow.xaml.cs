@@ -12,6 +12,7 @@ public partial class TrayFlyoutWindow : Window
 {
     private readonly MainWindow _host;
     private bool _allowClose;
+    internal DateTime LastDeactivatedUtc { get; private set; } = DateTime.MinValue;
 
     public TrayFlyoutWindow(MainWindow host)
     {
@@ -23,7 +24,11 @@ public partial class TrayFlyoutWindow : Window
 
         Deactivated += (_, _) =>
         {
-            if (!_allowClose && IsVisible) Hide();
+            if (!_allowClose && IsVisible)
+            {
+                LastDeactivatedUtc = DateTime.UtcNow;
+                Hide();
+            }
         };
         PreviewKeyDown += (_, e) =>
         {
@@ -142,21 +147,21 @@ public partial class TrayFlyoutWindow : Window
     private void RepairDesktop_Click(object sender, RoutedEventArgs e)
     {
         Hide();
-        _host.ShowFromTray();
+        _host.ShowHostWindowFromTray();
         _host.DisplaysNavButton.IsChecked = true;
     }
 
     private void OpenLogs_Click(object sender, RoutedEventArgs e)
     {
         Hide();
-        _host.ShowFromTray();
+        _host.ShowHostWindowFromTray();
         _host.DiagnosticsNavButton.IsChecked = true;
     }
 
     private void OpenPreferences_Click(object sender, RoutedEventArgs e)
     {
         Hide();
-        _host.ShowFromTray();
+        _host.ShowHostWindowFromTray();
         _host.DiagnosticsNavButton.IsChecked = true;
     }
 

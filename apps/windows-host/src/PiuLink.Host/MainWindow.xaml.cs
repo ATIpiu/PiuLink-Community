@@ -785,8 +785,15 @@ public partial class MainWindow : Window
         };
         icon.MouseUp += (_, args) =>
         {
-            if (SystemParameters.HighContrast && args.Button == Forms.MouseButtons.Right) return;
-            Dispatcher.Invoke(ShowTrayFlyout);
+            if (args.Button == Forms.MouseButtons.Left)
+            {
+                Dispatcher.Invoke(OpenSuiteHome);
+                return;
+            }
+            if (args.Button == Forms.MouseButtons.Right && !SystemParameters.HighContrast)
+            {
+                Dispatcher.Invoke(ShowTrayFlyout);
+            }
         };
         icon.DoubleClick += (_, _) => Dispatcher.Invoke(OpenSuiteHome);
         return (icon, networkItem, sunshineItem, autoStartItem, silentItem);
@@ -1052,6 +1059,11 @@ public partial class MainWindow : Window
     internal void ShowFromTray()
     {
         if (OpenIntegrated()) return;
+        ShowHostWindowFromTray();
+    }
+
+    internal void ShowHostWindowFromTray()
+    {
         bool wasHidden = !IsVisible;
         ShowInTaskbar = true;
         Show();

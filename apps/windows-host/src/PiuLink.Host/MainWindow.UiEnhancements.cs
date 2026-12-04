@@ -833,6 +833,16 @@ public partial class MainWindow
             return;
         }
 
+        if (_trayFlyout is { IsVisible: true })
+        {
+            _trayFlyout.Hide();
+            return;
+        }
+        if (_trayFlyout != null && (DateTime.UtcNow - _trayFlyout.LastDeactivatedUtc) < TimeSpan.FromMilliseconds(250))
+        {
+            return;
+        }
+
         _trayFlyout ??= new TrayFlyoutWindow(this);
         _trayFlyout.ShowNearTray();
     }
@@ -863,7 +873,7 @@ public partial class MainWindow
             return;
         }
 
-        ShowFromTray();
+        ShowHostWindowFromTray();
         OverviewNavButton.IsChecked = true;
         Invite_Click(InviteButton, new RoutedEventArgs());
     }

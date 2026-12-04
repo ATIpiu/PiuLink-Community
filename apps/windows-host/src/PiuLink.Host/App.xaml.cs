@@ -139,7 +139,11 @@ public partial class App : System.Windows.Application
                 return;
             }
             _instance.Listen((command, appId) => Dispatcher.BeginInvoke(new Action(() => {
-                if (command == 5 && MainWindow is PiuLink.Host.MainWindow settings && settings.OpenIntegrated("Service")) return;
+                if (command == 5 && MainWindow is PiuLink.Host.MainWindow settings)
+                {
+                    if (!settings.OpenIntegrated("Service")) settings.ShowHostWindowFromTray();
+                    return;
+                }
                 if (command == 4 && MainWindow is PiuLink.Host.MainWindow access) { access.ShowAccessCenter(); return; }
                 ActivateExistingWindow();
                 if (command == 3 && MainWindow is PiuLink.Host.MainWindow senderWindow)
@@ -181,7 +185,8 @@ public partial class App : System.Windows.Application
             if (files.Length > 0) window.SendFilesToPhone(files);
         } else if (!silent) {
             if (launchCommand == 4) window.ShowAccessCenter();
-            else if (!window.OpenIntegrated(launchCommand == 5 ? "Service" : "Home")) window.ShowFromTray();
+            else if (launchCommand == 5) { if (!window.OpenIntegrated("Service")) window.ShowHostWindowFromTray(); }
+            else if (!window.OpenIntegrated("Home")) window.ShowFromTray();
         }
     }
 
