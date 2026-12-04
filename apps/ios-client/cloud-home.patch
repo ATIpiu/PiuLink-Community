@@ -587,7 +587,7 @@
 +            cover.layer.borderWidth = 1;
 +            cover.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
 +            cover.backgroundColor = PLAndroidColor(0x141518, 0x141518);
-+            UIImageView *image = [[UIImageView alloc] initWithImage:[UIImage imageNamed:@"PLHostCover"]];
++            UIImageView *image = [[PLHomeCoverImageView alloc] initWithImage:[UIImage imageNamed:@"PLHostCover"]];
 +            image.contentMode = UIViewContentModeScaleAspectFill;
 +            image.userInteractionEnabled = NO;
 +            image.translatesAutoresizingMaskIntoConstraints = NO;

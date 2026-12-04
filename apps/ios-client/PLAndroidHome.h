@@ -54,6 +54,15 @@ static inline UIButton *PLHomeButton(NSString *title, NSString *symbol, BOOL pri
     return button;
 }
 
+@interface PLHomeCoverImageView : UIImageView
+@end
+
+@implementation PLHomeCoverImageView
+- (CGSize)intrinsicContentSize {
+    return CGSizeMake(UIViewNoIntrinsicMetric, UIViewNoIntrinsicMetric);
+}
+@end
+
 @interface PLHomeCard : UIStackView
 @property (nonatomic) BOOL available;
 @property (nonatomic) BOOL emphasized;
