@@ -12,7 +12,24 @@ mod key_scan;
 mod policy;
 #[path = "input_mouse_buttons.rs"]
 mod mouse_buttons;
+#[path = "dxgi_sdr/thread_desktop.rs"]
+mod thread_desktop;
 use policy::{HORIZONTAL_WHEEL, VERTICAL_WHEEL};
+
+struct InputDesktop(thread_desktop::Binding);
+
+impl Default for InputDesktop {
+    fn default() -> Self {
+        Self(thread_desktop::Binding::new())
+    }
+}
+
+impl InputDesktop {
+    fn follow_input(&mut self) -> bool {
+        self.0
+            .follow_input_with_access(thread_desktop::INPUT_DESKTOP_ACCESS)
+    }
+}
 
 #[derive(Default)]
 struct Sequences {
@@ -89,6 +106,7 @@ pub struct SessionInput {
     pointers: Option<native_pointer::Pointers>,
     needs_recovery: bool,
     last_rejection: Option<Instant>,
+    desktop: InputDesktop,
     pub gamepads: crate::gamepad::Gamepads,
 }
 
@@ -377,6 +395,7 @@ impl SessionInput {
         input.keys = key_state::Keyboard::new(settings.keyboard);
         input.gamepads = crate::gamepad::Gamepads::new(settings.gamepads);
         input.pointers = settings.native_pointer.then(native_pointer::Pointers::default);
+        input.desktop.follow_input();
         input
     }
     pub fn poll_pointers(&mut self) {
@@ -481,6 +500,7 @@ impl SessionInput {
 
     fn deliver_input(&mut self, body: &[u8]) -> Result<bool> {
         if self.needs_recovery {
+            self.desktop.follow_input();
             let releases = self.release_held_input();
             if !self.input_result(releases)? {
                 return Ok(false);
@@ -490,7 +510,12 @@ impl SessionInput {
         if !self.poll_mouse()? {
             return Ok(false);
         }
-        let result = self.input(body);
+        let mut result = self.input(body);
+        if matches!(&result, Err(error) if error.is::<InputRejected>())
+            && self.desktop.follow_input()
+        {
+            result = self.input(body);
+        }
         self.input_result(result)
     }
 

@@ -18,6 +18,7 @@ import android.widget.Space;
 import android.widget.TextView;
 
 import com.limelight.R;
+import com.limelight.preferences.LogActivity;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.preferences.UpdateActivity;
 import com.limelight.utils.FluidMotion;
@@ -179,13 +180,15 @@ final class MobileSettingsOverview extends LinearLayout {
         gamepadValue = bentoCategoryTile(controllerPair, R.drawable.ic_shortcut_keys,
                 R.string.settings_overlay_pad, 4, open, sections);
 
-        // 5. Host & Key-Mapping Compact Grouped Card
+        // 5. Host, Key-Mapping & Diagnostics Compact Grouped Card
         addSectionHeading(categories, R.string.settings_client_group, false);
         View hostRow = insetActionRow(R.string.settings_host_label, R.drawable.bg_detail_row_first, true, () -> open.accept(5));
         sections[5] = hostRow;
         categories.addView(hostRow, new LayoutParams(-1, -2));
-        categories.addView(insetActionRow(R.string.edit_key_mapping, R.drawable.bg_detail_row_last, false,
+        categories.addView(insetActionRow(R.string.edit_key_mapping, R.drawable.bg_detail_row_middle, true,
                 () -> new KeyMappingEditor(activity).show()), new LayoutParams(-1, -2));
+        categories.addView(insetActionRow(R.string.view_logs_title, R.drawable.bg_detail_row_last, false,
+                () -> activity.startActivity(new Intent(activity, LogActivity.class))), new LayoutParams(-1, -2));
 
         // 6. Tactile 2x2 Quick-Launch Pill Dock
         LinearLayout dockRow1 = bentoPairRow(categories, 12);

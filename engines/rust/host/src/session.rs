@@ -597,7 +597,7 @@ impl Sessions {
         registry.local_playback = local_playback;
         registry.used_keys.insert(fingerprint);
         registry.active.push(Active {
-            lease: q.get("piulinkprepared").cloned(),
+            lease: q.get("piulinkprepared").map(|id| id.to_ascii_lowercase()),
             encoder,
             live: transport.live.clone(),
             app_id,
@@ -778,7 +778,10 @@ impl Sessions {
             let mut sessions = registry.active();
             let active = sessions.next()?;
             (sessions.next().is_none()
-                && active.lease.as_deref() == Some(id)
+                && active
+                    .lease
+                    .as_deref()
+                    .is_some_and(|lease| lease.eq_ignore_ascii_case(id))
                 && active.playing.load(Ordering::Acquire)
                 && !active.stop.flag().load(Ordering::Acquire)
                 && <[u8; 32]>::from(Sha256::digest(&active.owner)) == *owner)
