@@ -1,7 +1,10 @@
+using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using PiuLink.Desktop;
 using PiuLink.Host.Core.Sunshine;
@@ -11,6 +14,10 @@ using PiuLink.Rendezvous;
 using Button = System.Windows.Controls.Button;
 using Color = System.Windows.Media.Color;
 using FontFamily = System.Windows.Media.FontFamily;
+using HorizontalAlignment = System.Windows.HorizontalAlignment;
+using Orientation = System.Windows.Controls.Orientation;
+using Point = System.Windows.Point;
+using VerticalAlignment = System.Windows.VerticalAlignment;
 
 namespace PiuLink.Host;
 
@@ -859,5 +866,311 @@ public partial class MainWindow
         ShowFromTray();
         OverviewNavButton.IsChecked = true;
         Invite_Click(InviteButton, new RoutedEventArgs());
+    }
+
+    internal void OpenExternalHttpsUrl(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            DesktopDialog.Show(
+                InteractionWindow,
+                "仅支持打开安全的 HTTPS 外部链接。",
+                "无效链接",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            DesktopDialog.Show(
+                InteractionWindow,
+                $"未能自动打开浏览器访问：{uri.AbsoluteUri}\n\n{ex.Message}",
+                "打开链接失败",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+    }
+
+    private void OpenCommunityLink_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string url })
+        {
+            OpenExternalHttpsUrl(url);
+        }
+    }
+
+    private void OpenAboutCommunity_Click(object sender, RoutedEventArgs e)
+    {
+        var version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
+        var root = new StackPanel();
+
+        var header = new Grid { Margin = new Thickness(0, 0, 0, 14) };
+        header.ColumnDefinitions.Add(new ColumnDefinition());
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var titleStack = new StackPanel();
+        titleStack.Children.Add(new TextBlock
+        {
+            Text = "PiuLink Host",
+            FontFamily = (FontFamily)FindResource("DisplayFont"),
+            FontSize = 19,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ResourceBrush("TextBrush")
+        });
+        titleStack.Children.Add(new TextBlock
+        {
+            Text = "跨平台低延迟远程桌面与游戏串流 · 开源社区版",
+            FontSize = 12,
+            Foreground = ResourceBrush("MutedBrush"),
+            Margin = new Thickness(0, 2, 0, 0)
+        });
+        header.Children.Add(titleStack);
+
+        var versionBadge = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0xE6, 0xFF, 0xFF, 0xFF)),
+            BorderBrush = ResourceBrush("BorderBrush"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(10, 4, 10, 4),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = $"v{version}",
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = ResourceBrush("PrimaryBrush")
+            }
+        };
+        Grid.SetColumn(versionBadge, 1);
+        header.Children.Add(versionBadge);
+        root.Children.Add(header);
+
+        var communityRows = new StackPanel();
+        communityRows.Children.Add(CreateAboutActionRow(
+            "⭐",
+            "GitHub 开源主页",
+            "github.com/ATIpiu/PiuLink-Community · 点亮 Star 支持",
+            "https://github.com/ATIpiu/PiuLink-Community"));
+        communityRows.Children.Add(CreateAboutDivider());
+        communityRows.Children.Add(CreateAboutActionRow(
+            "💬",
+            "QQ 交流与 BUG 反馈群",
+            "blog.atipiu.org/community · 群内直连问题排查与交流",
+            "https://blog.atipiu.org/community/"));
+        communityRows.Children.Add(CreateAboutDivider());
+        communityRows.Children.Add(CreateAboutActionRow(
+            "🐛",
+            "提交 GitHub Issue",
+            "反馈 Bug、兼容性问题与新功能建议",
+            "https://github.com/ATIpiu/PiuLink-Community/issues/new/choose"));
+
+        var communityGroup = new Border
+        {
+            Background = ResourceBrush("PanelBrush"),
+            BorderBrush = ResourceBrush("BorderBrush"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(16),
+            Padding = new Thickness(6, 4, 6, 4),
+            Child = communityRows
+        };
+        root.Children.Add(communityGroup);
+
+        root.Children.Add(new TextBlock
+        {
+            Text = "作者与创作者主页 · @ATIPIU",
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ResourceBrush("MutedBrush"),
+            Margin = new Thickness(4, 14, 4, 6)
+        });
+
+        var socialGrid = new UniformGrid { Columns = 2, Margin = new Thickness(-4, 0, -4, 0) };
+        socialGrid.Children.Add(CreateCreatorSocialTile("个人博客", "blog.atipiu.org", "https://blog.atipiu.org/"));
+        socialGrid.Children.Add(CreateCreatorSocialTile("哔哩哔哩", "@ATIPIU", "https://space.bilibili.com/113593166"));
+        socialGrid.Children.Add(CreateCreatorSocialTile("小红书", "创作者主页", "https://www.xiaohongshu.com/user/profile/63610722000000001f01b8ac"));
+        socialGrid.Children.Add(CreateCreatorSocialTile("抖音", "短视频主页", "https://www.douyin.com/user/MS4wLjABAAAAd4xTU3Y2zf-oWyxOcxvolhVusGsPYqmAVfRIlDwt38hJ6WEefz0eEJCE34MAHEtr"));
+        root.Children.Add(socialGrid);
+
+        var footer = new DockPanel { Margin = new Thickness(2, 14, 0, 0) };
+        var closeButton = new Button
+        {
+            Content = "关闭",
+            IsCancel = true,
+            IsDefault = true,
+            MinWidth = 84
+        };
+        closeButton.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryCompactPillStyle");
+        DockPanel.SetDock(closeButton, Dock.Right);
+        footer.Children.Add(closeButton);
+
+        footer.Children.Add(new TextBlock
+        {
+            Text = "ATIPiu Labs · 感谢使用与反馈",
+            FontSize = 11.5,
+            Foreground = ResourceBrush("SubtleBrush"),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        root.Children.Add(footer);
+
+        var cardGradient = new LinearGradientBrush(
+            Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF),
+            Color.FromArgb(0xE6, 0xF3, 0xF8, 0xF7),
+            new Point(0, 0),
+            new Point(1, 1));
+        cardGradient.Freeze();
+        var rimBrush = new SolidColorBrush(Color.FromArgb(0xEE, 0xFF, 0xFF, 0xFF));
+        rimBrush.Freeze();
+
+        var card = new Border
+        {
+            CornerRadius = new CornerRadius(20),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(20, 18, 20, 18),
+            Margin = new Thickness(14),
+            Background = cardGradient,
+            BorderBrush = rimBrush,
+            Effect = new DropShadowEffect
+            {
+                BlurRadius = 32,
+                ShadowDepth = 8,
+                Opacity = 0.22,
+                Color = Color.FromArgb(0x20, 0x32, 0x4E, 0x58)
+            },
+            Child = new System.Windows.Controls.ScrollViewer
+            {
+                Content = root,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                MaxHeight = Math.Max(320, SystemParameters.WorkArea.Height - 120)
+            }
+        };
+
+        var dialog = DesktopDialog.Create(InteractionWindow, "关于 PiuLink · 开源与交流", card, width: 490);
+        closeButton.Click += (_, _) => dialog.Close();
+        dialog.ShowDialog();
+    }
+
+    private Button CreateAboutActionRow(string icon, string title, string subtitle, string url)
+    {
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var iconText = new TextBlock
+        {
+            Text = icon,
+            FontSize = 15,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 0, 6, 0)
+        };
+        grid.Children.Add(iconText);
+
+        var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        textStack.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ResourceBrush("TextBrush")
+        });
+        textStack.Children.Add(new TextBlock
+        {
+            Text = subtitle,
+            FontSize = 11.5,
+            Foreground = ResourceBrush("MutedBrush"),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(0, 1.5, 0, 0)
+        });
+        Grid.SetColumn(textStack, 1);
+        grid.Children.Add(textStack);
+
+        var chevron = new TextBlock
+        {
+            Text = "\uE76C",
+            FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+            FontSize = 11,
+            Foreground = ResourceBrush("SubtleBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 2, 0)
+        };
+        Grid.SetColumn(chevron, 2);
+        grid.Children.Add(chevron);
+
+        var button = new Button
+        {
+            Content = grid,
+            ToolTip = url
+        };
+        button.SetResourceReference(FrameworkElement.StyleProperty, "MatteActionRowButtonStyle");
+        button.Click += (_, _) => OpenExternalHttpsUrl(url);
+        return button;
+    }
+
+    private Border CreateAboutDivider() =>
+        new()
+        {
+            Height = 1,
+            Margin = new Thickness(10, 0, 10, 0),
+            Background = ResourceBrush("DividerBrush")
+        };
+
+    private Button CreateCreatorSocialTile(string title, string subtitle, string url)
+    {
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        stack.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ResourceBrush("TextBrush")
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = subtitle,
+            FontSize = 11,
+            Foreground = ResourceBrush("MutedBrush"),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(0, 1.5, 0, 0)
+        });
+        grid.Children.Add(stack);
+
+        var arrow = new TextBlock
+        {
+            Text = "↗",
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ResourceBrush("SubtleBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 0, 0)
+        };
+        Grid.SetColumn(arrow, 1);
+        grid.Children.Add(arrow);
+
+        var tile = new Button
+        {
+            Content = grid,
+            ToolTip = url,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            MinHeight = 50,
+            Padding = new Thickness(12, 8, 12, 8),
+            Margin = new Thickness(4)
+        };
+        tile.SetResourceReference(FrameworkElement.StyleProperty, "CompactPillButtonStyle");
+        tile.Click += (_, _) => OpenExternalHttpsUrl(url);
+        return tile;
     }
 }

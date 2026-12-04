@@ -403,6 +403,23 @@ public final class MatteHomeController {
         }
 
         @JavascriptInterface
+        public void openExternalUrl(String url) {
+            final String target = url != null ? url.trim() : null;
+            if (target == null || !target.startsWith("https://")) {
+                return;
+            }
+            runOnUi(() -> {
+                try {
+                    activity.startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(target))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                } catch (Exception e) {
+                    LimeLog.warning("MatteHomeController.openExternalUrl failed: " + e.getMessage());
+                    showToast("无法打开外部链接");
+                }
+            });
+        }
+
+        @JavascriptInterface
         public void setRemark(String uuid, String remark) {
             runOnUi(() -> {
                 if (uuid == null || uuid.isEmpty()) return;

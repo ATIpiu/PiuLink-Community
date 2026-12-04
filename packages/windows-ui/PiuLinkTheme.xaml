@@ -5,12 +5,12 @@
     <SolidColorBrush x:Key="BackgroundBrush" Color="#DCE5E7" />
     <SolidColorBrush x:Key="SidebarBrush" Color="#99EEF4F3" />
     <SolidColorBrush x:Key="NavigationActiveBrush" Color="#223D5964" />
-    <SolidColorBrush x:Key="PanelBrush" Color="#BFFFFFFF" />
+    <SolidColorBrush x:Key="PanelBrush" Color="#CCFFFFFF" />
     <SolidColorBrush x:Key="RaisedPanelBrush" Color="#EBFFFFFF" />
     <SolidColorBrush x:Key="ControlBrush" Color="#E6FFFFFF" />
     <SolidColorBrush x:Key="ControlHoverBrush" Color="#FFFFFFFF" />
     <SolidColorBrush x:Key="BorderBrush" Color="#26324E58" />
-    <SolidColorBrush x:Key="GlassRimBrush" Color="#B8FFFFFF" />
+    <SolidColorBrush x:Key="GlassRimBrush" Color="#EEFFFFFF" />
     <SolidColorBrush x:Key="DividerBrush" Color="#1F324E58" />
     <SolidColorBrush x:Key="PrimaryBrush" Color="#3D5964" />
     <SolidColorBrush x:Key="PrimaryHoverBrush" Color="#314953" />
@@ -29,8 +29,9 @@
     <SolidColorBrush x:Key="ErrorFillBrush" Color="#FAE8E6" />
 
     <LinearGradientBrush x:Key="FrostedCardGradientBrush" StartPoint="0,0" EndPoint="1,1">
-      <GradientStop Offset="0" Color="#D9FFFFFF" />
-      <GradientStop Offset="1" Color="#B8F3F8F7" />
+      <GradientStop Offset="0" Color="#F0FFFFFF" />
+      <GradientStop Offset="0.55" Color="#E6F6FAF9" />
+      <GradientStop Offset="1" Color="#DCF0F5F4" />
     </LinearGradientBrush>
 
     <FontFamily x:Key="SystemFont">Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI</FontFamily>

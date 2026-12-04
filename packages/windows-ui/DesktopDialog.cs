@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using Button = System.Windows.Controls.Button;
 using Color = System.Windows.Media.Color;
 using Control = System.Windows.Controls.Control;
@@ -77,21 +78,28 @@ internal static class DesktopDialog
         Grid.SetRow(actions, 2);
         content.Children.Add(actions);
         var cardGradient = new LinearGradientBrush(
-            Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF),
-            Color.FromArgb(0xCC, 0xF3, 0xF8, 0xF7),
+            Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF),
+            Color.FromArgb(0xE6, 0xF3, 0xF8, 0xF7),
             new Point(0, 0),
             new Point(1, 1));
         cardGradient.Freeze();
-        var rimBrush = new SolidColorBrush(Color.FromArgb(0x26, 0x32, 0x4E, 0x58));
+        var rimBrush = new SolidColorBrush(Color.FromArgb(0xEE, 0xFF, 0xFF, 0xFF));
         rimBrush.Freeze();
         var card = new Border
         {
-            CornerRadius = new CornerRadius(18),
+            CornerRadius = new CornerRadius(20),
             BorderThickness = new Thickness(1),
             Padding = new Thickness(20, 18, 20, 18),
             Margin = new Thickness(14),
             Background = cardGradient,
             BorderBrush = rimBrush,
+            Effect = new DropShadowEffect
+            {
+                BlurRadius = 32,
+                ShadowDepth = 8,
+                Opacity = 0.22,
+                Color = Color.FromArgb(0x20, 0x32, 0x4E, 0x58)
+            },
             Child = content
         };
         var dialog = Create(owner, title, card, width: 440);
