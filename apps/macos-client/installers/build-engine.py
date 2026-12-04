@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 
+from mac_app_icon import build_app_icon
+
 ROOT = Path(__file__).resolve().parents[3]
 CORE = ROOT / "engines/rust/integration/portable"
 INSTALLERS = Path(__file__).resolve().parent
@@ -18,7 +20,7 @@ def run(*args, cwd=None, env=None):
     subprocess.run(args, cwd=cwd, env=env, check=True)
 
 
-def brand_engine(source, iconset):
+def brand_engine(source):
     app = source / "app"
     project = app / "app.pro"
     text = project.read_text()
@@ -33,14 +35,7 @@ def brand_engine(source, iconset):
                 NSLocalNetworkUsageDescription="PiuLink connects to your streaming host on the local network.")
     with plist.open("wb") as f:
         plistlib.dump(info, f)
-    icon = ROOT / "apps/ios-client/PiuLink.png"
-    iconset.mkdir()
-    for size in (16, 32, 128, 256, 512):
-        for scale in (1, 2):
-            suffix = "@2x" if scale == 2 else ""
-            run("sips", "-z", str(size * scale), str(size * scale), icon,
-                "--out", iconset / f"icon_{size}x{size}{suffix}.png")
-    run("iconutil", "-c", "icns", iconset, "-o", app / "moonlight.icns")
+    build_app_icon(app / "moonlight.icns")
     # Keep QSettings identifiers compatible with existing client credentials.
     main = app / "main.cpp"
     anchor = "QGuiApplication app(argc, argv);"
@@ -212,7 +207,7 @@ def main():
     run(sys.executable, CORE / "client.py", "macos", source / "moonlight-common-c/moonlight-common-c/src")
     run(sys.executable, ROOT / "packages/client-core/qt-access/prepare.py", source)
     run(sys.executable, ROOT / "packages/client-core/key-mapping/prepare-qt.py", source)
-    brand_engine(source, out / "PiuLink.iconset")
+    brand_engine(source)
     run("git", "apply", Path(__file__).with_name("receiver-headless-loopback.patch").resolve(), cwd=source)
     run("git", "apply", Path(__file__).with_name("receiver-ipv6.patch").resolve(), cwd=source)
     run("git", "apply", Path(__file__).with_name("receiver-hdr-loopback.patch").resolve(), cwd=source)

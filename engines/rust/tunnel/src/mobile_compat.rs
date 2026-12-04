@@ -34,6 +34,9 @@ use uuid::Uuid;
 use x509_parser::parse_x509_certificate;
 use zeroize::Zeroizing;
 
+mod file_send;
+pub(crate) use file_send::{send as send_file, FileSend, FileSendError};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccessInvite {

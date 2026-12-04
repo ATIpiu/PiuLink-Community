@@ -14,6 +14,7 @@ import uuid
 import xml.etree.ElementTree as ET
 
 import svt_av1
+from mac_app_icon import ICON_NAME, build_app_icon
 
 INSTALLERS = Path(__file__).resolve().parent
 ROOT = INSTALLERS.parents[2]
@@ -281,6 +282,10 @@ def main():
                 "-p:DebugSymbols=false", "-o", binaries)
             run("xcrun", "lipo", binaries / "PiuLink.Mac", "-verify_arch", arch)
             give_apphost_build_uuid(binaries / "PiuLink.Mac")
+            matte_webview = helpers / "PiuLinkMatteWebView.dylib"
+            (binaries / matte_webview.name).rename(matte_webview)
+            run("xcrun", "lipo", matte_webview, "-verify_arch", arch)
+            sign(matte_webview, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.matte-webview")
             # Keep managed assemblies out of the signed code directory. The
             # apphost resolves the assembly link and finds the runtime beside it.
             managed = resources / "managed"
@@ -292,7 +297,9 @@ def main():
             run("xcrun", "lipo", tunnel, "-verify_arch", arch)
             sign(tunnel, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.direct-tunnel")
             (binaries / "PiuLink.Mac.dll").symlink_to("../Resources/managed/PiuLink.Mac.dll")
+            build_app_icon(resources / ICON_NAME)
             app_info(bundle, "PiuLink.Mac", "labs.atipiu.piulink.mac", "PiuLink", version, "12.0",
+                     CFBundleIconFile=ICON_NAME,
                      NSAudioCaptureUsageDescription="Capture system audio from the default playback device for streaming.",
                      NSBonjourServices=["_nvstream._tcp"],
                      NSLocalNetworkUsageDescription="Connect to PiuLink devices on the local network.")

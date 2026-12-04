@@ -58,6 +58,52 @@ struct SharedTelemetry {
     modern_gen5: bool,
     feature_flags: u32,
     pen_buttons: Mutex<u8>,
+    absolute_pointer: Mutex<AbsolutePointer>,
+}
+
+enum AbsolutePointerInput {
+    Position([i16; 2]),
+    Delta([i16; 2]),
+}
+
+struct AbsolutePointer([f64; 2]);
+
+impl Default for AbsolutePointer {
+    fn default() -> Self {
+        Self([0.5; 2])
+    }
+}
+
+impl AbsolutePointer {
+    fn packet(
+        &mut self,
+        input: AbsolutePointerInput,
+        reference: [i16; 2],
+    ) -> Option<[u8; 18]> {
+        if reference.iter().any(|&dimension| dimension < 2) {
+            return None;
+        }
+        let span = reference.map(|dimension| i32::from(dimension) - 1);
+        let position = match input {
+            AbsolutePointerInput::Position(position) => position.map(i32::from),
+            AbsolutePointerInput::Delta(delta) => [0, 1].map(|axis| {
+                let previous = (self.0[axis] * f64::from(span[axis])).round() as i32;
+                (previous + i32::from(delta[axis])).clamp(0, span[axis])
+            }),
+        };
+        self.0 = [0, 1].map(|axis| {
+            f64::from(position[axis].clamp(0, span[axis])) / f64::from(span[axis])
+        });
+        let mut packet = [0; 18];
+        pointer::pl_pointer_absolute(
+            &mut packet,
+            position[0],
+            position[1],
+            i32::from(reference[0]),
+            i32::from(reference[1]),
+        );
+        Some(packet)
+    }
 }
 
 struct ActiveSession {
@@ -449,6 +495,7 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
         modern_gen5: version[0] >= 5,
         feature_flags: setup.sunshine_feature_flags,
         pen_buttons: Mutex::new(0),
+        absolute_pointer: Mutex::new(AbsolutePointer::default()),
     });
     let terminated_latch = Arc::new(AtomicBool::new(false));
 
@@ -912,25 +959,27 @@ pub fn send_mouse_move(dx: i16, dy: i16) {
 }
 
 pub fn send_mouse_position(x: i16, y: i16, ref_w: i16, ref_h: i16) {
-    with_session((), |tx, _| {
-        let mut buf = [0u8; 18];
-        pointer::pl_pointer_absolute(
-            &mut buf,
-            i32::from(x),
-            i32::from(y),
-            i32::from(ref_w),
-            i32::from(ref_h),
-        );
+    send_absolute_pointer(AbsolutePointerInput::Position([x, y]), [ref_w, ref_h]);
+}
+
+pub fn send_mouse_move_as_position(dx: i16, dy: i16, ref_w: i16, ref_h: i16) {
+    send_absolute_pointer(AbsolutePointerInput::Delta([dx, dy]), [ref_w, ref_h]);
+}
+
+fn send_absolute_pointer(input: AbsolutePointerInput, reference: [i16; 2]) {
+    with_session((), |tx, telemetry| {
+        let Ok(mut pointer) = telemetry.absolute_pointer.lock() else {
+            return;
+        };
+        let Some(packet) = pointer.packet(input, reference) else {
+            return;
+        };
         let _ = tx.try_send(SessionCommand::Input {
-            bytes: buf.to_vec(),
+            bytes: packet.to_vec(),
             channel: 3,
             reliable: true,
         });
     });
-}
-
-pub fn send_mouse_move_as_position(dx: i16, dy: i16, ref_w: i16, ref_h: i16) {
-    send_mouse_position(dx, dy, ref_w, ref_h);
 }
 
 pub fn send_mouse_button(button_event: i8, mouse_button: i8) {
@@ -1310,4 +1359,37 @@ pub fn send_controller_battery(
             -1
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AbsolutePointer, AbsolutePointerInput::*};
+
+    fn absolute_words(packet: [u8; 18]) -> [i16; 5] {
+        assert_eq!(packet[..8], [0, 0, 0, 14, 5, 0, 0, 0]);
+        [8, 10, 12, 14, 16].map(|index| i16::from_be_bytes([packet[index], packet[index + 1]]))
+    }
+
+    #[test]
+    fn relative_motion_in_absolute_mode_accumulates_from_session_center() {
+        let mut pointer = AbsolutePointer::default();
+        for (delta, expected) in [([8, -4], [58, 21]), ([-3, 2], [55, 23]), ([0, -1], [55, 22])] {
+            let result = pointer.packet(Delta(delta), [100, 50]).unwrap();
+            assert_eq!(absolute_words(result), [expected[0], expected[1], 0, 99, 49]);
+        }
+    }
+
+    #[test]
+    fn absolute_position_anchors_later_deltas_across_reference_sizes_and_edges() {
+        let mut pointer = AbsolutePointer::default();
+        let anchor = pointer.packet(Position([20, 30]), [101, 51]).unwrap();
+        assert_eq!(absolute_words(anchor), [20, 30, 0, 100, 50]);
+        assert!(pointer.packet(Delta([8, 8]), [1, 51]).is_none());
+        let resized = pointer.packet(Delta([-5, 5]), [201, 101]).unwrap();
+        assert_eq!(absolute_words(resized), [35, 65, 0, 200, 100]);
+        let clamped = pointer.packet(Delta([i16::MAX, i16::MIN]), [201, 101]).unwrap();
+        assert_eq!(absolute_words(clamped), [200, 0, 0, 200, 100]);
+        let inward = pointer.packet(Delta([-1, 1]), [201, 101]).unwrap();
+        assert_eq!(absolute_words(inward), [199, 1, 0, 200, 100]);
+    }
 }

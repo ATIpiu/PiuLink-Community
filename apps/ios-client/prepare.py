@@ -94,10 +94,21 @@ def main():
         apply_patch("device-remarks", "--unidiff-zero")
         apply_patch("dedicated-host-port", "--unidiff-zero")
         apply_patch("lan-only-invitations", "--unidiff-zero")
+        apply_patch("matte-glass")
+        apply_patch("matte-device-workspace")
+        apply_patch("matte-connection-pages")
+        apply_patch("matte-native-parity")
+        apply_patch("matte-saved-routes")
+        apply_patch("matte-host-tools")
+        apply_patch("matte-web-home")
+        apply_patch("stream-keyboard-compact")
+        apply_patch("stream-viewport-layout")
+        apply_patch("bonjour-lan-probe")
+        apply_patch("paired-lan-port-recovery")
         for name in ("PLAndroidTheme.h", "PLAndroidHome.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m",
-                     "PLPictureInPicture.h", "PLPreparedResume.h"):
+                     "PLPictureInPicture.h", "PLPreparedResume.h", "PLSendFile.h", "PLMatteWebHome.h", "PLMatteWebActions.inc"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
         for asset in ("PLHostCover.imageset", "PLRailMark.imageset"):
             shutil.copytree(sources / asset, checkout / "Limelight/Images.xcassets" / asset)
@@ -128,7 +139,7 @@ def main():
         import re
         project_text, count = re.subn(
             r"(CURRENT_PROJECT_VERSION = )1(;(?:(?![{}]).)*?MARKETING_VERSION = 0\.1\.6;)",
-            r"\g<1>112\2", project_text, flags=re.DOTALL)
+            r"\g<1>119\2", project_text, flags=re.DOTALL)
         if count != 2:
             raise ValueError("Unexpected iOS build version settings")
         project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.12;")
@@ -142,6 +153,14 @@ def main():
             raise ValueError("Unexpected iOS deployment target settings")
         project_text = project_text.replace("Mobile.xcframework", "PiuLinkCore.xcframework")
         xcode.write_text(project_text)
+        # The GameStream static library is compiled by its own Xcode project.
+        common_project = checkout / "moonlight-common/moonlight-common.xcodeproj/project.pbxproj"
+        common_text = common_project.read_text()
+        recommended_target = 'IPHONEOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)";'
+        if common_text.count(recommended_target) != 2:
+            raise ValueError("Unexpected Moonlight library iOS deployment target settings")
+        common_project.write_text(common_text.replace(recommended_target, 'IPHONEOS_DEPLOYMENT_TARGET = 15.0;'))
+        subprocess.run([sys.executable, sources / "prepare-matte-web.py", checkout], check=True)
         if not args.sources_only:
             if sys.platform != "darwin":
                 parser.error("Building the iOS transport requires Xcode. Use --sources-only to inspect the sources.")

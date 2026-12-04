@@ -2,10 +2,12 @@ name: Build macOS preview
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, feat/apple-main-adaptation]
     paths:
       - 'apps/macos-client/**'
       - 'apps/windows-client/file-transfer/**'
+      - 'apps/windows-client/rust-client/src/matte_theme.rs'
+      - 'apps/windows-client/rust-client/src/matte_icons.rs'
       - 'engines/rust/integration/**'
       - 'engines/rust/host/src/**'
       - 'packages/client-security/**'
@@ -47,6 +49,9 @@ jobs:
             app="$root/PiuLink.app"
             arch=arm64; if [ "$rid" = osx-x64 ]; then arch=x86_64; fi
             lipo "$app/Contents/MacOS/PiuLink.Mac" -verify_arch "$arch"
+            matte="$app/Contents/Helpers/PiuLinkMatteWebView.dylib"
+            lipo "$matte" -verify_arch "$arch"
+            codesign --verify --strict "$matte"
             engine="$app/Contents/Helpers/PiuLinkStream.app/Contents/MacOS/PiuLinkStream"
             lipo "$engine" -verify_arch arm64 x86_64
             "$engine" --help > "$root/help.txt"

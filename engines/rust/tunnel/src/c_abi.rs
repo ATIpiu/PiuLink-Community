@@ -3,6 +3,7 @@
 use crate::{mobile_compat, updates, Config, InputConfig, Role, TunnelSession};
 use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
+    path::Path,
     ptr, slice,
 };
 
@@ -701,6 +702,77 @@ fn mobile_result(result: Result<(), String>, error_out: *mut *mut c_char) -> c_i
         Err(err) => {
             write_out_cstr(error_out, &err);
             -1
+        }
+    }
+}
+
+/// Sends a regular file to a previously paired receiver. The caller owns the supplied
+/// bytes, opaque context and callbacks until this synchronous call has returned.
+/// Returns 0 for a positive receipt, -1 for a transfer failure or explicit rejection,
+/// and -2 if the receiver may have saved the file but did not confirm doing so.
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_send_file(
+    host: *const c_char,
+    companion_port: u16,
+    tunnel_file_port: u16,
+    host_certificate: *const u8,
+    host_certificate_len: usize,
+    client_certificate: *const u8,
+    client_certificate_len: usize,
+    client_key: *const u8,
+    client_key_len: usize,
+    device_name: *const c_char,
+    path: *const c_char,
+    active: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    progress: Option<unsafe extern "C" fn(*mut c_void, u64, u64)>,
+    context: *mut c_void,
+    error_out: *mut *mut c_char,
+) -> c_int {
+    let result = (|| {
+        if host_certificate.is_null()
+            || client_certificate.is_null()
+            || client_key.is_null()
+            || !(1..=64 * 1024).contains(&host_certificate_len)
+            || !(1..=64 * 1024).contains(&client_certificate_len)
+            || !(1..=64 * 1024).contains(&client_key_len)
+        {
+            return Err("A saved host certificate and a valid client identity are required.".into());
+        }
+        let request = mobile_compat::FileSend {
+            host: cstr_to_str(host)?,
+            companion_port,
+            tunnel_file_port,
+            host_certificate: slice::from_raw_parts(host_certificate, host_certificate_len),
+            client_certificate_pem: slice::from_raw_parts(
+                client_certificate,
+                client_certificate_len,
+            ),
+            client_key_pem: slice::from_raw_parts(client_key, client_key_len),
+            device_name: cstr_to_str(device_name)?,
+            path: Path::new(cstr_to_str(path)?),
+        };
+        mobile_compat::send_file(
+            request,
+            || active.is_none_or(|callback| callback(context) != 0),
+            |sent, total| {
+                if let Some(callback) = progress {
+                    callback(context, sent, total);
+                }
+            },
+        )
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(mobile_compat::FileSendError::Failed(error)) => {
+            write_out_cstr(error_out, &error);
+            -1
+        }
+        Err(mobile_compat::FileSendError::SaveUnconfirmed) => {
+            write_out_cstr(
+                error_out,
+                "The host did not confirm saving. Check its Downloads folder before retrying.",
+            );
+            -2
         }
     }
 }

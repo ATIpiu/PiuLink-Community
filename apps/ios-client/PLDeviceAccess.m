@@ -18,11 +18,13 @@
 @property (copy) NSString *address, *gameStreamRoute, *hostID, *pin, *secret;
 @property (nonatomic) uint16_t httpsPort, companionPort, unpairedPortHint;
 @property (copy) void (^done)(MobileAccessGrant *);
+@property (copy) PLDeviceAccessChallenge challenge;
+@property (strong) NSProgress *attempt;
 @end
 
 @implementation PLDeviceAccess
 + (BOOL)isPresentationLink:(NSString *)text {
-    if (text.length > 2048) return NO;
+    if (!text.length || text.length > 2048) return NO;
     NSURLComponents *url = [NSURLComponents componentsWithString:text];
     if (![url.scheme.lowercaseString isEqual:@"https"] || !url.host.length || url.user || url.password ||
         ![url.percentEncodedPath isEqual:@"/piulink/web"] || url.query) return NO;
@@ -44,7 +46,15 @@
         [NSUserDefaults.standardUserDefaults boolForKey:[self marker:host]];
 }
 + (void)authorizeHost:(TemporaryHost *)host from:(UIViewController *)presenter completion:(void (^)(MobileAccessGrant *))completion {
+    [self authorizeHost:host from:presenter challenge:nil attempt:nil completion:completion];
+}
+
++ (void)authorizeHost:(TemporaryHost *)host from:(UIViewController *)presenter
+            challenge:(PLDeviceAccessChallenge)challenge attempt:(NSProgress *)attempt
+           completion:(void (^)(MobileAccessGrant *))completion {
     PLDeviceAccess *request = [self new];
+    request.challenge = challenge;
+    request.attempt = attempt;
     request.host = host;
     request.presenter = presenter;
     request.done = completion;
@@ -59,6 +69,7 @@
     }
     NSString *link = [PiuLinkInvite savedLink:host.uuid];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (attempt.cancelled) return;
         NSError *error = nil;
         MobileAccessInvite *invite = link.length ? MobileParseAccessInvite(link, &error) : nil;
         if (error || (invite && [invite.hostID caseInsensitiveCompare:request.hostID] != NSOrderedSame)) {
@@ -86,6 +97,7 @@
         request.pin = MobileReadAccessPin(request.address, &error);
         if (error || request.pin.length != 64) { [request fail:@"无法读取主机标识。"]; return; }
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (attempt.cancelled) return;
             UIAlertController *dialog = [UIAlertController alertControllerWithTitle:@"首次通过 IP 连接"
                 message:[NSString stringWithFormat:@"请与 %@ 的电脑首页核对主机标识 %@。", host.name, [request.pin substringToIndex:16]]
                 preferredStyle:UIAlertControllerStyleAlert];
@@ -104,6 +116,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
 
 - (void)promptForCustomPortPin {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.attempt.cancelled) return;
         UIAlertController *dialog = [UIAlertController alertControllerWithTitle:@"核对主机标识"
             message:[NSString stringWithFormat:@"请从 %@ 的主机设置复制完整的 64 位主机标识。核对后才会连接自定义端口。",
                 self.host.name ?: @"主机"]
@@ -137,6 +150,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
 
 - (void)fail:(NSString *)message {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.attempt.cancelled) return;
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"连接未完成" message:message preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){ self.done(nil); }]];
         [self.presenter presentViewController:alert animated:YES completion:nil];
@@ -144,6 +158,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
 }
 - (void)submit:(NSString *)password once:(BOOL)once {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (self.attempt.cancelled) return;
         NSError *error = nil;
         NSData *certificate = [CryptoManager readCertFromFile];
         NSData *key = [CryptoManager readKeyFromFile];
@@ -160,9 +175,11 @@ static NSString *PLConfirmedHostPin(NSString *text) {
             Log(LOG_I, @"Protected Host route resolved (HTTPS %u, companion %u)",
                 (unsigned)(self.httpsPort ?: PLDefaultGameStreamHTTPSPort), (unsigned)self.companionPort);
         }
+        if (self.attempt.cancelled) return;
         MobileAccessGrant *grant = MobileAuthorizeDevice(self.address, self.companionPort, self.pin,
             certificate, key, [PLDeviceSigner new], UIDevice.currentDevice.name, password, self.secret, once, &error);
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.attempt.cancelled) return;
             if (error) {
                 if ([error.domain isEqualToString:PLMobileBridgeErrorDomain] &&
                     error.code == PLMobileBridgeErrorDeviceAccessUnreachable) {
@@ -197,6 +214,13 @@ static NSString *PLConfirmedHostPin(NSString *text) {
             }
             NSString *detail = unanswered ? @"未收到主机授权。可输入密码继续，或再次请求主机授权。" :
                 [grant.status isEqual:@"PasswordRejected"] ? @"密码不正确。可重试，或请电脑主人授权。" : @"输入连接密码，或请电脑主人授权。";
+            if (self.challenge) {
+                self.challenge(detail, ^(NSString *password, BOOL requestApproval, BOOL cancelled) {
+                    if (cancelled) self.done(nil);
+                    else [self submit:password once:requestApproval];
+                });
+                return;
+            }
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:self.host.name
                 message:[NSString stringWithFormat:@"%@ · %@\n%@\n反诈骗提醒：请勿按陌生客服要求远程操作。", self.address, [self.pin substringToIndex:16], detail]
                 preferredStyle:UIAlertControllerStyleAlert];

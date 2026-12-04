@@ -8,6 +8,7 @@
 
 @interface MobileSession : NSObject
 - (BOOL)alive;
+- (uint16_t)fileTransferPort;
 - (void)stop;
 @end
 

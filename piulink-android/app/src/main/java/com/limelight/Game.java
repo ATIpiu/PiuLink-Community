@@ -1523,6 +1523,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         super.onResume();
 
         activityResumed = true;
+        if (connected) {
+            boolean previousTrackpad = prefConfig.touchscreenTrackpad;
+            prefConfig.reloadTouchPreferences(this);
+            if (previousTrackpad != prefConfig.touchscreenTrackpad) {
+                applyTouchMode(prefConfig.touchscreenTrackpad);
+            }
+        }
         updateInputHints();
         startGrantedMicrophone();
         updateMicControls();
@@ -2757,8 +2764,15 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private void moveTouchPointer(int dx, int dy) {
         if (!touchCursorAck) {
-            viewportRelative(dx, dy, false);
-            conn.sendMouseMove((short)dx, (short)dy);
+            int width = streamView.getWidth();
+            int height = streamView.getHeight();
+            boolean asPosition = prefConfig.absoluteMouseMode && width > 0 && height > 0;
+            viewportRelative(dx, dy, asPosition);
+            if (asPosition) {
+                conn.sendMouseMoveAsMousePosition((short)dx, (short)dy, (short)width, (short)height);
+            } else {
+                conn.sendMouseMove((short)dx, (short)dy);
+            }
             return;
         }
         if (!touchCursorActive) { touchCursorActive = true; inputCaptureProvider.hideCursor(); }
@@ -3394,9 +3408,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private void setTouchMode(boolean trackpad) {
         if (prefConfig.touchscreenTrackpad == trackpad) return;
+        layoutPrefs.edit().putBoolean("checkbox_touchscreen_trackpad", trackpad).apply();
+        applyTouchMode(trackpad);
+    }
+
+    private void applyTouchMode(boolean trackpad) {
         cancelActiveTouches();
         prefConfig.touchscreenTrackpad = trackpad;
-        layoutPrefs.edit().putBoolean("checkbox_touchscreen_trackpad", trackpad).apply();
         if (conn != null) initializeTouchContexts();
 
         pendingPinch = pinching = false;
@@ -3411,6 +3429,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void refreshTouchModeLabel() {
+        if (touchModeMenuButton == null || touchpadSpeedMenuButton == null) return;
         String title = getString(R.string.stream_touch_mode_value,
                 getString(prefConfig.touchscreenTrackpad ? R.string.stream_touch_trackpad : R.string.stream_touch_direct));
         touchModeMenuButton.setText(title);

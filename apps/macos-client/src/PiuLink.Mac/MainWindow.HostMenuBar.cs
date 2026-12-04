@@ -79,7 +79,7 @@ public sealed partial class MainWindow
         private readonly NativeMenuItem screens = new() { Header = "管理屏幕…" };
         private readonly NativeMenuItem preferences = new() { Header = "偏好设置…" };
         private readonly NativeMenuItem logs = new() { Header = "主机日志…" };
-        private readonly NativeMenuItem login = new() { Header = "登录后自动启动主机", ToggleType = NativeMenuItemToggleType.CheckBox };
+        private readonly NativeMenuItem login = new() { Header = "登录后打开 PiuLink", ToggleType = NativeMenuItemToggleType.CheckBox };
         private readonly NativeMenuItem exit = new() { Header = "退出 PiuLink" };
 
         private TrayIcon? icon;
@@ -219,7 +219,7 @@ public sealed partial class MainWindow
             if (state.SessionKnown && state.Session is null) return true;
             Guid? sessionId = state.Session?.Id;
             RevealHost();
-            bool approved = await ConfirmAsync(owner, action, "此操作会停止主机并断开当前串流。", action);
+            bool approved = await owner.ConfirmHostActionAsync(action, "此操作会停止主机并断开当前串流。", action);
             return approved && !disposed && state.Running && state.CanStop &&
                 (state.Session is null || state.Session.Id == sessionId);
         }

@@ -2,9 +2,10 @@ name: Test iOS Simulator
 on:
   workflow_dispatch:
   push:
-    branches: [main, codex/ios-download, codex/ios-simulator-validation, codex/ios-peer-qa]
+    branches: [main, feat/apple-main-adaptation, codex/ios-download, codex/ios-simulator-validation, codex/ios-peer-qa]
     paths:
       - 'apps/ios-client/**'
+      - 'piulink-android/app/src/main/assets/matte_ui/index.html'
       - 'engines/rust/integration/**'
       - 'packages/client-core/key-mapping/**'
       - 'engines/rust/tunnel/**'
@@ -28,7 +29,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/piulink-simulator-app.zip
-          key: ios-sim-macos15-v3-${{ hashFiles('apps/ios-client/simulator-tests/instrument-output.py', 'apps/ios-client/*.py', 'apps/ios-client/*.patch', 'apps/ios-client/*.m', 'apps/ios-client/*.h', 'apps/ios-client/*.png', 'apps/ios-client/*.imageset/**', 'engines/rust/integration/**', 'packages/client-core/key-mapping/**', 'packages/client-core/qt-access/PLAppleDeviceKey.*', 'packages/client-security/**', 'engines/rust/tunnel/**', 'engines/rust/client-core/**', 'engines/rust/client-engine/**') }}
+          key: ios-sim-macos15-v3-${{ hashFiles('apps/ios-client/simulator-tests/instrument-output.py', 'apps/ios-client/*.py', 'apps/ios-client/*.patch', 'apps/ios-client/*.m', 'apps/ios-client/*.h', 'apps/ios-client/*.inc', 'piulink-android/app/src/main/assets/matte_ui/index.html', 'apps/ios-client/*.png', 'apps/ios-client/*.imageset/**', 'engines/rust/integration/**', 'packages/client-core/key-mapping/**', 'packages/client-core/qt-access/PLAppleDeviceKey.*', 'packages/client-security/**', 'engines/rust/tunnel/**', 'engines/rust/client-core/**', 'engines/rust/client-engine/**') }}
       - name: Prepare pinned PiuLink sources
         if: steps.sim-app.outputs.cache-hit != 'true'
         run: |

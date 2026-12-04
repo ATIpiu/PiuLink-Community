@@ -14,13 +14,13 @@ public partial class MainWindow
         const double mapWidth = 520;
         const double mapHeight = 160;
         const double inset = 12;
-        var muted = new SolidColorBrush(Color.Parse("#B8B7B3"));
-        var edge = new SolidColorBrush(Color.Parse("#596365"));
-        var activeEdge = new SolidColorBrush(Color.Parse("#A8EAD4"));
-        var virtualEdge = new SolidColorBrush(Color.Parse("#B7A8E7"));
-        var physicalFill = new SolidColorBrush(Color.Parse("#263032"));
-        var virtualFill = new SolidColorBrush(Color.Parse("#2B263B"));
-        var activeFill = new SolidColorBrush(Color.Parse("#21423B"));
+        var muted = new SolidColorBrush(Color.Parse("#52646C"));
+        var edge = new SolidColorBrush(Color.Parse("#628084"));
+        var activeEdge = new SolidColorBrush(Color.Parse("#36745F"));
+        var virtualEdge = new SolidColorBrush(Color.Parse("#69599B"));
+        var physicalFill = new SolidColorBrush(Color.Parse("#E6EFEE"));
+        var virtualFill = new SolidColorBrush(Color.Parse("#EBE6F5"));
+        var activeFill = new SolidColorBrush(Color.Parse("#CDE8DA"));
         var stage = new Canvas { Name = "HostTopologyCanvas", Width = mapWidth, Height = mapHeight, ClipToBounds = true };
         var empty = new TextBlock
         {
@@ -34,8 +34,8 @@ public partial class MainWindow
         var preview = new Viewbox { Child = stage, StretchDirection = StretchDirection.DownOnly, IsVisible = false };
         var map = new Border
         {
-            Name = "HostTopologyMap", Background = new SolidColorBrush(Color.Parse("#12191A")),
-            BorderBrush = new SolidColorBrush(Color.Parse("#354345")), BorderThickness = new Thickness(1),
+            Name = "HostTopologyMap", Background = new SolidColorBrush(Color.Parse("#DAE7E5")),
+            BorderBrush = new SolidColorBrush(Color.Parse("#ADFFFFFF")), BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(12), MinHeight = 104,
             Child = new Grid { Children = { preview, empty } }
         };

@@ -10,7 +10,8 @@ internal static class MacPageMotion
 {
     internal static async Task EnterAsync(Control page, CancellationToken cancellationToken)
     {
-        if (!OperatingSystem.IsMacOS() || ReduceMotion()) return;
+        if (!OperatingSystem.IsMacOS() || TopLevel.GetTopLevel(page) is Window window && window.Classes.Contains("matte-reduced-motion") ||
+            ReadWorkspaceAccessibilityFlag("accessibilityDisplayShouldReduceMotion")) return;
         var entrance = new Animation
         {
             Duration = TimeSpan.FromMilliseconds(220),
@@ -25,11 +26,14 @@ internal static class MacPageMotion
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
     }
 
-    private static bool ReduceMotion()
+    internal static bool ReduceTransparency() => OperatingSystem.IsMacOS() &&
+        ReadWorkspaceAccessibilityFlag("accessibilityDisplayShouldReduceTransparency");
+
+    private static bool ReadWorkspaceAccessibilityFlag(string selector)
     {
         var workspaceClass = objc_getClass("NSWorkspace");
         var workspace = SendObject(workspaceClass, sel_registerName("sharedWorkspace"));
-        return workspace == IntPtr.Zero || SendBool(workspace, sel_registerName("accessibilityDisplayShouldReduceMotion")) != 0;
+        return workspace == IntPtr.Zero || SendBool(workspace, sel_registerName(selector)) != 0;
     }
 
     private const string ObjC = "/usr/lib/libobjc.A.dylib";

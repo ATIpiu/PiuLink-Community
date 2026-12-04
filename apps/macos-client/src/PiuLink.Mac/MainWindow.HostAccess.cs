@@ -197,7 +197,7 @@ public sealed partial class MainWindow
                 }
             };
             dialog.Opened += (_, _) => deny.Focus();
-            dialog.Content = new Border { Classes = { "dialog" }, Child = new StackPanel { Spacing = 14, Children =
+            dialog.Content = new Border { Classes = { "matte-dialog" }, Child = new StackPanel { Spacing = 14, Children =
             {
                 new TextBlock { Text = dialog.Title, Classes = { "dialog-title" } },
                 HostHint($"{active.Name}（{active.Address}）请求操作这台 Mac。"),
@@ -211,7 +211,7 @@ public sealed partial class MainWindow
             }));
             try
             {
-                var decision = await dialog.ShowDialog<string?>(this);
+                var decision = await ShowMatteDialogAsync<string?>(dialog, radius: 28);
                 if (closed || deadline.IsCancellationRequested || host.PendingAccessApproval?.Id != active.Id) return;
                 deadline.Cancel();
                 var snapshot = await host.DecideDeviceAccessAsync(active.Id, decision ?? "deny", lifetime.Token);
@@ -245,7 +245,7 @@ public sealed partial class MainWindow
         revokeTrust.Click += async (_, _) =>
         {
             if (!revokeTrust.IsEnabled || trusted.SelectedItem is not MacHostTrustedDevice device) return;
-            if (!await ConfirmAsync(this, "撤销设备信任",
+            if (!await ConfirmHostActionAsync("撤销设备信任",
                 $"「{device.Name}」下次连接需要密码或机主批准。原有串流配对会保留。", "撤销信任"))
                 return;
             await UpdateAsync(token => host.RevokeDeviceTrustAsync(device.Fingerprint, token), "正在撤销设备信任…");

@@ -2,9 +2,10 @@ name: Build iOS preview
 on:
   workflow_dispatch:
   push:
-    branches: [main, codex/in-app-incremental-updates, codex/ios-download, codex/p2p-apple-clients]
+    branches: [main, feat/apple-main-adaptation, codex/in-app-incremental-updates, codex/ios-download, codex/p2p-apple-clients]
     paths:
       - 'apps/ios-client/**'
+      - 'piulink-android/app/src/main/assets/matte_ui/index.html'
       - 'engines/rust/integration/**'
       - 'packages/client-core/key-mapping/**'
       - 'engines/rust/tunnel/**'
@@ -34,7 +35,7 @@ jobs:
           xcodebuild -quiet -project Moonlight.xcodeproj -scheme Moonlight \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/derived" \
-            MARKETING_VERSION=0.1.12 CURRENT_PROJECT_VERSION=112 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
             COPY_PHASE_STRIP=NO STRIP_INSTALLED_PRODUCT=NO ARCHS=arm64 build
       - name: Verify and package unsigned IPA
         shell: bash
@@ -47,10 +48,14 @@ jobs:
           value() { /usr/libexec/PlistBuddy -c "Print :$1" "$plist"; }
           [[ "$(value CFBundleIdentifier)" = labs.atipiu.piulink.ios ]]
           [[ "$(value DTPlatformName)" = iphoneos ]]
+          [[ -n "$(value NSCameraUsageDescription)" ]]
+          [[ -n "$(value NSLocalNetworkUsageDescription)" ]]
+          [[ "$(value NSBonjourServices)" = *"_nvstream._tcp"* ]]
           version=$(value CFBundleShortVersionString)
           binary="$app/$(value CFBundleExecutable)"
           lipo "$binary" -verify_arch arm64
           bash apps/ios-client/verify-rust-link.sh "$app"
+          test -s "$app/PiuLinkMatte.html"
           stage=$(mktemp -d)
           mkdir "$stage/Payload"
           cp -R "$app" "$stage/Payload/"

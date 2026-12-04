@@ -216,7 +216,7 @@ pub fn decode_packet(body: &[u8]) -> Option<InputReport> {
             };
             Some(InputReport::Button {
                 index,
-                pressed: kind == 9,
+                pressed: kind == 8,
             })
         }
         (VERTICAL_WHEEL, 14) | (HORIZONTAL_WHEEL, 10) => Some(InputReport::Scroll {
@@ -630,7 +630,19 @@ impl Input {
     }
 
     fn motion(&mut self, at: Point, delta: Option<[i16; 2]>) -> io::Result<()> {
-        let (kind, button, count) = match self.clicks.held.first_key_value() {
+        let event = Self::mouse_motion_event(&self.clicks, at, delta)?;
+        event.post(cg_flags(self.modifiers(None)));
+        self.clicks.motion(at);
+        self.pointer = Some(at);
+        Ok(())
+    }
+
+    fn mouse_motion_event(
+        clicks: &Clicks,
+        at: Point,
+        delta: Option<[i16; 2]>,
+    ) -> io::Result<Event> {
+        let (kind, button, count) = match clicks.held.first_key_value() {
             Some((&button, press)) => (
                 match button {
                     0 => CG_LEFT_DRAG,
@@ -652,10 +664,7 @@ impl Input {
                 CGEventSetIntegerValueField(event.0.as_ptr(), CG_MOUSE_DELTA_Y, i64::from(y));
             }
         }
-        event.post(cg_flags(self.modifiers(None)));
-        self.clicks.motion(at);
-        self.pointer = Some(at);
-        Ok(())
+        Ok(event)
     }
 
     fn button(&mut self, index: u32, pressed: bool) -> io::Result<()> {
@@ -738,6 +747,7 @@ mod tests {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
+        fn CGEventGetType(event: EventRef) -> u32;
         fn CGEventGetIntegerValueField(event: EventRef, field: u32) -> i64;
         fn CGEventKeyboardGetUnicodeString(
             event: EventRef,
@@ -829,7 +839,7 @@ mod tests {
         bad_size[3] = 13;
         assert!(decode_packet(&bad_size).is_none());
 
-        let mut middle_up = [0, 0, 0, 5, 8, 0, 0, 0, 2];
+        let mut middle_up = [0, 0, 0, 5, 9, 0, 0, 0, 2];
         assert!(matches!(
             decode_packet(&middle_up),
             Some(InputReport::Button {
@@ -849,6 +859,43 @@ mod tests {
                 modifiers: SHIFT,
                 pressed: false,
             })
+        );
+    }
+
+    #[test]
+    fn trackpad_tap_releases_drag_and_preserves_quartz_motion() {
+        let at = Point { x: 30.0, y: 30.0 };
+        let now = Instant::now();
+        let mut clicks = Clicks::new(Duration::from_millis(500));
+        let tap = |magic| [0, 0, 0, 5, magic, 0, 0, 0, 1];
+        let apply = |clicks: &mut Clicks, packet| {
+            let Some(InputReport::Button { index, pressed }) = decode_packet(&tap(packet)) else {
+                panic!("invalid trackpad button packet");
+            };
+            if pressed {
+                clicks.press(index, at, now);
+            } else if clicks.held.contains_key(&index) {
+                clicks.release(index, at, now);
+            }
+        };
+        apply(&mut clicks, 8);
+        let drag = Input::mouse_motion_event(&clicks, at, Some([5, -3])).unwrap();
+        assert_eq!(unsafe { CGEventGetType(drag.0.as_ptr()) }, CG_LEFT_DRAG);
+        apply(&mut clicks, 9);
+
+        let destination = Point { x: 35.0, y: 27.0 };
+        let moved = Input::mouse_motion_event(&clicks, destination, Some([5, -3])).unwrap();
+        let raw = moved.0.as_ptr();
+        // Inspect the Quartz event without moving the system pointer.
+        assert_eq!(unsafe { CGEventGetType(raw) }, CG_MOVE);
+        assert_eq!(unsafe { CGEventGetLocation(raw) }, destination);
+        assert_eq!(
+            unsafe { CGEventGetIntegerValueField(raw, CG_MOUSE_DELTA_X) },
+            5
+        );
+        assert_eq!(
+            unsafe { CGEventGetIntegerValueField(raw, CG_MOUSE_DELTA_Y) },
+            -3
         );
     }
 

@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text.Json;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
@@ -5,13 +7,16 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using PiuLink.Client.Core.Models;
 
 namespace PiuLink.Mac;
 
 public sealed partial class MainWindow
 {
-    private RadioButton? macDevicesRoute;
+    private readonly Dictionary<string, RadioButton> macClientRoutes = new();
+    private Action? refreshMatteHome;
     private Action? returnToClientConnection;
     private readonly TextBlock localHostStatus = new() { Classes = { "connection-card-status" } };
     private readonly Border localHostIndicator = new() { Width = 7, Height = 7, CornerRadius = new CornerRadius(4),
@@ -25,15 +30,24 @@ public sealed partial class MainWindow
     private Control MacClientWorkspace((string Label, Control Page)[] pages)
     {
         var panel = new Grid { ColumnDefinitions = new ColumnDefinitions("196,*"), RowDefinitions = new RowDefinitions("*,Auto") };
+        macWallpaper = new MacMatteWallpaper { IsVisible = !Classes.Contains("matte-solid") };
+        panel.Children.Add(macWallpaper);
+        Grid.SetRowSpan(panel.Children[0], 2);
+        Grid.SetColumnSpan(panel.Children[0], 2);
+        if (useMatteWeb && MacMatteWebHost.IsAvailable) webMatte = CreateWebMatte();
+
         var viewport = new ScrollViewer
         {
+            Name = "MacClientNativeViewport",
             Content = pages[0].Page,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
         };
+        var retryGlass = new Button { Content = "重试玻璃界面", IsVisible = false, Classes = { "community-pill" } };
+        retryGlass.Click += (_, _) => webMatte?.Retry();
         var footer = new Border
         {
             Classes = { "status", "client-footer" },
-            Child = new ScrollViewer { MaxHeight = 96, Content = status }
+            Child = new StackPanel { Spacing = 6, Children = { retryGlass, CreateMacConnectionFooter() } }
         };
         var nav = new StackPanel { Spacing = 4, Children = { WorkspaceBrand("远程访问") } };
         var tools = new StackPanel { Spacing = 3 };
@@ -75,8 +89,21 @@ public sealed partial class MainWindow
         panel.Children.Add(hostContent);
 
         void SizeRail(double width) => panel.ColumnDefinitions[0].Width =
-            new GridLength(hostContent.IsVisible ? 0 : width < 780 ? 166 : 184);
+            new GridLength(sidebar.IsVisible ? width < 780 ? 166 : 184 : 0);
         panel.SizeChanged += (_, change) => SizeRail(change.NewSize.Width);
+
+        void UpdateWorkspaceVisibility()
+        {
+            bool hostMode = hostContent.IsVisible;
+            bool isHome = !hostMode && ReferenceEquals(viewport.Content, pages[0].Page);
+            if (webMatte != null) webMatte.IsVisible = isHome && !webMatte.NeedsRetry;
+            sidebar.IsVisible = !hostMode && !isHome;
+            retryGlass.IsVisible = isHome && webMatte?.CanRetry == true;
+            viewport.IsVisible = footer.IsVisible = !hostMode && (!isHome || webMatte?.IsOperational != true);
+            SizeRail(panel.Bounds.Width);
+        }
+
+        if (webMatte != null) webMatte.StateChanged += UpdateWorkspaceVisibility;
 
         foreach (var (label, page) in pages)
         {
@@ -95,7 +122,7 @@ public sealed partial class MainWindow
                     _ => "M8,2 L14,5 V11 L8,14 L2,11 V5 Z M8,6 A2,2 0 1 0 8,10 A2,2 0 1 0 8,6"
                 })
             };
-            if (label == "我的设备") macDevicesRoute = route;
+            macClientRoutes.Add(label, route);
             if (label == HostRoute)
             {
                 macHostRoute = route;
@@ -106,8 +133,6 @@ public sealed partial class MainWindow
                 bool hostMode = label == HostRoute;
                 hostContent.Content = hostMode ? page : null;
                 hostContent.IsVisible = hostMode;
-                sidebar.IsVisible = viewport.IsVisible = footer.IsVisible = !hostMode;
-                SizeRail(panel.Bounds.Width);
                 if (!hostMode)
                 {
                     viewport.Content = page;
@@ -115,6 +140,7 @@ public sealed partial class MainWindow
                     if (ReferenceEquals(page, pages[0].Page) && loaded && !busy)
                         status.Text = MacClientIdleStatus();
                 }
+                UpdateWorkspaceVisibility();
                 if (page.IsLoaded) _ = MacPageMotion.EnterAsync(page, lifetime.Token);
             };
             if (label == HostRoute) nav.Children.Add(new Border
@@ -130,6 +156,13 @@ public sealed partial class MainWindow
         Grid.SetColumn(footer, 1);
         Grid.SetRow(footer, 1);
         panel.Children.Add(footer);
+        if (webMatte != null)
+        {
+            Grid.SetColumnSpan(webMatte, 2);
+            Grid.SetRowSpan(webMatte, 2);
+            panel.Children.Add(webMatte);
+            RefreshWebMatte();
+        }
         return panel;
     }
 
@@ -137,7 +170,9 @@ public sealed partial class MainWindow
     {
         var targetName = new TextBlock { Classes = { "client-target-name" } };
         var targetAddress = new SelectableTextBlock { Classes = { "client-target-address" } };
-        var targetIdentity = new StackPanel { Spacing = 5, Children = { targetName, targetAddress } };
+        var targetStatus = new TextBlock { Classes = { "matte-device-status" }, TextWrapping = TextWrapping.Wrap };
+        var targetIdentity = new StackPanel { Spacing = 8, Children = { targetAddress, targetName, targetStatus } };
+        var otherDevices = new StackPanel { Spacing = 3 };
         var emptyHint = new TextBlock
         {
             Text = "查找同一网络中的电脑，或手动输入对方的地址或邀请链接。",
@@ -147,10 +182,16 @@ public sealed partial class MainWindow
         var discover = Action("查找局域网设备", DiscoverHosts);
         discover.Classes.Add("client-secondary");
         var emptyActions = Flow(add, discover);
+        var desktop = Action("连接桌面", () => StartMacConnectionAsync("Desktop"), "stream", primary: true);
+        desktop.Classes.Add("client-primary");
         connect.Classes.Add("client-primary");
         pair.Content = "配对或授权";
         pair.Classes.Add("client-secondary");
-        var primaryActions = Flow(connect, pair);
+        var showLibrary = ClientButton("打开应用列表", () => { });
+        showLibrary.Classes.Add("client-secondary");
+        var actionsButton = new Button { Content = "⋯", Classes = { "client-secondary" } };
+        AutomationProperties.SetName(actionsButton, "设备操作");
+        var primaryActions = Flow(desktop, showLibrary, actionsButton);
         sendFile.Content = "发送文件";
         sendFile.Classes.Add("client-secondary");
         sendFolder.Classes.Add("client-secondary");
@@ -158,22 +199,43 @@ public sealed partial class MainWindow
         var transferTray = new Border { Classes = { "client-file-actions" }, Child = transfers };
         liveStreamModeButton.Click += async (_, _) => await OpenActiveStreamModeAsync();
 
-        var target = ConnectionCard("远程电脑", "M1,2 H15 V11 H1 Z M5,14 H11 M8,11 V14",
-            targetIdentity, emptyHint, primaryActions, emptyActions, accessNotice);
-        target.Classes.Add("client-target");
-
+        var target = new Border
+        {
+            Classes = { "client-target", "matte-device-hero" },
+            Child = new DockPanel
+            {
+                Children =
+                {
+                    CreateConnectionArtwork(),
+                    new StackPanel
+                    {
+                        VerticalAlignment = VerticalAlignment.Center, Spacing = 16,
+                        Children = { targetIdentity, emptyHint, primaryActions, emptyActions, accessNotice }
+                    }
+                }
+            }
+        };
         var manageHost = ClientButton("管理本机被控", () =>
         {
             if (macHostRoute is { } route) route.IsChecked = true;
         });
-        var local = ConnectionCard("本机被控", "M2,2 H14 V11 H2 Z M5,14 H11 M8,11 V14 M6,6 H10 M8,4 V8",
-            new StackPanel { Spacing = 5, Children =
+        manageHost.Classes.Add("client-secondary");
+        var local = new Border
+        {
+            Classes = { "client-local-host", "matte-host-entry" },
+            Child = new WrapPanel
             {
-                new TextBlock { Text = Environment.MachineName, Classes = { "client-target-name" } },
-                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7,
-                    Children = { localHostIndicator, localHostStatus } },
-            } }, manageHost);
-        local.Classes.Add("client-local-host");
+                ItemSpacing = 10, LineSpacing = 8,
+                Children = { manageHost, localHostIndicator, localHostStatus, CreateCommunityStrip() }
+            }
+        };
+        localHostStatus.VerticalAlignment = VerticalAlignment.Center;
+        var otherHeading = new TextBlock { Classes = { "client-label" }, Text = "其他设备" };
+        var deviceList = new Border
+        {
+            Classes = { "matte-device-group" },
+            Child = new StackPanel { Spacing = 7, Children = { otherHeading, otherDevices } }
+        };
 
         var search = new TextBox { Watermark = "搜索应用", MaxLength = 128, MinWidth = 96,
             Classes = { "client-app-search" } };
@@ -182,6 +244,10 @@ public sealed partial class MainWindow
             Classes = { "route", "client-filter" } };
         var recent = new RadioButton { Content = "最近", GroupName = "MacClientApps",
             Classes = { "route", "client-filter" } };
+        var favorites = new RadioButton { Content = "收藏", GroupName = "MacClientApps",
+            Classes = { "route", "client-filter" } };
+        var toggleFavorite = new Button { Content = "收藏应用", Classes = { "client-secondary" }, IsEnabled = false };
+        AutomationProperties.SetAutomationId(toggleFavorite, "ToggleFavoriteApp");
         var appList = new ListBox
         {
             Classes = { "client-app-list" }, MaxHeight = 254,
@@ -207,7 +273,7 @@ public sealed partial class MainWindow
         var filters = new Border
         {
             Classes = { "client-filter-group" },
-            Child = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, Children = { all, recent } }
+            Child = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, Children = { all, recent, favorites } }
         };
         var libraryToolbar = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 10 };
         libraryToolbar.Children.Add(search);
@@ -221,10 +287,26 @@ public sealed partial class MainWindow
         var appStage = new Border
         {
             Classes = { "card", "client-library" },
-            Child = new StackPanel { Spacing = 12, Children = { libraryHeading, libraryToolbar, appList, appHint, transferTray } }
+            Child = new StackPanel { Spacing = 12, Children = { libraryHeading, libraryToolbar, appList, appHint, Flow(connect, pair, toggleFavorite), transferTray } }
         };
 
         bool updatingList = false;
+        bool libraryOpen = false;
+        Guid? shownHost = null;
+        showLibrary.Click += (_, _) => OpenLibrary(!libraryOpen);
+
+        void OpenLibrary(bool open)
+        {
+            libraryOpen = open;
+            RefreshTarget();
+            if (libraryOpen)
+            {
+                appStage.BringIntoView();
+                search.Focus();
+                if (apps.Items.Count == 0 && refreshApps.IsEnabled)
+                    refreshApps.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            }
+        }
 
         void RefreshAppList(bool chooseMatch = false)
         {
@@ -232,7 +314,8 @@ public sealed partial class MainWindow
             var selectedHost = hosts.SelectedIndex >= 0 && hosts.SelectedIndex < saved.Count ? saved[hosts.SelectedIndex] : null;
             var matches = apps.Items.OfType<string>()
                 .Where(app => app.Contains(search.Text?.Trim() ?? "", StringComparison.OrdinalIgnoreCase) &&
-                    (recent.IsChecked != true || selectedHost?.RecentApplications?.Contains(app, StringComparer.Ordinal) == true))
+                    (recent.IsChecked != true || selectedHost?.RecentApplications?.Contains(app, StringComparer.Ordinal) == true) &&
+                    (favorites.IsChecked != true || selectedHost?.FavoriteApplications?.Contains(app, StringComparer.Ordinal) == true))
                 .ToArray();
             updatingList = true;
             try
@@ -246,8 +329,14 @@ public sealed partial class MainWindow
             finally { updatingList = false; }
             appList.IsVisible = matches.Length != 0;
             appHint.IsVisible = matches.Length == 0;
+            var selectedApp = appList.SelectedItem as string;
+            toggleFavorite.IsEnabled = selectedHost != null && selectedApp != null;
+            toggleFavorite.Content = selectedApp != null &&
+                selectedHost?.FavoriteApplications?.Contains(selectedApp, StringComparer.Ordinal) == true
+                    ? "取消收藏" : "收藏应用";
             appHint.Text = selectedHost is null ? "添加电脑后可读取该电脑的应用。"
                 : selectedHost.AppAuthorizationRequired || apps.Items.Count == 0 ? "配对或授权后，可刷新应用列表。"
+                : favorites.IsChecked == true && string.IsNullOrWhiteSpace(search.Text) ? "这台电脑还没有收藏的应用。"
                 : "没有符合此筛选的应用。";
         }
 
@@ -256,10 +345,44 @@ public sealed partial class MainWindow
             var selectedHost = hosts.SelectedIndex >= 0 && hosts.SelectedIndex < saved.Count ? saved[hosts.SelectedIndex] : null;
             bool hasHost = selectedHost is not null;
             bool hasApp = apps.SelectedIndex >= 0;
-            targetName.Text = selectedHost?.DisplayName ?? "还没有远程电脑";
+            if (shownHost != selectedHost?.Id)
+            {
+                shownHost = selectedHost?.Id;
+                libraryOpen = false;
+            }
+            targetName.Text = selectedHost?.DisplayName ?? "连接第一台电脑";
+            targetStatus.Text = selectedHost?.AppAuthorizationRequired == true ? "等待配对或授权"
+                : hasApp ? "已保存 · 可直接连接" : "已保存 · 可打开应用或配对";
+            targetStatus.IsVisible = hasHost;
             targetAddress.Text = selectedHost?.Address;
             targetAddress.IsVisible = primaryActions.IsVisible = hasHost;
-            appStage.IsVisible = transferTray.IsVisible = hasHost;
+            appStage.IsVisible = hasHost && libraryOpen;
+            transferTray.IsVisible = hasHost;
+            showLibrary.Content = libraryOpen ? "收起应用列表" : "打开应用列表";
+            otherDevices.Children.Clear();
+            foreach (var host in saved.Where(host => host.Id != shownHost))
+            {
+                var button = ClientButton(host.DisplayName, () => hosts.SelectedIndex = saved.FindIndex(item => item.Id == host.Id));
+                button.Content = new StackPanel
+                {
+                    Spacing = 3,
+                    Children =
+                    {
+                        new TextBlock { Text = host.DisplayName, TextWrapping = TextWrapping.Wrap },
+                        new TextBlock { Text = host.Address, Classes = { "client-label" }, TextWrapping = TextWrapping.Wrap }
+                    }
+                };
+                AutomationProperties.SetName(button, host.DisplayName);
+                button.Classes.AddRange(["client-secondary", "matte-device-row"]);
+                ToolTip.SetTip(button, host.Address);
+                var menuButton = new Button { Content = "⋯", Classes = { "client-secondary" } };
+                AutomationProperties.SetName(menuButton, host.DisplayName + "的设备操作");
+                menuButton.Click += (_, _) => CreateMacDeviceMenu(host.Id, OpenLibrary).ShowAt(menuButton);
+                var row = new DockPanel { LastChildFill = true, Children = { menuButton, button } };
+                DockPanel.SetDock(menuButton, Dock.Right);
+                otherDevices.Children.Add(row);
+            }
+            deviceList.IsVisible = otherDevices.Children.Count > 0;
             connect.IsVisible = hasApp;
             pair.Classes.Set("connect", !hasApp);
             pair.Classes.Set("client-primary", !hasApp);
@@ -269,6 +392,10 @@ public sealed partial class MainWindow
         }
 
         hosts.SelectionChanged += (_, _) => RefreshTarget();
+        hosts.PropertyChanged += (_, change) =>
+        {
+            if (change.Property == ItemsControl.ItemsSourceProperty) RefreshTarget();
+        };
         apps.SelectionChanged += (_, _) => RefreshTarget();
         apps.PropertyChanged += (_, change) =>
         {
@@ -277,33 +404,66 @@ public sealed partial class MainWindow
         search.TextChanged += (_, _) => RefreshAppList(chooseMatch: true);
         all.IsCheckedChanged += (_, _) => { if (all.IsChecked == true) RefreshAppList(chooseMatch: true); };
         recent.IsCheckedChanged += (_, _) => { if (recent.IsChecked == true) RefreshAppList(chooseMatch: true); };
+        favorites.IsCheckedChanged += (_, _) => { if (favorites.IsChecked == true) RefreshAppList(chooseMatch: true); };
+        toggleFavorite.Click += async (_, _) =>
+        {
+            if (hosts.SelectedIndex < 0 || appList.SelectedItem is not string application) return;
+            Guid hostId = SelectedHost().Id;
+            await Run(async () =>
+            {
+                await ToggleMacAppFavoriteAsync(hostId, application);
+                RefreshAppList(chooseMatch: true);
+            });
+        };
         appList.SelectionChanged += (_, _) =>
         {
             if (!updatingList && appList.SelectedItem is string application) apps.SelectedItem = application;
         };
+        actionsButton.Click += (_, _) =>
+        {
+            if (hosts.SelectedIndex >= 0) CreateMacDeviceMenu(SelectedHost().Id, OpenLibrary).ShowAt(actionsButton);
+        };
+        refreshMatteHome = RefreshTarget;
         RefreshTarget();
 
-        return new MacBentoPanel([appStage], twoColumnWidth: 650, leftRatio: 0.56)
-        {
-            Children = { target, local, appStage }
-        };
+        return new StackPanel { Spacing = 16, Children = { target, deviceList, local, appStage } };
     }
 
-    private static Border ConnectionCard(string title, string geometry, params Control[] content)
+    private async Task ToggleMacAppFavoriteAsync(Guid hostId, string application)
     {
-        var heading = new StackPanel
+        string[]? updated = null;
+        await repository.MutateAsync(hosts => hosts.Select(host =>
         {
-            Orientation = Orientation.Horizontal, Spacing = 9,
-            Children =
-            {
-                ClientTileIcon(geometry, 28),
-                new TextBlock { Text = title, Classes = { "connection-card-label" },
-                    VerticalAlignment = VerticalAlignment.Center },
-            },
+            if (host.Id != hostId) return host;
+            var previous = host.FavoriteApplications ?? [];
+            updated = previous.Contains(application, StringComparer.Ordinal)
+                ? previous.Where(name => !string.Equals(name, application, StringComparison.Ordinal)).ToArray()
+                : previous.Append(application).Distinct(StringComparer.Ordinal).ToArray();
+            return host with { FavoriteApplications = updated };
+        }).ToArray(), lifetime.Token);
+        int index = saved.FindIndex(host => host.Id == hostId);
+        if (index >= 0 && updated != null) saved[index] = saved[index] with { FavoriteApplications = updated };
+    }
+
+    private static Control CreateConnectionArtwork()
+    {
+        var screen = new Border
+        {
+            Classes = { "matte-monitor" },
+            Width = 218, Height = 138,
+            Child = WorkspaceMarkIcon(62),
         };
-        var body = new StackPanel { Spacing = 10, Children = { heading } };
-        body.Children.AddRange(content);
-        return new Border { Classes = { "card", "connection-card" }, Child = body };
+        var stand = new Border { Background = HostControl, Width = 32, Height = 18 };
+        var basePlate = new Border { Background = HostRail, BorderBrush = HostDivider,
+            BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(5), Width = 94, Height = 9 };
+        var artwork = new Viewbox
+        {
+            Width = 242, Margin = new Thickness(28, 0, 14, 0),
+            VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
+            Child = new StackPanel { Children = { screen, stand, basePlate } },
+        };
+        DockPanel.SetDock(artwork, Dock.Right);
+        return artwork;
     }
 
     private static Border ClientTileIcon(string geometry, double size) => new()
@@ -318,7 +478,7 @@ public sealed partial class MainWindow
             Width = size * .5,
             Height = size * .5,
             Stretch = Stretch.Uniform,
-            Stroke = Brushes.WhiteSmoke,
+            Stroke = HostText,
             StrokeThickness = 1.25,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
@@ -376,15 +536,154 @@ public sealed partial class MainWindow
         return row;
     }
 
+    private MenuFlyout CreateMacDeviceMenu(Guid hostId, Action<bool> openLibrary)
+    {
+        var menu = new MenuFlyout();
+        void Item(string label, Action action)
+        {
+            var item = new MenuItem { Header = label };
+            item.Click += (_, _) =>
+            {
+                var index = saved.FindIndex(host => host.Id == hostId);
+                if (index < 0 || busy) return;
+                hosts.SelectedIndex = index;
+                action();
+            };
+            menu.Items.Add(item);
+        }
+
+        Item("连接桌面", () => _ = Run(() => StartMacConnectionAsync("Desktop"), "stream"));
+        Item("打开应用列表", () => openLibrary(true));
+        Item("配对或授权", () => _ = Run(Pair, "pair"));
+        Item("编辑备注", () => _ = Run(EditMacDeviceRemarkAsync));
+        Item("主机屏幕", () =>
+        {
+            macClientRoutes["画面与输入"].IsChecked = true;
+            _ = Run(RefreshDisplays, "host");
+        });
+        Item("连接线路管理", () => _ = Run(ShowMacRoutesAsync));
+        Item("SSH 终端", () => _ = Run(OpenMacSshAsync));
+        Item("发送文件", () => _ = Run(() => OpenClientFileSender()));
+        Item("发送唤醒包", () => _ = Run(WakeSelectedHostAsync));
+        Item("连接历史", () => ShowMacClientHistoryForDevice(hostId));
+        Item("移除电脑", () => _ = Run(RemoveHost));
+        return menu;
+    }
+
     private void OpenMacAddDevice()
     {
-        if (macDevicesRoute is null) return;
-        macDevicesRoute.IsChecked = true;
-        Dispatcher.UIThread.Post(() =>
+        var entry = new TextBox { Watermark = address.Watermark, MaxLength = 2048 };
+        var alias = new TextBox { Watermark = name.Watermark, MaxLength = 128 };
+        var feedback = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
+        var dialog = new Window
         {
-            address.BringIntoView();
-            address.Focus();
+            Title = "新建连接", Width = 460, SizeToContent = SizeToContent.Height,
+            CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+        };
+        var work = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        var submit = new Button { Content = "继续", IsDefault = true, IsEnabled = false, Classes = { "connect" } };
+        var cancel = ClientButton("取消", dialog.Close);
+        cancel.IsCancel = true;
+        var qr = new Button { Content = "导入邀请二维码", IsEnabled = File.Exists(MacQrReader) };
+        var discover = ClientButton("发现附近的电脑", () =>
+        {
+            dialog.Close();
+            _ = Run(DiscoverHosts);
         });
+        var history = ClientButton("连接历史", () =>
+        {
+            dialog.Close();
+            ShowMacClientHistory();
+        });
+
+        bool dismissed = false;
+        bool working = false;
+        async Task DoWork(Func<Task> task)
+        {
+            if (working) return;
+            working = true;
+            entry.IsEnabled = alias.IsEnabled = submit.IsEnabled = qr.IsEnabled = discover.IsEnabled = history.IsEnabled = false;
+            feedback.Text = "";
+            try { await task(); }
+            catch (OperationCanceledException) when (work.IsCancellationRequested) { }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                if (!dismissed) feedback.Text = error.Message;
+                await LocalLog.WriteAsync("New connection failed: " + error.GetType().Name);
+            }
+            finally
+            {
+                working = false;
+                if (dismissed) work.Dispose();
+                else
+                {
+                    entry.IsEnabled = alias.IsEnabled = discover.IsEnabled = history.IsEnabled = true;
+                    submit.IsEnabled = !string.IsNullOrWhiteSpace(entry.Text);
+                    qr.IsEnabled = File.Exists(MacQrReader);
+                }
+            }
+        }
+
+        entry.TextChanged += (_, _) => submit.IsEnabled = !working && !string.IsNullOrWhiteSpace(entry.Text);
+        submit.Click += async (_, _) => await DoWork(async () =>
+        {
+            feedback.Text = "正在连接…";
+            await AddHost(entry.Text, alias.Text, false, work.Token);
+            dialog.Close();
+        });
+        qr.Click += async (_, _) => await DoWork(async () =>
+        {
+            var selected = await dialog.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "选择邀请二维码图片", AllowMultiple = false,
+                FileTypeFilter = [FilePickerFileTypes.ImageAll],
+            });
+            if (selected.FirstOrDefault()?.TryGetLocalPath() is { } file)
+            {
+                entry.Text = await ReadMacInviteQrAsync(file, work.Token);
+                entry.Focus();
+            }
+        });
+        dialog.Closed += (_, _) =>
+        {
+            dismissed = true;
+            work.Cancel();
+            if (!working) work.Dispose();
+        };
+        dialog.Opened += (_, _) => entry.Focus();
+        dialog.Content = new Border
+        {
+            Classes = { "card", "dialog" },
+            Child = new StackPanel
+            {
+                Spacing = 12, Children = { new TextBlock { Text = "新建连接", Classes = { "dialog-title" } },
+                    Label("邀请链接、IP 或主机名", entry), alias, feedback, Flow(submit, cancel), qr, discover, history }
+            }
+        };
+        _ = ShowMatteDialogAsync(dialog);
+    }
+
+    private static string MacQrReader => System.IO.Path.Combine(DesktopPlatform.MacHelpers, "PiuLinkDeviceSigner");
+
+    private static async Task<string> ReadMacInviteQrAsync(string file, CancellationToken token)
+    {
+        var start = new ProcessStartInfo(MacQrReader) { RedirectStandardOutput = true, UseShellExecute = false };
+        start.ArgumentList.Add("--read-invite-qr");
+        start.ArgumentList.Add(file);
+        using var helper = Process.Start(start) ?? throw new IOException("无法读取二维码。");
+        try
+        {
+            var output = await helper.StandardOutput.ReadToEndAsync(token);
+            await helper.WaitForExitAsync(token);
+            if (helper.ExitCode == 0 && JsonSerializer.Deserialize<string>(output) is { } result &&
+                (PiuLink.Rendezvous.HostInvite.Parse(result) != null || PiuLink.Client.Core.Networking.PresentationInvite.Parse(result) != null))
+                return result;
+            throw new IOException("图片中没有可用的 PiuLink 邀请二维码。");
+        }
+        finally
+        {
+            if (!helper.HasExited) helper.Kill();
+        }
     }
 
     private async Task EditMacDeviceRemarkAsync()
@@ -412,7 +711,13 @@ public sealed partial class MainWindow
         };
         dialog.Opened += (_, _) => text.Focus();
         if (!await dialog.ShowDialog<bool>(this) || closed) return;
-        string? remark = text.Text?.Trim();
+        await SaveMacRemarkAsync(host, text.Text);
+    }
+
+    private async Task SaveMacRemarkAsync(HostProfile host, string? entered)
+    {
+        string? remark = entered?.Trim();
+        if (remark is { Length: > 64 }) throw new ArgumentException("设备备注不得超过 64 字。");
         if (string.IsNullOrEmpty(remark)) remark = null;
         if (remark == host.Remark) return;
         var next = saved.Select(item => item.Id == host.Id ? item with { Remark = remark } : item).ToList();
@@ -424,59 +729,6 @@ public sealed partial class MainWindow
         apps.ItemsSource = currentApps;
         apps.SelectedItem = selectedApp;
         status.Text = remark is null ? "已恢复设备原名称。" : "已保存设备备注。";
-    }
-
-    private void ShowMacClientHistory()
-    {
-        var dialog = new Window
-        {
-            Title = "连接历史", Width = 440, MaxHeight = 520, SizeToContent = SizeToContent.Height,
-            CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner
-        };
-        var list = new StackPanel { Spacing = 8 };
-        var recent = saved.Where(host => host.LastConnectedAt.HasValue)
-            .OrderByDescending(host => host.LastConnectedAt).ToArray();
-        if (recent.Length == 0)
-            list.Children.Add(new TextBlock { Classes = { "hint" }, Text = "还没有连接记录。" });
-        foreach (var host in recent)
-        {
-            var choice = new Button
-            {
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                Content = new StackPanel
-                {
-                    Spacing = 4,
-                    Children =
-                    {
-                        new TextBlock { Text = host.DisplayName, TextWrapping = TextWrapping.Wrap },
-                        new TextBlock { Text = $"{host.LastConnectedAt!.Value.LocalDateTime:g}", Classes = { "hint" } }
-                    }
-                }
-            };
-            choice.Click += (_, _) =>
-            {
-                hosts.SelectedIndex = saved.FindIndex(item => item.Id == host.Id);
-                dialog.Close();
-            };
-            list.Children.Add(choice);
-        }
-        var close = ClientButton("关闭", () => dialog.Close());
-        close.IsCancel = true;
-        dialog.Content = new Border
-        {
-            Classes = { "dialog" },
-            Child = new StackPanel
-            {
-                Spacing = 16,
-                Children =
-                {
-                    new TextBlock { Text = "连接历史", Classes = { "dialog-title" } },
-                    new ScrollViewer { Content = list, MaxHeight = 360 },
-                    close
-                }
-            }
-        };
-        _ = dialog.ShowDialog(this);
     }
 
     private static void SetClientPageHeader(StackPanel page, params Control[] actions)

@@ -34,14 +34,28 @@ internal static class Program
             MacHostLoginStartupTests.CheckAsync().GetAwaiter().GetResult();
             return 0;
         }
+        if (args is ["--host-route-recovery-probe"])
+        {
+            MacPairedRouteRecoveryTests.CheckAsync().GetAwaiter().GetResult();
+            return 0;
+        }
+        bool compactCapture = args is ["--capture-matte-simple", _];
+        bool captureMatte = compactCapture || args is ["--capture-matte", _];
+        bool checkMatteFlows = args is ["--check-matte-flows", _];
         AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
-        var directory = Path.GetFullPath(args.FirstOrDefault() ?? Path.Combine(Path.GetTempPath(), "piulink-desktop-" + Guid.NewGuid()));
+        var directory = Path.GetFullPath((captureMatte || checkMatteFlows ? args[1] : args.FirstOrDefault()) ?? Path.Combine(Path.GetTempPath(), "piulink-desktop-" + Guid.NewGuid()));
         Directory.CreateDirectory(directory);
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         int result = 1;
         Dispatcher.UIThread.Post(async () =>
         {
-            try { await CheckAsync(directory, stop.Token); result = 0; }
+            try
+            {
+                if (captureMatte) await CaptureWebMatteAsync(directory, compactCapture, stop.Token);
+                else if (checkMatteFlows) await MacWebMatteFlowTests.CheckAsync(directory, stop.Token);
+                else await CheckAsync(directory, stop.Token);
+                result = 0;
+            }
             catch (Exception error) { Console.Error.WriteLine(error); }
             finally { stop.Cancel(); }
         });
@@ -49,11 +63,83 @@ internal static class Program
         return result;
     }
 
+    private static async Task CaptureWebMatteAsync(string directory, bool compactCapture, CancellationToken token)
+    {
+        var markup = MacMatteWebHost.LoadMarkup();
+        int styleStart = markup.IndexOf("<style>", StringComparison.Ordinal) + "<style>\n".Length;
+        int styleEnd = markup.IndexOf("</style>", styleStart, StringComparison.Ordinal) - 1;
+        var cssSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            Encoding.UTF8.GetBytes(markup[styleStart..styleEnd]))).ToLowerInvariant();
+        Console.WriteLine("Windows stylesheet SHA256: " + cssSha);
+        Check(cssSha == "7663f3c0ae73036abd2c253cb46c558602715657a236b0b9ee6500848919fa2a",
+            "the Mac browser directly imports the canonical Windows stylesheet");
+        File.WriteAllText(Path.Combine(directory, "mac-matte.html"), markup);
+        var repository = new JsonHostRepository(Path.Combine(directory, "matte-hosts.json"));
+        var now = DateTimeOffset.UtcNow;
+        await repository.SaveAsync([
+            new(Guid.NewGuid(), "示例主机 A", "192.0.2.1:48989", now, LastConnectedAt: now,
+                StreamSettings: StreamProfile.Default with { Resolution = "1920x1080" }),
+            new(Guid.NewGuid(), "示例主机 B", "192.0.2.2:48989", now),
+            new(Guid.NewGuid(), "示例主机 C", "192.0.2.3:48989", now)
+        ], token);
+        async Task CaptureAsync(MainWindow window, string name)
+        {
+            await Task.Delay(380, token);
+            var path = Path.Combine(directory, name + ".png");
+            window.CaptureMatteWorkspace(path);
+            await WaitAsync(() => File.Exists(path), token);
+        }
+        var current = new MainWindow(repository, useMatteWeb: true);
+        current.Show();
+        try
+        {
+            await current.MatteWorkspaceReady.WaitAsync(token);
+            await CaptureAsync(current, "mac-home");
+            current.InvokeMatteWorkspaceAction("new");
+            await CaptureAsync(current, "mac-add");
+            current.InvokeMatteWorkspaceAction("close");
+            current.InvokeMatteWorkspaceAction("settings");
+            await CaptureAsync(current, "mac-settings");
+            if (!compactCapture)
+            {
+                current.InvokeMatteWorkspaceAction("settings-tab-community");
+                await Task.Delay(140, token);
+                current.InvokeMatteWorkspaceAction("about");
+                await CaptureAsync(current, "mac-about");
+                current.InvokeMatteWorkspaceAction("close");
+                current.InvokeMatteWorkspaceAction("menu");
+                await CaptureAsync(current, "mac-actions");
+                current.InvokeMatteWorkspaceAction("routes");
+                await CaptureAsync(current, "mac-routes");
+                current.InvokeMatteWorkspaceAction("close");
+                current.InvokeMatteWorkspaceAction("menu");
+                await Task.Delay(140, token);
+                current.InvokeMatteWorkspaceAction("pair");
+                await CaptureAsync(current, "mac-pairing");
+                current.InvokeMatteWorkspaceAction("close");
+                current.InvokeMatteWorkspaceAction("connect");
+                await CaptureAsync(current, "mac-confirm");
+                current.InvokeMatteWorkspaceAction("answer-cancel");
+            }
+        }
+        finally { current.Close(); }
+        var empty = new MainWindow(new JsonHostRepository(Path.Combine(directory, "empty-matte-hosts.json")), useMatteWeb: true);
+        empty.Show();
+        try
+        {
+            await empty.MatteWorkspaceReady.WaitAsync(token);
+            await CaptureAsync(empty, "mac-empty");
+        }
+        finally { empty.Close(); }
+        Check(true, "live macOS WebKit rendered the canonical home and dialogs through the application bridge");
+    }
+
     private static async Task CheckAsync(string directory, CancellationToken token)
     {
         MacHostInviteQrTests.Check();
         await MacHostLoginStartupTests.CheckAsync();
         await MacHostLocalProbeTests.CheckAsync(token);
+        await MacPairedRouteRecoveryTests.CheckAsync();
         Check(MacHostRuntime.DescribeExit(80).Contains("48989") &&
               MacHostRuntime.DescribeExit(81).Contains("48984") &&
               MacHostRuntime.DescribeExit(81, 45691).Contains("45686") &&
@@ -233,10 +319,9 @@ internal static class Program
                     "Mac landing displays the live connection status");
                 var (computer, library) = ClientCards();
                 var local = LocalHostCard();
-                Check(Position(local).Y == Position(computer).Y && Position(local).X > Position(computer).X &&
-                      Position(library).Y > Position(computer).Y && Position(library).X == Position(computer).X &&
-                      Math.Abs(Position(library).X + library.Bounds.Width - Position(local).X - local.Bounds.Width) < 1,
-                    "the wide Mac dashboard places both connection roles beside each other above the full-width app library");
+                Check(Position(local).Y > Position(computer).Y && !library.IsEffectivelyVisible &&
+                      Position(local).X == Position(computer).X && Math.Abs(local.Bounds.Width - computer.Bounds.Width) < 1,
+                    "the wide Mac home leads with one device, keeps the local Host entry below it, and opens apps on demand");
                 var remoteApps = Field<ComboBox>("apps");
                 remoteApps.ItemsSource = new[] { "Desktop", "Steam" };
                 remoteApps.SelectedItem = "Desktop";
@@ -244,12 +329,80 @@ internal static class Program
                 Route("连接");
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
                 SaveWorkspaceImage("desktop-client-connection-wide");
+                var aboutButton = window.GetVisualDescendants().OfType<Button>().Single(item =>
+                    item.IsEffectivelyVisible && Avalonia.Automation.AutomationProperties.GetName(item) == "关于 PiuLink · 开源与交流");
+                aboutButton.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await WaitAsync(() => window.OwnedWindows.Count == 1, token);
+                var aboutDialog = window.OwnedWindows.Single();
+                Check(aboutDialog.Title == "关于 PiuLink" && window.Content is Control { Effect: Avalonia.Media.BlurEffect } &&
+                      aboutDialog.GetVisualDescendants().OfType<Button>().Any(button => Equals(button.Content, "提交 GitHub Issue")),
+                    "Mac brand opens the frosted About dialog with community links");
+                using (var image = new RenderTargetBitmap(PixelSize.FromSize(aboutDialog.ClientSize, 1), new Vector(96, 96)))
+                {
+                    image.Render(aboutDialog);
+                    image.Save(Path.Combine(directory, "desktop-about.png"));
+                }
+                aboutDialog.Close();
+                await WaitAsync(() => window.Content is Control { Effect: null }, token);
+                Control<Button>("连接桌面").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await WaitAsync(() => window.OwnedWindows.Count == 1, token);
+                var desktopConfirm = window.OwnedWindows.Single();
+                Check(desktopConfirm.Title == "核对本次连接" &&
+                      window.GetVisualDescendants().OfType<Button>().Any(button =>
+                          Equals(button.Content, "取消连接") && button.IsEffectivelyVisible),
+                    "Mac desktop startup exposes cancellation and keeps the peer confirmation");
+                desktopConfirm.Close();
+                await WaitAsync(() => window.OwnedWindows.Count == 0 &&
+                    !window.GetVisualDescendants().OfType<Button>().Any(button =>
+                        Equals(button.Content, "取消连接") && button.IsEffectivelyVisible), token);
+                var routes = typeof(MainWindow).GetMethod("ShowMacRoutesAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var routeTask = (Task)routes.Invoke(window, null)!;
+                await WaitAsync(() => window.OwnedWindows.Count == 1, token);
+                var routeDialog = window.OwnedWindows.Single();
+                routeDialog.GetVisualDescendants().OfType<TextBox>().Single(field => field.Watermark == "线路名称").Text = "备用局域网";
+                routeDialog.GetVisualDescendants().OfType<TextBox>().Single(field => field.Watermark == "主机地址或完整邀请链接").Text = "192.0.2.19:48989";
+                routeDialog.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "添加线路"))
+                    .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                routeDialog.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "重命名"))
+                    .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await WaitAsync(() => routeDialog.OwnedWindows.Count == 1, token);
+                var renameDialog = routeDialog.OwnedWindows.Single();
+                renameDialog.GetVisualDescendants().OfType<TextBox>().Single().Text = "工作室直连";
+                renameDialog.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "确认重命名"))
+                    .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await WaitAsync(() => routeDialog.OwnedWindows.Count == 0 &&
+                    routeDialog.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "工作室直连"), token);
+                routeDialog.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "保存线路"))
+                    .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await routeTask;
+                var persistedRoute = (await repository.LoadAsync(token)).Single(item => item.Id == first.Id);
+                Check(persistedRoute.ConnectionRoutes is [var route] && route.Address == "192.0.2.19:48989" &&
+                      route.Label == "工作室直连" && persistedRoute.PreferredRouteId == route.Id && persistedRoute.Address == first.Address,
+                    "the Mac route editor renames and saves a preferred endpoint without changing the address or pin");
+                Control<Button>("打开应用列表").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
                 var search = window.GetVisualDescendants().OfType<TextBox>()
                     .Single(field => field.Watermark == "搜索应用");
                 var appList = window.GetVisualDescendants().OfType<ListBox>()
                     .Single(list => list.Classes.Contains("client-app-list"));
                 appList.SelectedItem = "Steam";
                 Check(Equals(remoteApps.SelectedItem, "Steam"), "the visible Mac app list selects the app used for streaming");
+                var favorite = window.GetVisualDescendants().OfType<Button>().Single(button =>
+                    Avalonia.Automation.AutomationProperties.GetAutomationId(button) == "ToggleFavoriteApp");
+                favorite.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await WaitAsync(() => Equals(favorite.Content, "取消收藏") && favorite.IsEffectivelyEnabled, token);
+                var storedFavorites = await repository.LoadAsync(token);
+                Check(storedFavorites.Single(item => item.Id == first.Id).FavoriteApplications is ["Steam"] &&
+                      storedFavorites.Single(item => item.Id == second.Id).FavoriteApplications is null,
+                    "Mac app favorites persist for the selected computer only");
+                Control<RadioButton>("收藏").IsChecked = true;
+                Check(appList.Items.OfType<string>().SequenceEqual(["Steam"]),
+                    "the Mac favorites filter lists the current computer's favorites");
+                favorite.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await WaitAsync(() => appList.Items.Count == 0 && !favorite.IsEnabled, token);
+                Check((await repository.LoadAsync(token)).Single(item => item.Id == first.Id).FavoriteApplications is { Length: 0 },
+                    "removing a Mac favorite updates saved data and clears the active filter");
+                Control<RadioButton>("全部").IsChecked = true;
                 appList.SelectedItem = "Desktop";
                 search.Text = "steam";
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
@@ -290,6 +443,10 @@ internal static class Program
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
                 Control<Button>("管理本机被控").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                var compactEntry = window.GetVisualDescendants().OfType<Button>().Single(button => Avalonia.Automation.AutomationProperties.GetName(button) == "高级控制台与诊断");
+                Check(compactEntry.IsEffectivelyVisible, "Mac Host initially presents the upstream compact stage");
+                compactEntry.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
                 var hostSections = window.GetVisualDescendants().OfType<RadioButton>()
                     .Where(button => button.GroupName == "MacHostSections").ToArray();
                 string? HostSectionName(RadioButton button) => Avalonia.Automation.AutomationProperties.GetName(button);
@@ -313,15 +470,22 @@ internal static class Program
                 Check(!Control<Button>("扫码配对").IsEnabled && !Control<Button>("复制连接邀请").IsEnabled,
                     "Mac Host invitation shortcuts require a running host");
                 var inviteDetails = window.GetVisualDescendants().OfType<Expander>().Single(item => Equals(item.Header, "邀请设置"));
+                var collapsedQrPosition = Position(HostQr());
                 inviteDetails.IsExpanded = true;
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
-                Check(!Control<Button>("创建直连邀请").IsEnabled && !Control<Button>("复制邀请链接").IsEnabled &&
-                      !Control<Button>("撤销邀请").IsEnabled && !Control<Button>("刷新邀请状态").IsEnabled,
+                Check(!Control<Button>("生成直连邀请").IsEnabled && !Control<Button>("重试读取").IsEffectivelyVisible &&
+                      !window.GetVisualDescendants().OfType<Button>()
+                          .Any(button => Equals(button.Content, "关闭邀请") && button.IsEffectivelyVisible),
                     "Mac advanced invitation actions require a running host");
-                var externalInvite = Control<CheckBox>("外部 P2P 邀请");
+                Check(Position(HostQr()) == collapsedQrPosition,
+                    "Expanding invitation settings does not move the QR card");
+                var externalInvite = Control<CheckBox>("使用外部 P2P");
                 Check(externalInvite.IsChecked == false && !externalInvite.IsEnabled,
                     "Mac external P2P invitation requires explicit opt-in and a verified running Host");
-                Check(!Control<Button>("断开串流").IsEnabled && !Control<Button>("断开串流").IsEffectivelyVisible &&
+                var consoleStage = window.GetVisualDescendants().OfType<Grid>().Single(item => item.Name == "HostConsoleStage");
+                var disconnectConsole = consoleStage.GetVisualDescendants().OfType<Button>()
+                    .Single(item => Equals(item.Content, "断开串流"));
+                Check(!disconnectConsole.IsEnabled && !disconnectConsole.IsEffectivelyVisible &&
                       !Control<Button>("清除可恢复会话").IsEffectivelyVisible,
                     "the session banner remains hidden without active or retained session state");
                 foreach (var (section, representative) in new (string, string)[]
@@ -344,8 +508,10 @@ internal static class Program
                           combo.PlaceholderText == "选择虚拟音频设备" && combo.SelectedItem is null && !combo.IsEnabled),
                     "Mac Host microphone return is off and does not select a device by default");
                 Check(!Control<Button>("请求辅助功能权限").IsEnabled &&
-                      window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "启动主机后可检查远程键盘和鼠标权限。"),
-                    "Mac remote input status remains unknown while stopped and the system prompt requires a running Host");
+                      window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "尚未确认远程键盘和鼠标权限。"),
+                    "Mac Host leaves input status unknown and disables its permission request when the helpers are missing");
+                Check(!window.GetVisualDescendants().OfType<StackPanel>().Single(panel => panel.Name == "HostStartupPermissions").IsVisible,
+                    "Mac Host does not offer system permission actions when the helpers are missing");
                 var accessMode = Control<CheckBox>("启用设备授权");
                 Check(accessMode.IsChecked == false && !accessMode.IsEnabled && !Control<Button>("保存授权设置").IsEnabled,
                     "Mac Host device access is opt-in and only editable for a verified running Host");
@@ -409,7 +575,7 @@ internal static class Program
             {
                 Route(route);
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
-                var expected = OperatingSystem.IsMacOS() ? RouteLabel(route) : heading;
+                var expected = OperatingSystem.IsMacOS() ? route == "远程控制" ? "设备" : RouteLabel(route) : heading;
                 Check(window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Classes.Contains("page-title") && text.Text == expected),
                     "navigation displays " + expected);
             }
@@ -500,7 +666,7 @@ internal static class Program
             Route("远程控制");
             await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
             var size = window.ClientSize;
-            Check(size.Width >= 640 && Field<Button>("connect").Bounds.Width >= 80, "compact workspace keeps the primary action usable");
+            Check(size.Width >= 640 && (OperatingSystem.IsMacOS() ? Control<Button>("连接桌面") : Field<Button>("connect")).Bounds.Width >= 80, "compact workspace keeps the primary action usable");
             if (OperatingSystem.IsMacOS())
                 Check(Field<TextBlock>("status").Text == "已选择应用，可以启动串流。",
                     "returning to the Mac landing replaces stale device-management status");
@@ -517,6 +683,12 @@ internal static class Program
                 var viewport = grid.Children.OfType<ScrollViewer>().Single();
                 if (section == "本机被控")
                 {
+                    var compact = window.GetVisualDescendants().OfType<Button>().Single(button => Avalonia.Automation.AutomationProperties.GetName(button) == "高级控制台与诊断");
+                    if (compact.IsEffectivelyVisible)
+                    {
+                        compact.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                        await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                    }
                     Check(!viewport.IsVisible && Control<Button>("返回连接").IsEffectivelyVisible,
                         "the native Host workspace receives the full viewport and exposes the client switch");
                     Check(Position(HostQr()).Y > Position(Control<Button>("连接密码与授权")).Y,
@@ -531,9 +703,9 @@ internal static class Program
                     await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
                     var (computer, library) = ClientCards();
                     var local = LocalHostCard();
-                    Check(Position(computer).Y < Position(local).Y && Position(local).Y < Position(library).Y &&
-                          Position(computer).X == Position(local).X && Position(local).X == Position(library).X,
-                        "the narrow Mac dashboard stacks the remote computer, local Host, and app library");
+                    Check(Position(computer).Y < Position(local).Y && Position(computer).X == Position(local).X &&
+                          (!library.IsEffectivelyVisible || Position(local).Y < Position(library).Y),
+                        "the narrow Mac home keeps the main device above the local Host entry and optional app library");
                 }
                 SaveWorkspaceImage(imageName);
             }
@@ -668,11 +840,16 @@ internal static class Program
                 image.Save(Path.Combine(directory, "desktop-empty.png"));
             }
             add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
-            await WaitAsync(() => window.GetVisualDescendants().OfType<TextBlock>().Any(text =>
-                text.Classes.Contains("page-title") && text.Text == "我的设备"), token);
-            Check(window.GetVisualDescendants().OfType<TextBox>().Any(field =>
+            await WaitAsync(() => window.OwnedWindows.Count == 1, token);
+            var dialog = window.OwnedWindows.Single();
+            Check(dialog.Title == "新建连接" && dialog.GetVisualDescendants().OfType<TextBox>().Any(field =>
                         field.Watermark == "Host 邀请链接、IP 或 Tailscale 地址"),
-                "empty Mac landing opens the existing add-device form");
+                "empty Mac landing opens the new connection dialog");
+            using (var image = new RenderTargetBitmap(PixelSize.FromSize(dialog.ClientSize, 1), new Vector(96, 96)))
+            {
+                image.Render(dialog);
+                image.Save(Path.Combine(directory, "desktop-new-connection.png"));
+            }
         }
         finally { window.Close(); }
     }

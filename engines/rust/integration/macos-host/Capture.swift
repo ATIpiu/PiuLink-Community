@@ -814,6 +814,12 @@ private struct Capture {
                 try writeJson(result)
                 return
             }
+            if arguments == ["--screen-access"] || arguments == ["--screen-access-request"] {
+                let allowed = CGPreflightScreenCaptureAccess()
+                    || (arguments == ["--screen-access-request"] && CGRequestScreenCaptureAccess())
+                print(allowed)
+                return
+            }
             if arguments.count == 2, arguments[0] == "--display-modes",
                let display = CGDirectDisplayID(arguments[1]), display != 0 {
                 try DisplayModes.list(display)

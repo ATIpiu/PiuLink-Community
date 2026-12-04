@@ -28,7 +28,11 @@ internal static class Program
 
 public sealed partial class App : Application
 {
-    public override void Initialize() => AvaloniaXamlLoader.Load(this);
+    public override void Initialize()
+    {
+        AvaloniaXamlLoader.Load(this);
+        if (OperatingSystem.IsMacOS()) RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Light;
+    }
     public override void OnFrameworkInitializationCompleted()
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)

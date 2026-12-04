@@ -1,8 +1,10 @@
 import CryptoKit
 import Darwin
 import Foundation
+import ImageIO
 import LocalAuthentication
 import Security
+import Vision
 
 @main
 struct DeviceSigner {
@@ -51,8 +53,33 @@ struct DeviceSigner {
         throw KeychainError(status: status)
     }
 
+    private static func readQr(_ path: String) throws -> String? {
+        let url = URL(fileURLWithPath: path)
+        let size = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard size.isRegularFile == true, let bytes = size.fileSize, (1...24_000_000).contains(bytes),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 3072
+              ] as CFDictionary) else { return nil }
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        try VNImageRequestHandler(cgImage: image).perform([request])
+        let messages = Set((request.results ?? []).compactMap { $0.payloadStringValue })
+        guard messages.count == 1, let message = messages.first, message.utf8.count <= 2048 else { return nil }
+        return message
+    }
+
     static func main() async {
         let values = CommandLine.arguments.dropFirst()
+        if values.count == 2, values.first == "--read-invite-qr", let path = values.last {
+            guard let message = try? readQr(path), let encoded = try? JSONEncoder().encode(message) else {
+                exit(EX_DATAERR)
+            }
+            FileHandle.standardOutput.write(encoded)
+            return
+        }
         if values.elementsEqual(["--verify-owner"]) || values.elementsEqual(["--check-owner-verification"]) {
             let context = LAContext()
             guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { exit(EX_UNAVAILABLE) }

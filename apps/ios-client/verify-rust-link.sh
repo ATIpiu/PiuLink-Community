@@ -10,6 +10,7 @@ for symbol in _pl_video_recover _pl_audio_recover _pl_frame_stage _pl_block_read
               _pl_mobile_windows_session_display \
               _pl_mobile_prepare_desktop_on_display_at _pl_mobile_abort_desktop_at \
               _pl_mobile_read_pinned_server_info _pl_mobile_authorize_device_at _pl_tunnel_start_invite \
+              _pl_mobile_send_file _pl_tunnel_file_transfer_port \
               _pl_client_engine_start_with_bitrate _pl_client_engine_register_callbacks _pl_client_engine_interrupt \
               _pl_client_engine_request_idr _pl_client_engine_direct_lan_route _pl_client_engine_verified_lan_route \
               _pl_client_engine_host_feature_flags _pl_client_engine_send_pen _pl_client_engine_send_controller_arrival \

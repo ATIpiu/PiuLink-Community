@@ -14,9 +14,10 @@ public sealed partial class MainWindow
     private async Task OpenClientFileSender(bool directory = false)
     {
         var host = SelectedHost();
-        var endpoint = await ResolveSelectedAsync();
-        var route = host.InviteLink != null && IsTunnelEndpoint(endpoint.Host)
-            ? await PairedFileSender.GetInviteRouteAsync(endpoint, host.InviteLink, lifetime.Token)
+        var invite = ActiveInviteLink(host);
+        var endpoint = await ResolveHostAsync(host, lifetime.Token);
+        var route = invite != null && IsTunnelEndpoint(endpoint.Host)
+            ? await PairedFileSender.GetInviteRouteAsync(endpoint, invite, lifetime.Token)
             : null;
         string target = route == null ? endpoint.MoonlightTarget : $"{host.Name}（P2P）";
         Task<PairedFileSender> Connect(CancellationToken token) => route == null
@@ -179,7 +180,7 @@ public sealed partial class MainWindow
                 start.IsVisible = start.IsEnabled = confirmed < paths.Length;
             }
         };
-        await window.ShowDialog(this);
+        await ShowMatteDialogAsync(window);
         if (!attempted)
         {
             status.Text = $"已取消{itemName}发送。";

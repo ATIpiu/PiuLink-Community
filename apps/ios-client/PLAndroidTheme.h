@@ -13,15 +13,28 @@ static inline NSString *PLClientText(NSString *english, NSString *chinese) {
     return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? chinese : english;
 }
 
-static inline UIColor *PLClientCanvas(void) { return PLAndroidColor(0xF3F4F6, 0x101113); }
-static inline UIColor *PLClientSurface(void) { return PLAndroidColor(0xFFFFFF, 0x1C1E22); }
-static inline UIColor *PLClientRail(void) { return PLAndroidColor(0xECEEF1, 0x151619); }
-static inline UIColor *PLClientControl(void) { return PLAndroidColor(0xE8EAEE, 0x2A2C32); }
-static inline UIColor *PLClientInk(void) { return PLAndroidColor(0x141517, 0xF4F4F6); }
-static inline UIColor *PLClientMuted(void) { return PLAndroidColor(0x57585E, 0x9E9FA7); }
-static inline UIColor *PLClientAccent(void) { return PLAndroidColor(0x18191C, 0xF2F2F5); }
-static inline UIColor *PLClientOnAccent(void) { return PLAndroidColor(0xFFFFFF, 0x141517); }
-static inline UIColor *PLClientOnline(void) { return PLAndroidColor(0x167938, 0x30D158); }
+static inline UIColor *PLClientCanvas(void) { return PLAndroidColor(0xDDE7E5, 0x152128); }
+static inline UIColor *PLClientSurface(void) { return PLAndroidColor(0xF3F7F4, 0x213139); }
+static inline UIColor *PLClientRail(void) { return PLAndroidColor(0xDFEAE8, 0x19282F); }
+static inline UIColor *PLClientControl(void) { return PLAndroidColor(0xE1EBE9, 0x2C3F47); }
+static inline UIColor *PLClientInk(void) { return PLAndroidColor(0x24323A, 0xEFF5F4); }
+static inline UIColor *PLClientMuted(void) { return PLAndroidColor(0x52646C, 0xAABFC3); }
+static inline UIColor *PLClientAccent(void) { return PLAndroidColor(0x3D5964, 0xBDDBDE); }
+static inline UIColor *PLClientOnAccent(void) { return PLAndroidColor(0xFFFFFF, 0x17282F); }
+static inline UIColor *PLClientOnline(void) { return PLAndroidColor(0x2E6B52, 0x85CDA9); }
+
+static NSString * const PLMatteSolidPreference = @"PiuLink.MatteSolid";
+static NSString * const PLMatteReducedMotionPreference = @"PiuLink.MatteReducedMotion";
+
+static inline BOOL PLMatteSolid(void) {
+    return UIAccessibilityIsReduceTransparencyEnabled() ||
+        [NSUserDefaults.standardUserDefaults boolForKey:PLMatteSolidPreference];
+}
+
+static inline BOOL PLMatteReducedMotion(void) {
+    return UIAccessibilityIsReduceMotionEnabled() ||
+        [NSUserDefaults.standardUserDefaults boolForKey:PLMatteReducedMotionPreference];
+}
 
 static inline void PLBentoSurface(UIView *view, UIColor *fill) {
     view.backgroundColor = fill;
@@ -33,7 +46,7 @@ static inline void PLBentoSurface(UIView *view, UIColor *fill) {
 }
 
 static inline void PLAnimateBentoEntrance(UIView *view, NSTimeInterval duration, CGFloat offset) {
-    if (UIAccessibilityIsReduceMotionEnabled() || !view.window) return;
+    if (PLMatteReducedMotion() || !view.window) return;
     view.transform = CGAffineTransformMakeTranslation(0, offset);
     view.alpha = 0.8;
     [UIView animateWithDuration:duration delay:0 usingSpringWithDamping:0.9

@@ -34,8 +34,11 @@ public sealed record HostEndpoint(string Host, int Port)
         link != null && PiuLink.Rendezvous.HostInvite.Parse(link) is { IsDirectOnly: false } invite
             ? DirectInviteClient.DisconnectAsync(invite) : Task.CompletedTask;
 
-    public static async Task<HostEndpoint> ResolveAsync(string input, string? cached = null, CancellationToken token = default, bool useP2p = false,
-        IProgress<InviteConnectionStage>? progress = null)
+    public static Task<HostEndpoint> ResolveAsync(string input, string? cached = null, CancellationToken token = default, bool useP2p = false,
+        IProgress<InviteConnectionStage>? progress = null) => ResolveAsync(input, cached, token, useP2p, progress, null);
+
+    public static async Task<HostEndpoint> ResolveAsync(string input, string? cached, CancellationToken token, bool useP2p,
+        IProgress<InviteConnectionStage>? progress, Action<Func<Task>>? tunnelCreated)
     {
         var invite = PiuLink.Rendezvous.HostInvite.Parse(input);
         if (invite == null)
@@ -58,7 +61,7 @@ public sealed record HostEndpoint(string Host, int Port)
         var active = await DirectInviteClient.ActiveAddressAsync(invite, token).ConfigureAwait(false);
         if (active != null) return Parse(active);
         Func<CancellationToken,Task<string>>? punch = OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() ?
-            ct => DirectInviteClient.ConnectAsync(invite, ct, progress) : null;
+            ct => DirectInviteClient.ConnectAsync(invite, ct, progress, tunnelCreated) : null;
         if (useP2p && punch != null) return Parse(await punch(token).ConfigureAwait(false));
         progress?.Report(InviteConnectionStage.PublishedAddresses);
         return Parse(await invite.ResolveAsync(cached, token, punch).ConfigureAwait(false));

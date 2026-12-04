@@ -337,6 +337,15 @@ pub(crate) fn run() -> Result<()> {
         println!("PiuLinkHost {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if args == ["--input-access"] || args == ["--input-access-request"] {
+        let allowed = if args == ["--input-access-request"] {
+            crate::input::Input::request_access()
+        } else {
+            crate::input::Input::has_access()
+        };
+        println!("{allowed}");
+        return Ok(());
+    }
     if args == ["--gamepad-status"] {
         println!(
             "{}",
@@ -5024,12 +5033,12 @@ mod tests {
             true,
         )));
         let list = || host.virtual_display_command("virtual-list", std::iter::empty());
-        assert_eq!(list(), json!({"ok":true,"available":true,"displays":[]}));
+        assert_eq!(list(), json!({"ok":true,"available":true,"reason":null,"displays":[]}));
         let created =
             host.virtual_display_command("virtual-create", ["1280", "720", "60"].into_iter());
         assert_eq!(
             created,
-            json!({"ok":true,"available":true,"displays":[{"id":1280,"width":1280,"height":720,"fps":60}]})
+            json!({"ok":true,"available":true,"reason":null,"displays":[{"id":1280,"width":1280,"height":720,"fps":60}]})
         );
         let request = Uuid::new_v4();
         let address = network::loopback_v4();
@@ -5049,7 +5058,7 @@ mod tests {
         assert_eq!(remove()["error"], "display_in_use");
         host.sessions.shutdown();
         assert_eq!(drained.try_recv(), Ok(()));
-        assert_eq!(remove(), json!({"ok":true,"available":true,"displays":[]}));
+        assert_eq!(remove(), json!({"ok":true,"available":true,"reason":null,"displays":[]}));
         assert!(root.path().join("released-1280").exists());
     }
 

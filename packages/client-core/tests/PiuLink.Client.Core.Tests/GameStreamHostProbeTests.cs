@@ -1,11 +1,13 @@
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using PiuLink.Client.Core.Networking;
 using PiuLink.Client.Core.Streaming;
+using PiuLink.Rendezvous;
 
 internal static class GameStreamHostProbeTests
 {
@@ -72,6 +74,82 @@ internal static class GameStreamHostProbeTests
         if (paired is not { Ok: true, Paired: true, Host: "Fixture Host", DeviceAccess: "enrolled", Error: null } ||
             !paired.Apps.SequenceEqual(new[] { "Desktop", "Editor" }))
             throw new Exception("Expected the paired and pinned read-only app list.");
+
+        var qt = new Dictionary<string, string>
+        {
+            ["hosts/1/uuid"] = hostId, ["hosts/1/srvcert"] = serverCertificate.ExportCertificatePem(),
+            ["hosts/1/manualaddress"] = endpoint.Host, ["hosts/1/manualport"] = endpoint.Port.ToString(),
+            ["hosts/size"] = "1"
+        };
+        if (UnixQtIdentity.FindPairedHost(qt, endpoint) != Guid.Parse(hostId) ||
+            UnixQtIdentity.FindPairedHost(qt, endpoint with { Port = endpoint.Port == 65535 ? 65534 : endpoint.Port + 1 }) != null)
+            throw new Exception("Legacy Qt recovery must bind the exact stored host and port.");
+        qt["hosts/2/uuid"] = Guid.NewGuid().ToString("D");
+        qt["hosts/2/srvcert"] = qt["hosts/1/srvcert"];
+        qt["hosts/2/manualaddress"] = qt["hosts/1/manualaddress"];
+        qt["hosts/2/manualport"] = qt["hosts/1/manualport"];
+        if (UnixQtIdentity.FindPairedHost(qt, endpoint) is not null)
+            throw new Exception("An ambiguous legacy Qt endpoint must not choose a host identity.");
+
+        (X509Certificate2, byte[]?) ReadIdentity(string id)
+        {
+            if (id != hostId) throw new Exception("Looked up credentials for a different host.");
+            return (X509Certificate2.CreateFromPem(clientCertificate.ExportCertificatePem(), clientKey.ExportPkcs8PrivateKeyPem()),
+                serverCertificate.RawData);
+        }
+
+        async Task ServeSinglePairedRoute()
+        {
+            using var connection = await secured.AcceptTcpClientAsync(token);
+            using var stream = new SslStream(connection.GetStream(), false, (_, peer, _, _) =>
+                peer?.GetRawCertData().AsSpan().SequenceEqual(clientCertificate.RawData) == true);
+            await stream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = serverCertificate, ClientCertificateRequired = true,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+            }, token);
+            await Response(stream, "GET /serverinfo?", $"<root status_code=\"200\"><uniqueid>{hostId}</uniqueid><PairStatus>1</PairStatus></root>", token);
+        }
+
+        publicServer = Announce();
+        pairedServer = ServeSinglePairedRoute();
+        var id = await GameStreamSessionControl.VerifyPairedRouteAsync(endpoint, Guid.Parse(hostId),
+            DeviceAccessProtocol.HostKey(serverCertificate), ReadIdentity, token);
+        await Task.WhenAll(publicServer, pairedServer);
+        if (id != Guid.Parse(hostId) || secured.Pending()) throw new Exception("Expected one pinned, authenticated read-only endpoint verification.");
+
+        foreach (var identity in new[] { (Guid.NewGuid(), DeviceAccessProtocol.HostKey(serverCertificate)),
+            (Guid.Parse(hostId), new string('0', 64)) })
+        {
+            publicServer = Announce();
+            try
+            {
+                await GameStreamSessionControl.VerifyPairedRouteAsync(endpoint, identity.Item1, identity.Item2, ReadIdentity, token);
+                throw new Exception("Accepted a changed UUID or host key.");
+            }
+            catch (AuthenticationException) { }
+            await publicServer;
+            if (secured.Pending()) throw new Exception("Contacted a TLS endpoint after the identity failed verification.");
+        }
+
+        using var renewedCertificate = Certificate("Renewed host with the original key", serverKey);
+        async Task OfferUnpinnedCertificate()
+        {
+            using var connection = await secured.AcceptTcpClientAsync(token);
+            using var stream = new SslStream(connection.GetStream(), false);
+            try { await stream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = renewedCertificate }, token); }
+            catch (Exception error) when (error is AuthenticationException or IOException) { }
+        }
+        publicServer = Announce();
+        pairedServer = OfferUnpinnedCertificate();
+        try
+        {
+            await GameStreamSessionControl.VerifyPairedRouteAsync(endpoint, Guid.Parse(hostId),
+                DeviceAccessProtocol.HostKey(serverCertificate), ReadIdentity, token);
+            throw new Exception("A renewed certificate with the same SPKI replaced the paired certificate pin.");
+        }
+        catch (HttpRequestException error) when (error.HttpRequestError == HttpRequestError.SecureConnectionError) { }
+        await Task.WhenAll(publicServer, pairedServer);
     }
 
     private static X509Certificate2 Certificate(string name, RSA key)

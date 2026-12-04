@@ -62,7 +62,7 @@ public sealed partial class MainWindow : Window
     private readonly Button refreshDisplays;
 
     private List<HostProfile> saved = [];
-    private (Guid HostId, HostEndpoint Endpoint, string Permit, long Issued)? pendingPermit;
+    private (Guid HostId, HostEndpoint Endpoint, string? Invite, string Permit, long Issued)? pendingPermit;
     private bool loaded;
     private bool busy;
     private bool closed;
@@ -78,20 +78,28 @@ public sealed partial class MainWindow : Window
     }
 
     public MainWindow() : this(new JsonHostRepository(Path.Combine(DesktopPlatform.Config, "hosts.json")),
-        OperatingSystem.IsMacOS() ? MacHostLoginStartup.Create() : null) { }
+        OperatingSystem.IsMacOS() ? MacHostLoginStartup.Create() : null, true) { }
 
-    internal MainWindow(JsonHostRepository repository) : this(repository, null) { }
+    internal MainWindow(JsonHostRepository repository) : this(repository, null, false) { }
 
-    private MainWindow(JsonHostRepository repository, MacHostLoginStartup? loginStartup)
+    internal MainWindow(JsonHostRepository repository, bool useMatteWeb) : this(repository, null, useMatteWeb) { }
+
+    private MainWindow(JsonHostRepository repository, MacHostLoginStartup? loginStartup, bool useMatteWeb)
     {
         this.repository = repository;
+        this.useMatteWeb = useMatteWeb;
         bool mac = OperatingSystem.IsMacOS();
+        if (mac)
+        {
+            Classes.Add("matte-workspace");
+            ReadMacAppearance();
+        }
         Title = mac ? "PiuLink" : $"PiuLink · {DesktopPlatform.Name}";
         Width = mac ? 1040 : 980;
         Height = 720;
         MinWidth = 640;
         MinHeight = 500;
-        var home = Page(mac ? "连接" : "远程控制", mac
+        var home = Page(mac ? "设备" : "远程控制", mac
             ? ""
             : "选择已保存的电脑和应用，开始远程连接。");
         var devices = Page("我的设备", "添加主机、发现局域网设备或管理保存的记录。");
@@ -105,8 +113,7 @@ public sealed partial class MainWindow : Window
         remove = Action("移除所选主机", RemoveHost);
         disconnectInvite = Action("断开 P2P 连接", async () =>
         {
-            await HostEndpoint.DisconnectInviteAsync(SelectedHost().InviteLink);
-            status.Text = "P2P 连接已关闭。";
+            await DisconnectMacHostTunnelsAsync(SelectedHost());
         });
         var deviceActions = Flow(Action("发现设备", DiscoverHosts), disconnectInvite, remove);
         if (mac)
@@ -118,7 +125,7 @@ public sealed partial class MainWindow : Window
         if (OperatingSystem.IsMacOS()) deviceControls.Children.Add(CreateClientWakeCard());
         devices.Children.Add(deviceControls);
 
-        connect = Action("开始串流", Stream, "stream", primary: true);
+        connect = Action("开始串流", () => mac ? StartMacConnectionAsync(null) : Stream(), "stream", primary: true);
         refreshApps = Action("刷新应用", RefreshApps, "host");
         pair = Action("首次配对", Pair, "pair");
         if (mac)
@@ -131,7 +138,13 @@ public sealed partial class MainWindow : Window
             var history = ClientButton("连接历史", ShowMacClientHistory);
             addDevice.IsVisible = history.IsVisible = false;
             hosts.SelectionChanged += (_, _) => addDevice.IsVisible = history.IsVisible = hosts.SelectedIndex >= 0;
-            SetClientPageHeader(home, history, addDevice);
+            var settingsMenu = ClientButton("设置", () => macClientRoutes["应用设置"].IsChecked = true);
+            SetClientPageHeader(home, history, addDevice, settingsMenu);
+            home.Children.Insert(0, new Border
+            {
+                Classes = { "matte-brand-header" },
+                Child = CreateAboutButton()
+            });
         }
         else
             controls.Children.Add(Card("电脑与应用", Label("电脑", hosts), Label("应用", apps),
@@ -142,6 +155,7 @@ public sealed partial class MainWindow : Window
         if (mac) status.Classes.Add("client-status-text");
         Avalonia.Automation.AutomationProperties.SetLiveSetting(status, Avalonia.Automation.AutomationLiveSetting.Polite);
         var updateButton = new Button { Content = "检查更新" };
+        macWebUpdateButton = updateButton;
         PiuLink.Updates.UpdateInfo? offeredUpdate = null;
         var chooseBase = new Button { Content = "选择旧安装包", IsVisible = false };
         string? previousInstaller = null;
@@ -198,7 +212,7 @@ public sealed partial class MainWindow : Window
             try { await Engine().OpenKeyboardMappingsAsync(); }
             catch (Exception error) { status.Text = error.Message; }
         };
-        support.Children.Add(Card("软件更新", Flow(updateButton, chooseBase)));
+        var updates = Card("软件更新", Flow(updateButton, chooseBase));
         if (OperatingSystem.IsLinux())
         {
             var fileButton = new Button { Content = "发送文件" };
@@ -249,7 +263,9 @@ public sealed partial class MainWindow : Window
             settings.Children.Add(displays);
             settings.Children.Add(Flow(saveSettings));
         }
-        support.Children.Add(Card("诊断", Action("查看日志", ShowLogs)));
+        var diagnostics = Card("诊断", Action("查看日志", ShowLogs));
+        if (mac) support.Children.Add(CreateMacApplicationSettings(diagnostics, updates));
+        else support.Children.AddRange([updates, diagnostics]);
         // Engine path and format controls must share the connection's busy state.
         controls.PropertyChanged += (_, change) =>
         {
@@ -399,10 +415,14 @@ public sealed partial class MainWindow : Window
         return panel;
     }
 
-    private Task<bool> ConfirmPeer(bool pairing, string? compare = null)
+    private Task<bool> ConfirmPeer(bool pairing, string? compare = null, HostProfile? connectionHost = null)
     {
-        var host = SelectedHost();
-        var address = compare == null ? host.Address : $"请与主机首页核对设备标识 {compare}，一致后再继续。";
+        var host = connectionHost ?? SelectedHost();
+        string peerAddress = host.Address;
+        if (OperatingSystem.IsMacOS() &&
+            host.ConnectionRoutes?.FirstOrDefault(route => route.Id == host.PreferredRouteId) is { } preferred)
+            peerAddress = $"{preferred.Label} · {DescribeRoute(preferred.Address)}";
+        var address = compare == null ? peerAddress : $"请与主机首页核对设备标识 {compare}，一致后再继续。";
         var warning = pairing
             ? "反诈骗提醒：配对会保存设备关系。请通过熟悉的联系方式核对电脑主人，只与自己或认识的人配对。"
             : "反诈骗提醒：请核对目标电脑。有人以退款、贷款或办案为由要求远程操作时，请取消连接。";
@@ -426,15 +446,17 @@ public sealed partial class MainWindow : Window
     private void UpdateControls()
     {
         controls.IsEnabled = loaded && !busy;
+        if (OperatingSystem.IsMacOS()) hosts.IsEnabled = managedHosts.IsEnabled = !busy;
         bool selected = hosts.SelectedIndex >= 0;
         pair.IsEnabled = refreshApps.IsEnabled = remove.IsEnabled = refreshDisplays.IsEnabled = selected;
         saveSettings.IsEnabled = selected && loaded && !busy;
-        disconnectInvite.IsEnabled = selected && SelectedHost().InviteLink != null;
+        disconnectInvite.IsEnabled = selected && MacHostInvites(SelectedHost()).Any(IsP2pInvite);
         connect.IsEnabled = selected && apps.SelectedItem is string;
         if (editRemark != null) editRemark.IsEnabled = selected && loaded && !busy;
         if (sendToHost != null) sendToHost.IsEnabled = selected && loaded && !busy;
         if (sendFolderToHost != null) sendFolderToHost.IsEnabled = selected && loaded && !busy;
         SyncWakeControls();
+        RefreshWebMatte();
     }
     private async Task Run(Func<Task> action, string? stage = null)
     {
@@ -503,6 +525,14 @@ public sealed partial class MainWindow : Window
     private async Task DiscoverHosts()
     {
         status.Text = "正在查找局域网中的电脑…";
+        var found = await FindDiscoveredHostsAsync();
+        int added = await SaveDiscoveredHostsAsync(found);
+        status.Text = found.Count == 0 ? "附近没有找到可连接的电脑。" :
+            added == 0 ? "发现的电脑已在列表中。" : $"已发现并添加 {added} 台电脑。";
+    }
+
+    private async Task<IReadOnlyList<DiscoveredHost>> FindDiscoveredHostsAsync()
+    {
         var known = new HashSet<string>(saved.Select(host => host.Address), StringComparer.OrdinalIgnoreCase);
         var discovery = new LanHostDiscoveryService();
         var subnet = discovery.DiscoverAsync(lifetime.Token);
@@ -529,9 +559,7 @@ public sealed partial class MainWindow : Window
         {
             found = await subnet;
         }
-        int added = await SaveDiscoveredHostsAsync(found);
-        status.Text = found.Count == 0 ? "附近没有找到可连接的电脑。" :
-            added == 0 ? "发现的电脑已在列表中。" : $"已发现并添加 {added} 台电脑。";
+        return found;
     }
 
     internal async Task<int> SaveDiscoveredHostsAsync(IReadOnlyList<DiscoveredHost> found)
@@ -548,6 +576,7 @@ public sealed partial class MainWindow : Window
         {
             foreach (var addition in additions)
                 choices.Add(HostChoiceLabel(addition));
+            refreshMatteHome?.Invoke();
             UpdateControls();
         }
         else RenderHosts(additions[0].Id);
@@ -560,9 +589,11 @@ public sealed partial class MainWindow : Window
             .DistinctBy(host => host.HostId is { } id ? $"id:{id:D}" : $"address:{host.Address}", StringComparer.OrdinalIgnoreCase)
             .OrderBy(host => host.Name).ToArray();
 
-    private async Task AddHost(bool useP2p)
+    private Task AddHost(bool useP2p) => AddHost(address.Text, name.Text, useP2p, lifetime.Token);
+
+    private async Task AddHost(string? enteredAddress, string? enteredName, bool useP2p, CancellationToken token)
     {
-        var input = address.Text?.Trim() ?? "";
+        var input = enteredAddress?.Trim() ?? "";
         if (PresentationInvite.Parse(input) is { } presentation)
         {
             bool opened;
@@ -578,8 +609,8 @@ public sealed partial class MainWindow : Window
         }
         var invite = PiuLink.Rendezvous.HostInvite.Parse(input);
         if (useP2p && invite == null) throw new ArgumentException("请粘贴 Host 的完整邀请链接。");
-        var endpoint = await HostEndpoint.ResolveAsync(input, token: lifetime.Token, useP2p: useP2p);
-        var title = name.Text?.Trim();
+        var endpoint = await HostEndpoint.ResolveAsync(input, token: token, useP2p: useP2p);
+        var title = enteredName?.Trim();
         if (string.IsNullOrEmpty(title)) title = IsTunnelEndpoint(endpoint.Host) && invite != null ? $"Host {invite.HostId.ToString("N")[..8]}" : endpoint.Host;
         var existing = saved.FirstOrDefault(h => invite != null && h.InviteLink == invite.Link)
             ?? saved.FirstOrDefault(h => HostEndpoint.Parse(h.Address).MoonlightTarget.Equals(endpoint.MoonlightTarget, StringComparison.OrdinalIgnoreCase) && (invite == null || h.InviteLink == null));
@@ -588,7 +619,7 @@ public sealed partial class MainWindow : Window
         var host = existing == null ? new HostProfile(Guid.NewGuid(), title, endpoint.MoonlightTarget, DateTimeOffset.UtcNow, InviteLink: invite?.Link)
             : existing with { Address = endpoint.MoonlightTarget, InviteLink = invite?.Link };
         var next = (existing == null ? saved.Append(host) : saved.Select(h => h.Id == host.Id ? host : h)).ToList();
-        await repository.SaveAsync(next, lifetime.Token);
+        await repository.SaveAsync(next, token);
         saved = next; RenderHosts(host.Id); name.Text = ""; address.Text = "";
         status.Text = "主机已保存。首次使用请配对。";
     }
@@ -596,7 +627,7 @@ public sealed partial class MainWindow : Window
     {
         var host = SelectedHost();
         if (!await ConfirmAsync(this, "移除电脑", $"移除「{host.Name}」在这台设备上的已保存记录？", "移除记录")) return;
-        await HostEndpoint.DisconnectInviteAsync(host.InviteLink);
+        foreach (var invitation in MacHostInvites(host)) await HostEndpoint.DisconnectInviteAsync(invitation);
         var next = saved.Where(h => h.Id != host.Id).ToList();
         await repository.SaveAsync(next, lifetime.Token);
         saved = next; RenderHosts(); status.Text = "已移除本机的主机记录。";
@@ -620,10 +651,16 @@ public sealed partial class MainWindow : Window
                 Flow(cancel, proceed),
             }
         }};
+        if (OperatingSystem.IsMacOS() && owner is MainWindow mac)
+            return mac.CanShowWebMattePrompt
+                ? await mac.AskWebConfirmationAsync(title, message, action)
+                : await mac.ShowMatteDialogAsync<bool>(dialog);
         return await dialog.ShowDialog<bool>(owner);
     }
     private async Task<(string? Password, bool Once)?> ChooseAccess(UnixAccessTarget target, string status, bool canRequestOwner)
     {
+        if (CanShowWebMattePrompt)
+            return await AskWebAuthorizationAsync(target.Fingerprint[..16], status, canRequestOwner);
         var dialog = new Window
         {
             Title = "连接授权", SizeToContent = SizeToContent.Height, Width = 430, CanResize = false,
@@ -655,41 +692,46 @@ public sealed partial class MainWindow : Window
         dialog.Opened += (_, _) => password.Focus();
         try
         {
-            int choice = await dialog.ShowDialog<int>(this);
+            int choice = OperatingSystem.IsMacOS()
+                ? await ShowMatteDialogAsync<int>(dialog) : await dialog.ShowDialog<int>(this);
             return choice == 0 ? null : (choice == 1 ? password.Text : null, choice == 2);
         }
         finally { password.Text = ""; }
     }
 
-    private async Task<string?> RequestPermit(HostEndpoint endpoint)
+    private async Task<string?> RequestPermit(HostEndpoint endpoint, CancellationToken? operationToken = null, HostProfile? connectionHost = null)
     {
-        var host = SelectedHost();
+        var token = operationToken ?? lifetime.Token;
+        var host = connectionHost ?? SelectedHost();
+        var authorizationHost = host with { InviteLink = ActiveInviteLink(host) };
         var prior = pendingPermit;
         pendingPermit = null;
-        if (prior is { } p && p.HostId == host.Id && p.Endpoint == endpoint && Environment.TickCount64 - p.Issued < 25_000)
+        if (prior is { } p && p.HostId == host.Id && p.Endpoint == endpoint && p.Invite == authorizationHost.InviteLink &&
+            Environment.TickCount64 - p.Issued < 25_000)
             return p.Permit;
         string signerPath = Path.Combine(DesktopPlatform.MacHelpers, "PiuLinkDeviceSigner");
         var signer = OperatingSystem.IsMacOS() && File.Exists(signerPath) ? new MoonlightQtCommandService(signerPath) : null;
-        var target = await UnixAccessTarget.FindAsync(endpoint, host, Engine(), lifetime.Token, signer);
+        var target = await UnixAccessTarget.FindAsync(endpoint, authorizationHost, Engine(), token, signer);
         if (target == null) return null;
-        if (target.CompareOnHost && !await ConfirmPeer(false, target.Fingerprint[..16]))
+        if (target.CompareOnHost && !await ConfirmPeer(false, target.Fingerprint[..16], host))
             throw new OperationCanceledException();
-        bool canRequestOwner = host.InviteLink == null || !IsTunnelEndpoint(endpoint.Host);
+        bool canRequestOwner = authorizationHost.InviteLink == null || !IsTunnelEndpoint(endpoint.Host);
         status.Text = "正在验证连接身份…";
         if (OperatingSystem.IsMacOS()) await LocalLog.WriteAsync($"Starting device authorization for {endpoint.MoonlightTarget}");
-        var result = await target.AuthorizeAsync(null, false, allowLocalApproval: !OperatingSystem.IsMacOS(), lifetime.Token);
+        var result = await target.AuthorizeAsync(null, false, allowLocalApproval: !OperatingSystem.IsMacOS(), token);
         bool initialDecline = OperatingSystem.IsMacOS() && result.Status == "Declined";
         while (initialDecline || result.CanEnterPassword)
         {
             initialDecline = false;
             var decision = await ChooseAccess(target, result.Status, canRequestOwner);
             if (decision == null) throw new OperationCanceledException();
+            token.ThrowIfCancellationRequested();
             status.Text = decision.Value.Once
                 ? "正在请求本次连接授权。请在被控电脑的 PiuLink Host 中查看「远程连接请求」，并在约 30 秒内确认。"
                 : "正在核验连接密码…";
             if (OperatingSystem.IsMacOS() && decision.Value.Once)
                 await LocalLog.WriteAsync($"Requesting one-time owner approval from {endpoint.MoonlightTarget}");
-            result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, lifetime.Token);
+            result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, token);
             if (OperatingSystem.IsMacOS() && decision.Value.Once)
                 await LocalLog.WriteAsync($"One-time owner approval result for {endpoint.MoonlightTarget}: {result.Status}");
         }
@@ -706,7 +748,7 @@ public sealed partial class MainWindow : Window
         if (host.AccessHostKey != target.Fingerprint)
         {
             var next = saved.Select(h => h.Id == host.Id ? h with { AccessHostKey = target.Fingerprint } : h).ToList();
-            await repository.SaveAsync(next, lifetime.Token);
+            await repository.SaveAsync(next, token);
             saved = next;
         }
         var method = result.Method switch { "trusted" => "信任设备免密", "once" => "主机仅允许本次", _ => "密码已验证" };
@@ -715,20 +757,27 @@ public sealed partial class MainWindow : Window
         return result.LaunchPermit;
     }
 
-    private async Task Pair()
+    private Task Pair() => PairWithPinAsync(null);
+
+    private async Task PairWithPinAsync(string? enteredPin, CancellationToken? operationToken = null, Action? confirmed = null,
+        Action<Func<Task>>? tunnelCreated = null)
     {
-        if (!await ConfirmPeer(true)) return;
-        var endpoint = await ResolveSelectedAsync();
-        var permit = await RequestPermit(endpoint);
+        var host = SelectedHost();
+        var token = operationToken ?? lifetime.Token;
+        if (!await ConfirmPeer(true, connectionHost: host)) return;
+        token.ThrowIfCancellationRequested();
+        confirmed?.Invoke();
+        var endpoint = await ResolveHostAsync(host, token, tunnelCreated: tunnelCreated, allowBonjourRecovery: false);
+        var permit = await RequestPermit(endpoint, token, host);
         if (permit != null)
         {
-            pendingPermit = (SelectedHost().Id, endpoint, permit, Environment.TickCount64);
-            if (OperatingSystem.IsMacOS()) await RefreshApps(endpoint, justAuthorized: true);
+            pendingPermit = (host.Id, endpoint, ActiveInviteLink(host), permit, Environment.TickCount64);
+            if (OperatingSystem.IsMacOS()) await RefreshApps(endpoint, justAuthorized: true, operationToken: token);
             else await RefreshApps();
             return;
         }
         var service = Engine();
-        var pin = RandomNumberGenerator.GetInt32(10000).ToString("D4");
+        var pin = enteredPin ?? RandomNumberGenerator.GetInt32(10000).ToString("D4");
         bool localHost = OperatingSystem.IsMacOS() &&
             (endpoint.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
              System.Net.IPAddress.TryParse(endpoint.Host, out var ip) && System.Net.IPAddress.IsLoopback(ip));
@@ -736,14 +785,15 @@ public sealed partial class MainWindow : Window
             : "在主机的配对页面输入，或在 Linux Host 执行 piulink-host pin。";
         string confirmation = OperatingSystem.IsMacOS() ? "配对成功后，请关闭串流客户端的确认窗口。" : "";
         status.Text = $"配对码 {pin}。{instruction}{confirmation}等待最多 120 秒…";
-        var result = await service.PairAsync(endpoint, pin, TimeSpan.FromSeconds(120), lifetime.Token);
+        var result = await service.PairAsync(endpoint, pin, TimeSpan.FromSeconds(120), token);
         if (!result.IsSuccess) throw new InvalidOperationException("配对失败，请确认主机地址和 PIN。" + result.StandardError);
-        await RefreshApps();
+        await RefreshApps(endpoint, operationToken: token);
     }
     private async Task RefreshApps() => await RefreshApps(await ResolveSelectedAsync());
 
-    private async Task RefreshApps(HostEndpoint endpoint, bool justAuthorized = false)
+    private async Task RefreshApps(HostEndpoint endpoint, bool justAuthorized = false, CancellationToken? operationToken = null)
     {
+        var token = operationToken ?? lifetime.Token;
         var selected = apps.SelectedItem as string;
         var host = SelectedHost();
         status.Text = "正在获取应用…";
@@ -751,7 +801,7 @@ public sealed partial class MainWindow : Window
         var enrollment = UnixDeviceAccessEnrollment.NotRequired;
         if (mac && !justAuthorized)
         {
-            try { enrollment = await UnixAccessTarget.ReadEnrollmentAsync(endpoint, lifetime.Token); }
+            try { enrollment = await UnixAccessTarget.ReadEnrollmentAsync(endpoint, token); }
             catch (Exception error) when ((error is HttpRequestException or TimeoutException) && !IsNetworkRouteError(error))
             {
                 // Older hosts can still be reached by the receiver's own discovery.
@@ -759,8 +809,8 @@ public sealed partial class MainWindow : Window
         }
         async Task<IReadOnlyList<string>> ReadPairedApps()
         {
-            using var paired = await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token);
-            return await paired.ListAppsAsync(lifetime.Token);
+            using var paired = await GameStreamSessionControl.ConnectAsync(endpoint, token);
+            return await paired.ListAppsAsync(token);
         }
         IReadOnlyList<string>? names = null;
         bool existingPairRejected = false;
@@ -789,14 +839,14 @@ public sealed partial class MainWindow : Window
                 status.Text = "可点击「配对或授权」后重试。";
                 return;
             }
-            var permit = await RequestPermit(endpoint) ?? throw new IOException("主机未返回设备授权。");
-            pendingPermit = (SelectedHost().Id, endpoint, permit, Environment.TickCount64);
+            var permit = await RequestPermit(endpoint, token, host) ?? throw new IOException("主机未返回设备授权。");
+            pendingPermit = (host.Id, endpoint, ActiveInviteLink(host), permit, Environment.TickCount64);
             status.Text = "已获得主机授权，正在读取应用…";
             names = await ReadPairedApps();
         }
         if (names == null)
         {
-            var result = await Engine().ListAppsAsync(endpoint, TimeSpan.FromSeconds(20), lifetime.Token);
+            var result = await Engine().ListAppsAsync(endpoint, TimeSpan.FromSeconds(20), token);
             if (!result.IsSuccess) throw new InvalidOperationException("获取应用失败，请确认主机在线、已配对且网络可达。");
             names = MoonlightProcessService.ParseAppList(result.StandardOutput);
             if (mac && names.Count == 0)
@@ -808,6 +858,7 @@ public sealed partial class MainWindow : Window
         await SetAppAuthorizationRequiredAsync(host.Id, false);
         apps.ItemsSource = names;
         apps.SelectedItem = names.FirstOrDefault(n => n == selected) ?? names.FirstOrDefault();
+        if (webModal == "apps") webVerifiedAppHostId = host.Id;
         status.Text = names.Count > 0 ? "选择应用即可连接。" : "主机尚未发布应用，请在 Host 中检查应用设置。";
     }
 
@@ -834,37 +885,43 @@ public sealed partial class MainWindow : Window
         HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError } or
         HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden };
 
-    private async Task Stream()
+    private async Task Stream(string? requestedApp = null, CancellationToken? startupToken = null,
+        IProgress<InviteConnectionStage>? progress = null, Action? receiverStarted = null, HostProfile? connectionHost = null,
+        Action<Func<Task>>? tunnelCreated = null, Action? receiverReady = null)
     {
-        if (!await ConfirmPeer(false)) return;
-        var endpoint = await ResolveSelectedAsync();
-        var app = apps.SelectedItem as string ?? throw new InvalidOperationException("请先刷新并选择应用。");
-        var host = SelectedHost();
+        var host = connectionHost ?? SelectedHost();
+        if (!await ConfirmPeer(false, connectionHost: host) || hosts.SelectedIndex < 0 || SelectedHost().Id != host.Id) return;
+        var token = startupToken ?? lifetime.Token;
+        token.ThrowIfCancellationRequested();
+        var app = requestedApp ?? apps.SelectedItem as string ?? throw new InvalidOperationException("请先刷新并选择应用。");
         var profile = ReadStreamSettings(host);
+        var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id;
+        var endpoint = await ResolveHostAsync(host, token, progress, tunnelCreated, allowBonjourRecovery: connectionHost is null);
+        if (hosts.SelectedIndex < 0 || SelectedHost().Id != host.Id) throw new OperationCanceledException();
         if (string.IsNullOrWhiteSpace(app) || app.StartsWith("-", StringComparison.Ordinal))
             throw new ArgumentException("请选择有效的应用。");
         var receiver = Engine();
         bool mac = OperatingSystem.IsMacOS();
         using var companion = new HostCompanionClient();
-        string? permit = await RequestPermit(endpoint);
-        var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id;
+        string? permit = await RequestPermit(endpoint, token, host);
+        if (hosts.SelectedIndex < 0 || SelectedHost().Id != host.Id) throw new OperationCanceledException();
         bool wantsClipboard = mac && profile.MacClipboardOptIn;
         bool canUseClipboard = wantsClipboard && MacStreamClipboard.IsAvailable;
         bool canUseLiveMode = mac && string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledMacEngine, StringComparison.Ordinal);
         using var control = mac && (permit != null || displayId != null)
-            ? await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token)
-            : canUseClipboard || canUseLiveMode ? await MacStreamClipboard.TryConnectAsync(endpoint, lifetime.Token) : null;
+            ? await GameStreamSessionControl.ConnectAsync(endpoint, token)
+            : canUseClipboard || canUseLiveMode ? await MacStreamClipboard.TryConnectAsync(endpoint, token) : null;
         HostDisplay? display = null;
         if (displayId != null)
         {
-            var currentDisplays = control is null ? await companion.GetInventoryAsync(endpoint, lifetime.Token)
-                : await companion.GetInventoryAsync(control, lifetime.Token);
+            var currentDisplays = control is null ? await companion.GetInventoryAsync(endpoint, token)
+                : await companion.GetInventoryAsync(control, token);
             display = HostCompanionClient.ResolveStreamDisplay(currentDisplays, displayId, profile);
         }
         canUseClipboard = canUseClipboard && control is not null &&
-            await MacStreamClipboard.CheckHostSupportAsync(companion, control, lifetime.Token);
+            await MacStreamClipboard.CheckHostSupportAsync(companion, control, token);
         canUseLiveMode = canUseLiveMode && control is not null &&
-            await HostSupportsLiveModeAsync(companion, control, lifetime.Token);
+            await HostSupportsLiveModeAsync(companion, control, token);
         bool prepared = permit != null || display != null;
         bool receiverMayBeRunning = false;
         try
@@ -873,12 +930,12 @@ public sealed partial class MainWindow : Window
             string? lease = mac ? "" : null;
             if (prepared)
             {
-                if (control is null) await companion.PrepareAsync(endpoint, display, profile, lifetime.Token, permit);
-                else lease = await companion.PrepareAsync(control, display, profile, lifetime.Token, permit, registerForEngine: false);
+                if (control is null) await companion.PrepareAsync(endpoint, display, profile, token, permit);
+                else lease = await companion.PrepareAsync(control, display, profile, token, permit, registerForEngine: false);
             }
             else if ((canUseClipboard || canUseLiveMode) && control is not null)
             {
-                lease = await MacStreamClipboard.TryPrepareStreamSessionAsync(companion, control, profile, lifetime.Token) ?? "";
+                lease = await MacStreamClipboard.TryPrepareStreamSessionAsync(companion, control, profile, token) ?? "";
                 canUseClipboard &= lease.Length != 0;
             }
             bool reportLiveMode = canUseLiveMode && !string.IsNullOrEmpty(lease);
@@ -887,6 +944,7 @@ public sealed partial class MainWindow : Window
             Process launched;
             try
             {
+                token.ThrowIfCancellationRequested();
                 launched = receiver.LaunchExternalStream(endpoint, app, profile, lease,
                     reportLiveStreamMode: reportLiveMode, preferSharedRustClient: preferSharedRust);
             }
@@ -899,22 +957,36 @@ public sealed partial class MainWindow : Window
             using var liveMode = reportLiveMode && control is not null
                 ? new LiveModeSession(this, host.Id, companion, control, lease!, process.StandardOutput) : null;
             receiverMayBeRunning = true;
+            receiverStarted?.Invoke();
             status.Text = $"正在启动 {EngineName}…";
             var exit = process.WaitForExitAsync(lifetime.Token);
-            if (await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit)
+            if (await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit && process.HasExited)
             {
-                await exit;
                 receiverMayBeRunning = false;
                 if (!mac && prepared) await companion.AbortAsync(endpoint);
                 throw new IOException($"{EngineName} 启动后立即退出（{process.ExitCode}）。请检查引擎路径、配对和串流参数。");
             }
+            // A canceled wait can leave the receiver running after the window closes.
+            receiverReady?.Invoke();
             status.Text = wantsClipboard && !canUseClipboard
                 ? $"{EngineName} 正在运行。此连接的文字剪贴板同步不可用。" : $"{EngineName} 正在运行。";
-            var next = saved.Select(h => h.Id == host.Id ? h with {
+            var connectedAt = DateTimeOffset.UtcNow;
+            var usedRoute = ActiveRoute(host);
+            var routeAddress = ActiveInviteLink(host) != null && IsTunnelEndpoint(endpoint.Host)
+                ? "P2P 直连" : endpoint.MoonlightTarget;
+            HostProfile UpdateConnectedHost(HostProfile item) => item.Id != host.Id ? item : item with
+            {
                 StreamSettings = profile, DisplayId = displayId, RecentApplications = [app],
-                LastConnectedAt = DateTimeOffset.UtcNow, Address = endpoint.MoonlightTarget
-            } : h).ToList();
-            try { await repository.SaveAsync(next, lifetime.Token); saved = next; }
+                LastConnectedAt = connectedAt,
+                Address = usedRoute is null && connectionHost is null ? endpoint.MoonlightTarget : item.Address,
+                ConnectionHistory = mac ? new[] { new HostConnectionHistory(connectedAt, routeAddress, usedRoute?.Id) }
+                    .Concat(item.ConnectionHistory ?? []).Take(16).ToArray() : item.ConnectionHistory
+            };
+            try
+            {
+                await repository.MutateAsync(existing => existing.Select(UpdateConnectedHost).ToArray(), lifetime.Token);
+                saved = saved.Select(UpdateConnectedHost).ToList();
+            }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
                 status.Text = $"{EngineName} 正在运行。本次串流设置未能保存。";
@@ -1060,11 +1132,60 @@ public sealed partial class MainWindow : Window
         status.Text = $"已保存「{host.Name}」的串流设置，下次连接生效。";
     }
 
-    private Task<HostEndpoint> ResolveSelectedAsync()
+    private Task<HostEndpoint> ResolveSelectedAsync() => ResolveHostAsync(SelectedHost(), lifetime.Token);
+
+    private static HostConnectionRoute? ActiveRoute(HostProfile host) =>
+        OperatingSystem.IsMacOS() ? host.ConnectionRoutes?.FirstOrDefault(route => route.Id == host.PreferredRouteId) : null;
+
+    private static string? ActiveInviteLink(HostProfile host) => ActiveRoute(host) is { } route
+        ? PiuLink.Rendezvous.HostInvite.Parse(route.Address)?.Link : host.InviteLink;
+
+    private async Task<HostEndpoint> ResolveHostAsync(HostProfile host, CancellationToken token,
+        IProgress<InviteConnectionStage>? progress = null, Action<Func<Task>>? tunnelCreated = null,
+        bool allowBonjourRecovery = true)
     {
-        var host = SelectedHost();
-        return HostEndpoint.ResolveAsync(host.InviteLink ?? host.Address, host.Address, lifetime.Token,
-            useP2p: host.InviteLink != null && IsTunnelEndpoint(host.Address));
+        if (ActiveRoute(host) is { } preferred)
+            return await HostEndpoint.ResolveAsync(preferred.Address, cached: null, token: token, useP2p: preferred.UseP2p, progress: progress,
+                tunnelCreated: tunnelCreated);
+        var endpoint = await HostEndpoint.ResolveAsync(host.InviteLink ?? host.Address, host.Address, token,
+            useP2p: host.InviteLink != null && IsTunnelEndpoint(HostEndpoint.Parse(host.Address).Host), progress: progress,
+            tunnelCreated: tunnelCreated);
+        if (!allowBonjourRecovery || !OperatingSystem.IsMacOS() || host.InviteLink != null || host.PreferredRouteId != null)
+            return endpoint;
+
+        var route = await MacPairedRouteRecovery.ResolveAsync(host, endpoint, token);
+        if (route.HostId is { } id && (route.Endpoint != endpoint || host.PairedHostId != id))
+            await SaveVerifiedMacRouteAsync(host, route.Endpoint, id, token);
+        return route.Endpoint;
+    }
+
+    private async Task SaveVerifiedMacRouteAsync(HostProfile original, HostEndpoint endpoint, Guid hostId, CancellationToken token)
+    {
+        string address = endpoint.MoonlightTarget;
+        await MacPairedRouteRecovery.SaveVerifiedRouteAsync(repository, original, endpoint, hostId, token);
+        int index = saved.FindIndex(host => host.Id == original.Id);
+        if (index >= 0) saved[index] = saved[index] with { Address = address, PairedHostId = hostId };
+        if (address != original.Address)
+        {
+            pendingPermit = null;
+            if (!closed)
+            {
+                refreshMatteHome?.Invoke();
+                status.Text = "已找到此电脑的新端口，正在继续连接…";
+            }
+        }
+    }
+
+    private static IEnumerable<string> MacHostInvites(HostProfile host) => (host.ConnectionRoutes ?? [])
+        .Select(route => route.Address).Append(host.InviteLink).OfType<string>().Distinct(StringComparer.Ordinal);
+
+    private static bool IsP2pInvite(string link) => PiuLink.Rendezvous.HostInvite.Parse(link) is { IsDirectOnly: false };
+
+    private async Task DisconnectMacHostTunnelsAsync(HostProfile host)
+    {
+        foreach (var invite in MacHostInvites(host)) await HostEndpoint.DisconnectInviteAsync(invite);
+        pendingPermit = null;
+        status.Text = "已断开 P2P 连接。";
     }
 
     private static bool IsTunnelEndpoint(string address) =>

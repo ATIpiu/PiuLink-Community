@@ -21,6 +21,9 @@ use zeroize::Zeroizing;
 
 #[path = "../../wire/media_crypto.rs"]
 pub(crate) mod media_crypto;
+#[cfg(test)]
+#[path = "../../wire/pointer.rs"]
+mod pointer;
 
 const RECORD_HEADER: usize = 28;
 const RECORD_MAX: usize = 65539;
@@ -886,9 +889,10 @@ mod tests {
         let relative = [0, 0, 0, 8, 7, 0, 0, 0, 0xff, 0xf6, 0, 40];
         let wheel = [0, 0, 0, 10, 10, 0, 0, 0, 0, 120, 0, 120, 0, 0];
         let horizontal_wheel = [0, 0, 0, 6, 1, 0, 0, 0x55, 0xff, 0x88];
-        let button_down = [0, 0, 0, 5, 9, 0, 0, 0, 3];
-        let mut button_up = button_down;
-        button_up[4] = 8;
+        let mut button_down = [0; 9];
+        let mut button_up = [0; 9];
+        pointer::pl_pointer_button(&mut button_down, 7, 3, true);
+        pointer::pl_pointer_button(&mut button_up, 8, 3, true);
         let text = "PiuLink 中文 👋";
         let mut text_packet = Vec::new();
         text_packet.extend_from_slice(&(4 + text.len() as u32).to_be_bytes());

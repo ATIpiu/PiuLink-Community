@@ -44,6 +44,7 @@ void pl_tunnel_free_string(char *output) { free(output); }
 
 // Objective-C retains these instance methods when the linker discards the remaining bridge calls.
 int pl_tunnel_alive(const PLMobileSession *session) { abort(); }
+int pl_tunnel_file_transfer_port(const PLMobileSession *session) { abort(); }
 void pl_tunnel_stop(PLMobileSession *session) { abort(); }
 
 static void equal(uint16_t actual, uint16_t expected) {

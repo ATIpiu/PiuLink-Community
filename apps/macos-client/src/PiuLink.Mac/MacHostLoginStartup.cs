@@ -9,56 +9,61 @@ internal enum MacLoginItemStatus { Unavailable, Off, Enabled, NeedsApproval }
 internal sealed class MacHostLoginStartup(string settingsPath, Func<MacLoginItemStatus> readStatus,
     Func<bool, bool> setRegistration, Action openSettings, Func<uint, Guid?> displayIdentity)
 {
-    private sealed record Preference(bool Enabled, Guid? Display);
+    private sealed record Preference(bool Enabled, Guid? Display, bool? StartHost = null);
     private Preference preference = Load(settingsPath);
     private bool attempted;
 
     internal static MacHostLoginStartup Create() => new(Path.Combine(DesktopPlatform.Config, "host-login.json"),
         NativeLoginItem.ReadStatus, NativeLoginItem.SetRegistration, NativeLoginItem.OpenSettings, NativeLoginItem.DisplayIdentity);
 
-    internal bool Enabled => preference.Enabled;
+    internal bool OpensAtLogin => preference.Enabled;
+    internal bool StartsHost => preference.StartHost ?? preference.Enabled;
     internal MacLoginItemStatus Status { get; private set; }
     internal void Refresh() => Status = readStatus();
     internal void OpenSettings() => openSettings();
 
-    internal string? SetEnabled(bool enabled, uint? displayId)
+    internal string? SetOpenAtLogin(bool enabled)
     {
         if (enabled && Status == MacLoginItemStatus.Unavailable) return "此安装包的登录项不可用。";
-        if (enabled && !SaveDisplay(displayId)) return "无法识别所选屏幕。请选择主屏幕（自动）或另一块屏幕。";
-        if (!enabled) Save(new(false, null));
+        var previous = preference;
+        Save(preference with { Enabled = enabled, StartHost = StartsHost });
 
         bool shouldChange = enabled ? Status != MacLoginItemStatus.Enabled : Status != MacLoginItemStatus.Off;
         bool changed = !shouldChange || setRegistration(enabled);
         Refresh();
         if (enabled && Status is MacLoginItemStatus.Enabled or MacLoginItemStatus.NeedsApproval) return null;
         if (!enabled && (changed || Status == MacLoginItemStatus.Off)) return null;
-        if (enabled) Save(new(false, null));
-        return enabled ? "未能注册登录项。" : "主机自启已关闭。请在系统设置中移除残留的 PiuLink 登录项。";
+        if (enabled) Save(previous);
+        return enabled ? "未能注册登录项。" : "请在系统设置中移除残留的 PiuLink 登录项。";
+    }
+
+    internal bool SetStartHost(bool enabled, uint? displayId)
+    {
+        Guid? display = enabled && displayId is { } id ? displayIdentity(id) : null;
+        if (enabled && displayId.HasValue && display is null) return false;
+        Save(preference with { StartHost = enabled, Display = display });
+        return true;
     }
 
     internal bool SaveDisplay(uint? displayId)
     {
         Guid? display = displayId is { } id ? displayIdentity(id) : null;
         if (displayId.HasValue && display is null) return false;
-        Save(new(true, display));
+        Save(preference with { Display = display });
         return true;
     }
 
     internal async Task<string?> StartOnceAsync(Func<Task<IReadOnlyList<MacHostDisplay>>> listDisplays,
         Func<uint?, Task> start)
     {
-        if (attempted) return null;
+        if (attempted || !StartsHost) return null;
         attempted = true;
-        if (!Enabled) return null;
-        Refresh();
-        if (Status != MacLoginItemStatus.Enabled) return null;
-        var target = preference;
+        var target = preference.Display;
         var displays = await listDisplays();
-        Refresh();
-        if (preference != target || Status != MacLoginItemStatus.Enabled) return null;
+        if (!StartsHost || preference.Display != target) return null;
         if (displays.Count == 0) return "没有可用的活动屏幕，未自动启动主机。";
         uint? id = null;
-        if (target.Display is { } display)
+        if (target is { } display)
         {
             var matches = displays.Where(item => displayIdentity(item.Id) == display).Take(2).ToArray();
             if (matches.Length != 1) return "原先选择的屏幕不可用，未自动启动主机。";

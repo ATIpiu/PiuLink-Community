@@ -92,7 +92,8 @@ internal static class DirectInviteClient
         finally { Gate.Release(); }
     }
 
-    public static async Task<string> ConnectAsync(HostInvite invite, CancellationToken token, IProgress<InviteConnectionStage>? progress = null)
+    public static async Task<string> ConnectAsync(HostInvite invite, CancellationToken token,
+        IProgress<InviteConnectionStage>? progress = null, Action<Func<Task>>? tunnelCreated = null)
     {
         if (invite.IsDirectOnly)
             throw new IOException("此邀请仅支持局域网或虚拟组网直连。");
@@ -148,6 +149,7 @@ internal static class DirectInviteClient
                 var session = await StartAsync(config,address,invite,der,publicDirect == "enabled",token,progress).ConfigureAwait(false);
                 Sessions[invite.HostId] = session;
                 _ = WatchAsync(invite.HostId,session);
+                tunnelCreated?.Invoke(() => DisconnectAsync(invite, session));
                 return new IPEndPoint(address, HostEndpoint.DefaultSunshineHttpPort).ToString();
             }
             finally { CryptographicOperations.ZeroMemory(secret); }
@@ -155,11 +157,14 @@ internal static class DirectInviteClient
         finally { Gate.Release(); }
     }
 
-    internal static async Task DisconnectAsync(HostInvite invite)
+    internal static Task DisconnectAsync(HostInvite invite) => DisconnectAsync(invite, null);
+
+    private static async Task DisconnectAsync(HostInvite invite, PathSession? expected)
     {
         await Gate.WaitAsync().ConfigureAwait(false);
         try {
-            if (Sessions.TryGetValue(invite.HostId, out var active) && active.Invite == invite) {
+            if (Sessions.TryGetValue(invite.HostId, out var active) && active.Invite == invite &&
+                (expected is null || ReferenceEquals(active, expected))) {
                 Sessions.Remove(invite.HostId);
                 active.Closed.Cancel();
                 active.Process.StandardInput.Close();

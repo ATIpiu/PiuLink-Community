@@ -293,10 +293,26 @@ internal sealed class MacHostRuntime : IDisposable
         }
     }
 
-    private async Task<string> ReadCaptureJsonAsync(string command, CancellationToken cancellationToken)
+    private Task<string> ReadCaptureJsonAsync(string command, CancellationToken cancellationToken)
     {
         if (!CanListDisplays) throw new IOException("此安装包缺少 macOS 采集引擎。");
-        var start = new ProcessStartInfo(CapturePath)
+        return ReadHelperOutputAsync(CapturePath, command, cancellationToken);
+    }
+
+    internal async Task<bool> ReadScreenAccessAsync(bool prompt, CancellationToken cancellationToken)
+    {
+        string output = await ReadCaptureJsonAsync(prompt ? "--screen-access-request" : "--screen-access",
+            cancellationToken).ConfigureAwait(false);
+        return ParsePermission(output);
+    }
+
+    private static bool ParsePermission(string output) =>
+        bool.TryParse(output.Trim(), out bool allowed) ? allowed
+            : throw new IOException("主机组件未返回有效的权限状态。");
+
+    private static async Task<string> ReadHelperOutputAsync(string path, string command, CancellationToken cancellationToken)
+    {
+        var start = new ProcessStartInfo(path)
         {
             WorkingDirectory = EngineDirectory,
             RedirectStandardOutput = true,
@@ -304,7 +320,7 @@ internal sealed class MacHostRuntime : IDisposable
             UseShellExecute = false,
             ArgumentList = { command }
         };
-        using var process = Process.Start(start) ?? throw new IOException("无法启动屏幕检测。");
+        using var process = Process.Start(start) ?? throw new IOException("无法启动主机检测。");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(8));
         var output = process.StandardOutput.ReadToEndAsync(deadline.Token);
@@ -312,12 +328,12 @@ internal sealed class MacHostRuntime : IDisposable
         try
         {
             await Task.WhenAll(output, stderr, process.WaitForExitAsync(deadline.Token)).ConfigureAwait(false);
-            if (process.ExitCode != 0) throw new IOException("采集引擎无法读取屏幕状态：" + (await stderr.ConfigureAwait(false)).Trim());
+            if (process.ExitCode != 0) throw new IOException("主机组件检测失败：" + (await stderr.ConfigureAwait(false)).Trim());
             return await output.ConfigureAwait(false);
         }
         catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new IOException("读取屏幕超时。", error);
+            throw new IOException("主机组件检测超时。", error);
         }
         finally
         {
@@ -749,6 +765,12 @@ internal sealed class MacHostRuntime : IDisposable
 
     internal async Task<bool> ReadInputAccessAsync(bool prompt, CancellationToken cancellationToken)
     {
+        if (!IsRunning)
+        {
+            string output = await ReadHelperOutputAsync(EnginePath, prompt ? "--input-access-request" : "--input-access",
+                cancellationToken).ConfigureAwait(false);
+            return ParsePermission(output);
+        }
         string command = prompt ? "input-access-request" : "input-access";
         InputAccessReply reply;
         try

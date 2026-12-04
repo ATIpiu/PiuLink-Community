@@ -12,6 +12,7 @@ typedef int (*PLDeviceSignature)(void *, const uint8_t *, size_t, uint8_t *, siz
 extern PLMobileSession *pl_tunnel_start_invite(const char *, const uint8_t *, size_t,
     const uint8_t *, size_t, const uint8_t *, size_t, char **);
 extern int pl_tunnel_alive(const PLMobileSession *);
+extern int pl_tunnel_file_transfer_port(const PLMobileSession *);
 extern void pl_tunnel_stop(PLMobileSession *);
 extern void pl_tunnel_free_string(char *);
 extern char *pl_mobile_mac_session_displays(const char *, uint16_t, const char *,
@@ -86,6 +87,9 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
 }
 - (BOOL)alive {
     @synchronized (self) { return pl_tunnel_alive(_session) != 0; }
+}
+- (uint16_t)fileTransferPort {
+    @synchronized (self) { return (uint16_t)pl_tunnel_file_transfer_port(_session); }
 }
 - (void)stop {
     @synchronized (self) {

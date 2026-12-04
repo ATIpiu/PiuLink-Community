@@ -36,17 +36,17 @@ public sealed partial class MainWindow
             }
             finally { inviteChanges.Release(); }
         }
-        var (page, navigation, viewport, pageTitle, pageSubtitle, scroll, refreshStatus) =
-            CreateHostWorkspace(() => returnToClientConnection?.Invoke());
+        var (console, navigation, viewport, pageTitle, pageSubtitle, scroll, refreshStatus) = CreateHostWorkspace();
         var (publishedAppsCard, syncPublishedApps, refreshPublishedApps) = CreatePublishedAppsCard(host);
         Func<MacHostAccessSettings, Task> onAccessSaved = _ => Task.CompletedTask;
         var (accessCard, syncDeviceAccess, hasAccessPassword, refreshDeviceAccess, pollAccessApproval, setAccessHint) =
             CreateHostAccessCard(host, SaveAccessAsync, settings => onAccessSaved(settings));
         bool changing = false;
         bool updatingDevices = false;
-        var (inviteCard, inviteQrCard, inviteOptions, syncInvites, refreshInvites, stopInviteAsync, setInviteAccessRoute, showLocalQr) = CreateHostInviteCard(
+        var (inviteCard, inviteQrCard, inviteOptions, syncInvites, refreshInvites, stopInviteAsync, setInviteAccessRoute, showLocalQr, homeInvites) = CreateHostInviteCard(
             host, syncDeviceAccess, hasAccessPassword, () => !closed && !changing && !updatingDevices, inviteChanges);
         var (filesCard, syncFiles, refreshFiles) = CreateHostFilesCard(host);
+        var accessSlot = new ContentControl { Content = accessCard, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         var (diagnosticsCard, syncDiagnostics) = CreateHostDiagnosticsCard(host);
         var microphone = new HostMicrophonePanel(host, lifetime.Token);
         var virtualDisplays = new HostVirtualDisplayPanel(host, lifetime.Token);
@@ -70,10 +70,12 @@ public sealed partial class MainWindow
         var launch = new Button { Content = "启动主机", Classes = { "connect", "host-compact" } };
         var stop = new Button { Content = "停止主机", Classes = { "host-compact" } };
         var configureAccess = new Button { Content = "连接密码与授权", Classes = { "host-compact", "client-secondary" } };
-        var startAtLogin = new CheckBox { Content = "登录后自动启动主机", IsVisible = loginStartup is not null };
+        var startAtLogin = new CheckBox { Content = "登录后打开 PiuLink", IsVisible = loginStartup is not null };
+        var startHostWithApp = new CheckBox { Content = "打开 PiuLink 时启动主机", IsVisible = loginStartup is not null };
         var loginSettings = new Button { Content = "打开登录项设置", IsVisible = false };
         var loginHint = HostHint(string.Empty);
         string? loginMessage = null;
+        string? autoStartMessage = null;
         bool preparingLoginStart = false;
         var viewLog = new Button { Content = "打开主机日志", MinHeight = 40 };
         var automaticDisplay = new CaptureDisplayChoice(null, "主屏幕（自动）");
@@ -115,7 +117,7 @@ public sealed partial class MainWindow
         {
             currentDisplayHint, Label("串流屏幕", sessionDisplay), switchDisplayHint, Flow(switchDisplay, refreshSessionDisplays)
         } };
-        var recording = new Button { Content = "屏幕与系统录音设置", MinHeight = 40 };
+        var recording = new Button { Content = "录屏与系统录音设置", MinHeight = 40 };
         var accessibility = new Button { Content = "辅助功能设置", MinHeight = 40 };
         var requestInputAccess = new Button { Content = "请求辅助功能权限", MinHeight = 40 };
         var inputAccessHint = HostHint(string.Empty);
@@ -128,12 +130,17 @@ public sealed partial class MainWindow
         bool confirmingDisconnect = false;
         bool hostPageVisible = false;
         bool checkingInputAccess = false;
+        bool checkingScreenAccess = false;
+        bool checkedInputAccess = false;
+        bool checkedScreenAccess = false;
         bool? inputAccessAllowed = null;
+        bool? screenAccessAllowed = null;
         bool checkedGamepadSupport = false;
         bool? gamepadEntitled = null;
         string? inputAccessMessage = null;
         long hostPermissionsRevision = 0;
         long lastInputAccessUpdate = 0;
+        long lastScreenAccessUpdate = 0;
         long observedPairingRevision = 0;
         long lastSessionUpdate = 0;
         MacHostSession? activeSession = null;
@@ -146,14 +153,69 @@ public sealed partial class MainWindow
         string? switchDisplayMessage = null;
         CaptureDisplayChoice[] availableDisplays = [];
         Task? captureRefresh = null;
+        Task? inputAccessRefresh = null;
         RadioButton? overviewSection = null;
         RadioButton? deviceSection = null;
         RadioButton? screenSection = null;
         RadioButton? networkSection = null;
         RadioButton? preferencesSection = null;
+        bool? inviteAfterAccess = null;
+        bool compactInviteAfterAccess = false;
+        Window? compactAccess = null;
+        (Window Window, MacHostPermission Permission)? permissionGuide = null;
+        bool openingPermissionGuide = false;
         var logCard = HostCard("主机日志", Flow(viewLog));
         var hostFeedback = HostHint(string.Empty);
         var hostFeedbackCard = new Border { Classes = { "host-session" }, Child = hostFeedback, IsVisible = false };
+        HostMenuBar? hostMenu = null;
+        Action<bool> setConsole = _ => { };
+        var home = CreateHostMatteHome(() => OpenSection(overviewSection));
+        var page = CreateHostMatteShell(home.View, console, () => returnToClientConnection?.Invoke(), ClearPendingInvite, out setConsole);
+        home.ScreenAccess.Click += async (_, _) => await OpenPermissionGuideAsync(MacHostPermission.ScreenRecording);
+        home.InputAccess.Click += async (_, _) => await OpenPermissionGuideAsync(MacHostPermission.Accessibility);
+        home.RecheckAccess.Click += async (_, _) => await RefreshStartupPermissionsAsync();
+        bool CompactQrIsCurrent() => hostPageVisible && home.View.IsEffectivelyVisible && macHostRoute?.IsChecked == true;
+        home.Start.Click += async (_, _) => await ChangeHostStateAsync(true);
+        home.Generate.Click += async (_, _) =>
+        {
+            if (!syncDeviceAccess() || !hasAccessPassword())
+            {
+                setAccessHint("P2P 邀请需要开启设备授权并设置连接密码。");
+                try { await ShowHostMattePageAsync("安全密码与访问授权", accessSlot, 560, dialog => compactAccess = dialog); }
+                finally
+                {
+                    compactAccess = null;
+                    setAccessHint(null);
+                }
+                if (closed || !syncDeviceAccess() || !hasAccessPassword()) return;
+            }
+            await homeInvites.Generate();
+        };
+        home.ShowQr.Click += async (_, _) =>
+        {
+            if (!syncDeviceAccess()) OpenAccess(false, returnToCompact: true);
+            else await homeInvites.ShowQr(CompactQrIsCurrent);
+        };
+        home.Revoke.Click += async (_, _) => await homeInvites.Revoke();
+        home.Disconnect.Click += async (_, _) => await DisconnectSessionAsync();
+        home.Pairing.Click += async (_, _) =>
+        {
+            if (syncDeviceAccess()) await pollAccessApproval();
+            else FocusPairingPin();
+        };
+        homeInvites.Observe(invite =>
+        {
+            bool available = host.IsRunning && !changing && !invite.Busy;
+            home.Generate.IsVisible = home.ShowQr.IsVisible = host.IsRunning;
+            home.Generate.IsEnabled = home.ShowQr.IsEnabled = available;
+            home.Revoke.IsVisible = invite.Active;
+            home.Revoke.IsEnabled = available && invite.Active;
+            string label = invite.CanCopyExternal ? "复制 P2P 邀请" : "生成 P2P 邀请";
+            home.GenerateText.Text = label;
+            AutomationProperties.SetName(home.Generate, label);
+            home.Hint.Text = invite.Status;
+            home.Hint.IsVisible = !string.IsNullOrEmpty(invite.Status);
+        });
         Avalonia.Automation.AutomationProperties.SetLiveSetting(hostFeedback, Avalonia.Automation.AutomationLiveSetting.Polite);
         void SetHostFeedback(string? message)
         {
@@ -161,13 +223,17 @@ public sealed partial class MainWindow
             hostFeedback.Text = message;
             hostFeedbackCard.IsVisible = !string.IsNullOrEmpty(message);
         }
-        static void OpenSection(RadioButton? route, Control? target = null)
+        void OpenSection(RadioButton? route, Control? target = null)
         {
             if (route is null) return;
+            if (!ReferenceEquals(route, macHostRoute))
+            {
+                if (macHostRoute is { } hostRoute) hostRoute.IsChecked = true;
+                setConsole(true);
+            }
             route.IsChecked = true;
             if (target is not null) Dispatcher.UIThread.Post(() => target.BringIntoView());
         }
-        HostMenuBar? hostMenu = null;
         hostMenu = CreateHostMenuBar(new HostMenuActions(
             Show: () => OpenSection(macHostRoute),
             Start: () => launch.IsEnabled ? ChangeHostStateAsync(true) : Task.CompletedTask,
@@ -223,18 +289,19 @@ public sealed partial class MainWindow
             stop.IsVisible = running;
             if (loginStartup is { } login)
             {
-                startAtLogin.IsChecked = login.Enabled;
-                startAtLogin.IsEnabled = login.Enabled || (host.IsAvailable && login.Status != MacLoginItemStatus.Unavailable &&
+                startAtLogin.IsChecked = login.OpensAtLogin;
+                startAtLogin.IsEnabled = login.OpensAtLogin || login.Status != MacLoginItemStatus.Unavailable;
+                startHostWithApp.IsChecked = login.StartsHost;
+                startHostWithApp.IsEnabled = login.StartsHost || (host.IsAvailable &&
                     !changing && !refreshingDisplays && !preparingLoginStart && selectedDisplay is { Available: true });
                 loginSettings.IsVisible = login.Status == MacLoginItemStatus.NeedsApproval ||
-                    (!login.Enabled && login.Status == MacLoginItemStatus.Enabled);
+                    (!login.OpensAtLogin && login.Status == MacLoginItemStatus.Enabled);
                 loginHint.Text = loginMessage ?? (login.Status switch
                 {
-                    MacLoginItemStatus.NeedsApproval when login.Enabled => "请在 macOS 登录项设置中允许 PiuLink。",
-                    MacLoginItemStatus.Enabled when login.Enabled => "打开 PiuLink 时自动在所选屏幕启动主机，剪贴板共享和麦克风回传默认关闭。",
-                    MacLoginItemStatus.Off when login.Enabled => "登录项已移除。关闭后重新启用此选项可重新注册。",
+                    MacLoginItemStatus.NeedsApproval when login.OpensAtLogin => "请在 macOS 登录项设置中允许 PiuLink。",
+                    MacLoginItemStatus.Off when login.OpensAtLogin => "登录项已移除。关闭后重新启用此选项可重新注册。",
                     _ => null
-                });
+                }) ?? autoStartMessage;
             }
             loginHint.IsVisible = !string.IsNullOrEmpty(loginHint.Text);
             displayHint.Text = running ? "停止主机后可更改启动时的默认屏幕。"
@@ -262,18 +329,15 @@ public sealed partial class MainWindow
                 haveSessionState = false;
                 sessionMessage = null;
                 switchDisplayMessage = null;
-                inputAccessAllowed = null;
-                inputAccessMessage = null;
                 checkedGamepadSupport = false;
                 gamepadEntitled = null;
             }
-            requestInputAccess.IsEnabled = running && !changing && !checkingInputAccess && inputAccessAllowed != true;
-            inputAccessHint.Text = !running ? "启动主机后可检查远程键盘和鼠标权限。"
-                : inputAccessMessage ?? (inputAccessAllowed switch
+            requestInputAccess.IsEnabled = host.IsAvailable && !changing && !checkingInputAccess && inputAccessAllowed != true;
+            inputAccessHint.Text = inputAccessMessage ?? (inputAccessAllowed switch
                 {
                     true => "远程键盘和鼠标已获辅助功能授权。",
                     false => "远程键盘和鼠标尚未获辅助功能授权。",
-                    null => "等待主机返回辅助功能授权状态。"
+                    null => "尚未确认远程键盘和鼠标权限。"
                 });
             gamepadHint.IsVisible = running && gamepadEntitled.HasValue;
             gamepadHint.Text = gamepadEntitled switch
@@ -335,6 +399,46 @@ public sealed partial class MainWindow
                 : OperatingSystem.IsMacOSVersionAtLeast(13) ? "此安装包缺少内置的 Rust 主机。"
                 : "本机被控需要 macOS 13 或更新版本。");
             state.IsVisible = !string.IsNullOrEmpty(state.Text);
+            home.Start.IsVisible = !running && host.IsAvailable;
+            home.Start.IsEnabled = launch.IsEnabled;
+            bool screenMissing = screenAccessAllowed == false;
+            bool inputMissing = inputAccessAllowed == false;
+            bool permissionUnknown = (checkedScreenAccess && screenAccessAllowed is null) ||
+                (checkedInputAccess && inputAccessAllowed is null);
+            bool permissionReady = screenAccessAllowed == true && inputAccessAllowed == true;
+            string readinessText = actionMessage ?? (changing ? "正在更新主机状态…"
+                : !host.IsAvailable ? "主机组件不可用"
+                : screenMissing ? "需要屏幕录制权限"
+                : inputMissing ? "需要辅助功能权限"
+                : permissionUnknown ? "暂时无法确认主机权限"
+                : !permissionReady ? "正在检查主机权限…"
+                : running ? "主机在线，可远程控制" : "权限已就绪，可以启动主机");
+            if (home.Readiness.Text != readinessText)
+            {
+                home.Readiness.Text = readinessText;
+                if (permissionReady && home.Readiness.IsLoaded && home.Readiness.IsEffectivelyVisible)
+                    _ = MacPageMotion.EnterAsync(home.Readiness, lifetime.Token);
+            }
+            home.ReadinessDot.Background = running && permissionReady ? HostMatteSuccess : HostMatteSubtle;
+            home.PermissionGuide.Text = screenMissing
+                ? "要让手机看到桌面，请在「隐私与安全性 → 录屏与系统录音」中打开 PiuLink，再回到这里。"
+                : inputMissing
+                ? "要用手机移动鼠标和点击，请在「隐私与安全性 → 辅助功能」中打开 PiuLink，再回到这里。"
+                : "请重新检查。确认权限后就可以用手机控制桌面。";
+            home.ScreenAccess.IsVisible = screenMissing;
+            home.ScreenAccess.IsEnabled = !checkingScreenAccess;
+            home.InputAccess.IsVisible = inputMissing && !screenMissing;
+            home.InputAccess.IsEnabled = requestInputAccess.IsEnabled;
+            home.RecheckAccess.IsVisible = permissionUnknown && !screenMissing && !inputMissing;
+            home.RecheckAccess.IsEnabled = !checkingScreenAccess && !checkingInputAccess;
+            bool showPermissions = host.IsAvailable && !changing && (screenMissing || inputMissing || permissionUnknown);
+            bool revealPermissions = showPermissions && !home.Permissions.IsVisible && home.View.IsEffectivelyVisible;
+            home.Permissions.IsVisible = showPermissions;
+            if (revealPermissions) _ = MacPageMotion.EnterAsync(home.Permissions, lifetime.Token);
+            home.Session.IsVisible = disconnectSession.IsVisible;
+            home.Disconnect.IsEnabled = disconnectSession.IsEnabled;
+            home.PairingPill.IsVisible = running && (optedInToAccess ? host.PendingAccessApproval is not null : request is not null);
+            home.PairingText.Text = optedInToAccess ? "收到远程访问请求" : "收到远程配对请求";
         }
 
         void RefreshAddresses()
@@ -582,9 +686,12 @@ public sealed partial class MainWindow
             }
         }
 
-        async Task RefreshInputAccessAsync(bool prompt = false)
+        Task RefreshInputAccessAsync(bool prompt = false) => inputAccessRefresh is { IsCompleted: false } pending
+            ? pending : inputAccessRefresh = ReadInputAccessAsync(prompt);
+
+        async Task ReadInputAccessAsync(bool prompt)
         {
-            if (closed || changing || checkingInputAccess || !host.IsRunning) return;
+            if (closed || changing || checkingInputAccess || !host.IsAvailable) return;
             if (prompt && !requestInputAccess.IsEnabled) return;
             checkingInputAccess = true;
             long revision = hostPermissionsRevision;
@@ -594,22 +701,65 @@ public sealed partial class MainWindow
             try
             {
                 bool allowed = await host.ReadInputAccessAsync(prompt, lifetime.Token);
-                if (closed || changing || !host.IsRunning || revision != hostPermissionsRevision) return;
+                if (closed || changing || revision != hostPermissionsRevision) return;
+                bool justGranted = allowed && inputAccessAllowed != true;
+                checkedInputAccess = true;
                 inputAccessAllowed = allowed;
                 inputAccessMessage = prompt && !allowed ? "当前尚未授权。可在辅助功能设置中允许主机使用远程键盘和鼠标。" : null;
+                if (justGranted && permissionGuide is { Permission: MacHostPermission.Accessibility } guide)
+                    guide.Window.Close();
+                if (prompt && !allowed) await OpenPermissionGuideAsync(MacHostPermission.Accessibility);
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             catch (Exception)
             {
-                if (!closed && !changing && host.IsRunning && revision == hostPermissionsRevision)
+                if (!closed && !changing && revision == hostPermissionsRevision)
                 {
-                    inputAccessAllowed = null;
+                    checkedInputAccess = true;
+                    if (!prompt) inputAccessAllowed = null;
                     inputAccessMessage = "暂时无法读取主机的辅助功能授权状态。";
+                    if (prompt) await OpenPermissionGuideAsync(MacHostPermission.Accessibility);
                 }
             }
             finally
             {
                 checkingInputAccess = false;
+                if (!closed) RefreshHostState();
+            }
+        }
+
+        Task RefreshStartupPermissionsAsync() => Task.WhenAll(RefreshScreenAccessAsync(), RefreshInputAccessAsync());
+
+        async Task RefreshScreenAccessAsync()
+        {
+            if (closed || checkingScreenAccess || !host.IsAvailable) return;
+            checkingScreenAccess = true;
+            lastScreenAccessUpdate = Stopwatch.GetTimestamp();
+            RefreshHostState();
+            try
+            {
+                bool allowed = await host.ReadScreenAccessAsync(false, lifetime.Token);
+                if (closed) return;
+                bool justGranted = allowed && screenAccessAllowed != true;
+                checkedScreenAccess = true;
+                screenAccessAllowed = allowed;
+                if (justGranted && permissionGuide is { Permission: MacHostPermission.ScreenRecording } guide)
+                {
+                    guide.Window.Close();
+                    if (inputAccessAllowed == false)
+                        await ShowFirstMissingPermissionAsync();
+                }
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception)
+            {
+                if (closed) return;
+                checkedScreenAccess = true;
+                screenAccessAllowed = null;
+            }
+            finally
+            {
+                checkingScreenAccess = false;
                 if (!closed) RefreshHostState();
             }
         }
@@ -642,6 +792,7 @@ public sealed partial class MainWindow
             SetHostFeedback(null);
             changing = true;
             ++hostPermissionsRevision;
+            checkedInputAccess = false;
             inputAccessAllowed = null;
             inputAccessMessage = null;
             checkedGamepadSupport = false;
@@ -679,9 +830,10 @@ public sealed partial class MainWindow
                     RefreshHostState();
                 }
             }
+            if (inputAccessRefresh is { IsCompleted: false } preflight) await preflight;
+            await RefreshStartupPermissionsAsync();
             if (start)
             {
-                await RefreshInputAccessAsync();
                 await RefreshGamepadSupportAsync();
                 await microphone.RefreshStatusAsync();
                 await virtualDisplays.RefreshAsync();
@@ -699,15 +851,15 @@ public sealed partial class MainWindow
             }
         }
 
-        async Task StartHostAtLoginAsync()
+        async Task StartHostWithAppAsync()
         {
-            if (loginStartup is not { Enabled: true } login || StartupHostProbe is not null ||
-                !host.IsAvailable || closed || host.IsRunning) return;
+            if (loginStartup is not { StartsHost: true } login || StartupHostProbe is not null ||
+                !host.IsAvailable || closed || host.IsRunning || preparingLoginStart) return;
             preparingLoginStart = true;
             RefreshHostState();
             try
             {
-                loginMessage = await login.StartOnceAsync(async () =>
+                autoStartMessage = await login.StartOnceAsync(async () =>
                 {
                     await UpdateCaptureDisplaysAsync();
                     return closed ? [] : displayInventory;
@@ -778,24 +930,38 @@ public sealed partial class MainWindow
         };
         captureDisplay.SelectionChanged += (_, _) =>
         {
-            if (!refreshingDisplays && !preparingLoginStart && loginStartup is { Enabled: true } login &&
+            if (!refreshingDisplays && !preparingLoginStart && loginStartup is { StartsHost: true } login &&
                 captureDisplay.SelectedItem is CaptureDisplayChoice { Available: true } selection)
             {
-                try { loginMessage = login.SaveDisplay(selection.Id) ? null : "未更新自启屏幕。系统无法识别这块屏幕。"; }
+                try { autoStartMessage = login.SaveDisplay(selection.Id) ? null : "未更新自启屏幕。系统无法识别这块屏幕。"; }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-                { loginMessage = "无法保存自启屏幕。"; }
+                { autoStartMessage = "无法保存自启屏幕。"; }
             }
             RefreshHostState();
         };
         void ChangeLoginStartup(bool enabled)
         {
             if (loginStartup is not { } login) return;
-            try { loginMessage = login.SetEnabled(enabled, (captureDisplay.SelectedItem as CaptureDisplayChoice)?.Id); }
+            try { loginMessage = login.SetOpenAtLogin(enabled); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            { loginMessage = "无法保存主机自启设置。"; }
+            { loginMessage = "无法保存登录项设置。"; }
             RefreshHostState();
         }
         startAtLogin.Click += (_, _) => ChangeLoginStartup(startAtLogin.IsChecked == true);
+        startHostWithApp.Click += async (_, _) =>
+        {
+            if (loginStartup is not { } login) return;
+            bool enabled = startHostWithApp.IsChecked == true;
+            try
+            {
+                autoStartMessage = login.SetStartHost(enabled, (captureDisplay.SelectedItem as CaptureDisplayChoice)?.Id)
+                    ? null : "无法识别所选屏幕。请选择主屏幕（自动）或另一块屏幕。";
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            { autoStartMessage = "无法保存主机自启设置。"; }
+            RefreshHostState();
+            if (enabled && autoStartMessage is null) await StartHostWithAppAsync();
+        };
         loginSettings.Click += (_, _) => loginStartup?.OpenSettings();
         sessionDisplay.SelectionChanged += (_, _) => RefreshHostState();
         switchDisplay.Click += async (_, _) => await SwitchSessionDisplayAsync();
@@ -803,14 +969,14 @@ public sealed partial class MainWindow
         refreshDevices.Click += async (_, _) => await UpdateDeviceListAsync();
         async Task ToggleDeviceAsync(MacHostDevice device)
         {
-            if (device.Enabled && !await ConfirmAsync(this, "停用设备",
+            if (device.Enabled && !await ConfirmHostActionAsync("停用设备",
                 $"停用「{device}」？这台设备的串流会断开。可在此重新启用。", "停用设备")) return;
             if (pairedDevices.Items.OfType<MacHostDevice>().Any(current => current.Id == device.Id && current.Enabled == device.Enabled))
                 await UpdateDeviceListAsync(device, !device.Enabled);
         }
         async Task RevokeDeviceAsync(MacHostDevice device)
         {
-            bool approved = await ConfirmAsync(this, "撤销设备配对",
+            bool approved = await ConfirmHostActionAsync("撤销设备配对",
                 $"撤销「{device}」的配对？这台设备的串流会断开，重新连接需要再次配对。", "撤销配对");
             if (approved && pairedDevices.Items.OfType<MacHostDevice>().Any(current => current.Id == device.Id))
                 await UpdateDeviceListAsync(device);
@@ -821,7 +987,7 @@ public sealed partial class MainWindow
         {
             if (!revokeAllDevices.IsEnabled) return;
             int count = pairedDevices.Items.Count;
-            bool approved = await ConfirmAsync(this, "撤销全部配对",
+            bool approved = await ConfirmHostActionAsync("撤销全部配对",
                 $"撤销这台 Mac 的全部设备配对（当前列表 {count} 台）？正在进行的串流将断开，所有设备需要重新配对。",
                 "撤销全部配对");
             if (approved && revokeAllDevices.IsEnabled)
@@ -834,7 +1000,7 @@ public sealed partial class MainWindow
             RefreshHostState();
             try
             {
-                if (await ConfirmAsync(this, "断开串流",
+                if (await ConfirmHostActionAsync("断开串流",
                     $"断开来自 {session.Address} 的这次串流？主机会继续等待后续连接。", "断开串流"))
                     await UpdateSessionAsync(session.Id);
             }
@@ -852,7 +1018,7 @@ public sealed partial class MainWindow
             RefreshHostState();
             try
             {
-                if (await ConfirmAsync(this, "清除可恢复会话",
+                if (await ConfirmHostActionAsync("清除可恢复会话",
                     "清除后，客户端需要重新发起串流。", "清除会话"))
                     await UpdateSessionAsync(session, releaseRetained: true);
             }
@@ -872,12 +1038,65 @@ public sealed partial class MainWindow
         };
         viewLog.Click += async (_, _) => await OpenHostItemAsync(
             () => Launcher.LaunchFileInfoAsync(new FileInfo(host.LogPath)), "无法打开主机日志。");
-        recording.Click += async (_, _) => await OpenHostItemAsync(
-            () => Launcher.LaunchUriAsync(new Uri("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")),
-            "无法打开屏幕与系统录音设置。");
-        accessibility.Click += async (_, _) => await OpenHostItemAsync(
-            () => Launcher.LaunchUriAsync(new Uri("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")),
-            "无法打开辅助功能设置。");
+        async Task OpenPermissionGuideAsync(MacHostPermission permission)
+        {
+            if (closed || openingPermissionGuide) return;
+            openingPermissionGuide = true;
+            try
+            {
+                if (permissionGuide is { } current && current.Permission != permission) current.Window.Close();
+                if (permissionGuide is null && MacAppBundlePath() is { } path &&
+                    await ShowMacPermissionGuideAsync(path, permission) is { } guide)
+                {
+                    permissionGuide = (guide, permission);
+                    guide.Closed += (_, _) => permissionGuide = null;
+                }
+                if (closed) return;
+                bool isScreen = permission == MacHostPermission.ScreenRecording;
+                string pane = isScreen ? "Privacy_ScreenCapture" : "Privacy_Accessibility";
+                await OpenHostItemAsync(
+                    () => Launcher.LaunchUriAsync(new Uri($"x-apple.systempreferences:com.apple.preference.security?{pane}")),
+                    isScreen ? "无法打开录屏与系统录音设置。" : "无法打开辅助功能设置。");
+            }
+            finally { openingPermissionGuide = false; }
+        }
+
+        async Task ShowFirstMissingPermissionAsync()
+        {
+            if (closed || StartupHostProbe is not null || permissionGuide is not null || MacAppBundlePath() is not { } bundlePath)
+                return;
+            string? installFolder = Path.GetDirectoryName(bundlePath);
+            if (installFolder != "/Applications" &&
+                installFolder != Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Applications"))
+                return;
+            MacHostPermission permission;
+            string seenFile;
+            if (screenAccessAllowed == false)
+            {
+                permission = MacHostPermission.ScreenRecording;
+                seenFile = "recording-guide-shown";
+            }
+            else if (inputAccessAllowed == false)
+            {
+                permission = MacHostPermission.Accessibility;
+                seenFile = "accessibility-guide-shown";
+            }
+            else return;
+            string seenPath = Path.Combine(DesktopPlatform.Config, seenFile);
+            if (File.Exists(seenPath)) return;
+            OpenSection(macHostRoute);
+            await OpenPermissionGuideAsync(permission);
+            if (permissionGuide?.Permission != permission) return;
+            try
+            {
+                Directory.CreateDirectory(DesktopPlatform.Config);
+                File.WriteAllText(seenPath, bundlePath);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        recording.Click += async (_, _) => await OpenPermissionGuideAsync(MacHostPermission.ScreenRecording);
+        accessibility.Click += async (_, _) => await OpenPermissionGuideAsync(MacHostPermission.Accessibility);
         requestInputAccess.Click += async (_, _) => await RefreshInputAccessAsync(prompt: true);
 
         var heroStatus = HostStatusPill(new StackPanel
@@ -885,14 +1104,20 @@ public sealed partial class MainWindow
             Orientation = Orientation.Horizontal, Spacing = 6, Children = { onlineDot, onlineLabel },
         });
         heroStatus.HorizontalAlignment = HorizontalAlignment.Left;
-        var heroHeading = new TextBlock
+        var hostIdentity = new StackPanel
         {
-            Text = Environment.MachineName, FontSize = 30, FontWeight = FontWeight.SemiBold,
-            TextWrapping = TextWrapping.Wrap,
+            Orientation = Orientation.Horizontal, Spacing = 10,
+            Children =
+            {
+                new Border { Width = 30, Height = 30, Background = HostBrush("#E6FFFFFF"), CornerRadius = new CornerRadius(9),
+                    Child = HostNavigationIcon(HostScreenIcon, 16) },
+                new TextBlock { Text = Environment.MachineName, FontSize = 22, FontWeight = FontWeight.SemiBold,
+                    TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center },
+            },
         };
         var addressPass = new Border
         {
-            Background = HostBrush("#16181C"), BorderBrush = HostBrush("#18FFFFFF"), BorderThickness = new Thickness(1),
+            Background = HostBrush("#DCE9E7"), BorderBrush = HostBrush("#ADFFFFFF"), BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(10), Padding = new Thickness(10, 7), Child = address,
         };
         address.FontFamily = new FontFamily("Menlo");
@@ -905,77 +1130,96 @@ public sealed partial class MainWindow
         var addressRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8,
             Children = { addressPass, copyAddress } };
         Grid.SetColumn(copyAddress, 1);
-        var addressInfo = new StackPanel
-        {
-            Spacing = 8,
-            Children = { HostGroupHeader("本机连接地址"), addressRow, otherConnections },
-        };
+        var addressInfo = HostCard("本机连接地址", addressRow, otherConnections);
         var hero = HostOverview(new StackPanel
         {
-            Spacing = 12,
-            Children = { heroStatus, heroHeading, Flow(launch, stop, configureAccess), state, addressInfo },
+            Spacing = 8,
+            Children = { Flow(heroStatus, deviceCount), hostIdentity, state, Flow(launch, stop, configureAccess) },
         }, inviteQrCard, inviteCard, inviteOptions);
         var openNetwork = new Button { Content = "查看网络" };
         void OpenDevices()
         {
-            if (deviceSection is { } route) route.IsChecked = true;
+            OpenSection(deviceSection);
+        }
+        void FocusPairingPin()
+        {
+            OpenDevices();
+            Dispatcher.UIThread.Post(() => { pin.BringIntoView(); pin.Focus(); });
         }
         deviceCount.Click += (_, _) => OpenDevices();
-        bool? inviteAfterAccess = null;
-        void OpenAccess(bool? finishInvite)
+        void OpenAccess(bool? finishInvite, bool returnToCompact = false)
         {
             inviteAfterAccess = finishInvite;
+            compactInviteAfterAccess = returnToCompact;
             setAccessHint(finishInvite.HasValue
                 ? "勾选「启用设备授权」并保存，PiuLink 会返回连接页生成局域网二维码。连接密码可留空，由机主在 Mac 上批准连接。"
                 : null);
             OpenDevices();
             Dispatcher.UIThread.Post(() => accessCard.BringIntoView());
         }
+        void ClearPendingInvite()
+        {
+            inviteAfterAccess = null;
+            compactInviteAfterAccess = false;
+            setAccessHint(null);
+        }
         configureAccess.Click += (_, _) => OpenAccess(null);
         setInviteAccessRoute(copyLink => OpenAccess(copyLink));
         onAccessSaved = async settings =>
         {
-            if (!settings.Enabled || inviteAfterAccess is not { } copyLink || deviceSection?.IsChecked != true) return;
-            inviteAfterAccess = null;
-            setAccessHint(null);
+            if (compactAccess is { } dialog && settings is { Enabled: true, HasPassword: true })
+            {
+                dialog.Close();
+                return;
+            }
+            if (!settings.Enabled || inviteAfterAccess is not { } copyLink || !hostPageVisible ||
+                macHostRoute?.IsChecked != true || !console.IsEffectivelyVisible || deviceSection?.IsChecked != true) return;
+            bool openCompactQr = compactInviteAfterAccess && !copyLink;
+            if (compactInviteAfterAccess) setConsole(false);
+            ClearPendingInvite();
             if (overviewSection is { } overviewRoute) overviewRoute.IsChecked = true;
-            await showLocalQr(copyLink);
+            if (openCompactQr) await homeInvites.ShowQr(CompactQrIsCurrent);
+            else await showLocalQr(copyLink);
         };
-        var loginTile = HostCard("开机自动就绪", startAtLogin, loginHint, loginSettings);
+        var loginTile = HostCard("启动设置", startAtLogin, startHostWithApp, loginHint, loginSettings);
         loginTile.IsVisible = loginStartup is not null;
-        var controlHeading = HostGroupHeader("主机运行");
+        var controlHeading = HostGroupHeader("快捷控制中心");
         var guardianTile = HostCard("会话守护", sessionGuardian,
             HostHint("断开后保留 12 秒供客户端重连。超时后清除恢复记录。"));
         var overview = new Control[]
         {
             liveSession, hostFeedbackCard, pendingPairing, hero,
             controlHeading, loginTile, guardianTile,
-            HostGroupHeader("设备与网络"),
-            HostCard("设备授权", Flow(deviceCount)),
+            HostGroupHeader("直连通道与服务状态"), addressInfo,
             HostCard("网络", HostHint("在同一网络下连接，或从客户端唤醒已配置的主机。"), Flow(openNetwork)),
         };
         var screens = new Control[]
         {
-            HostGroupHeader("显示器采集拓扑"), topologyView, virtualDisplays.View,
+            HostGroupHeader("显示器采集拓扑"), topologyView,
+            HostGroupHeader("屏幕管理"),
             HostCard("当前采集目标", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays), sessionDisplayControls),
+            virtualDisplays.View,
         };
+        var pairedDevicesCard = HostCard("已配对与授信设备", devicesHint, pairedDevices, Flow(refreshDevices, revokeAllDevices));
         var devices = new Control[]
         {
-            HostCard("已配对与授信设备", devicesHint, pairedDevices, Flow(refreshDevices, revokeAllDevices)),
-            accessCard, pinCard, microphone.View, publishedAppsCard,
+            HostGroupHeader("设备授权与配对"), pairedDevicesCard,
+            accessSlot, pinCard,
+            HostGroupHeader("远端应用与输入"), publishedAppsCard, microphone.View,
             HostCard("输入与剪贴板", shareClipboard, inputAccessHint, gamepadHint, Flow(requestInputAccess)),
         };
         var network = new Control[]
         {
-            portsCard, CreateHostWakeCard(), filesCard,
+            HostGroupHeader("连接与远程唤醒"), portsCard, CreateHostWakeCard(),
+            HostGroupHeader("文件传输"), filesCard,
         };
         var settings = new Control[]
         {
-            diagnosticsCard,
+            HostGroupHeader("系统权限与自检"), diagnosticsCard,
             HostCard("macOS 权限",
                 HostHint("第一次串流时，macOS 可能提示允许屏幕与系统录音。当前串流会随远程键鼠操作重新检查辅助功能权限。"),
                 Flow(accessibility, recording)),
-            logCard,
+            HostGroupHeader("运行日志"), logCard,
         };
         var tabs = new (string Title, string Subtitle, string Icon, Control[] Controls)[]
         {
@@ -988,7 +1232,7 @@ public sealed partial class MainWindow
         foreach (var (title, subtitle, icon, children) in tabs)
         {
             var section = new MacBentoPanel([liveSession, hostFeedbackCard, pendingPairing, hero, topologyView,
-                publishedAppsCard, diagnosticsCard, .. children.OfType<TextBlock>(), devices[0]]);
+                publishedAppsCard, diagnosticsCard, filesCard, accessSlot, pairedDevicesCard, .. children.OfType<TextBlock>()]);
             foreach (var child in children) section.Children.Add(child);
             var tab = new RadioButton
             {
@@ -1008,13 +1252,10 @@ public sealed partial class MainWindow
                 if (tab.IsChecked != true)
                 {
                     if (ReferenceEquals(children, devices))
-                    {
-                        inviteAfterAccess = null;
-                        setAccessHint(null);
-                    }
+                        ClearPendingInvite();
                     return;
                 }
-                pageTitle.Text = ReferenceEquals(children, overview) ? HostRoute : title;
+                pageTitle.Text = title;
                 pageSubtitle.Text = subtitle;
                 viewport.Content = section;
                 scroll.Offset = default;
@@ -1039,11 +1280,7 @@ public sealed partial class MainWindow
                 tab.IsChecked = true;
             }
         }
-        pendingPairing.Click += (_, _) =>
-        {
-            OpenDevices();
-            Dispatcher.UIThread.Post(() => { pin.BringIntoView(); pin.Focus(); });
-        };
+        pendingPairing.Click += (_, _) => FocusPairingPin();
         refreshStatus.Click += async (_, _) =>
         {
             refreshStatus.IsEnabled = false;
@@ -1055,7 +1292,7 @@ public sealed partial class MainWindow
                 await UpdateSessionAsync();
                 await UpdateDeviceListAsync();
                 await refreshInvites();
-                await RefreshInputAccessAsync();
+                await RefreshStartupPermissionsAsync();
             }
             finally { refreshStatus.IsEnabled = true; }
         };
@@ -1066,8 +1303,12 @@ public sealed partial class MainWindow
             RefreshHostState();
             var approval = pollAccessApproval();
             if (host.PairingRevision != observedPairingRevision) await UpdateDeviceListAsync();
-            if (hostPageVisible && Stopwatch.GetElapsedTime(lastInputAccessUpdate) >= TimeSpan.FromSeconds(5))
+            if ((permissionGuide?.Permission == MacHostPermission.Accessibility || (hostPageVisible && host.IsRunning)) &&
+                Stopwatch.GetElapsedTime(lastInputAccessUpdate) >= TimeSpan.FromSeconds(5))
                 await RefreshInputAccessAsync();
+            if (permissionGuide?.Permission == MacHostPermission.ScreenRecording &&
+                Stopwatch.GetElapsedTime(lastScreenAccessUpdate) >= TimeSpan.FromSeconds(5))
+                await RefreshScreenAccessAsync();
             if ((hostPageVisible || hostMenu != null) && Stopwatch.GetElapsedTime(lastSessionUpdate) >= TimeSpan.FromSeconds(2))
                 await UpdateSessionAsync();
             if (hostPageVisible) await microphone.RefreshStatusAsync();
@@ -1078,7 +1319,11 @@ public sealed partial class MainWindow
             timer.Start();
             loginStartup?.Refresh();
             RefreshHostState();
-            await StartHostAtLoginAsync();
+            await Task.WhenAll(RefreshStartupPermissionsAsync(), StartHostWithAppAsync());
+            await ShowFirstMissingPermissionAsync();
+            if (!closed && StartupHostProbe is null && loginStartup is { StartsHost: true } &&
+                (screenAccessAllowed == false || inputAccessAllowed == false))
+                OpenSection(macHostRoute);
         };
         page.AttachedToVisualTree += async (_, _) =>
         {
@@ -1087,20 +1332,24 @@ public sealed partial class MainWindow
             await microphone.RefreshDevicesAsync();
             await microphone.RefreshStatusAsync();
             await virtualDisplays.RefreshAsync();
-            await RefreshInputAccessAsync();
+            await RefreshStartupPermissionsAsync();
             await refreshDeviceAccess();
             await refreshInvites();
             await UpdateSessionAsync();
             await refreshPublishedApps();
             await refreshFiles();
         };
-        page.DetachedFromVisualTree += (_, _) => hostPageVisible = false;
+        page.DetachedFromVisualTree += (_, _) =>
+        {
+            hostPageVisible = false;
+            ClearPendingInvite();
+        };
         Activated += async (_, _) =>
         {
             loginStartup?.Refresh();
             RefreshAddresses();
             RefreshHostState();
-            await RefreshInputAccessAsync();
+            await RefreshStartupPermissionsAsync();
             if (hostPageVisible) await virtualDisplays.RefreshAsync();
         };
         Closed += (_, _) =>
@@ -1209,7 +1458,7 @@ public sealed partial class MainWindow
         unpublish.Click += async (_, _) =>
         {
             if (published.SelectedItem is not MacHostApp { Desktop: false } app) return;
-            bool approved = await ConfirmAsync(this, "取消发布应用",
+            bool approved = await ConfirmHostActionAsync("取消发布应用",
                 $"从客户端应用列表移除「{app.Name}」？已打开的应用会继续运行。", "取消发布");
             if (approved && published.SelectedItem is MacHostApp current && current.Id == app.Id)
                 await UpdateAsync(token => host.UnpublishAppAsync(app.Id, token), "正在取消发布…", $"已取消发布「{app.Name}」。");
