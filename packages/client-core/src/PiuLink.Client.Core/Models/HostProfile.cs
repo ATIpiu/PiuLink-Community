@@ -15,7 +15,12 @@ public sealed record HostProfile(
     string? InviteLink = null,
     string? AccessHostKey = null,
     bool AppAuthorizationRequired = false,
-    HostPhysicalModePreference? PhysicalMode = null);
+    HostPhysicalModePreference? PhysicalMode = null,
+    string? Remark = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string DisplayName => string.IsNullOrWhiteSpace(Remark) ? Name : Remark;
+}
 
 public sealed record HostProbeResult(
     bool IsReachable,

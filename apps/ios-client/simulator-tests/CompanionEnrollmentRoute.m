@@ -4,9 +4,11 @@
 #import "PLMobileBridge.m"
 
 static const char *serverReply;
+static const char *expectedProbeHost = "192.0.2.14";
+static uint16_t expectedProbePort = 45686;
 char *pl_mobile_read_pinned_server_info(const char *host, uint16_t port, const char *pin, const uint8_t *cert,
     size_t certLen, const uint8_t *key, size_t keyLen, char **error) {
-    if (strcmp(host, "192.0.2.14") != 0 || port != 45686 || strlen(pin) != 64) abort();
+    if (strcmp(host, expectedProbeHost) != 0 || port != expectedProbePort || strlen(pin) != 64) abort();
     if (serverReply) return strdup(serverReply);
     *error = strdup("simulated pre-enrollment TLS rejection");
     return NULL;
@@ -33,6 +35,10 @@ char *pl_mobile_mac_session_displays(const char *host, uint16_t port, const char
         @[@{@"key": outputKey(read ? 'a' : 'b'), @"name": @"Fixture", @"capture": @YES}] options:0 error:NULL];
     return strdup([[NSString alloc] initWithData:reply encoding:NSUTF8StringEncoding].UTF8String);
 }
+
+char *pl_mobile_windows_session_display(const char *host, uint16_t port, const char *pin,
+    const uint8_t *cert, size_t certLen, const uint8_t *key, size_t keyLen, const char *session, int action,
+    const char *output, uint32_t width, uint32_t height, uint32_t fps, char **error) { abort(); }
 
 void pl_tunnel_free_string(char *output) { free(output); }
 
@@ -69,8 +75,17 @@ int main(void) {
         equal(PLResolveCompanionPort(host, 45686, idValue, pin, nil, nil, &error), 0);
         if (!error) abort();
 
+        expectedProbePort = 48984;
+        equal(PLResolveCompanionPort(host, 48984, idValue, pin, nil, nil, NULL), 48011);
+        expectedProbePort = 47984;
+        equal(PLResolveCompanionPort(host, 47984, idValue, pin, nil, nil, NULL), 48011);
+        expectedProbePort = 45686;
+
         serverReply = "<root status_code=\"200\"><uniqueid>12345678-1234-1234-1234-123456789abc</uniqueid><PiuLinkCompanionPort>45714</PiuLinkCompanionPort></root>";
         equal(PLResolveEnrollmentCompanionPort(host, 45686, idValue, pin, nil, nil, 45713, NULL), 45714);
+        expectedProbeHost = "127.0.0.1";
+        equal(PLResolveCompanionPort(@"127.0.0.1", 45686, idValue, pin, nil, nil, NULL), 45714);
+        expectedProbeHost = "192.0.2.14";
         serverReply = "<root status_code=\"200\"><uniqueid>wrong-host</uniqueid><PiuLinkCompanionPort>45714</PiuLinkCompanionPort></root>";
         equal(PLResolveEnrollmentCompanionPort(host, 45686, idValue, pin, nil, nil, 45713, NULL), 0);
         uint8_t certByte = 3;

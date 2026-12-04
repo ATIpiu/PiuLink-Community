@@ -185,7 +185,7 @@ def main():
     helpers = args.bundle.resolve() / "Contents/Helpers"
     host = helpers / "PiuLinkHost.app/Contents/MacOS"
     client = helpers / "PiuLinkStream.app/Contents/MacOS/PiuLinkStream"
-    if args.headless and (args.display_id is not None or args.port == 47989):
+    if args.headless and (args.display_id is not None or args.port in (47989, 48989)):
         parser.error("Headless loopback uses synthetic video and audio on a nondefault port.")
     shared_mode = not av1 and not args.verify_hdr and not args.verify_yuv444 and args.audio_config == "stereo"
     if args.shared_rust_client and (not args.headless or not shared_mode):
@@ -213,12 +213,11 @@ def main():
     if args.verify_virtual_display_mode and not args.verify_virtual_displays:
         parser.error("Virtual mode verification requires --verify-virtual-displays.")
     address, family = ("::1", socket.AF_INET6) if args.ipv6 else ("127.0.0.1", socket.AF_INET)
-    port = args.port if args.port is not None else available_loopback_port(address, family) if args.headless else 47989
+    port = args.port if args.port is not None else available_loopback_port(address, family) if args.headless else 48989
     if not 1024 <= port <= 65500:
         parser.error("The Host port must be between 1024 and 65500.")
     endpoint = f"[{address}]" if args.ipv6 else address
-    if port != 47989:
-        endpoint = f"{endpoint}:{port}"
+    endpoint = f"{endpoint}:{port}"
     processes = []
     with tempfile.TemporaryDirectory(prefix="piulink-loopback-") as temporary:
         home = Path(temporary)

@@ -2,6 +2,10 @@
 #import "PLAndroidTheme.h"
 #import "PLMobileBridge.h"
 @import AVFoundation;
+@import ImageIO;
+@import PhotosUI;
+@import UniformTypeIdentifiers;
+@import Vision;
 
 static NSString *PLInvitationFromQRCode(NSString *text) {
     NSString *link = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -14,7 +18,36 @@ static NSString *PLInvitationFromQRCode(NSString *text) {
     return MobileParseAccessInvite(link, nil).hostID.length ? link : nil;
 }
 
-@interface PLInviteScanner () <AVCaptureMetadataOutputObjectsDelegate>
+static NSOrderedSet<NSString *> *PLReadGalleryInvitations(NSURL *url) {
+    if (!url.isFileURL) return [NSOrderedSet orderedSet];
+    CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (!source) return [NSOrderedSet orderedSet];
+
+    NSDictionary *options = @{
+        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @2048,
+    };
+    CGImageRef thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+    CFRelease(source);
+    if (!thumbnail) return [NSOrderedSet orderedSet];
+
+    VNDetectBarcodesRequest *request = [VNDetectBarcodesRequest new];
+    request.symbologies = @[VNBarcodeSymbologyQR];
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:thumbnail options:@{}];
+    BOOL scanned = [handler performRequests:@[request] error:NULL];
+    CGImageRelease(thumbnail);
+    NSMutableOrderedSet<NSString *> *invitations = [NSMutableOrderedSet orderedSet];
+    if (scanned) {
+        for (VNBarcodeObservation *code in request.results) {
+            NSString *invitation = PLInvitationFromQRCode(code.payloadStringValue);
+            if (invitation) [invitations addObject:invitation];
+        }
+    }
+    return invitations;
+}
+
+@interface PLInviteScanner () <AVCaptureMetadataOutputObjectsDelegate, PHPickerViewControllerDelegate>
 @end
 
 @implementation PLInviteScanner {
@@ -23,7 +56,10 @@ static NSString *PLInvitationFromQRCode(NSString *text) {
     AVCaptureSession *_session;
     AVCaptureVideoPreviewLayer *_preview;
     UILabel *_message;
+    UIButton *_galleryButton;
     BOOL _requestedCamera;
+    BOOL _cameraConfigured;
+    BOOL _galleryActive;
     BOOL _finished;
 }
 
@@ -51,6 +87,9 @@ static NSString *PLInvitationFromQRCode(NSString *text) {
     UIButton *paste = PLClientButton(PLClientText(@"Paste Invitation", @"粘贴邀请"), @"doc.on.clipboard", NO);
     paste.accessibilityIdentifier = @"piulink.invite.scan.paste";
     [paste addTarget:self action:@selector(paste) forControlEvents:UIControlEventTouchUpInside];
+    _galleryButton = PLClientButton(PLClientText(@"Choose QR Photo", @"从相册识别二维码"), @"photo", NO);
+    _galleryButton.accessibilityIdentifier = @"piulink.invite.scan.gallery";
+    [_galleryButton addTarget:self action:@selector(openGallery) forControlEvents:UIControlEventTouchUpInside];
 
     _message = [UILabel new];
     _message.accessibilityIdentifier = @"piulink.invite.scan.status";
@@ -64,7 +103,7 @@ static NSString *PLInvitationFromQRCode(NSString *text) {
                                 @"将摄像头对准 PiuLink 主机的邀请二维码。");
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-    for (UIView *view in @[close, paste, _message]) {
+    for (UIView *view in @[close, paste, _message, _galleryButton]) {
         view.translatesAutoresizingMaskIntoConstraints = NO;
         [self.view addSubview:view];
     }
@@ -75,7 +114,11 @@ static NSString *PLInvitationFromQRCode(NSString *text) {
         [paste.topAnchor constraintEqualToAnchor:close.topAnchor],
         [_message.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [_message.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-        [_message.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
+        [_message.bottomAnchor constraintEqualToAnchor:_galleryButton.topAnchor constant:-12],
+        [_galleryButton.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [_galleryButton.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:12],
+        [_galleryButton.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-12],
+        [_galleryButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
     ]];
 
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(cameraFailed:)
@@ -106,13 +149,12 @@ static NSString *PLInvitationFromQRCode(NSString *text) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    if (_requestedCamera) return;
-    _requestedCamera = YES;
-
+    if (_galleryActive || _finished) return;
     AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
     if (status == AVAuthorizationStatusAuthorized) {
         [self startCamera];
-    } else if (status == AVAuthorizationStatusNotDetermined) {
+    } else if (status == AVAuthorizationStatusNotDetermined && !_requestedCamera) {
+        _requestedCamera = YES;
         __weak typeof(self) weakSelf = self;
         [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL allowed) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -121,7 +163,7 @@ static NSString *PLInvitationFromQRCode(NSString *text) {
                 else [owner showCameraDenied];
             });
         }];
-    } else {
+    } else if (status != AVAuthorizationStatusNotDetermined) {
         [self showCameraDenied];
     }
 }
@@ -133,14 +175,20 @@ static NSString *PLInvitationFromQRCode(NSString *text) {
 }
 
 - (void)startCamera {
-    if (_finished || !self.viewIfLoaded.window) return;
+    if (_finished || _galleryActive || !self.viewIfLoaded.window) return;
 
     AVCaptureSession *session = _session;
     __weak typeof(self) weakSelf = self;
     dispatch_async(_cameraQueue, ^{
+        PLInviteScanner *owner = weakSelf;
+        if (!owner) return;
+        if (owner->_cameraConfigured) {
+            if (!session.isRunning) [session startRunning];
+            return;
+        }
         AVCaptureDevice *camera = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
                                                                     mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionBack];
-        AVCaptureDeviceInput *input = camera ? [AVCaptureDeviceInput deviceInputWithDevice:camera error:nil] : nil;
+        AVCaptureDeviceInput *input = camera ? [AVCaptureDeviceInput deviceInputWithDevice:camera error:NULL] : nil;
         AVCaptureMetadataOutput *output = [AVCaptureMetadataOutput new];
         [session beginConfiguration];
         BOOL available = input && [session canAddInput:input];
@@ -155,6 +203,10 @@ static NSString *PLInvitationFromQRCode(NSString *text) {
         if (available) {
             [output setMetadataObjectsDelegate:weakSelf queue:dispatch_get_main_queue()];
             output.metadataObjectTypes = @[AVMetadataObjectTypeQRCode];
+            owner->_cameraConfigured = YES;
+        } else {
+            if ([session.outputs containsObject:output]) [session removeOutput:output];
+            if (input && [session.inputs containsObject:input]) [session removeInput:input];
         }
         [session commitConfiguration];
         if (available) [session startRunning];
@@ -171,13 +223,13 @@ static NSString *PLInvitationFromQRCode(NSString *text) {
 }
 
 - (void)showCameraDenied {
-    [self showMessage:PLClientText(@"Camera access is off. Enable it in Settings or paste the invitation.",
-                                  @"摄像头权限未开启。可前往系统设置开启权限，或粘贴邀请。")];
+    [self showMessage:PLClientText(@"Camera access is off. Choose a QR photo or paste the invitation.",
+                                  @"摄像头权限未开启。可以从相册识别二维码，或粘贴邀请。")];
 }
 
 - (void)showCameraUnavailable {
-    [self showMessage:PLClientText(@"Camera unavailable. Paste the invitation to continue.",
-                                  @"摄像头不可用。请粘贴邀请继续。")];
+    [self showMessage:PLClientText(@"Camera unavailable. Choose a QR photo or paste the invitation.",
+                                  @"摄像头不可用。请从相册识别二维码，或粘贴邀请。")];
 }
 
 - (void)showMessage:(NSString *)message {
@@ -188,7 +240,7 @@ static NSString *PLInvitationFromQRCode(NSString *text) {
 
 - (void)captureOutput:(AVCaptureOutput *)output didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)objects
        fromConnection:(AVCaptureConnection *)connection {
-    if (_finished || !self.viewIfLoaded.window) return;
+    if (_finished || _galleryActive || !self.viewIfLoaded.window) return;
 
     for (AVMetadataMachineReadableCodeObject *object in objects) {
         if (![object.type isEqualToString:AVMetadataObjectTypeQRCode]) continue;
@@ -199,6 +251,61 @@ static NSString *PLInvitationFromQRCode(NSString *text) {
         }
         [self showMessage:PLClientText(@"This QR code is not a PiuLink Host invitation.",
                                       @"这个二维码不是 PiuLink 主机邀请。")];
+    }
+}
+
+- (void)openGallery {
+    if (_finished || _galleryActive) return;
+    _galleryActive = YES;
+    _galleryButton.enabled = NO;
+    PHPickerConfiguration *configuration = [PHPickerConfiguration new];
+    configuration.filter = PHPickerFilter.imagesFilter;
+    configuration.selectionLimit = 1;
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:configuration];
+    picker.delegate = self;
+    picker.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    NSItemProvider *item = results.firstObject.itemProvider;
+    [picker dismissViewControllerAnimated:YES completion:^{
+        if (self->_finished) return;
+        if (!item) {
+            [self finishGallery:nil message:nil];
+            return;
+        }
+        [self showMessage:PLClientText(@"Reading the photo…", @"正在识别照片…")];
+        __weak typeof(self) weakSelf = self;
+        [item loadFileRepresentationForTypeIdentifier:UTTypeImage.identifier completionHandler:^(NSURL *url, NSError *error) {
+            // The provider removes the temporary file as soon as this callback returns.
+            NSOrderedSet<NSString *> *invitations = PLReadGalleryInvitations(url);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (invitations.count == 1) {
+                    [weakSelf finishGallery:invitations.firstObject message:nil];
+                } else if (invitations.count > 1) {
+                    [weakSelf finishGallery:nil message:PLClientText(@"Choose a photo with just one PiuLink invitation.",
+                                                                    @"请选择只含一个 PiuLink 邀请的照片。")];
+                } else {
+                    [weakSelf finishGallery:nil message:PLClientText(@"No valid PiuLink invitation was found in that photo.",
+                                                                    @"照片中没有找到有效的 PiuLink 邀请。")];
+                }
+            });
+        }];
+    }];
+}
+
+- (void)finishGallery:(NSString *)invitation message:(NSString *)message {
+    _galleryActive = NO;
+    _galleryButton.enabled = YES;
+    if (_finished) return;
+    if (invitation) {
+        [self finish:invitation paste:NO];
+        return;
+    }
+    if (message) [self showMessage:message];
+    if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] == AVAuthorizationStatusAuthorized) {
+        [self startCamera];
     }
 }
 

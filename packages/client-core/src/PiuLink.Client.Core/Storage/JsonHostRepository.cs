@@ -42,7 +42,11 @@ public sealed class JsonHostRepository
 
         if (hosts is null) throw new InvalidDataException("The saved host list is null.");
         Validate(hosts);
-        return hosts;
+        // Pre-migration profiles omitted the then-default port. Pin those
+        // addresses to the legacy port before passing them to any caller.
+        return hosts.Select(host => host with {
+            Address = HostEndpoint.ParseLegacySavedAddress(host.Address).MoonlightTarget
+        }).ToArray();
     }
 
     private static void Validate(IEnumerable<HostProfile> hosts)
@@ -100,6 +104,9 @@ public sealed class JsonHostRepository
     private async Task WriteAsync(IReadOnlyCollection<HostProfile> hosts, CancellationToken cancellationToken)
     {
         Validate(hosts);
+        var persisted = hosts.Select(host => host with {
+            Address = HostEndpoint.Parse(host.Address).MoonlightTarget
+        }).ToArray();
         var directory = Path.GetDirectoryName(FilePath)
             ?? throw new InvalidOperationException("Host repository path has no parent directory.");
         Directory.CreateDirectory(directory);
@@ -121,7 +128,7 @@ public sealed class JsonHostRepository
             {
                 await JsonSerializer.SerializeAsync(
                     stream,
-                    hosts,
+                    persisted,
                     SerializerOptions,
                     cancellationToken).ConfigureAwait(false);
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);

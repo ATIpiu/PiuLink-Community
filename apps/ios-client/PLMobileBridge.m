@@ -258,7 +258,12 @@ NSString *MobileReadAccessPin(NSString *host, NSError **error) {
 }
 
 const uint16_t PLDefaultCompanionPort = 48011;
-const uint16_t PLDefaultGameStreamHTTPSPort = 47984;
+const uint16_t PLDefaultGameStreamHTTPSPort = 48984;
+static const uint16_t PLLegacyGameStreamHTTPSPort = 47984;
+
+static BOOL PLIsStandardGameStreamHTTPSPort(uint16_t port) {
+    return port == PLDefaultGameStreamHTTPSPort || port == PLLegacyGameStreamHTTPSPort;
+}
 
 static NSString *PLServerInfoField(xmlNodePtr root, const char *name, BOOL *valid) {
     NSString *result = nil;
@@ -333,10 +338,9 @@ uint16_t PLResolveEnrollmentCompanionPort(NSString *host, uint16_t httpsPort, NS
     // Invitation tunnels bind their companion relay to the fixed local port.
     NSString *route = [host.lowercaseString stringByTrimmingCharactersInSet:
         [NSCharacterSet characterSetWithCharactersInString:@"[]"]];
-    if ([route isEqualToString:@"127.0.0.1"] || [route isEqualToString:@"::1"] ||
-        [route isEqualToString:@"localhost"]) return PLDefaultCompanionPort;
-
     uint16_t servicePort = httpsPort ?: PLDefaultGameStreamHTTPSPort;
+    if (PLIsStandardGameStreamHTTPSPort(servicePort) && ([route isEqualToString:@"127.0.0.1"] ||
+        [route isEqualToString:@"::1"] || [route isEqualToString:@"localhost"])) return PLDefaultCompanionPort;
     char *rawError = NULL;
     char *raw = pl_mobile_read_pinned_server_info(host.UTF8String, servicePort, pin.UTF8String,
         certificate.bytes, certificate.length, key.bytes, key.length, &rawError);
@@ -345,7 +349,7 @@ uint16_t PLResolveEnrollmentCompanionPort(NSString *host, uint16_t httpsPort, NS
         // The GameStream TLS listener may reject a first-time client before its device
         // is authorized. A same-host discovery hint is usable only for the companion
         // handshake, which verifies the supplied SPKI before producing a device proof.
-        uint16_t fallback = sameHostHint ?: (servicePort == PLDefaultGameStreamHTTPSPort ? PLDefaultCompanionPort : 0);
+        uint16_t fallback = sameHostHint ?: (PLIsStandardGameStreamHTTPSPort(servicePort) ? PLDefaultCompanionPort : 0);
         PLFinishCall(rawError, fallback != 0, error);
         if (sameHostHint) {
             Log(LOG_I, @"First-use Host enrollment will verify the certificate on companion port %u", (unsigned)fallback);

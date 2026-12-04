@@ -14,6 +14,8 @@ internal static class Program
         {
             if (args.FirstOrDefault() == "--probe-host")
                 return MacClientProbe.RunAsync(args, Console.Out).GetAwaiter().GetResult();
+            if (args.FirstOrDefault() is "--check" or "--probe" or "--ports" or "--set-port")
+                return MacConnectionCli.RunAsync(args, Console.Out, Console.Error).GetAwaiter().GetResult();
             MacDesktopStartup.WaitForDisplay();
         }
         var builder = AppBuilder.Configure<App>().UsePlatformDetect().LogToTrace();

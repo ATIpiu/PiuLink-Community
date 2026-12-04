@@ -490,6 +490,14 @@ mod tests {
         let host = c"192.168.1.8".as_ptr();
         unsafe {
             assert!(pl_client_engine_direct_lan_route(host, 47989, 47984));
+            assert!(pl_client_engine_direct_lan_route(host, 48989, 48984));
+            assert!(!pl_client_engine_direct_lan_route(host, 48989, 47984));
+            assert!(pl_client_engine_verified_lan_route(
+                host, 48989, 48984, c"rtspenc://192.168.1.8:49010/".as_ptr()
+            ));
+            assert!(!pl_client_engine_verified_lan_route(
+                host, 48989, 48984, c"rtspenc://192.168.1.8:48010/".as_ptr()
+            ));
             assert!(pl_client_engine_direct_lan_route(host, 45691, 45686));
             assert!(pl_client_engine_verified_lan_route(
                 host, 45691, 45686, c"rtspenc://192.168.1.8:45712/".as_ptr()

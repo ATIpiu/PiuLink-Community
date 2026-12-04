@@ -79,7 +79,6 @@ internal sealed class MacHostRuntime : IDisposable
     private const string DiagnosticsReplyPrefix = "Diagnostics reply ";
     private const string AccessApprovalPrefix = "Device access approval ";
     private const string AccessApprovalEndedPrefix = "Device access approval ended ";
-    private const int Port = 47989;
     private const long LogLimit = 1024 * 1024;
     private readonly object state = new();
     private readonly SemaphoreSlim lifecycle = new(1, 1);
@@ -101,6 +100,8 @@ internal sealed class MacHostRuntime : IDisposable
     private sealed record FileProgress(long Sent, long Total);
     private sealed record FileSendRequest(Guid Id, IProgress<(long Sent, long Total)>? Progress,
         TaskCompletionSource<FileSendReply> Completion);
+    private readonly string profile;
+    private int httpPort;
     private Process? engine;
     private Guid? hostIdentity;
     private bool identityAnnounced;
@@ -121,6 +122,29 @@ internal sealed class MacHostRuntime : IDisposable
     private FileSendRequest? fileSend;
     private MacHostAccessApproval? accessApproval;
     private long accessApprovalSince;
+
+    internal MacHostRuntime() : this(Path.Combine(DesktopPlatform.Config, "Host")) { }
+
+    internal MacHostRuntime(string profile)
+    {
+        this.profile = profile;
+        httpPort = MacHostPortConfig.Read(profile);
+    }
+
+    internal int HttpPort { get { lock (state) return httpPort; } }
+
+    internal async Task SaveHttpPortAsync(int? port, CancellationToken cancellationToken)
+    {
+        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (IsRunning) throw new InvalidOperationException("停止主机后才能更改串流端口。");
+            MacHostPortConfig.Write(profile, port);
+            lock (state) httpPort = port ?? MacHostPortConfig.DefaultHttpPort;
+        }
+        finally { lifecycle.Release(); }
+    }
 
     private static string EngineDirectory => Path.Combine(DesktopPlatform.MacHelpers, "PiuLinkHost.app", "Contents", "MacOS");
     private static string EnginePath => Path.Combine(EngineDirectory, "PiuLinkHost");
@@ -162,17 +186,19 @@ internal sealed class MacHostRuntime : IDisposable
         Process? process;
         Guid? trustedIdentity;
         bool running;
+        int port;
         lock (state)
         {
             process = engine;
             running = ready && !stopping && process is not null;
             trustedIdentity = running ? hostIdentity : null;
+            port = httpPort;
         }
         bool available = IsAvailable;
         var displayCheck = CheckDisplayDiagnosticsAsync(cancellationToken);
-        var networkCheck = MacHostLocalProbe.CheckAsync(Port, trustedIdentity, cancellationToken);
+        var networkCheck = MacHostLocalProbe.CheckAsync(port, trustedIdentity, cancellationToken);
         var adminCheck = running && trustedIdentity is { } id && process is not null
-            ? CheckDiagnosticsAdminAsync(process, id, cancellationToken)
+            ? CheckDiagnosticsAdminAsync(process, id, port, cancellationToken)
             : Task.FromResult<DiagnosticsReply?>(null);
         await Task.WhenAll(displayCheck, networkCheck, adminCheck).ConfigureAwait(false);
         var connection = await networkCheck.ConfigureAwait(false);
@@ -183,7 +209,7 @@ internal sealed class MacHostRuntime : IDisposable
         lock (state)
         {
             bool stillRunning = ready && !stopping && engine is not null;
-            if (!ReferenceEquals(engine, process) || stillRunning != running ||
+            if (!ReferenceEquals(engine, process) || stillRunning != running || httpPort != port ||
                 (stillRunning && hostIdentity != trustedIdentity))
                 return new(MacHostLocalConnection.HostChanged, IsAvailable, stillRunning);
             return new(connection, available, running,
@@ -226,7 +252,7 @@ internal sealed class MacHostRuntime : IDisposable
         }
     }
 
-    private async Task<DiagnosticsReply?> CheckDiagnosticsAdminAsync(Process process, Guid expectedIdentity,
+    private async Task<DiagnosticsReply?> CheckDiagnosticsAdminAsync(Process process, Guid expectedIdentity, int port,
         CancellationToken cancellationToken)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -235,10 +261,10 @@ internal sealed class MacHostRuntime : IDisposable
         {
             var status = await RequestAdminAsync<DiagnosticsReply>(DiagnosticsReplyPrefix, request => $"diagnostics {request:D}",
                 TimeSpan.FromSeconds(3), deadline.Token, process).ConfigureAwait(false);
-            return status is { Ok: true, Listeners: { Http: Port, Https: Port - 5 }, Features: not null } &&
-                status.HostId == expectedIdentity &&
-                status.Listeners.Companion is null or 48011 &&
-                status.Listeners.FileTransfer is null or 48012
+            return status is { Ok: true, Listeners: { } ports, Features: not null } &&
+                status.HostId == expectedIdentity && ports.Http == port && ports.Https == MacHostPortConfig.Https(port) &&
+                ports.Companion is null or MacHostPortConfig.CompanionPort &&
+                ports.FileTransfer is null or MacHostPortConfig.FileTransferPort
                 ? status : null;
         }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested &&
@@ -312,7 +338,8 @@ internal sealed class MacHostRuntime : IDisposable
             await StopProcessAsync().ConfigureAwait(false);
             if (!IsAvailable) throw new InvalidOperationException("此安装包缺少内置的 Rust 主机或采集引擎。");
             if (shareClipboard && !CanShareClipboard) throw new InvalidOperationException("此安装包缺少文字剪贴板组件。");
-            string profile = Path.Combine(DesktopPlatform.Config, "Host");
+            int port = MacHostPortConfig.Read(profile);
+            lock (state) httpPort = port;
             Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
             File.WriteAllText(LogPath, string.Empty);
             var start = new ProcessStartInfo(EnginePath)
@@ -325,7 +352,8 @@ internal sealed class MacHostRuntime : IDisposable
                 ArgumentList =
                 {
                     "--profile", profile, "--capture", CapturePath, "--bind", "::",
-                    "--port", Port.ToString(System.Globalization.CultureInfo.InvariantCulture), "--name", Dns.GetHostName(),
+                    "--port", port.ToString(System.Globalization.CultureInfo.InvariantCulture), "--managed-ports",
+                    "--name", Dns.GetHostName(),
                     "--file-inbox", FileInbox, "--session-guardian-default", "true"
                 }
             };
@@ -370,7 +398,7 @@ internal sealed class MacHostRuntime : IDisposable
                     pairedAddress = null;
                     accessApproval = null;
                     pinResult?.TrySetResult(false);
-                    lastError = DescribeExit(process.ExitCode);
+                    lastError = DescribeExit(process.ExitCode, port);
                     started.TrySetException(new InvalidOperationException(lastError));
                     adminReply?.TrySetException(new InvalidOperationException(lastError));
                     fileSend?.Completion.TrySetException(new IOException(lastError));
@@ -405,14 +433,14 @@ internal sealed class MacHostRuntime : IDisposable
         finally { lifecycle.Release(); }
     }
 
-    internal static string DescribeExit(int exitCode)
+    internal static string DescribeExit(int exitCode, int basePort = MacHostPortConfig.DefaultHttpPort)
     {
         // These startup statuses come from the Rust Host's RequiredListener.
         int? occupiedPort = exitCode switch
         {
-            80 => Port,
-            81 => Port - 5,
-            82 => Port + 22,
+            80 => basePort,
+            81 => MacHostPortConfig.Https(basePort),
+            82 => MacHostPortConfig.CompanionPort,
             _ => null,
         };
         return occupiedPort is { } port

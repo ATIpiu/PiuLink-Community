@@ -39,9 +39,8 @@ public sealed class GameStreamSessionControl : IDisposable
 
     public async Task<IReadOnlyList<string>> ListAppsAsync(CancellationToken token)
     {
-        int port = _httpsPort ?? (Endpoint.Port == HostEndpoint.DefaultSunshineHttpPort
-            ? HostEndpoint.DefaultSunshineHttpPort - 5
-            : throw new IOException("Host 未公布有效的 HTTPS 应用列表端口。"));
+        int port = _httpsPort ?? HostEndpoint.StandardHttpsPort(Endpoint.Port)
+            ?? throw new IOException("Host 未公布有效的 HTTPS 应用列表端口。");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(8));
         using var response = await SendRequestAsync(port, "applist", deadline.Token).ConfigureAwait(false);
@@ -61,9 +60,8 @@ public sealed class GameStreamSessionControl : IDisposable
 
     internal async Task<XElement> ReadServerInfoAsync(CancellationToken token)
     {
-        int port = _httpsPort ?? (Endpoint.Port == HostEndpoint.DefaultSunshineHttpPort
-            ? HostEndpoint.DefaultSunshineHttpPort - 5
-            : throw new IOException("Host 未公布有效的 HTTPS 控制端口。"));
+        int port = _httpsPort ?? HostEndpoint.StandardHttpsPort(Endpoint.Port)
+            ?? throw new IOException("Host 未公布有效的 HTTPS 控制端口。");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
         using var response = await SendRequestAsync(port, "serverinfo", deadline.Token).ConfigureAwait(false);

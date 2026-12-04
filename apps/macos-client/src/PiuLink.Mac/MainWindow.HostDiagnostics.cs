@@ -90,8 +90,9 @@ public sealed partial class MainWindow
             };
             string[] details =
             [
+                $"设备 · {PiuLink.Diagnostics.DiagnosticUpload.CollectDeviceSummary()}",
                 $"Rust 主机 · {engine}",
-                $"串流入口 TCP 47989 · {connection}",
+                $"串流入口 TCP {host.HttpPort} · {connection}",
                 $"活动屏幕 · {displays}",
                 $"屏幕采集 · {Describe(result.ScreenCaptureAllowed, "屏幕录制已授权", "需要屏幕录制授权")}",
                 $"主机管理 · {Describe(result.AdminReady, "已响应", "未响应")}",

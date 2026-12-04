@@ -66,6 +66,7 @@ public sealed partial class MainWindow
             Classes = { "host-disclosure" },
         };
         var copyAddress = new Button { Content = "复制连接地址", Classes = { "host-compact", "client-secondary" } };
+        var (portsCard, syncPorts) = CreateHostPortCard(host, RefreshAddresses);
         var launch = new Button { Content = "启动主机", Classes = { "connect", "host-compact" } };
         var stop = new Button { Content = "停止主机", Classes = { "host-compact" } };
         var configureAccess = new Button { Content = "连接密码与授权", Classes = { "host-compact", "client-secondary" } };
@@ -198,6 +199,7 @@ public sealed partial class MainWindow
             pinCard.IsVisible = !optedInToAccess;
             bool running = host.IsRunning;
             syncDiagnostics(running, changing);
+            syncPorts(running || changing || preparingLoginStart);
             microphone.Sync(running, changing || preparingLoginStart);
             virtualDisplays.Sync(running && !changing, activeSession?.DisplayId);
             syncFiles(running && !changing);
@@ -333,9 +335,11 @@ public sealed partial class MainWindow
         void RefreshAddresses()
         {
             var (preferred, additional) = MacHostRuntime.GetConnectionAddresses();
-            address.Text = preferred.Length == 0 ? "暂未获取到局域网地址。" : string.Join("\n", preferred);
+            int port = host.HttpPort;
+            address.Text = preferred.Length == 0 ? "暂未获取到局域网地址。"
+                : string.Join("\n", preferred.Select(ip => MacHostPortConfig.FormatEndpoint(ip, port)));
             copyAddress.IsEnabled = preferred.Length != 0;
-            otherAddresses.Text = string.Join("\n", additional);
+            otherAddresses.Text = string.Join("\n", additional.Select(ip => MacHostPortConfig.FormatEndpoint(ip, port)));
             otherConnections.IsVisible = additional.Length > 0;
         }
 
@@ -958,7 +962,7 @@ public sealed partial class MainWindow
         };
         var network = new Control[]
         {
-            CreateHostWakeCard(), filesCard,
+            portsCard, CreateHostWakeCard(), filesCard,
         };
         var settings = new Control[]
         {

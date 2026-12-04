@@ -247,7 +247,7 @@ public sealed partial class MainWindow
             var selectedHost = hosts.SelectedIndex >= 0 && hosts.SelectedIndex < saved.Count ? saved[hosts.SelectedIndex] : null;
             bool hasHost = selectedHost is not null;
             bool hasApp = apps.SelectedIndex >= 0;
-            targetName.Text = selectedHost?.Name ?? "添加一台电脑";
+            targetName.Text = selectedHost?.DisplayName ?? "添加一台电脑";
             targetAddress.Text = selectedHost?.Address;
             targetAddress.IsVisible = primaryActions.IsVisible = hasHost;
             appStage.IsVisible = transferTray.IsVisible = hasHost;
@@ -393,6 +393,45 @@ public sealed partial class MainWindow
         });
     }
 
+    private async Task EditMacDeviceRemarkAsync()
+    {
+        var host = SelectedHost();
+        var dialog = new Window
+        {
+            Title = "编辑设备备注", Width = 430, SizeToContent = SizeToContent.Height,
+            CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+        };
+        var text = new TextBox { Text = host.Remark, MaxLength = 64, Watermark = host.Name };
+        AutomationProperties.SetName(text, "设备备注");
+        var save = ClientButton("保存备注", () => dialog.Close(true), primary: true);
+        save.IsDefault = true;
+        var cancel = ClientButton("取消", () => dialog.Close(false));
+        cancel.IsCancel = true;
+        dialog.Content = new Border
+        {
+            Classes = { "dialog" },
+            Child = new StackPanel { Spacing = 14, Children =
+            {
+                new TextBlock { Text = host.Address, Classes = { "dialog-title" } },
+                Label("备注（留空恢复原名称）", text), Flow(cancel, save),
+            } },
+        };
+        dialog.Opened += (_, _) => text.Focus();
+        if (!await dialog.ShowDialog<bool>(this) || closed) return;
+        string? remark = text.Text?.Trim();
+        if (string.IsNullOrEmpty(remark)) remark = null;
+        if (remark == host.Remark) return;
+        var next = saved.Select(item => item.Id == host.Id ? item with { Remark = remark } : item).ToList();
+        await repository.SaveAsync(next, lifetime.Token);
+        saved = next;
+        var currentApps = apps.Items.OfType<string>().ToArray();
+        var selectedApp = apps.SelectedItem;
+        RenderHosts(host.Id);
+        apps.ItemsSource = currentApps;
+        apps.SelectedItem = selectedApp;
+        status.Text = remark is null ? "已恢复设备原名称。" : "已保存设备备注。";
+    }
+
     private void ShowMacClientHistory()
     {
         var dialog = new Window
@@ -415,7 +454,7 @@ public sealed partial class MainWindow
                     Spacing = 4,
                     Children =
                     {
-                        new TextBlock { Text = host.Name, TextWrapping = TextWrapping.Wrap },
+                        new TextBlock { Text = host.DisplayName, TextWrapping = TextWrapping.Wrap },
                         new TextBlock { Text = $"{host.LastConnectedAt!.Value.LocalDateTime:g}", Classes = { "hint" } }
                     }
                 }

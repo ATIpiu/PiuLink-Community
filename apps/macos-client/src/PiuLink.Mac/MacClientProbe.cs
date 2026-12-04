@@ -27,7 +27,16 @@ internal static class MacClientProbe
 
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(22));
         GameStreamHostProbeResult result;
-        try { result = await GameStreamHostProbe.ReadAsync(endpoint, deadline.Token).ConfigureAwait(false); }
+        try
+        {
+            result = await GameStreamHostProbe.ReadAsync(endpoint, deadline.Token).ConfigureAwait(false);
+            if (!MacConnectionCli.HasExplicitPort(address) && endpoint.Port == MacHostPortConfig.DefaultHttpPort &&
+                result.Error is "unreachable" or "invalid_host")
+            {
+                endpoint = endpoint with { Port = MacHostPortConfig.LegacyHttpPort };
+                result = await GameStreamHostProbe.ReadAsync(endpoint, deadline.Token).ConfigureAwait(false);
+            }
+        }
         catch (OperationCanceledException) { result = Result("timeout", endpoint); }
         catch (Exception) { result = Result("probe_failed", endpoint); }
         await output.WriteLineAsync(JsonSerializer.Serialize(result, Json)).ConfigureAwait(false);

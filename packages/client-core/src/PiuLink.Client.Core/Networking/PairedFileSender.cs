@@ -65,8 +65,6 @@ public sealed class PairedFileSender : IDisposable
 
     public static async Task<PairedFileSender> ConnectAsync(HostEndpoint endpoint, string deviceName, CancellationToken token)
     {
-        if (endpoint.Port != HostEndpoint.DefaultSunshineHttpPort)
-            throw new IOException("请使用已配对主机的局域网地址发送文件。");
         var hostId = await QtCompanionIdentity.ReadHostIdAsync(endpoint, token).ConfigureAwait(false);
         return await ConnectCoreAsync(endpoint, deviceName, FileTransferSender.TransferPort, hostId, null, default, token)
             .ConfigureAwait(false);

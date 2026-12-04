@@ -8,6 +8,28 @@ public enum InviteConnectionStage { ExistingTunnel, PublishedAddresses, HostIden
 public sealed record HostEndpoint(string Host, int Port)
 {
     public const int DefaultSunshineHttpPort = 48989;
+    public const int LegacySunshineHttpPort = 47989;
+
+    internal static IEnumerable<HostEndpoint> StandardEndpoints(string host)
+    {
+        yield return new(host, DefaultSunshineHttpPort);
+        yield return new(host, LegacySunshineHttpPort);
+    }
+
+    internal static HostEndpoint ParseLegacySavedAddress(string address) =>
+        Parse(address, LegacySunshineHttpPort);
+
+    private static bool HasExplicitPort(string value)
+    {
+        value = value.Trim();
+        return value.StartsWith('[')
+            ? !value.EndsWith(']')
+            : value.Count(character => character == ':') == 1;
+    }
+
+    internal static int? StandardHttpsPort(int httpPort) =>
+        httpPort is > 5 and <= ushort.MaxValue ? httpPort - 5 : null;
+
     public static Task DisconnectInviteAsync(string? link) =>
         link != null && PiuLink.Rendezvous.HostInvite.Parse(link) is { } invite
             ? DirectInviteClient.DisconnectAsync(invite) : Task.CompletedTask;
@@ -16,7 +38,16 @@ public sealed record HostEndpoint(string Host, int Port)
         IProgress<InviteConnectionStage>? progress = null)
     {
         var invite = PiuLink.Rendezvous.HostInvite.Parse(input);
-        if (invite == null) return Parse(input);
+        if (invite == null)
+        {
+            var endpoint = Parse(input);
+            if (HasExplicitPort(input)) return endpoint;
+            var available = await new LanHostDiscoveryService().ProbeEndpointsAsync(StandardEndpoints(endpoint.Host), token)
+                .ConfigureAwait(false);
+            var legacy = endpoint with { Port = LegacySunshineHttpPort };
+            return available.Any(host => host.Address == legacy.MoonlightTarget) &&
+                !available.Any(host => host.Address == endpoint.MoonlightTarget) ? legacy : endpoint;
+        }
         progress?.Report(InviteConnectionStage.ExistingTunnel);
         var active = await DirectInviteClient.ActiveAddressAsync(invite, token).ConfigureAwait(false);
         if (active != null) return Parse(active);
@@ -29,8 +60,8 @@ public sealed record HostEndpoint(string Host, int Port)
 
     public string MoonlightTarget =>
         IPAddress.TryParse(Host, out var address) && address.AddressFamily == AddressFamily.InterNetworkV6
-            ? Port == DefaultSunshineHttpPort ? $"[{Host}]" : $"[{Host}]:{Port}"
-            : Port == DefaultSunshineHttpPort ? Host : $"{Host}:{Port}";
+            ? $"[{Host}]:{Port}"
+            : $"{Host}:{Port}";
 
     public bool IsTailscaleAddress
     {
@@ -61,7 +92,9 @@ public sealed record HostEndpoint(string Host, int Port)
         }
     }
 
-    public static HostEndpoint Parse(string input)
+    public static HostEndpoint Parse(string input) => Parse(input, DefaultSunshineHttpPort);
+
+    private static HostEndpoint Parse(string input, int defaultPort)
     {
         if (string.IsNullOrWhiteSpace(input))
         {
@@ -75,7 +108,7 @@ public sealed record HostEndpoint(string Host, int Port)
         }
 
         string host;
-        var port = DefaultSunshineHttpPort;
+        var port = defaultPort;
 
         if (value.StartsWith("[", StringComparison.Ordinal))
         {

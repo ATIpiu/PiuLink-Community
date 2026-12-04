@@ -54,7 +54,7 @@ internal static class DirectInviteClient
         await Gate.WaitAsync(token).ConfigureAwait(false);
         try {
             return Sessions.TryGetValue(invite.HostId, out var session) &&
-                session.Invite == invite && !session.Process.HasExited ? session.Address.ToString() : null;
+                session.Invite == invite && !session.Process.HasExited ? new IPEndPoint(session.Address, HostEndpoint.DefaultSunshineHttpPort).ToString() : null;
         }
         finally { Gate.Release(); }
     }
@@ -98,7 +98,7 @@ internal static class DirectInviteClient
         try
         {
             if (Sessions.TryGetValue(invite.HostId, out var active) && !active.Process.HasExited) {
-                if (active.Invite == invite) return active.Address.ToString();
+                if (active.Invite == invite) return new IPEndPoint(active.Address, HostEndpoint.DefaultSunshineHttpPort).ToString();
                 throw new IOException("此 Host 的另一条邀请仍在使用，请先断开该 P2P 会话。");
             }
             if (OperatingSystem.IsMacOS() && Sessions.Values.Any(s => !s.Process.HasExited))
@@ -146,7 +146,7 @@ internal static class DirectInviteClient
                 var session = await StartAsync(config,address,invite,der,publicDirect == "enabled",token,progress).ConfigureAwait(false);
                 Sessions[invite.HostId] = session;
                 _ = WatchAsync(invite.HostId,session);
-                return address.ToString();
+                return new IPEndPoint(address, HostEndpoint.DefaultSunshineHttpPort).ToString();
             }
             finally { CryptographicOperations.ZeroMemory(secret); }
         }
@@ -194,7 +194,7 @@ internal static class DirectInviteClient
             try
             {
                 progress?.Report(InviteConnectionStage.VerifyTunnel);
-                if (await HostInvite.ReadHostIdAsync(address, startup.Token).ConfigureAwait(false) != invite.HostId)
+                if (await HostInvite.ReadHostIdAsync(address, HostEndpoint.DefaultSunshineHttpPort, startup.Token).ConfigureAwait(false) != invite.HostId)
                     throw new InvalidDataException("The connected Host differs from this invitation.");
             }
             catch (Exception failure) when (!token.IsCancellationRequested &&

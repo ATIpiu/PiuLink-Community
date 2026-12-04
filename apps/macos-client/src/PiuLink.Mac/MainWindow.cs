@@ -56,6 +56,7 @@ public sealed partial class MainWindow : Window
     private readonly Button refreshApps;
     private readonly Button pair;
     private readonly Button remove;
+    private readonly Button? editRemark;
     private readonly Button disconnectInvite;
     private readonly Button saveSettings;
     private readonly Button refreshDisplays;
@@ -107,8 +108,13 @@ public sealed partial class MainWindow : Window
             await HostEndpoint.DisconnectInviteAsync(SelectedHost().InviteLink);
             status.Text = "P2P 连接已关闭。";
         });
-        deviceControls.Children.Add(Card("设备管理", Label("已保存的电脑", managedHosts),
-            Flow(Action("发现设备", DiscoverHosts), disconnectInvite, remove)));
+        var deviceActions = Flow(Action("发现设备", DiscoverHosts), disconnectInvite, remove);
+        if (mac)
+        {
+            editRemark = Action("编辑备注", EditMacDeviceRemarkAsync);
+            deviceActions.Children.Insert(1, editRemark);
+        }
+        deviceControls.Children.Add(Card("设备管理", Label("已保存的电脑", managedHosts), deviceActions));
         if (OperatingSystem.IsMacOS()) deviceControls.Children.Add(CreateClientWakeCard());
         devices.Children.Add(deviceControls);
 
@@ -425,6 +431,7 @@ public sealed partial class MainWindow : Window
         saveSettings.IsEnabled = selected && loaded && !busy;
         disconnectInvite.IsEnabled = selected && SelectedHost().InviteLink != null;
         connect.IsEnabled = selected && apps.SelectedItem is string;
+        if (editRemark != null) editRemark.IsEnabled = selected && loaded && !busy;
         if (sendToHost != null) sendToHost.IsEnabled = selected && loaded && !busy;
         if (sendFolderToHost != null) sendFolderToHost.IsEnabled = selected && loaded && !busy;
         SyncWakeControls();
@@ -491,7 +498,7 @@ public sealed partial class MainWindow : Window
         UpdateControls();
     }
 
-    private static string HostChoiceLabel(HostProfile host) => $"{host.Name} · {host.Address}";
+    private static string HostChoiceLabel(HostProfile host) => $"{host.DisplayName} · {host.Address}";
 
     private async Task DiscoverHosts()
     {

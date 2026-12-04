@@ -22,8 +22,7 @@ public sealed class LanHostDiscoveryService
             .Where(u => u.Address.AddressFamily == AddressFamily.InterNetwork && u.PrefixLength is >= 24 and <= 30 && IsLan(u.Address))
             .SelectMany(u => Candidates(u.Address, u.PrefixLength))
             .Where(address => !local.Contains(address)).Distinct().ToArray();
-        return await ProbeEndpointsAsync(addresses.Select(address => new HostEndpoint(address,
-            HostEndpoint.DefaultSunshineHttpPort)), cancellationToken).ConfigureAwait(false);
+        return await ProbeEndpointsAsync(addresses.SelectMany(HostEndpoint.StandardEndpoints), cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<DiscoveredHost>> ProbeEndpointsAsync(IEnumerable<HostEndpoint> endpoints,
@@ -35,8 +34,7 @@ public sealed class LanHostDiscoveryService
 
     internal static Task<IReadOnlyList<DiscoveredHost>> ProbeAddressesAsync(HttpClient client,
         IEnumerable<string> addresses, CancellationToken cancellationToken) =>
-        ProbeEndpointsAsync(client, addresses.Select(address => new HostEndpoint(address,
-            HostEndpoint.DefaultSunshineHttpPort)), cancellationToken);
+        ProbeEndpointsAsync(client, addresses.SelectMany(HostEndpoint.StandardEndpoints), cancellationToken);
 
     internal static async Task<IReadOnlyList<DiscoveredHost>> ProbeEndpointsAsync(HttpClient client,
         IEnumerable<HostEndpoint> endpoints, CancellationToken cancellationToken)
@@ -45,10 +43,16 @@ public sealed class LanHostDiscoveryService
         var results = await Task.WhenAll(endpoints.Distinct().Select(async endpoint =>
         {
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try { return await ProbeAsync(client, endpoint, cancellationToken).ConfigureAwait(false); }
+            try { return (Endpoint: endpoint, Host: await ProbeAsync(client, endpoint, cancellationToken).ConfigureAwait(false)); }
             finally { gate.Release(); }
         })).ConfigureAwait(false);
-        return results.Where(r => r is not null).Cast<DiscoveredHost>().OrderBy(r => r.Name).ToArray();
+        return results.Where(result => result.Host is not null)
+            .OrderByDescending(result => result.Endpoint.Port == HostEndpoint.DefaultSunshineHttpPort)
+            .DistinctBy(result => (result.Endpoint.Host, result.Host!.HostId,
+                result.Host.HostId.HasValue &&
+                    result.Endpoint.Port is HostEndpoint.DefaultSunshineHttpPort or HostEndpoint.LegacySunshineHttpPort
+                    ? HostEndpoint.DefaultSunshineHttpPort : result.Endpoint.Port))
+            .Select(result => result.Host!).OrderBy(host => host.Name).ToArray();
     }
 
     private static bool IsLan(IPAddress address)

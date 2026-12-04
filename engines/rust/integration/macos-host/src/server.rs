@@ -51,7 +51,7 @@ mod transfer_peers;
 use transfer_peers::{PairRequest, TransferPeers};
 
 const HELP: &str =
-    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--name NAME] [--display-id ID] [--clipboard true|false] [--session-guardian-default true|false] [--file-inbox DIR] [--microphone-device UID] [--microphone-default-input true|false] [--virtual-displays true|false] [--headless-capture]";
+    "Usage: PiuLinkHost --profile DIR --capture HELPER [--bind IP] [--port PORT] [--managed-ports] [--name NAME] [--display-id ID] [--clipboard true|false] [--session-guardian-default true|false] [--file-inbox DIR] [--microphone-device UID] [--microphone-default-input true|false] [--virtual-displays true|false] [--headless-capture]";
 const GUARDIAN_POLL: Duration = Duration::from_millis(250);
 const DESKTOP_ART: &[u8] = include_bytes!("../../../host/assets/desktop.png");
 const MAX_CLIENTS: usize = 48;
@@ -60,8 +60,11 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(25);
 const REQUEST_LIMIT: usize = 24 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const COMPANION_OFFSET: u16 = 22;
-const DEFAULT_GAMESTREAM_PORT: u16 = 47989;
-const TRANSFER_OFFSET: u16 = transfer::PORT - DEFAULT_GAMESTREAM_PORT;
+const DEFAULT_GAMESTREAM_PORT: u16 = 48989;
+const LEGACY_GAMESTREAM_PORT: u16 = 47989;
+const COMPANION_PORT: u16 = 48011;
+const TRANSFER_OFFSET: u16 = 23;
+const RTSP_OFFSET: u16 = 21;
 const MAX_FILE_SENDS: usize = 4;
 const MAX_FILE_TUNNELS: usize = 4;
 const PRIVATE_COMPANION_PORT: u16 = 48013;
@@ -118,6 +121,8 @@ struct Options {
     capture: PathBuf,
     bind: HostAddress,
     port: u16,
+    companion_port: u16,
+    file_port: Option<u16>,
     name: String,
     display: Option<u32>,
     clipboard: bool,
@@ -135,7 +140,8 @@ impl Options {
         let mut profile = None;
         let mut capture = None;
         let mut bind = None;
-        let mut port = DEFAULT_GAMESTREAM_PORT;
+        let mut explicit_port = None;
+        let mut managed_ports = false;
         let mut name = String::from("PiuLink Mac");
         let mut display = None;
         let mut clipboard = false;
@@ -146,9 +152,16 @@ impl Options {
         let mut virtual_displays = false;
         let mut headless_capture = false;
         while let Some(flag) = args.next() {
-            if flag == "--headless-capture" {
-                headless_capture = true;
-                continue;
+            match flag.as_str() {
+                "--headless-capture" => {
+                    headless_capture = true;
+                    continue;
+                }
+                "--managed-ports" => {
+                    managed_ports = true;
+                    continue;
+                }
+                _ => {}
             }
             let value = args
                 .next()
@@ -157,7 +170,7 @@ impl Options {
                 "--profile" => profile = Some(PathBuf::from(value)),
                 "--capture" => capture = Some(PathBuf::from(value)),
                 "--bind" => bind = Some(value.parse().context("Invalid Host bind address")?),
-                "--port" => port = value.parse()?,
+                "--port" => explicit_port = Some(value.parse()?),
                 "--name" => name = value,
                 "--microphone-device" => microphone_device = Some(value),
                 "--microphone-default-input" => microphone_default_input = value.parse()?,
@@ -186,15 +199,28 @@ impl Options {
                 _ => bail!("unknown option {flag}\n{HELP}"),
             }
         }
-        let port_offset = if file_inbox.is_some() {
-            TRANSFER_OFFSET
+        let profile = profile.context(HELP)?;
+        // Explicit standalone ports retain the offsets used by development and loopback clients.
+        managed_ports |= explicit_port.is_none();
+        let port = explicit_port.unwrap_or_else(|| configured_port(&profile));
+        let (companion_port, file_port) = if managed_ports {
+            ensure!(
+                valid_managed_port(port),
+                "invalid or overlapping managed base port"
+            );
+            (COMPANION_PORT, file_inbox.as_ref().map(|_| transfer::PORT))
         } else {
-            COMPANION_OFFSET
+            let offset = if file_inbox.is_some() {
+                TRANSFER_OFFSET
+            } else {
+                COMPANION_OFFSET
+            };
+            ensure!((6..=u16::MAX - offset).contains(&port), "invalid base port");
+            (
+                port + COMPANION_OFFSET,
+                file_inbox.as_ref().map(|_| port + TRANSFER_OFFSET),
+            )
         };
-        ensure!(
-            (6..=u16::MAX - port_offset).contains(&port),
-            "invalid base port"
-        );
         ensure!(
             !name.is_empty() && name.len() <= 63 && !name.chars().any(char::is_control),
             "invalid host name"
@@ -204,7 +230,6 @@ impl Options {
             .canonicalize()
             .context("capture helper not found")?;
         ensure!(capture.is_file(), "capture helper is not a regular file");
-        let profile = profile.context(HELP)?;
         ensure!(
             !microphone_default_input || microphone_device.as_deref() == Some(microphone::SUPPORTED_UID),
             "Default input routing requires the supported selected virtual microphone"
@@ -215,7 +240,8 @@ impl Options {
                     address == network::loopback_v4()
                         || address.with_port(0)
                             == SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))
-                }) && port != DEFAULT_GAMESTREAM_PORT,
+                }) && !managed_ports
+                    && ![DEFAULT_GAMESTREAM_PORT, LEGACY_GAMESTREAM_PORT].contains(&port),
                 "Headless capture requires --bind 127.0.0.1 or ::1 and a nondefault Host port"
             );
             ensure!(
@@ -232,6 +258,8 @@ impl Options {
             capture,
             bind: bind.unwrap_or_else(network::loopback_v4),
             port,
+            companion_port,
+            file_port,
             name,
             display,
             clipboard,
@@ -243,6 +271,36 @@ impl Options {
             headless_capture,
         })
     }
+}
+
+fn valid_managed_port(port: u16) -> bool {
+    (1024..=u16::MAX - RTSP_OFFSET).contains(&port)
+        && [port, port - 5, port + RTSP_OFFSET]
+            .into_iter()
+            .all(|listener| !(COMPANION_PORT..=PRIVATE_COMPANION_PORT).contains(&listener))
+}
+
+fn configured_port(profile: &Path) -> u16 {
+    fs::read_to_string(profile.join("sunshine.conf"))
+        .ok()
+        .and_then(|config| parse_configured_port(&config))
+        .unwrap_or(DEFAULT_GAMESTREAM_PORT)
+}
+
+fn parse_configured_port(config: &str) -> Option<u16> {
+    config
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            key.trim()
+                .eq_ignore_ascii_case("port")
+                .then(|| value.trim())
+                .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))?
+                .parse()
+                .ok()
+                .filter(|port| valid_managed_port(*port))
+        })
 }
 
 fn ensure_private_fixture_profile(profile: &Path) -> Result<()> {
@@ -295,8 +353,7 @@ pub(crate) fn run() -> Result<()> {
     }
     let http = RequiredListener::GameStreamHttp.listen(options.bind, options.port)?;
     let https = RequiredListener::GameStreamTls.listen(options.bind, options.port - 5)?;
-    let companion =
-        RequiredListener::Companion.listen(options.bind, options.port + COMPANION_OFFSET)?;
+    let companion = RequiredListener::Companion.listen(options.bind, options.companion_port)?;
     for listener in [&http, &https, &companion] {
         listener.set_nonblocking(true)?;
     }
@@ -320,8 +377,10 @@ pub(crate) fn run() -> Result<()> {
     {
         eprintln!("Default microphone restoration is pending.");
     }
-    let microphone = options.microphone_device.as_deref().and_then(|uid| {
-        match microphone::device(&microphone_helper, uid) {
+    let microphone = options
+        .microphone_device
+        .as_deref()
+        .and_then(|uid| match microphone::device(&microphone_helper, uid) {
             Ok(Some(name)) => Some(RemoteMicrophone {
                 helper: microphone_helper,
                 uid: uid.to_owned(),
@@ -335,17 +394,17 @@ pub(crate) fn run() -> Result<()> {
                 eprintln!("Remote microphone device is unavailable.");
                 None
             }
-        }
-    });
-    let files = options.file_inbox.and_then(|inbox| {
-        match FileTransfers::open(&options.profile, options.port, inbox) {
-            Ok(files) => Some(files),
-            Err(_) => {
-                eprintln!("File transfer registry or identity is unavailable.");
-                None
-            }
-        }
-    });
+        });
+    let files =
+        options.file_inbox.zip(options.file_port).and_then(
+            |(inbox, port)| match FileTransfers::open(&options.profile, port, inbox) {
+                Ok(files) => Some(files),
+                Err(_) => {
+                    eprintln!("File transfer registry or identity is unavailable.");
+                    None
+                }
+            },
+        );
     let virtual_displays = Arc::new(Mutex::new(VirtualDisplays::new(
         &options.capture,
         options.virtual_displays,
@@ -377,6 +436,7 @@ pub(crate) fn run() -> Result<()> {
         name: options.name,
         bind: options.bind,
         port: options.port,
+        companion_port: options.companion_port,
         connections: AtomicUsize::new(0),
         access_connections: AtomicUsize::new(0),
         local_display_switch: AtomicBool::new(false),
@@ -533,7 +593,10 @@ fn prepare_profile(directory: &Path) -> Result<Identity> {
             let new_cert = staging.path().join("host.pem");
             let new_key = staging.path().join("host-key.pem");
             let config = staging.path().join("certificate.cnf");
-            fs::write(&config, "[req]\ndistinguished_name = name\nx509_extensions = host\n[name]\n[host]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\n")?;
+            fs::write(
+                &config,
+                "[req]\ndistinguished_name = name\nx509_extensions = host\n[name]\n[host]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\n",
+            )?;
             let status = Command::new("/usr/bin/openssl")
                 .args([
                     "req",
@@ -658,6 +721,7 @@ struct Host {
     name: String,
     bind: HostAddress,
     port: u16,
+    companion_port: u16,
     connections: AtomicUsize,
     access_connections: AtomicUsize,
     local_display_switch: AtomicBool,
@@ -758,11 +822,11 @@ struct FileTransfers {
 }
 
 impl FileTransfers {
-    fn open(profile: &Path, game_port: u16, inbox: PathBuf) -> Result<Self> {
+    fn open(profile: &Path, port: u16, inbox: PathBuf) -> Result<Self> {
         Ok(Self {
             identity: TransferIdentity::load(profile)?,
             peers: TransferPeers::open(profile)?,
-            port: game_port + TRANSFER_OFFSET,
+            port,
             inbox,
             ready: AtomicBool::new(false),
             jobs: Mutex::new(HashMap::new()),
@@ -1118,7 +1182,10 @@ impl Host {
                         }
                     }
                 }
-                Some(command @ ("session" | "disconnect-session" | "release-session" | "session-guardian")) => {
+                Some(
+                    command @ ("session" | "disconnect-session" | "release-session"
+                    | "session-guardian"),
+                ) => {
                     if let Some(request) = parts.next().filter(|id| valid_command_id(id)) {
                         let reply = self.session_command(command, parts);
                         println!("Session reply {request} {reply}");
@@ -1318,7 +1385,9 @@ impl Host {
         let available = reason.is_none();
         let displays = virtuals.displays();
         match result {
-            Ok(()) => json!({"ok":true, "available":available, "reason":reason, "displays":displays}),
+            Ok(()) => {
+                json!({"ok":true, "available":available, "reason":reason, "displays":displays})
+            }
             Err(error) => {
                 json!({"ok":false, "available":available, "reason":reason, "displays":displays, "error":error})
             }
@@ -1773,7 +1842,8 @@ impl Host {
 
     fn invitation_command(&self, command: &str, payload: &str) -> Result<Value> {
         let mut access = self.access.lock().unwrap();
-        let addresses = if self.port == DEFAULT_GAMESTREAM_PORT {
+        let supports_direct = [DEFAULT_GAMESTREAM_PORT, LEGACY_GAMESTREAM_PORT].contains(&self.port);
+        let addresses = if supports_direct {
             enrollment_transport::invitation_addresses(self.bind.ip())
         } else {
             Vec::new()
@@ -1796,15 +1866,15 @@ impl Host {
                     self.authority.enabled(),
                     "Enable device access to create an invitation"
                 );
-                ensure!(
-                    self.port == DEFAULT_GAMESTREAM_PORT,
-                    "Invitations require the standard Host ports"
-                );
                 let host_id =
                     Uuid::parse_str(&self.identity.id).context("Invalid Host identity")?;
                 ensure!(!host_id.is_nil(), "Invalid Host identity");
                 let expires_at_unix_seconds = invitations_expiry()?;
                 let (address, secret) = if payload == "p2p" {
+                    ensure!(
+                        self.port == DEFAULT_GAMESTREAM_PORT,
+                        "P2P invitations require the standard Host ports"
+                    );
                     ensure!(
                         self.bind.ip().is_unspecified() || self.bind == network::loopback_v4(),
                         "P2P invitations require the Host to listen on 127.0.0.1"
@@ -1828,6 +1898,7 @@ impl Host {
                         .take_if(|lease| lease.route == ChannelRoute::Tunnel);
                     (None, secret)
                 } else {
+                    ensure!(supports_direct, "Direct invitations require a standard Host port");
                     let address: Ipv4Addr =
                         payload.parse().context("Select a Host IPv4 address")?;
                     ensure!(
@@ -1932,8 +2003,12 @@ impl Host {
         let retained = retained.map(|id| id.to_string());
         let guardian_enabled = self.sessions.guardian_enabled();
         match result {
-            Ok(()) => json!({"ok": true, "session": session, "retainedSessionId": retained, "guardianEnabled": guardian_enabled}),
-            Err(error) => json!({"ok": false, "error": error.to_string(), "session": session, "retainedSessionId": retained, "guardianEnabled": guardian_enabled}),
+            Ok(()) => {
+                json!({"ok": true, "session": session, "retainedSessionId": retained, "guardianEnabled": guardian_enabled})
+            }
+            Err(error) => {
+                json!({"ok": false, "error": error.to_string(), "session": session, "retainedSessionId": retained, "guardianEnabled": guardian_enabled})
+            }
         }
     }
 
@@ -2002,7 +2077,9 @@ impl Host {
         });
         let reply = match result {
             Ok(()) => json!({"ok": true, "session": session, "retainedSessionId": retained}),
-            Err(error) => json!({"ok": false, "error": error, "session": session, "retainedSessionId": retained}),
+            Err(error) => {
+                json!({"ok": false, "error": error, "session": session, "retainedSessionId": retained})
+            }
         };
         println!("Session reply {request} {reply}");
     }
@@ -2396,7 +2473,7 @@ impl Host {
                         error.status,
                         json!({"error": error.code}),
                         None,
-                    )
+                    );
                 }
             };
         if let Some(session) = request.microphone_session {
@@ -2730,7 +2807,7 @@ impl Host {
         };
         let (target, changing_mode, update) = match action {
             SessionAction::List => {
-                return Ok(render(&inventory, current, describe(&inventory, current)))
+                return Ok(render(&inventory, current, describe(&inventory, current)));
             }
             SessionAction::Create { .. } | SessionAction::Disable(_) => {
                 access.expire();
@@ -3276,16 +3353,31 @@ impl Host {
         } else {
             "SUNSHINE_SERVER_BUSY"
         };
-        format!(concat!(
-            "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
-            "<appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion>",
-            "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort><PiuLinkCompanionPort>{}</PiuLinkCompanionPort>",
-            "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>{}</mac>",
-            "<PiuLinkSessionClipboard>{}</PiuLinkSessionClipboard>",
-            "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
-            "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport><MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>"
-        ), escape(&self.name), escape(&self.identity.id), self.port - 5, self.port, self.port + COMPANION_OFFSET, local.advertised_ipv4(), u8::from(self.authority.enabled()), mac.as_deref().unwrap_or("00:00:00:00:00:00"), u8::from(self.clipboard.is_some()), u8::from(paired), app, state,
-        codecs.flags(), codecs.max_hevc_luma())
+        format!(
+            concat!(
+                "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
+                "<appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion>",
+                "<HttpsPort>{}</HttpsPort><ExternalPort>{}</ExternalPort><PiuLinkCompanionPort>{}</PiuLinkCompanionPort>",
+                "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>{}</mac>",
+                "<PiuLinkSessionClipboard>{}</PiuLinkSessionClipboard>",
+                "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
+                "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport><MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>"
+            ),
+            escape(&self.name),
+            escape(&self.identity.id),
+            self.port - 5,
+            self.port,
+            self.companion_port,
+            local.advertised_ipv4(),
+            u8::from(self.authority.enabled()),
+            mac.as_deref().unwrap_or("00:00:00:00:00:00"),
+            u8::from(self.clipboard.is_some()),
+            u8::from(paired),
+            app,
+            state,
+            codecs.flags(),
+            codecs.max_hevc_luma()
+        )
     }
 }
 
@@ -4269,14 +4361,14 @@ mod tests {
             virtual_displays: Arc::new(Mutex::new(VirtualDisplays::new(Path::new(""), false))),
             files: Some({
                 let files =
-                    FileTransfers::open(profile, DEFAULT_GAMESTREAM_PORT, profile.join("inbox"))
-                        .unwrap();
+                    FileTransfers::open(profile, transfer::PORT, profile.join("inbox")).unwrap();
                 files.ready.store(true, Ordering::Release);
                 files
             }),
             name: "Test host".into(),
             bind: network::loopback_v4(),
-            port: 47989,
+            port: LEGACY_GAMESTREAM_PORT,
+            companion_port: COMPANION_PORT,
             connections: AtomicUsize::new(0),
             access_connections: AtomicUsize::new(0),
             local_display_switch: AtomicBool::new(false),
@@ -4295,8 +4387,11 @@ mod tests {
         let owner = certificate_owner(certificate.as_ref());
         let fingerprint = "AB".repeat(32);
         // Materialize a remembered signing-key binding in a disposable profile.
-        let authority =
-            Authority::open(&profile, &enrollment_transport::host_spki(&identity).unwrap()).unwrap();
+        let authority = Authority::open(
+            &profile,
+            &enrollment_transport::host_spki(&identity).unwrap(),
+        )
+        .unwrap();
         authority.configure(true, None).unwrap();
         let state_path = profile.join("device-access.json");
         let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
@@ -4316,7 +4411,12 @@ mod tests {
             )
             .unwrap();
         let loopback = network::loopback_v4();
-        let channel = observed_channel(certificate.as_ref(), loopback, loopback, Protocol::Companion);
+        let channel = observed_channel(
+            certificate.as_ref(),
+            loopback,
+            loopback,
+            Protocol::Companion,
+        );
         let request = Uuid::new_v4();
         let (sender, receiver) = mpsc::sync_channel(1);
         {
@@ -4980,7 +5080,11 @@ mod tests {
         assert!(loopback.contains("<PairStatus>1</PairStatus>"));
         assert!(loopback.contains("<PiuLinkCompanionPort>48011</PiuLinkCompanionPort>"));
         host.port = 45689;
-        assert!(host.server_info(address, address, false).contains("<PiuLinkCompanionPort>45711</PiuLinkCompanionPort>"));
+        host.companion_port = 45711;
+        assert!(
+            host.server_info(address, address, false)
+                .contains("<PiuLinkCompanionPort>45711</PiuLinkCompanionPort>")
+        );
         host.port = DEFAULT_GAMESTREAM_PORT;
         assert!(loopback.contains("<mac>00:00:00:00:00:00</mac>"));
         for body in [
@@ -5256,6 +5360,37 @@ mod tests {
     }
 
     #[test]
+    fn managed_ports_follow_profile_without_moving_companion_or_file_transfer() {
+        let profile = tempfile::tempdir().unwrap();
+        let helper = env::current_exe().unwrap();
+        let inbox = profile.path().join("inbox");
+        let parse = |extra: &[&str]| {
+            Options::parse(
+                [
+                    "--profile", profile.path().to_str().unwrap(),
+                    "--capture", helper.to_str().unwrap(),
+                    "--file-inbox", inbox.to_str().unwrap(),
+                ]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_string),
+            )
+            .unwrap()
+        };
+        let ports = |options: Options| (options.port, options.companion_port, options.file_port);
+        assert_eq!(ports(parse(&[])), (48989, 48011, Some(48012)));
+        fs::write(profile.path().join("sunshine.conf"),
+            "\u{feff}# port = 45600\nPORT = 48011\nport = 49989\n").unwrap();
+        assert_eq!(ports(parse(&[])), (49989, 48011, Some(48012)));
+        assert_eq!(ports(parse(&["--port", "47989", "--managed-ports"])), (47989, 48011, Some(48012)));
+        assert_eq!(ports(parse(&["--port", "49180"])), (49180, 49202, Some(49203)));
+        assert!(valid_managed_port(65514));
+        assert!(!valid_managed_port(65515));
+        assert!(!valid_managed_port(47990)); // RTSP overlaps the Companion listener.
+        assert!(!valid_managed_port(48018)); // TLS overlaps the private Companion listener.
+    }
+
+    #[test]
     fn headless_capture_requires_isolated_loopback_and_private_fixture_profile() {
         let temp = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
@@ -5295,6 +5430,8 @@ mod tests {
         assert!(parse(None, "49180", &profile, &[]).is_err());
         assert!(parse(Some("0.0.0.0"), "49180", &profile, &[]).is_err());
         assert!(parse(localhost, "47989", &profile, &[]).is_err());
+        assert!(parse(localhost, "48989", &profile, &[]).is_err());
+        assert!(parse(localhost, "49180", &profile, &["--managed-ports"]).is_err());
         assert!(parse(localhost, "49180", Path::new("profile"), &[]).is_err());
         assert!(parse(localhost, "49180", &profile, &["--display-id", "10"]).is_err());
         assert!(parse(localhost, "49180", &profile, &["--clipboard", "true"]).is_err());

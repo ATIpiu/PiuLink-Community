@@ -18,6 +18,17 @@ internal static class MacHostP2pInvite
     private sealed record PunchOffer(string Id, long Time, string Wrapped, string Cert, string Signature);
     private sealed record SidecarEvent(string? Type, int? FileTransferPort);
 
+    private static int[] ExternalTcpPorts(bool files)
+    {
+        const int basePort = MacHostPortConfig.DefaultHttpPort;
+        int[] ports =
+        [
+            MacHostPortConfig.Https(basePort), basePort, MacHostPortConfig.Rtsp(basePort),
+            MacHostPortConfig.CompanionPort
+        ];
+        return files ? [.. ports, MacHostPortConfig.FileTransferPort] : ports;
+    }
+
     internal static async Task RunAsync(MacHostRuntime host, Guid invitationId, string owner, HostInvite invite,
         Action<bool> readiness, CancellationToken token)
     {
@@ -166,9 +177,7 @@ internal static class MacHostP2pInvite
                     ["role"] = "host",
                     ["clientId"] = "host",
                     ["privateCompanion"] = true,
-                    ["tcpPorts"] = ingress.HasValue
-                        ? new[] { 47984, 47989, 48010, 48011, 48012 }
-                        : new[] { 47984, 47989, 48010, 48011 },
+                    ["tcpPorts"] = ExternalTcpPorts(ingress.HasValue),
                     ["lease"] = new
                     {
                         serviceBase = invite.ServiceBase, leaseId = offer.Id, ticket = job.Ticket,

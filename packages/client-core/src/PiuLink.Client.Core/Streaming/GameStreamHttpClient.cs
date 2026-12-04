@@ -34,15 +34,17 @@ public sealed class GameStreamHttpClient
     }
 
     public async Task<string> GetPublicServerInfoAsync(CancellationToken token) => await GetAsync(false, _endpoint.Port, "serverinfo", null, token);
-    public static GameStreamHostInfo ParseServerInfo(string xml) => new(
-        Value(xml, "appversion"), Optional(xml, "GfeVersion"), int.TryParse(Optional(xml, "HttpsPort"), out var hp) ? hp : 48984,
+    public static GameStreamHostInfo ParseServerInfo(string xml, int httpPort = HostEndpoint.DefaultSunshineHttpPort) => new(
+        Value(xml, "appversion"), Optional(xml, "GfeVersion"),
+        int.TryParse(Optional(xml, "HttpsPort"), out var hp) && hp is > 0 and <= ushort.MaxValue
+            ? hp : HostEndpoint.StandardHttpsPort(httpPort) ?? throw new InvalidDataException("Host is missing a valid HTTPS port."),
         int.TryParse(Optional(xml, "ServerCodecModeSupport"), out var codecs) ? codecs : 1,
         int.TryParse(Optional(xml, "currentgame"), out var game) ? game : 0, Optional(xml, "PairStatus") == "1",
         Optional(xml, "mac") is { } mac && mac != "00:00:00:00:00:00" ? mac : null,
         Optional(xml, "piulink_control") == "1");
 
     public async Task<GameStreamHostInfo> GetHostInfoAsync(CancellationToken token) =>
-        ParseServerInfo(await GetPublicServerInfoAsync(token));
+        ParseServerInfo(await GetPublicServerInfoAsync(token), _endpoint.Port);
 
     public async Task PairAsync(string pin, Func<CancellationToken, Task> approvePin, CancellationToken token)
     {
@@ -160,7 +162,7 @@ public sealed class GameStreamHttpClient
             throw new IOException($"Sunshine returned {status}: {doc.Root?.Attribute("status_message")?.Value}");
     }
 
-    private async Task<GameStreamHostInfo> HostInfo(CancellationToken token) => ParseServerInfo(await GetPublicServerInfoAsync(token));
+    private async Task<GameStreamHostInfo> HostInfo(CancellationToken token) => ParseServerInfo(await GetPublicServerInfoAsync(token), _endpoint.Port);
     private async Task<string> PairCommand(string args, bool tls, CancellationToken token, X509Certificate2? candidate = null) =>
         await GetAsync(tls, tls ? (await HostInfo(token)).HttpsPort : _endpoint.Port, "pair", "devicename=roth&updateState=1&" + args, token, candidate);
     private async Task<string> GetAsync(bool tls, int port, string command, string? args, CancellationToken token, X509Certificate2? candidate = null)

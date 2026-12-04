@@ -1,3 +1,6 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 using PiuLink.Client.Core.Networking;
 using PiuLink.Rendezvous;
@@ -28,6 +31,35 @@ internal static class PairedFileSenderTests
         var route = new PairedFileSender.InviteRoute(invite.HostId, endpoint, 53184, [], closed.Token);
         closed.Cancel();
         await RequiresReconnection(() => route.ConnectAsync("Test device", default));
+    }
+
+    internal static async Task VerifyDirectFileRouteUsesSelectedHost()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var endpoint = new HostEndpoint("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port);
+        var reply = Task.Run(async () =>
+        {
+            using var connection = await listener.AcceptTcpClientAsync(deadline.Token);
+            await using var stream = connection.GetStream();
+            using var reader = new StreamReader(stream);
+            if (await reader.ReadLineAsync(deadline.Token) != "GET /serverinfo HTTP/1.1")
+                throw new Exception("File transfer did not query the selected GameStream endpoint.");
+            while (await reader.ReadLineAsync(deadline.Token) is { Length: > 0 }) { }
+            const string body = "<root status_code='200'/>";
+            var response = $"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {body.Length}\r\n\r\n{body}";
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(response), deadline.Token);
+        });
+        try
+        {
+            using var sender = await PairedFileSender.ConnectAsync(endpoint, "Test device", deadline.Token);
+            throw new Exception("A missing host identity must prevent file transfers.");
+        }
+        catch (IOException error) when (error.Message == "Host did not advertise a device identity.")
+        {
+            await reply;
+        }
     }
 
     private static async Task RequiresReconnection(Func<Task> connect)

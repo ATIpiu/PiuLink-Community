@@ -71,7 +71,11 @@
         request.secret = invite.secret;
         request.pin = saved.length ? saved : invite.hostKey;
         if (request.pin.length) { [request submit:nil once:NO]; return; }
-        if (request.httpsPort && request.httpsPort != PLDefaultGameStreamHTTPSPort) {
+        uint16_t httpPort = [Utils addressPortStringToPort:request.gameStreamRoute];
+        BOOL defaultRoute =
+            (httpPort == PLGameStreamDedicatedHTTPPort && request.httpsPort == PLGameStreamDedicatedHTTPSPort) ||
+            (httpPort == PLGameStreamLegacyHTTPPort && request.httpsPort == PLGameStreamLegacyHTTPSPort);
+        if (!defaultRoute || (request.unpairedPortHint && request.unpairedPortHint != PLDefaultCompanionPort)) {
             [request promptForCustomPortPin];
             return;
         }

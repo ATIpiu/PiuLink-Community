@@ -100,42 +100,65 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
 
     public static async Task<Guid> ReadHostIdAsync(IPAddress ip, CancellationToken token)
     {
-        Exception? lastError = null;
-        foreach (var port in new[] { 48989, 47989 })
+        foreach (int port in ProbePorts(null))
         {
-            try
-            {
-                var url = new UriBuilder("http", ip.ToString(), port, "serverinfo").Uri;
-                var xml = XDocument.Parse(await Direct.GetStringAsync(url, token).ConfigureAwait(false));
-                if (xml.Root?.Attribute("status_code")?.Value == "200" &&
-                    Guid.TryParse(xml.Root.Element("uniqueid")?.Value, out var id)) return id;
-            }
-            catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or
-                IOException or InvalidDataException or System.Xml.XmlException)
-            {
-                lastError = ex;
-            }
+            if (await TryReadHostIdAsync(Direct, new IPEndPoint(ip, port), token).ConfigureAwait(false) is { } id)
+                return id;
         }
-        throw lastError ?? new InvalidDataException("地址上的服务没有返回有效的 Sunshine 主机标识。");
+        throw new InvalidDataException("地址上的服务没有返回有效的 Sunshine 主机标识。");
     }
 
-    private async Task<IPAddress?> ProbeAsync(IPAddress ip, CancellationToken token)
+    public static async Task<Guid> ReadHostIdAsync(IPAddress ip, int port, CancellationToken token) =>
+        await TryReadHostIdAsync(Direct, new IPEndPoint(ip, port), token).ConfigureAwait(false)
+        ?? throw new InvalidDataException("地址上的服务没有返回有效的 Sunshine 主机标识。");
+
+    private static async Task<Guid?> TryReadHostIdAsync(HttpClient client, IPEndPoint endpoint, CancellationToken token)
     {
-        try { return await ReadHostIdAsync(ip, token).ConfigureAwait(false) == HostId ? ip : null; }
+        try
+        {
+            var url = new UriBuilder("http", endpoint.Address.ToString(), endpoint.Port, "serverinfo").Uri;
+            var xml = XDocument.Parse(await client.GetStringAsync(url, token).ConfigureAwait(false));
+            return xml.Root?.Attribute("status_code")?.Value == "200" &&
+                Guid.TryParse(xml.Root.Element("uniqueid")?.Value, out var id) ? id : null;
+        }
         catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or
-            IOException or InvalidDataException or OperationCanceledException or System.Xml.XmlException) { return null; }
+            IOException or OperationCanceledException or System.Xml.XmlException)
+        {
+            return null;
+        }
+    }
+
+    private static IEnumerable<int> ProbePorts(int? preferredPort) =>
+        new[] { preferredPort ?? 48989, 48989, 47989 }.Distinct();
+
+    internal async Task<IPEndPoint?> ProbeAsync(HttpClient client, IPAddress ip, int? preferredPort, CancellationToken token)
+    {
+        foreach (int port in ProbePorts(preferredPort))
+        {
+            var endpoint = new IPEndPoint(ip, port);
+            if (await TryReadHostIdAsync(client, endpoint, token).ConfigureAwait(false) == HostId)
+                return endpoint;
+        }
+        return null;
     }
 
     public async Task<string> ResolveAsync(string? cached, CancellationToken token,
         Func<CancellationToken,Task<string>>? punch = null)
     {
-        if (IPAddress.TryParse(cached?.Trim('[', ']'), out var previous) && IsCandidate(previous) &&
-            await ProbeAsync(previous, token).ConfigureAwait(false) != null) return previous.ToString();
+        IPEndPoint? previous = null;
+        if (IPAddress.TryParse(cached?.Trim('[', ']'), out var previousIp))
+            previous = new IPEndPoint(previousIp, 0);
+        else if (cached is not null && IPEndPoint.TryParse(cached, out var explicitEndpoint))
+            previous = explicitEndpoint;
+        if (previous is not null && IsCandidate(previous.Address) &&
+            await ProbeAsync(Direct, previous.Address, previous.Port == 0 ? null : previous.Port, token)
+                .ConfigureAwait(false) is { } matched)
+            return matched.ToString();
 
         if (!string.IsNullOrEmpty(LocalHints))
         {
             using var stopHints = CancellationTokenSource.CreateLinkedTokenSource(token);
-            var hints = LocalHints.Split('~').Select(IPAddress.Parse).Select(ip => ProbeAsync(ip, stopHints.Token)).ToList();
+            var hints = LocalHints.Split('~').Select(IPAddress.Parse).Select(ip => ProbeAsync(Direct, ip, null, stopHints.Token)).ToList();
             while (hints.Count > 0)
             {
                 var task = await Task.WhenAny(hints).ConfigureAwait(false);
@@ -169,7 +192,7 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
             throw new InvalidDataException("邀请与服务返回的 Host 信息不符。");
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         var pending = info.Addresses.Select(s => IPAddress.TryParse(s, out var ip) ? ip : null)
-            .OfType<IPAddress>().Where(IsCandidate).Distinct().Select(ip => ProbeAsync(ip, stop.Token)).ToList();
+            .OfType<IPAddress>().Where(IsCandidate).Distinct().Select(ip => ProbeAsync(Direct, ip, null, stop.Token)).ToList();
         try
         {
             while (pending.Count > 0)

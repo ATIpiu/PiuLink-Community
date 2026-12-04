@@ -73,6 +73,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Windows Super Screen enters and exits on the same paired session", CompanionTests.VerifyWindowsSuperScreen),
     ("File registration uses the Windows TLS v2 companion contract", CompanionTests.VerifyFileTransferRegistration),
     ("Invite uploads require the exact active sidecar and its isolated listener", PairedFileSenderTests.VerifyInviteFileRoute),
+    ("Direct uploads verify the selected custom GameStream endpoint before authorizing transfer", PairedFileSenderTests.VerifyDirectFileRouteUsesSelectedHost),
     ("Wake address is read through the paired HTTPS identity", CompanionTests.VerifyPairedWakeAddress),
     ("LAN discovery retains a valid Host alongside a malformed response", CompanionTests.DiscoverMixedResponses),
     ("Verifies HTTP XML status, quit, fast 409 failure, bounded discovery, and identity disposal", CompanionTests.VerifyBugfixContracts),
@@ -399,8 +400,8 @@ static Task ParseDnsHost()
 {
     var endpoint = HostEndpoint.Parse("gaming-pc.tail1234.ts.net");
     Equal("gaming-pc.tail1234.ts.net", endpoint.Host);
-    Equal(47989, endpoint.Port);
-    Equal("gaming-pc.tail1234.ts.net", endpoint.MoonlightTarget);
+    Equal(48989, endpoint.Port);
+    Equal("gaming-pc.tail1234.ts.net:48989", endpoint.MoonlightTarget);
     return Task.CompletedTask;
 }
 
@@ -419,7 +420,7 @@ static Task ParseIpv6()
     Equal("fd00::20", endpoint.Host);
     Equal(48000, endpoint.Port);
     Equal("[fd00::20]:48000", endpoint.MoonlightTarget);
-    Equal("[fd00::20]", HostEndpoint.Parse("fd00::20").MoonlightTarget);
+    Equal("[fd00::20]:48989", HostEndpoint.Parse("fd00::20").MoonlightTarget);
     Throws<FormatException>(() => HostEndpoint.Parse("[example.com]:48000"));
     Throws<FormatException>(() => HostEndpoint.Parse("--help"));
     return Task.CompletedTask;
@@ -515,7 +516,7 @@ static Task RecognizeTailscaleDns()
 static Task BuildPairCommand()
 {
     var command = MoonlightCommandBuilder.Pair(HostEndpoint.Parse("pc.local"), "0427");
-    SequenceEqual(["pair", "--pin", "0427", "pc.local"], command);
+    SequenceEqual(["pair", "--pin", "0427", "pc.local:48989"], command);
     return Task.CompletedTask;
 }
 
@@ -623,7 +624,7 @@ static async Task PersistHosts()
             Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(repository.FilePath));
         var actual = await repository.LoadAsync();
         Equal(1, actual.Count);
-        Equal(expected, actual[0]);
+        Equal(expected with { Address = "192.168.1.50:48989" }, actual[0]);
         var additional = Enumerable.Range(1, 6)
             .Select(i => new HostProfile(Guid.NewGuid(), $"PC {i}", $"desk-{i}.local", DateTimeOffset.UtcNow))
             .ToArray();
@@ -633,6 +634,15 @@ static async Task PersistHosts()
         Equal(1 + additional.Length, updated.Count);
         True(updated.Any(host => host.Id == expected.Id));
         True(additional.All(added => updated.Any(host => host.Id == added.Id)));
+        var legacy = expected with { Id = Guid.NewGuid(), Address = "[fd00::20]" };
+        var custom = expected with { Id = Guid.NewGuid(), Address = "pc.local:49089" };
+        await File.WriteAllTextAsync(repository.FilePath,
+            JsonSerializer.Serialize(new[] { legacy, custom }, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        var migrated = await repository.LoadAsync();
+        Equal(legacy with { Address = "[fd00::20]:47989" }, migrated[0]);
+        Equal(custom, migrated[1]);
+        await repository.MutateAsync(hosts => hosts);
+        SequenceEqual(migrated, await repository.LoadAsync());
     }
     finally
     {

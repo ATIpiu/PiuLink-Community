@@ -655,7 +655,7 @@ internal static class CompanionTests
             </root>
             """;
         int calls = 0;
-        using var paired = new GameStreamSessionControl(endpoint, "paired-host", 49184, new HttpClient(new Handler(request =>
+        using var paired = new GameStreamSessionControl(endpoint, "paired-host", null, new HttpClient(new Handler(request =>
         {
             var uri = request.RequestUri!;
             Check(uri.Scheme == "https" && uri.Host == endpoint.Host && uri.Port == 49184 && uri.AbsolutePath == "/applist",
@@ -868,10 +868,10 @@ internal static class CompanionTests
     public static async Task DiscoverMixedResponses()
     {
         using var http = new HttpClient(new Handler(request => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
-            Content = new StringContent(request.RequestUri!.Host == "127.0.0.2" ? "unrelated device" :
-                "<root><appversion>7.1</appversion><hostname>Test Host</hostname></root>") })));
+            Content = new StringContent(request.RequestUri is { Host: "127.0.0.3", Port: 47989 } ?
+                "<root><appversion>7.1</appversion><hostname>Test Host</hostname></root>" : "unrelated device") })));
         var hosts = await LanHostDiscoveryService.ProbeAddressesAsync(http, ["127.0.0.2", "127.0.0.3"], default);
-        Check(hosts.Count == 1 && hosts[0] == new DiscoveredHost("Test Host", "127.0.0.3"), "Mixed discovery results");
+        Check(hosts.Count == 1 && hosts[0] == new DiscoveredHost("Test Host", "127.0.0.3:47989"), "Mixed discovery results");
         var identity = Guid.NewGuid();
         const int advertisedPort = 41715;
         var advertised = new HostEndpoint("fe80::2%7", advertisedPort);
@@ -893,6 +893,28 @@ internal static class CompanionTests
         Check(requests == 2 && bonjour.Count == 1 && bonjour[0].HostId == identity &&
             bonjour[0].Address == "[fe80::2%7]:41715" && bonjour[0].Name == "Bonjour Host",
             "advertised endpoint, port, protocol status and host identity must agree");
+        var invite = new PiuLink.Rendezvous.HostInvite(new string('0', 64), identity);
+        var attempts = new List<int>();
+        using var inviteHttp = new HttpClient(new Handler(request =>
+        {
+            var port = request.RequestUri!.Port;
+            attempts.Add(port);
+            var id = port is 47989 or advertisedPort ? identity : Guid.Empty;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
+                $"<root status_code=\"200\"><uniqueid>{id:D}</uniqueid></root>") });
+        }));
+        var legacy = await invite.ProbeAsync(inviteHttp, IPAddress.Parse("192.168.1.8"), null, default);
+        Check(legacy?.ToString() == "192.168.1.8:47989" && attempts.SequenceEqual(new[] { 48989, 47989 }),
+            "an invitation should continue when the new port has the wrong host and retain the verified legacy port");
+        attempts.Clear();
+        var cached = await invite.ProbeAsync(inviteHttp, IPAddress.Parse("fd00::20"), advertisedPort, default);
+        Check(cached?.ToString() == "[fd00::20]:41715" && attempts.SequenceEqual(new[] { advertisedPort }),
+            "an invitation should reuse its explicit, verified IPv6 endpoint");
+        var oldInfo = "<root><appversion>7.1</appversion></root>";
+        Check(GameStreamHttpClient.ParseServerInfo(oldInfo, 47989).HttpsPort == 47984 &&
+            GameStreamHttpClient.ParseServerInfo(oldInfo, 48989).HttpsPort == 48984 &&
+            GameStreamHttpClient.ParseServerInfo(oldInfo, 41715).HttpsPort == 41710,
+            "without the HTTPS advertisement, derive it from the exact HTTP endpoint");
         using var stopped = new CancellationTokenSource();
         stopped.Cancel();
         try { await LanHostDiscoveryService.ProbeAddressesAsync(http, ["127.0.0.3"], stopped.Token); throw new Exception("Discovery ignored cancellation"); }
@@ -937,12 +959,12 @@ internal static class CompanionTests
         var oversized = new string('A', 40 * 1024);
         using var discoveryHttp = new HttpClient(new Handler(request => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
-            Content = new StringContent(request.RequestUri!.Host == "127.0.0.2"
+            Content = new StringContent(request.RequestUri is not { Host: "127.0.0.3", Port: 48989 }
                 ? $"<root><appversion>7.1</appversion><hostname>{oversized}</hostname></root>"
                 : "<root><appversion>7.1</appversion><hostname>Bounded Host</hostname></root>")
         })));
         var discovered = await LanHostDiscoveryService.ProbeAddressesAsync(discoveryHttp, ["127.0.0.2", "127.0.0.3"], default);
-        Check(discovered.Count == 1 && discovered[0] == new DiscoveredHost("Bounded Host", "127.0.0.3"),
+        Check(discovered.Count == 1 && discovered[0] == new DiscoveredHost("Bounded Host", "127.0.0.3:48989"),
             "oversized discovery response must be skipped");
 
         var idDir = Path.Combine(Path.GetTempPath(), "piulink-id-" + Guid.NewGuid().ToString("N"));

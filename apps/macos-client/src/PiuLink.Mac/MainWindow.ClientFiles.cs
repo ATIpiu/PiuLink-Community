@@ -15,8 +15,6 @@ public sealed partial class MainWindow
     {
         var host = SelectedHost();
         var endpoint = await ResolveSelectedAsync();
-        if (endpoint.Port != HostEndpoint.DefaultSunshineHttpPort)
-            throw new IOException("请使用已配对 PiuLink Host 的默认端口发送文件。");
         var route = host.InviteLink != null && IsTunnelEndpoint(endpoint.Host)
             ? await PairedFileSender.GetInviteRouteAsync(endpoint, host.InviteLink, lifetime.Token)
             : null;

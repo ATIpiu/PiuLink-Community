@@ -54,8 +54,9 @@ internal static class Program
         MacHostInviteQrTests.Check();
         await MacHostLoginStartupTests.CheckAsync();
         await MacHostLocalProbeTests.CheckAsync(token);
-        Check(MacHostRuntime.DescribeExit(80).Contains("47989") &&
-              MacHostRuntime.DescribeExit(81).Contains("47984") &&
+        Check(MacHostRuntime.DescribeExit(80).Contains("48989") &&
+              MacHostRuntime.DescribeExit(81).Contains("48984") &&
+              MacHostRuntime.DescribeExit(81, 45691).Contains("45686") &&
               MacHostRuntime.DescribeExit(82).Contains("48011") &&
               MacHostRuntime.DescribeExit(1).Contains("查看主机日志"),
             "Mac Host explains each required port conflict and reports other failures generically");
@@ -63,13 +64,33 @@ internal static class Program
             MainWindow.IsPairingRejected(new HttpRequestException(null, null, HttpStatusCode.Forbidden)) &&
             !MainWindow.IsPairingRejected(new HttpRequestException(HttpRequestError.ConnectionError)),
             "a reachable Host rejecting the stored pairing offers authorization, while connection failures stay distinct");
+        string portProfile = Path.Combine(directory, "isolated-port-profile");
+        Directory.CreateDirectory(portProfile);
+        string config = Path.Combine(portProfile, "sunshine.conf");
+        await File.WriteAllTextAsync(config, "unrelated = keep\n", token);
+        using (var portRuntime = new MacHostRuntime(portProfile))
+        {
+            Check(portRuntime.HttpPort == 48989, "an empty Mac Host port configuration uses the new base");
+            await portRuntime.SaveHttpPortAsync(45691, token);
+            Check(portRuntime.HttpPort == 45691 && MacHostPortConfig.Read(portProfile) == 45691 &&
+                (await File.ReadAllTextAsync(config, token)).Contains("unrelated = keep", StringComparison.Ordinal),
+                "Mac custom port persists and preserves other settings");
+            await portRuntime.SaveHttpPortAsync(null, token);
+            Check(portRuntime.HttpPort == 48989 && !File.ReadLines(config).Any(line => line.StartsWith("port", StringComparison.Ordinal)),
+                "resetting the Mac port removes the override");
+        }
+        string firstRunProfile = Path.Combine(directory, "fresh-port-profile");
+        MacHostPortConfig.Write(firstRunProfile, 45692);
+        if (!OperatingSystem.IsWindows())
+            Check(File.GetUnixFileMode(firstRunProfile) == (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute),
+                "saving a port before the first Mac Host launch creates a private profile");
         var repository = new JsonHostRepository(Path.Combine(directory, "hosts.json"));
-        var first = new HostProfile(Guid.NewGuid(), "示例主机 A", "192.0.2.1", DateTimeOffset.UtcNow,
+        var first = new HostProfile(Guid.NewGuid(), "示例主机 A", "192.0.2.1:47989", DateTimeOffset.UtcNow,
             LastConnectedAt: DateTimeOffset.UtcNow,
             RecentApplications: ["Desktop"], DisplayId: "previous-screen",
             StreamSettings: StreamProfile.Default with { DisplayMode = "borderless", VideoCodec = "AV1", EnableHdr = true, EnableYuv444 = true },
             MacAddress: "02:11:22:AA:BB:CC");
-        var second = new HostProfile(Guid.NewGuid(), "示例主机 B", "192.0.2.2", DateTimeOffset.UtcNow.AddDays(-1));
+        var second = new HostProfile(Guid.NewGuid(), "示例主机 B", "192.0.2.2:48989", DateTimeOffset.UtcNow.AddDays(-1));
         await repository.SaveAsync([first, second], token);
         var window = (MainWindow)Activator.CreateInstance(typeof(MainWindow),
             BindingFlags.Instance | BindingFlags.NonPublic, null, [repository], null)!;
@@ -239,6 +260,28 @@ internal static class Program
                 Check(Control<Button>("配对或授权").Classes.Contains("client-primary") && !Field<Button>("connect").IsVisible,
                     "Mac landing prioritizes pairing or authorization when no app is selected");
                 Field<ComboBox>("hosts").SelectedIndex = 0;
+                Route("我的设备");
+                async Task ChangeRemarkAsync(string value)
+                {
+                    Control<Button>("编辑备注").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                    await WaitAsync(() => window.OwnedWindows.Count != 0, token);
+                    var dialog = window.OwnedWindows.Single();
+                    dialog.GetVisualDescendants().OfType<TextBox>().Single().Text = value;
+                    dialog.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "保存备注"))
+                        .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                    string expected = value.Length == 0 ? "已恢复设备原名称。" : "已保存设备备注。";
+                    await WaitAsync(() => window.OwnedWindows.Count == 0 &&
+                        Field<TextBlock>("status").Text == expected, token);
+                }
+                await ChangeRemarkAsync(" 工作电脑 ");
+                var remarked = (await repository.LoadAsync(token)).Single(host => host.Id == first.Id);
+                Check(remarked.Name == first.Name && remarked.Remark == "工作电脑" &&
+                    remarked.DisplayName == "工作电脑" && remarked.Id == first.Id,
+                    "Mac device remarks trim and persist a local label without replacing the original identity");
+                await ChangeRemarkAsync("");
+                var reset = (await repository.LoadAsync(token)).Single(host => host.Id == first.Id);
+                Check(reset.Remark is null && reset.DisplayName == first.Name,
+                    "clearing the Mac device remark restores the original host name");
                 Route("本机被控");
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
                 var hostSections = window.GetVisualDescendants().OfType<RadioButton>()
@@ -433,11 +476,11 @@ internal static class Program
             await WaitAsync(() => Field<Button>("remove").IsEffectivelyEnabled, token);
             Check((await repository.LoadAsync(token)).Count == 2, "cancel keeps both saved computers");
             var add = Control<Button>("添加主机");
-            Field<TextBox>("address").Text = "192.0.2.3";
+            Field<TextBox>("address").Text = "192.0.2.3:45691";
             Field<TextBox>("name").Text = "示例主机 C";
             add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await WaitAsync(() => Field<TextBlock>("status").Text?.Contains("主机已保存") == true, token);
-            Check((await repository.LoadAsync(token)).Any(host => host.Address == "192.0.2.3"), "add button saves an explicit address");
+            Check((await repository.LoadAsync(token)).Any(host => host.Address == "192.0.2.3:45691"), "add button saves an explicit address");
             Field<Button>("remove").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await WaitAsync(() => window.OwnedWindows.Count != 0, token);
             window.OwnedWindows.Single().GetVisualDescendants().OfType<Button>()
@@ -491,7 +534,7 @@ internal static class Program
                 Route("远程控制");
                 var selected = Field<ComboBox>("hosts");
                 var applications = Field<ComboBox>("apps");
-                var discovered = new DiscoveredHost("新发现的电脑", "192.0.2.77");
+                var discovered = new DiscoveredHost("新发现的电脑", "192.0.2.77:48989");
                 selected.SelectedIndex = 1;
                 applications.ItemsSource = new[] { "Desktop", "Steam" };
                 applications.SelectedItem = "Steam";

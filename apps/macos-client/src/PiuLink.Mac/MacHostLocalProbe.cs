@@ -34,12 +34,16 @@ internal static class MacHostLocalProbe
         MaxResponseHeadersLength = 8
     }) { Timeout = Timeout.InfiniteTimeSpan };
 
-    internal static async Task<MacHostLocalConnection> CheckAsync(int port, Guid? expectedHost,
+    internal static Task<MacHostLocalConnection> CheckAsync(int port, Guid? expectedHost,
+        CancellationToken token, TimeSpan? timeout = null) =>
+        CheckAsync("127.0.0.1", port, expectedHost, token, timeout);
+
+    internal static async Task<MacHostLocalConnection> CheckAsync(string host, int port, Guid? expectedHost,
         CancellationToken token, TimeSpan? timeout = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(3));
-        using var request = new HttpRequestMessage(HttpMethod.Get, new UriBuilder("http", "127.0.0.1", port, "/serverinfo").Uri);
+        using var request = new HttpRequestMessage(HttpMethod.Get, new UriBuilder("http", host, port, "/serverinfo").Uri);
         request.Headers.ConnectionClose = true;
         try
         {
@@ -67,12 +71,12 @@ internal static class MacHostLocalProbe
             var root = XDocument.Load(reader).Root;
             if (root?.Name != "root" || (string?)root.Attribute("status_code") != "200" ||
                 !TrySingleValue(root, "uniqueid", out var advertised) || advertised.Length is not (32 or 36) ||
-                !Guid.TryParseExact(advertised, advertised.Length == 32 ? "N" : "D", out var host) || host == Guid.Empty ||
+                !Guid.TryParseExact(advertised, advertised.Length == 32 ? "N" : "D", out var responseId) || responseId == Guid.Empty ||
                 !TrySingleValue(root, "currentgame", out var application) ||
                 !int.TryParse(application, NumberStyles.None, CultureInfo.InvariantCulture, out _))
                 return MacHostLocalConnection.InvalidResponse;
             if (expectedHost is null || expectedHost == Guid.Empty) return MacHostLocalConnection.StatusUnavailable;
-            return host == expectedHost ? MacHostLocalConnection.Ready : MacHostLocalConnection.WrongIdentity;
+            return responseId == expectedHost ? MacHostLocalConnection.Ready : MacHostLocalConnection.WrongIdentity;
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return MacHostLocalConnection.TimedOut; }
         catch (HttpRequestException error) when (error.InnerException is SocketException { SocketErrorCode: SocketError.ConnectionRefused })
