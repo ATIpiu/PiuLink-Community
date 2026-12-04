@@ -16,7 +16,7 @@ use std::{
 use zeroize::Zeroizing;
 
 pub const MAGIC: u8 = 0x21;
-pub const DEFAULT_PORTS: [u16; 4] = [47998, 47999, 48000, 48010];
+pub const DEFAULT_PORTS: [u16; 4] = [48998, 48999, 49000, 49010];
 const HEADER_LEN: usize = 20;
 const MAX_PART: usize = 1100;
 const MAX_PARTS: usize = 60;
@@ -292,20 +292,20 @@ mod tests {
         let (host_send, mut host_recv) = pair(&key, "lease-1", Role::Host, &DEFAULT_PORTS, host_counters);
 
         let clear = vec![17u8; 5000];
-        let frames = src_send.encode(48000, &clear).unwrap();
+        let frames = src_send.encode(49000, &clear).unwrap();
         let mut tampered = frames[0].clone();
         tampered[3] = tampered[3].wrapping_sub(1);
         assert!(host_recv.decode(&tampered).is_none());
         for frame in frames[1..].iter().rev() {
             assert!(host_recv.decode(frame).is_none());
         }
-        assert_eq!(host_recv.decode(&frames[0]), Some((48000, clear.clone())));
+        assert_eq!(host_recv.decode(&frames[0]), Some((49000, clear.clone())));
         assert!(host_recv.decode(&frames[0]).is_none());
 
-        let reply = host_send.encode(47998, &clear).unwrap();
+        let reply = host_send.encode(48998, &clear).unwrap();
         for frame in &reply[..reply.len() - 1] {
             assert!(src_recv.decode(frame).is_none());
         }
-        assert_eq!(src_recv.decode(reply.last().unwrap()), Some((47998, clear)));
+        assert_eq!(src_recv.decode(reply.last().unwrap()), Some((48998, clear)));
     }
 }

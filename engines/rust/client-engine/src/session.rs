@@ -136,7 +136,7 @@ fn resolve_peer_ip(host: &str) -> io::Result<IpAddr> {
     if let Ok(ip) = clean.parse::<IpAddr>() {
         return Ok(ip);
     }
-    let addr = (clean, 47989u16)
+    let addr = (clean, 48989u16)
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Host resolution returned empty"))?;

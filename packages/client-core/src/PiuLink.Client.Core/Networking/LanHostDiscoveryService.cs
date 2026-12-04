@@ -55,7 +55,7 @@ public sealed class LanHostDiscoveryService
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(450);
         try
         {
-            using var response = await client.GetAsync($"http://{address}:47989/serverinfo",
+            using var response = await client.GetAsync($"http://{address}:{HostEndpoint.DefaultSunshineHttpPort}/serverinfo",
                 HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode) return null;
             await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);

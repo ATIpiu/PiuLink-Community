@@ -63,7 +63,7 @@ public final class SessionInputHints {
 
     private com.limelight.nvstream.http.NvHTTP paired() throws Exception {
         if (paired == null) paired = new com.limelight.nvstream.http.NvHTTP(
-                    new com.limelight.nvstream.http.ComputerDetails.AddressTuple(host, 47989), 47984, "",
+                    new com.limelight.nvstream.http.ComputerDetails.AddressTuple(host, 48989), 48984, "",
                     certificate, com.limelight.binding.PlatformBinding.getCryptoProvider(context));
         return paired;
     }

@@ -605,7 +605,7 @@ fn main() -> Result<()> {
         bootstrap::installed(&profile, &env::current_exe()?)?;
         (
             profile,
-            47989,
+            48989,
             env::var("COMPUTERNAME")?,
             None,
             true,

@@ -402,9 +402,9 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         if let Some(session) =
             session.filter(|_| worker.is_none() && std::time::Instant::now() >= retry)
         {
-            if !sunshine_conflict::present() {
-                worker = Worker::start(session).ok();
-            }
+            // PiuLink Rust Host uses its dedicated 48984-49010 port block and can run
+            // side-by-side with an independent Sunshine installation on 47984-48010.
+            worker = Worker::start(session).ok();
             retry = std::time::Instant::now() + Duration::from_secs(5);
         }
         if let Some(worker) = worker.as_ref().filter(|w| Some(w.session) != tray_session) {
@@ -424,14 +424,7 @@ fn main() -> io::Result<()> {
         .nth(1)
         .is_some_and(|arg| arg == "--check-sunshine-conflict")
     {
-        println!(
-            "{}",
-            if sunshine_conflict::present() {
-                "blocked"
-            } else {
-                "clear"
-            }
-        );
+        println!("clear");
         return Ok(());
     }
     ALLOW_SINGLE_ACTIVE_WTS.store(

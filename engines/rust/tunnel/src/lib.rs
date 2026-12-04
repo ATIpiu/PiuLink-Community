@@ -29,8 +29,8 @@ use zeroize::Zeroizing;
 
 pub const FILE_TRANSFER_PORT: u16 = 48012;
 pub const DESKTOP_FILE_RECEIVE_PORT: u16 = 48013;
-pub const DEFAULT_TCP_PORTS: [u16; 4] = [47984, 47989, 48010, 48011];
-pub const DEFAULT_UDP_PORTS: [u16; 4] = [47998, 47999, 48000, 48010];
+pub const DEFAULT_TCP_PORTS: [u16; 4] = [48984, 48989, 49010, 48011];
+pub const DEFAULT_UDP_PORTS: [u16; 4] = [48998, 48999, 49000, 49010];
 
 const QUIC_QUEUE: usize = 512;
 const MEDIA_QUEUE: usize = 2048;

@@ -35,7 +35,7 @@ public sealed class GameStreamHttpClient
 
     public async Task<string> GetPublicServerInfoAsync(CancellationToken token) => await GetAsync(false, _endpoint.Port, "serverinfo", null, token);
     public static GameStreamHostInfo ParseServerInfo(string xml) => new(
-        Value(xml, "appversion"), Optional(xml, "GfeVersion"), int.TryParse(Optional(xml, "HttpsPort"), out var hp) ? hp : 47984,
+        Value(xml, "appversion"), Optional(xml, "GfeVersion"), int.TryParse(Optional(xml, "HttpsPort"), out var hp) ? hp : 48984,
         int.TryParse(Optional(xml, "ServerCodecModeSupport"), out var codecs) ? codecs : 1,
         int.TryParse(Optional(xml, "currentgame"), out var game) ? game : 0, Optional(xml, "PairStatus") == "1",
         Optional(xml, "mac") is { } mac && mac != "00:00:00:00:00:00" ? mac : null,
