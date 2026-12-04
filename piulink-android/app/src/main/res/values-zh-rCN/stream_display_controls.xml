@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="stream_super_screen">超级屏</string>
-    <string name="stream_super_screen_explained">关掉所有实体显示器，用一块虚拟屏集中应用窗口。</string>
+    <string name="stream_super_screen_explained">熄灭实体屏幕，独立虚拟桌面串流</string>
     <string name="stream_enable_super_screen">开启</string>
     <string name="stream_disable_super_screen">关闭</string>
+    <string name="stream_super_screen_enabling_live">正在切换至超级屏…</string>
+    <string name="stream_super_screen_disabling_live">正在切回实体显示器…</string>
     <string name="stream_super_screen_transition">开启后，电脑会关掉所有实体显示器，并把应用窗口集中到超级屏。切换时串流会短暂中断。</string>
     <string name="stream_only_display">只用这台显示器并集中窗口</string>
     <string name="stream_only_display_transition">关闭其他显示器，并把应用窗口集中到这台显示器。切换时串流会短暂中断。</string>

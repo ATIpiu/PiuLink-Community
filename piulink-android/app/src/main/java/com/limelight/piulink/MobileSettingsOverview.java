@@ -283,14 +283,21 @@ final class MobileSettingsOverview extends LinearLayout {
 
     private void bindLiveToggleState(View tile, ImageView icon, TextView state, boolean on) {
         tile.setActivated(on);
+        GradientDrawable surface = new GradientDrawable();
+        surface.setCornerRadius(dp(18));
+        surface.setColor(activity.getColor(on ? R.color.piulink_surface_secondary : R.color.piulink_surface));
+        surface.setStroke(Math.max(1, dp(1)),
+                activity.getColor(on ? R.color.airbuddy_input_rim : R.color.airbuddy_glass_rim_subtle));
+        tile.setBackground(surface);
+
         state.setText(on ? R.string.settings_on_state : R.string.settings_off_state);
-        state.setTextColor(activity.getColor(on ? R.color.piulink_success : R.color.piulink_text_secondary));
-        icon.setColorFilter(activity.getColor(on ? R.color.piulink_success : R.color.piulink_text_secondary));
+        state.setTextColor(activity.getColor(on ? R.color.piulink_text_primary : R.color.piulink_text_secondary));
+        icon.setColorFilter(activity.getColor(on ? R.color.piulink_on_accent : R.color.piulink_text_secondary));
         GradientDrawable badge = new GradientDrawable();
         badge.setCornerRadius(dp(11));
-        badge.setColor(activity.getColor(on ? R.color.airbuddy_online_badge_bg : R.color.piulink_surface_secondary));
+        badge.setColor(activity.getColor(on ? R.color.piulink_blue : R.color.piulink_surface_secondary));
         badge.setStroke(Math.max(1, dp(1)),
-                activity.getColor(on ? R.color.airbuddy_online_badge_rim : R.color.airbuddy_input_rim));
+                activity.getColor(on ? R.color.piulink_blue : R.color.airbuddy_input_rim));
         icon.setBackground(badge);
     }
 

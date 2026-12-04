@@ -90,6 +90,9 @@ public final class SettingsPanel extends LinearLayout {
         checkUpdates.setOnClickListener(v -> activity.startActivity(
                 new android.content.Intent(activity, com.limelight.preferences.UpdateActivity.class)));
         com.limelight.utils.FluidMotion.installPressSpring(checkUpdates);
+        if (touch) {
+            checkUpdates.setVisibility(GONE);
+        }
         header.addView(checkUpdates, new LayoutParams(-2, -2));
         if (touch) {
             title.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));

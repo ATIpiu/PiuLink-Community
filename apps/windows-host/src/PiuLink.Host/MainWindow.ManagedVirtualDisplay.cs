@@ -125,6 +125,7 @@ public partial class MainWindow
         _pendingDisplayScale = null;
         if (DisplayTopologyService.ReadDesktopState().PhysicalOnly)
             WindowPlacementService.CaptureSessionDesktop(idleDesktop.Layout);
+        await VirtualDisplayControlService.EnsureCuratedSettingsAsync(token);
         var entry = await BeginManagedVirtualLeaseAsync(before, true, credential, token);
         var slot = await WaitForManagedVirtualTargetAsync();
         token.ThrowIfCancellationRequested();
@@ -239,5 +240,256 @@ public partial class MainWindow
         var next = entry with { ManagedVirtual = null };
         DisplayRecoveryJournal.Save(next);
         return next;
+    }
+
+    private async Task<(DisplayRecoveryJournal.Entry Entry, string CaptureKey, SunshineApiClient.VideoSize Encoded)> EnterLiveSuperScreenAsync(
+        DisplayRecoveryJournal.Entry entry, string owner, DisplayCompanionServer.SessionDisplayCommand command,
+        SunshineApiClient.ManagedVirtualDisplayStatus managedStatus, SunshineDeviceCredential credential, CancellationToken token)
+    {
+        if (entry.Exclusive && entry.ManagedVirtual?.SuperScreen == true && entry.CaptureKey != null)
+        {
+            var currentSize = await ReadLiveVideoSizeWithRetryAsync(command.SessionId, owner, credential);
+            return (entry, entry.CaptureKey, currentSize);
+        }
+        if (!DisplayTopologyService.HasKnownPhysicalDisplay())
+            throw new InvalidOperationException("output_protected");
+
+        var currentDesktop = DisplayTopologyService.ReadDesktopState();
+        if (currentDesktop.PhysicalOnly)
+        {
+            _physicalDesktopSnapshot ??= entry.Desktop;
+            _physicalDisplayRecovery.CaptureBaseline(entry.Desktop.Layout);
+            WindowPlacementService.CaptureSessionDesktop(entry.Desktop.Layout);
+        }
+
+        // If a virtual extension was open on this session, detach it cleanly before switching to exclusive Super Screen.
+        if (entry.ManagedVirtual is { SuperScreen: false } ext && entry.CaptureKey != null)
+        {
+            var liveExt = DisplayTopologyService.ManagedVirtualTargets(DisplayRecoveryJournal.ManagedVirtualAdapterInstance)
+                .Where(t => t.Source != null).ToArray();
+            if (liveExt.Length == 1 && liveExt[0].Key != entry.CaptureKey)
+                DisplayTopologyService.SetSessionOutput(entry.CaptureKey, liveExt[0].Key, false);
+            entry = entry with { ManagedVirtual = new(true, ext.InitiallyEnabled) };
+            DisplayRecoveryJournal.Save(entry);
+        }
+
+        var useManaged = managedStatus.Available &&
+            (string.IsNullOrEmpty(command.Key) ||
+             string.Equals(command.Key, DisplayCompanionServer.ManagedVirtualDisplayId, StringComparison.OrdinalIgnoreCase));
+
+        try
+        {
+            await VirtualDisplayControlService.EnsureCuratedSettingsAsync(token);
+            SunshineDisplay target;
+            string nextKey;
+            string activeSource;
+            SunshineDisplayState state;
+
+            if (useManaged)
+            {
+                entry = await BeginManagedVirtualLeaseAsync(entry, true, credential, token);
+                var slot = await WaitForManagedVirtualTargetAsync();
+                DisplayTopologyService.ActivateManagedVirtualDesktopOnly(DisplayRecoveryJournal.ManagedVirtualAdapterInstance, slot.Key);
+                slot = await WaitForManagedVirtualTargetAsync(slot.Key, active: true);
+                activeSource = slot.Source!;
+                nextKey = slot.Key;
+                ApplyBestVirtualModeIfRequested(activeSource, command.Width, command.Height, command.Fps);
+                (state, target) = await FindManagedVirtualCaptureAsync(credential, activeSource);
+                entry = entry with
+                {
+                    CaptureKey = nextKey,
+                    PreparedDeviceId = target.DeviceId,
+                    Exclusive = true,
+                    TransientRoute = true,
+                    ForceDesktopRedrive = true,
+                    ManagedVirtual = entry.ManagedVirtual! with { SuperScreen = true, TargetDeviceId = target.DeviceId, TargetKey = nextKey }
+                };
+            }
+            else
+            {
+                state = await _sunshineApi.GetDisplayStateAsync(credential.Username, credential.Secret, token);
+                target = state.Displays.FirstOrDefault(d => d.IsVirtual &&
+                    (string.IsNullOrEmpty(command.Key) || string.Equals(d.DeviceId, command.Key, StringComparison.OrdinalIgnoreCase)))
+                    ?? throw new InvalidOperationException("output_unavailable");
+                DisplayTopologyService.ActivateVirtualDesktopOnly(target.DisplayName, target.FriendlyName);
+                activeSource = DisplayTopologyService.GetSingleActiveVirtualDisplayName() ?? target.DisplayName;
+                ApplyBestVirtualModeIfRequested(activeSource, command.Width, command.Height, command.Fps);
+                state = await _sunshineApi.GetDisplayStateAsync(credential.Username, credential.Secret, CancellationToken.None);
+                target = state.Displays.FirstOrDefault(d => string.Equals(d.DeviceId, target.DeviceId, StringComparison.OrdinalIgnoreCase)) ?? target;
+                nextKey = DisplayTopologyService.CaptureOutputKey(activeSource, target.FriendlyName)
+                    ?? throw new InvalidOperationException("outputs_changed");
+                entry = entry with
+                {
+                    CaptureKey = nextKey,
+                    PreparedDeviceId = target.DeviceId,
+                    Exclusive = true,
+                    TransientRoute = true,
+                    ForceDesktopRedrive = true
+                };
+            }
+
+            var actualMode = DisplayTopologyService.GetCaptureDesktopMode(nextKey)?.Current;
+            var previousVideo = await ReadLiveVideoSizeWithRetryAsync(command.SessionId, owner, credential);
+            var desiredFps = command.Fps is >= 15 and <= 240 ? command.Fps.Value : (previousVideo.Fps > 0 ? previousVideo.Fps : 60);
+            var desiredVideo = actualMode != null
+                ? new SunshineApiClient.VideoSize(actualMode.Width, actualMode.Height, desiredFps)
+                : new SunshineApiClient.VideoSize(previousVideo.Width, previousVideo.Height, desiredFps);
+
+            var encoded = await SwitchLiveCaptureWithRetryAsync(command.SessionId, owner, target.DeviceId, desiredVideo, credential);
+            DisplayRecoveryJournal.Save(entry);
+            _displayState = state with { SelectedDeviceId = target.DeviceId, ExclusiveDisplay = true, SmartDisplay = command.Width.HasValue };
+            WindowPlacementService.BeginSessionDesktopTransition();
+            return (entry, nextKey, encoded);
+        }
+        catch (Exception original)
+        {
+            try
+            {
+                DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: true);
+                if (entry.ManagedVirtual is { InitiallyEnabled: false })
+                    await DisplayRecoveryJournal.RestoreManagedDriverAsync(_sunshineApi, credential);
+            }
+            catch (Exception rollback)
+            {
+                throw new InvalidOperationException("output_restore_pending", new AggregateException(original, rollback));
+            }
+            throw new InvalidOperationException("output_unavailable", original);
+        }
+    }
+
+    private async Task<(DisplayRecoveryJournal.Entry Entry, string CaptureKey, SunshineApiClient.VideoSize Encoded)> ExitLiveSuperScreenAsync(
+        DisplayRecoveryJournal.Entry entry, string owner, DisplayCompanionServer.SessionDisplayCommand command,
+        SunshineDeviceCredential credential, CancellationToken token)
+    {
+        if (!DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: true))
+            throw new InvalidOperationException("output_restore_pending");
+
+        if (entry.ManagedVirtual is { InitiallyEnabled: false })
+        {
+            try { await DisplayRecoveryJournal.RestoreManagedDriverAsync(_sunshineApi, credential); }
+            catch (Exception error) when (error is IOException or HttpRequestException)
+            {
+                throw new InvalidOperationException("output_restore_pending", error);
+            }
+        }
+
+        SunshineDisplayState? state = null;
+        SunshineDisplay? target = null;
+        var deadline = Stopwatch.StartNew();
+        do
+        {
+            state = await _sunshineApi.GetDisplayStateAsync(credential.Username, credential.Secret, CancellationToken.None);
+            var physicals = state.Displays.Where(d => !d.IsVirtual && d.Bounds != null).ToArray();
+            target = (!string.IsNullOrEmpty(command.Key)
+                ? physicals.FirstOrDefault(d => string.Equals(d.DeviceId, command.Key, StringComparison.OrdinalIgnoreCase))
+                : null)
+                ?? physicals.FirstOrDefault(d => d.IsPrimary)
+                ?? physicals.FirstOrDefault();
+            if (target != null && Guid.TryParse(target.DeviceId, out _)) break;
+            await Task.Delay(125, token);
+        }
+        while (deadline.Elapsed < TimeSpan.FromSeconds(4));
+
+        if (state == null || target == null)
+            throw new InvalidOperationException("output_restore_pending");
+
+        var nextKey = DisplayTopologyService.CaptureOutputKey(target.DisplayName, target.FriendlyName)
+            ?? throw new InvalidOperationException("outputs_changed");
+
+        if (command.Width is > 0 && command.Height is > 0)
+        {
+            try
+            {
+                DisplayTopologyService.ResizeCaptureDesktop(nextKey, nextKey, command.Width.Value, command.Height.Value,
+                    virtualOnly: false, preferredFps: command.Fps);
+            }
+            catch (InvalidOperationException)
+            {
+                // Keep the restored native physical desktop mode if the requested size is unsupported.
+            }
+        }
+
+        var actualDesktop = DisplayTopologyService.GetCaptureDesktopMode(nextKey)?.Current;
+        var previousVideo = await ReadLiveVideoSizeWithRetryAsync(command.SessionId, owner, credential);
+        var desiredFps = command.Fps is >= 15 and <= 240 ? command.Fps.Value : (previousVideo.Fps > 0 ? previousVideo.Fps : 60);
+        var desiredVideo = actualDesktop != null
+            ? new SunshineApiClient.VideoSize(actualDesktop.Width, actualDesktop.Height, desiredFps)
+            : new SunshineApiClient.VideoSize(target.Width ?? previousVideo.Width, target.Height ?? previousVideo.Height, desiredFps);
+
+        var encoded = await SwitchLiveCaptureWithRetryAsync(command.SessionId, owner, target.DeviceId, desiredVideo, credential);
+        var next = entry with
+        {
+            CaptureKey = nextKey,
+            PreparedDeviceId = target.DeviceId,
+            Exclusive = false,
+            TransientRoute = true,
+            ManagedVirtual = null
+        };
+        DisplayRecoveryJournal.Save(next);
+        _displayState = state with { SelectedDeviceId = target.DeviceId, ExclusiveDisplay = false, SmartDisplay = false };
+        var currentDesktop = DisplayTopologyService.ReadDesktopState();
+        WindowPlacementService.ObserveSessionDesktop(currentDesktop.PhysicalOnly, currentDesktop.Layout);
+        return (next, nextKey, encoded);
+    }
+
+    private static void ApplyBestVirtualModeIfRequested(string source, int? width, int? height, int? fps)
+    {
+        var modes = DisplayTopologyService.GetDisplayModes(source);
+        if (modes.Count == 0) return;
+        var desiredHz = fps is >= 30 and <= 480 ? fps.Value : 60;
+        if (width is > 0 && height is > 0)
+        {
+            var exactSize = modes.Where(m => m.Width == width.Value && m.Height == height.Value).ToArray();
+            if (exactSize.Length > 0)
+            {
+                var chosen = DisplayTopologyService.SelectClosestRefreshMode(exactSize, desiredHz);
+                DisplayTopologyService.SetTemporaryDisplayMode(source, chosen.Width, chosen.Height, chosen.Fps);
+                return;
+            }
+            // Pick the closest aspect-ratio & pixel-count match if exact tablet panel size isn't in EDID.
+            var targetAspect = width.Value / (double)height.Value;
+            var targetPixels = (double)width.Value * height.Value;
+            var closest = modes
+                .GroupBy(m => (m.Width, m.Height))
+                .OrderBy(g => Math.Abs((g.Key.Width / (double)g.Key.Height) - targetAspect))
+                .ThenBy(g => Math.Abs(Math.Log(((double)g.Key.Width * g.Key.Height) / targetPixels)))
+                .First();
+            var best = DisplayTopologyService.SelectClosestRefreshMode(closest, desiredHz);
+            DisplayTopologyService.SetTemporaryDisplayMode(source, best.Width, best.Height, best.Fps);
+        }
+    }
+
+    private async Task<SunshineApiClient.VideoSize> ReadLiveVideoSizeWithRetryAsync(
+        string sessionId, string owner, SunshineDeviceCredential credential)
+    {
+        var deadline = Stopwatch.StartNew();
+        for (;;)
+        {
+            try
+            {
+                return await _sunshineApi.LiveVideoModeAsync(sessionId, owner, credential.Username, credential.Secret, null, CancellationToken.None);
+            }
+            catch (Exception ex) when ((ex is HttpRequestException or InvalidDataException) && deadline.Elapsed < TimeSpan.FromMilliseconds(2800))
+            {
+                await Task.Delay(90);
+            }
+        }
+    }
+
+    private async Task<SunshineApiClient.VideoSize> SwitchLiveCaptureWithRetryAsync(
+        string sessionId, string owner, string output, SunshineApiClient.VideoSize desired, SunshineDeviceCredential credential)
+    {
+        var deadline = Stopwatch.StartNew();
+        for (;;)
+        {
+            try
+            {
+                return await _sunshineApi.LiveSwitchCaptureAsync(sessionId, owner, output, desired, credential.Username, credential.Secret, CancellationToken.None);
+            }
+            catch (Exception ex) when ((ex is HttpRequestException or InvalidDataException) && deadline.Elapsed < TimeSpan.FromMilliseconds(3500))
+            {
+                await Task.Delay(120);
+            }
+        }
     }
 }

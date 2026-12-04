@@ -2355,15 +2355,25 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private android.widget.Switch addStreamSwitch(LinearLayout page, int label, boolean checked) {
         android.widget.Switch toggle = new android.widget.Switch(this);
         toggle.setText(label);
-        toggle.setTextColor(android.graphics.Color.WHITE);
-        toggle.setTextSize(16);
+        toggle.setTextColor(0xFFF4F4F6);
+        toggle.setTextSize(15f);
+        toggle.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         toggle.setMinHeight(dpToPixels(48));
         toggle.setChecked(checked);
+        toggle.setShowText(false);
+        toggle.setThumbDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        toggle.setTrackDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_ios_capsule_switch, 0);
+        toggle.setCompoundDrawablePadding(dpToPixels(12));
         toggle.setFocusable(true);
         toggle.setFocusableInTouchMode(false);
         toggle.setBackgroundResource(R.drawable.bg_stream_action);
-        toggle.setPaddingRelative(dpToPixels(12), dpToPixels(6), dpToPixels(12), dpToPixels(6));
-        page.addView(toggle);
+        toggle.setPaddingRelative(dpToPixels(14), dpToPixels(8), dpToPixels(14), dpToPixels(8));
+        com.limelight.utils.FluidMotion.installPressSpring(toggle, 0.985f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dpToPixels(7);
+        page.addView(toggle, lp);
         return toggle;
     }
 
@@ -3166,9 +3176,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         LinearLayout screen = streamMenuPage(StreamMenuTab.SCREEN);
         streamDisplayContent = findViewById(R.id.streamMenuDisplayContent);
-        TextView display = addStreamMenuButton(screen, R.drawable.ic_computer, R.string.quick_switch_screen,
-                view -> revealStreamMonitors());
-        if (UiHelper.isTouchscreenClient(this)) installDisplaySwipe(display);
+        if (television) {
+            TextView display = addStreamMenuButton(screen, R.drawable.ic_computer, R.string.quick_switch_screen,
+                    view -> revealStreamMonitors());
+            if (UiHelper.isTouchscreenClient(this)) installDisplaySwipe(display);
+        }
         if (usesBottomShortcuts()) {
             addStreamMenuButton(screen, R.drawable.ic_computer, R.string.save_desktop_cover, view -> {
                 setStreamMenuOpen(false, false);
@@ -3266,17 +3278,32 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void setupStreamMenuTabs(LinearLayout tabs) {
+        float density = getResources().getDisplayMetrics().density;
+        android.graphics.drawable.GradientDrawable track = new android.graphics.drawable.GradientDrawable();
+        track.setColor(0xFF141519);
+        track.setCornerRadius(999f * density);
+        track.setStroke(Math.max(1, Math.round(density)), 0xFF282A31);
+        tabs.setBackground(track);
+        int pad = dpToPixels(3);
+        tabs.setPadding(pad, pad, pad, pad);
+        if (tabs.getParent() instanceof View) {
+            View scroll = (View) tabs.getParent();
+            LinearLayout.LayoutParams slp = (LinearLayout.LayoutParams) scroll.getLayoutParams();
+            slp.bottomMargin = dpToPixels(12);
+            scroll.setLayoutParams(slp);
+        }
         for (StreamMenuTab tab : StreamMenuTab.values()) {
             TextView button = new TextView(this);
             button.setText(tab.label);
-            button.setTextSize(14);
+            button.setTextSize(13.5f);
+            button.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
             button.setSingleLine(true);
             button.setGravity(android.view.Gravity.CENTER);
-            button.setMinHeight(dpToPixels(48));
-            button.setMinWidth(dpToPixels(48));
-            button.setPaddingRelative(dpToPixels(8), dpToPixels(4), dpToPixels(8), dpToPixels(4));
-            button.setBackgroundResource(R.drawable.bg_stream_action);
+            button.setMinHeight(dpToPixels(38));
+            button.setMinWidth(dpToPixels(52));
+            button.setPaddingRelative(dpToPixels(10), dpToPixels(4), dpToPixels(10), dpToPixels(4));
             button.setFocusable(true);
+            com.limelight.utils.FluidMotion.installPressSpring(button, 0.96f);
             button.setOnClickListener(view -> selectStreamMenuTab(tab, false));
             button.setAccessibilityDelegate(new View.AccessibilityDelegate() {
                 @Override
@@ -3289,7 +3316,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 }
             });
             streamTabButtons[tab.ordinal()] = button;
-            tabs.addView(button, new LinearLayout.LayoutParams(-2, -1, 1));
+            tabs.addView(button, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         }
         tabs.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override
@@ -3310,11 +3337,20 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private void selectStreamMenuTab(StreamMenuTab selected, boolean focus) {
         boolean changed = selected != selectedStreamTab;
         selectedStreamTab = selected;
+        float density = getResources().getDisplayMetrics().density;
         for (StreamMenuTab tab : StreamMenuTab.values()) {
             boolean active = tab == selected;
             TextView button = streamTabButtons[tab.ordinal()];
             button.setSelected(active);
-            button.setTextColor(active ? 0xFFF4F4F6 : 0xFF9E9FA7);
+            button.setTextColor(active ? 0xFF121316 : 0xFF989CA8);
+            if (active) {
+                android.graphics.drawable.GradientDrawable pill = new android.graphics.drawable.GradientDrawable();
+                pill.setColor(0xFFF2F3F7);
+                pill.setCornerRadius(999f * density);
+                button.setBackground(pill);
+            } else {
+                button.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+            }
             streamMenuPage(tab).setVisibility(active ? View.VISIBLE : View.GONE);
         }
         if (changed) streamMenuScroll.scrollTo(0, 0);
@@ -3590,6 +3626,15 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 Surface surface = streamView.getHolder().getSurface();
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && surface.isValid())
                     surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+            }
+            @Override
+            public void superScreenSwitched(boolean superScreen, int width, int height, int fps) {
+                getIntent().putExtra(EXTRA_SUPER_SCREEN, superScreen);
+                if (width > 0 && height > 0) {
+                    onVideoSizeRendered(width, height);
+                    onLiveCaptureChanged(width, height);
+                }
+                if (fps > 0) applied(fps);
             }
         };
         String profile = MonitorSelection.displayProfile(host, getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false));
@@ -5616,7 +5661,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         getIntent().getStringExtra(EXTRA_HOST),
                         getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false),
                         getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION),
-                        Game.this::onLiveCaptureChanged);
+                        (w, h) -> {
+                            onVideoSizeRendered(w, h);
+                            onLiveCaptureChanged(w, h);
+                        });
                 if (spinner != null && !firstVideoFrameRendered)
                     spinner.setMessage(getString(R.string.connection_waiting_first_frame));
                 com.limelight.utils.ReminderNotifications.show(Game.this, R.string.reminder_stream_connected,

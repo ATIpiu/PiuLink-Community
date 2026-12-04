@@ -242,6 +242,107 @@ internal sealed partial class VirtualDisplayControlService
         throw new InvalidOperationException("creation_unconfirmed");
     }
 
+    internal static bool UpgradeVddSettingsXml()
+    {
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\MikeTheTech\VirtualDisplayDriver");
+            var directory = key?.GetValue("VDDPATH") as string ?? @"C:\VirtualDisplayDriver";
+            var xmlPath = Path.Combine(directory, "vdd_settings.xml");
+            if (!File.Exists(xmlPath)) return false;
+
+            var document = System.Xml.Linq.XDocument.Load(xmlPath);
+            var root = document.Root;
+            if (root is null) return false;
+            var customEdid = (string?)root.Element("options")?.Element("CustomEdid");
+            if (string.Equals(customEdid?.Trim(), "true", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            var changed = false;
+            var rawBytes = File.ReadAllBytes(xmlPath);
+            if (rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF)
+                changed = true;
+
+            var global = root.Element("global");
+            if (global != null)
+            {
+                var existingRates = global.Elements("g_refresh_rate")
+                    .Select(e => int.TryParse(e.Value.Trim(), out var hz) ? hz : -1)
+                    .ToHashSet();
+                foreach (var hz in new[] { 60, 90, 120, 144, 165 })
+                {
+                    if (existingRates.Add(hz))
+                    {
+                        global.Add(new System.Xml.Linq.XElement("g_refresh_rate", hz));
+                        changed = true;
+                    }
+                }
+            }
+
+            var resolutions = root.Element("resolutions");
+            if (resolutions != null)
+            {
+                (int Width, int Height)[] safeCurated =
+                [
+                    (800, 600),
+                    (1280, 720), (1366, 768), (1920, 1080), (2560, 1440), (3840, 2160),
+                    (1920, 1200), (2560, 1600), (2880, 1800),
+                    (2160, 1440), (2880, 1920), (3408, 2272),
+                    (2048, 1536), (2732, 2048),
+                    (3440, 1440)
+                ];
+
+                var existingPairs = resolutions.Elements("resolution")
+                    .Select(r => (
+                        W: int.TryParse(r.Element("width")?.Value.Trim(), out var w) ? w : 0,
+                        H: int.TryParse(r.Element("height")?.Value.Trim(), out var h) ? h : 0))
+                    .Where(p => p.W > 0 && p.H > 0)
+                    .ToHashSet();
+
+                // Keep (resolutions * (1 + g_refresh_rates)) strictly <= 128 IddCx mode limit.
+                if (existingPairs.Count > 15)
+                {
+                    resolutions.RemoveNodes();
+                    existingPairs.Clear();
+                    changed = true;
+                }
+
+                foreach (var (w, h) in safeCurated)
+                {
+                    if (existingPairs.Add((w, h)))
+                    {
+                        resolutions.Add(new System.Xml.Linq.XElement("resolution",
+                            new System.Xml.Linq.XElement("width", w),
+                            new System.Xml.Linq.XElement("height", h),
+                            new System.Xml.Linq.XElement("refresh_rate", 30)));
+                        changed = true;
+                    }
+                }
+            }
+
+            if (!changed) return false;
+
+            var tempPath = xmlPath + ".piulink.tmp";
+            using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var writer = new StreamWriter(fs, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+            {
+                document.Save(writer);
+            }
+            File.Move(tempPath, xmlPath, overwrite: true);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException)
+        {
+            return false;
+        }
+    }
+
+    internal static Task<bool> EnsureCuratedSettingsAsync(CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        return Task.FromResult(UpgradeVddSettingsXml());
+    }
+
     private static bool IsAllowedInstalledDevice(string instanceId)
     {
         if (!AllowedInstanceId().IsMatch(instanceId))

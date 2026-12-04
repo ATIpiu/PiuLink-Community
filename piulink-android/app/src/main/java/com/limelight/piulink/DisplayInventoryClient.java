@@ -489,6 +489,21 @@ final class DisplayInventoryClient {
         return new Mode(requested.width, requested.height, actual.optInt("fps"));
     }
 
+    static Mode confirmedSessionSwitchMode(JSONObject response, boolean superScreen) throws SessionError {
+        JSONObject desktop = response.optJSONObject(superScreen ? "virtualDesktop" : "captureDesktop");
+        if (desktop == null) desktop = response.optJSONObject("captureDesktop");
+        JSONObject actual = desktop == null ? null : desktop.optJSONObject("current");
+        JSONObject video = response.optJSONObject("encodedVideo");
+        int width = video != null && video.optInt("width") > 0
+                ? video.optInt("width") : (actual == null ? 0 : actual.optInt("width"));
+        int height = video != null && video.optInt("height") > 0
+                ? video.optInt("height") : (actual == null ? 0 : actual.optInt("height"));
+        int fps = video != null && video.optInt("fps") > 0
+                ? video.optInt("fps") : (actual == null ? 60 : Math.max(1, actual.optInt("fps", 60)));
+        if (width <= 0 || height <= 0) throw new SessionError("outputs_changed");
+        return new Mode(width, height, fps);
+    }
+
     static JSONObject sessionDisplays(Context context, String host, String sessionId, String action,
                                       String key, int expectedCount, boolean automaticRead) throws Exception {
         return sessionDisplays(context, host, sessionId, action, key, expectedCount, automaticRead, null);
@@ -497,11 +512,22 @@ final class DisplayInventoryClient {
     static JSONObject sessionDisplays(Context context, String host, String sessionId, String action,
                                       String key, int expectedCount, boolean automaticRead, Mode mode) throws Exception {
         JSONObject request = new JSONObject().put("sessionId", sessionId).put("action", action);
-        if (key != null) request.put("key", key);
+        if (key != null && !key.isEmpty()) request.put("key", key);
         if (expectedCount >= 0) request.put("expectedCount", expectedCount);
-        if (mode != null) request.put("width", mode.width).put("height", mode.height);
-        if ("stream-mode".equals(action)) request.put("fps", mode.fps);
-        boolean changesVirtualDevice = "extend-virtual".equals(action) || "close-virtual-extension".equals(action);
+        if (mode != null && mode.width > 0 && mode.height > 0) {
+            request.put("width", mode.width).put("height", mode.height);
+        }
+        if (mode != null && mode.fps > 0 && ("stream-mode".equals(action)
+                || "resize-display-stream".equals(action)
+                || "resize-stream".equals(action)
+                || "enter-super-screen".equals(action)
+                || "exit-super-screen".equals(action))) {
+            request.put("fps", mode.fps);
+        }
+        boolean changesVirtualDevice = "extend-virtual".equals(action)
+                || "close-virtual-extension".equals(action)
+                || "enter-super-screen".equals(action)
+                || "exit-super-screen".equals(action);
         int timeout = automaticRead ? PEER_CONNECT_TIMEOUT_MS : changesVirtualDevice ? 30_000 : 15_000;
         JSONObject result = postSession(context, host, "/v1/displays/session", request, timeout, null);
         invalidate(host);

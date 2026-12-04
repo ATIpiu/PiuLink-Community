@@ -91,20 +91,40 @@ internal static partial class DisplayTopologyService
     {
         var source = CaptureSource(captureKey, virtualOnly);
         if (source == null || CurrentDesktopMode(source) is not { } current) return null;
-        return new(captureKey!, current, GetDisplayModes(source).Where(m => m.Fps == current.Fps).ToArray());
+        var allModes = GetDisplayModes(source);
+        var selectedModes = allModes
+            .GroupBy(m => (m.Width, m.Height))
+            .Select(group => SelectClosestRefreshMode(group, current.Fps))
+            .OrderBy(m => m.Width)
+            .ThenBy(m => m.Height)
+            .ToArray();
+        return new(captureKey!, current, selectedModes);
+    }
+
+    internal static DisplayMode SelectClosestRefreshMode(IEnumerable<DisplayMode> candidates, int desiredFps)
+    {
+        return candidates
+            .OrderBy(m => m.Fps == desiredFps ? 0 : 1)
+            .ThenBy(m => Math.Abs(m.Fps - desiredFps))
+            .ThenByDescending(m => m.Fps <= desiredFps ? 1 : 0)
+            .ThenByDescending(m => m.Fps)
+            .First();
     }
 
     internal static void ResizeVirtualDesktop(string captureKey, string expectedKey, int width, int height) =>
         ResizeCaptureDesktop(captureKey, expectedKey, width, height, virtualOnly: true);
 
-    internal static void ResizeCaptureDesktop(string captureKey, string expectedKey, int width, int height, bool virtualOnly)
+    internal static DisplayMode ResizeCaptureDesktop(string captureKey, string expectedKey, int width, int height,
+        bool virtualOnly, int? preferredFps = null)
     {
         if (captureKey != expectedKey) throw new InvalidOperationException("outputs_changed");
         var source = CaptureSource(captureKey, virtualOnly) ?? throw new InvalidOperationException("output_protected");
         if (CurrentDesktopMode(source) is not { } before) throw new InvalidOperationException("outputs_changed");
-        var requested = new DisplayMode(width, height, before.Fps);
-        if (requested == before) return;
-        if (!GetDisplayModes(source).Contains(requested)) throw new InvalidOperationException("display_mode_unavailable");
+        var targetFps = preferredFps is > 0 ? preferredFps.Value : before.Fps;
+        var matchingSize = GetDisplayModes(source).Where(m => m.Width == width && m.Height == height).ToArray();
+        if (matchingSize.Length == 0) throw new InvalidOperationException("display_mode_unavailable");
+        var requested = SelectClosestRefreshMode(matchingSize, targetFps);
+        if (requested == before) return before;
         bool Change(DisplayMode target, bool test) {
             if (CaptureSource(captureKey, virtualOnly) != source) throw new InvalidOperationException("outputs_changed");
             var mode = new DevMode {
@@ -122,6 +142,7 @@ internal static partial class DisplayTopologyService
             return false;
         }
         ApplyLiveMode(before, requested, Change, Confirm);
+        return requested;
     }
 
     internal static void ApplyLiveMode(DisplayMode before, DisplayMode requested,

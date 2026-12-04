@@ -715,14 +715,34 @@ fn handle<R: BufRead>(
         if obj["action"] == "capture" {
             let id = get("requestId")?;
             let output = get("output")?;
+            let number = |key: &str| -> Result<u32> {
+                Ok(match obj.get(key) {
+                    None => 0,
+                    Some(value) => value.as_u64().context("invalid video mode field")?.try_into()?,
+                })
+            };
+            let width = number("width")?;
+            let height = number("height")?;
+            let fps = number("fps")?;
             ensure!(
                 obj["ready"] == true && id.len() == 36 && !output.is_empty() && output.len() <= 64,
                 "invalid capture request"
             );
-            host.sessions.with_live_capture(id, &owner, |live| {
+            let (enc_width, enc_height, enc_fps) = host.sessions.with_live_capture(id, &owner, |live| {
                 crate::display::output_index(output)?;
-                live.select(output)
+                live.select_with_mode(output, width, height, fps)
             })?;
+            return Ok((
+                200,
+                json!({
+                    "status": true,
+                    "output": output,
+                    "width": enc_width,
+                    "height": enc_height,
+                    "fps": enc_fps
+                }),
+            )
+                .into());
         } else {
             gate.prepare(&obj, || host.sessions.display_busy(&owner))?;
         }

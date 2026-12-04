@@ -344,6 +344,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
         0,
     );
+    owned_vdd_broker::heal_failed_mttvdd_on_startup();
     let mut worker: Option<Worker> = None;
     let mut tray_session = None;
     let mut retry = std::time::Instant::now();
