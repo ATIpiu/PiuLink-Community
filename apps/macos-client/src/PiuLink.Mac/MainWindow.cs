@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -475,13 +476,15 @@ public sealed partial class MainWindow : Window
     }
     private void RenderHosts(Guid? selected = null)
     {
-        var names = saved.Select(h => $"{h.Name} · {h.Address}").ToArray();
+        var names = new ObservableCollection<string>(saved.Select(HostChoiceLabel));
         hosts.ItemsSource = managedHosts.ItemsSource = names;
         hosts.SelectedIndex = selected.HasValue ? saved.FindIndex(h => h.Id == selected) : saved.Count > 0 ? 0 : -1;
         managedHosts.SelectedIndex = hosts.SelectedIndex;
         RefreshMacClientRecent();
         UpdateControls();
     }
+
+    private static string HostChoiceLabel(HostProfile host) => $"{host.Name} · {host.Address}";
 
     private async Task DiscoverHosts()
     {
@@ -512,17 +515,30 @@ public sealed partial class MainWindow : Window
         {
             found = await subnet;
         }
+        int added = await SaveDiscoveredHostsAsync(found);
+        status.Text = found.Count == 0 ? "附近没有找到可连接的电脑。" :
+            added == 0 ? "发现的电脑已在列表中。" : $"已发现并添加 {added} 台电脑。";
+    }
+
+    internal async Task<int> SaveDiscoveredHostsAsync(IReadOnlyList<DiscoveredHost> found)
+    {
+        var known = new HashSet<string>(saved.Select(host => host.Address), StringComparer.OrdinalIgnoreCase);
         var additions = found.Where(host => known.Add(host.Address))
             .Select(host => new HostProfile(Guid.NewGuid(), host.Name, host.Address, DateTimeOffset.UtcNow)).ToArray();
-        if (additions.Length != 0)
+        if (additions.Length == 0) return 0;
+
+        var next = saved.Concat(additions).ToList();
+        await repository.SaveAsync(next, lifetime.Token);
+        saved = next;
+        if (OperatingSystem.IsMacOS() && hosts.SelectedIndex >= 0 && hosts.ItemsSource is ObservableCollection<string> choices)
         {
-            var next = saved.Concat(additions).ToList();
-            await repository.SaveAsync(next, lifetime.Token);
-            saved = next;
-            RenderHosts(additions[0].Id);
+            foreach (var addition in additions)
+                choices.Add(HostChoiceLabel(addition));
+            RefreshMacClientRecent();
+            UpdateControls();
         }
-        status.Text = found.Count == 0 ? "附近没有找到可连接的电脑。" :
-            additions.Length == 0 ? "发现的电脑已在列表中。" : $"已发现并添加 {additions.Length} 台电脑。";
+        else RenderHosts(additions[0].Id);
+        return additions.Length;
     }
 
     internal static DiscoveredHost[] MergeDiscoveredHosts(IEnumerable<DiscoveredHost> hosts, IReadOnlySet<string> known) =>

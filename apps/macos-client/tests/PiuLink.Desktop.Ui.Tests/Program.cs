@@ -401,6 +401,19 @@ internal static class Program
             }
             if (OperatingSystem.IsMacOS())
             {
+                Route("远程控制");
+                var selected = Field<ComboBox>("hosts");
+                var applications = Field<ComboBox>("apps");
+                var discovered = new DiscoveredHost("新发现的电脑", "192.0.2.77");
+                selected.SelectedIndex = 1;
+                applications.ItemsSource = new[] { "Desktop", "Steam" };
+                applications.SelectedItem = "Steam";
+                Check(await window.SaveDiscoveredHostsAsync([discovered]) == 1 &&
+                      (await repository.LoadAsync(token)).Any(item => item.Address == discovered.Address),
+                    "the Mac discovery path appends new computers to storage");
+                Check(selected.SelectedIndex == 1 && Field<ComboBox>("managedHosts").SelectedIndex == 1 &&
+                      Equals(applications.SelectedItem, "Steam") && applications.Items.Count == 2,
+                    "Mac LAN discovery preserves the selected computer and loaded apps");
                 await CheckEmptyMacLandingAsync(directory, token);
                 await CheckMacAppListAuthorizationAsync(directory, token);
             }
