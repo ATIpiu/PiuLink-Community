@@ -18,14 +18,14 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.245](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.245) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.363](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.363) |
+| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.250](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.250) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.366](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.366) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.6) |
 | 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.11) |
 | macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.14](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.14) |
 | Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [整合版 0.1.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) |
 
-Android 0.3.363 与 Windows 0.2.245 带来双端深空灰磨砂 Bento 界面与 120Hz 物理弹簧动效全面重构：Windows 首页整合「这台电脑允许远程连接」与「连接其他设备」双区卡片（一键复制连接码与弹出毛玻璃扫码卡），双端设置页以一体式弹簧滑轨胶囊与控制中心发光磁贴取代传统下拉框与复选框，并为移动端弹窗引入实时背景毛玻璃模糊。Android 0.3.358 与 Windows 0.2.240 起已全面统一至纯 Rust 直连隧道与增量更新引擎。
+Android 0.3.366 与 Windows 0.2.250 持续演进双端深空灰磨砂 Bento 界面与 120Hz 物理弹簧动效：Android 0.3.366 全面升级至全新雾面玻璃主页、新建连接弹窗与设置页视觉体系，保留扫码连接、P2P 邀请隧道与串流全功能；Windows 首页整合「这台电脑允许远程连接」与「连接其他设备」双区卡片（一键复制连接码与弹出毛玻璃扫码卡），双端设置页以一体式弹簧滑轨胶囊与控制中心发光磁贴取代传统下拉框与复选框。Android 0.3.358 与 Windows 0.2.240 起已全面统一至纯 Rust 直连隧道与增量更新引擎。
 
 1. Windows 安装整合版后打开 PiuLink。要连接别人，在首页输入邀请链接或电脑地址。要让别人连接自己，在首页分享邀请，再核对连接请求中的设备标识。Android 手机、平板和电视可选通用版。
 2. 第一次连接建议让两台设备使用同一局域网。在客户端发现或手动添加电脑，按提示在 Host 确认配对。
