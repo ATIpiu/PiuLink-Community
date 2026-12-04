@@ -117,6 +117,8 @@ internal static class Program
             (Border Computer, Border Library) ClientCards() => (
                 window.GetVisualDescendants().OfType<Border>().Single(card => card.Classes.Contains("client-target")),
                 window.GetVisualDescendants().OfType<Border>().Single(card => card.Classes.Contains("client-library")));
+            Border LocalHostCard() => window.GetVisualDescendants().OfType<Border>()
+                .Single(card => card.Classes.Contains("client-local-host"));
             void SaveWorkspaceImage(string name)
             {
                 using var image = new RenderTargetBitmap(PixelSize.FromSize(window.ClientSize, 1), new Vector(96, 96));
@@ -230,9 +232,11 @@ internal static class Program
                         text.Classes.Contains("client-status-text") && text.Text == Field<TextBlock>("status").Text),
                     "Mac landing displays the live connection status");
                 var (computer, library) = ClientCards();
-                Check(Position(library).Y > Position(computer).Y && Position(library).X == Position(computer).X &&
-                      Math.Abs(library.Bounds.Width - computer.Bounds.Width) < 1,
-                    "the wide Client aligns the app library with the selected computer");
+                var local = LocalHostCard();
+                Check(Position(local).Y == Position(computer).Y && Position(local).X > Position(computer).X &&
+                      Position(library).Y > Position(computer).Y && Position(library).X == Position(computer).X &&
+                      Math.Abs(Position(library).X + library.Bounds.Width - Position(local).X - local.Bounds.Width) < 1,
+                    "the wide Mac dashboard places both connection roles beside each other above the full-width app library");
                 var remoteApps = Field<ComboBox>("apps");
                 remoteApps.ItemsSource = new[] { "Desktop", "Steam" };
                 remoteApps.SelectedItem = "Desktop";
@@ -282,7 +286,9 @@ internal static class Program
                 var reset = (await repository.LoadAsync(token)).Single(host => host.Id == first.Id);
                 Check(reset.Remark is null && reset.DisplayName == first.Name,
                     "clearing the Mac device remark restores the original host name");
-                Route("本机被控");
+                Route("连接");
+                await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                Control<Button>("管理本机被控").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
                 var hostSections = window.GetVisualDescendants().OfType<RadioButton>()
                     .Where(button => button.GroupName == "MacHostSections").ToArray();
@@ -524,8 +530,10 @@ internal static class Program
                     viewport.Offset = default;
                     await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
                     var (computer, library) = ClientCards();
-                    Check(Position(library).Y > Position(computer).Y && Position(library).X == Position(computer).X,
-                        "the narrow Client stacks its app library below the selected computer");
+                    var local = LocalHostCard();
+                    Check(Position(computer).Y < Position(local).Y && Position(local).Y < Position(library).Y &&
+                          Position(computer).X == Position(local).X && Position(local).X == Position(library).X,
+                        "the narrow Mac dashboard stacks the remote computer, local Host, and app library");
                 }
                 SaveWorkspaceImage(imageName);
             }

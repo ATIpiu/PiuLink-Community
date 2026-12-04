@@ -309,6 +309,11 @@ public sealed partial class MainWindow
             var activeDisplayId = activeSession is { Phase: "streaming" } ? activeSession.DisplayId : null;
             onlineDot.Background = running ? HostOnline : HostMuted;
             onlineLabel.Text = activeDisplayId.HasValue ? "正在远程串流" : running ? "可连接" : "主机已停止";
+            localHostStatus.Text = running && optedInToAccess && host.PendingAccessApproval is not null
+                ? "有设备请求连接"
+                : changing ? "正在更新主机状态…"
+                : host.IsAvailable ? onlineLabel.Text : "主机组件不可用";
+            localHostIndicator.Background = running ? HostOnline : HostMuted;
             deviceCount.Content = $"已授权 {pairedDevices.Items.OfType<MacHostDevice>().Count(item => item.Enabled)} 台设备";
             sessionDisplayControls.IsVisible = running && activeDisplayId.HasValue;
             bool canVisitDisplays = sessionDisplayControls.IsVisible && !changing && !readingSession &&

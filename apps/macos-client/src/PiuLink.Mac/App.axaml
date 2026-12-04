@@ -117,7 +117,7 @@
     <Style Selector="RadioButton.route.client-route">
       <Setter Property="Template">
         <ControlTemplate>
-          <Border Name="RouteSurface" Background="{TemplateBinding Background}" CornerRadius="8"
+          <Border Name="RouteSurface" Background="{TemplateBinding Background}" CornerRadius="18"
                   BorderThickness="1" BorderBrush="Transparent" Padding="{TemplateBinding Padding}">
             <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
               <Path Data="{TemplateBinding Tag}" Stroke="#B4B6BE" StrokeThickness="1.1"
@@ -308,35 +308,29 @@
       <Setter Property="CornerRadius" Value="14" />
       <Setter Property="Padding" Value="16,12" />
     </Style>
-    <Style Selector="Border.client-target">
-      <Setter Property="Background" Value="#17191E" />
-      <Setter Property="BorderBrush" Value="#303239" />
-      <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="CornerRadius" Value="23" />
-      <Setter Property="MinHeight" Value="222" />
+    <Style Selector="Border.card.connection-card">
+      <Setter Property="Padding" Value="20,16" />
+      <Setter Property="BorderBrush" Value="#34363C" />
     </Style>
-    <Style Selector="Border.client-hero-art">
-      <Setter Property="Opacity" Value="1" />
-    </Style>
-    <Style Selector="Border.client-hero-scrim">
+    <Style Selector="Border.card.client-target">
       <Setter Property="Background">
-        <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,0%">
-          <GradientStop Color="#17191E" Offset="0" />
-          <GradientStop Color="#FF17191E" Offset="0.32" />
-          <GradientStop Color="#C517191E" Offset="0.49" />
-          <GradientStop Color="#2417191E" Offset="0.76" />
-          <GradientStop Color="#0517191E" Offset="1" />
+        <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
+          <GradientStop Color="#26292F" Offset="0" />
+          <GradientStop Color="#1C1E22" Offset="0.85" />
         </LinearGradientBrush>
       </Setter>
     </Style>
-    <Style Selector="StackPanel.client-hero-content">
-      <Setter Property="Margin" Value="28,25" />
-      <Setter Property="MaxWidth" Value="346" />
-      <Setter Property="HorizontalAlignment" Value="Left" />
-      <Setter Property="VerticalAlignment" Value="Center" />
+    <Style Selector="TextBlock.connection-card-label">
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="TextBlock.connection-card-status">
+      <Setter Property="Foreground" Value="#B4B6BE" />
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
     <Style Selector="TextBlock.client-target-name">
-      <Setter Property="FontSize" Value="33" />
+      <Setter Property="FontSize" Value="24" />
       <Setter Property="FontWeight" Value="SemiBold" />
       <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
@@ -357,10 +351,6 @@
       <Setter Property="Background" Value="#26282D" />
       <Setter Property="BorderBrush" Value="#34363C" />
       <Setter Property="Foreground" Value="#8C8E96" />
-    </Style>
-    <Style Selector="StackPanel.client-hero-content Button.client-secondary">
-      <Setter Property="Background" Value="#C31B1D21" />
-      <Setter Property="BorderBrush" Value="#56FFFFFF" />
     </Style>
     <Style Selector="Button.connect.client-primary">
       <Setter Property="Background" Value="#F2F2F5" />
@@ -406,16 +396,6 @@
     <Style Selector="Border.card.host-detail">
       <Setter Property="Padding" Value="18,15" />
       <Setter Property="CornerRadius" Value="15" />
-    </Style>
-    <Style Selector="Border.client-hero-rim">
-      <Setter Property="CornerRadius" Value="22" />
-      <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="BorderBrush">
-        <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
-          <GradientStop Color="#28FFFFFF" Offset="0" />
-          <GradientStop Color="#0CFFFFFF" Offset="1" />
-        </LinearGradientBrush>
-      </Setter>
     </Style>
   </Application.Styles>
 </Application>

@@ -11,7 +11,6 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
-    <AvaloniaResource Include="../../../ios-client/PLHostCover.imageset/lunar-horizon.png" Link="Artwork/lunar-horizon.png" />
     <InternalsVisibleTo Include="PiuLink.Desktop.Ui.Tests" />
     <Compile Include="../../../../packages/updates/ReleaseDownload.cs" Link="Updates/ReleaseDownload.cs" />
     <PackageReference Include="Avalonia.Desktop" Version="11.3.19" />

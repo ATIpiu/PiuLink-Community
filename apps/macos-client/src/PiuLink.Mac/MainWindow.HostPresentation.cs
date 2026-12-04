@@ -37,10 +37,12 @@ public sealed partial class MainWindow
         qr.HorizontalAlignment = HorizontalAlignment.Left;
         qr.VerticalAlignment = VerticalAlignment.Top;
         inviteActions.VerticalAlignment = VerticalAlignment.Center;
-        var actions = new MacBentoPanel([], twoColumnWidth: 284, leftRatio: 0.53)
+        var actions = new Grid
         {
+            ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 14,
             Children = { qr, inviteActions },
         };
+        Grid.SetColumn(inviteActions, 1);
         var invite = new Border
         {
             Classes = { "card", "host-overview", "host-invitation" },

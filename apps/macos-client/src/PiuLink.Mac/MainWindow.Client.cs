@@ -5,8 +5,6 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
-using Avalonia.Media.Imaging;
-using Avalonia.Platform;
 using Avalonia.Threading;
 
 namespace PiuLink.Mac;
@@ -15,7 +13,9 @@ public sealed partial class MainWindow
 {
     private RadioButton? macDevicesRoute;
     private Action? returnToClientConnection;
-    private Bitmap? macLunarArtwork;
+    private readonly TextBlock localHostStatus = new() { Classes = { "connection-card-status" } };
+    private readonly Border localHostIndicator = new() { Width = 7, Height = 7, CornerRadius = new CornerRadius(4),
+        VerticalAlignment = VerticalAlignment.Center };
 
     private string MacClientIdleStatus() => hosts.SelectedIndex < 0 ? "尚未保存电脑。"
         : SelectedHost().AppAuthorizationRequired ? "请重新授权，然后刷新应用列表。"
@@ -35,7 +35,7 @@ public sealed partial class MainWindow
             Classes = { "status", "client-footer" },
             Child = new ScrollViewer { MaxHeight = 96, Content = status }
         };
-        var nav = new StackPanel { Spacing = 4, Children = { WorkspaceBrand("客户端") } };
+        var nav = new StackPanel { Spacing = 4, Children = { WorkspaceBrand("远程访问") } };
         var tools = new StackPanel { Spacing = 3 };
         hosts.PlaceholderText = "选择电脑";
         hosts.Classes.Add("client-device-picker");
@@ -158,13 +158,22 @@ public sealed partial class MainWindow
         var transferTray = new Border { Classes = { "client-file-actions" }, Child = transfers };
         liveStreamModeButton.Click += async (_, _) => await OpenActiveStreamModeAsync();
 
-        var heroContent = new StackPanel
+        var target = ConnectionCard("远程电脑", "M1,2 H15 V11 H1 Z M5,14 H11 M8,11 V14",
+            targetIdentity, emptyHint, primaryActions, emptyActions, accessNotice);
+        target.Classes.Add("client-target");
+
+        var manageHost = ClientButton("管理本机被控", () =>
         {
-            Classes = { "client-hero-content" },
-            Spacing = 16,
-            Children = { targetIdentity, emptyHint, primaryActions, emptyActions, accessNotice }
-        };
-        var target = MacLunarHero(heroContent);
+            if (macHostRoute is { } route) route.IsChecked = true;
+        });
+        var local = ConnectionCard("本机被控", "M2,2 H14 V11 H2 Z M5,14 H11 M8,11 V14 M6,6 H10 M8,4 V8",
+            new StackPanel { Spacing = 5, Children =
+            {
+                new TextBlock { Text = Environment.MachineName, Classes = { "client-target-name" } },
+                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7,
+                    Children = { localHostIndicator, localHostStatus } },
+            } }, manageHost);
+        local.Classes.Add("client-local-host");
 
         var search = new TextBox { Watermark = "搜索应用", MaxLength = 128, MinWidth = 96,
             Classes = { "client-app-search" } };
@@ -212,7 +221,7 @@ public sealed partial class MainWindow
         var appStage = new Border
         {
             Classes = { "card", "client-library" },
-            Child = new StackPanel { Spacing = 12, Children = { libraryHeading, libraryToolbar, appList, appHint } }
+            Child = new StackPanel { Spacing = 12, Children = { libraryHeading, libraryToolbar, appList, appHint, transferTray } }
         };
 
         bool updatingList = false;
@@ -247,7 +256,7 @@ public sealed partial class MainWindow
             var selectedHost = hosts.SelectedIndex >= 0 && hosts.SelectedIndex < saved.Count ? saved[hosts.SelectedIndex] : null;
             bool hasHost = selectedHost is not null;
             bool hasApp = apps.SelectedIndex >= 0;
-            targetName.Text = selectedHost?.DisplayName ?? "添加一台电脑";
+            targetName.Text = selectedHost?.DisplayName ?? "还没有远程电脑";
             targetAddress.Text = selectedHost?.Address;
             targetAddress.IsVisible = primaryActions.IsVisible = hasHost;
             appStage.IsVisible = transferTray.IsVisible = hasHost;
@@ -274,42 +283,27 @@ public sealed partial class MainWindow
         };
         RefreshTarget();
 
-        return new StackPanel
+        return new MacBentoPanel([appStage], twoColumnWidth: 650, leftRatio: 0.56)
         {
-            Spacing = 18,
-            Children = { target, appStage, transferTray }
+            Children = { target, local, appStage }
         };
     }
 
-    private Border MacLunarHero(Control content)
+    private static Border ConnectionCard(string title, string geometry, params Control[] content)
     {
-        if (macLunarArtwork is null)
+        var heading = new StackPanel
         {
-            using var artwork = AssetLoader.Open(new Uri("avares://PiuLink.Mac/Artwork/lunar-horizon.png"));
-            macLunarArtwork = new Bitmap(artwork);
-            Closed += (_, _) => macLunarArtwork.Dispose();
-        }
-        var image = new Border
-        {
-            Classes = { "client-hero-art" },
-            Background = new ImageBrush(macLunarArtwork)
+            Orientation = Orientation.Horizontal, Spacing = 9,
+            Children =
             {
-                Stretch = Stretch.UniformToFill,
-                AlignmentX = AlignmentX.Right,
-                SourceRect = new RelativeRect(0, .01, 1, .96, RelativeUnit.Relative),
-                DestinationRect = new RelativeRect(.30, 0, .70, 1, RelativeUnit.Relative)
-            }
+                ClientTileIcon(geometry, 28),
+                new TextBlock { Text = title, Classes = { "connection-card-label" },
+                    VerticalAlignment = VerticalAlignment.Center },
+            },
         };
-        return new Border
-        {
-            Classes = { "client-target" },
-            ClipToBounds = true,
-            Child = new Panel
-            {
-                Children = { image, new Border { Classes = { "client-hero-scrim" } }, content,
-                    new Border { Classes = { "client-hero-rim" }, IsHitTestVisible = false } }
-            }
-        };
+        var body = new StackPanel { Spacing = 10, Children = { heading } };
+        body.Children.AddRange(content);
+        return new Border { Classes = { "card", "connection-card" }, Child = body };
     }
 
     private static Border ClientTileIcon(string geometry, double size) => new()
