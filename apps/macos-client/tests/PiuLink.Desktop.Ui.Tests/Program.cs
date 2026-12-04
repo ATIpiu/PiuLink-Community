@@ -175,6 +175,9 @@ internal static class Program
                     .Single(field => field.Watermark == "搜索应用");
                 var appList = window.GetVisualDescendants().OfType<ListBox>()
                     .Single(list => list.Classes.Contains("client-app-list"));
+                appList.SelectedItem = "Steam";
+                Check(Equals(remoteApps.SelectedItem, "Steam"), "the visible Mac app list selects the app used for streaming");
+                appList.SelectedItem = "Desktop";
                 search.Text = "steam";
                 await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
                 Check(appList.Items.OfType<string>().SequenceEqual(["Steam"]) && Equals(remoteApps.SelectedItem, "Steam"),
@@ -397,6 +400,11 @@ internal static class Program
                 else
                     Check(viewport.Bounds.Right <= size.Width + 1 && viewport.Extent.Width <= viewport.Viewport.Width + 1,
                         section + " fits the compact content column");
+                if (OperatingSystem.IsMacOS() && section == "远程控制")
+                {
+                    viewport.Offset = default;
+                    await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                }
                 SaveWorkspaceImage(imageName);
             }
             if (OperatingSystem.IsMacOS())

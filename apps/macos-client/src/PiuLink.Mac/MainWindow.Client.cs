@@ -144,11 +144,14 @@ public sealed partial class MainWindow
         var add = ClientButton("添加电脑", OpenMacAddDevice, primary: true);
         connect.Classes.Add("client-primary");
         pair.Content = "配对或授权";
-        var primaryActions = Flow(connect, pair, sendFile, sendFolder);
+        var primaryActions = Flow(connect, pair);
+        sendFile.Content = "发送文件";
+        sendFile.Classes.Add("client-secondary");
+        sendFolder.Classes.Add("client-secondary");
+        var transfers = Flow(sendFile, sendFolder);
         liveStreamModeButton.Click += async (_, _) => await OpenActiveStreamModeAsync();
 
         var local = ClientCard("本机被控",
-            ClientIllustration("M1,3 H15 V12 H1 Z M5,15 H11 M8,12 V15 M4,7 H12 M8,5 V9"),
             new TextBlock { Classes = { "hint" }, Text = "在其他设备上用连接码或二维码连接这台 Mac。" },
             ClientButton("被控管理", () => { if (macHostRoute is { } route) route.IsChecked = true; }));
         var target = ClientCard("控制远端电脑", targetName, targetAddress, emptyHint, primaryActions, add, accessNotice);
@@ -156,15 +159,27 @@ public sealed partial class MainWindow
 
         macClientRecent = new StackPanel { Spacing = 5, IsVisible = false };
 
-        var search = new TextBox { Watermark = "搜索应用", MaxLength = 128, Width = 150 };
+        var search = new TextBox { Watermark = "搜索应用", MaxLength = 128, Width = 150,
+            Classes = { "client-app-search" } };
         AutomationProperties.SetName(search, "搜索应用");
         var all = new RadioButton { Content = "全部", GroupName = "MacClientApps", IsChecked = true,
             Classes = { "route", "client-filter" } };
         var recent = new RadioButton { Content = "最近", GroupName = "MacClientApps",
             Classes = { "route", "client-filter" } };
-        var appList = new ListBox { Classes = { "client-app-list" }, MaxHeight = 180 };
+        var appList = new ListBox
+        {
+            Classes = { "client-app-list" }, MaxHeight = 184,
+            ItemTemplate = new FuncDataTemplate<string>((name, _) =>
+            {
+                var label = new TextBlock { Text = name, VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis };
+                ToolTip.SetTip(label, name);
+                return label;
+            })
+        };
         AutomationProperties.SetName(appList, "远程应用");
         var appHint = new TextBlock { Classes = { "hint" } };
+        refreshApps.Classes.Add("client-secondary");
         var appStage = ClientCard("远程应用", Flow(all, recent, search, refreshApps), appList, appHint);
 
         bool updatingList = false;
@@ -202,9 +217,11 @@ public sealed partial class MainWindow
             targetName.Text = selectedHost?.Name ?? "添加一台电脑";
             targetAddress.Text = selectedHost?.Address;
             targetAddress.IsVisible = primaryActions.IsVisible = hasHost;
+            transfers.IsVisible = hasHost;
             connect.IsVisible = hasApp;
             pair.Classes.Set("connect", !hasApp);
             pair.Classes.Set("client-primary", !hasApp);
+            pair.Classes.Set("client-secondary", hasApp);
             emptyHint.IsVisible = add.IsVisible = !hasHost;
             RefreshAppList();
         }
@@ -224,9 +241,9 @@ public sealed partial class MainWindow
         };
         RefreshTarget();
 
-        return new MacBentoPanel([macClientRecent, appStage], twoColumnWidth: 560, leftRatio: 0.41)
+        return new MacBentoPanel([appStage, transfers, macClientRecent], twoColumnWidth: 560, leftRatio: 0.60)
         {
-            Children = { local, target, macClientRecent, appStage }
+            Children = { target, local, appStage, transfers, macClientRecent }
         };
     }
 
@@ -385,14 +402,4 @@ public sealed partial class MainWindow
         card.Classes.Add("client-card");
         return card;
     }
-
-    private static Control ClientIllustration(string path) => new Border
-    {
-        Classes = { "client-illustration" },
-        Child = new Avalonia.Controls.Shapes.Path
-        {
-            Data = Geometry.Parse(path), Stroke = Brush.Parse("#F4F4F6"), StrokeThickness = 0.9,
-            Stretch = Stretch.Uniform, Width = 24, Height = 24
-        }
-    };
 }

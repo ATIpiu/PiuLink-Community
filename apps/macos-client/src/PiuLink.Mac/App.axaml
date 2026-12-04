@@ -165,14 +165,6 @@
     <Style Selector="Border.client-card ComboBox">
       <Setter Property="HorizontalAlignment" Value="Stretch" />
     </Style>
-    <Style Selector="Border.client-illustration">
-      <Setter Property="Background" Value="#2A2C32" />
-      <Setter Property="BorderBrush" Value="#383B43" />
-      <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="CornerRadius" Value="12" />
-      <Setter Property="Padding" Value="10" />
-      <Setter Property="HorizontalAlignment" Value="Left" />
-    </Style>
     <Style Selector="Button.client-chip">
       <Setter Property="MinHeight" Value="30" />
       <Setter Property="Padding" Value="10,4" />
@@ -189,8 +181,47 @@
     </Style>
     <Style Selector="ListBox.client-app-list">
       <Setter Property="Background" Value="#151619" />
-      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="CornerRadius" Value="10" />
       <Setter Property="Padding" Value="4" />
+      <Setter Property="ItemContainerTheme">
+        <ControlTheme TargetType="ListBoxItem">
+          <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+          <Setter Property="MinHeight" Value="40" />
+          <Setter Property="Padding" Value="12,6" />
+          <Setter Property="Template">
+            <ControlTemplate>
+              <ContentPresenter Name="AppRow"
+                                Content="{TemplateBinding Content}"
+                                ContentTemplate="{TemplateBinding ContentTemplate}"
+                                HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalContentAlignment="Center"
+                                Padding="{TemplateBinding Padding}"
+                                Background="Transparent" BorderThickness="1"
+                                BorderBrush="Transparent" CornerRadius="7" />
+            </ControlTemplate>
+          </Setter>
+          <Style Selector="^:pointerover /template/ ContentPresenter#AppRow">
+            <Setter Property="Background" Value="#23252A" />
+          </Style>
+          <Style Selector="^:selected /template/ ContentPresenter#AppRow">
+            <Setter Property="Background" Value="#2F3239" />
+            <Setter Property="BorderBrush" Value="#656A75" />
+          </Style>
+          <Style Selector="^:selected:pointerover /template/ ContentPresenter#AppRow">
+            <Setter Property="Background" Value="#373B43" />
+          </Style>
+          <Style Selector="^:focus-visible /template/ ContentPresenter#AppRow">
+            <Setter Property="BorderBrush" Value="#F2F2F5" />
+          </Style>
+        </ControlTheme>
+      </Setter>
+    </Style>
+    <Style Selector="TextBox.client-app-search, Button.client-secondary">
+      <Setter Property="MinHeight" Value="36" />
+    </Style>
+    <Style Selector="Button.client-secondary">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="#43464E" />
     </Style>
     <Style Selector="CheckBox.client-toggle">
       <Setter Property="Background" Value="#23252A" />
