@@ -61,25 +61,25 @@ pub unsafe fn authorize(parent: HWND, host: &str, fingerprint: &str, status: &st
 /// `parent` must be a live window owned by the calling thread.
 pub unsafe fn confirm_connection(parent: HWND, title: &str, message: &str, accept: &str) -> bool {
     let controls = [
-        (STATIC, TITLE, SS_NOPREFIX, [37, 10, 251, 22], title),
-        (STATIC, STATUS, SS_NOPREFIX, [15, 54, 275, 44], message),
+        (STATIC, TITLE, SS_NOPREFIX, [37, 11, 253, 22], title),
+        (STATIC, STATUS, SS_NOPREFIX, [15, 51, 275, 44], message),
         (
             BUTTON,
             IDOK as u16,
             WS_TABSTOP | BS_OWNERDRAW as u32,
-            [147, 104, 81, 19],
+            [118, 103, 106, 21],
             accept,
         ),
         (
             BUTTON,
             IDCANCEL as u16,
             WS_TABSTOP | BS_OWNERDRAW as u32,
-            [235, 104, 55, 19],
+            [230, 103, 60, 21],
             "取消",
         ),
     ];
     matches!(
-        show(parent, &dialog_template(title, 132, &controls)),
+        show(parent, &dialog_template(title, 136, &controls)),
         Choice::Once
     )
 }
@@ -109,6 +109,8 @@ unsafe extern "system" fn dialog_proc(
         WM_INITDIALOG => {
             SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam);
             update_style(dialog);
+            style::controls::install_modern_controls(dialog);
+            style::popovers::animate_modal_entrance(dialog);
             let field = GetDlgItem(dialog, i32::from(PASSWORD_EDIT));
             if field.is_null() {
                 SendMessageW(dialog, DM_SETDEFID, IDCANCEL as usize, 0);
@@ -141,16 +143,13 @@ unsafe extern "system" fn dialog_proc(
         }
         WM_PAINT | WM_PRINTCLIENT => {
             if let Some(state) = state(dialog) {
-                if let Some(style) = state.style.borrow().as_ref() {
+                if let Some(dialog_style) = state.style.borrow().as_ref() {
                     if message == WM_PRINTCLIENT {
-                        paint_dialog(dialog, wparam as HDC, style);
+                        paint_dialog(dialog, wparam as HDC, dialog_style);
                     } else {
-                        let mut paint = PAINTSTRUCT::default();
-                        let dc = BeginPaint(dialog, &mut paint);
-                        if !dc.is_null() {
-                            paint_dialog(dialog, dc, style);
-                            EndPaint(dialog, &paint);
-                        }
+                        style::paint_buffered(dialog, |dc, _| {
+                            paint_dialog(dialog, dc, dialog_style);
+                        });
                     }
                     return 1;
                 }
@@ -162,8 +161,10 @@ unsafe extern "system" fn dialog_proc(
             let Some(state) = state(dialog) else {
                 return 0;
             };
-            let style = state.style.borrow();
-            let Some(style) = style.as_ref() else {
+            let Ok(style_ref) = state.style.try_borrow() else {
+                return 0;
+            };
+            let Some(style) = style_ref.as_ref() else {
                 return 0;
             };
             let brushes = &style.brushes;
@@ -172,11 +173,14 @@ unsafe extern "system" fn dialog_proc(
             let (text, background, brush) = match GetDlgCtrlID(lparam as HWND) as u16 {
                 TITLE => (colors.rail_text, colors.hero, brushes.hero),
                 FINGERPRINT | STATUS => (colors.muted, colors.card, brushes.card),
-                PASSWORD_EDIT => (colors.ink, colors.canvas, brushes.canvas),
+                PASSWORD_EDIT => (colors.ink, colors.rail_light, brushes.field),
                 _ => (colors.ink, colors.card, brushes.card),
             };
             SetTextColor(dc, text);
             SetBkColor(dc, background);
+            if message == WM_CTLCOLORSTATIC {
+                SetBkMode(dc, TRANSPARENT as i32);
+            }
             brush as isize
         }
         WM_DRAWITEM => {
@@ -353,13 +357,20 @@ unsafe fn paint_dialog(dialog: HWND, dc: HDC, style: &DialogStyle) {
         ..area
     };
     FillRect(dc, &header, brushes.hero);
+    style::stroke(
+        dc,
+        (area.left, header_height - 1),
+        (area.right, header_height - 1),
+        1,
+        colors.border,
+    );
     let dpi = style.fonts.dpi;
     let x = bounds(dialog, [15, 0, 0, 0]).left * 96 / dpi;
     let y = header_height * 96 / dpi / 2 - 15;
     style::rounded(
         dc,
         style::Bounds::new(x, y, 30, 30).rect(dpi),
-        9 * dpi / 96,
+        10 * dpi / 96,
         colors.accent,
         None,
     );
@@ -368,20 +379,16 @@ unsafe fn paint_dialog(dialog: HWND, dc: HDC, style: &DialogStyle) {
         style::Bounds::new(x + 6, y + 8, 18, 12),
         dpi,
         colors.accent,
-        colors.rail,
+        colors.on_accent,
     );
     let field = GetDlgItem(dialog, i32::from(PASSWORD_EDIT));
     if !field.is_null() {
-        style::rounded(
+        style::input_capsule(
             dc,
-            bounds(dialog, [15, 136, 275, 23]),
-            9 * dpi / 96,
-            colors.canvas,
-            Some(if GetFocus() == field {
-                colors.muted
-            } else {
-                colors.border
-            }),
+            bounds(dialog, [15, 136, 275, 24]),
+            dpi,
+            colors,
+            GetFocus() == field,
         );
     }
     let frame = CreateSolidBrush(colors.border);
@@ -389,59 +396,68 @@ unsafe fn paint_dialog(dialog: HWND, dc: HDC, style: &DialogStyle) {
     DeleteObject(frame);
 }
 
-unsafe fn paint_button(item: &DRAWITEMSTRUCT, style: &DialogStyle) {
-    let colors = style.brushes.colors;
+unsafe fn paint_button(item: &DRAWITEMSTRUCT, dialog_style: &DialogStyle) {
+    let colors = dialog_style.brushes.colors;
     let disabled = item.itemState & ODS_DISABLED != 0;
-    let pressed = item.itemState & ODS_SELECTED != 0;
-    let (fill, ink, border) = if disabled {
-        (colors.canvas, colors.muted, Some(colors.border))
+    let (hover, press) = style::controls::button_motion(item.hwndItem);
+    let pressed = (item.itemState & ODS_SELECTED != 0) || press > 0.4;
+    let primary = item.CtlID == IDOK as u32
+        || (item.CtlID == u32::from(APPROVE_ONCE)
+            && IsWindowEnabled(GetDlgItem(GetParent(item.hwndItem), IDOK)) == 0);
+    let (base_fill, ink, border) = if disabled {
+        (colors.rail_light, colors.muted, Some(colors.border))
     } else if pressed {
         (colors.selected, colors.on_selected, Some(colors.border))
-    } else if item.CtlID == IDOK as u32
-        || (item.CtlID == u32::from(APPROVE_ONCE)
-            && IsWindowEnabled(GetDlgItem(GetParent(item.hwndItem), IDOK)) == 0)
-    {
+    } else if primary {
         (colors.accent, colors.on_accent, None)
     } else {
-        (colors.card, colors.ink, Some(colors.border))
+        (colors.rail_light, colors.ink, Some(colors.border))
     };
-    FillRect(item.hDC, &item.rcItem, style.brushes.card);
-    style::rounded(
-        item.hDC,
-        item.rcItem,
-        10 * style.fonts.dpi / 96,
-        fill,
-        border,
-    );
+    let fill = if !disabled && !pressed && hover > 0.01 {
+        style::brighten(base_fill, if primary { -10 } else { 8 } * (hover * 100.0) as i32 / 100)
+    } else {
+        base_fill
+    };
+    let press_amt = if item.itemState & ODS_SELECTED != 0 {
+        press.max(1.0)
+    } else {
+        press
+    };
     let mut text = [0u16; 32];
-    let count = GetWindowTextW(item.hwndItem, text.as_mut_ptr(), text.len() as i32);
-    style::label(
-        item.hDC,
-        item.rcItem,
-        &String::from_utf16_lossy(&text[..count as usize]),
-        style.fonts.body,
-        ink,
-        DT_CENTER,
-    );
-    if item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0 {
-        let mut rect = item.rcItem;
-        InflateRect(&mut rect, -4, -4);
-        DrawFocusRect(item.hDC, &rect);
-    }
+    let count = GetWindowTextW(item.hwndItem, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+    let caption = String::from_utf16_lossy(&text[..count]);
+    let font = if primary {
+        dialog_style.fonts.emphasis
+    } else {
+        dialog_style.fonts.body
+    };
+    let dpi = dialog_style.fonts.dpi;
+    style::draw_item_buffered(item, |dc, rc| {
+        FillRect(dc, &rc, dialog_style.brushes.card);
+        let squished = style::controls::squish_rect(rc, press_amt, dpi);
+        let pill = (squished.bottom - squished.top).max(2);
+        style::rounded(dc, squished, pill, fill, border);
+        style::label(dc, squished, &caption, font, ink, DT_CENTER);
+        if item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0 {
+            let mut focus = squished;
+            InflateRect(&mut focus, -4, -4);
+            DrawFocusRect(dc, &focus);
+        }
+    });
 }
 
 fn status_text(status: &str) -> &'static str {
     match status {
-        "PasswordRejected" => "远控密码不正确。请重试，或请求对方批准。",
-        "ApprovalTimedOut" => "等待对方批准超时。可重新请求，或使用远控密码。",
-        "ApprovalInterrupted" => "授权连接已中断。可重新请求，或使用远控密码。",
-        "Declined" => "对方未批准本次连接。可重新请求，或使用远控密码。",
-        _ => "输入远控密码，或请求对方在 PiuLink 中批准本次连接。",
+        "PasswordRejected" => "远控密码不正确，请重试或请求对方批准。",
+        "ApprovalTimedOut" => "等待批准超时，可重试或使用远控密码。",
+        "ApprovalInterrupted" => "授权连接已中断，可重试或使用远控密码。",
+        "Declined" => "对方未批准连接，可重试或使用远控密码。",
+        _ => "输入远控密码，或请求对方批准本次连接。",
     }
 }
 
 fn authorization_template(host: &str, fingerprint: &str, status: &str) -> Vec<u32> {
-    let access_prompt = format!("要连接的电脑　{}", field_text(host, 100));
+    let access_prompt = format!("目标电脑　{}", field_text(host, 100));
     let fingerprint = field_text(fingerprint, 140);
     let fingerprint_label = if fingerprint.is_empty() {
         String::new()
@@ -449,65 +465,65 @@ fn authorization_template(host: &str, fingerprint: &str, status: &str) -> Vec<u3
         format!("主机指纹　{fingerprint}")
     };
     let controls = [
-        (STATIC, TITLE, SS_NOPREFIX, [37, 10, 251, 22], "连接授权"),
+        (STATIC, TITLE, SS_NOPREFIX, [37, 11, 251, 22], "连接授权"),
         (
             STATIC,
             HOST,
             SS_NOPREFIX,
-            [15, 53, 275, 21],
+            [15, 53, 275, 20],
             access_prompt.as_str(),
         ),
         (
             STATIC,
             FINGERPRINT,
             SS_NOPREFIX,
-            [15, 76, 275, 23],
+            [15, 75, 275, 22],
             fingerprint_label.as_str(),
         ),
         (
             STATIC,
             STATUS,
             SS_NOPREFIX,
-            [15, 101, 275, 22],
+            [15, 100, 275, 22],
             status_text(status),
         ),
         (
             STATIC,
             u16::MAX,
             SS_NOPREFIX,
-            [15, 126, 275, 10],
+            [15, 124, 275, 11],
             "远控密码",
         ),
         (
             EDIT,
             PASSWORD_EDIT,
             WS_TABSTOP | ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32,
-            [20, 141, 265, 14],
+            [21, 141, 263, 14],
             "",
         ),
         (
             BUTTON,
             IDOK as u16,
             WS_TABSTOP | WS_DISABLED | BS_OWNERDRAW as u32,
-            [15, 165, 74, 19],
+            [15, 166, 76, 20],
             "使用密码",
         ),
         (
             BUTTON,
             APPROVE_ONCE,
             WS_TABSTOP | BS_OWNERDRAW as u32,
-            [95, 165, 91, 19],
+            [97, 166, 94, 20],
             "请求一次授权",
         ),
         (
             BUTTON,
             IDCANCEL as u16,
             WS_TABSTOP | BS_OWNERDRAW as u32,
-            [235, 165, 55, 19],
+            [233, 166, 57, 20],
             "取消",
         ),
     ];
-    dialog_template("PiuLink · 连接授权", 194, &controls)
+    dialog_template("PiuLink · 连接授权", 196, &controls)
 }
 
 fn dialog_template(

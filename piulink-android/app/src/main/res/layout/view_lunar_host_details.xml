@@ -3,12 +3,15 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:paddingHorizontal="8dp"
+    android:paddingHorizontal="18dp"
     android:paddingTop="16dp"
-    android:paddingBottom="16dp">
+    android:paddingBottom="18dp">
+
     <include layout="@layout/view_pc_touch_identity" />
-    <include layout="@layout/view_pc_touch_actions"
+
+    <include
+        layout="@layout/view_pc_touch_actions"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp" />
+        android:layout_marginTop="14dp" />
 </LinearLayout>

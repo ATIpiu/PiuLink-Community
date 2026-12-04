@@ -17,6 +17,7 @@ public partial class AccessWindow : Window
     {
         _local = local;
         InitializeComponent();
+        FluidWindowMotion.Attach(this, RootCard);
         LegacyPinSection.Visibility = PairedDisplaySecurity.IsRustHost ? Visibility.Collapsed : Visibility.Visible;
         Refresh();
         _timer.Tick += (_, _) => Refresh();

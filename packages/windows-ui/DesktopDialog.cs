@@ -1,9 +1,12 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using Button = System.Windows.Controls.Button;
+using Color = System.Windows.Media.Color;
 using Control = System.Windows.Controls.Control;
 using HorizontalAlignment = System.Windows.HorizontalAlignment;
 using MessageBox = System.Windows.MessageBox;
+using Point = System.Windows.Point;
 
 namespace PiuLink.Desktop;
 
@@ -21,6 +24,7 @@ internal static class DesktopDialog
             ResizeMode = ResizeMode.NoResize,
             SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterScreen,
+            UseLayoutRounding = true,
         };
         if (owner.IsVisible && owner.WindowState != WindowState.Minimized)
         {
@@ -30,6 +34,10 @@ internal static class DesktopDialog
         dialog.SetResourceReference(Control.BackgroundProperty, "BackgroundBrush");
         dialog.SetResourceReference(Control.ForegroundProperty, "TextBrush");
         dialog.SetResourceReference(Control.FontFamilyProperty, "SystemFont");
+        if (content is FrameworkElement rootCard)
+        {
+            FluidWindowMotion.Attach(dialog, rootCard);
+        }
         return dialog;
     }
 
@@ -50,7 +58,7 @@ internal static class DesktopDialog
         content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         content.RowDefinitions.Add(new RowDefinition());
         content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        var heading = new TextBlock { Text = title, FontSize = 21, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+        var heading = new TextBlock { Text = title, FontSize = 18, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
         heading.SetResourceReference(TextBlock.ForegroundProperty, image switch
         {
             MessageBoxImage.Error => "ErrorBrush",
@@ -59,16 +67,34 @@ internal static class DesktopDialog
         });
         content.Children.Add(heading);
 
-        var body = new TextBlock { Text = message, FontSize = 14, LineHeight = 22, TextWrapping = TextWrapping.Wrap };
+        var body = new TextBlock { Text = message, FontSize = 13.5, LineHeight = 20, TextWrapping = TextWrapping.Wrap };
         body.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
-        var scroll = new ScrollViewer { Content = body, Margin = new Thickness(0, 12, 0, 20), MaxHeight = 310 };
+        var scroll = new ScrollViewer { Content = body, Margin = new Thickness(0, 10, 0, 18), MaxHeight = 310 };
         Grid.SetRow(scroll, 1);
         content.Children.Add(scroll);
 
         var actions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
         Grid.SetRow(actions, 2);
         content.Children.Add(actions);
-        var dialog = Create(owner, title, new Border { Padding = new Thickness(24, 20, 24, 20), Child = content });
+        var cardGradient = new LinearGradientBrush(
+            Color.FromRgb(0x23, 0x25, 0x2A),
+            Color.FromRgb(0x1B, 0x1D, 0x21),
+            new Point(0, 0),
+            new Point(1, 1));
+        cardGradient.Freeze();
+        var rimBrush = new SolidColorBrush(Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF));
+        rimBrush.Freeze();
+        var card = new Border
+        {
+            CornerRadius = new CornerRadius(18),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(20, 18, 20, 18),
+            Margin = new Thickness(14),
+            Background = cardGradient,
+            BorderBrush = rimBrush,
+            Child = content
+        };
+        var dialog = Create(owner, title, card, width: 440);
 
         if (confirm)
         {

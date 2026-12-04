@@ -2,9 +2,62 @@
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:seekbar="http://schemas.moonlight-stream.com/apk/res/seekbar">
 
-    <PreferenceCategory android:title="@string/category_basic_settings"
+    <!-- 1. 画面与超级屏幕 (Display, Codec & Super Screen) -->
+    <PreferenceCategory android:title="@string/settings_advanced_label"
+        android:key="category_advanced_settings">
+        <com.limelight.preferences.TvListPreference
+            android:key="video_format"
+            android:title="@string/title_video_format"
+            android:entries="@array/video_format_names"
+            android:entryValues="@array/video_format_values"
+            android:summary="@string/summary_video_format"
+            android:defaultValue="auto" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_enable_hdr"
+            android:title="@string/title_enable_hdr"
+            android:summary="@string/summary_enable_hdr"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_full_range"
+            android:title="@string/title_full_range"
+            android:summary="@string/summary_full_range"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_unlock_fps"
+            android:title="@string/title_unlock_fps"
+            android:summary="@string/summary_unlock_fps"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_reduce_refresh_rate"
+            android:title="@string/title_checkbox_reduce_refresh_rate"
+            android:summary="@string/summary_checkbox_reduce_refresh_rate"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_enable_perf_overlay"
+            android:title="@string/title_enable_perf_overlay"
+            android:summary="@string/summary_enable_perf_overlay"
+            android:defaultValue="false"/>
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_enable_post_stream_toast"
+            android:title="@string/title_enable_post_stream_toast"
+            android:summary="@string/summary_enable_post_stream_toast"
+            android:defaultValue="false"/>
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_disable_warnings"
+            android:title="@string/title_checkbox_disable_warnings"
+            android:summary="@string/summary_checkbox_disable_warnings"
+            android:defaultValue="false" />
+        <Preference android:key="check_updates" android:title="@string/check_for_update" />
+        <Preference
+            android:key="view_logs"
+            android:title="@string/view_logs_title"
+            android:summary="@string/view_logs_summary" />
+    </PreferenceCategory>
+
+    <!-- 2. 帧率与码率 (Frame Rate & Bitrate) -->
+    <PreferenceCategory android:title="@string/settings_quality"
         android:key="category_basic_settings">
-        <CheckBoxPreference
+        <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_smart_display"
             android:title="@string/title_smart_display"
             android:summary="@string/summary_smart_display"
@@ -35,21 +88,6 @@
             android:entries="@array/auto_bitrate_mode_names"
             android:entryValues="@array/auto_bitrate_mode_values"
             android:defaultValue="balanced" />
-        <CheckBoxPreference
-            android:key="checkbox_hold_loss_quality"
-            android:title="@string/hold_loss_quality"
-            android:summary="@string/hold_loss_summary"
-            android:defaultValue="true" />
-        <CheckBoxPreference
-            android:key="checkbox_direct_invite_network"
-            android:title="@string/direct_invite_network"
-            android:summary="@string/direct_invite_summary"
-            android:defaultValue="false" />
-        <CheckBoxPreference
-            android:key="checkbox_save_metered_data"
-            android:title="@string/title_save_metered_data"
-            android:summary="@string/summary_save_metered_data"
-            android:defaultValue="false" />
         <com.limelight.preferences.SeekBarPreference
             android:key="seekbar_bitrate_kbps"
             android:dialogMessage="@string/summary_seekbar_bitrate"
@@ -61,6 +99,21 @@
             android:summary="@string/summary_seekbar_bitrate"
             android:text="@string/suffix_seekbar_bitrate_mbps"
             android:title="@string/title_seekbar_bitrate" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_hold_loss_quality"
+            android:title="@string/hold_loss_quality"
+            android:summary="@string/hold_loss_summary"
+            android:defaultValue="true" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_save_metered_data"
+            android:title="@string/title_save_metered_data"
+            android:summary="@string/summary_save_metered_data"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_direct_invite_network"
+            android:title="@string/direct_invite_network"
+            android:summary="@string/direct_invite_summary"
+            android:defaultValue="false" />
         <com.limelight.preferences.TvListPreference
             android:key="frame_pacing"
             android:title="@string/title_frame_pacing"
@@ -68,99 +121,14 @@
             android:entryValues="@array/video_frame_pacing_values"
             android:summary="@string/summary_frame_pacing"
             android:defaultValue="latency" />
-        <CheckBoxPreference
+        <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_stretch_video"
             android:title="@string/title_checkbox_stretch_video"
             android:defaultValue="false" />
     </PreferenceCategory>
-    <PreferenceCategory android:title="@string/category_audio_settings"
-        android:key="category_audio_settings">
-        <com.limelight.preferences.TvListPreference
-            android:key="list_audio_config"
-            android:title="@string/title_audio_config_list"
-            android:summary="@string/summary_audio_config_list"
-            android:entries="@array/audio_config_names"
-            android:entryValues="@array/audio_config_values"
-            android:defaultValue="2" />
-        <CheckBoxPreference
-            android:key="checkbox_enable_audiofx"
-            android:title="@string/title_checkbox_enable_audiofx"
-            android:summary="@string/summary_checkbox_enable_audiofx"
-            android:defaultValue="false" />
-    </PreferenceCategory>
-    <PreferenceCategory android:title="@string/category_gamepad_settings"
-        android:key="category_gamepad_settings">
-        <com.limelight.preferences.SeekBarPreference
-            android:key="seekbar_deadzone"
-            android:defaultValue="7"
-            android:max="20"
-            android:summary="@string/summary_seekbar_deadzone"
-            android:text="@string/suffix_seekbar_deadzone"
-            android:title="@string/title_seekbar_deadzone"/>
-        <com.limelight.preferences.DetailCheckPreference
-            android:key="checkbox_multi_controller"
-            android:title="@string/title_checkbox_multi_controller"
-            android:summary="@string/summary_checkbox_multi_controller"
-            android:defaultValue="true" />
-        <CheckBoxPreference
-            android:key="checkbox_usb_driver"
-            android:title="@string/title_checkbox_xb1_driver"
-            android:summary="@string/summary_checkbox_xb1_driver"
-            android:defaultValue="true" />
-        <CheckBoxPreference
-            android:key="checkbox_usb_bind_all"
-            android:dependency="checkbox_usb_driver"
-            android:title="@string/title_checkbox_usb_bind_all"
-            android:summary="@string/summary_checkbox_usb_bind_all"
-            android:defaultValue="false" />
-        <CheckBoxPreference
-            android:key="checkbox_mouse_emulation"
-            android:title="@string/title_checkbox_mouse_emulation"
-            android:summary="@string/summary_checkbox_mouse_emulation"
-            android:defaultValue="true" />
-        <com.limelight.preferences.TvListPreference
-            android:key="analog_scrolling"
-            android:dependency="checkbox_mouse_emulation"
-            android:title="@string/title_analog_scrolling"
-            android:summary="@string/summary_analog_scrolling"
-            android:entries="@array/analog_scrolling_names"
-            android:entryValues="@array/analog_scrolling_values"
-            android:defaultValue="right" />
-        <CheckBoxPreference
-            android:key="checkbox_vibrate_fallback"
-            android:title="@string/title_checkbox_vibrate_fallback"
-            android:summary="@string/summary_checkbox_vibrate_fallback"
-            android:defaultValue="false" />
-        <com.limelight.preferences.SeekBarPreference
-            android:key="seekbar_vibrate_fallback_strength"
-            android:dependency="checkbox_vibrate_fallback"
-            android:defaultValue="100"
-            android:max="200"
-            android:summary="@string/summary_seekbar_vibrate_fallback_strength"
-            android:text="@string/suffix_seekbar_vibrate_fallback_strength"
-            android:title="@string/title_seekbar_vibrate_fallback_strength"/>
-        <CheckBoxPreference
-            android:key="checkbox_flip_face_buttons"
-            android:title="@string/title_checkbox_flip_face_buttons"
-            android:summary="@string/summary_checkbox_flip_face_buttons"
-            android:defaultValue="false" />
-        <CheckBoxPreference
-            android:key="checkbox_gamepad_touchpad_as_mouse"
-            android:title="@string/title_checkbox_gamepad_touchpad_as_mouse"
-            android:summary="@string/summary_checkbox_gamepad_touchpad_as_mouse"
-            android:defaultValue="false" />
-        <CheckBoxPreference
-            android:key="checkbox_gamepad_motion_sensors"
-            android:title="@string/title_checkbox_gamepad_motion_sensors"
-            android:summary="@string/summary_checkbox_gamepad_motion_sensors"
-            android:defaultValue="true" />
-        <CheckBoxPreference
-            android:key="checkbox_gamepad_motion_fallback"
-            android:title="@string/title_checkbox_gamepad_motion_fallback"
-            android:summary="@string/summary_checkbox_gamepad_motion_fallback"
-            android:defaultValue="false" />
-    </PreferenceCategory>
-    <PreferenceCategory android:title="@string/category_input_settings"
+
+    <!-- 3. 触控与双指手势 (Touch & Gestures) -->
+    <PreferenceCategory android:title="@string/settings_touch"
         android:key="category_input_settings">
         <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_touchscreen_trackpad"
@@ -175,7 +143,12 @@
             android:entries="@array/touchpad_pointer_speed_labels"
             android:entryValues="@array/touchpad_pointer_speed_values"
             android:defaultValue="100" />
-        <CheckBoxPreference
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_local_cursor"
+            android:title="@string/title_checkbox_local_cursor"
+            android:summary="@string/summary_checkbox_local_cursor"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_auto_text_keyboard"
             android:title="@string/auto_input_title"
             android:summary="@string/auto_input_summary"
@@ -191,7 +164,7 @@
             android:entries="@array/bottom_shortcut_modes"
             android:entryValues="@array/bottom_shortcut_mode_values"
             android:defaultValue="auto" />
-        <CheckBoxPreference
+        <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_shortcut_rail"
             android:title="@string/title_checkbox_shortcut_rail"
             android:summary="@string/summary_checkbox_shortcut_rail"
@@ -204,47 +177,134 @@
             android:entries="@array/shortcut_rail_action_names"
             android:entryValues="@array/shortcut_rail_action_values"
             android:defaultValue="@array/shortcut_rail_default_values" />
-        <CheckBoxPreference
+        <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_mouse_nav_buttons"
             android:title="@string/title_checkbox_mouse_nav_buttons"
             android:summary="@string/summary_checkbox_mouse_nav_buttons"
             android:defaultValue="false" />
-        <CheckBoxPreference
+        <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_absolute_mouse_mode"
             android:title="@string/title_checkbox_absolute_mouse_mode"
             android:summary="@string/summary_checkbox_absolute_mouse_mode"
             android:defaultValue="false" />
-        <CheckBoxPreference
-            android:key="checkbox_local_cursor"
-            android:title="@string/title_checkbox_local_cursor"
-            android:summary="@string/summary_checkbox_local_cursor"
-            android:defaultValue="false" />
-        <CheckBoxPreference
+        <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_keyboard_interceptor"
             android:title="@string/title_checkbox_keyboard_interceptor"
             android:summary="@string/summary_checkbox_keyboard_interceptor"
             android:defaultValue="false" />
     </PreferenceCategory>
-    <PreferenceCategory android:title="@string/category_on_screen_controls_settings"
+
+    <!-- 4. 音频与麦克风 (Audio & Microphone) -->
+    <PreferenceCategory android:title="@string/settings_sound"
+        android:key="category_audio_settings">
+        <com.limelight.preferences.TvListPreference
+            android:key="list_audio_config"
+            android:title="@string/title_audio_config_list"
+            android:summary="@string/summary_audio_config_list"
+            android:entries="@array/audio_config_names"
+            android:entryValues="@array/audio_config_values"
+            android:defaultValue="2" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_enable_audiofx"
+            android:title="@string/title_checkbox_enable_audiofx"
+            android:summary="@string/summary_checkbox_enable_audiofx"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+
+    <!-- 5. 键鼠与手柄 (Controllers & On-screen Controls) -->
+    <PreferenceCategory android:title="@string/settings_hardware_pad"
+        android:key="category_gamepad_settings">
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_multi_controller"
+            android:title="@string/title_checkbox_multi_controller"
+            android:summary="@string/summary_checkbox_multi_controller"
+            android:defaultValue="true" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_deadzone"
+            android:defaultValue="7"
+            android:max="20"
+            android:summary="@string/summary_seekbar_deadzone"
+            android:text="@string/suffix_seekbar_deadzone"
+            android:title="@string/title_seekbar_deadzone"/>
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_mouse_emulation"
+            android:title="@string/title_checkbox_mouse_emulation"
+            android:summary="@string/summary_checkbox_mouse_emulation"
+            android:defaultValue="true" />
+        <com.limelight.preferences.TvListPreference
+            android:key="analog_scrolling"
+            android:dependency="checkbox_mouse_emulation"
+            android:title="@string/title_analog_scrolling"
+            android:summary="@string/summary_analog_scrolling"
+            android:entries="@array/analog_scrolling_names"
+            android:entryValues="@array/analog_scrolling_values"
+            android:defaultValue="right" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_flip_face_buttons"
+            android:title="@string/title_checkbox_flip_face_buttons"
+            android:summary="@string/summary_checkbox_flip_face_buttons"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_gamepad_touchpad_as_mouse"
+            android:title="@string/title_checkbox_gamepad_touchpad_as_mouse"
+            android:summary="@string/summary_checkbox_gamepad_touchpad_as_mouse"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_gamepad_motion_sensors"
+            android:title="@string/title_checkbox_gamepad_motion_sensors"
+            android:summary="@string/summary_checkbox_gamepad_motion_sensors"
+            android:defaultValue="true" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_gamepad_motion_fallback"
+            android:title="@string/title_checkbox_gamepad_motion_fallback"
+            android:summary="@string/summary_checkbox_gamepad_motion_fallback"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_vibrate_fallback"
+            android:title="@string/title_checkbox_vibrate_fallback"
+            android:summary="@string/summary_checkbox_vibrate_fallback"
+            android:defaultValue="false" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_vibrate_fallback_strength"
+            android:dependency="checkbox_vibrate_fallback"
+            android:defaultValue="100"
+            android:max="200"
+            android:summary="@string/summary_seekbar_vibrate_fallback_strength"
+            android:text="@string/suffix_seekbar_vibrate_fallback_strength"
+            android:title="@string/title_seekbar_vibrate_fallback_strength"/>
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_usb_driver"
+            android:title="@string/title_checkbox_xb1_driver"
+            android:summary="@string/summary_checkbox_xb1_driver"
+            android:defaultValue="true" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_usb_bind_all"
+            android:dependency="checkbox_usb_driver"
+            android:title="@string/title_checkbox_usb_bind_all"
+            android:summary="@string/summary_checkbox_usb_bind_all"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="@string/settings_overlay_pad"
         android:key="category_onscreen_controls">
         <com.limelight.preferences.DetailCheckPreference
             android:defaultValue="false"
             android:key="checkbox_show_onscreen_controls"
             android:summary="@string/summary_checkbox_show_onscreen_controls"
             android:title="@string/title_checkbox_show_onscreen_controls" />
-        <CheckBoxPreference
+        <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_vibrate_osc"
             android:dependency="checkbox_show_onscreen_controls"
             android:title="@string/title_checkbox_vibrate_osc"
             android:summary="@string/summary_checkbox_vibrate_osc"
             android:defaultValue="true" />
-        <CheckBoxPreference
+        <com.limelight.preferences.DetailCheckPreference
             android:defaultValue="false"
             android:dependency="checkbox_show_onscreen_controls"
             android:key="checkbox_only_show_L3R3"
             android:summary="@string/summary_only_l3r3"
             android:title="@string/title_only_l3r3" />
-        <CheckBoxPreference
+        <com.limelight.preferences.DetailCheckPreference
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:defaultValue="true"
@@ -269,33 +329,26 @@
             android:dialogTitle="@string/dialog_title_reset_osc"
             android:dialogMessage="@string/dialog_text_reset_osc"
             android:positiveButtonText="@string/yes"
-            android:negativeButtonText="@string/no"
-            />
+            android:negativeButtonText="@string/no" />
+    </PreferenceCategory>
 
-    </PreferenceCategory>
-    <PreferenceCategory android:title="@string/category_host_settings"
-        android:key="category_host_settings">
-        <CheckBoxPreference
-            android:key="precheck_saved_hosts"
-            android:title="@string/precheck_saved_hosts"
-            android:summary="@string/precheck_saved_hosts_summary"
-            android:defaultValue="true" />
-        <CheckBoxPreference
-            android:key="checkbox_enable_sops"
-            android:title="@string/title_checkbox_enable_sops"
-            android:summary="@string/summary_checkbox_enable_sops"
-            android:defaultValue="true" />
-        <com.limelight.preferences.DetailCheckPreference
-            android:key="checkbox_host_audio"
-            android:title="@string/title_checkbox_host_audio"
-            android:summary="@string/summary_checkbox_host_audio"
-            android:defaultValue="false" />
-    </PreferenceCategory>
-    <PreferenceCategory android:title="@string/category_ui_settings"
+    <!-- 6. 界面外观与画中画 (Appearance & Background Session) -->
+    <PreferenceCategory android:title="@string/settings_appearance"
         android:key="category_ui_settings">
         <com.limelight.preferences.TvListPreference android:key="display_theme" android:title="@string/display_theme"
             android:entries="@array/display_theme_names" android:entryValues="@array/display_theme_values"
             android:summary="%s" android:defaultValue="dark" />
+        <com.limelight.preferences.LanguagePreference
+            android:key="list_languages"
+            android:title="@string/title_language_list"
+            android:entries="@array/language_names"
+            android:entryValues="@array/language_values"
+            android:summary="@string/summary_language_list"
+            android:defaultValue="default" />
+        <com.limelight.preferences.SmallIconCheckboxPreference
+            android:key="checkbox_small_icon_mode"
+            android:title="@string/title_checkbox_small_icon_mode"
+            android:summary="@string/summary_checkbox_small_icon_mode" />
         <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_enable_pip"
             android:title="@string/title_checkbox_enable_pip"
@@ -312,7 +365,7 @@
             android:key="p2p_background_keepalive"
             android:title="@string/p2p_keepalive_settings_title"
             android:summary="@string/p2p_keepalive_settings_summary" />
-        <CheckBoxPreference
+        <com.limelight.preferences.DetailCheckPreference
             android:key="show_reminder_dialogs"
             android:title="@string/show_reminders"
             android:summary="@string/show_reminders_summary"
@@ -322,81 +375,25 @@
             android:title="@string/manage_reminders"
             android:summary="@string/manage_reminders_summary" />
         <Preference android:key="reminder_system_settings" android:title="@string/reminder_system_settings" />
-        <com.limelight.preferences.LanguagePreference
-            android:key="list_languages"
-            android:title="@string/title_language_list"
-            android:entries="@array/language_names"
-            android:entryValues="@array/language_values"
-            android:summary="@string/summary_language_list"
-            android:defaultValue="default" />
-        <com.limelight.preferences.SmallIconCheckboxPreference
-            android:key="checkbox_small_icon_mode"
-            android:title="@string/title_checkbox_small_icon_mode"
-            android:summary="@string/summary_checkbox_small_icon_mode" />
     </PreferenceCategory>
-    <PreferenceCategory android:title="@string/category_advanced_settings"
-        android:key="category_advanced_settings">
-        <CheckBoxPreference
-            android:key="checkbox_unlock_fps"
-            android:title="@string/title_unlock_fps"
-            android:summary="@string/summary_unlock_fps"
+
+    <!-- 7. 主机、网络与更新 (Host & Remote Playback) -->
+    <PreferenceCategory android:title="@string/settings_host_label"
+        android:key="category_host_settings">
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_host_audio"
+            android:title="@string/title_checkbox_host_audio"
+            android:summary="@string/summary_checkbox_host_audio"
             android:defaultValue="false" />
-        <CheckBoxPreference
-            android:key="checkbox_reduce_refresh_rate"
-            android:title="@string/title_checkbox_reduce_refresh_rate"
-            android:summary="@string/summary_checkbox_reduce_refresh_rate"
-            android:defaultValue="false" />
-        <CheckBoxPreference
-            android:key="checkbox_disable_warnings"
-            android:title="@string/title_checkbox_disable_warnings"
-            android:summary="@string/summary_checkbox_disable_warnings"
-            android:defaultValue="false" />
-        <Preference android:key="check_updates" android:title="@string/check_for_update" />
-        <Preference
-            android:key="view_logs"
-            android:title="@string/view_logs_title"
-            android:summary="@string/view_logs_summary" />
-        <com.limelight.preferences.TvListPreference
-            android:key="video_format"
-            android:title="@string/title_video_format"
-            android:entries="@array/video_format_names"
-            android:entryValues="@array/video_format_values"
-            android:summary="@string/summary_video_format"
-            android:defaultValue="auto" />
-        <CheckBoxPreference
-            android:key="checkbox_enable_hdr"
-            android:title="@string/title_enable_hdr"
-            android:summary="@string/summary_enable_hdr"
-            android:defaultValue="false" />
-        <CheckBoxPreference
-            android:key="checkbox_full_range"
-            android:title="@string/title_full_range"
-            android:summary="@string/summary_full_range"
-            android:defaultValue="false" />
-        <CheckBoxPreference
-            android:key="checkbox_enable_perf_overlay"
-            android:title="@string/title_enable_perf_overlay"
-            android:summary="@string/summary_enable_perf_overlay"
-            android:defaultValue="false"/>
-        <CheckBoxPreference
-            android:key="checkbox_enable_post_stream_toast"
-            android:title="@string/title_enable_post_stream_toast"
-            android:summary="@string/summary_enable_post_stream_toast"
-            android:defaultValue="false"/>
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="precheck_saved_hosts"
+            android:title="@string/precheck_saved_hosts"
+            android:summary="@string/precheck_saved_hosts_summary"
+            android:defaultValue="true" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_enable_sops"
+            android:title="@string/title_checkbox_enable_sops"
+            android:summary="@string/summary_checkbox_enable_sops"
+            android:defaultValue="true" />
     </PreferenceCategory>
-    <!--PreferenceCategory android:title="@string/category_help"
-        android:key="category_help">
-        <com.limelight.preferences.WebLauncherPreference
-            android:title="@string/title_setup_guide"
-            android:summary="@string/summary_setup_guide"
-            url="https://github.com/moonlight-stream/moonlight-docs/wiki/Setup-Guide"/>
-        <com.limelight.preferences.WebLauncherPreference
-            android:title="@string/title_troubleshooting"
-            android:summary="@string/summary_troubleshooting"
-            url="https://github.com/moonlight-stream/moonlight-docs/wiki/Troubleshooting"/>
-        <com.limelight.preferences.WebLauncherPreference
-            android:title="@string/title_privacy_policy"
-            android:summary="@string/summary_privacy_policy"
-            url="https://moonlight-stream.org/privacy.html"/>
-    </PreferenceCategory-->
 </PreferenceScreen>

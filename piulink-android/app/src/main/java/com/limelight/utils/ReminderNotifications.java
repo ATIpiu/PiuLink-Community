@@ -224,12 +224,12 @@ public final class ReminderNotifications {
         private LinearLayout buildFloatingCard() {
             LinearLayout card = new LinearLayout(owner);
             card.setOrientation(LinearLayout.VERTICAL);
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(0xF218191B);
+            GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    new int[] {0xEE23252A, 0xF0181A1E});
             bg.setCornerRadius(TouchDialog.dp(owner, 24));
-            bg.setStroke(Math.max(1, TouchDialog.dp(owner, 1)), 0x2EFFFFFF);
+            bg.setStroke(Math.max(1, TouchDialog.dp(owner, 1)), 0xFF34363C);
             card.setBackground(bg);
-            card.setElevation(TouchDialog.dp(owner, 16));
+            card.setElevation(TouchDialog.dp(owner, 18));
             int pad = TouchDialog.dp(owner, 20);
             card.setPadding(pad, pad, pad, pad);
 
@@ -239,7 +239,7 @@ public final class ReminderNotifications {
 
             ProgressBar indicator = new ProgressBar(owner);
             indicator.setIndeterminate(true);
-            indicator.setIndeterminateTintList(ColorStateList.valueOf(owner.getColor(R.color.piulink_blue)));
+            indicator.setIndeterminateTintList(ColorStateList.valueOf(owner.getColor(R.color.piulink_success)));
             int spinnerSize = TouchDialog.dp(owner, 26);
             LinearLayout.LayoutParams spinnerParams = new LinearLayout.LayoutParams(spinnerSize, spinnerSize);
             spinnerParams.setMarginEnd(TouchDialog.dp(owner, 14));
@@ -252,14 +252,14 @@ public final class ReminderNotifications {
                 heading.setText(title);
                 heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
                 heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-                heading.setTextColor(owner.getColor(R.color.piulink_text_primary));
+                heading.setTextColor(0xFFF4F4F6);
                 heading.setMaxLines(1);
                 heading.setEllipsize(TextUtils.TruncateAt.END);
                 textColumn.addView(heading);
             }
             label = new TextView(owner);
             label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-            label.setTextColor(owner.getColor(R.color.piulink_text_secondary));
+            label.setTextColor(0xFF9E9FA7);
             label.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
             if (!TextUtils.isEmpty(title)) {
                 LinearLayout.LayoutParams subParams = new LinearLayout.LayoutParams(
@@ -273,7 +273,7 @@ public final class ReminderNotifications {
             card.addView(topRow);
 
             if (onCancel != null) {
-                Button cancel = styledCancelButton(36, 18);
+                Button cancel = styledCancelButton(36, 18, true);
                 LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT, TouchDialog.dp(owner, 36));
                 cancelParams.gravity = Gravity.END;
@@ -287,18 +287,18 @@ public final class ReminderNotifications {
             LinearLayout card = new LinearLayout(owner);
             card.setOrientation(LinearLayout.HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(0xFF1E2023);
-            bg.setCornerRadius(TouchDialog.dp(owner, 18));
-            bg.setStroke(Math.max(1, TouchDialog.dp(owner, 1)), owner.getColor(R.color.piulink_divider));
+            GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    new int[] {owner.getColor(R.color.airbuddy_glass_top), owner.getColor(R.color.airbuddy_glass_bottom)});
+            bg.setCornerRadius(TouchDialog.dp(owner, 20));
+            bg.setStroke(Math.max(1, TouchDialog.dp(owner, 1)), owner.getColor(R.color.airbuddy_glass_rim));
             card.setBackground(bg);
-            card.setElevation(TouchDialog.dp(owner, 4));
-            card.setPadding(TouchDialog.dp(owner, 14), TouchDialog.dp(owner, 10),
-                    TouchDialog.dp(owner, 12), TouchDialog.dp(owner, 10));
+            card.setElevation(TouchDialog.dp(owner, 6));
+            card.setPadding(TouchDialog.dp(owner, 15), TouchDialog.dp(owner, 11),
+                    TouchDialog.dp(owner, 13), TouchDialog.dp(owner, 11));
 
             ProgressBar indicator = new ProgressBar(owner);
             indicator.setIndeterminate(true);
-            indicator.setIndeterminateTintList(ColorStateList.valueOf(owner.getColor(R.color.piulink_blue)));
+            indicator.setIndeterminateTintList(ColorStateList.valueOf(owner.getColor(R.color.piulink_success)));
             int spinnerSize = TouchDialog.dp(owner, 20);
             LinearLayout.LayoutParams spinnerParams = new LinearLayout.LayoutParams(spinnerSize, spinnerSize);
             spinnerParams.setMarginEnd(TouchDialog.dp(owner, 12));
@@ -324,7 +324,7 @@ public final class ReminderNotifications {
             card.addView(textColumn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
             if (onCancel != null) {
-                Button cancel = styledCancelButton(34, 15);
+                Button cancel = styledCancelButton(34, 15, false);
                 LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT, TouchDialog.dp(owner, 34));
                 cancelParams.setMarginStart(TouchDialog.dp(owner, 10));
@@ -333,13 +333,13 @@ public final class ReminderNotifications {
             return card;
         }
 
-        private Button styledCancelButton(int heightDp, int hPadDp) {
+        private Button styledCancelButton(int heightDp, int hPadDp, boolean darkGlass) {
             Button cancel = new Button(owner);
             cancel.setText(android.R.string.cancel);
             cancel.setAllCaps(false);
             cancel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             cancel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            cancel.setTextColor(owner.getColor(R.color.piulink_text_primary));
+            cancel.setTextColor(darkGlass ? 0xFFF4F4F6 : owner.getColor(R.color.piulink_text_primary));
             cancel.setMinHeight(0);
             cancel.setMinimumHeight(0);
             cancel.setMinWidth(0);
@@ -348,9 +348,10 @@ public final class ReminderNotifications {
             int hPad = TouchDialog.dp(owner, hPadDp);
             cancel.setPadding(hPad, 0, hPad, 0);
             GradientDrawable pill = new GradientDrawable();
-            pill.setColor(0xFF2B2E33);
-            pill.setCornerRadius(TouchDialog.dp(owner, heightDp / 2 + 1));
-            pill.setStroke(Math.max(1, TouchDialog.dp(owner, 1)), 0xFF3C4046);
+            pill.setColor(darkGlass ? 0xFF2A2C32 : owner.getColor(R.color.piulink_surface_secondary));
+            pill.setCornerRadius(TouchDialog.dp(owner, heightDp / 2 + 2));
+            pill.setStroke(Math.max(1, TouchDialog.dp(owner, 1)),
+                    darkGlass ? 0xFF383B43 : owner.getColor(R.color.airbuddy_input_rim));
             cancel.setBackground(pill);
             cancel.setOnClickListener(v -> cancel());
             return cancel;

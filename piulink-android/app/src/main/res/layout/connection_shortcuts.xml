@@ -4,32 +4,40 @@
     android:id="@+id/connectionShortcuts"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:orientation="horizontal"
+    android:baselineAligned="false"
     android:gravity="center_vertical"
-    android:baselineAligned="false">
+    android:orientation="horizontal">
+
     <Button
-        android:layout_width="0dp"
-        android:layout_height="wrap_content"
         android:id="@+id/historyButton"
-        android:layout_weight="1"
-        android:minHeight="52dp"
-        android:textAllCaps="false"
-        android:background="@drawable/connection_secondary"
-        android:gravity="center"
-        android:textColor="@color/piulink_text_primary"
-        android:textSize="15sp"
-        android:text="@string/connection_history" />
-    <Button
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:id="@+id/addPcPrivateNetworkButton"
         android:layout_weight="1"
-        android:minHeight="52dp"
-        android:textAllCaps="false"
         android:background="@drawable/connection_secondary"
+        android:fontFamily="sans-serif-medium"
         android:gravity="center"
+        android:minHeight="48dp"
+        android:paddingHorizontal="12dp"
+        android:stateListAnimator="@null"
+        android:text="@string/connection_history"
+        android:textAllCaps="false"
         android:textColor="@color/piulink_text_primary"
-        android:textSize="15sp"
+        android:textSize="14sp" />
+
+    <Button
+        android:id="@+id/addPcPrivateNetworkButton"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="10dp"
+        android:layout_weight="1"
+        android:background="@drawable/connection_secondary"
+        android:fontFamily="sans-serif-medium"
+        android:gravity="center"
+        android:minHeight="48dp"
+        android:paddingHorizontal="12dp"
+        android:stateListAnimator="@null"
         android:text="@string/open_tailscale"
-        android:layout_marginStart="10dp" />
+        android:textAllCaps="false"
+        android:textColor="@color/piulink_text_primary"
+        android:textSize="14sp" />
 </LinearLayout>

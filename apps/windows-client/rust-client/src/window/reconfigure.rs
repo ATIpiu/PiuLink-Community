@@ -16,7 +16,7 @@ pub(super) struct ActiveStream {
 }
 
 impl ActiveStream {
-    fn matches_profile(&self, selected_id: Option<&str>) -> bool {
+    pub(super) fn matches_profile(&self, selected_id: Option<&str>) -> bool {
         selected_id == Some(self.destination.target.as_str())
     }
 }

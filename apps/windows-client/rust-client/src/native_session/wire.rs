@@ -1,4 +1,6 @@
-use piulink_client_core::{ipv6_address, Endpoint as CoreEndpoint, GAMESTREAM_PORT};
+use piulink_client_core::{ipv6_address, Endpoint as CoreEndpoint};
+#[cfg(test)]
+use piulink_client_core::GAMESTREAM_PORT;
 use rustls::pki_types::ServerName;
 use std::{
     io::{self, BufRead, BufReader, Read, Write},

@@ -29,6 +29,18 @@ public class ConfirmDeleteOscPreference extends DialogPreference {
         super(context);
     }
 
+    @Override
+    protected void onPrepareDialogBuilder(android.app.AlertDialog.Builder builder) {
+        super.onPrepareDialogBuilder(builder);
+        com.limelight.utils.TouchDialog.preferenceHeader(builder, this);
+    }
+
+    @Override
+    protected void showDialog(android.os.Bundle state) {
+        super.showDialog(state);
+        MobilePreferenceSheet.show((android.app.AlertDialog) getDialog());
+    }
+
     public void onClick(DialogInterface dialog, int which) {
         if (which == DialogInterface.BUTTON_POSITIVE) {
             getContext().getSharedPreferences(OSC_PREFERENCE, Context.MODE_PRIVATE).edit().clear().apply();

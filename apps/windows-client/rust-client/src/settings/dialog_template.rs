@@ -16,6 +16,7 @@ pub(super) fn build(title: &str, width: u16, height: u16, controls: &[Control]) 
     dword(
         &mut words,
         WS_POPUP
+            | WS_CLIPCHILDREN
             | WS_CAPTION
             | WS_SYSMENU
             | DS_MODALFRAME as u32

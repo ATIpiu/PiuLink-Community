@@ -11,7 +11,6 @@ use crate::{
     ssh::{Directory, Entry, EntryKind, Error, Profile, Store},
 };
 use std::{
-    cell::RefCell,
     num::NonZeroU16,
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
@@ -41,11 +40,11 @@ pub(super) const TIMER: usize = 2;
 pub(super) const HOST: u16 = 580;
 const PORT: u16 = 581;
 const USER: u16 = 582;
-const SAVE: u16 = 583;
+pub(super) const SAVE: u16 = 583;
 const COPY_KEY: u16 = 584;
-const CONNECT_TERMINAL: u16 = 585;
+pub(super) const CONNECT_TERMINAL: u16 = 585;
 const CONNECT_FILES: u16 = 586;
-const DISCONNECT: u16 = 587;
+pub(super) const DISCONNECT: u16 = 587;
 pub(super) const TERMINAL: u16 = 588;
 const FOLDER: u16 = 589;
 pub(super) const FILE_LIST: u16 = 590;
@@ -53,8 +52,8 @@ const BROWSE: u16 = 591;
 const PARENT: u16 = 592;
 const UPLOAD: u16 = 593;
 const DOWNLOAD: u16 = 594;
-const FILES_DISCONNECT: u16 = 595;
-const CANCEL_SETUP: u16 = 596;
+pub(super) const FILES_DISCONNECT: u16 = 595;
+pub(super) const CANCEL_SETUP: u16 = 596;
 
 pub(super) struct Panel {
     device: Uuid,
@@ -146,17 +145,9 @@ impl Dialog {
             terminal,
         );
         self.button("断开连接", DISCONNECT, frame(614, 69, 110, 35), terminal);
-        let console = self.add(
-            "EDIT",
-            "",
-            WS_BORDER
-                | WS_TABSTOP
-                | WS_VSCROLL
-                | WS_HSCROLL
-                | ES_MULTILINE as u32
-                | ES_READONLY as u32
-                | ES_AUTOHSCROLL as u32,
+        let console = self.boxed_multiline_edit(
             TERMINAL,
+            WS_HSCROLL | ES_READONLY as u32 | ES_AUTOHSCROLL as u32,
             frame(48, 137, 652, 344),
             terminal,
             Typography::Mono,
@@ -166,17 +157,13 @@ impl Dialog {
         let files = Some(Page::SshFiles);
         self.text("远端目录", frame(28, 75, 115, 23), files);
         self.button("断开连接", FILES_DISCONNECT, frame(614, 69, 110, 35), files);
-        self.ssh_edit(FOLDER, frame(48, 137, 423, 33), 4096, Page::SshFiles);
+        self.ssh_edit(FOLDER, frame(48, 136, 423, 35), 4096, Page::SshFiles);
         self.button("打开目录", BROWSE, frame(481, 136, 111, 35), files);
         self.button("上一级", PARENT, frame(601, 136, 99, 35), files);
-        self.add(
-            "LISTBOX",
-            "",
-            WS_BORDER | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32,
+        self.boxed_list(
             FILE_LIST,
             frame(48, 184, 652, 232),
             files,
-            Typography::Body,
         );
         self.button("上传文件…", UPLOAD, frame(48, 435, 136, 37), files);
         self.button("下载选中文件…", DOWNLOAD, frame(195, 435, 158, 37), files);
@@ -185,15 +172,7 @@ impl Dialog {
     }
 
     unsafe fn ssh_edit(&mut self, id: u16, frame: Bounds, limit: usize, page: Page) {
-        let field = self.add(
-            "EDIT",
-            "",
-            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-            id,
-            frame,
-            Some(page),
-            Typography::Body,
-        );
+        let field = self.edit_capsule(id, frame, 0, Some(page));
         SendMessageW(field, EM_SETLIMITTEXT, limit, 0);
     }
 
@@ -647,8 +626,11 @@ unsafe extern "system" fn terminal_proc(
         return (DLGC_WANTALLKEYS | DLGC_WANTCHARS) as LRESULT;
     }
     let owner = GetParent(control);
-    let state = GetWindowLongPtrW(owner, GWLP_USERDATA) as *const RefCell<Dialog>;
-    let Some(mut dialog) = state.as_ref().and_then(|state| state.try_borrow_mut().ok()) else {
+    let state = GetWindowLongPtrW(owner, GWLP_USERDATA) as *const super::WindowState;
+    let Some(mut dialog) = state
+        .as_ref()
+        .and_then(|state| state.dialog.try_borrow_mut().ok())
+    else {
         return DefSubclassProc(control, message, wparam, lparam);
     };
     let Some(panel) = &mut dialog.ssh else {

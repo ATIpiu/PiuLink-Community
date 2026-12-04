@@ -4,8 +4,8 @@ use crate::{
         Action, Answer, Application, Backend, Device, Display, Prompt, Reply, StreamSettings,
     },
     native_files::FileReceiver,
-    settings::{self, Appearance, Layout as SettingsLayout},
-    window_style::{self as style, Bounds, Brushes, Fonts},
+    settings::{self, Appearance, Layout as SettingsLayout, LocalHostSummary},
+    window_style::{self as style, Bounds, Brushes, Fonts, FrameClock, Spring},
 };
 use rand::Rng;
 use std::{
@@ -26,6 +26,7 @@ use windows_sys::Win32::{
     },
     Graphics::Gdi::*,
     System::{
+        DataExchange::GetClipboardSequenceNumber,
         LibraryLoader::GetModuleHandleW,
         SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFTNOWORDWRAP},
         Threading::CreateMutexW,
@@ -100,6 +101,13 @@ const APPS_FAVORITES: u16 = 152;
 const APPS_SEARCH: u16 = 153;
 const APP_FAVORITE: u16 = 154;
 const CONNECTION_HEADING: u16 = 155;
+const COPY_LOCAL_INVITE: u16 = 156;
+const SHOW_LOCAL_QR: u16 = 157;
+
+const UI_ANIM_TIMER: usize = 2;
+const LOCAL_HOST_TIMER: usize = 3;
+const COPY_FEEDBACK_TIMER: usize = 4;
+
 const RESOLUTION_PRESETS: [(&str, &str); 4] = [
     ("720p", "1280x720"),
     ("1080p", "1920x1080"),
@@ -116,6 +124,13 @@ enum Page {
     Home,
     Settings,
     Add,
+}
+
+fn page_rail_y(page: Page) -> f32 {
+    match page {
+        Page::Home | Page::Add => 78.0,
+        Page::Settings => 121.0,
+    }
 }
 
 pub fn run() {
@@ -171,10 +186,10 @@ pub fn run() {
         if RegisterClassW(&class) == 0 {
             return;
         }
-        let title = wide("PiuLink 控制端");
+        let title = wide("PiuLink");
         let dpi = GetDpiForSystem().max(96) as i32;
         let mut desktop = windows_sys::Win32::Foundation::RECT::default();
-        let (mut width, mut height) = (1120 * dpi / 96, 764 * dpi / 96);
+        let (mut width, mut height) = (1140 * dpi / 96, 780 * dpi / 96);
         if SystemParametersInfoW(
             SPI_GETWORKAREA,
             0,
@@ -219,6 +234,8 @@ pub fn run() {
             state.start(Action::LoadDevices, "正在读取已保存的电脑…");
             if state.host_executable().is_some_and(|host| host.is_file()) {
                 state.open_host("--silent");
+                state.poll_local_host();
+                SetTimer(root, LOCAL_HOST_TIMER, 3000, None);
             }
         }
         windows_sys::Win32::UI::Shell::DragAcceptFiles(root, 1);
@@ -332,12 +349,14 @@ unsafe extern "system" fn window_proc(
             message,
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
         ) {
-            return presentation::control_color(
-                &state.brushes.borrow(),
-                message,
-                wparam as HDC,
-                lparam as HWND,
-            ) as isize;
+            if let Ok(brushes) = state.brushes.try_borrow() {
+                return presentation::control_color(
+                    &brushes,
+                    message,
+                    wparam as HDC,
+                    lparam as HWND,
+                ) as isize;
+            }
         }
         if let Ok(mut state) = state.model.try_borrow_mut() {
             match message {
@@ -348,6 +367,22 @@ unsafe extern "system" fn window_proc(
                 WM_TIMER if wparam == STREAM_SETTINGS_TIMER => {
                     state.refresh_stream_settings();
                     state.tick_connection_progress();
+                    return 0;
+                }
+                WM_TIMER if wparam == UI_ANIM_TIMER => {
+                    state.tick_ui_springs();
+                    return 0;
+                }
+                WM_TIMER if wparam == LOCAL_HOST_TIMER => {
+                    if state.page == Page::Home && IsIconic(hwnd) == 0 {
+                        state.poll_local_host();
+                    }
+                    return 0;
+                }
+                WM_TIMER if wparam == COPY_FEEDBACK_TIMER => {
+                    KillTimer(hwnd, COPY_FEEDBACK_TIMER);
+                    state.copied_feedback = false;
+                    state.sync_local_host_controls();
                     return 0;
                 }
                 WM_ERASEBKGND => return 1,
@@ -364,7 +399,7 @@ unsafe extern "system" fn window_proc(
                     let info = &mut *(lparam as *mut MINMAXINFO);
                     let ratio = GetDpiForWindow(hwnd).max(96) as i32;
                     info.ptMinTrackSize.x = 830 * ratio / 96;
-                    info.ptMinTrackSize.y = 630 * ratio / 96;
+                    info.ptMinTrackSize.y = 660 * ratio / 96;
                     return 0;
                 }
                 WM_DPICHANGED => {
@@ -413,11 +448,19 @@ unsafe extern "system" fn window_proc(
 struct Window {
     root: HWND,
     executable: PathBuf,
+    computer_name: String,
     controls: Controls,
     fonts: Fonts,
     brushes: Rc<RefCell<Brushes>>,
     appearance: Appearance,
     page: Page,
+    rail_pill_y: Spring,
+    rail_pill_alpha: Spring,
+    anim_clock: FrameClock,
+    local_host: LocalHostSummary,
+    local_host_polling: bool,
+    local_invite_busy: bool,
+    copied_feedback: bool,
     editing_device: Option<String>,
     file_receiver: Option<ActiveFileReceiver>,
     saved: Vec<Device>,
@@ -454,6 +497,12 @@ enum WorkerMessage {
     FileStatus(String),
     FileFinished(Result<FileOutcome, String>),
     QrImported(Result<qr_import::Import, &'static str>),
+    LocalHostState(LocalHostSummary),
+    LocalInviteAction {
+        show_qr: bool,
+        result: Result<LocalHostSummary, String>,
+    },
+    LocalApproved(Result<LocalHostSummary, String>),
 }
 
 enum FileOutcome {
@@ -468,8 +517,6 @@ struct ActiveFileReceiver {
 }
 
 unsafe fn complete_worker(hwnd: HWND, state: &RefCell<Window>) {
-    // Auth dialogs run a nested Win32 message loop. Release the state borrow
-    // before opening one and drain anything queued when it closes.
     loop {
         let Ok(mut view) = state.try_borrow_mut() else {
             return;
@@ -508,6 +555,66 @@ unsafe fn complete_worker(hwnd: HWND, state: &RefCell<Window>) {
             Ok(WorkerMessage::QrImported(result)) => {
                 view.complete_qr(result);
                 return;
+            }
+            Ok(WorkerMessage::LocalHostState(summary)) => {
+                view.local_host_polling = false;
+                view.local_host = summary;
+                view.sync_local_host_controls();
+                if view.page == Page::Home {
+                    let frame = Layout::read(view.root, view.fonts.dpi);
+                    let card_rc = frame.home_left_bento().rect(frame.dpi);
+                    InvalidateRect(view.root, &card_rc, 0);
+                }
+            }
+            Ok(WorkerMessage::LocalApproved(result)) => {
+                view.local_invite_busy = false;
+                match result {
+                    Ok(summary) => {
+                        view.local_host = summary;
+                        view.status("已允许该设备连接本机。");
+                    }
+                    Err(err) => view.status(&err),
+                }
+                view.sync_local_host_controls();
+                InvalidateRect(view.root, null(), 0);
+            }
+            Ok(WorkerMessage::LocalInviteAction { show_qr, result }) => {
+                view.local_invite_busy = false;
+                match result {
+                    Ok(summary) => {
+                        let link_str = summary.link.as_ref().map(|s| (**s).clone());
+                        view.local_host = summary;
+                        view.sync_local_host_controls();
+                        InvalidateRect(view.root, null(), 0);
+                        if let Some(link) = link_str {
+                            if show_qr {
+                                let pc = view.computer_name.clone();
+                                let dark = view.appearance.dark();
+                                view.prompt_open = true;
+                                drop(view);
+                                let copied = style::popovers::show_qr_sheet(hwnd, &pc, &link, dark);
+                                let mut v = state.borrow_mut();
+                                v.prompt_open = false;
+                                if copied {
+                                    v.status("已复制本机连接码，发给对方粘贴即可远程连接。");
+                                }
+                            } else if view.copy_to_clipboard(&link) {
+                                view.copied_feedback = true;
+                                SetTimer(hwnd, COPY_FEEDBACK_TIMER, 2200, None);
+                                view.sync_local_host_controls();
+                                view.status("已复制本机连接码，发给对方粘贴即可远程连接。");
+                            } else {
+                                view.status("本机连接码已就绪，请再点击一次复制。");
+                            }
+                        } else {
+                            view.status("本机接收服务正在初始化，请稍后再试。");
+                        }
+                    }
+                    Err(err) => {
+                        view.sync_local_host_controls();
+                        view.status(&err);
+                    }
+                }
             }
             Ok(WorkerMessage::NeedsInput(prompt, reply)) => {
                 let active = !view.closing
@@ -607,14 +714,31 @@ impl Window {
         appearance: Appearance,
     ) -> Self {
         let (sender, receiver) = mpsc::channel();
+        let installed = settings::local_host_installed(&executable);
+        let computer_name = std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|n| field_text(&n, 36))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "这台电脑".to_owned());
         Self {
             root,
             executable,
+            computer_name,
             controls: Controls::new(root),
             fonts: Fonts::new(GetDpiForWindow(root).max(96) as i32),
             brushes,
             appearance,
             page: Page::Home,
+            rail_pill_y: Spring::new(page_rail_y(Page::Home)),
+            rail_pill_alpha: Spring::new(1.0),
+            anim_clock: FrameClock::new(),
+            local_host: LocalHostSummary {
+                installed,
+                ..LocalHostSummary::default()
+            },
+            local_host_polling: false,
+            local_invite_busy: false,
+            copied_feedback: false,
             editing_device: None,
             file_receiver: None,
             saved: Vec::new(),
@@ -643,6 +767,203 @@ impl Window {
         }
     }
 
+    unsafe fn poll_local_host(&mut self) {
+        if self.local_host_polling || self.closing || !settings::local_host_installed(&self.executable) {
+            return;
+        }
+        self.local_host_polling = true;
+        let exe = self.executable.clone();
+        let sender = self.sender.clone();
+        let hwnd = self.root as usize;
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let summary = settings::query_local_access_summary(&exe, &stop);
+            if sender.send(WorkerMessage::LocalHostState(summary)).is_ok() {
+                PostMessageW(hwnd as HWND, COMPLETE, 0, 0);
+            }
+        });
+    }
+
+    unsafe fn copy_to_clipboard(&self, text: &str) -> bool {
+        let seq = GetClipboardSequenceNumber();
+        crate::clipboard::exchange(self.root, Some(seq), Some(text)).is_some_and(|s| s.applied)
+    }
+
+    unsafe fn sync_local_host_controls(&self) {
+        let frame = Layout::read(self.root, self.fonts.dpi);
+        let wide_card = frame.home_left_bento().w >= 290;
+        let copy_label = if self.copied_feedback {
+            "✓ 已复制"
+        } else if self.local_invite_busy {
+            "生成中…"
+        } else if wide_card {
+            "复制连接码"
+        } else {
+            "复制码"
+        };
+        if get_text(self.controls.copy_local_invite) != copy_label {
+            set_text(self.controls.copy_local_invite, copy_label);
+        }
+        let qr_label = if wide_card { "二维码" } else { "扫码" };
+        if get_text(self.controls.show_local_qr) != qr_label {
+            set_text(self.controls.show_local_qr, qr_label);
+        }
+        let host_label = if self.local_host.approval_id.is_some() {
+            "允许请求"
+        } else if wide_card {
+            "被控管理"
+        } else {
+            "管理"
+        };
+        if get_text(self.controls.host) != host_label {
+            set_text(self.controls.host, host_label);
+        }
+        set_enabled(
+            self.controls.copy_local_invite,
+            !self.is_busy() && !self.local_invite_busy,
+        );
+        set_enabled(
+            self.controls.show_local_qr,
+            !self.is_busy() && !self.local_invite_busy,
+        );
+    }
+
+    unsafe fn copy_local_invite_clicked(&mut self) {
+        if self.local_invite_busy {
+            return;
+        }
+        if let Some(link) = self.local_host.link.as_ref().map(|s| (**s).clone()) {
+            if self.copy_to_clipboard(&link) {
+                self.copied_feedback = true;
+                SetTimer(self.root, COPY_FEEDBACK_TIMER, 2200, None);
+                self.sync_local_host_controls();
+                self.status("已复制本机连接码，发给对方粘贴即可远程连接。");
+            } else {
+                self.status("剪贴板暂不可用，请重试。");
+            }
+            return;
+        }
+        if !settings::local_host_installed(&self.executable) {
+            self.status("当前未检测到已安装的本机接收组件（安装完整整合版即可被远控）。");
+            return;
+        }
+        if !self.local_host.ready {
+            self.open_host("--silent");
+        }
+        self.local_invite_busy = true;
+        self.sync_local_host_controls();
+        self.status("正在准备并复制本机连接码…");
+        let exe = self.executable.clone();
+        let sender = self.sender.clone();
+        let hwnd = self.root as usize;
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let result = settings::enable_local_invite(&exe, &stop);
+            if sender
+                .send(WorkerMessage::LocalInviteAction {
+                    show_qr: false,
+                    result,
+                })
+                .is_ok()
+            {
+                PostMessageW(hwnd as HWND, COMPLETE, 0, 0);
+            }
+        });
+    }
+
+    unsafe fn show_local_qr_clicked(&mut self) {
+        if self.local_invite_busy {
+            return;
+        }
+        if let Some(link) = self.local_host.link.as_ref().map(|s| (**s).clone()) {
+            let copied = style::popovers::show_qr_sheet(
+                self.root,
+                &self.computer_name,
+                &link,
+                self.appearance.dark(),
+            );
+            if copied {
+                self.status("已复制本机连接码，发给对方粘贴即可远程连接。");
+            }
+            return;
+        }
+        if !settings::local_host_installed(&self.executable) {
+            self.status("当前未检测到已安装的本机接收组件（安装完整整合版即可出示本机二维码）。");
+            return;
+        }
+        if !self.local_host.ready {
+            self.open_host("--silent");
+        }
+        self.local_invite_busy = true;
+        self.sync_local_host_controls();
+        self.status("正在生成本机连接二维码…");
+        let exe = self.executable.clone();
+        let sender = self.sender.clone();
+        let hwnd = self.root as usize;
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let result = settings::enable_local_invite(&exe, &stop);
+            if sender
+                .send(WorkerMessage::LocalInviteAction {
+                    show_qr: true,
+                    result,
+                })
+                .is_ok()
+            {
+                PostMessageW(hwnd as HWND, COMPLETE, 0, 0);
+            }
+        });
+    }
+
+    unsafe fn host_button_clicked(&mut self) {
+        if let Some(approval_id) = self.local_host.approval_id {
+            let label = self
+                .local_host
+                .approval_label
+                .as_deref()
+                .map(|l| field_text(l, 100))
+                .unwrap_or_else(|| "远端设备".to_owned());
+            if confirm_connection(
+                self.root,
+                "允许远控连接请求",
+                &format!("{label}\n\n确认是本人或可信设备发起的远程控制请求？"),
+                "允许连接",
+            ) {
+                self.local_invite_busy = true;
+                self.sync_local_host_controls();
+                let exe = self.executable.clone();
+                let sender = self.sender.clone();
+                let hwnd = self.root as usize;
+                thread::spawn(move || {
+                    let stop = AtomicBool::new(false);
+                    let result = settings::approve_local_request(&exe, approval_id, &stop);
+                    if sender.send(WorkerMessage::LocalApproved(result)).is_ok() {
+                        PostMessageW(hwnd as HWND, COMPLETE, 0, 0);
+                    }
+                });
+            }
+            return;
+        }
+        self.open_local_access();
+    }
+
+    unsafe fn tick_ui_springs(&mut self) {
+        let dt = self.anim_clock.dt();
+        let y_mov = self.rail_pill_y.step(dt, 440.0, 30.0);
+        let a_mov = self.rail_pill_alpha.step(dt, 420.0, 28.0);
+        let frame = Layout::read(self.root, self.fonts.dpi);
+        let rail_band = Bounds::new(12, 72, frame.rail - 24, 92).rect(frame.dpi);
+        RedrawWindow(
+            self.root,
+            &rail_band,
+            null_mut(),
+            RDW_INVALIDATE | RDW_ALLCHILDREN,
+        );
+        if !y_mov && !a_mov {
+            KillTimer(self.root, UI_ANIM_TIMER);
+        }
+    }
+
     unsafe fn layout(&mut self) {
         let dpi = GetDpiForWindow(self.root).max(96) as i32;
         let frame = Layout::read(self.root, dpi);
@@ -661,16 +982,31 @@ impl Window {
             self.recent_targets.len(),
             self.connection_banner,
         );
+        self.sync_local_host_controls();
         RedrawWindow(
             self.root,
             null(),
             null_mut(),
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            RDW_INVALIDATE | RDW_ALLCHILDREN,
         );
     }
 
     unsafe fn show_page(&mut self, page: Page, focus: HWND) {
         self.page = page;
+        let target_y = page_rail_y(page);
+        let target_a = if page == Page::Add { 0.0 } else { 1.0 };
+        if IsWindowVisible(self.root) != 0 && presentation::animations_enabled() {
+            self.rail_pill_y.set_target(target_y);
+            self.rail_pill_alpha.set_target(target_a);
+            self.anim_clock.reset();
+            SetTimer(self.root, UI_ANIM_TIMER, 8, None);
+        } else {
+            self.rail_pill_y.snap(target_y);
+            self.rail_pill_alpha.snap(target_a);
+        }
+        if page == Page::Home {
+            self.poll_local_host();
+        }
         self.layout();
         if !focus.is_null() {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(focus);
@@ -817,6 +1153,9 @@ impl Window {
             (HOME, BN_CLICKED) => self.show_page(Page::Home, self.controls.home),
             (CONNECTION_HISTORY, BN_CLICKED) => self.queue_history(HistoryRequest::Global),
             (SETTINGS, BN_CLICKED) => self.show_page(Page::Settings, self.controls.settings),
+            (COPY_LOCAL_INVITE, BN_CLICKED) => self.copy_local_invite_clicked(),
+            (SHOW_LOCAL_QR, BN_CLICKED) => self.show_local_qr_clicked(),
+            (HOST, BN_CLICKED) => self.host_button_clicked(),
             (ADD, BN_CLICKED) => {
                 self.editing_device = None;
                 set_text(self.controls.add_name, "");
@@ -833,7 +1172,6 @@ impl Window {
                 self.editing_device = device.id.clone();
                 self.show_page(Page::Add, self.controls.add_name);
             }
-            (HOST, BN_CLICKED) => self.open_local_access(),
             (DEVICE_ROUTES, BN_CLICKED) => self.open_device_routes(),
             (DEVICE_SSH, BN_CLICKED) => self.open_ssh(),
             (IMPORT_QR, BN_CLICKED) if self.page == Page::Add && self.editing_device.is_none() => {
@@ -928,7 +1266,6 @@ impl Window {
                     });
                 }
                 if self.stream.is_some() {
-                    // The modal can consume posted worker wakes while Window is borrowed.
                     PostMessageW(self.root, COMPLETE, 0, 0);
                 }
             }
@@ -940,15 +1277,17 @@ impl Window {
                 if let Err(error) = crate::settings::open(self.root, &self.executable) {
                     self.status(&error);
                 }
+                self.poll_local_host();
             }
             _ => {}
         }
     }
 
-    unsafe fn open_local_access(&self) {
+    unsafe fn open_local_access(&mut self) {
         if let Err(message) = crate::settings::open_local_access(self.root, &self.executable) {
             self.status(&message);
         }
+        self.poll_local_host();
     }
 
     unsafe fn open_device_routes(&mut self) {
@@ -989,6 +1328,22 @@ impl Window {
 
     unsafe fn selected(&self) -> Option<&Device> {
         selected(self.controls.devices, LB_GETCURSEL).and_then(|index| self.visible.get(index))
+    }
+
+    unsafe fn is_device_online(&self, device: &Device) -> bool {
+        device.id.is_none()
+            || self
+                .discovered
+                .iter()
+                .any(|found| found.address.eq_ignore_ascii_case(&device.address))
+            || self
+                .stream
+                .as_ref()
+                .is_some_and(|stream| stream.matches_profile(Some(device.target())))
+            || (self
+                .selected()
+                .is_some_and(|current| current.target() == device.target())
+                && (self.apps.is_some() || !self.displays.is_empty()))
     }
 
     unsafe fn rebuild_devices(&mut self, select_target: Option<&str>) {
@@ -1049,9 +1404,8 @@ impl Window {
         let details = device
             .as_ref()
             .map(|device| safe_address(&device.address))
-            .unwrap_or("通过局域网发现电脑，或使用地址和邀请链接添加。");
+            .unwrap_or("通过局域网发现电脑，或粘贴对方发来的连接码");
         set_text(self.controls.selected_detail, details);
-        InvalidateRect(self.root, null(), 1);
         let settings = device
             .and_then(|device| device.stream_settings)
             .unwrap_or_default();
@@ -1354,6 +1708,7 @@ impl Window {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Layout {
     dpi: i32,
     width: i32,
@@ -1369,25 +1724,86 @@ impl Layout {
         GetClientRect(hwnd, &mut rect);
         let width = rect.right * 96 / dpi;
         let height = rect.bottom * 96 / dpi;
-        let rail = (width * 25 / 100).clamp(212, 272);
-        let main = rail + 30;
+        let rail = (width * 24 / 100).clamp(210, 266);
+        let main = rail + 28;
         Self {
             dpi,
             width,
             height,
             rail,
             main,
-            body: width - main - 30,
+            body: (width - main - 28).max(320),
         }
     }
 
+    fn home_left_bento(&self) -> Bounds {
+        let w = (self.body * 41 / 100).clamp(220, 344);
+        Bounds::new(self.main, 86, w, 198)
+    }
+
+    fn home_right_bento(&self) -> Bounds {
+        let left = self.home_left_bento();
+        let rx = left.x + left.w + 14;
+        Bounds::new(rx, 86, (self.main + self.body - rx).max(180), 198)
+    }
+
     fn connection_cancel(&self) -> Bounds {
-        Bounds::new(self.width - 299, 253, 113, 38)
+        let r = self.home_right_bento();
+        Bounds::new(r.x + r.w - 118, r.y + 132, 100, 36)
     }
 
     fn connection_progress(&self) -> Bounds {
-        let left = self.main + 26;
-        Bounds::new(left, 270, self.connection_cancel().x - left - 20, 4)
+        let r = self.home_right_bento();
+        let left = r.x + 20;
+        Bounds::new(left, r.y + 148, self.connection_cancel().x - left - 14, 4)
+    }
+
+    fn app_search_capsule(&self, apps_y: i32) -> Option<Bounds> {
+        let toolbar_y = apps_y + 12;
+        let compact = self.body < 568;
+        let filter_x = self.main + if compact { 14 } else { 92 };
+        let search_x = filter_x + 138;
+        let cap_x = search_x + 36;
+        let cap_w = (self.width - 276 - cap_x).min(200);
+        (cap_w >= 48).then(|| Bounds::new(cap_x, toolbar_y, cap_w, 32))
+    }
+
+    fn settings_left_studio(&self) -> Bounds {
+        let left_w = (self.body - 14) / 2;
+        Bounds::new(self.main, 86, left_w, 162)
+    }
+
+    fn settings_right_studio(&self) -> Bounds {
+        let left = self.settings_left_studio();
+        let rx = left.x + left.w + 14;
+        Bounds::new(rx, 86, self.main + self.body - rx, 162)
+    }
+
+    fn settings_middle_studio(&self) -> Bounds {
+        Bounds::new(self.main, 258, self.body, 96)
+    }
+
+    fn settings_resolution_capsule(&self) -> Bounds {
+        let l = self.settings_left_studio();
+        Bounds::new(l.x + 76, l.y + 34, (l.w - 94).max(80), 32)
+    }
+
+    fn settings_fps_capsule(&self) -> Bounds {
+        let l = self.settings_left_studio();
+        Bounds::new(l.x + 76, l.y + 108, 66, 32)
+    }
+
+    fn settings_bitrate_capsule(&self) -> Bounds {
+        let r = self.settings_right_studio();
+        Bounds::new(r.x + 92, r.y + 116, (r.w - 110).max(80), 32)
+    }
+
+    fn add_name_capsule(&self) -> Bounds {
+        Bounds::new(self.main + 24, 168, self.body - 48, 36)
+    }
+
+    fn add_address_capsule(&self) -> Bounds {
+        Bounds::new(self.main + 24, 256, self.body - 48, 36)
     }
 }
 
@@ -1395,7 +1811,7 @@ fn safe_address(address: &str) -> &str {
     if address.contains("://") || address.contains("/i/") {
         "PiuLink 邀请"
     } else {
-        address
+        address.strip_suffix(":47989").unwrap_or(address)
     }
 }
 
@@ -1406,6 +1822,8 @@ struct Controls {
     settings: HWND,
     add: HWND,
     connection_history: HWND,
+    copy_local_invite: HWND,
+    show_local_qr: HWND,
     host: HWND,
     edit_device: HWND,
     device_routes: HWND,
@@ -1471,19 +1889,12 @@ struct Controls {
 
 impl Controls {
     unsafe fn new(parent: HWND) -> Self {
-        let create = |class, style, id, label| control(parent, class, style, id, label);
+        let create = |class, style_flags, id, label| control(parent, class, style_flags, id, label);
         let label = |id, value| create("STATIC", SS_LEFTNOWORDWRAP, id, value);
         let text = |value| label(0, value);
         let button = |id, label| create("BUTTON", WS_TABSTOP | BS_OWNERDRAW as u32, id, label);
         let checkbox = |label| create("BUTTON", WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0, label);
-        let edit = |id| {
-            create(
-                "EDIT",
-                WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
-                id,
-                "",
-            )
-        };
+        let edit = |id| create("EDIT", WS_TABSTOP | ES_AUTOHSCROLL as u32, id, "");
         let list = |id| {
             let owner = if id == DEVICES || id == APPLICATIONS {
                 LBS_OWNERDRAWFIXED | LBS_HASSTRINGS
@@ -1511,23 +1922,25 @@ impl Controls {
             handle
         };
         Self {
-            title: label(TITLE, "远程控制"),
-            subtitle: label(SUBTITLE, "选择电脑，进入桌面或传输文件"),
-            home: button(HOME, "设备与连接"),
-            settings: button(SETTINGS, "连接设置"),
+            title: label(TITLE, "连接"),
+            subtitle: label(SUBTITLE, "允许其他设备连接这台电脑，或立即连接远端桌面"),
+            home: button(HOME, "连接"),
+            settings: button(SETTINGS, "画面与输入"),
             add: button(ADD, "＋ 添加设备"),
             connection_history: button(CONNECTION_HISTORY, "连接历史"),
-            host: button(HOST, "允许连接本机"),
-            edit_device: button(EDIT_DEVICE, "设备信息"),
-            device_routes: button(DEVICE_ROUTES, "连接线路"),
+            copy_local_invite: button(COPY_LOCAL_INVITE, "复制连接码"),
+            show_local_qr: button(SHOW_LOCAL_QR, "二维码"),
+            host: button(HOST, "被控管理"),
+            edit_device: button(EDIT_DEVICE, "信息"),
+            device_routes: button(DEVICE_ROUTES, "线路"),
             device_ssh: button(DEVICE_SSH, "SSH/SFTP"),
             start_app: button(SELECTED_APP, "连接应用"),
             selected_detail: label(
                 SELECTED_DETAIL,
-                "通过局域网发现电脑，或使用地址和邀请链接添加。",
+                "通过局域网发现电脑，或粘贴对方发来的连接码",
             ),
             apps_title: text("远程应用"),
-            recent_devices_label: label(RECENT_DEVICES_LABEL, "最近设备"),
+            recent_devices_label: label(RECENT_DEVICES_LABEL, "最近连接"),
             recent_devices: std::array::from_fn(|i| button(RECENT_DEVICE_FIRST + i as u16, "")),
             apps_all: button(APPS_ALL, "全部"),
             apps_recent: button(APPS_RECENT, "最近"),
@@ -1541,28 +1954,28 @@ impl Controls {
             app_favorite: button(APP_FAVORITE, "收藏应用"),
             load: button(LOAD, "刷新"),
             discover: button(DISCOVER, "查找局域网设备"),
-            compatibility: button(COMPATIBILITY, "整合端设置"),
+            compatibility: button(COMPATIBILITY, "应用设置"),
             key_mappings: button(KEY_MAPPINGS, "按键映射"),
             devices_label: label(DEVICES_LABEL, "我的设备"),
             devices: list(DEVICES),
             name_label: text("设备名称"),
             add_name: edit(0),
-            address_label: text("地址或邀请链接"),
+            address_label: text("电脑地址或 PiuLink 连接码"),
             add_address: edit(0),
-            import_qr: button(IMPORT_QR, "导入二维码图片"),
+            import_qr: button(IMPORT_QR, "识别二维码图片"),
             save: button(SAVE, "保存设备"),
             remove: button(REMOVE, "移除设备"),
             selected: label(SELECTED_DEVICE, "添加一台电脑"),
             pair: button(PAIR, "配对"),
             load_apps: button(LOAD_APPS, "读取应用"),
-            load_displays: button(LOAD_DISPLAYS, "读取显示器"),
+            load_displays: button(LOAD_DISPLAYS, "刷新屏幕"),
             wake: button(WAKE, "唤醒"),
-            quit_remote: button(QUIT_REMOTE, "结束远端应用"),
+            quit_remote: button(QUIT_REMOTE, "结束应用"),
             file_transfer: button(FILE_TRANSFER, "文件传输"),
             apps: list(APPLICATIONS),
-            settings_label: text("本次连接设置"),
+            settings_label: text("分辨率与高刷档位"),
             save_settings: button(SAVE_SETTINGS, "保存设置"),
-            advanced_profile: button(ADVANCED_PROFILE, "高级连接设置"),
+            advanced_profile: button(ADVANCED_PROFILE, "高级工作台…"),
             resolution: edit(RESOLUTION_FIELD),
             fps: edit(FPS_FIELD),
             resolution_presets: std::array::from_fn(|index| {
@@ -1606,7 +2019,12 @@ impl Controls {
                 CONNECTION_STATUS,
                 "",
             ),
-            cancel: button(CANCEL, "取消"),
+            cancel: {
+                let handle = button(CANCEL, "取消");
+                set_enabled(handle, false);
+                ShowWindow(handle, SW_HIDE);
+                handle
+            },
         }
     }
 
@@ -1617,6 +2035,8 @@ impl Controls {
             self.settings,
             self.add,
             self.connection_history,
+            self.copy_local_invite,
+            self.show_local_qr,
             self.host,
             self.edit_device,
             self.device_routes,
@@ -1650,6 +2070,7 @@ impl Controls {
         self.enable_profile_fields(!busy);
         set_enabled(self.privacy, !busy);
         set_enabled(self.cancel, busy);
+        ShowWindow(self.cancel, if busy { SW_SHOW } else { SW_HIDE });
     }
 
     unsafe fn enable_profile_fields(&self, enabled: bool) {
@@ -1682,14 +2103,19 @@ impl Controls {
         let groups: &[(HFONT, &[HWND])] = &[
             (fonts.title, &[self.title]),
             (fonts.hero, &[self.selected]),
+            (fonts.section, &[self.settings_label, self.recent_devices_label]),
             (
                 fonts.emphasis,
                 &[
                     self.devices_label,
-                    self.recent_devices_label,
                     self.apps_title,
-                    self.settings_label,
                     self.connection_heading,
+                    self.hdr,
+                    self.desktop_mouse,
+                    self.play_audio_on_host,
+                    self.vsync,
+                    self.privacy,
+                    self.share_clipboard,
                 ],
             ),
             (fonts.small, &[self.status]),
@@ -1713,12 +2139,6 @@ impl Controls {
                     self.codec,
                     self.audio,
                     self.display,
-                    self.hdr,
-                    self.desktop_mouse,
-                    self.play_audio_on_host,
-                    self.vsync,
-                    self.privacy,
-                    self.share_clipboard,
                 ],
             ),
             (fonts.body, &self.setting_labels),
@@ -1732,13 +2152,13 @@ impl Controls {
             self.devices,
             LB_SETITEMHEIGHT,
             0,
-            (56 * fonts.dpi / 96) as isize,
+            (58 * fonts.dpi / 96) as isize,
         );
         SendMessageW(
             self.apps,
             LB_SETITEMHEIGHT,
             0,
-            (34 * fonts.dpi / 96) as isize,
+            (36 * fonts.dpi / 96) as isize,
         );
     }
 
@@ -1747,7 +2167,7 @@ impl Controls {
         frame: Layout,
         page: Page,
         editing: bool,
-        presets: bool,
+        _presets: bool,
         recent_count: usize,
         connecting: bool,
     ) {
@@ -1775,16 +2195,29 @@ impl Controls {
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         };
+        let show_in_capsule = |handle, visible: bool, cap: Bounds| {
+            let ih = 20.min(cap.h.saturating_sub(6)).max(14);
+            show(
+                handle,
+                visible,
+                cap.x + 11,
+                cap.y + (cap.h - ih) / 2,
+                cap.w - 22,
+                ih,
+            );
+        };
+
         let home = page == Page::Home;
         let connecting = home && connecting;
         let settings = page == Page::Settings;
         let add = page == Page::Add;
+
         set_text(
             self.title,
             if home {
-                "远程控制"
+                "连接"
             } else if settings {
-                "连接设置"
+                "画面与输入"
             } else if editing {
                 "设备信息"
             } else {
@@ -1794,240 +2227,378 @@ impl Controls {
         set_text(
             self.subtitle,
             if home {
-                "选择电脑，进入桌面或传输文件"
+                "允许其他设备连接这台电脑，或选择远端电脑进入桌面与传输文件"
             } else if settings {
-                "调整画面、声音和输入，或将设置保存到这台设备"
+                "点选分辨率档位、滑动编码分段或点亮功能磁贴，定制你的串流工作台"
             } else {
-                "使用电脑地址或 PiuLink 邀请链接"
+                "输入对方电脑地址，或直接粘贴对方发来的 PiuLink 连接码"
             },
         );
+
+        // Left Navigation Rail: 连接 | 画面与输入 | 我的设备 | 查找局域网设备 | 应用设置
         show(self.home, true, 16, 78, rail - 32, 39);
         show(self.settings, true, 16, 121, rail - 32, 39);
-        show(self.devices_label, true, 25, 189, rail - 100, 26);
-        show(self.load, true, rail - 74, 189, 56, 26);
+        show(self.devices_label, true, 24, 186, rail - 98, 26);
+        show(self.load, true, rail - 72, 186, 56, 26);
         show(
             self.devices,
             self.has_devices(),
             16,
-            225,
+            220,
             rail - 32,
-            height - 405,
+            (height - 336).max(60),
         );
-        show(self.discover, true, 16, height - 170, rail - 32, 37);
-        show(self.host, true, 16, height - 95, rail - 32, 40);
+        show(self.discover, true, 16, height - 104, rail - 32, 37);
+        show(self.compatibility, true, 16, height - 58, rail - 32, 38);
+
+        // Top Page Header
         let show_history = home || (add && !editing);
-        let title_width = body - if show_history { 282 } else { 150 };
-        show(self.title, true, main, 27, title_width, 42);
-        show(self.subtitle, true, main, 76, body - 145, 24);
+        let show_add = home;
+        let header_right_reserve = if home {
+            280
+        } else if settings || show_history {
+            156
+        } else {
+            24
+        };
+        show(self.title, true, main, 20, (body - header_right_reserve).max(120), 36);
+        show(self.subtitle, true, main, 56, (body - header_right_reserve).max(160), 22);
         show(
             self.connection_history,
             show_history,
-            width - 287,
-            34,
-            114,
-            39,
+            if home { width - 282 } else { width - 148 },
+            26,
+            112,
+            38,
         );
-        show(self.add, true, width - 164, 34, 134, 39);
-        show(self.status, !connecting, main + 5, height - 45, body - 108, 27);
+        show(self.add, show_add, width - 162, 26, 134, 38);
+        show(self.save_settings, settings, width - 154, 26, 126, 38);
+
+        // Footer Status Bar
+        let cancel_active =
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.cancel) != 0;
+        show(
+            self.status,
+            !connecting,
+            main + 4,
+            height - 42,
+            if cancel_active { body - 108 } else { body - 16 },
+            24,
+        );
         if connecting {
             let Bounds { x, y, w, h } = frame.connection_cancel();
             show(self.cancel, true, x, y, w, h);
         } else {
-            show(self.cancel, true, width - 119, height - 49, 89, 35);
+            show(self.cancel, cancel_active, width - 116, height - 46, 88, 34);
         }
 
-        let apps_y = history::home_apps_y(recent_count != 0);
-        show(self.selected, home, main + 26, 151, body - 175, 43);
+        // ====================================================================
+        // Page::Home — Asymmetric 2-Card Bento Pairing Deck + Remote Apps
+        // ====================================================================
+        let left_bento = frame.home_left_bento();
+        let lb_inner = left_bento.w - 28;
+        let copy_w = (lb_inner * 45 / 100).max(82);
+        let qr_w = (lb_inner * 26 / 100).max(48);
+        let host_w = (lb_inner - copy_w - qr_w - 12).max(48);
+        let lb_btn_y = left_bento.y + left_bento.h - 50;
+        show(
+            self.copy_local_invite,
+            home,
+            left_bento.x + 14,
+            lb_btn_y,
+            copy_w,
+            36,
+        );
+        show(
+            self.show_local_qr,
+            home,
+            left_bento.x + 14 + copy_w + 6,
+            lb_btn_y,
+            qr_w,
+            36,
+        );
+        show(
+            self.host,
+            home,
+            left_bento.x + 14 + copy_w + 6 + qr_w + 6,
+            lb_btn_y,
+            host_w,
+            36,
+        );
+
+        let right_bento = frame.home_right_bento();
+        let art_reserve = if right_bento.w >= 360 { 104 } else { 24 };
+        show(
+            self.selected,
+            home,
+            right_bento.x + 20,
+            right_bento.y + 38,
+            (right_bento.w - 20 - art_reserve).max(120),
+            34,
+        );
         show(
             self.selected_detail,
             home && !connecting,
-            main + 27,
-            200,
-            body - 190,
-            24,
+            right_bento.x + 20,
+            right_bento.y + 74,
+            (right_bento.w - 20 - art_reserve).max(120),
+            20,
         );
         show(
             self.connection_heading,
             connecting,
-            main + 26,
-            202,
-            body - 185,
-            24,
+            right_bento.x + 20,
+            right_bento.y + 76,
+            (right_bento.w - 40).max(120),
+            22,
         );
         show(
             self.connection_status,
             connecting,
-            main + 26,
-            226,
-            body - 185,
-            25,
+            right_bento.x + 20,
+            right_bento.y + 100,
+            (right_bento.w - 40).max(120),
+            22,
         );
-        show(self.stream, home && !connecting, main + 26, 250, 140, 44);
-        show(self.file_transfer, home && !connecting, main + 178, 250, 108, 44);
-        show(self.device_ssh, home && !connecting, main + 298, 250, 100, 44);
+
+        let has_dev = self.has_devices();
+        let rb_cta_y = right_bento.y + 104;
+        let rb_avail = right_bento.w - 36;
+        let stream_w = (rb_avail * 40 / 100).clamp(96, 134);
+        let ft_w = (rb_avail * 31 / 100).clamp(76, 102);
+        let ssh_w = (rb_avail - stream_w - ft_w - 16).clamp(64, 96);
+        show(
+            self.stream,
+            home && !connecting,
+            right_bento.x + 20,
+            rb_cta_y,
+            if has_dev { stream_w } else { 138 },
+            38,
+        );
+        show(
+            self.file_transfer,
+            home && !connecting && has_dev,
+            right_bento.x + 20 + stream_w + 8,
+            rb_cta_y,
+            ft_w,
+            38,
+        );
+        show(
+            self.device_ssh,
+            home && !connecting && has_dev,
+            right_bento.x + 20 + stream_w + 8 + ft_w + 8,
+            rb_cta_y,
+            ssh_w,
+            38,
+        );
+
+        // Quick remote-device utility chips tucked neatly at bottom of Right Bento Card
+        let chip_y = right_bento.y + 152;
+        let wide_rb = right_bento.w >= 400;
+        set_text(self.edit_device, if wide_rb { "设备信息" } else { "信息" });
+        set_text(self.device_routes, if wide_rb { "连接线路" } else { "线路" });
+        set_text(self.quit_remote, if wide_rb { "结束应用" } else { "结束" });
+        let chips: &[(HWND, i32)] = if wide_rb {
+            &[
+                (self.pair, 54),
+                (self.wake, 54),
+                (self.edit_device, 76),
+                (self.device_routes, 76),
+                (self.quit_remote, 78),
+            ]
+        } else {
+            &[
+                (self.pair, 44),
+                (self.wake, 44),
+                (self.edit_device, 50),
+                (self.device_routes, 50),
+                (self.quit_remote, 54),
+            ]
+        };
+        let mut chip_x = right_bento.x + 20;
+        for &(handle, cw) in chips {
+            show(handle, home && !connecting && has_dev, chip_x, chip_y, cw, 28);
+            chip_x += cw + 6;
+        }
+
+        // Inline Recent Devices Strip
         show(
             self.recent_devices_label,
             home && recent_count != 0,
-            main + 3,
-            319,
-            body,
-            25,
+            main + 4,
+            298,
+            68,
+            26,
         );
-        let recent_width = (body - 2 * 9) / RECENT_DEVICE_COUNT as i32;
+        let rec_area_x = main + 76;
+        let rec_area_w = (body - 76).max(150);
+        let recent_width = (rec_area_w - 2 * 8) / RECENT_DEVICE_COUNT as i32;
         for (i, button) in self.recent_devices.iter().copied().enumerate() {
             show(
                 button,
                 home && i < recent_count,
-                main + i as i32 * (recent_width + 9),
-                347,
+                rec_area_x + i as i32 * (recent_width + 8),
+                295,
                 recent_width,
-                36,
+                32,
             );
         }
+
+        // Remote Applications Stage
+        let apps_y = history::home_apps_y(recent_count != 0);
         let toolbar_y = apps_y + 12;
         let compact = body < 568;
-        let filter_x = main + if compact { 15 } else { 93 };
-        let search_x = filter_x + 142;
-        let search_width = (width - 313 - search_x).min(190);
-        let show_search = home && search_width >= 38;
+        let filter_x = main + if compact { 14 } else { 92 };
+        let search_x = filter_x + 138;
+        let search_cap = frame.app_search_capsule(apps_y);
+        let show_search = home && search_cap.is_some();
         show(
             self.apps_title,
             home && !compact,
             main + 18,
             toolbar_y,
             72,
-            31,
+            32,
         );
         show(self.apps_all, home, filter_x, toolbar_y, 40, 32);
-        show(self.apps_recent, home, filter_x + 46, toolbar_y, 40, 32);
-        show(self.apps_favorites, home, filter_x + 92, toolbar_y, 40, 32);
-        show(self.app_search_label, show_search, search_x, toolbar_y + 7, 35, 24);
+        show(self.apps_recent, home, filter_x + 45, toolbar_y, 40, 32);
+        show(self.apps_favorites, home, filter_x + 90, toolbar_y, 40, 32);
         show(
-            self.app_search,
+            self.app_search_label,
             show_search,
-            search_x + 36,
+            search_x,
             toolbar_y + 4,
-            search_width,
-            26,
+            34,
+            24,
         );
-        show(self.app_favorite, home, width - 269, toolbar_y, 75, 32);
-        show(self.load_apps, home, width - 187, toolbar_y, 67, 32);
-        show(self.start_app, home, width - 113, toolbar_y, 67, 32);
+        if let Some(cap) = search_cap {
+            show_in_capsule(self.app_search, show_search, cap);
+        } else {
+            show(self.app_search, false, 0, 0, 1, 1);
+        }
+        show(self.app_favorite, home, width - 268, toolbar_y, 74, 32);
+        show(self.load_apps, home, width - 188, toolbar_y, 68, 32);
+        show(self.start_app, home, width - 114, toolbar_y, 68, 32);
         show(
             self.apps,
             home && SendMessageW(self.apps, LB_GETCOUNT, 0, 0) > 0,
-            main + 15,
+            main + 14,
             apps_y + 52,
-            body - 30,
-            height - apps_y - 159,
+            body - 28,
+            (height - apps_y - 114).max(40),
         );
-        for (handle, x, w) in [
-            (self.pair, 0, 61),
-            (self.wake, 69, 65),
-            (self.edit_device, 142, 86),
-            (self.quit_remote, 236, 116),
-            (self.device_routes, 360, 104),
-        ] {
-            show(handle, home, main + x, height - 96, w, 33);
-        }
 
-        show(
-            self.settings_label,
-            settings,
-            main + 20,
-            127,
-            body - 175,
-            27,
-        );
-        show(self.save_settings, settings, width - 148, 123, 99, 34);
-        let columns = (body - 44) / 2;
-        for (index, handle) in [
-            self.resolution,
-            self.fps,
-            self.bitrate,
-            self.rate,
-            self.mode,
-            self.codec,
-            self.audio,
-            self.display,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = main + 21 + (index % 2) as i32 * columns;
-            let y = 169 + (index / 2) as i32 * 49 + if presets && index > 1 { 26 } else { 0 };
-            show(self.setting_labels[index], settings, x, y + 2, 79, 23);
+        // ====================================================================
+        // Page::Settings — Creative Bento Studio Layout
+        // ====================================================================
+        let left_s = frame.settings_left_studio();
+        let right_s = frame.settings_right_studio();
+        let mid_s = frame.settings_middle_studio();
+
+        // Left Studio Card: Resolution & High-FPS Presets + Custom Capsules
+        show(self.settings_label, settings, left_s.x + 18, left_s.y + 10, left_s.w - 36, 20);
+        show(self.setting_labels[0], settings, left_s.x + 18, left_s.y + 39, 54, 22);
+        let res_cap = frame.settings_resolution_capsule();
+        show_in_capsule(self.resolution, settings, res_cap);
+
+        let res_preset_w = (res_cap.w - 3 * 5) / 4;
+        for (i, &h) in self.resolution_presets.iter().enumerate() {
             show(
-                handle,
+                h,
                 settings,
-                x + 80,
-                y,
-                columns - 95,
-                if index >= 3 { 200 } else { 26 },
+                res_cap.x + i as i32 * (res_preset_w + 5),
+                left_s.y + 72,
+                res_preset_w,
+                26,
             );
         }
-        let preset_width = (columns - 96) / 4;
-        for (column, handles) in [&self.resolution_presets, &self.fps_presets]
-            .into_iter()
-            .enumerate()
-        {
-            for (index, &handle) in handles.iter().enumerate() {
-                show(
-                    handle,
-                    settings && presets,
-                    main + 101 + column as i32 * columns + index as i32 * preset_width,
-                    199,
-                    preset_width - 4,
-                    23,
-                );
-            }
+
+        show(self.setting_labels[1], settings, left_s.x + 18, left_s.y + 113, 54, 22);
+        let fps_cap = frame.settings_fps_capsule();
+        show_in_capsule(self.fps, settings, fps_cap);
+        let fps_base_x = fps_cap.x + fps_cap.w + 8;
+        let fps_avail_w = (left_s.x + left_s.w - 18 - fps_base_x).max(96);
+        let fps_preset_w = (fps_avail_w - 3 * 4) / 4;
+        for (i, &h) in self.fps_presets.iter().enumerate() {
+            show(
+                h,
+                settings,
+                fps_base_x + i as i32 * (fps_preset_w + 4),
+                left_s.y + 111,
+                fps_preset_w,
+                26,
+            );
         }
-        for (index, handle) in [
+
+        // Right Studio Card: Segmented Codec + Segmented Bitrate Mode + Bitrate Capsule
+        let seg_x = right_s.x + 92;
+        let seg_w = (right_s.w - 110).max(120);
+        show(self.setting_labels[5], settings, right_s.x + 18, right_s.y + 38, 70, 22);
+        show(self.codec, settings, seg_x, right_s.y + 33, seg_w, 180);
+
+        show(self.setting_labels[3], settings, right_s.x + 18, right_s.y + 79, 70, 22);
+        show(self.rate, settings, seg_x, right_s.y + 74, seg_w, 180);
+
+        show(self.setting_labels[2], settings, right_s.x + 18, right_s.y + 121, 72, 22);
+        show_in_capsule(self.bitrate, settings, frame.settings_bitrate_capsule());
+
+        // Middle Studio Card: Window Mode (Segmented) + Surround Audio (Segmented) + Display & Tools
+        let half_m = (mid_s.w - 48) / 2;
+        let m_left_x = mid_s.x + 18;
+        let m_right_x = m_left_x + half_m + 12;
+        show(self.setting_labels[4], settings, m_left_x, mid_s.y + 15, 68, 22);
+        show(self.mode, settings, m_left_x + 74, mid_s.y + 10, (half_m - 78).max(110), 160);
+
+        show(self.setting_labels[6], settings, m_right_x, mid_s.y + 15, 48, 22);
+        show(self.audio, settings, m_right_x + 54, mid_s.y + 10, (half_m - 54).max(110), 160);
+
+        show(self.setting_labels[7], settings, m_left_x, mid_s.y + 60, 56, 22);
+        let disp_w = (half_m - 60 - 82).max(86);
+        show(self.display, settings, m_left_x + 58, mid_s.y + 55, disp_w, 180);
+        show(self.load_displays, settings, m_left_x + 58 + disp_w + 6, mid_s.y + 55, 74, 34);
+
+        let adv_w = (half_m * 54 / 100).clamp(96, 132);
+        let key_w = (half_m - adv_w - 8).clamp(76, 108);
+        show(self.key_mappings, settings, m_right_x, mid_s.y + 55, key_w, 34);
+        show(self.advanced_profile, settings, m_right_x + key_w + 8, mid_s.y + 55, adv_w, 34);
+
+        // Bottom 3×2 Illuminated Control-Center Bento Feature Grid
+        let bento_top = 366;
+        let avail_bento_h = (height - 60 - bento_top).max(96);
+        let tile_gap = 10;
+        let tile_h = ((avail_bento_h - tile_gap) / 2).clamp(44, 62);
+        let tile_w = (body - tile_gap * 2) / 3;
+        let tiles = [
             self.hdr,
-            self.desktop_mouse,
-            self.play_audio_on_host,
             self.vsync,
             self.privacy,
+            self.play_audio_on_host,
+            self.desktop_mouse,
             self.share_clipboard,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        for (idx, handle) in tiles.into_iter().enumerate() {
+            let col = (idx % 3) as i32;
+            let row = (idx / 3) as i32;
             show(
                 handle,
                 settings,
-                main + 20 + (index % 3) as i32 * (body - 37) / 3,
-                378 + (index / 3) as i32 * 35,
-                (body - 37) / 3 - 4,
-                28,
+                main + col * (tile_w + tile_gap),
+                bento_top + row * (tile_h + tile_gap),
+                tile_w,
+                tile_h,
             );
         }
-        show(self.load_displays, settings, main, height - 96, 105, 33);
-        show(self.key_mappings, settings, main + 114, height - 96, 97, 33);
-        show(
-            self.advanced_profile,
-            settings,
-            main + 220,
-            height - 96,
-            117,
-            33,
-        );
-        show(
-            self.compatibility,
-            settings,
-            width - 140,
-            height - 96,
-            110,
-            33,
-        );
 
-        show(self.name_label, add, main + 22, 143, body - 44, 24);
-        show(self.add_name, add, main + 22, 177, body - 44, 31);
-        show(self.address_label, add, main + 22, 233, body - 44, 24);
-        show(self.add_address, add, main + 22, 267, body - 44, 31);
-        show(self.save, add, main + 22, 335, 120, 38);
-        show(self.import_qr, add && !editing, main + 155, 335, 151, 38);
-        show(self.remove, add && editing, width - 153, 335, 102, 38);
+        // ====================================================================
+        // Page::Add — Device Pairing / Edit Card
+        // ====================================================================
+        show(self.name_label, add, main + 24, 138, body - 48, 24);
+        show_in_capsule(self.add_name, add, frame.add_name_capsule());
+        show(self.address_label, add, main + 24, 226, body - 48, 24);
+        show_in_capsule(self.add_address, add, frame.add_address_capsule());
+        show(self.save, add, main + 24, 320, 128, 38);
+        show(self.import_qr, add && !editing, main + 162, 320, 152, 38);
+        show(self.remove, add && editing, width - 156, 320, 102, 38);
     }
 
     unsafe fn has_devices(&self) -> bool {
@@ -2060,12 +2631,12 @@ pub(super) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-unsafe fn control(parent: HWND, class: &str, style: u32, id: u16, label: &str) -> HWND {
+unsafe fn control(parent: HWND, class: &str, style_flags: u32, id: u16, label: &str) -> HWND {
     let handle = CreateWindowExW(
         0,
         wide(class).as_ptr(),
         wide(label).as_ptr(),
-        WS_CHILD | WS_VISIBLE | style,
+        WS_CHILD | WS_VISIBLE | style_flags,
         0,
         0,
         1,
@@ -2081,6 +2652,7 @@ unsafe fn control(parent: HWND, class: &str, style: u32, id: u16, label: &str) -
         GetStockObject(DEFAULT_GUI_FONT as i32) as usize,
         0,
     );
+    style::controls::subclass_any_control(handle);
     handle
 }
 
@@ -2134,10 +2706,68 @@ fn choice(value: &str, options: &[&str]) -> usize {
 }
 
 unsafe fn confirm(window: HWND, message: &str) -> bool {
-    MessageBoxW(
-        window,
-        wide(message).as_ptr(),
-        wide("PiuLink").as_ptr(),
-        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-    ) == IDYES
+    confirm_connection(window, "确认操作", message, "确定")
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn dual_zone_home_and_bento_settings_pages_show_expected_controls_without_overlap() {
+        unsafe {
+            let root = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("BentoLayoutTest").as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                1140,
+                780,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!root.is_null());
+            let mut win = Window::new(
+                root,
+                std::env::current_exe().unwrap(),
+                Rc::new(RefCell::new(Brushes::new(style::Colors::load(true)))),
+                Appearance::load(),
+            );
+            win.layout();
+
+            let is_vis = |h: HWND| GetWindowLongW(h, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+            // Home page shows BOTH Be-Connected ("这台电脑") and Connect-to-Others ("连接其他设备")
+            assert_eq!(get_text(win.controls.home), "连接");
+            assert_eq!(get_text(win.controls.settings), "画面与输入");
+            assert_eq!(get_text(win.controls.compatibility), "应用设置");
+            assert!(is_vis(win.controls.copy_local_invite));
+            assert!(is_vis(win.controls.show_local_qr));
+            assert!(is_vis(win.controls.host));
+            assert!(is_vis(win.controls.stream));
+            assert!(is_vis(win.controls.add));
+            assert!(is_vis(win.controls.connection_history));
+
+            // Settings page hides "+ 添加设备" & "连接历史", shows top-right "保存设置" and all 6 Bento tiles
+            win.show_page(Page::Settings, null_mut());
+            assert!(!is_vis(win.controls.add));
+            assert!(!is_vis(win.controls.connection_history));
+            assert!(is_vis(win.controls.save_settings));
+            for tile in [
+                win.controls.hdr,
+                win.controls.vsync,
+                win.controls.privacy,
+                win.controls.play_audio_on_host,
+                win.controls.desktop_mouse,
+                win.controls.share_clipboard,
+            ] {
+                assert!(is_vis(tile));
+            }
+
+            DestroyWindow(root);
+        }
+    }
 }

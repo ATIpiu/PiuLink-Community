@@ -1,14 +1,24 @@
-use crate::profile_settings::StreamExtras;
+use crate::{
+    profile_settings::StreamExtras,
+    window_style::{self as style, Brushes, Colors, Fonts},
+};
 use std::ptr::null;
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{HWND, LPARAM, RECT, WPARAM},
+    Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Controls::BST_CHECKED, WindowsAndMessaging::*},
+    UI::{
+        Controls::{
+            BST_CHECKED, DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED,
+        },
+        HiDpi::GetDpiForWindow,
+        WindowsAndMessaging::*,
+    },
 };
 
 use super::{
     dialog_template::{self, Control},
-    system::wide,
+    system::{wide, Appearance},
 };
 
 const KEYS: u16 = 611;
@@ -26,16 +36,21 @@ const BACKGROUND: u16 = 627;
 const SWAP: u16 = 628;
 const VIRTUAL: u16 = 629;
 const AUTO_MICROPHONE: u16 = 630;
+const SECTION_VIDEO: u16 = 631;
+const SECTION_WINDOW: u16 = 632;
+const SECTION_INPUT: u16 = 633;
 
 struct Change {
     profile: StreamExtras,
     applied: bool,
+    style: Option<(Fonts, Brushes)>,
 }
 
 pub(crate) unsafe fn edit_profile(owner: HWND, extras: &StreamExtras) -> Option<StreamExtras> {
     let mut change = Change {
         profile: extras.clone(),
         applied: false,
+        style: None,
     };
     let template = template();
     DialogBoxIndirectParamW(
@@ -48,6 +63,17 @@ pub(crate) unsafe fn edit_profile(owner: HWND, extras: &StreamExtras) -> Option<
     change.applied.then_some(change.profile)
 }
 
+unsafe fn dlu_rect(dialog: HWND, [x, y, w, h]: [i32; 4]) -> RECT {
+    let mut rect = RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
+    MapDialogRect(dialog, &mut rect);
+    rect
+}
+
 unsafe extern "system" fn window_proc(
     dialog: HWND,
     message: u32,
@@ -57,12 +83,148 @@ unsafe extern "system" fn window_proc(
     match message {
         WM_INITDIALOG => {
             SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam);
-            if let Some(change) = (lparam as *mut Change).as_ref() {
+            if let Some(change) = (lparam as *mut Change).as_mut() {
+                let dpi = GetDpiForWindow(dialog).max(96) as i32;
+                let dark = Appearance::load().dark();
+                let colors = Colors::load(dark);
+                style::apply_dialog_caption(dialog, colors, dark);
+                let fonts = Fonts::new(dpi);
+                for id in [SECTION_VIDEO, SECTION_WINDOW, SECTION_INPUT] {
+                    let item = GetDlgItem(dialog, i32::from(id));
+                    if !item.is_null() {
+                        SendMessageW(item, WM_SETFONT, fonts.section as usize, 0);
+                    }
+                }
+                change.style = Some((fonts, Brushes::new(colors)));
                 initialize(dialog, &change.profile);
+                style::controls::install_modern_controls(dialog);
+                style::popovers::animate_modal_entrance(dialog);
+                SendMessageW(dialog, DM_SETDEFID, IDOK as usize, 0);
             }
             1
         }
-        WM_COMMAND if wparam as i32 == IDOK => {
+        WM_NCACTIVATE => {
+            if let Some(change) = (GetWindowLongPtrW(dialog, GWLP_USERDATA) as *const Change)
+                .as_ref()
+                .and_then(|c| c.style.as_ref())
+            {
+                style::apply_caption_border(dialog, change.1.colors, wparam != 0);
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            if let Some((fonts, brushes)) = (GetWindowLongPtrW(dialog, GWLP_USERDATA)
+                as *const Change)
+                .as_ref()
+                .and_then(|c| c.style.as_ref())
+            {
+                style::paint_buffered(dialog, |dc, ps| {
+                    FillRect(dc, &ps.rcPaint, brushes.canvas);
+                    let r = 16 * fonts.dpi / 96;
+                    for card in [
+                        [12, 8, 388, 108],
+                        [12, 122, 388, 70],
+                        [12, 198, 388, 146],
+                    ] {
+                        style::rounded(
+                            dc,
+                            dlu_rect(dialog, card),
+                            r,
+                            brushes.colors.card,
+                            Some(brushes.colors.border),
+                        );
+                    }
+                });
+                return 1;
+            }
+            0
+        }
+        WM_CTLCOLORDLG => {
+            if let Some((_, brushes)) = (GetWindowLongPtrW(dialog, GWLP_USERDATA) as *const Change)
+                .as_ref()
+                .and_then(|c| c.style.as_ref())
+            {
+                return brushes.canvas as isize;
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            if let Some((_, brushes)) = (GetWindowLongPtrW(dialog, GWLP_USERDATA) as *const Change)
+                .as_ref()
+                .and_then(|c| c.style.as_ref())
+            {
+                let dc = wparam as HDC;
+                let id = GetDlgCtrlID(lparam as HWND) as u16;
+                let colors = brushes.colors;
+                let ink = if matches!(id, SECTION_VIDEO | SECTION_WINDOW | SECTION_INPUT) {
+                    colors.muted
+                } else {
+                    colors.ink
+                };
+                SetTextColor(dc, ink);
+                SetBkColor(dc, colors.card);
+                if message == WM_CTLCOLORSTATIC {
+                    SetBkMode(dc, TRANSPARENT as i32);
+                }
+                return brushes.card as isize;
+            }
+            0
+        }
+        WM_DRAWITEM => {
+            if let Some((fonts, brushes)) = (GetWindowLongPtrW(dialog, GWLP_USERDATA)
+                as *const Change)
+                .as_ref()
+                .and_then(|c| c.style.as_ref())
+            {
+                let item = &*(lparam as *const DRAWITEMSTRUCT);
+                let colors = brushes.colors;
+                let primary = item.CtlID == IDOK as u32;
+                let (hover, press) = style::controls::button_motion(item.hwndItem);
+                let pressed = (item.itemState & ODS_SELECTED != 0) || press > 0.4;
+                let disabled = item.itemState & ODS_DISABLED != 0;
+                let (base_fill, ink, border) = if disabled {
+                    (colors.card, colors.muted, Some(colors.border))
+                } else if pressed {
+                    (colors.selected, colors.on_selected, Some(colors.border))
+                } else if primary {
+                    (colors.accent, colors.on_accent, None)
+                } else {
+                    (colors.rail_light, colors.ink, Some(colors.border))
+                };
+                let fill = if !disabled && !pressed && hover > 0.01 {
+                    style::brighten(base_fill, if primary { -10 } else { 8 } * (hover * 100.0) as i32 / 100)
+                } else {
+                    base_fill
+                };
+                let press_amt = if item.itemState & ODS_SELECTED != 0 {
+                    press.max(1.0)
+                } else {
+                    press
+                };
+                let mut text = [0u16; 32];
+                let count =
+                    GetWindowTextW(item.hwndItem, text.as_mut_ptr(), text.len() as i32).max(0)
+                        as usize;
+                let caption = String::from_utf16_lossy(&text[..count]);
+                let font = if primary { fonts.emphasis } else { fonts.body };
+                style::draw_item_buffered(item, |dc, rc| {
+                    FillRect(dc, &rc, brushes.canvas);
+                    let squished = style::controls::squish_rect(rc, press_amt, fonts.dpi);
+                    let pill = (squished.bottom - squished.top).max(2);
+                    style::rounded(dc, squished, pill, fill, border);
+                    style::label(dc, squished, &caption, font, ink, DT_CENTER);
+                    if item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0 {
+                        let mut focus = squished;
+                        InflateRect(&mut focus, -4, -4);
+                        DrawFocusRect(dc, &focus);
+                    }
+                });
+                return 1;
+            }
+            0
+        }
+        WM_COMMAND if wparam as u16 == IDOK as u16 => {
             if let Some(change) = (GetWindowLongPtrW(dialog, GWLP_USERDATA) as *mut Change).as_mut()
             {
                 apply(dialog, &mut change.profile);
@@ -71,7 +233,11 @@ unsafe extern "system" fn window_proc(
             EndDialog(dialog, IDOK as isize);
             1
         }
-        WM_COMMAND if wparam as i32 == IDCANCEL => {
+        WM_COMMAND if wparam as u16 == IDCANCEL as u16 => {
+            EndDialog(dialog, IDCANCEL as isize);
+            1
+        }
+        WM_CLOSE => {
             EndDialog(dialog, IDCANCEL as isize);
             1
         }
@@ -187,6 +353,13 @@ fn template() -> Vec<u32> {
     const BUTTON: u16 = 0x80;
     const STATIC: u16 = 0x82;
     const COMBO: u16 = 0x85;
+    let section = |id, text, position| Control {
+        class: STATIC,
+        id,
+        style: 0,
+        position,
+        text,
+    };
     let label = |text, position| Control {
         class: STATIC,
         id: u16::MAX,
@@ -208,46 +381,44 @@ fn template() -> Vec<u32> {
         position,
         text,
     };
-    let width = 355;
+    let width = 412;
     let controls = [
-        label("调整当前选中设备的连接偏好。", [12, 10, 329, 16]),
-        label("系统快捷键", [12, 37, 92, 12]),
-        combo(KEYS, [97, 34, 239, 102]),
-        label("色彩范围", [12, 60, 92, 12]),
-        combo(COLOR, [97, 57, 239, 102]),
-        label("远端 Windows 显示缩放", [12, 83, 102, 12]),
-        combo(SCALE, [120, 80, 216, 125]),
-        label("手柄摇杆死区", [12, 106, 92, 12]),
-        combo(DEADZONE, [97, 103, 239, 125]),
-        check(GATHER, "将远端窗口集中到当前屏幕", [12, 139, 168, 14]),
-        check(PERFORMANCE, "显示实时性能", [184, 139, 161, 14]),
-        check(FRAME_PACING, "减少画面抖动", [12, 161, 168, 14]),
-        check(QUALITY, "丢包时保持画质", [184, 161, 161, 14]),
-        check(MUTE, "离开远控窗口时静音", [12, 183, 168, 14]),
-        check(YUV444, "让彩色文字更清晰（4:4:4）", [184, 183, 161, 14]),
-        check(MULTI, "允许多个手柄", [12, 205, 168, 14]),
-        check(BACKGROUND, "切换窗口后仍可使用手柄", [184, 205, 161, 14]),
-        check(SWAP, "交换手柄 A/B 与 X/Y", [12, 227, 168, 14]),
-        check(VIRTUAL, "在画面上显示虚拟手柄", [184, 227, 161, 14]),
-        check(
-            AUTO_MICROPHONE,
-            "远端需要时自动共享麦克风",
-            [12, 249, 168, 14],
-        ),
+        section(SECTION_VIDEO, "画面与色彩工作台", [22, 14, 180, 12]),
+        label("色彩范围", [22, 34, 72, 14]),
+        combo(COLOR, [104, 30, 286, 102]),
+        check(FRAME_PACING, "帧率平滑防抖", [22, 56, 180, 24]),
+        check(QUALITY, "弱网保持画质", [210, 56, 180, 24]),
+        check(YUV444, "原彩清晰文字 (4:4:4)", [22, 84, 180, 24]),
+        check(PERFORMANCE, "显示实时性能统计", [210, 84, 180, 24]),
+        section(SECTION_WINDOW, "窗口与多屏调度", [22, 128, 180, 12]),
+        label("远端缩放", [22, 146, 72, 14]),
+        combo(SCALE, [104, 142, 286, 130]),
+        check(GATHER, "将远端窗口集中到当前屏幕", [22, 164, 368, 22]),
+        section(SECTION_INPUT, "输入与手柄矩阵", [22, 204, 180, 12]),
+        label("系统快捷键", [22, 222, 72, 14]),
+        combo(KEYS, [104, 218, 286, 102]),
+        label("摇杆死区", [22, 246, 72, 14]),
+        combo(DEADZONE, [104, 242, 286, 130]),
+        check(MUTE, "切出窗口时静音", [22, 266, 180, 22]),
+        check(AUTO_MICROPHONE, "按需共享麦克风", [210, 266, 180, 22]),
+        check(MULTI, "支持多手柄连接", [22, 291, 180, 22]),
+        check(BACKGROUND, "后台保持手柄输入", [210, 291, 180, 22]),
+        check(SWAP, "交换手柄 A/B 与 X/Y", [22, 316, 180, 22]),
+        check(VIRTUAL, "显示屏幕虚拟手柄", [210, 316, 180, 22]),
         Control {
             class: BUTTON,
             id: IDOK as u16,
-            style: WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-            position: [197, 278, 68, 18],
-            text: "应用",
+            style: WS_TABSTOP | BS_OWNERDRAW as u32,
+            position: [240, 352, 78, 21],
+            text: "保存设置",
         },
         Control {
             class: BUTTON,
             id: IDCANCEL as u16,
-            style: WS_TABSTOP,
-            position: [271, 278, 68, 18],
+            style: WS_TABSTOP | BS_OWNERDRAW as u32,
+            position: [324, 352, 76, 21],
             text: "取消",
         },
     ];
-    dialog_template::build("PiuLink · 高级连接设置", width, 310, &controls)
+    dialog_template::build("PiuLink · 高级连接设置", width, 382, &controls)
 }

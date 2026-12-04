@@ -1,9 +1,6 @@
-use crate::chrome::{fill, inside, monitor, rect, rgb, rounded, scale, text};
+use crate::chrome::{dot, fill, inside, monitor_colored, rect, rgb, rounded, scale, text};
 use std::ptr::null_mut;
 use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::*};
-
-const ACCENT: u32 = rgb(151, 238, 195);
-const INK: u32 = rgb(21, 48, 48);
 
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
@@ -14,29 +11,41 @@ pub(super) struct Palette {
     ink: u32,
     muted: u32,
     progress: u32,
+    accent: u32,
+    on_accent: u32,
+    danger: u32,
+    danger_pill: u32,
 }
 
 impl Palette {
     pub(super) fn new(dark: bool) -> Self {
         if dark {
             Self {
-                canvas: rgb(19, 32, 34),
-                card: rgb(27, 47, 47),
-                border: rgb(64, 92, 90),
-                selected: rgb(45, 76, 71),
-                ink: rgb(228, 245, 240),
-                muted: rgb(172, 200, 193),
-                progress: ACCENT,
+                canvas: rgb(16, 17, 19),
+                card: rgb(28, 30, 34),
+                border: rgb(52, 54, 60),
+                selected: rgb(56, 59, 67),
+                ink: rgb(244, 244, 246),
+                muted: rgb(158, 159, 167),
+                progress: rgb(48, 209, 88),
+                accent: rgb(242, 242, 245),
+                on_accent: rgb(20, 21, 23),
+                danger: rgb(255, 105, 97),
+                danger_pill: rgb(54, 32, 32),
             }
         } else {
             Self {
-                canvas: rgb(241, 245, 244),
+                canvas: rgb(244, 245, 247),
                 card: rgb(255, 255, 255),
-                border: rgb(216, 227, 224),
-                selected: rgb(223, 242, 233),
-                ink: INK,
-                muted: rgb(84, 108, 108),
-                progress: rgb(38, 112, 86),
+                border: rgb(220, 222, 228),
+                selected: rgb(226, 229, 235),
+                ink: rgb(22, 23, 26),
+                muted: rgb(110, 112, 120),
+                progress: rgb(48, 209, 88),
+                accent: rgb(24, 25, 28),
+                on_accent: rgb(255, 255, 255),
+                danger: rgb(214, 56, 50),
+                danger_pill: rgb(254, 234, 232),
             }
         }
     }
@@ -129,8 +138,19 @@ pub(super) unsafe fn paint(
     let s = |n| scale(dpi, n);
     let draw = |dc| {
         fill(dc, layout.card, colors.canvas);
-        rounded(dc, layout.card, s(25), colors.card, Some(colors.border));
-        monitor(dc, layout.badge, s(13));
+        rounded(dc, layout.card, s(24), colors.card, Some(colors.border));
+        monitor_colored(dc, layout.badge, s(13), colors.accent, colors.on_accent);
+        dot(
+            dc,
+            layout.badge.right - s(4),
+            layout.badge.bottom - s(4),
+            s(4).max(3),
+            if failure.is_some() {
+                colors.danger
+            } else {
+                colors.progress
+            },
+        );
         let (title, detail) = phase.copy(failure);
         paragraph(dc, layout.heading, heading, title, colors.ink, true);
         paragraph(dc, layout.phase, body, detail, colors.muted, false);
@@ -150,19 +170,15 @@ pub(super) unsafe fn paint(
             );
         }
         let primary = failure.is_some();
-        rounded(
-            dc,
-            layout.leave,
-            s(10),
-            if primary {
-                ACCENT
-            } else if hovered {
-                colors.selected
-            } else {
-                colors.card
-            },
-            Some(if primary { ACCENT } else { colors.border }),
-        );
+        let pill = (layout.leave.bottom - layout.leave.top).max(2);
+        let (btn_fill, btn_ink, btn_outline) = if primary {
+            (colors.accent, colors.on_accent, None)
+        } else if hovered {
+            (colors.danger_pill, colors.danger, Some(colors.border))
+        } else {
+            (colors.selected, colors.ink, Some(colors.border))
+        };
+        rounded(dc, layout.leave, pill, btn_fill, btn_outline);
         text(
             dc,
             layout.leave,
@@ -174,7 +190,7 @@ pub(super) unsafe fn paint(
             } else {
                 "取消连接"
             },
-            if primary { INK } else { colors.ink },
+            btn_ink,
             DT_CENTER,
         );
     };

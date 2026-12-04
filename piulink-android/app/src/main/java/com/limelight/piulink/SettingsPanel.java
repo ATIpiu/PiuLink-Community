@@ -48,11 +48,13 @@ public final class SettingsPanel extends LinearLayout {
         if (touch) {
             ImageButton arrow = new ImageButton(activity);
             arrow.setImageResource(R.drawable.ic_back);
+            arrow.setColorFilter(activity.getColor(R.color.piulink_text_primary));
             arrow.setContentDescription(activity.getString(R.string.navigate_back));
-            android.util.TypedValue ripple = new android.util.TypedValue();
-            activity.getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, ripple, true);
-            arrow.setBackgroundResource(ripple.resourceId);
-            header.addView(arrow, new LayoutParams(dp(48), dp(48)));
+            arrow.setBackgroundResource(R.drawable.bg_icon_button);
+            int pad = dp(12);
+            arrow.setPadding(pad, pad, pad, pad);
+            arrow.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            header.addView(arrow, new LayoutParams(dp(44), dp(44)));
             back = arrow;
         } else {
             Button textBack = new Button(activity);
@@ -62,6 +64,7 @@ public final class SettingsPanel extends LinearLayout {
             back = textBack;
         }
         back.setOnClickListener(v -> back());
+        com.limelight.utils.FluidMotion.installPressSpring(back);
         back.setOnKeyListener((v, keyCode, event) -> {
             if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&
                     event.getAction() == KeyEvent.ACTION_DOWN && settingsList != null) {
@@ -86,6 +89,7 @@ public final class SettingsPanel extends LinearLayout {
         checkUpdates.setPaddingRelative(dp(14), 0, dp(14), 0);
         checkUpdates.setOnClickListener(v -> activity.startActivity(
                 new android.content.Intent(activity, com.limelight.preferences.UpdateActivity.class)));
+        com.limelight.utils.FluidMotion.installPressSpring(checkUpdates);
         header.addView(checkUpdates, new LayoutParams(-2, -2));
         if (touch) {
             title.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
@@ -116,18 +120,21 @@ public final class SettingsPanel extends LinearLayout {
                 TextView item = new TextView(activity);
                 item.setText(MobileSettingsSection.forKey(KEYS[i]).title);
                 item.setTextColor(activity.getColor(R.color.piulink_text_primary));
-                item.setTextSize(15);
+                item.setTextSize(14.5f);
+                item.setSingleLine(true);
+                item.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 item.setMinHeight(dp(48));
                 item.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
-                item.setPaddingRelative(dp(15), dp(8), dp(8), dp(8));
+                item.setPaddingRelative(dp(14), dp(8), dp(14), dp(8));
                 item.setBackgroundResource(R.drawable.bg_detail_navigation);
                 item.setFocusable(true);
+                com.limelight.utils.FluidMotion.installPressSpring(item, 0.975f);
                 item.setOnClickListener(v -> { if (section != index) select(index); });
                 navigationItems.addView(item, new LayoutParams(-1, -2));
                 destinations[i] = item;
             }
-            LayoutParams nav = new LayoutParams(dp(160), -1);
-            nav.setMarginEnd(dp(26));
+            LayoutParams nav = new LayoutParams(dp(244), -1);
+            nav.setMarginEnd(dp(24));
             detailBody.addView(sectionNavigation, nav);
         }
         detail = new FrameLayout(activity);
@@ -270,8 +277,8 @@ public final class SettingsPanel extends LinearLayout {
         title.setText(activity.getString(heading).trim());
         back.setVisibility(root ? GONE : VISIBLE);
         checkUpdates.setVisibility(root ? VISIBLE : GONE);
-        title.setTextSize(touch ? (root ? 32 : 24) : 28);
-        title.setPaddingRelative(root ? 0 : dp(6), 0, 0, touch ? 0 : getPaddingTop() / 2);
+        title.setTextSize(touch ? (root ? 28 : 22) : 26);
+        title.setPaddingRelative(root ? 0 : dp(10), 0, 0, touch ? 0 : getPaddingTop() / 2);
         displayHint.setVisibility(touch && section == 0 ? VISIBLE : GONE);
         overview.setVisibility(root ? VISIBLE : GONE);
         detailBody.setVisibility(root ? GONE : VISIBLE);
@@ -283,7 +290,7 @@ public final class SettingsPanel extends LinearLayout {
     @Override protected void onMeasure(int width, int height) {
         if (touch) {
             int available = Math.max(0, MeasureSpec.getSize(width) - getPaddingLeft() - getPaddingRight());
-            for (int i = 0; i < getChildCount(); i++) getChildAt(i).getLayoutParams().width = Math.min(available, dp(920));
+            for (int i = 0; i < getChildCount(); i++) getChildAt(i).getLayoutParams().width = Math.min(available, dp(1000));
             sectionNavigation.setVisibility(available >= dp(680) && section >= 0 ? VISIBLE : GONE);
         }
         super.onMeasure(width, height);

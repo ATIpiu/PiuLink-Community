@@ -42,8 +42,8 @@ public sealed class HostArtwork : FrameworkElement
     private static readonly Dictionary<string, Geometry> Shapes = new(StringComparer.Ordinal);
     private static readonly Ink[] Palette =
     [
-        MakeInk(234, 188, 162), MakeInk(216, 198, 184), MakeInk(234, 188, 162), MakeInk(206, 204, 198),
-        MakeInk(226, 184, 158), MakeInk(218, 205, 184), MakeInk(204, 200, 194), MakeInk(224, 194, 174)
+        MakeInk(242, 242, 245), MakeInk(228, 230, 235), MakeInk(236, 237, 241), MakeInk(224, 226, 231),
+        MakeInk(234, 235, 240), MakeInk(230, 232, 236), MakeInk(220, 222, 227), MakeInk(240, 241, 244)
     ];
     private static Ink Inks(HostSymbol symbol) => Palette[symbol switch
     {
@@ -62,11 +62,11 @@ public sealed class HostArtwork : FrameworkElement
         { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round, LineJoin = PenLineJoin.Round });
     private static Ink MakeInk(byte r, byte g, byte b)
     {
-        Color Tint(double strength) => Color.FromRgb((byte)(20 + (r - 20) * strength),
-            (byte)(22 + (g - 22) * strength), (byte)(25 + (b - 25) * strength));
+        Color Tint(double strength) => Color.FromRgb((byte)(28 + (r - 28) * strength),
+            (byte)(30 + (g - 30) * strength), (byte)(34 + (b - 34) * strength));
         var accent = Freeze(new SolidColorBrush(Tint(1)));
-        var shade = Freeze(new SolidColorBrush(Tint(.21)));
-        var plate = Freeze(new LinearGradientBrush(Tint(.07), Tint(.15), 4));
+        var shade = Freeze(new SolidColorBrush(Tint(.24)));
+        var plate = Freeze(new LinearGradientBrush(Tint(.07), Tint(.14), 4));
         return new Ink(accent, shade, Stroke(accent, 1.65), Stroke(shade, 1), plate);
     }
 
@@ -98,7 +98,7 @@ public sealed class HostArtwork : FrameworkElement
         if (art.IsLoaded) art.Replay();
     }
 
-    private static readonly Brush BrandPlate = Freeze(new SolidColorBrush(Color.FromRgb(243, 236, 226)));
+    private static readonly Brush BrandPlate = Freeze(new SolidColorBrush(Color.FromRgb(242, 242, 245)));
 
     private void UpdatePlate()
     {

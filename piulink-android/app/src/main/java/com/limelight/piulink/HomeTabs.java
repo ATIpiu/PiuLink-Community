@@ -28,7 +28,7 @@ public final class HomeTabs {
         boolean rail = touch && config.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
                 && config.screenWidthDp >= 600;
         shell.setOrientation(rail ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
-        shell.setBackgroundColor(activity.getResources().getColor(R.color.piulink_surface));
+        shell.setBackgroundColor(activity.getColor(R.color.piulink_background));
         FrameLayout deck = new FrameLayout(activity);
         settings = new SettingsPanel(activity);
         pages[1] = settings;
@@ -46,14 +46,17 @@ public final class HomeTabs {
             mark.setPadding(dp(23), dp(16), dp(23), dp(16));
             bar.addView(mark, new LinearLayout.LayoutParams(-1, dp(78)));
             View edge = new View(activity);
-            edge.setBackgroundColor(activity.getColor(R.color.home_line));
+            edge.setBackgroundColor(activity.getColor(R.color.airbuddy_glass_rim_subtle));
             shell.addView(edge, new LinearLayout.LayoutParams(dp(1), -1));
             shell.addView(deck, new LinearLayout.LayoutParams(0, -1, 1));
         } else {
             shell.addView(deck, new LinearLayout.LayoutParams(-1, 0, 1));
-            bar.setElevation(dp(2));
+            View topEdge = new View(activity);
+            topEdge.setBackgroundColor(activity.getColor(R.color.airbuddy_glass_rim_subtle));
+            shell.addView(topEdge, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
+            bar.setElevation(dp(4));
         }
-        bar.setBackgroundColor(activity.getResources().getColor(R.color.piulink_surface));
+        bar.setBackgroundColor(activity.getColor(R.color.piulink_rail));
         int[] titles = {R.string.nav_computers, R.string.settings_label};
         int[] images = {R.drawable.ic_computer, R.drawable.ic_settings};
         android.util.TypedValue ripple = new android.util.TypedValue();
@@ -67,6 +70,7 @@ public final class HomeTabs {
             tabs[i].setFocusable(true);
             tabs[i].setContentDescription(activity.getString(titles[i]));
             tabs[i].setOnClickListener(v -> select(index));
+            com.limelight.utils.FluidMotion.installPressSpring(tabs[i]);
             icons[i] = new ImageView(activity);
             icons[i].setImageResource(images[i]);
             icons[i].setPadding(dp(16), dp(4), dp(16), dp(4));

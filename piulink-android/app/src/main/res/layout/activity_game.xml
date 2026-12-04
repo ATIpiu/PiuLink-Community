@@ -217,7 +217,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginBottom="8dp"
                         android:accessibilityLiveRegion="polite"
-                        android:textColor="#FFE5EFF5"
+                        android:textColor="@color/piulink_text_secondary"
                         android:textSize="14sp"
                         android:visibility="gone" />
                 </LinearLayout>

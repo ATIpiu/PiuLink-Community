@@ -10,7 +10,13 @@ namespace PiuLink.Host;
 public partial class LogViewerWindow : Window
 {
     private readonly LocalLog _log;
-    public LogViewerWindow(LocalLog log) { _log = log; InitializeComponent(); Refresh(); }
+    public LogViewerWindow(LocalLog log)
+    {
+        _log = log;
+        InitializeComponent();
+        FluidWindowMotion.Attach(this, RootCard);
+        Refresh();
+    }
     private void Refresh() { var text = _log.ReadAll(); LogText.Text = string.IsNullOrWhiteSpace(text) ? "No logs have been recorded yet." : text; }
     private void Refresh_Click(object sender, RoutedEventArgs e)
     {

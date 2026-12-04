@@ -500,12 +500,7 @@ public partial class MainWindow : Window
             ? ResourceBrush("SuccessBrush")
             : ResourceBrush("WarningBrush");
 
-        OverallStatus.Text = LocalizationService.Instance.TranslateLiteral(snapshot.IsReady ? "Ready" : "Needs attention");
-        OverallStatus.Foreground = overallBrush;
-        OverallStatusDot.Background = overallBrush;
-        HeroStatusGlyph.Text = snapshot.IsReady ? "✓" : "!";
-        HeroStatusGlyph.Foreground = overallBrush;
-        HeroStatusGlyphSurface.Background = ResourceBrush(snapshot.IsReady ? "SuccessFillBrush" : "WarningFillBrush");
+        UpdateHeroConnectionClarity();
         HeroStatusTitle.Text = LocalizationService.Instance.TranslateLiteral(snapshot.IsReady ? "Your host is ready" : "A few things need attention");
         HeroStatusDescription.Text = snapshot.IsReady ? snapshot.DeviceName :
             LocalizationService.Instance.TranslateLiteral("Review the service cards below. PiuLink will point you to the missing setup.");
@@ -1166,6 +1161,7 @@ public partial class MainWindow : Window
 
         HostPreferences.Language = languageCode;
         LocalizationService.Instance.SetLanguage(languageCode);
+        SyncLanguagePills();
     }
 
     private void OpenDiagnostics_Click(object sender, RoutedEventArgs e)
@@ -1227,14 +1223,6 @@ public partial class MainWindow : Window
     {
         NavMarker.Track(OverviewNavButton);
         BrandTile.MouseEnter += (_, _) => BrandArtwork.Replay();
-        HeaderBand.SizeChanged += (_, e) =>
-        {
-            var compact = e.NewSize.Width < 655;
-            Grid.SetColumn(PageArtwork, compact ? 0 : 2);
-            PageArtwork.Width = compact ? 31 : 176;
-            PageArtwork.Height = compact ? 43 : 68;
-            PageArtwork.Margin = compact ? new Thickness(0, 0, 12, 0) : new Thickness(4, 0, 12, 0);
-        };
         foreach (var button in new[] { RefreshButton, TailscaleSignInButton, SaveTailscaleSettingsButton,
                      SunshineRefreshButton, ApplyDisplaySettingsButton, RefreshDisplaysButton, CreateVirtualDisplayButton,
                      DisableVirtualDisplayButton, LoadSunshineConfigurationButton, SaveSunshineConfigurationButton, ExportButton })
@@ -1322,7 +1310,15 @@ public partial class MainWindow : Window
 
     private Border BuildWakeAdapterRow(WakeOnLanAdapter adapter)
     {
-        var border = new Border { Padding = new Thickness(12, 12, 0, 8) };
+        var border = new Border
+        {
+            CornerRadius = new CornerRadius(11),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(13, 9, 13, 9),
+            Margin = new Thickness(0, 4, 0, 4)
+        };
+        border.SetResourceReference(Border.BackgroundProperty, "RaisedPanelBrush");
+        border.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition());
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -1398,6 +1394,7 @@ public partial class MainWindow : Window
     private static void StopPageMotion(UIElement page)
     {
         page.BeginAnimation(OpacityProperty, null);
+        page.Opacity = 1.0;
         if (page.RenderTransform is TranslateTransform offset)
             offset.BeginAnimation(TranslateTransform.YProperty, null);
         page.RenderTransform = Transform.Identity;
@@ -1405,13 +1402,28 @@ public partial class MainWindow : Window
 
     private static void AnimatePageIn(UIElement page, int direction)
     {
+        _ = direction;
         if (!HostMotion.Enabled) return;
-        var offset = new TranslateTransform();
+        var ease = new System.Windows.Media.Animation.QuinticEase
+        {
+            EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut
+        };
+        var duration = new Duration(TimeSpan.FromMilliseconds(160));
+        var offset = new TranslateTransform(0, 6);
         page.RenderTransform = offset;
-        var arrival = HostMotion.Travel(8 * direction, 0, 185);
+        page.Opacity = 0.35;
+
+        var arrival = new System.Windows.Media.Animation.DoubleAnimation(6.0, 0.0, duration)
+        {
+            EasingFunction = ease
+        };
         arrival.Completed += (_, _) => { if (page.RenderTransform == offset) StopPageMotion(page); };
+        var fade = new System.Windows.Media.Animation.DoubleAnimation(0.35, 1.0, duration)
+        {
+            EasingFunction = ease
+        };
         offset.BeginAnimation(TranslateTransform.YProperty, arrival);
-        page.BeginAnimation(OpacityProperty, HostMotion.Travel(.88, 1, 145));
+        page.BeginAnimation(OpacityProperty, fade);
     }
 
     private async void Copy_Click(object sender, RoutedEventArgs e)

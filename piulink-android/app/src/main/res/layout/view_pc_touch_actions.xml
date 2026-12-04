@@ -1,69 +1,69 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<com.limelight.piulink.DeviceActionRow xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/pcActions"
     android:layout_width="match_parent"
-    android:layout_height="wrap_content"
-    android:gravity="center_vertical"
-    android:orientation="vertical">
+    android:layout_height="wrap_content">
+
     <Button
         android:id="@+id/pcOpenDesktop"
-        android:layout_width="match_parent"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:background="@drawable/bg_home_desktop"
-        android:focusable="false"
-        android:gravity="start|center_vertical"
         android:drawableStart="@drawable/ic_computer"
+        android:drawablePadding="9dp"
         android:drawableTint="@color/home_desktop_text"
-        android:drawablePadding="10dp"
-        android:paddingStart="12dp"
-        android:paddingEnd="12dp"
-        android:minHeight="48dp"
-        android:minWidth="104dp"
+        android:focusable="false"
+        android:fontFamily="sans-serif-medium"
+        android:gravity="center"
+        android:minWidth="148dp"
+        android:minHeight="50dp"
+        android:paddingStart="26dp"
+        android:paddingEnd="28dp"
         android:stateListAnimator="@null"
         android:text="@string/pc_open_desktop"
         android:textAllCaps="false"
         android:textColor="@color/home_desktop_text"
-        android:fontFamily="sans-serif-medium"
         android:textSize="15sp" />
-    <com.limelight.piulink.DeviceActionRow
-        android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:layout_marginTop="4dp" android:gravity="start|center_vertical">
+
     <Button
         android:id="@+id/pcSuperScreen"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:gravity="start|center_vertical"
+        android:background="@drawable/bg_frosted_action_pill"
         android:drawableStart="@drawable/ic_stream_pip"
+        android:drawablePadding="7dp"
         android:drawableTint="@color/home_ink"
-        android:drawablePadding="12dp"
-        android:paddingStart="12dp"
-        android:paddingEnd="12dp"
-        android:minHeight="48dp"
         android:focusable="false"
-        android:background="?android:attr/selectableItemBackground"
+        android:fontFamily="sans-serif-medium"
+        android:gravity="center"
+        android:minWidth="88dp"
+        android:minHeight="48dp"
+        android:paddingStart="15dp"
+        android:paddingEnd="16dp"
         android:stateListAnimator="@null"
         android:text="@string/pc_super_screen"
+        android:textAllCaps="false"
         android:textColor="@color/home_ink"
-        android:textSize="15sp"
-        android:textAllCaps="false" />
+        android:textSize="13.5sp" />
+
     <Button
         android:id="@+id/pcOpenLibrary"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:background="?android:attr/selectableItemBackground"
-        android:gravity="start|center_vertical"
+        android:background="@drawable/bg_frosted_action_pill"
         android:drawableStart="@drawable/ic_computer"
+        android:drawablePadding="7dp"
         android:drawableTint="@color/home_muted"
-        android:drawablePadding="10dp"
         android:focusable="false"
-        android:minHeight="48dp"
+        android:fontFamily="sans-serif-medium"
+        android:gravity="center"
         android:minWidth="88dp"
-        android:paddingStart="12dp"
-        android:paddingEnd="12dp"
+        android:minHeight="48dp"
+        android:paddingStart="15dp"
+        android:paddingEnd="16dp"
         android:stateListAnimator="@null"
         android:text="@string/home_apps"
         android:textAllCaps="false"
         android:textColor="@color/home_ink"
-        android:textSize="14sp" />
-    </com.limelight.piulink.DeviceActionRow>
-</LinearLayout>
+        android:textSize="13.5sp" />
+</com.limelight.piulink.DeviceActionRow>

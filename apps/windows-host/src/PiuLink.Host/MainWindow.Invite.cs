@@ -73,53 +73,107 @@ public partial class MainWindow
         catch (Exception error) { InviteStatus.Text = error.Message; }
     }
 
-    private void ShowInviteQr(object sender, RoutedEventArgs e)
+    private void SetInviteButtonText(string label)
     {
-        if (_publishedInvite is not { } invitation || _inviteSession is not { } session) {
-            InviteStatus.Text = "请先开启邀请，等邀请就绪后再显示二维码。";
-            return;
+        if (InviteButtonLabel is not null)
+        {
+            InviteButtonLabel.Text = label;
         }
-        if (!ConfirmShareInvite() || session.IsCancellationRequested) return;
-        var dialog = new InviteQrWindow(invitation) { Owner = InteractionWindow };
-        dialog.RouteStatus.Text = InviteRouteStatus();
-        _inviteQrWindow = dialog;
-        using var registration = session.Token.Register(() => Dispatcher.BeginInvoke(new Action(() => { if (dialog.IsVisible) dialog.Close(); })));
-        try { if (!session.IsCancellationRequested) dialog.ShowDialog(); }
-        finally { _inviteQrWindow = null; }
+        else if (InviteButton is not null)
+        {
+            InviteButton.Content = label;
+        }
+    }
+
+    private async Task<(HostInvite Invite, CancellationTokenSource Session)?> EnsureInvitePublishedAsync()
+    {
+        if (!ConfirmShareInvite()) return null;
+        if (_publishedInvite is { } ready && _inviteSession is { } activeSession && !activeSession.IsCancellationRequested)
+        {
+            return (ready, activeSession);
+        }
+
+        if (_inviteSession == null)
+        {
+            if (DeviceAccessRequested())
+            {
+                EnableInvitation();
+            }
+            else
+            {
+                var service = InvitePreferences.Service;
+                var warning = new InviteDialog(true, service, false, null) { Owner = InteractionWindow };
+                if (_desktop != null)
+                {
+                    var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    ShowInlineInvite(warning, ok => tcs.TrySetResult(ok));
+                    if (!await tcs.Task) return null;
+                }
+                else if (warning.ShowDialog() != true)
+                {
+                    return null;
+                }
+                EnableInvitation();
+            }
+        }
+
+        for (var attempt = 0; attempt < 75; attempt++)
+        {
+            if (_publishedInvite is { } published && _inviteSession is { } current && !current.IsCancellationRequested)
+            {
+                return (published, current);
+            }
+            if (_inviteSession is null || _inviteSession.IsCancellationRequested)
+            {
+                break;
+            }
+            await Task.Delay(80);
+        }
+
+        return null;
+    }
+
+    private async void ShowInviteQr(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var ensured = await EnsureInvitePublishedAsync();
+            if (ensured is not var (invitation, session) || session.IsCancellationRequested) return;
+            var dialog = new InviteQrWindow(invitation) { Owner = InteractionWindow };
+            dialog.RouteStatus.Text = InviteRouteStatus();
+            _inviteQrWindow = dialog;
+            using var registration = session.Token.Register(() => Dispatcher.BeginInvoke(new Action(() => { if (dialog.IsVisible) dialog.Close(); })));
+            try { if (!session.IsCancellationRequested) dialog.ShowDialog(); }
+            finally { _inviteQrWindow = null; }
+        }
+        catch (Exception error)
+        {
+            InviteStatus.Text = error.Message;
+        }
     }
 
     private async void Invite_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-            if (!ConfirmShareInvite()) return;
-            if (_publishedInvite is { } invite && _inviteSession is { } session)
+            var ensured = await EnsureInvitePublishedAsync();
+            if (ensured is not var (invite, session) || session.IsCancellationRequested) return;
+
+            var result = await DesktopClipboard.CopyAsync(InteractionWindow, invite.Link, session.Token);
+            if (result == CopyResult.Canceled || session != _inviteSession || invite != _publishedInvite) return;
+            if (result == CopyResult.Copied)
             {
-                var result = await DesktopClipboard.CopyAsync(InteractionWindow, invite.Link, session.Token);
-                if (result == CopyResult.Canceled || session != _inviteSession || invite != _publishedInvite) return;
-                if (result == CopyResult.Copied)
-                {
-                    HideInviteLink();
-                    InviteStatus.Text = "邀请链接已复制。请在客户端的「添加电脑」中粘贴。";
-                    if (!DeviceAccessRequested() && _tabletStep == TabletStep.Copy) SetTabletStep(TabletStep.Add);
-                }
-                else
-                {
-                    InviteStatus.Text = "暂时无法写入剪贴板。可重试，或选中下方链接手动复制。";
-                    InviteLinkFallback.Text = invite.Link;
-                    InviteLinkFallback.Visibility = Visibility.Visible;
-                    InviteLinkFallback.Focus();
-                    InviteLinkFallback.SelectAll();
-                }
+                HideInviteLink();
+                InviteStatus.Text = "✓ 连接邀请已复制。请在手机或另一台电脑的「添加电脑」中粘贴连接。";
+                if (!DeviceAccessRequested() && _tabletStep == TabletStep.Copy) SetTabletStep(TabletStep.Add);
             }
-            else if (_inviteSession == null)
+            else
             {
-                if (DeviceAccessRequested()) { EnableInvitation(); return; }
-                var service = InvitePreferences.Service;
-                var warning = new InviteDialog(true, service, false, null) { Owner = InteractionWindow };
-                if (_desktop != null) { ShowInlineInvite(warning, ok => { if (ok) EnableInvitation(); }); return; }
-                if (warning.ShowDialog() != true) return;
-                EnableInvitation();
+                InviteStatus.Text = "暂时无法写入剪贴板。可重试，或选中下方链接手动复制。";
+                InviteLinkFallback.Text = invite.Link;
+                InviteLinkFallback.Visibility = Visibility.Visible;
+                InviteLinkFallback.Focus();
+                InviteLinkFallback.SelectAll();
             }
         }
         catch (Exception error) { InviteStatus.Text = error.Message; }
@@ -161,7 +215,7 @@ public partial class MainWindow
                         finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(inviteSecret); }
                         _publishedInvite = invite;
                         UpdateOverviewQr(invite);
-                        InviteButton.Content = "复制邀请链接";
+                        SetInviteButtonText("复制连接邀请");
                         InviteButton.IsEnabled = true;
                         RefreshInviteRoute();
                         try { await InvitePublisher.PublishAsync(owner, token, service); }
@@ -194,7 +248,7 @@ public partial class MainWindow
                     }
                     _publishedInvite = invite;
                     UpdateOverviewQr(invite);
-                    InviteButton.Content = "复制邀请链接";
+                    SetInviteButtonText("复制连接邀请");
                     RefreshInviteRoute();
                     InviteButton.IsEnabled = true;
                 }
@@ -239,7 +293,7 @@ public partial class MainWindow
             UpdateOverviewQr(null);
             HideInviteLink();
             StopInviteButton.Visibility = Visibility.Collapsed;
-            InviteButton.Content = "开启邀请";
+            SetInviteButtonText("复制连接邀请");
             InviteButton.IsEnabled = true;
             InviteStatus.Text = DeviceAccessRequested() ? "旧邀请链接已关闭。再次开启会生成新链接。" : "已停止登记，旧链接将在 90 秒内过期。再次开启会生成新链接。";
         }

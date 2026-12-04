@@ -5,15 +5,21 @@ use super::{
 use crate::{
     auth_dialog::field_text,
     devices::routes::{self, HistoryEntry, RouteInfo, RouteKind},
+    window_style::{self as style, Fonts},
 };
 use std::{cmp::Reverse, collections::BTreeMap, ptr::null};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{HWND, LPARAM, RECT, WPARAM},
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*},
+    UI::{
+        Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED},
+        HiDpi::GetDpiForWindow,
+        Input::KeyboardAndMouse::EnableWindow,
+        WindowsAndMessaging::*,
+    },
 };
 
 const DEVICES: u16 = 650;
@@ -39,6 +45,7 @@ struct Picker {
     reason: Option<String>,
     chosen: Option<Selection>,
     palette: Palette,
+    fonts: Option<Fonts>,
 }
 
 pub(crate) unsafe fn choose_connection_history(
@@ -52,6 +59,7 @@ pub(crate) unsafe fn choose_connection_history(
         reason: reason.map(|reason| field_text(reason, 89)),
         chosen: None,
         palette: Palette::new(Appearance::load().dark()),
+        fonts: None,
     };
     let title = if reason.is_some() {
         "PiuLink · 选择其他连接线路"
@@ -220,12 +228,21 @@ unsafe extern "system" fn dialog_proc(
     };
     match message {
         WM_INITDIALOG => {
+            let dpi = GetDpiForWindow(window).max(96) as i32;
+            style::apply_dialog_caption(
+                window,
+                picker.palette.colors,
+                picker.palette.colors.dark,
+            );
+            picker.fonts = Some(Fonts::new(dpi));
+            style::controls::install_modern_controls(window);
+            style::popovers::animate_modal_entrance(window);
             let intro = if picker.groups.is_empty() {
                 "暂无已保存的连接线路。".to_owned()
             } else if let Some(reason) = &picker.reason {
                 format!("当前连接失败。{reason}")
             } else {
-                "选择设备和线路，连接该设备的桌面。".to_owned()
+                "选择设备和线路，直接进入远程桌面。".to_owned()
             };
             set_text(GetDlgItem(window, INTRO.into()), &intro);
             let devices = GetDlgItem(window, DEVICES.into());
@@ -236,7 +253,98 @@ unsafe extern "system" fn dialog_proc(
                 SendMessageW(devices, LB_SETCURSEL, 0, 0);
             }
             update_routes(window, &picker.groups);
+            SendMessageW(window, DM_SETDEFID, IDOK as usize, 0);
             1
+        }
+        WM_NCACTIVATE => {
+            style::apply_caption_border(window, picker.palette.colors, wparam != 0);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let dpi = picker.fonts.as_ref().map_or(96, |f| f.dpi);
+            style::paint_buffered(window, |dc, ps| {
+                FillRect(dc, &ps.rcPaint, picker.palette.background_brush);
+                let mut card = RECT {
+                    left: 8,
+                    top: 32,
+                    right: 367,
+                    bottom: 198,
+                };
+                MapDialogRect(window, &mut card);
+                style::rounded(
+                    dc,
+                    card,
+                    16 * dpi / 96,
+                    picker.palette.card,
+                    Some(picker.palette.border),
+                );
+                for box_dlu in [[14, 53, 112, 116], [132, 53, 229, 116]] {
+                    let mut box_rc = RECT {
+                        left: box_dlu[0],
+                        top: box_dlu[1],
+                        right: box_dlu[0] + box_dlu[2],
+                        bottom: box_dlu[1] + box_dlu[3],
+                    };
+                    MapDialogRect(window, &mut box_rc);
+                    style::rounded(
+                        dc,
+                        box_rc,
+                        10 * dpi / 96,
+                        picker.palette.colors.rail_light,
+                        Some(picker.palette.border),
+                    );
+                }
+            });
+            1
+        }
+        WM_DRAWITEM => {
+            if let Some(fonts) = picker.fonts.as_ref() {
+                let item = &*(lparam as *const DRAWITEMSTRUCT);
+                let colors = picker.palette.colors;
+                let primary = item.CtlID == IDOK as u32;
+                let (hover, press) = style::controls::button_motion(item.hwndItem);
+                let pressed = (item.itemState & ODS_SELECTED != 0) || press > 0.4;
+                let disabled = item.itemState & ODS_DISABLED != 0;
+                let (base_fill, ink, border) = if disabled {
+                    (colors.card, colors.muted, Some(colors.border))
+                } else if pressed {
+                    (colors.selected, colors.on_selected, Some(colors.border))
+                } else if primary {
+                    (colors.accent, colors.on_accent, None)
+                } else {
+                    (colors.rail_light, colors.ink, Some(colors.border))
+                };
+                let fill = if !disabled && !pressed && hover > 0.01 {
+                    style::brighten(base_fill, if primary { -10 } else { 8 } * (hover * 100.0) as i32 / 100)
+                } else {
+                    base_fill
+                };
+                let press_amt = if item.itemState & ODS_SELECTED != 0 {
+                    press.max(1.0)
+                } else {
+                    press
+                };
+                let mut text = [0u16; 32];
+                let count = GetWindowTextW(item.hwndItem, text.as_mut_ptr(), text.len() as i32)
+                    .max(0) as usize;
+                let caption = String::from_utf16_lossy(&text[..count]);
+                let font = if primary { fonts.emphasis } else { fonts.body };
+                style::draw_item_buffered(item, |dc, rc| {
+                    FillRect(dc, &rc, picker.palette.background_brush);
+                    let squished = style::controls::squish_rect(rc, press_amt, fonts.dpi);
+                    let pill = (squished.bottom - squished.top).max(2);
+                    style::rounded(dc, squished, pill, fill, border);
+                    style::label(dc, squished, &caption, font, ink, DT_CENTER);
+                    if item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0 {
+                        let mut focus = squished;
+                        InflateRect(&mut focus, -4, -4);
+                        DrawFocusRect(dc, &focus);
+                    }
+                });
+                return 1;
+            }
+            0
         }
         WM_COMMAND => match (wparam as u16, (wparam >> 16) as u32) {
             (DEVICES, LBN_SELCHANGE) => {
@@ -266,13 +374,25 @@ unsafe extern "system" fn dialog_proc(
         WM_CTLCOLORDLG => picker.palette.background_brush as isize,
         WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
             let dc = wparam as HDC;
-            SetTextColor(dc, picker.palette.text);
+            let id = GetDlgCtrlID(lparam as HWND) as u16;
+            SetTextColor(
+                dc,
+                if id == DETAIL {
+                    picker.palette.colors.muted
+                } else {
+                    picker.palette.text
+                },
+            );
             if message == WM_CTLCOLORSTATIC {
                 SetBkMode(dc, TRANSPARENT as i32);
-                picker.palette.background_brush as isize
+                if id == INTRO {
+                    picker.palette.background_brush as isize
+                } else {
+                    picker.palette.card_brush as isize
+                }
             } else {
-                SetBkColor(dc, picker.palette.card);
-                picker.palette.card_brush as isize
+                SetBkColor(dc, picker.palette.colors.rail_light);
+                picker.palette.field_brush as isize
             }
         }
         WM_CLOSE => {
@@ -294,7 +414,7 @@ fn template(title: &str) -> Vec<u32> {
     let list = |id, position| Control {
         class: 0x83,
         id,
-        style: WS_BORDER | WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+        style: WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
         position,
         text: "",
     };
@@ -308,21 +428,21 @@ fn template(title: &str) -> Vec<u32> {
     dialog_template::build(
         title,
         375,
-        229,
+        234,
         &[
-            label(INTRO, "", [12, 10, 351, 24]),
-            label(u16::MAX, "保存的设备", [12, 39, 110, 13]),
-            label(u16::MAX, "连接线路", [132, 39, 231, 13]),
-            list(DEVICES, [12, 55, 110, 112]),
-            list(LINES, [132, 55, 231, 112]),
-            label(DETAIL, "", [12, 175, 351, 22]),
-            button(IDOK, "连接此线路", BS_PUSHBUTTON as u32, [210, 203, 73, 17]),
+            label(INTRO, "", [14, 10, 347, 18]),
+            label(u16::MAX, "已存设备", [16, 39, 108, 13]),
+            label(u16::MAX, "可用线路", [134, 39, 225, 13]),
+            list(DEVICES, [16, 55, 108, 112]),
+            list(LINES, [134, 55, 225, 112]),
+            label(DETAIL, "", [16, 173, 343, 18]),
             button(
-                IDCANCEL,
-                "取消",
-                BS_DEFPUSHBUTTON as u32,
-                [291, 203, 72, 17],
+                IDOK,
+                "连接此线路",
+                BS_OWNERDRAW as u32,
+                [205, 204, 80, 20],
             ),
+            button(IDCANCEL, "取消", BS_OWNERDRAW as u32, [291, 204, 72, 20]),
         ],
     )
 }

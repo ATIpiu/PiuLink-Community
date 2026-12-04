@@ -135,10 +135,11 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
                 statusColor = R.color.piulink_warning;
                 break;
         }
-        if (openDesktop != null && obj.details.state == ComputerDetails.State.ONLINE &&
-                obj.details.pairState == PairingManager.PairState.NOT_PAIRED) {
+        boolean unpairedOnline = openDesktop != null && obj.details.state == ComputerDetails.State.ONLINE &&
+                obj.details.pairState == PairingManager.PairState.NOT_PAIRED;
+        if (unpairedOnline) {
             statusText = context.getString(R.string.home_tap_to_pair, statusText);
-            statusColor = R.color.home_muted;
+            statusColor = R.color.piulink_warning;
         }
         statusView.setText(statusText);
         parentView.setContentDescription(obj.details.name + ", " + statusText);
@@ -155,7 +156,17 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
             invite.setVisibility(hasInvite ? View.VISIBLE : View.GONE);
             invite.setContentDescription(hasInvite ? context.getString(R.string.open_invite_named, obj.details.name) : null);
             invite.setOnClickListener(hasInvite ? v -> openInvite.accept(obj.details) : null);
-            // A single local illustration keeps additional computers in a compact list.
+            com.limelight.utils.FluidMotion.installPressSpring(invite);
+
+            View pairButton = parentView.findViewById(R.id.pcPairAction);
+            if (pairButton != null) {
+                boolean canPair = unpairedOnline && openLibrary != null;
+                pairButton.setVisibility(canPair ? View.VISIBLE : View.GONE);
+                pairButton.setOnClickListener(canPair ? v -> openLibrary.accept(obj.details) : null);
+                com.limelight.utils.FluidMotion.installPressSpring(pairButton);
+            }
+
+            // A single local illustration keeps additional computers in a compact spatial list.
             ImageView cover = parentView.findViewById(R.id.pcLunarCover);
             boolean first = !itemList.isEmpty() && itemList.get(0) == obj;
             cover.setVisibility(first ? View.VISIBLE : View.GONE);
@@ -165,30 +176,53 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
             cover.setClickable(canTryDesktop || obj.details.state == ComputerDetails.State.ONLINE);
             cover.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
             cover.setContentDescription(context.getString(R.string.pc_open_desktop_named, obj.details.name));
+            com.limelight.utils.FluidMotion.installPressSpring(cover, 0.985f);
+
             View more = parentView.findViewById(R.id.pcDeviceActions);
-            if (more != null) more.setOnClickListener(v -> { if (deviceActions != null) deviceActions.accept(v, obj); });
-            parentView.findViewById(R.id.grid_image_layout).setVisibility(available ? View.GONE : View.VISIBLE);
+            if (more != null) {
+                more.setOnClickListener(v -> { if (deviceActions != null) deviceActions.accept(v, obj); });
+                com.limelight.utils.FluidMotion.installPressSpring(more);
+            }
+            parentView.findViewById(R.id.grid_image_layout).setVisibility(available && first ? View.GONE : View.VISIBLE);
             parentView.setActivated(available);
+            View cardSurface = parentView.findViewById(R.id.pcCardSurface);
+            if (cardSurface != null) {
+                cardSurface.setActivated(available);
+                com.limelight.utils.FluidMotion.installPressSpring(cardSurface, 0.98f);
+            }
+            statusView.setActivated(available);
+            statusView.setSelected(unpairedOnline);
             txtView.setTextColor(getColorCompat(R.color.home_ink));
-            imgView.setColorFilter(getColorCompat(available ? R.color.home_device_action : R.color.home_muted));
-            statusView.setCompoundDrawablesRelativeWithIntrinsicBounds(available ? R.drawable.pc_online_dot : 0, 0, 0, 0);
+            imgView.setAlpha(obj.details.state == ComputerDetails.State.ONLINE ? 0.96f : 0.45f);
+            imgView.setColorFilter(getColorCompat(obj.details.state == ComputerDetails.State.ONLINE
+                    ? R.color.home_ink : R.color.home_muted));
+            statusView.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                    available ? R.drawable.pc_online_dot : (unpairedOnline ? R.drawable.pc_pair_dot : 0),
+                    0, 0, 0);
             parentView.findViewById(R.id.pcActions).setVisibility(canTryDesktop ? View.VISIBLE : View.GONE);
             View superScreen = parentView.findViewById(R.id.pcSuperScreen);
             boolean superAvailable = available && openSuperScreen != null;
             superScreen.setVisibility(superAvailable ? View.VISIBLE : View.GONE);
             superScreen.setContentDescription(superAvailable ? context.getString(R.string.pc_super_screen_named, obj.details.name) : null);
             superScreen.setOnClickListener(superAvailable ? v -> openSuperScreen.accept(obj.details) : null);
+            com.limelight.utils.FluidMotion.installPressSpring(superScreen);
             View library = parentView.findViewById(R.id.pcOpenLibrary);
             boolean libraryAvailable = available && openLibrary != null;
             library.setVisibility(libraryAvailable ? View.VISIBLE : View.GONE);
             library.setContentDescription(libraryAvailable ? context.getString(R.string.home_apps_named, obj.details.name) : null);
             library.setOnClickListener(libraryAvailable ? v -> openLibrary.accept(obj.details) : null);
+            com.limelight.utils.FluidMotion.installPressSpring(library);
         }
         desktop.setVisibility(canTryDesktop ? View.VISIBLE : View.GONE);
         desktop.setContentDescription(canTryDesktop ? context.getString(R.string.pc_open_desktop_named, obj.details.name) : null);
         desktop.setOnClickListener(canTryDesktop ? v -> openDesktop.accept(obj.details) : null);
+        com.limelight.utils.FluidMotion.installPressSpring(desktop);
 
-        if (obj.details.state == ComputerDetails.State.OFFLINE) {
+        if (openDesktop != null) {
+            // Touch cards use clean 48dp frosted squircle avatars + refined status pills instead of crude overlapping padlocks.
+            overlayView.setVisibility(View.GONE);
+        }
+        else if (obj.details.state == ComputerDetails.State.OFFLINE) {
             overlayView.setImageResource(R.drawable.ic_pc_offline);
             overlayView.setColorFilter(getColorCompat(R.color.piulink_danger));
             overlayView.setAlpha(1.0f);

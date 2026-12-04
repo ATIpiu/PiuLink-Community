@@ -70,7 +70,7 @@ final class KeyMappingEditor {
         list.setEmptyView(empty);
         content.addView(mappingBody, new LinearLayout.LayoutParams(-1, -2));
         refresh();
-        AlertDialog dialog = new AlertDialog.Builder(context)
+        AlertDialog dialog = new com.limelight.utils.TouchDialog(context)
                 .setTitle(R.string.edit_key_mapping)
                 .setView(content)
                 .setNegativeButton(android.R.string.cancel, null)
@@ -104,7 +104,7 @@ final class KeyMappingEditor {
         source.setOnClickListener(v -> pick(R.string.edit_local_key, key -> setSelection(source, selected, 0, key, error)));
         target.setOnClickListener(v -> pick(R.string.edit_remote_key, key -> setSelection(target, selected, 1, key, error)));
 
-        AlertDialog.Builder builder = new AlertDialog.Builder(context)
+        AlertDialog.Builder builder = new com.limelight.utils.TouchDialog(context)
                 .setTitle(adding ? R.string.mapping_add : R.string.mapping_edit)
                 .setView(form)
                 .setNegativeButton(android.R.string.cancel, null)
@@ -139,12 +139,20 @@ final class KeyMappingEditor {
         EditText search = new EditText(context);
         search.setSingleLine();
         search.setHint(R.string.mapping_search);
+        search.setBackgroundResource(R.drawable.bg_text_field);
+        search.setTextColor(context.getColor(R.color.piulink_text_primary));
+        search.setHintTextColor(context.getColor(R.color.piulink_text_secondary));
+        search.setPadding(dp(16), dp(12), dp(16), dp(12));
         content.addView(search);
         ListView list = new ListView(context);
+        list.setDivider(null);
         List<Integer> matching = new ArrayList<>(KeyboardCustomization.KEYS);
         ArrayAdapter<String> adapter = new ArrayAdapter<>(context, android.R.layout.simple_list_item_1);
         list.setAdapter(adapter);
-        content.addView(list, new LinearLayout.LayoutParams(-1, listHeight()));
+        com.limelight.utils.FluidMotion.installListRowSprings(list);
+        LinearLayout.LayoutParams listLp = new LinearLayout.LayoutParams(-1, listHeight());
+        listLp.topMargin = dp(8);
+        content.addView(list, listLp);
         Runnable filter = () -> {
             String query = search.getText().toString().trim().toLowerCase(Locale.ROOT);
             matching.clear();
@@ -164,7 +172,7 @@ final class KeyMappingEditor {
         });
         filter.run();
 
-        AlertDialog dialog = new AlertDialog.Builder(context).setTitle(title).setView(content)
+        AlertDialog dialog = new com.limelight.utils.TouchDialog(context).setTitle(title).setView(content)
                 .setNegativeButton(android.R.string.cancel, null).create();
         list.setOnItemClickListener((parent, view, position, id) -> {
             chosen.accept(matching.get(position));
@@ -181,6 +189,13 @@ final class KeyMappingEditor {
         form.addView(caption);
         Button button = new Button(context);
         button.setAllCaps(false);
+        button.setBackgroundResource(R.drawable.bg_text_field);
+        button.setTextColor(context.getColor(R.color.piulink_text_primary));
+        button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        button.setPaddingRelative(dp(16), dp(10), dp(14), dp(10));
+        button.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.ic_section_next, 0);
+        button.setStateListAnimator(null);
+        com.limelight.utils.FluidMotion.installPressSpring(button);
         button.setId(View.generateViewId());
         caption.setLabelFor(button.getId());
         button.setText(keyLabel(selected));

@@ -20,6 +20,7 @@ public partial class WebAccessWindow : Window
     internal WebAccessWindow()
     {
         InitializeComponent();
+        FluidWindowMotion.Attach(this, RootCard);
         MaxHeight = Math.Max(240, SystemParameters.WorkArea.Height - 36);
         UpdateModeDetail();
         PresentationMode.Checked += (_, _) => UpdateModeDetail();

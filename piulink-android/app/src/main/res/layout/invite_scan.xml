@@ -1,21 +1,53 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
-    android:layout_width="match_parent" android:layout_height="match_parent"
-    android:orientation="vertical" android:background="#101716" android:fitsSystemWindows="true">
-    <LinearLayout android:layout_width="match_parent" android:layout_height="64dp"
-        android:orientation="horizontal" android:gravity="center_vertical" android:paddingHorizontal="12dp">
-        <ImageButton android:id="@+id/scanBack" android:layout_width="48dp" android:layout_height="48dp"
-            android:background="?android:attr/selectableItemBackgroundBorderless" android:padding="12dp"
-            android:src="@drawable/ic_back" android:tint="#FFFFFF" android:contentDescription="@android:string/cancel"/>
-        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:layout_marginStart="12dp" android:text="@string/scan_invite_qr" android:textSize="21sp"
-            android:textColor="#FFFFFF" android:fontFamily="sans-serif-medium"/>
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/piulink_background"
+    android:fitsSystemWindows="true"
+    android:orientation="vertical">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="64dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="16dp">
+
+        <ImageButton
+            android:id="@+id/scanBack"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="@drawable/bg_icon_button"
+            android:contentDescription="@android:string/cancel"
+            android:padding="13dp"
+            android:src="@drawable/ic_back"
+            android:tint="@color/piulink_text_primary" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:fontFamily="sans-serif-medium"
+            android:text="@string/scan_invite_qr"
+            android:textColor="@color/piulink_text_primary"
+            android:textSize="19sp" />
     </LinearLayout>
-    <com.journeyapps.barcodescanner.DecoratedBarcodeView android:id="@+id/inviteCamera"
-        android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
-        app:zxing_preview_scaling_strategy="centerCrop"/>
-    <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:paddingHorizontal="20dp" android:paddingVertical="18dp" android:gravity="center"
-        android:text="@string/scan_invite_hint" android:textSize="16sp" android:textColor="#E3EDE9"/>
+
+    <com.journeyapps.barcodescanner.DecoratedBarcodeView
+        android:id="@+id/inviteCamera"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        app:zxing_preview_scaling_strategy="centerCrop" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:paddingHorizontal="20dp"
+        android:paddingVertical="18dp"
+        android:text="@string/scan_invite_hint"
+        android:textColor="@color/piulink_text_secondary"
+        android:textSize="15sp" />
 </LinearLayout>

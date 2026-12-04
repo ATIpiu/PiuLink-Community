@@ -3,14 +3,15 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:art="clr-namespace:PiuLink.Host;assembly=PiuLink.Desktop.Artwork"
         Title="PiuLink 快捷控制"
-        Width="324"
+        Width="320"
         SizeToContent="Height"
         WindowStyle="None"
         AllowsTransparency="True"
         Background="Transparent"
         ResizeMode="NoResize"
         ShowInTaskbar="False"
-        Topmost="True">
+        Topmost="True"
+        UseLayoutRounding="True">
   <Window.Resources>
     <Style x:Key="TrayActionItemStyle" TargetType="Button">
       <Setter Property="Background" Value="Transparent" />
@@ -19,70 +20,111 @@
       <Setter Property="Padding" Value="12,9" />
       <Setter Property="HorizontalContentAlignment" Value="Stretch" />
       <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="FocusVisualStyle" Value="{x:Null}" />
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
             <Border x:Name="RowSurface"
                     Background="{TemplateBinding Background}"
-                    CornerRadius="10"
-                    Padding="{TemplateBinding Padding}">
+                    CornerRadius="9"
+                    Padding="{TemplateBinding Padding}"
+                    RenderTransformOrigin="0.5,0.5">
+              <Border.RenderTransform>
+                <ScaleTransform x:Name="RowScale" ScaleX="1" ScaleY="1" />
+              </Border.RenderTransform>
               <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                 VerticalAlignment="Center" />
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="RowSurface" Property="Background" Value="{DynamicResource ControlBrush}" />
+                <Setter TargetName="RowSurface" Property="Background" Value="#1AFFFFFF" />
               </Trigger>
               <Trigger Property="IsPressed" Value="True">
-                <Setter TargetName="RowSurface" Property="Background" Value="{DynamicResource BorderBrush}" />
+                <Setter TargetName="RowSurface" Property="Background" Value="#26FFFFFF" />
+                <Trigger.EnterActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetName="RowScale" Storyboard.TargetProperty="ScaleX" To="0.98" Duration="0:0:0.08" />
+                      <DoubleAnimation Storyboard.TargetName="RowScale" Storyboard.TargetProperty="ScaleY" To="0.98" Duration="0:0:0.08" />
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.EnterActions>
+                <Trigger.ExitActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetName="RowScale" Storyboard.TargetProperty="ScaleX" To="1.0" Duration="0:0:0.16">
+                        <DoubleAnimation.EasingFunction><BackEase EasingMode="EaseOut" Amplitude="0.3" /></DoubleAnimation.EasingFunction>
+                      </DoubleAnimation>
+                      <DoubleAnimation Storyboard.TargetName="RowScale" Storyboard.TargetProperty="ScaleY" To="1.0" Duration="0:0:0.16">
+                        <DoubleAnimation.EasingFunction><BackEase EasingMode="EaseOut" Amplitude="0.3" /></DoubleAnimation.EasingFunction>
+                      </DoubleAnimation>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.ExitActions>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
+
+    <Style x:Key="TrayGroupCardStyle" TargetType="Border">
+      <Setter Property="Background" Value="#23252A" />
+      <Setter Property="BorderBrush" Value="#22FFFFFF" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="13" />
+      <Setter Property="SnapsToDevicePixels" Value="True" />
+    </Style>
   </Window.Resources>
 
-  <Border Margin="10"
-          Background="#14171D"
-          BorderBrush="{DynamicResource BorderBrush}"
+  <!-- Neutral Frosted Graphite Floating Tray Popover -->
+  <Border x:Name="RootCard"
+          Margin="10"
+          BorderBrush="#26FFFFFF"
           BorderThickness="1"
-          CornerRadius="16">
+          CornerRadius="20"
+          Padding="10">
+    <Border.Background>
+      <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Offset="0" Color="#1E2025" />
+        <GradientStop Offset="1" Color="#16181C" />
+      </LinearGradientBrush>
+    </Border.Background>
     <Border.Effect>
-      <DropShadowEffect BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.55" Color="#000000" />
+      <DropShadowEffect BlurRadius="22" ShadowDepth="6" Direction="270" Opacity="0.56" Color="#000000" />
     </Border.Effect>
 
     <StackPanel>
-      <!-- Status Header -->
-      <Border Padding="16,15,16,13" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,0,1">
+      <!-- Group 1: Host Status Frosted Card -->
+      <Border Style="{StaticResource TrayGroupCardStyle}" Padding="12,11">
         <Grid>
           <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="38" />
+            <ColumnDefinition Width="36" />
             <ColumnDefinition Width="*" />
             <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
-          <Border Width="36" Height="36" CornerRadius="10" Background="#1D212A" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
-            <art:HostArtwork Symbol="Brand" Width="23" Height="23" HorizontalAlignment="Center" VerticalAlignment="Center" />
+          <Border Width="34" Height="34" CornerRadius="10" Background="{DynamicResource PrimaryBrush}">
+            <art:HostArtwork Symbol="Brand" Width="24" Height="24" HorizontalAlignment="Center" VerticalAlignment="Center" />
           </Border>
-          <StackPanel Grid.Column="1" Margin="11,0,8,0" VerticalAlignment="Center">
+          <StackPanel Grid.Column="1" Margin="10,0,8,0" VerticalAlignment="Center">
             <StackPanel Orientation="Horizontal">
-              <Border x:Name="TrayStatusDot" Width="8" Height="8" CornerRadius="4" Background="{DynamicResource SuccessBrush}" VerticalAlignment="Center" Margin="0,0,7,0" />
-              <TextBlock x:Name="TrayTitleText" Text="此电脑已就绪" FontSize="14.5" FontWeight="SemiBold" />
+              <Border x:Name="TrayStatusDot" Width="7.5" Height="7.5" CornerRadius="4" Background="{DynamicResource SuccessBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
+              <TextBlock x:Name="TrayTitleText" Text="允许远程连接" FontSize="13.5" FontWeight="SemiBold" />
             </StackPanel>
-            <TextBlock x:Name="TraySubStatusText" Text="局域网与直连通道就绪" FontSize="12" Foreground="{DynamicResource MutedBrush}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
+            <TextBlock x:Name="TraySubStatusText" Text="接收就绪 · 局域网与直连通道" FontSize="11.5" Foreground="{DynamicResource MutedBrush}" Margin="0,1.5,0,0" TextTrimming="CharacterEllipsis" />
           </StackPanel>
-          <Button Grid.Column="2" Content="打开" Style="{StaticResource PrimaryButtonStyle}" MinHeight="30" Padding="12,4" FontSize="12.5" VerticalAlignment="Center" Click="OpenMain_Click" />
+          <Button Grid.Column="2" Content="打开" Style="{StaticResource PrimaryButtonStyle}" MinHeight="28" Padding="12,3" FontSize="12" VerticalAlignment="Center" Click="OpenMain_Click" />
         </Grid>
       </Border>
 
-      <!-- Active Stream Quick Banner (visible when streaming) -->
+      <!-- Group 2: Live Stream Disconnect Card (visible when streaming) -->
       <Border x:Name="TrayLiveStreamCard"
               Visibility="Collapsed"
-              Margin="12,10,12,2"
+              Margin="0,8,0,0"
               Padding="12,10"
-              CornerRadius="11"
+              CornerRadius="13"
               Background="{DynamicResource SuccessFillBrush}"
-              BorderBrush="#559ED6B5"
+              BorderBrush="#5930D158"
               BorderThickness="1">
         <Grid>
           <Grid.ColumnDefinitions>
@@ -90,63 +132,85 @@
             <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
           <StackPanel VerticalAlignment="Center" Margin="0,0,8,0">
-            <TextBlock Text="远程串流进行中" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource SuccessBrush}" />
-            <TextBlock Text="可随时断开并还原物理桌面" FontSize="11.5" Foreground="{DynamicResource MutedBrush}" Margin="0,2,0,0" />
+            <TextBlock Text="正在被远程连接" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource SuccessBrush}" />
+            <TextBlock Text="断开后自动还原物理桌面" FontSize="11" Foreground="{DynamicResource MutedBrush}" Margin="0,1.5,0,0" />
           </StackPanel>
-          <Button Grid.Column="1" Content="断开串流" Style="{StaticResource DangerButtonStyle}" MinHeight="28" Padding="10,3" FontSize="12" VerticalAlignment="Center" Click="DisconnectStream_Click" />
+          <Button Grid.Column="1" Content="断开串流" Style="{StaticResource DangerButtonStyle}" MinHeight="28" Padding="11,3" FontSize="11.5" VerticalAlignment="Center" Click="DisconnectStream_Click" />
         </Grid>
       </Border>
 
-      <!-- Quick Actions -->
-      <StackPanel Margin="8,8,8,6">
-        <Button x:Name="TrayInviteButton" Style="{StaticResource TrayActionItemStyle}" Click="CopyInvite_Click">
-          <Grid>
-            <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-            <TextBlock Text="&#xE71B;" FontFamily="Segoe MDL2 Assets" FontSize="13.5" Foreground="{DynamicResource PrimaryBrush}" VerticalAlignment="Center" />
-            <TextBlock x:Name="TrayInviteLabel" Grid.Column="1" Text="复制直连邀请链接" FontSize="13" VerticalAlignment="Center" />
-          </Grid>
-        </Button>
-
-        <Button Style="{StaticResource TrayActionItemStyle}" Click="SendFiles_Click">
-          <Grid>
-            <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-            <TextBlock Text="&#xE898;" FontFamily="Segoe MDL2 Assets" FontSize="13.5" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
-            <TextBlock Grid.Column="1" Text="发送文件到已配对设备…" FontSize="13" VerticalAlignment="Center" />
-          </Grid>
-        </Button>
-
-        <Button Style="{StaticResource TrayActionItemStyle}" Click="RepairDesktop_Click">
-          <Grid>
-            <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-            <TextBlock Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" FontSize="13.5" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
-            <TextBlock Grid.Column="1" Text="修复屏幕并找回隐藏窗口" FontSize="13" VerticalAlignment="Center" />
-          </Grid>
-        </Button>
-
-        <Button Style="{StaticResource TrayActionItemStyle}" Click="OpenLogs_Click">
-          <Grid>
-            <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-            <TextBlock Text="&#xE9F9;" FontFamily="Segoe MDL2 Assets" FontSize="13.5" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
-            <TextBlock Grid.Column="1" Text="查看运行日志与诊断" FontSize="13" VerticalAlignment="Center" />
-          </Grid>
-        </Button>
-      </StackPanel>
-
-      <!-- Startup Toggles -->
-      <Border Padding="16,10" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,1" Background="#111419">
+      <!-- Group 3: Quick Actions Frosted Card -->
+      <Border Style="{StaticResource TrayGroupCardStyle}" Padding="4" Margin="0,8,0,0">
         <StackPanel>
-          <CheckBox x:Name="TrayAutoStartCheckBox" Content="开机自动启动" FontSize="12.5" Click="TrayAutoStart_Click" />
-          <CheckBox x:Name="TraySilentStartCheckBox" Content="启动后静默收起至托盘" FontSize="12.5" Margin="0,8,0,0" Click="TraySilentStart_Click" />
+          <Button x:Name="TrayInviteButton" Style="{StaticResource TrayActionItemStyle}" Click="CopyInvite_Click">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <TextBlock Text="&#xE71B;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" Foreground="{DynamicResource PrimaryBrush}" VerticalAlignment="Center" />
+              <TextBlock x:Name="TrayInviteLabel" Grid.Column="1" Text="复制连接邀请" FontSize="12.5" FontWeight="Medium" VerticalAlignment="Center" />
+            </Grid>
+          </Button>
+
+          <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="10,1" />
+
+          <Button Style="{StaticResource TrayActionItemStyle}" Click="SendFiles_Click">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <TextBlock Text="&#xE898;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+              <TextBlock Grid.Column="1" Text="发送文件到已配对设备…" FontSize="12.5" VerticalAlignment="Center" />
+            </Grid>
+          </Button>
+
+          <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="10,1" />
+
+          <Button Style="{StaticResource TrayActionItemStyle}" Click="RepairDesktop_Click">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <TextBlock Text="&#xE7F4;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+              <TextBlock Grid.Column="1" Text="修复屏幕并找回隐藏窗口" FontSize="12.5" VerticalAlignment="Center" />
+            </Grid>
+          </Button>
+
+          <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="10,1" />
+
+          <Button Style="{StaticResource TrayActionItemStyle}" Click="OpenLogs_Click">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <TextBlock Text="&#xE9F9;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+              <TextBlock Grid.Column="1" Text="查看运行日志与自检" FontSize="12.5" VerticalAlignment="Center" />
+            </Grid>
+          </Button>
         </StackPanel>
       </Border>
 
-      <!-- Footer -->
-      <Border Padding="14,10" CornerRadius="0,0,15,15">
-        <DockPanel>
-          <TextBlock x:Name="TrayVersionText" Text="PiuLink Host" FontSize="11.5" Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" Margin="2,0,0,0" />
-          <Button DockPanel.Dock="Right" Content="退出 PiuLink" Style="{StaticResource DangerButtonStyle}" MinHeight="28" Padding="11,3" FontSize="12" HorizontalAlignment="Right" Click="ExitHost_Click" />
-        </DockPanel>
-      </Border>
+      <!-- Group 4: 2-Column Control-Center Bento Toggle Tiles -->
+      <UniformGrid Columns="2" Margin="0,8,0,0">
+        <CheckBox x:Name="TrayAutoStartCheckBox"
+                  Style="{StaticResource CompactBentoToggleTileStyle}"
+                  Tag="&#xE7E8;"
+                  Content="开机自启"
+                  Margin="0,0,4,0"
+                  Click="TrayAutoStart_Click" />
+        <CheckBox x:Name="TraySilentStartCheckBox"
+                  Style="{StaticResource CompactBentoToggleTileStyle}"
+                  Tag="&#xE708;"
+                  Content="静默托盘"
+                  Margin="4,0,0,0"
+                  Click="TraySilentStart_Click" />
+      </UniformGrid>
+
+      <!-- Centered Pill Footer -->
+      <StackPanel Margin="0,10,0,2">
+        <WrapPanel HorizontalAlignment="Center">
+          <Button MinHeight="30" Padding="14,4" FontSize="12" Margin="0,0,8,0" Click="OpenPreferences_Click">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock Text="&#xE713;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{DynamicResource MutedBrush}" />
+              <TextBlock Text="偏好设置" VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+          <Button Content="退出" Style="{StaticResource DangerButtonStyle}" MinHeight="30" Padding="15,4" FontSize="12" Click="ExitHost_Click" />
+        </WrapPanel>
+        <TextBlock x:Name="TrayVersionText" Text="PiuLink Host" FontSize="10.5" Foreground="{DynamicResource SubtleBrush}" HorizontalAlignment="Center" Margin="0,6,0,0" />
+      </StackPanel>
     </StackPanel>
   </Border>
 </Window>

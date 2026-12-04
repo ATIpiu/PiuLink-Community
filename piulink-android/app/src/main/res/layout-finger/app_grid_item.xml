@@ -22,7 +22,7 @@
     <ImageView android:layout_width="30dp" android:layout_height="30dp"
         android:layout_gravity="bottom|end" android:layout_marginEnd="14dp" android:layout_marginBottom="12dp"
         android:importantForAccessibility="no" android:padding="8dp" android:background="@drawable/bg_library_launch"
-        android:src="@drawable/ic_play" android:tint="#D2FFF0"/>
+        android:src="@drawable/ic_play" android:tint="@color/piulink_blue"/>
     <ImageView android:id="@+id/grid_overlay"
         android:layout_width="34dp" android:layout_height="34dp" android:layout_gravity="top|start"
         android:layout_margin="8dp" android:padding="8dp" android:background="@drawable/bg_play_overlay"

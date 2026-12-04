@@ -17,9 +17,9 @@ pub(super) enum AppView {
 
 pub(super) fn home_apps_y(has_recent_devices: bool) -> i32 {
     if has_recent_devices {
-        393
+        336
     } else {
-        329
+        296
     }
 }
 

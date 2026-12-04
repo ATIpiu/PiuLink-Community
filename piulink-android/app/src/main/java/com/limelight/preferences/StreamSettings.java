@@ -53,25 +53,25 @@ public class StreamSettings extends ThemedActivity {
     private static final String ARG_SELECTED_SECTION = "selected_section";
 
     private static final String[] SECTION_KEYS = {
+            "category_advanced_settings",
             "category_basic_settings",
+            "category_input_settings",
             "category_audio_settings",
             "category_gamepad_settings",
-            "category_input_settings",
             "category_onscreen_controls",
-            "category_host_settings",
             "category_ui_settings",
-            "category_advanced_settings"
+            "category_host_settings"
     };
 
     private static final int[] SECTION_TITLES = {
-            R.string.category_basic_settings,
-            R.string.category_audio_settings,
-            R.string.category_gamepad_settings,
-            R.string.category_input_settings,
-            R.string.category_on_screen_controls_settings,
-            R.string.category_host_settings,
-            R.string.category_ui_settings,
-            R.string.category_advanced_settings
+            R.string.settings_advanced_label,
+            R.string.settings_quality,
+            R.string.settings_touch,
+            R.string.settings_sound,
+            R.string.settings_hardware_pad,
+            R.string.settings_overlay_pad,
+            R.string.settings_appearance,
+            R.string.settings_host_label
     };
 
     private PreferenceConfiguration previousPrefs;
@@ -149,14 +149,6 @@ public class StreamSettings extends ThemedActivity {
         introduction.setTextColor(getResources().getColor(R.color.piulink_text_secondary));
         introduction.setPaddingRelative(dp(16), 0, dp(16), dp(20));
         sectionContainer.addView(introduction);
-        addSectionRow(R.string.check_for_update, () -> startActivity(new Intent(this, UpdateActivity.class)));
-        addSectionRow(R.string.beginner_guide, () -> startActivity(
-                new Intent(this, com.limelight.piulink.BeginnerGuideActivity.class)));
-        addSectionRow(R.string.setup_guide_title, () -> startActivity(
-                new Intent(this, com.limelight.piulink.SetupActivity.class)));
-        addSectionRow(R.string.open_tailscale, () ->
-                com.limelight.utils.TailscaleLauncher.openAppOrPlayStore(this));
-
         for (int i = 0; i < SECTION_KEYS.length; i++) {
             if (!hasTouchscreen && "category_onscreen_controls".equals(SECTION_KEYS[i])) {
                 continue;
@@ -166,6 +158,13 @@ public class StreamSettings extends ThemedActivity {
             TextView item = addSectionRow(SECTION_TITLES[i], () -> selectSection(section));
             item.setTag(section);
         }
+        addSectionRow(R.string.check_for_update, () -> startActivity(new Intent(this, UpdateActivity.class)));
+        addSectionRow(R.string.open_tailscale, () ->
+                com.limelight.utils.TailscaleLauncher.openAppOrPlayStore(this));
+        addSectionRow(R.string.setup_guide_title, () -> startActivity(
+                new Intent(this, com.limelight.piulink.SetupActivity.class)));
+        addSectionRow(R.string.beginner_guide, () -> startActivity(
+                new Intent(this, com.limelight.piulink.BeginnerGuideActivity.class)));
     }
 
     private void selectSection(int section) {
@@ -1023,6 +1022,10 @@ public class StreamSettings extends ThemedActivity {
                 while (group.getPreferenceCount() > 0) {
                     Preference child = group.getPreference(0);
                     group.removePreference(child);
+                    if (child instanceof CheckBoxPreference) {
+                        child.setWidgetLayoutResource(R.layout.detail_checkbox_widget);
+                    }
+                    child.setLayoutResource(R.layout.settings_preference_row);
                     screen.addPreference(child);
                 }
             }

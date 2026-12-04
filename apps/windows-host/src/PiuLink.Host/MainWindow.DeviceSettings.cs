@@ -7,7 +7,7 @@ using PiuLink.Host.Services;
 using Windows.Security.Credentials.UI;
 using Button = System.Windows.Controls.Button;
 using CheckBox = System.Windows.Controls.CheckBox;
-using ComboBox = System.Windows.Controls.ComboBox;
+using ListBox = System.Windows.Controls.ListBox;
 
 namespace PiuLink.Host;
 
@@ -142,7 +142,8 @@ public partial class MainWindow
             await GetDeviceAccess().SetPublicAsync(enable, CancellationToken.None);
             RefreshInviteRoute();
         }
-        var devices = new ComboBox { HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch, DisplayMemberPath = nameof(ConnectedDevice.DisplayLabel) };
+        var devices = new ListBox { HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch, DisplayMemberPath = nameof(ConnectedDevice.DisplayLabel) };
+        devices.SetResourceReference(StyleProperty, "SegmentedPillListBoxStyle");
         var deviceStatus = new TextBlock();
         var trust = new Button { Content = "设为信任", IsEnabled = false };
         var remove = new Button { Content = "移除", IsEnabled = false };

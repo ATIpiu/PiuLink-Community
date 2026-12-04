@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../FluidWindowMotion.cs" Link="FluidWindowMotion.cs" />
     <Compile Include="../../../apps/windows-host/src/PiuLink.Host/HostArtwork.cs" Link="HostArtwork.cs" />
     <Compile Include="../../../apps/windows-host/src/PiuLink.Host/HostLayout.cs" Link="HostLayout.cs" />
     <Compile Include="../../../apps/windows-host/src/PiuLink.Host/SettingsIconSheet.cs" Link="SettingsIconSheet.cs" />

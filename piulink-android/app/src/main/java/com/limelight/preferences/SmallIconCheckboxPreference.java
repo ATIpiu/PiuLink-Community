@@ -18,4 +18,13 @@ public class SmallIconCheckboxPreference extends CheckBoxPreference {
     protected Object onGetDefaultValue(TypedArray a, int index) {
         return PreferenceConfiguration.getDefaultSmallMode(getContext());
     }
+
+    @Override
+    protected void onBindView(android.view.View view) {
+        super.onBindView(view);
+        if (view != null) {
+            view.setActivated(isChecked() && isEnabled());
+            com.limelight.utils.FluidMotion.installPressSpring(view, 0.982f);
+        }
+    }
 }

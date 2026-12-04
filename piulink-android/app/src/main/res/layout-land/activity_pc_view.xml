@@ -81,7 +81,7 @@
             android:padding="13dp"
             android:scaleType="centerInside"
             android:src="@drawable/ic_add"
-            android:tint="@android:color/white" />
+            android:tint="@color/piulink_on_accent" />
     </LinearLayout>
 
     <LinearLayout

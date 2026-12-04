@@ -8,10 +8,10 @@
         xmlns:desktop="clr-namespace:PiuLink.Desktop"
         Title="PiuLink Host"
         Icon="Assets/PiuLink.ico"
-        Height="800"
-        Width="1160"
+        Height="660"
+        Width="940"
         MinHeight="520"
-        MinWidth="840"
+        MinWidth="760"
         Background="{DynamicResource BackgroundBrush}"
         Foreground="{DynamicResource TextBrush}"
         WindowStartupLocation="CenterScreen"
@@ -24,16 +24,66 @@
                         UseAeroCaptionButtons="False" />
   </shell:WindowChrome.WindowChrome>
   <Window.Resources>
-    <ResourceDictionary Source="/PiuLink.Desktop.Artwork;component/Navigation.xaml"/>
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries>
+        <ResourceDictionary Source="/PiuLink.Desktop.Artwork;component/Navigation.xaml"/>
+      </ResourceDictionary.MergedDictionaries>
+
+      <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
+
+      <Style x:Key="InsetGroupCardStyle" TargetType="Border">
+        <Setter Property="Background" Value="{DynamicResource PanelBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="16" />
+        <Setter Property="SnapsToDevicePixels" Value="True" />
+      </Style>
+
+      <Style x:Key="InsetRowStyle" TargetType="Border">
+        <Setter Property="Padding" Value="16,12" />
+        <Setter Property="Background" Value="Transparent" />
+      </Style>
+
+      <Style x:Key="InsetDividerStyle" TargetType="Border">
+        <Setter Property="Height" Value="1" />
+        <Setter Property="Margin" Value="16,0,16,0" />
+        <Setter Property="Background" Value="{DynamicResource DividerBrush}" />
+      </Style>
+
+      <Style x:Key="GroupHeaderTextStyle" TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
+        <Setter Property="Margin" Value="4,0,0,7" />
+      </Style>
+
+      <Style x:Key="CompactPillButtonStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+        <Setter Property="MinHeight" Value="31" />
+        <Setter Property="Padding" Value="13,4" />
+        <Setter Property="FontSize" Value="12.5" />
+      </Style>
+
+      <Style x:Key="PrimaryCompactPillStyle" TargetType="Button" BasedOn="{StaticResource PrimaryButtonStyle}">
+        <Setter Property="MinHeight" Value="31" />
+        <Setter Property="Padding" Value="14,4" />
+        <Setter Property="FontSize" Value="12.5" />
+      </Style>
+
+      <Style x:Key="DangerCompactPillStyle" TargetType="Button" BasedOn="{StaticResource DangerButtonStyle}">
+        <Setter Property="MinHeight" Value="31" />
+        <Setter Property="Padding" Value="13,4" />
+        <Setter Property="FontSize" Value="12.5" />
+      </Style>
+    </ResourceDictionary>
   </Window.Resources>
 
   <Grid x:Name="WindowRootGrid" Background="{DynamicResource BackgroundBrush}">
     <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="228" />
+      <ColumnDefinition Width="196" />
       <ColumnDefinition Width="*" />
     </Grid.ColumnDefinitions>
 
-    <!-- Full-height Lunar Obsidian sidebar reaching seamlessly to top window edge -->
+    <!-- AirBuddy 2 Seamless Vibrancy Sidebar -->
     <Border Grid.Column="0"
             Background="{DynamicResource SidebarBrush}"
             BorderBrush="{DynamicResource DividerBrush}"
@@ -45,26 +95,27 @@
           <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <Grid Margin="20,22,16,20">
+        <!-- Clean Brand Lockup -->
+        <Grid Margin="18,20,14,18">
           <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="42" />
+            <ColumnDefinition Width="36" />
             <ColumnDefinition Width="*" />
           </Grid.ColumnDefinitions>
-          <Border x:Name="BrandTile" Width="40" Height="40" CornerRadius="11"
+          <Border x:Name="BrandTile" Width="34" Height="34" CornerRadius="10"
                   shell:WindowChrome.IsHitTestVisibleInChrome="True"
                   Background="{Binding PlateBrush, ElementName=BrandArtwork}">
-            <art:HostArtwork x:Name="BrandArtwork" Symbol="Brand" Width="36" Height="36"/>
+            <art:HostArtwork x:Name="BrandArtwork" Symbol="Brand" Width="28" Height="28"/>
           </Border>
           <StackPanel Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center">
-            <TextBlock Text="PiuLink" FontFamily="{StaticResource DisplayFont}" FontSize="17" FontWeight="SemiBold" />
-            <TextBlock Text="{i18n:Loc Common.Host}" Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,1,0,0" />
+            <TextBlock Text="PiuLink" FontFamily="{StaticResource DisplayFont}" FontSize="15.5" FontWeight="SemiBold" />
+            <TextBlock Text="{i18n:Loc Common.Host}" Foreground="{DynamicResource MutedBrush}" FontSize="11.5" />
           </StackPanel>
         </Grid>
 
+        <!-- 5 Clean AirBuddy / macOS Sequoia Navigation Items -->
         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-          <Grid Margin="12,0">
+          <Grid Margin="10,0">
             <StackPanel>
-              <TextBlock Text="{i18n:Loc Nav.Group.Access}" Style="{StaticResource EyebrowStyle}" Margin="10,2,0,6" />
               <RadioButton x:Name="OverviewNavButton" Tag="{x:Static art:HostSymbol.Overview}" Content="{i18n:Loc Nav.Overview}"
                            GroupName="Navigation"
                            IsChecked="True"
@@ -78,14 +129,13 @@
                            GroupName="Navigation"
                            Style="{StaticResource HostNavigation}"
                            Checked="StreamingNav_Checked" />
-
-              <TextBlock Text="{i18n:Loc Nav.Group.Services}" Style="{StaticResource EyebrowStyle}" Margin="10,16,0,6" />
               <RadioButton x:Name="NetworkNavButton" Tag="{x:Static art:HostSymbol.PrivateNetwork}" Content="{i18n:Loc Nav.PrivateNetwork}"
                            GroupName="Navigation"
                            Style="{StaticResource HostNavigation}"
                            Checked="NetworkNav_Checked" />
 
-              <TextBlock Text="{i18n:Loc Nav.Group.System}" Style="{StaticResource EyebrowStyle}" Margin="10,16,0,6" />
+              <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="10,10,10,10" />
+
               <RadioButton x:Name="DiagnosticsNavButton" Tag="{x:Static art:HostSymbol.Diagnostics}" Content="{i18n:Loc Nav.Diagnostics}"
                            GroupName="Navigation"
                            Style="{StaticResource HostNavigation}"
@@ -99,27 +149,17 @@
               <RadioButton x:Name="AdvancedSettingsNavButton" Tag="{x:Static art:HostSymbol.AdvancedSettings}" Content="{i18n:Loc Nav.AdvancedSettings}"
                            GroupName="Navigation" Visibility="Collapsed" Checked="AdvancedSettingsNav_Checked" />
             </StackPanel>
-            <art:NavigationMarker x:Name="NavMarker" Width="3" Height="16" Margin="3,0,0,0" CornerRadius="2"
+
+            <!-- Ultra-subtle invisible NavMarker preserved for programmatic Track() -->
+            <art:NavigationMarker x:Name="NavMarker" Width="0" Height="16" Opacity="0"
                                   HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False"
-                                  Background="{DynamicResource WarmAccentBrush}"/>
+                                  Background="Transparent"/>
           </Grid>
         </ScrollViewer>
 
-        <Border Grid.Row="2" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Padding="14,12,14,16">
-          <StackPanel>
-            <TextBlock Text="{i18n:Loc Language.Label}" Style="{StaticResource EyebrowStyle}" Margin="4,0,0,6" />
-            <ComboBox x:Name="LanguageSelector"
-                      MinHeight="36"
-                      Padding="10,6"
-                      Background="{DynamicResource PanelBrush}"
-                      BorderBrush="{DynamicResource DividerBrush}"
-                      DisplayMemberPath="DisplayName"
-                      SelectedValuePath="Code"
-                      SelectionChanged="LanguageSelector_SelectionChanged"
-                      AutomationProperties.Name="{i18n:Loc Language.Label}" />
-            <Button Content="{i18n:Loc Toolbar.CheckUpdate}" Click="CheckForUpdate_Click" Margin="0,8,0,0" MinHeight="36" />
-            <TextBlock x:Name="VersionText" Text="ATIPiu Labs" Foreground="{DynamicResource SubtleBrush}" FontSize="11" Margin="4,8,0,0" />
-          </StackPanel>
+        <!-- Minimal Sidebar Footer -->
+        <Border Grid.Row="2" Padding="18,12,16,16">
+          <TextBlock Text="ATIPiu Labs" Foreground="{DynamicResource SubtleBrush}" FontSize="11" />
         </Border>
       </Grid>
     </Border>
@@ -127,7 +167,7 @@
     <!-- Main Right Content Area -->
     <Grid Grid.Column="1">
       <Grid.RowDefinitions>
-        <RowDefinition Height="38" />
+        <RowDefinition Height="36" />
         <RowDefinition Height="Auto" />
         <RowDefinition Height="*" />
       </Grid.RowDefinitions>
@@ -151,582 +191,604 @@
         </StackPanel>
       </Grid>
 
-      <!-- Horizon Page Header Band -->
-      <Border Grid.Row="1" Margin="26,2,22,16" CornerRadius="16" ClipToBounds="True"
-              BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1"
-              Background="{Binding PlateBrush, ElementName=PageArtwork}">
-        <Grid>
-          <Border CornerRadius="0,16,16,0" Width="380" HorizontalAlignment="Right" VerticalAlignment="Stretch" IsHitTestVisible="False">
-            <Border.Background>
-              <ImageBrush ImageSource="/PiuLink.Host;component/Assets/ConnectionHorizon.jpg" Stretch="UniformToFill" AlignmentX="Right"/>
-            </Border.Background>
-            <Border.OpacityMask>
-              <RadialGradientBrush Center="0.88,0.22" GradientOrigin="0.88,0.22" RadiusX="0.9" RadiusY="1.05">
-                <GradientStop Offset="0" Color="#99FFFFFF"/>
-                <GradientStop Offset="0.6" Color="#33FFFFFF"/>
-                <GradientStop Offset="1" Color="Transparent"/>
-              </RadialGradientBrush>
-            </Border.OpacityMask>
-          </Border>
-          <Grid x:Name="HeaderBand" Margin="20,10">
-            <Grid.ColumnDefinitions>
-              <ColumnDefinition Width="Auto" />
-              <ColumnDefinition Width="*" />
-              <ColumnDefinition Width="Auto" />
-              <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,2,10,2">
-              <TextBlock x:Name="PageTitle" Text="{i18n:Loc Nav.Overview}" Style="{StaticResource PageTitleStyle}" FontSize="26" LineHeight="32" TextWrapping="Wrap"/>
-              <TextBlock x:Name="PageSubtitle"
-                         Text="{i18n:Loc Page.Overview.Subtitle}"
-                         Style="{StaticResource BodyMutedStyle}"
-                         FontSize="13"
-                         TextWrapping="Wrap" Margin="0,3,12,0" />
-            </StackPanel>
-            <art:HostArtwork x:Name="PageArtwork" Grid.Column="2" Illustrated="True" Width="168" Height="64"
-                             Symbol="Overview" Margin="4,0,12,0" />
-            <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
-              <Border Background="{DynamicResource RaisedPanelBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                      CornerRadius="18" Padding="13,7" Margin="0,0,10,0">
-                <StackPanel Orientation="Horizontal">
-                  <Border x:Name="OverallStatusDot"
-                          Width="8" Height="8"
-                          CornerRadius="4"
-                          Background="{DynamicResource SubtleBrush}"
-                          Margin="0,0,8,0"
-                          VerticalAlignment="Center" />
-                  <TextBlock x:Name="OverallStatus"
-                             Text="{i18n:Loc Status.Checking}"
-                             FontSize="12"
-                             FontWeight="SemiBold"
-                             VerticalAlignment="Center" />
-                </StackPanel>
-              </Border>
-              <Button x:Name="RefreshButton"
-                      Content="↻"
-                      Style="{StaticResource IconButtonStyle}"
-                      FontFamily="{StaticResource SystemFont}"
-                      FontSize="19"
-                      ToolTip="{i18n:Loc Toolbar.RefreshDiagnostics}"
-                      AutomationProperties.Name="{i18n:Loc Toolbar.RefreshDiagnostics}"
-                      Click="Refresh_Click" />
-            </StackPanel>
-          </Grid>
-        </Grid>
-      </Border>
+      <!-- Crisp Minimal Page Header -->
+      <Grid x:Name="HeaderBand" Grid.Row="1" Margin="26,0,24,14">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,14,0">
+          <TextBlock x:Name="PageTitle" Text="{i18n:Loc Nav.Overview}" Style="{StaticResource PageTitleStyle}" FontSize="22" LineHeight="28" />
+          <TextBlock x:Name="PageSubtitle"
+                     Text="{i18n:Loc Page.Overview.Subtitle}"
+                     Style="{StaticResource BodyMutedStyle}"
+                     FontSize="12.5"
+                     TextTrimming="CharacterEllipsis"
+                     Margin="0,2,0,0" />
+          <art:HostArtwork x:Name="PageArtwork" Width="0" Height="0" Visibility="Collapsed" Symbol="Overview" />
+        </StackPanel>
+        <Button x:Name="RefreshButton"
+                Grid.Column="1"
+                Content="↻"
+                Style="{StaticResource IconButtonStyle}"
+                FontFamily="{StaticResource SystemFont}"
+                FontSize="17"
+                VerticalAlignment="Center"
+                ToolTip="{i18n:Loc Toolbar.RefreshDiagnostics}"
+                AutomationProperties.Name="{i18n:Loc Toolbar.RefreshDiagnostics}"
+                Click="Refresh_Click" />
+      </Grid>
 
       <!-- Page Viewport -->
-      <Grid Grid.Row="2" Margin="26,0,22,18" ClipToBounds="True">
+      <Grid Grid.Row="2" Margin="26,0,24,18" ClipToBounds="True">
 
         <!-- ========================================================================= -->
-        <!-- PAGE 1: OVERVIEW (Live Stream Banner + Inline QR Invite + Route Hub)      -->
+        <!-- PAGE 1: CONNECT / OVERVIEW (AirPods Pairing Hero + Inset Grouped Rows)    -->
         <!-- ========================================================================= -->
         <ScrollViewer x:Name="OverviewPage"
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
-          <StackPanel Margin="0,0,0,10">
+          <StackPanel Margin="0,0,0,8">
             <desktop:Announcements/>
 
-            <!-- Real-time Active / Retained Stream Control Banner -->
+            <!-- Floating AirBuddy Emerald Live Stream Banner -->
             <Border x:Name="LiveSessionBanner"
                     Visibility="Collapsed"
                     Background="{DynamicResource SuccessFillBrush}"
-                    BorderBrush="#559ED6B5"
+                    BorderBrush="#5930D158"
                     BorderThickness="1"
                     CornerRadius="16"
-                    Padding="18,14"
-                    Margin="0,0,0,16">
+                    Padding="16,12"
+                    Margin="0,0,0,12">
               <Grid>
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="Auto" />
                   <ColumnDefinition Width="*" />
                   <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <Border x:Name="LiveSessionIconSurface" Width="40" Height="40" CornerRadius="12"
-                        Background="#289ED6B5" VerticalAlignment="Center" Margin="0,0,14,0">
-                  <Border x:Name="LiveSessionDot" Width="12" Height="12" CornerRadius="6"
+                <Border x:Name="LiveSessionIconSurface" Width="34" Height="34" CornerRadius="10"
+                        Background="#2E30D158" VerticalAlignment="Center" Margin="0,0,12,0">
+                  <Border x:Name="LiveSessionDot" Width="10" Height="10" CornerRadius="5"
                           Background="{DynamicResource SuccessBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
                 </Border>
-                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,16,0">
-                  <TextBlock x:Name="LiveSessionTitle" Text="{i18n:Loc Session.LiveTitle}" FontSize="16" FontWeight="SemiBold" />
-                  <TextBlock x:Name="LiveSessionDetail" Style="{StaticResource BodyMutedStyle}" FontSize="13" TextWrapping="Wrap" Margin="0,2,0,0" />
+                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,14,0">
+                  <TextBlock x:Name="LiveSessionTitle" Text="{i18n:Loc Session.LiveTitle}" FontSize="14.5" FontWeight="SemiBold" />
+                  <TextBlock x:Name="LiveSessionDetail" Style="{StaticResource BodyMutedStyle}" FontSize="12" TextTrimming="CharacterEllipsis" Margin="0,1,0,0" />
                 </StackPanel>
                 <WrapPanel Grid.Column="2" VerticalAlignment="Center">
-                  <Button Content="{i18n:Loc Session.ManageDevices}" Click="OpenSunshine_Click" Margin="0,0,8,0" MinHeight="36" Padding="12,6" />
+                  <Button Content="{i18n:Loc Session.ManageDevices}" Style="{StaticResource CompactPillButtonStyle}" Click="OpenSunshine_Click" Margin="0,0,8,0" />
                   <Button x:Name="DisconnectActiveStreamButton"
                           Content="{i18n:Loc Session.DisconnectNow}"
-                          Style="{StaticResource DangerButtonStyle}"
-                          MinHeight="36" Padding="14,6"
+                          Style="{StaticResource DangerCompactPillStyle}"
                           Click="DisconnectActiveStream_Click" />
                 </WrapPanel>
               </Grid>
             </Border>
 
-            <!-- Incoming P2P Knock / Connection Request Card -->
+            <!-- Floating Pairing Request Card -->
             <Border x:Name="IncomingApprovalBanner"
                     Visibility="{Binding Visibility, ElementName=PunchApproval}"
-                    Background="{DynamicResource WarmAccentSoftBrush}"
-                    BorderBrush="{DynamicResource WarmAccentBorderBrush}"
+                    Background="#23252A"
+                    BorderBrush="#4DF2F2F5"
                     BorderThickness="1"
-                    CornerRadius="16"
-                    Padding="18,14"
-                    Margin="0,0,0,16">
+                    CornerRadius="18"
+                    Padding="16,13"
+                    Margin="0,0,0,12">
               <DockPanel>
-                <Border DockPanel.Dock="Left" Width="38" Height="38" CornerRadius="11" Background="{DynamicResource RaisedPanelBrush}" Margin="0,0,14,0" VerticalAlignment="Center">
-                  <art:HostArtwork Symbol="Shield" Width="22" Height="22" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                <Border DockPanel.Dock="Left" Width="36" Height="36" CornerRadius="11" Background="#2A2C32" Margin="0,0,12,0" VerticalAlignment="Center">
+                  <art:HostArtwork Symbol="Shield" Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 </Border>
-                <Button x:Name="DeclinePunchButton" DockPanel.Dock="Right" Content="忽略" Click="DeclinePunch_Click" Margin="8,0,0,0" VerticalAlignment="Center" MinHeight="36" />
-                <Button x:Name="PunchApproval" DockPanel.Dock="Right" Click="ApprovePunch_Click" Style="{StaticResource PrimaryButtonStyle}"
-                        Visibility="Collapsed" VerticalAlignment="Center" MinHeight="36" />
+                <Button x:Name="DeclinePunchButton" DockPanel.Dock="Right" Content="忽略" Style="{StaticResource CompactPillButtonStyle}" Click="DeclinePunch_Click" Margin="8,0,0,0" VerticalAlignment="Center" />
+                <Button x:Name="PunchApproval" DockPanel.Dock="Right" Click="ApprovePunch_Click" Style="{StaticResource PrimaryCompactPillStyle}"
+                        Visibility="Collapsed" VerticalAlignment="Center" />
                 <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
-                  <TextBlock Text="收到新的远程直连请求" FontSize="15" FontWeight="SemiBold" Foreground="{DynamicResource WarmAccentBrush}" />
-                  <TextBlock Text="请仅在确认是本人或熟识设备发起连接时点击允许。" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,2,0,0" />
+                  <TextBlock Text="收到远程配对连接请求" FontSize="14.5" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" />
+                  <TextBlock Text="仅在确认是本人或熟识设备发起时点击允许。" Style="{StaticResource BodyMutedStyle}" FontSize="12" Margin="0,2,0,0" />
                 </StackPanel>
               </DockPanel>
             </Border>
 
-            <!-- Dual-Column Connection Hero -->
-            <art:ResponsiveColumns Margin="0,0,0,16">
+            <!-- ========================================================= -->
+            <!-- Asymmetric Spatial Hero Pairing Pass                      -->
+            <!-- ========================================================= -->
+            <Border CornerRadius="22"
+                    BorderBrush="#26FFFFFF"
+                    BorderThickness="1"
+                    Padding="22,20"
+                    Margin="0,0,0,12"
+                    ClipToBounds="True"
+                    SnapsToDevicePixels="True">
+              <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                  <GradientStop Offset="0" Color="#24272D" />
+                  <GradientStop Offset="0.55" Color="#1E2025" />
+                  <GradientStop Offset="1" Color="#191B1F" />
+                </LinearGradientBrush>
+              </Border.Background>
 
-              <!-- Left Hero Card: QR Code & Client Invitation -->
-              <Border Style="{StaticResource CardStyle}" Padding="20">
-                <StackPanel x:Name="InviteRow">
-                  <Grid>
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="40" />
-                      <ColumnDefinition Width="*" />
-                      <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <Border Width="34" Height="34" HorizontalAlignment="Left" VerticalAlignment="Top" CornerRadius="10"
-                            Background="{Binding PlateBrush, ElementName=InvitationIcon}">
-                      <art:HostArtwork x:Name="InvitationIcon" Symbol="Invitation" Width="21" Height="21"/>
-                    </Border>
-                    <StackPanel Grid.Column="1" Margin="8,0,12,0">
-                      <TextBlock Text="{i18n:Loc Section.Native}" FontSize="17" FontWeight="SemiBold"/>
-                      <TextBlock x:Name="InviteStatus"
-                                 Text="开启后生成专属二维码与直连邀请链接，同网走局域网、跨网自动 P2P 直连。"
-                                 Style="{StaticResource BodyMutedStyle}" FontSize="13" TextWrapping="Wrap" Margin="0,4,0,0"
-                                 AutomationProperties.LiveSetting="Polite"/>
-                    </StackPanel>
-                    <Button Grid.Column="2" x:Name="InviteButton" Content="开启邀请" Click="Invite_Click"
-                            Style="{StaticResource PrimaryButtonStyle}" VerticalAlignment="Top" />
-                  </Grid>
-
-                  <!-- Embedded Live QR Code Panel (Auto-shown when invitation is active) -->
-                  <Border x:Name="OverviewQrCard"
-                          Visibility="Collapsed"
-                          Background="{DynamicResource RaisedPanelBrush}"
-                          BorderBrush="{DynamicResource BorderBrush}"
-                          BorderThickness="1"
-                          CornerRadius="14"
-                          Padding="16"
-                          Margin="0,16,0,0">
-                    <Grid>
-                      <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                      </Grid.ColumnDefinitions>
-                      <Border Background="#FFFFFF" CornerRadius="10" Padding="6" Cursor="Hand"
-                              ToolTip="点击放大显示扫码窗口" MouseLeftButtonUp="OverviewQrCard_Click">
-                        <Image x:Name="OverviewQrImage" Width="132" Height="132" Stretch="Uniform"
-                               RenderOptions.BitmapScalingMode="NearestNeighbor"
-                               AutomationProperties.Name="连接邀请二维码" />
-                      </Border>
-                      <StackPanel Grid.Column="1" Margin="16,0,0,0" VerticalAlignment="Center">
-                        <TextBlock Text="手机扫码立即连接" FontSize="15" FontWeight="SemiBold" />
-                        <TextBlock Text="打开手机 PiuLink，点右上角「＋」扫描此二维码；电脑客户端可直接粘贴邀请链接。"
-                                   Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,4,0,12" />
-                        <WrapPanel>
-                          <Button Content="放大二维码" Click="ShowInviteQr" MinHeight="34" Padding="11,5" Margin="0,0,8,6" />
-                          <Button x:Name="StopInviteButton" Content="关闭邀请" Click="StopInvite_Click"
-                                  Style="{StaticResource DangerButtonStyle}" Visibility="Collapsed" MinHeight="34" Padding="11,5" Margin="0,0,8,6" />
-                        </WrapPanel>
-                      </StackPanel>
-                    </Grid>
-                  </Border>
-
-                  <WrapPanel Margin="0,14,0,0">
-                    <Button x:Name="InviteSettingsButton" Click="InviteSettings_Click" Content="打洞服务与邀请历史"
-                            ToolTip="打洞服务与邀请历史" MinHeight="34" Padding="12,5" Margin="0,0,8,0"/>
-                  </WrapPanel>
-                  <TextBox x:Name="InviteLinkFallback" AutomationProperties.Name="直连邀请链接" Visibility="Collapsed"
-                           IsReadOnly="True" IsUndoEnabled="False" TextWrapping="Wrap" Margin="0,10,0,0"/>
-                </StackPanel>
-              </Border>
-
-              <!-- Right Hero Card: Direct IP, Browser Demo & Readiness -->
-              <Border Style="{StaticResource CardStyle}" Padding="20">
-                <StackPanel>
-                  <!-- Host Readiness Pill Row -->
-                  <DockPanel Margin="0,0,0,14">
-                    <Border x:Name="HeroStatusGlyphSurface" DockPanel.Dock="Left" Width="36" Height="36" CornerRadius="11"
-                            VerticalAlignment="Center" Margin="0,0,12,0" Background="{DynamicResource ControlBrush}">
-                      <TextBlock x:Name="HeroStatusGlyph" Text="…" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                    </Border>
-                    <StackPanel VerticalAlignment="Center">
-                      <TextBlock x:Name="HeroStatusTitle" Text="Checking this PC" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap"/>
-                      <TextBlock x:Name="HeroStatusDescription" Text="PiuLink is checking networking and streaming services."
-                                 Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,2,0,0"/>
-                    </StackPanel>
-                  </DockPanel>
-
-                  <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,0,0,14"/>
-
-                  <!-- LAN & Tailnet Addresses -->
-                  <Grid Margin="0,0,0,14">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="38"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <Border Width="30" Height="30" HorizontalAlignment="Left" VerticalAlignment="Top" CornerRadius="9"
-                            Background="{Binding PlateBrush, ElementName=AddressIcon}">
-                      <art:HostArtwork x:Name="AddressIcon" Symbol="Address" Width="19" Height="19"/>
-                    </Border>
-                    <StackPanel Grid.Column="1" Margin="6,0,12,0">
-                      <TextBlock Text="{i18n:Loc Section.Address}" FontSize="14.5" FontWeight="SemiBold"/>
-                      <TextBlock x:Name="ConnectionText" Text="Waiting for diagnostics…"
-                                 FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
-                                 Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,3,0,0"/>
-                    </StackPanel>
-                    <Button Grid.Column="2" x:Name="CopyButton" Content="Copy connection info" VerticalAlignment="Center"
-                            MinHeight="34" Padding="12,5" Click="Copy_Click" IsEnabled="False"/>
-                  </Grid>
-
-                  <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,0,0,14"/>
-
-                  <!-- Web Browser Presentation -->
-                  <Grid x:Name="BrowserRow">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="38"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <Border Width="30" Height="30" HorizontalAlignment="Left" VerticalAlignment="Top" CornerRadius="9"
-                            Background="{Binding PlateBrush, ElementName=BrowserIcon}">
-                      <art:HostArtwork x:Name="BrowserIcon" Symbol="Browser" Width="19" Height="19"/>
-                    </Border>
-                    <StackPanel Grid.Column="1" Margin="6,0,12,0">
-                      <TextBlock Text="{i18n:Loc Section.Browser}" FontSize="14.5" FontWeight="SemiBold"/>
-                      <TextBlock Text="{i18n:Loc Section.BrowserHint}" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,3,0,0"/>
-                    </StackPanel>
-                    <Button Grid.Column="2" x:Name="BrowserAccessButton" Content="网页访问…" Click="OpenWebAccess"
-                            MinHeight="34" Padding="12,5" VerticalAlignment="Center"/>
-                  </Grid>
-                </StackPanel>
-              </Border>
-            </art:ResponsiveColumns>
-
-            <!-- Compact Service & Hardware Summary Strip (No redundant nested expanders) -->
-            <art:ResponsiveColumns>
-              <Border Style="{StaticResource CardStyle}" Padding="16,14">
-                <Grid>
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <StackPanel Margin="0,0,12,0">
-                    <StackPanel Orientation="Horizontal">
-                      <Border x:Name="SunshineDot" Width="8" Height="8" CornerRadius="4" Background="{DynamicResource SubtleBrush}" Margin="0,0,8,0" VerticalAlignment="Center" />
-                      <TextBlock Text="{i18n:Loc Engine.Control}" Style="{StaticResource EyebrowStyle}" VerticalAlignment="Center" />
-                    </StackPanel>
-                    <TextBlock x:Name="SunshineStatus" Text="Checking…" FontSize="15" FontWeight="SemiBold" Margin="0,6,0,0" />
-                    <TextBlock x:Name="SunshineDetail" Text="Checking the local streaming service." Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,3,0,0" />
-                  </StackPanel>
-                  <Button Grid.Column="1" x:Name="SunshineActionButton" Content="Manage in PiuLink" VerticalAlignment="Center" MinHeight="34" Padding="12,5" Click="OpenSunshine_Click" />
-                </Grid>
-              </Border>
-
-              <Border Style="{StaticResource CardStyle}" Padding="16,14">
-                <Grid>
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <StackPanel Margin="0,0,12,0">
-                    <StackPanel Orientation="Horizontal">
-                      <Border x:Name="TailscaleDot" Width="8" Height="8" CornerRadius="4" Background="{DynamicResource SubtleBrush}" Margin="0,0,8,0" VerticalAlignment="Center" />
-                      <TextBlock Text="TAILSCALE" Style="{StaticResource EyebrowStyle}" VerticalAlignment="Center" />
-                    </StackPanel>
-                    <TextBlock x:Name="TailscaleStatus" Text="Checking…" FontSize="15" FontWeight="SemiBold" Margin="0,6,0,0" />
-                    <TextBlock x:Name="TailscaleDetail" Text="Checking the private network service." Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,3,0,0" />
-                  </StackPanel>
-                  <Button Grid.Column="1" x:Name="TailscaleActionButton" Content="Open Tailscale" VerticalAlignment="Center" MinHeight="34" Padding="12,5" Click="OpenTailscale_Click" />
-                </Grid>
-              </Border>
-            </art:ResponsiveColumns>
-
-            <Border Style="{StaticResource CardStyle}" Padding="16,12" Margin="0,14,0,0">
               <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="Auto" />
-                  <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <Border Width="34" Height="34" CornerRadius="10" Background="{DynamicResource RaisedPanelBrush}" VerticalAlignment="Center" Margin="0,0,12,0">
-                  <art:HostArtwork Symbol="Device" Width="20" Height="20" VerticalAlignment="Center" HorizontalAlignment="Center"/>
-                </Border>
-                <WrapPanel Grid.Column="1" VerticalAlignment="Center">
-                  <TextBlock x:Name="DeviceText" Text="Detecting device…" FontWeight="SemiBold" Margin="0,0,12,0" />
-                  <TextBlock x:Name="SystemText" Text="Detecting Windows and CPU…" Foreground="{DynamicResource MutedBrush}" FontSize="13" Margin="0,0,16,0" />
-                  <TextBlock x:Name="GpuText" Text="Detecting GPU…" Foreground="{DynamicResource WarmAccentBrush}" FontSize="13" TextWrapping="Wrap" />
-                </WrapPanel>
-                <Button Grid.Column="2" Content="{i18n:Loc Nav.Diagnostics}" VerticalAlignment="Center" MinHeight="32" Padding="12,4" Click="OpenDiagnostics_Click" />
+                <!-- Subtle Ambient Emerald Aura -->
+                <Ellipse x:Name="HeroOnlineAura"
+                         Width="240"
+                         Height="160"
+                         HorizontalAlignment="Left"
+                         VerticalAlignment="Top"
+                         Margin="-70,-65,0,0"
+                         IsHitTestVisible="False"
+                         Opacity="0.16">
+                  <Ellipse.Fill>
+                    <RadialGradientBrush>
+                      <GradientStop Offset="0" Color="#30D158" />
+                      <GradientStop Offset="1" Color="#0030D158" />
+                    </RadialGradientBrush>
+                  </Ellipse.Fill>
+                </Ellipse>
+
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+
+                  <StackPanel x:Name="InviteRow" Grid.Column="0" VerticalAlignment="Center">
+                    <!-- Live Aura Status Pill + Authorized Devices Counter Chip -->
+                    <WrapPanel VerticalAlignment="Center" Margin="0,0,0,10">
+                      <Border Background="#141619" BorderBrush="#28FFFFFF" BorderThickness="1"
+                              CornerRadius="12" Padding="10,4" Margin="0,0,8,4" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal">
+                          <Border x:Name="OverallStatusDot"
+                                  Width="7.5" Height="7.5"
+                                  CornerRadius="4"
+                                  Background="{DynamicResource SubtleBrush}"
+                                  Margin="0,0,6,0"
+                                  VerticalAlignment="Center" />
+                          <TextBlock x:Name="OverallStatus"
+                                     Text="{i18n:Loc Status.Checking}"
+                                     FontSize="12"
+                                     FontWeight="SemiBold"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Border>
+
+                      <Border x:Name="HeroAuthorizedDevicesPill"
+                              Background="#2A2C32"
+                              BorderBrush="#22FFFFFF"
+                              BorderThickness="1"
+                              CornerRadius="12"
+                              Padding="10,4"
+                              Margin="0,0,0,4"
+                              VerticalAlignment="Center"
+                              Cursor="Hand"
+                              ToolTip="点击查看与管理已授权设备"
+                              MouseLeftButtonUp="HeroAuthorizedDevicesPill_Click">
+                        <StackPanel Orientation="Horizontal">
+                          <TextBlock Text="&#xE770;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11"
+                                     Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" Margin="0,0,5,0" />
+                          <TextBlock x:Name="HeroAuthorizedDevicesText"
+                                     Text="已授权 0 台设备"
+                                     FontSize="11.5"
+                                     FontWeight="SemiBold"
+                                     Foreground="{DynamicResource MutedBrush}"
+                                     VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Border>
+                    </WrapPanel>
+
+                    <!-- Host Identity Display Lockup -->
+                    <WrapPanel VerticalAlignment="Center">
+                      <Border x:Name="HeroStatusGlyphSurface" Width="30" Height="30" CornerRadius="9"
+                              VerticalAlignment="Center" Margin="0,0,10,0" Background="{DynamicResource ControlBrush}">
+                        <TextBlock x:Name="HeroStatusGlyph" Text="…" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                      </Border>
+                      <TextBlock Text="{Binding Text, ElementName=DeviceText, FallbackValue=PiuLink Host}"
+                                 FontFamily="{StaticResource DisplayFont}"
+                                 FontSize="22"
+                                 FontWeight="SemiBold"
+                                 VerticalAlignment="Center" />
+                    </WrapPanel>
+
+                    <TextBlock x:Name="HeroStatusTitle" Text="Checking this PC" Visibility="Collapsed" />
+                    <TextBlock x:Name="HeroStatusDescription" Text="PiuLink is checking networking and streaming services." Visibility="Collapsed" />
+                    <art:HostArtwork x:Name="InvitationIcon" Symbol="Invitation" Width="0" Height="0" Visibility="Collapsed"/>
+
+                    <!-- Concise Route Status -->
+                    <TextBlock x:Name="InviteStatus"
+                               Text="此电脑可随时被手机或另一台电脑远程连接 · 一键复制邀请或手机扫码配对。"
+                               Style="{StaticResource BodyMutedStyle}"
+                               FontSize="12.5"
+                               TextWrapping="Wrap"
+                               Margin="0,8,14,16"
+                               AutomationProperties.LiveSetting="Polite"/>
+
+                    <!-- 1-Click Tactile Capsule Dock -->
+                    <WrapPanel>
+                      <Button x:Name="InviteButton" Click="Invite_Click"
+                              Style="{StaticResource PrimaryButtonStyle}" MinHeight="36" Padding="18,7" Margin="0,0,8,4">
+                        <StackPanel Orientation="Horizontal">
+                          <TextBlock Text="&#xE71B;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,6,0" />
+                          <TextBlock x:Name="InviteButtonLabel" Text="复制连接邀请" VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Button>
+                      <Button x:Name="QrInviteButton" Click="ShowInviteQr"
+                              MinHeight="36" Padding="16,7" Margin="0,0,8,4">
+                        <StackPanel Orientation="Horizontal">
+                          <TextBlock Text="&#xED14;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12.5" VerticalAlignment="Center" Margin="0,0,6,0" />
+                          <TextBlock Text="扫码配对" VerticalAlignment="Center" />
+                        </StackPanel>
+                      </Button>
+                      <Button x:Name="StopInviteButton" Content="关闭邀请" Click="StopInvite_Click"
+                              Style="{StaticResource DangerButtonStyle}" Visibility="Collapsed"
+                              MinHeight="36" Padding="15,7" Margin="0,0,8,4" />
+                    </WrapPanel>
+
+                    <TextBox x:Name="InviteLinkFallback" AutomationProperties.Name="直连邀请链接" Visibility="Collapsed"
+                             IsReadOnly="True" IsUndoEnabled="False" TextWrapping="Wrap" Margin="0,10,12,0"/>
+                  </StackPanel>
+
+                  <!-- Right Asymmetric QR Pairing Pass (Live QR or Interactive Frosted Pass) -->
+                  <Grid Grid.Column="1" Margin="14,0,0,0" VerticalAlignment="Center">
+                    <Border x:Name="OverviewQrPlaceholder"
+                            Width="144"
+                            Background="#25272D"
+                            BorderBrush="#24FFFFFF"
+                            BorderThickness="1"
+                            CornerRadius="18"
+                            Padding="14,16"
+                            Cursor="Hand"
+                            ToolTip="点击立即生成并展示配对二维码"
+                            MouseLeftButtonUp="OverviewQrCard_Click">
+                      <StackPanel HorizontalAlignment="Center">
+                        <Border Width="48" Height="48" CornerRadius="14" Background="#1C1E22" BorderBrush="#26FFFFFF" BorderThickness="1" HorizontalAlignment="Center">
+                          <TextBlock Text="&#xED14;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="22" Foreground="{DynamicResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <TextBlock Text="二维码配对卡" FontSize="12.5" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,10,0,2" />
+                        <TextBlock Text="点击展开手机扫码" FontSize="11" Foreground="{DynamicResource SubtleBrush}" TextAlignment="Center" TextWrapping="Wrap" />
+                      </StackPanel>
+                    </Border>
+
+                    <Border x:Name="OverviewQrCard"
+                            Visibility="Collapsed"
+                            Background="#2A2C32"
+                            BorderBrush="#33FFFFFF"
+                            BorderThickness="1"
+                            CornerRadius="18"
+                            Padding="10"
+                            Cursor="Hand"
+                            ToolTip="点击放大扫码窗口"
+                            MouseLeftButtonUp="OverviewQrCard_Click">
+                      <StackPanel>
+                        <Border Background="#FFFFFF" CornerRadius="12" Padding="6">
+                          <Image x:Name="OverviewQrImage" Width="114" Height="114" Stretch="Uniform"
+                                 RenderOptions.BitmapScalingMode="NearestNeighbor"
+                                 AutomationProperties.Name="连接邀请二维码" />
+                        </Border>
+                        <TextBlock Text="手机 PiuLink 扫码" FontSize="11" Foreground="{DynamicResource MutedBrush}"
+                                   HorizontalAlignment="Center" Margin="0,6,0,0" />
+                      </StackPanel>
+                    </Border>
+                  </Grid>
+                </Grid>
               </Grid>
             </Border>
+
+            <!-- ========================================================= -->
+            <!-- 2-Column Interactive Control-Center Bento Quick Toggles   -->
+            <!-- ========================================================= -->
+            <TextBlock Text="快捷控制中心" Style="{StaticResource GroupHeaderTextStyle}" Margin="4,0,0,7" />
+            <art:ResponsiveColumns Margin="0,0,0,12">
+              <CheckBox x:Name="HomeAutoStartBentoTile"
+                        Style="{StaticResource BentoToggleTileStyle}"
+                        Tag="&#xE7E8;"
+                        Content="开机自动就绪"
+                        AutomationProperties.HelpText="登录 Windows 时后台自动守护远控"
+                        Click="HomeAutoStartBentoTile_Click" />
+              <CheckBox x:Name="HomeSilentStartBentoTile"
+                        Style="{StaticResource BentoToggleTileStyle}"
+                        Tag="&#xE708;"
+                        Content="静默驻留托盘"
+                        AutomationProperties.HelpText="启动时不弹出主窗口打扰桌面"
+                        Click="HomeSilentStartBentoTile_Click" />
+              <CheckBox x:Name="HomeWindowRecoveryBentoTile"
+                        Style="{StaticResource BentoToggleTileStyle}"
+                        Tag="&#xE7F4;"
+                        Content="离线窗口自动归位"
+                        AutomationProperties.HelpText="虚拟屏或副屏断开时找回遗留窗口"
+                        Click="HomeWindowRecoveryBentoTile_Click" />
+              <CheckBox x:Name="HomeSessionGuardianBentoTile"
+                        Style="{StaticResource BentoToggleTileStyle}"
+                        Tag="&#xE8D7;"
+                        Content="残留会话自动守护"
+                        AutomationProperties.HelpText="异常断连后自动释放串流占用"
+                        Click="HomeSessionGuardianBentoTile_Click" />
+            </art:ResponsiveColumns>
+
+            <!-- ========================================================= -->
+            <!-- 2-Column Spatial Telemetry & Access Bento Grid            -->
+            <!-- ========================================================= -->
+            <TextBlock Text="直连通道与服务状态" Style="{StaticResource GroupHeaderTextStyle}" Margin="4,0,0,7" />
+            <art:ResponsiveColumns>
+              <!-- Bento Card 1: 本机连接地址 -->
+              <Border Style="{StaticResource InsetGroupCardStyle}" Padding="16,14">
+                <StackPanel>
+                  <DockPanel>
+                    <Button DockPanel.Dock="Right" x:Name="CopyButton" Content="Copy connection info"
+                            Style="{StaticResource CompactPillButtonStyle}" VerticalAlignment="Center"
+                            Click="Copy_Click" IsEnabled="False"/>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                      <art:HostArtwork x:Name="AddressIcon" Symbol="Address" Width="18" Height="18" VerticalAlignment="Center" Margin="0,0,8,0" Opacity="0.9"/>
+                      <TextBlock Text="本机连接地址" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    </StackPanel>
+                  </DockPanel>
+                  <Border Background="#16181C" BorderBrush="#18FFFFFF" BorderThickness="1" CornerRadius="10" Padding="10,7" Margin="0,10,0,0">
+                    <TextBlock x:Name="ConnectionText" Text="Waiting for diagnostics…"
+                               FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
+                               Foreground="{DynamicResource MutedBrush}" FontSize="11.5" TextWrapping="Wrap"/>
+                  </Border>
+                </StackPanel>
+              </Border>
+
+              <!-- Bento Card 2: 浏览器免安装演示 -->
+              <Border x:Name="BrowserRow" Style="{StaticResource InsetGroupCardStyle}" Padding="16,14">
+                <StackPanel>
+                  <StackPanel Orientation="Horizontal">
+                    <art:HostArtwork x:Name="BrowserIcon" Symbol="Browser" Width="18" Height="18" VerticalAlignment="Center" Margin="0,0,8,0" Opacity="0.9"/>
+                    <TextBlock Text="浏览器免安装投屏" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                  </StackPanel>
+                  <TextBlock Text="生成一次性加密网页链接，免装客户端观看或演示。" Foreground="{DynamicResource SubtleBrush}" FontSize="11.5" TextWrapping="Wrap" Margin="0,5,0,10" />
+                  <WrapPanel>
+                    <Button x:Name="BrowserAccessButton" Content="网页访问…" Style="{StaticResource PrimaryCompactPillStyle}" Click="OpenWebAccess" Margin="0,0,8,0"/>
+                    <Button x:Name="InviteSettingsButton" Content="打洞与历史" ToolTip="打洞服务与邀请历史" Style="{StaticResource CompactPillButtonStyle}" Click="InviteSettings_Click"/>
+                  </WrapPanel>
+                </StackPanel>
+              </Border>
+
+              <!-- Bento Card 3: 串流引擎与准入 -->
+              <Border Style="{StaticResource InsetGroupCardStyle}" Padding="16,14">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                    <StackPanel Orientation="Horizontal">
+                      <Border x:Name="SunshineDot" Width="8" Height="8" CornerRadius="4" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                      <TextBlock Text="串流引擎与准入" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock x:Name="SunshineStatus" Text="Checking…" FontSize="12" FontWeight="Medium" Foreground="{DynamicResource MutedBrush}" Margin="16,4,0,0" TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="SunshineDetail" Visibility="Collapsed" />
+                  </StackPanel>
+                  <Button Grid.Column="1" x:Name="SunshineActionButton" Content="Manage in PiuLink"
+                          Style="{StaticResource CompactPillButtonStyle}" VerticalAlignment="Center" Click="OpenSunshine_Click" />
+                </Grid>
+              </Border>
+
+              <!-- Bento Card 4: 私有组网 (Tailscale) -->
+              <Border Style="{StaticResource InsetGroupCardStyle}" Padding="16,14">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                    <StackPanel Orientation="Horizontal">
+                      <Border x:Name="TailscaleDot" Width="8" Height="8" CornerRadius="4" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                      <TextBlock Text="私有组网 (Tailscale)" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock x:Name="TailscaleStatus" Text="Checking…" FontSize="12" FontWeight="Medium" Foreground="{DynamicResource MutedBrush}" Margin="16,4,0,0" TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="TailscaleDetail" Visibility="Collapsed" />
+                  </StackPanel>
+                  <Button Grid.Column="1" x:Name="TailscaleActionButton" Content="Open Tailscale"
+                          Style="{StaticResource CompactPillButtonStyle}" VerticalAlignment="Center" Click="OpenTailscale_Click" />
+                </Grid>
+              </Border>
+            </art:ResponsiveColumns>
           </StackPanel>
         </ScrollViewer>
 
         <!-- ========================================================================= -->
-        <!-- PAGE 2: DISPLAYS & SUPER SCREEN (Visual Topology + Integrated VDD)        -->
+        <!-- PAGE 2: DISPLAYS (Spatial Monitor Stage + 2-Column Bento Controls)        -->
         <!-- ========================================================================= -->
         <ScrollViewer x:Name="DisplaysPage"
                       Visibility="Collapsed"
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
-          <StackPanel Margin="0,0,0,10">
-            <Border Background="{DynamicResource RaisedPanelBrush}"
-                    BorderBrush="{DynamicResource BorderBrush}"
+          <StackPanel Margin="0,0,0,8">
+
+            <!-- Monitor Stage -->
+            <Border x:Name="DisplayTopologyBoard"
+                    Background="#151619"
+                    BorderBrush="#24FFFFFF"
                     BorderThickness="1"
-                    CornerRadius="14"
-                    Padding="18"
-                    Margin="0,0,0,16">
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="48" />
-                  <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="Auto" />
-                  <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <Border Width="42" Height="42" CornerRadius="13" Background="{Binding PlateBrush, ElementName=DisplaysStatusIcon}">
-                  <art:HostArtwork x:Name="DisplaysStatusIcon" Symbol="Displays" Width="25" Height="25"/>
-                </Border>
-                <StackPanel Grid.Column="1" Margin="12,0,18,0" VerticalAlignment="Center">
-                  <TextBlock Text="{i18n:Loc Displays.TopologyTitle}" FontSize="16" FontWeight="SemiBold" />
-                  <TextBlock x:Name="DisplayInventoryStatusDetail"
-                             Text="Connect to Sunshine to detect this PC's displays."
-                             Foreground="{DynamicResource MutedBrush}"
-                             FontSize="12.5"
-                             TextWrapping="Wrap"
-                             Margin="0,3,0,0" />
-                </StackPanel>
-                <Border Grid.Column="2" Background="{DynamicResource ControlBrush}" CornerRadius="15" Padding="12,7" Margin="0,0,10,0" VerticalAlignment="Center">
-                  <StackPanel Orientation="Horizontal">
-                    <Border x:Name="DisplayInventoryStatusDot" Width="8" Height="8" CornerRadius="4" Background="{DynamicResource SubtleBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
-                    <TextBlock x:Name="DisplayInventoryStatusText" Text="Not loaded" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
-                  </StackPanel>
-                </Border>
-                <Button Grid.Column="3" x:Name="RefreshDisplaysButton" Content="{i18n:Loc Common.Refresh}" VerticalAlignment="Center" Click="RefreshDisplays_Click" />
-              </Grid>
-            </Border>
-
-            <!-- Visual Multi-Monitor Topology Map + Inventory -->
-            <Border Style="{StaticResource CardStyle}" Margin="0,0,0,16">
+                    CornerRadius="18"
+                    Padding="18,14"
+                    Margin="0,0,0,12">
               <StackPanel>
-                <Border x:Name="DisplayTopologyBoard"
-                        Background="{DynamicResource RaisedPanelBrush}"
-                        BorderBrush="{DynamicResource DividerBrush}"
-                        BorderThickness="1"
-                        CornerRadius="14"
-                        Padding="18,16"
-                        Margin="0,0,0,18">
-                  <WrapPanel x:Name="DisplayTopologyHost" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                </Border>
-
-                <art:ResponsiveColumns>
-                  <StackPanel>
-                    <TextBlock Text="Displays on this PC" Style="{StaticResource SectionTitleStyle}" FontSize="17" />
-                    <ItemsControl x:Name="InventoryDisplayList" Margin="0,8,0,0">
-                      <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                          <Border Background="{DynamicResource RaisedPanelBrush}" CornerRadius="10" Padding="12,9" Margin="0,4">
-                            <Grid>
-                              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                              <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
-                                <TextBlock Text="{Binding Name}" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="{DynamicResource TextBrush}"/>
-                                <TextBlock Text="{Binding Role}" FontSize="12" Foreground="{DynamicResource MutedBrush}" Margin="0,2,0,0"/>
-                              </StackPanel>
-                              <TextBlock Grid.Column="1" Text="{Binding Mode}" FontFamily="Cascadia Mono, Consolas" FontSize="12.5" VerticalAlignment="Center" Foreground="{DynamicResource WarmAccentBrush}"/>
-                            </Grid>
-                          </Border>
-                        </DataTemplate>
-                      </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-
-                    <!-- Preserved hidden legacy binding checkboxes -->
-                    <Border Visibility="Collapsed">
-                      <StackPanel>
-                        <CheckBox x:Name="ExclusiveDisplayCheckBox" Checked="ExclusiveDisplay_Changed" Unchecked="ExclusiveDisplay_Changed" />
-                        <CheckBox x:Name="SmartDisplayCheckBox" Checked="SmartDisplayPreference_Changed" Unchecked="SmartDisplayPreference_Changed" />
-                        <CheckBox x:Name="MoveWindowsToVirtualDisplayCheckBox" Checked="MoveWindowsPreference_Changed" Unchecked="MoveWindowsPreference_Changed" />
-                        <ComboBox x:Name="StreamingDisplayComboBox" />
-                        <Button x:Name="ApplyDisplaySettingsButton" Click="ApplyDisplaySettings_Click" />
-                      </StackPanel>
-                    </Border>
-                  </StackPanel>
-
-                  <StackPanel>
-                    <TextBlock Text="Current client-selected route" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" />
-                    <Border Background="{DynamicResource RaisedPanelBrush}" CornerRadius="12" Padding="14,12" Margin="0,8,0,0">
-                      <StackPanel>
-                        <TextBlock x:Name="SelectedDisplayDetailText" Text="No display selected." FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" />
-                        <TextBlock x:Name="DisplayApplyStatusText" Text="Display choices are sent by the connecting client."
-                                   Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,4,0,0" />
-                      </StackPanel>
-                    </Border>
-                    <TextBlock x:Name="GatherWindowsStatus" TextWrapping="Wrap" Margin="0,10,0,0" Foreground="{DynamicResource WarningBrush}" />
-                    <Button x:Name="RetryGatherWindowsButton" Content="重试移动未集中的窗口" Visibility="Collapsed" Click="RetryGatherWindows_Click" Margin="0,8,0,0" HorizontalAlignment="Left" />
-
-                    <CheckBox x:Name="RecoverWindowsWhenDisplayDisappearsCheckBox"
-                              Content="虚拟屏关闭或显示器拔出时自动找回窗口"
-                              FontWeight="SemiBold"
-                              Margin="0,14,0,0"
-                              Checked="RecoverWindowsPreference_Changed"
-                              Unchecked="RecoverWindowsPreference_Changed" />
-                    <WrapPanel Margin="0,12,0,0">
-                      <Button Content="修复桌面布局" Click="RepairDesktop_Click" Margin="0,0,8,6" />
-                      <Button Content="Recover windows" Click="RecoverWindows_Click" Margin="0,0,8,6" />
-                    </WrapPanel>
-                  </StackPanel>
-                </art:ResponsiveColumns>
+                <DockPanel Margin="2,0,2,8">
+                  <Border DockPanel.Dock="Right" Background="#23252A" BorderBrush="#20FFFFFF" BorderThickness="1" CornerRadius="11" Padding="10,3">
+                    <StackPanel Orientation="Horizontal">
+                      <Border x:Name="DisplayInventoryStatusDot" Width="7" Height="7" CornerRadius="3.5" Background="{DynamicResource SubtleBrush}" Margin="0,0,6,0" VerticalAlignment="Center" />
+                      <TextBlock x:Name="DisplayInventoryStatusText" Text="Not loaded" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Border>
+                  <TextBlock Text="{i18n:Loc Displays.TopologyTitle}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+                </DockPanel>
+                <WrapPanel x:Name="DisplayTopologyHost" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,4,0,2" />
               </StackPanel>
             </Border>
 
-            <!-- Integrated Super Screen (Virtual Display) Lifecycle Card -->
-            <Border x:Name="SuperScreenSectionCard" Style="{StaticResource CardStyle}" Margin="0,0,0,14">
-              <StackPanel>
-                <Grid>
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="48" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                  </Grid.ColumnDefinitions>
-                  <Border Width="42" Height="42" CornerRadius="13" Background="{Binding PlateBrush, ElementName=VirtualDisplayStatusIcon}" VerticalAlignment="Top">
-                    <art:HostArtwork x:Name="VirtualDisplayStatusIcon" Symbol="VirtualDisplay" Width="25" Height="25"/>
-                  </Border>
-                  <StackPanel Grid.Column="1" Margin="12,0,18,0">
-                    <StackPanel Orientation="Horizontal">
-                      <TextBlock Text="{i18n:Loc Displays.SuperScreenCard}" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center" />
-                      <Border Background="{DynamicResource ControlBrush}" CornerRadius="12" Padding="10,4" Margin="10,0,0,0" VerticalAlignment="Center">
+            <!-- 2-Column Spatial Display Bento Grid -->
+            <Grid x:Name="SuperScreenSectionCard" Margin="0,0,0,12">
+              <art:ResponsiveColumns>
+                <!-- Bento 1: 超级隐私屏幕 (VDD) -->
+                <Border Style="{StaticResource InsetGroupCardStyle}" Padding="16,14">
+                  <StackPanel>
+                    <WrapPanel VerticalAlignment="Center">
+                      <TextBlock Text="超级隐私屏幕 (VDD)" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0" />
+                      <Border Background="#23252A" BorderBrush="#20FFFFFF" BorderThickness="1" CornerRadius="10" Padding="8,2" VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal">
-                          <Border x:Name="VirtualDisplayManagerStatusDot" Width="7" Height="7" CornerRadius="4" Background="{DynamicResource SubtleBrush}" Margin="0,0,6,0" VerticalAlignment="Center" />
-                          <TextBlock x:Name="VirtualDisplayManagerStateLabel" Text="Checking" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                          <Border x:Name="VirtualDisplayManagerStatusDot" Width="6" Height="6" CornerRadius="3" Background="{DynamicResource SubtleBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
+                          <TextBlock x:Name="VirtualDisplayManagerStateLabel" Text="Checking" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
                         </StackPanel>
                       </Border>
-                    </StackPanel>
-                    <TextBlock x:Name="VirtualDisplayManagerStatusText" Text="Checking virtual display…" FontSize="13.5" FontWeight="Medium" Margin="0,6,0,0" />
-                    <TextBlock x:Name="VirtualDisplayManagerStatusDetail" Text="PiuLink is checking the supported driver on this PC."
-                               Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,2,0,0" />
-                    <TextBlock x:Name="VirtualDisplayActionStatusText" Text="No system change has been requested."
-                               Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,6,0,0" />
-                    <TextBlock x:Name="VddStatusText" Visibility="Collapsed" />
-                    <TextBlock x:Name="VddStatusDetail" Visibility="Collapsed" />
+                    </WrapPanel>
+                    <TextBlock x:Name="VirtualDisplayManagerStatusText" Text="Checking virtual display…" Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,6,0,12" />
+                    <WrapPanel>
+                      <Button x:Name="CreateVirtualDisplayButton" Content="创建虚拟屏" Style="{StaticResource PrimaryCompactPillStyle}"
+                              IsEnabled="False" Click="CreateVirtualDisplay_Click" Margin="0,0,8,0" />
+                      <Button x:Name="DisableVirtualDisplayButton" Content="关闭" Style="{StaticResource CompactPillButtonStyle}"
+                              IsEnabled="False" Click="DisableVirtualDisplay_Click" />
+                    </WrapPanel>
                   </StackPanel>
-                  <StackPanel Grid.Column="2" VerticalAlignment="Center">
-                    <Button x:Name="CreateVirtualDisplayButton" Content="Create virtual display" Style="{StaticResource PrimaryButtonStyle}"
-                            IsEnabled="False" Click="CreateVirtualDisplay_Click" />
-                    <Button x:Name="DisableVirtualDisplayButton" Content="Close virtual display" Margin="0,8,0,0"
-                            IsEnabled="False" Click="DisableVirtualDisplay_Click" />
-                  </StackPanel>
-                </Grid>
-              </StackPanel>
-            </Border>
+                </Border>
 
-            <Expander Header="{i18n:Loc Section.Driver}" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Driver}">
+                <!-- Bento 2: Interactive Control-Center Tile for Window Recovery -->
+                <CheckBox x:Name="RecoverWindowsWhenDisplayDisappearsCheckBox"
+                          Style="{StaticResource BentoToggleTileStyle}"
+                          Tag="&#xE7F4;"
+                          Content="显示器离线自动归位窗口"
+                          AutomationProperties.HelpText="虚拟屏关闭或拔出显示器后自动找回遗留窗口"
+                          Checked="RecoverWindowsPreference_Changed"
+                          Unchecked="RecoverWindowsPreference_Changed" />
+
+                <!-- Bento 3: 当前采集目标 -->
+                <Border Style="{StaticResource InsetGroupCardStyle}" Padding="16,14">
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                      <TextBlock Text="当前采集目标" FontSize="13.5" FontWeight="SemiBold" />
+                      <TextBlock x:Name="SelectedDisplayDetailText" Text="No display selected." Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0" />
+                    </StackPanel>
+                    <Button Grid.Column="1" x:Name="RefreshDisplaysButton" Content="{i18n:Loc Common.Refresh}"
+                            Style="{StaticResource CompactPillButtonStyle}" VerticalAlignment="Center" Click="RefreshDisplays_Click" />
+                  </Grid>
+                </Border>
+
+                <!-- Bento 4: 桌面与窗口修复工具箱 -->
+                <Border Style="{StaticResource InsetGroupCardStyle}" Padding="16,14">
+                  <StackPanel>
+                    <TextBlock Text="桌面与窗口修复工具箱" FontSize="13.5" FontWeight="SemiBold" />
+                    <TextBlock x:Name="GatherWindowsStatus" FontSize="12" TextWrapping="Wrap" Foreground="{DynamicResource WarningBrush}" Margin="0,3,0,8" />
+                    <WrapPanel>
+                      <Button x:Name="RetryGatherWindowsButton" Content="重试集中窗口" Style="{StaticResource CompactPillButtonStyle}" Visibility="Collapsed" Click="RetryGatherWindows_Click" Margin="0,0,6,4" />
+                      <Button Content="修复桌面" Style="{StaticResource CompactPillButtonStyle}" Click="RepairDesktop_Click" Margin="0,0,6,4" />
+                      <Button Content="找回窗口" Style="{StaticResource CompactPillButtonStyle}" Click="RecoverWindows_Click" Margin="0,0,6,4" />
+                      <Button Content="显示设置" Style="{StaticResource CompactPillButtonStyle}" Click="OpenWindowsDisplaySettings_Click" Margin="0,0,0,4" />
+                    </WrapPanel>
+                  </StackPanel>
+                </Border>
+              </art:ResponsiveColumns>
+            </Grid>
+
+            <!-- Tucked Collapsed VDD Driver Expander -->
+            <Expander Header="虚拟显示器驱动检测与安装指南" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Driver}">
               <StackPanel>
-                <TextBlock Text="如尚未安装虚拟显示器驱动，可前往官方项目下载签名安装包（或运行 winget install --id=VirtualDrivers.Virtual-Display-Driver -e），安装后点击「重新检查」。"
-                           Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" Margin="0,4,0,14" />
+                <TextBlock Text="如未安装虚拟显示驱动，可前往官方仓库下载签名安装包（或运行 winget install --id=VirtualDrivers.Virtual-Display-Driver -e）。"
+                           Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" Margin="0,0,0,12" />
                 <WrapPanel>
-                  <Button Content="Open official releases" Style="{StaticResource PrimaryButtonStyle}" Click="OpenVddReleases_Click" Margin="0,0,8,0" />
-                  <Button Content="Check again" Click="CheckVirtualDisplay_Click" />
+                  <Button Content="Open official releases" Style="{StaticResource PrimaryCompactPillStyle}" Click="OpenVddReleases_Click" Margin="0,0,8,0" />
+                  <Button Content="Check again" Style="{StaticResource CompactPillButtonStyle}" Click="CheckVirtualDisplay_Click" />
                 </WrapPanel>
+                <TextBlock x:Name="VirtualDisplayActionStatusText" Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" Margin="0,8,0,0" />
               </StackPanel>
             </Expander>
+
+            <!-- Preserved Compatibility Controls for BuildSections() & Code-Behind -->
+            <Border Visibility="Collapsed">
+              <StackPanel>
+                <art:HostArtwork x:Name="DisplaysStatusIcon" Symbol="Displays" Width="1" Height="1"/>
+                <art:HostArtwork x:Name="VirtualDisplayStatusIcon" Symbol="VirtualDisplay" Width="1" Height="1"/>
+                <TextBlock x:Name="DisplayInventoryStatusDetail" />
+                <TextBlock x:Name="DisplayApplyStatusText" />
+                <TextBlock x:Name="VirtualDisplayManagerStatusDetail" />
+                <TextBlock x:Name="VddStatusText" />
+                <TextBlock x:Name="VddStatusDetail" />
+                <ItemsControl x:Name="InventoryDisplayList" />
+                <CheckBox x:Name="ExclusiveDisplayCheckBox" Checked="ExclusiveDisplay_Changed" Unchecked="ExclusiveDisplay_Changed" />
+                <CheckBox x:Name="SmartDisplayCheckBox" Checked="SmartDisplayPreference_Changed" Unchecked="SmartDisplayPreference_Changed" />
+                <CheckBox x:Name="MoveWindowsToVirtualDisplayCheckBox" Checked="MoveWindowsPreference_Changed" Unchecked="MoveWindowsPreference_Changed" />
+                <ComboBox x:Name="StreamingDisplayComboBox" />
+                <Button x:Name="ApplyDisplaySettingsButton" Click="ApplyDisplaySettings_Click" />
+              </StackPanel>
+            </Border>
           </StackPanel>
         </ScrollViewer>
 
         <!-- ========================================================================= -->
-        <!-- PAGE 3: DEVICES & ACCESS (Paired Devices List + Audio + Session Guard)    -->
+        <!-- PAGE 3: DEVICES (Device Gallery + 2-Column Session & Audio Bento)         -->
         <!-- ========================================================================= -->
         <ScrollViewer x:Name="SunshinePage"
                       Visibility="Collapsed"
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
-          <StackPanel Margin="0,0,0,10">
-            <Border Background="{DynamicResource RaisedPanelBrush}"
+          <StackPanel Margin="0,0,0,8">
+
+            <!-- Paired & Trusted Device Stack Card -->
+            <Border x:Name="PairedDevicesCard"
+                    Background="{DynamicResource PanelBrush}"
                     BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1"
-                    CornerRadius="14"
-                    Padding="18"
-                    Margin="0,0,0,16">
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="48" />
-                  <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <Border Width="42" Height="42" CornerRadius="13" Background="{Binding PlateBrush, ElementName=StreamingHostStatusIcon}">
-                  <art:HostArtwork x:Name="StreamingHostStatusIcon" Symbol="StreamingHost" Width="25" Height="25"/>
-                </Border>
-                <StackPanel Grid.Column="1" Margin="12,0,18,0" VerticalAlignment="Center">
-                  <TextBlock Text="{i18n:Loc Engine.Control}" FontSize="16" FontWeight="SemiBold" />
-                  <TextBlock x:Name="SunshineNativeStatusDetail"
-                             Text="{i18n:Loc Status.Checking}"
-                             Foreground="{DynamicResource MutedBrush}"
-                             FontSize="12.5"
-                             TextWrapping="Wrap"
-                             Margin="0,3,0,0" />
-                </StackPanel>
-                <Border Grid.Column="2" Background="{DynamicResource ControlBrush}" CornerRadius="15" Padding="12,7" VerticalAlignment="Center">
-                  <StackPanel Orientation="Horizontal">
-                    <Border x:Name="SunshineNativeStatusDot" Width="8" Height="8" CornerRadius="4" Background="{DynamicResource SubtleBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
-                    <TextBlock x:Name="SunshineNativeStatusText" Text="Checking" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
-                  </StackPanel>
-                </Border>
-              </Grid>
-            </Border>
-
-            <!-- Interactive Paired & Trusted Devices List Card -->
-            <Border x:Name="PairedDevicesCard" Style="{StaticResource CardStyle}" Margin="0,0,0,16">
+                    CornerRadius="16"
+                    Padding="16,14"
+                    Margin="0,0,0,12">
               <StackPanel>
                 <Grid>
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                   </Grid.ColumnDefinitions>
-                  <StackPanel Margin="0,0,16,0">
-                    <StackPanel Orientation="Horizontal">
-                      <TextBlock Text="{i18n:Loc Devices.AuthorizedTitle}" Style="{StaticResource SectionTitleStyle}" FontSize="18" VerticalAlignment="Center" />
-                      <Border Background="{DynamicResource RaisedPanelBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
-                              CornerRadius="11" Padding="9,2" Margin="10,0,0,0" VerticalAlignment="Center">
-                        <TextBlock x:Name="SunshineClientsCountText" Text="0" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource WarmAccentBrush}" />
-                      </Border>
-                    </StackPanel>
-                    <TextBlock Text="{i18n:Loc Devices.AuthorizedHint}" Style="{StaticResource BodyMutedStyle}" FontSize="13" TextWrapping="Wrap" Margin="0,4,0,0" />
+                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Text="{i18n:Loc Devices.AuthorizedTitle}" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    <Border Background="#2A2C32" BorderBrush="#22FFFFFF" BorderThickness="1"
+                            CornerRadius="10" Padding="8,1.5" Margin="8,0,0,0" VerticalAlignment="Center">
+                      <TextBlock x:Name="SunshineClientsCountText" Text="0" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource WarmAccentBrush}" />
+                    </Border>
+                    <Border Background="#23252A" CornerRadius="10" Padding="8,2" Margin="8,0,0,0" VerticalAlignment="Center">
+                      <StackPanel Orientation="Horizontal">
+                        <Border x:Name="SunshineNativeStatusDot" Width="6" Height="6" CornerRadius="3" Background="{DynamicResource SubtleBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
+                        <TextBlock x:Name="SunshineNativeStatusText" Text="Checking" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+                      </StackPanel>
+                    </Border>
                   </StackPanel>
-                  <WrapPanel Grid.Column="1" VerticalAlignment="Top">
-                    <Button x:Name="RefreshPairedDevicesButton" Content="{i18n:Loc Common.Refresh}" Click="RefreshPairedDevices_Click" MinHeight="34" Padding="12,5" Margin="0,0,8,0" />
-                    <Button x:Name="RevokeAllDevicesButton" Content="{i18n:Loc Devices.RevokeAll}" Style="{StaticResource DangerButtonStyle}"
-                            Visibility="Collapsed" Click="RevokeAllDevices_Click" MinHeight="34" Padding="12,5" />
+                  <WrapPanel Grid.Column="1" VerticalAlignment="Center">
+                    <Button x:Name="RefreshPairedDevicesButton" Content="{i18n:Loc Common.Refresh}" Style="{StaticResource CompactPillButtonStyle}" Click="RefreshPairedDevices_Click" Margin="0,0,8,0" />
+                    <Button x:Name="RevokeAllDevicesButton" Content="{i18n:Loc Devices.RevokeAll}" Style="{StaticResource DangerCompactPillStyle}"
+                            Visibility="Collapsed" Click="RevokeAllDevices_Click" />
                   </WrapPanel>
                 </Grid>
 
-                <Border x:Name="PairedDevicesEmptyPanel" Background="{DynamicResource RaisedPanelBrush}" CornerRadius="12" Padding="18,16" Margin="0,14,0,0">
-                  <TextBlock x:Name="PairedDevicesEmptyText" Text="{i18n:Loc Devices.Empty}" Style="{StaticResource BodyMutedStyle}" FontSize="13" TextWrapping="Wrap" />
+                <Border x:Name="PairedDevicesEmptyPanel" Background="#23252A" BorderBrush="#18FFFFFF" BorderThickness="1" CornerRadius="13" Padding="16,14" Margin="0,12,0,0">
+                  <TextBlock x:Name="PairedDevicesEmptyText" Text="{i18n:Loc Devices.Empty}" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" />
                 </Border>
 
-                <ItemsControl x:Name="PairedDevicesItemsControl" Margin="0,12,0,0">
+                <ItemsControl x:Name="PairedDevicesItemsControl" Margin="0,10,0,0">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate>
-                      <Border Background="{DynamicResource RaisedPanelBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1"
-                              CornerRadius="12" Padding="14,11" Margin="0,4">
+                      <Border Background="#23252A" BorderBrush="#1EFFFFFF" BorderThickness="1"
+                              CornerRadius="13" Padding="14,10" Margin="0,4">
                         <Grid>
                           <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="38" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                           </Grid.ColumnDefinitions>
-                          <Border Width="32" Height="32" CornerRadius="9" Background="{DynamicResource ControlBrush}" VerticalAlignment="Center">
-                            <art:HostArtwork Symbol="Device" Width="18" Height="18" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                          <Border Width="32" Height="32" CornerRadius="10" Background="#2E3037" VerticalAlignment="Center">
+                            <art:HostArtwork Symbol="Device" Width="17" Height="17" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                           </Border>
-                          <StackPanel Grid.Column="1" Margin="10,0,14,0" VerticalAlignment="Center">
+                          <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
                             <WrapPanel>
-                              <TextBlock Text="{Binding Name}" FontSize="14.5" FontWeight="SemiBold" Margin="0,0,8,0" />
-                              <Border Background="{DynamicResource ControlBrush}" CornerRadius="8" Padding="7,2" VerticalAlignment="Center">
-                                <TextBlock Text="{Binding Badge}" FontSize="11" Foreground="{DynamicResource WarmAccentBrush}" />
+                              <TextBlock Text="{Binding Name}" FontSize="14" FontWeight="SemiBold" Margin="0,0,8,0" VerticalAlignment="Center" />
+                              <Border Background="#2E3037" CornerRadius="8" Padding="7,1.5" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding Badge}" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource WarmAccentBrush}" />
                               </Border>
                             </WrapPanel>
                             <TextBlock Text="{Binding Subtitle}" FontFamily="Cascadia Mono, Consolas, Microsoft YaHei UI"
-                                       FontSize="12" Foreground="{DynamicResource MutedBrush}" Margin="0,3,0,0" TextWrapping="Wrap" />
+                                       FontSize="11.5" Foreground="{DynamicResource MutedBrush}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" />
                           </StackPanel>
                           <Button Grid.Column="2" Content="{i18n:Loc Devices.Revoke}" Tag="{Binding}"
-                                  Style="{StaticResource DangerButtonStyle}" MinHeight="32" Padding="12,4"
+                                  Style="{StaticResource DangerCompactPillStyle}"
                                   VerticalAlignment="Center" Click="RevokeSingleDevice_Click" />
                         </Grid>
                       </Border>
@@ -736,102 +798,115 @@
               </StackPanel>
             </Border>
 
-            <!-- Session Guardian & Virtual Microphone Dual Columns -->
-            <art:ResponsiveColumns Margin="0,0,0,16">
-              <Border Style="{StaticResource CardStyle}">
-                <StackPanel>
-                  <TextBlock Text="当前会话与自动守护" Style="{StaticResource SectionTitleStyle}" FontSize="17" />
-                  <Border Background="{DynamicResource RaisedPanelBrush}" CornerRadius="12" Padding="14,12" Margin="0,12,0,10">
-                    <Grid>
-                      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                      <TextBlock Text="Current session" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
-                      <TextBlock x:Name="SunshineSessionStateText" Grid.Column="1" Text="—" FontSize="15" FontWeight="SemiBold" />
-                    </Grid>
-                  </Border>
-                  <TextBlock x:Name="SunshineSessionStatusText"
-                             Text="PiuLink is checking the current streaming session."
-                             Style="{StaticResource BodyMutedStyle}" FontSize="13" TextWrapping="Wrap" />
-                  <Button x:Name="EndSunshineSessionButton" Content="End previous session" Style="{StaticResource DangerButtonStyle}"
-                          Margin="0,12,0,0" HorizontalAlignment="Left" Visibility="Collapsed" Click="EndSunshineSession_Click" />
-                  <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,14,0,12" />
-                  <CheckBox x:Name="SessionGuardianCheckBox"
-                            Content="Automatically repair retained sessions"
-                            FontWeight="SemiBold"
-                            Checked="SessionGuardianPreference_Changed"
-                            Unchecked="SessionGuardianPreference_Changed" />
-                  <TextBlock x:Name="SessionGuardianStatusText"
-                             Text="Session Guardian waits briefly after a disconnect, then safely releases a retained app."
-                             Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="22,4,0,0" />
-                  <TextBlock x:Name="SunshineAppsCountText" Visibility="Collapsed" Text="—" />
-                </StackPanel>
-              </Border>
+            <!-- 2-Column Session & Audio Bento Grid -->
+            <art:ResponsiveColumns Margin="0,0,0,14">
+              <!-- Bento Toggle Tile: 断开后自动清理残留会话 -->
+              <CheckBox x:Name="SessionGuardianCheckBox"
+                        Style="{StaticResource BentoToggleTileStyle}"
+                        Tag="&#xE8D7;"
+                        Content="断开后自动清理残留会话"
+                        AutomationProperties.HelpText="客户端断连后自动释放被占用的应用编码器"
+                        Checked="SessionGuardianPreference_Changed"
+                        Unchecked="SessionGuardianPreference_Changed" />
 
-              <Border Style="{StaticResource CardStyle}">
-                <StackPanel>
-                  <StackPanel Orientation="Horizontal">
-                    <art:HostArtwork Symbol="Microphone" Width="21" Height="21" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                    <TextBlock Text="{i18n:Loc Section.Microphone}" Style="{StaticResource SectionTitleStyle}" FontSize="17" VerticalAlignment="Center" />
+              <!-- Bento Card: 当前串流状态 -->
+              <Border Style="{StaticResource InsetGroupCardStyle}" Padding="16,14">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                    <TextBlock Text="当前串流会话" FontSize="13.5" FontWeight="SemiBold" />
+                    <TextBlock x:Name="SunshineSessionStateText" Text="—" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource WarmAccentBrush}" Margin="0,4,0,0" />
                   </StackPanel>
-                  <TextBlock Text="允许手机或远端电脑在串流时将语音实时回传到这台 Windows 主机。"
-                             Style="{StaticResource BodyMutedStyle}" FontSize="13" TextWrapping="Wrap" Margin="0,8,0,10" />
-                  <Border Background="{DynamicResource RaisedPanelBrush}" CornerRadius="12" Padding="14,11" Margin="0,0,0,14">
-                    <TextBlock x:Name="MicrophoneDeviceStatus" Text="正在检测虚拟麦克风…" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" />
-                  </Border>
-                  <WrapPanel>
-                    <Button x:Name="InstallMicrophoneDeviceButton" Content="Install virtual microphone" Style="{StaticResource PrimaryButtonStyle}"
-                            Click="InstallMicrophoneDevice_Click" Margin="0,0,8,6" />
-                    <Button Content="Open Windows sound settings" Click="OpenMicrophoneSettings_Click" Margin="0,0,0,6" />
-                  </WrapPanel>
-                </StackPanel>
+                  <Button Grid.Column="1" x:Name="EndSunshineSessionButton" Content="End previous session"
+                          Style="{StaticResource DangerCompactPillStyle}" Visibility="Collapsed"
+                          VerticalAlignment="Center" Click="EndSunshineSession_Click" />
+                </Grid>
               </Border>
             </art:ResponsiveColumns>
 
+            <!-- Remote Microphone Bento Card -->
+            <Border Style="{StaticResource InsetGroupCardStyle}" Padding="16,14" Margin="0,0,0,14">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Border Width="34" Height="34" CornerRadius="10" Background="#282A30" BorderBrush="#1EFFFFFF" BorderThickness="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                  <art:HostArtwork Symbol="Microphone" Width="18" Height="18" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
+                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                  <TextBlock Text="远端麦克风回传驱动" FontSize="13.5" FontWeight="SemiBold" />
+                  <TextBlock x:Name="MicrophoneDeviceStatus" Text="正在检测虚拟麦克风…" Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
+                </StackPanel>
+                <WrapPanel Grid.Column="2" VerticalAlignment="Center">
+                  <Button x:Name="InstallMicrophoneDeviceButton" Content="Install virtual microphone"
+                          Style="{StaticResource PrimaryCompactPillStyle}" Click="InstallMicrophoneDevice_Click" Margin="0,0,8,0" />
+                  <Button Content="声音设置" Style="{StaticResource CompactPillButtonStyle}" Click="OpenMicrophoneSettings_Click" />
+                </WrapPanel>
+              </Grid>
+            </Border>
+
+            <!-- Preserved Compatibility Controls -->
+            <Border Visibility="Collapsed">
+              <StackPanel>
+                <art:HostArtwork x:Name="StreamingHostStatusIcon" Symbol="StreamingHost" Width="1" Height="1"/>
+                <TextBlock x:Name="SunshineNativeStatusDetail" />
+                <TextBlock x:Name="SunshineSessionStatusText" />
+                <TextBlock x:Name="SessionGuardianStatusText" />
+                <TextBlock x:Name="SunshineAppsCountText" Text="—" />
+              </StackPanel>
+            </Border>
+
             <!-- Legacy Non-Rust Fallback Cards (Auto-collapsed when IsRustHost == true) -->
-            <Border x:Name="SunshineInstallCard" Style="{StaticResource CardStyle}" Margin="0,0,0,16" Visibility="Collapsed">
+            <Border x:Name="SunshineInstallCard" Style="{StaticResource CardStyle}" Margin="0,0,0,12" Visibility="Collapsed">
               <Grid>
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="260" />
+                  <ColumnDefinition Width="240" />
                 </Grid.ColumnDefinitions>
-                <StackPanel Margin="0,0,24,0">
+                <StackPanel Margin="0,0,20,0">
                   <TextBlock Text="Install Sunshine inside PiuLink" Style="{StaticResource SectionTitleStyle}" />
-                  <TextBlock x:Name="SunshinePayloadStatusText" Text="Verifying bundled installer…" Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" Margin="0,6,0,12" />
+                  <TextBlock x:Name="SunshinePayloadStatusText" Text="Verifying bundled installer…" Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" Margin="0,4,0,10" />
                   <WrapPanel>
-                    <Button Content="Read GPLv3" Click="OpenSunshineLicense_Click" Margin="0,0,8,0" />
-                    <Button Content="View source" Click="OpenSunshineSource_Click" />
+                    <Button Content="Read GPLv3" Style="{StaticResource CompactPillButtonStyle}" Click="OpenSunshineLicense_Click" Margin="0,0,8,0" />
+                    <Button Content="View source" Style="{StaticResource CompactPillButtonStyle}" Click="OpenSunshineSource_Click" />
                   </WrapPanel>
                 </StackPanel>
                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
                   <CheckBox x:Name="SunshineInstallConsentCheckBox" Content="I understand Sunshine is a separate GPLv3 component."
                             Checked="SunshineInstallConsent_Changed" Unchecked="SunshineInstallConsent_Changed" />
-                  <Button x:Name="SunshineInstallButton" Content="Install Sunshine" Style="{StaticResource PrimaryButtonStyle}"
+                  <Button x:Name="SunshineInstallButton" Content="Install Sunshine" Style="{StaticResource PrimaryCompactPillStyle}"
                           Margin="0,10,0,0" IsEnabled="False" Click="InstallSunshine_Click" />
                 </StackPanel>
               </Grid>
             </Border>
 
-            <Border x:Name="PinRow" Style="{StaticResource CardStyle}" Margin="0,0,0,16">
+            <Border x:Name="PinRow" Style="{StaticResource CardStyle}" Margin="0,0,0,12">
               <Grid>
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="250" />
+                  <ColumnDefinition Width="230" />
                 </Grid.ColumnDefinitions>
-                <StackPanel Margin="0,0,24,0">
-                  <TextBlock Text="{i18n:Loc Engine.Pin}" Style="{StaticResource SectionTitleStyle}" FontSize="17" />
-                  <TextBlock x:Name="PairingStatusText" Text="{i18n:Loc Engine.RequireConnection}" Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" Margin="0,6,0,0" />
-                  <TextBlock x:Name="PairingPinHint" Text="{i18n:Loc Engine.PinHint}" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,6,0,0" />
-                  <WrapPanel x:Name="LegacyEngineConnectRow" Margin="0,12,0,0">
-                    <Button x:Name="SunshineConnectButton" Content="{i18n:Loc Engine.Setup}" Click="ConnectSunshine_Click" Margin="0,0,8,0" />
-                    <Button x:Name="SunshineRefreshButton" Content="{i18n:Loc Common.Refresh}" IsEnabled="False" Click="RefreshSunshineControl_Click" />
+                <StackPanel Margin="0,0,20,0">
+                  <TextBlock Text="{i18n:Loc Engine.Pin}" Style="{StaticResource SectionTitleStyle}" />
+                  <TextBlock x:Name="PairingStatusText" Text="{i18n:Loc Engine.RequireConnection}" Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                  <TextBlock x:Name="PairingPinHint" Text="{i18n:Loc Engine.PinHint}" Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0" />
+                  <WrapPanel x:Name="LegacyEngineConnectRow" Margin="0,10,0,0">
+                    <Button x:Name="SunshineConnectButton" Content="{i18n:Loc Engine.Setup}" Style="{StaticResource CompactPillButtonStyle}" Click="ConnectSunshine_Click" Margin="0,0,8,0" />
+                    <Button x:Name="SunshineRefreshButton" Content="{i18n:Loc Common.Refresh}" Style="{StaticResource CompactPillButtonStyle}" IsEnabled="False" Click="RefreshSunshineControl_Click" />
                   </WrapPanel>
                   <TextBlock x:Name="SunshineControlStatusText" Visibility="Collapsed" Text="{i18n:Loc Engine.Local}" />
                 </StackPanel>
                 <StackPanel Grid.Column="1">
-                  <TextBlock Text="Client name" FontSize="12" FontWeight="SemiBold" Margin="1,0,0,5" />
+                  <TextBlock Text="Client name" FontSize="12" FontWeight="SemiBold" Margin="1,0,0,4" />
                   <TextBox x:Name="PairingNameBox" Text="PiuLink" Style="{StaticResource FormTextBoxStyle}" />
-                  <TextBlock Text="4-digit PIN" FontSize="12" FontWeight="SemiBold" Margin="1,10,0,5" />
-                  <TextBox x:Name="PairingPinBox" MaxLength="4" Style="{StaticResource FormTextBoxStyle}" FontFamily="Cascadia Mono, Consolas" FontSize="18" CharacterCasing="Upper" />
-                  <Button x:Name="SubmitPairingPinButton" Content="{i18n:Loc Pair.Action}" Style="{StaticResource PrimaryButtonStyle}" Margin="0,10,0,0" IsEnabled="False" Click="SubmitPairingPin_Click" />
+                  <TextBlock Text="4-digit PIN" FontSize="12" FontWeight="SemiBold" Margin="1,8,0,4" />
+                  <TextBox x:Name="PairingPinBox" MaxLength="4" Style="{StaticResource FormTextBoxStyle}" FontFamily="Cascadia Mono, Consolas" FontSize="16" CharacterCasing="Upper" />
+                  <Button x:Name="SubmitPairingPinButton" Content="{i18n:Loc Pair.Action}" Style="{StaticResource PrimaryCompactPillStyle}" Margin="0,10,0,0" IsEnabled="False" Click="SubmitPairingPin_Click" />
                 </StackPanel>
               </Grid>
             </Border>
@@ -839,280 +914,340 @@
         </ScrollViewer>
 
         <!-- ========================================================================= -->
-        <!-- PAGE 4: NETWORK & WAKE-ON-LAN (Tailscale + Integrated WoL)                -->
+        <!-- PAGE 4: NETWORK (Tailscale Pass + 2x3 Control-Center Bento Matrix + WoL)  -->
         <!-- ========================================================================= -->
         <ScrollViewer x:Name="NetworkPage"
                       Visibility="Collapsed"
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
-          <StackPanel Margin="0,0,0,10">
-            <Border Background="{DynamicResource RaisedPanelBrush}"
-                    BorderBrush="{DynamicResource BorderBrush}"
-                    BorderThickness="1"
-                    CornerRadius="14"
-                    Padding="18"
-                    Margin="0,0,0,16">
+          <StackPanel Margin="0,0,0,8">
+
+            <!-- Tailscale Status & Sign-In Frosted Card -->
+            <Border Style="{StaticResource CardStyle}" CornerRadius="18" Padding="18,15" Margin="0,0,0,12">
               <Grid>
                 <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="48" />
+                  <ColumnDefinition Width="Auto" />
                   <ColumnDefinition Width="*" />
                   <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <Border Width="42" Height="42" CornerRadius="13" Background="{Binding PlateBrush, ElementName=PrivateNetworkStatusIcon}">
-                  <art:HostArtwork x:Name="PrivateNetworkStatusIcon" Symbol="PrivateNetwork" Width="25" Height="25"/>
+                <Border Width="38" Height="38" CornerRadius="11" Background="{Binding PlateBrush, ElementName=PrivateNetworkStatusIcon}" VerticalAlignment="Center" Margin="0,0,12,0">
+                  <art:HostArtwork x:Name="PrivateNetworkStatusIcon" Symbol="PrivateNetwork" Width="21" Height="21"/>
                 </Border>
-                <StackPanel Grid.Column="1" Margin="12,0,18,0" VerticalAlignment="Center">
-                  <TextBlock Text="Tailscale 私有组网" FontSize="16" FontWeight="SemiBold" />
-                  <TextBlock x:Name="TailscaleGuideStatusDetail"
-                             Text="Checking whether Tailscale is installed…"
-                             Foreground="{DynamicResource MutedBrush}"
-                             FontSize="12.5"
-                             TextWrapping="Wrap"
-                             Margin="0,3,0,0" />
+                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,14,0">
+                  <WrapPanel VerticalAlignment="Center">
+                    <TextBlock Text="Tailscale 私有组网" FontSize="15" FontWeight="SemiBold" Margin="0,0,8,0" VerticalAlignment="Center" />
+                    <Border Background="#23252A" BorderBrush="#20FFFFFF" BorderThickness="1" CornerRadius="10" Padding="8,2" Margin="0,0,8,0" VerticalAlignment="Center">
+                      <StackPanel Orientation="Horizontal">
+                        <Border x:Name="TailscaleGuideStatusDot" Width="6" Height="6" CornerRadius="3" Background="{DynamicResource SubtleBrush}" Margin="0,0,5,0" VerticalAlignment="Center" />
+                        <TextBlock x:Name="TailscaleGuideStatusText" Text="Checking" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+                      </StackPanel>
+                    </Border>
+                    <TextBlock x:Name="TailscaleGuideAddressText" Text="No private IP" FontFamily="Cascadia Mono, Consolas" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
+                  </WrapPanel>
+                  <TextBlock x:Name="TailscaleSignInStatusText" Text="Install Tailscale first." Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                  <TextBlock x:Name="TailscaleGuideStatusDetail" Visibility="Collapsed" />
                 </StackPanel>
-                <Border Grid.Column="2" Background="{DynamicResource ControlBrush}" CornerRadius="15" Padding="12,7" VerticalAlignment="Center">
-                  <StackPanel Orientation="Horizontal">
-                    <Border x:Name="TailscaleGuideStatusDot" Width="8" Height="8" CornerRadius="4" Background="{DynamicResource SubtleBrush}" Margin="0,0,7,0" VerticalAlignment="Center" />
-                    <TextBlock x:Name="TailscaleGuideStatusText" Text="Checking" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
-                  </StackPanel>
-                </Border>
-              </Grid>
-            </Border>
-
-            <Border Style="{StaticResource CardStyle}" Margin="0,0,0,14" Padding="18,14">
-              <Grid>
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                <StackPanel Margin="0,0,16,0">
-                  <TextBlock x:Name="TailscaleGuideAddressText" Text="No private IP" FontFamily="Cascadia Mono, Consolas" FontSize="16" FontWeight="SemiBold"/>
-                  <TextBlock x:Name="TailscaleSignInStatusText" Text="Install Tailscale first." Style="{StaticResource BodyMutedStyle}" FontSize="13" TextWrapping="Wrap" Margin="0,4,0,0"/>
-                </StackPanel>
-                <Button Grid.Column="1" x:Name="TailscaleSignInButton" Content="Start secure sign-in" Style="{StaticResource PrimaryButtonStyle}"
-                        VerticalAlignment="Center" IsEnabled="False" Click="SignInTailscale_Click"/>
-              </Grid>
-            </Border>
-
-            <Expander x:Name="NetworkSetupSection" Header="{i18n:Loc Section.NetworkSetup}" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Download}">
-              <StackPanel>
-                <Grid>
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Margin="0,0,20,0">
-                    <TextBlock Text="Install Tailscale from the official source" Style="{StaticResource SectionTitleStyle}" FontSize="16" />
-                    <TextBlock Text="PiuLink does not bundle or silently install Tailscale. The button opens tailscale.com, where you can download the signed Windows installer."
-                               Style="{StaticResource BodyMutedStyle}" FontSize="13" TextWrapping="Wrap" Margin="0,4,0,8" />
-                    <TextBlock x:Name="TailscaleInstallStepStatus" Text="Waiting for installation." Foreground="{DynamicResource MutedBrush}" FontSize="12" FontWeight="SemiBold" />
-                  </StackPanel>
-                  <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                    <Button x:Name="TailscaleDownloadButton" Content="Open official download" Style="{StaticResource PrimaryButtonStyle}" Click="DownloadTailscale_Click" />
-                    <Button x:Name="TailscaleCheckInstallButton" Content="Check installation" Margin="0,8,0,0" Click="CheckTailscaleInstallation_Click" />
-                  </StackPanel>
-                </Grid>
-              </StackPanel>
-            </Expander>
-
-            <Expander Header="{i18n:Loc Section.NetworkOptions}" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.PrivateNetwork}">
-              <StackPanel>
-                <UniformGrid Columns="2" Rows="3" Margin="0,4,0,0">
-                  <CheckBox x:Name="TailscaleAcceptDnsCheckBox" Content="Use tailnet DNS" Margin="0,0,18,10" />
-                  <CheckBox x:Name="TailscaleAcceptRoutesCheckBox" Content="Accept subnet routes" Margin="0,0,0,10" />
-                  <CheckBox x:Name="TailscaleAutoUpdateCheckBox" Content="Install Tailscale updates automatically" Margin="0,0,18,10" />
-                  <CheckBox x:Name="TailscaleSshCheckBox" Content="Allow Tailscale SSH when policy permits" Margin="0,0,0,10" />
-                  <CheckBox x:Name="TailscaleWebClientCheckBox" Content="Expose Tailscale's device web client" Margin="0,0,18,0" />
-                  <CheckBox x:Name="TailscaleShieldsUpCheckBox" Content="Block all incoming Tailscale connections" Foreground="{DynamicResource WarningBrush}" />
-                </UniformGrid>
-                <WrapPanel Margin="0,14,0,0">
-                  <Button x:Name="LoadTailscaleSettingsButton" Content="Load settings" Click="LoadTailscaleSettings_Click" />
-                  <Button x:Name="SaveTailscaleSettingsButton" Content="Save settings" Style="{StaticResource PrimaryButtonStyle}" Margin="8,0,0,0" Click="SaveTailscaleSettings_Click" />
-                  <Button x:Name="DisconnectTailscaleButton" Content="Disconnect" Margin="8,0,0,0" Click="DisconnectTailscale_Click" />
-                  <Button x:Name="LogoutTailscaleButton" Content="Sign out this device" Margin="8,0,0,0" Click="LogoutTailscale_Click" />
+                <WrapPanel Grid.Column="2" VerticalAlignment="Center">
+                  <Button x:Name="TailscaleSignInButton" Content="Start secure sign-in" Style="{StaticResource PrimaryCompactPillStyle}"
+                          IsEnabled="False" Click="SignInTailscale_Click" Margin="0,0,8,0"/>
+                  <Button x:Name="TailscaleCheckInstallButton" Content="检查安装" Style="{StaticResource CompactPillButtonStyle}" Click="CheckTailscaleInstallation_Click" />
                 </WrapPanel>
-                <TextBlock x:Name="TailscaleSettingsStatusText" Text="Load settings to inspect the current Tailscale preferences." Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,10,0,0" />
-              </StackPanel>
-            </Expander>
-
-            <!-- Integrated Wake-on-LAN Card -->
-            <Border Style="{StaticResource CardStyle}" Margin="0,6,0,14">
-              <StackPanel>
-                <Grid>
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="48" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                  </Grid.ColumnDefinitions>
-                  <Border Width="42" Height="42" CornerRadius="13" Background="{Binding PlateBrush, ElementName=WakeOnLanStatusIcon}" VerticalAlignment="Top">
-                    <art:HostArtwork x:Name="WakeOnLanStatusIcon" Symbol="WakeOnLan" Width="25" Height="25"/>
-                  </Border>
-                  <StackPanel Grid.Column="1" Margin="12,0,18,0" VerticalAlignment="Center">
-                    <TextBlock x:Name="WakeOnLanStatusTitle" Text="{i18n:Loc Wake.Check}" FontSize="16" FontWeight="SemiBold" />
-                    <TextBlock x:Name="WakeOnLanStatusDetail" Text="{i18n:Loc Wake.Inspect}" Foreground="{DynamicResource MutedBrush}" FontSize="12.5" TextWrapping="Wrap" Margin="0,3,0,0" />
-                  </StackPanel>
-                  <Button Grid.Column="2" Content="{i18n:Loc Common.Refresh}" VerticalAlignment="Center" Click="RefreshWakeOnLan_Click" />
-                </Grid>
-
-                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,14,0,12" />
-                <TextBlock Text="{i18n:Loc Wake.Adapters}" FontSize="14.5" FontWeight="SemiBold" />
-                <TextBlock Text="{i18n:Loc Wake.AdapterHint}" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,3,0,10" />
-                <StackPanel x:Name="WakeOnLanAdapterList" />
-              </StackPanel>
+              </Grid>
             </Border>
 
-            <Expander Header="{i18n:Loc Section.WakeSetup}" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.WakeOnLan}">
-              <art:ResponsiveColumns>
-                <Border Style="{StaticResource CardStyle}" Padding="16">
-                  <StackPanel>
-                    <TextBlock Text="{i18n:Loc Wake.Magic}" FontSize="15" FontWeight="SemiBold" />
-                    <TextBlock Text="{i18n:Loc Wake.MagicHint}" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,4,0,12" />
-                    <Button Content="{i18n:Loc Wake.DeviceManager}" HorizontalAlignment="Left" Click="OpenWakeDeviceManager_Click" />
-                  </StackPanel>
-                </Border>
-                <Border Style="{StaticResource CardStyle}" Padding="16">
-                  <StackPanel>
-                    <TextBlock Text="{i18n:Loc Wake.Shutdown}" FontSize="15" FontWeight="SemiBold" />
-                    <TextBlock Text="{i18n:Loc Wake.ShutdownHint}" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,4,0,12" />
-                    <Button Content="{i18n:Loc Wake.Power}" HorizontalAlignment="Left" Click="OpenWakePowerOptions_Click" />
-                  </StackPanel>
-                </Border>
-              </art:ResponsiveColumns>
+            <!-- Auto-expanded only when Tailscale is missing -->
+            <Expander x:Name="NetworkSetupSection" Header="获取官方 Tailscale 客户端" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Download}">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                  <TextBlock Text="PiuLink 不捆绑静默安装组网驱动，请从 Tailscale 官网下载 Windows 签名安装包。" Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" />
+                  <TextBlock x:Name="TailscaleInstallStepStatus" Text="Waiting for installation." Foreground="{DynamicResource MutedBrush}" FontSize="12" FontWeight="SemiBold" Margin="0,4,0,0" />
+                </StackPanel>
+                <Button Grid.Column="1" x:Name="TailscaleDownloadButton" Content="官方下载页" Style="{StaticResource PrimaryCompactPillStyle}" VerticalAlignment="Center" Click="DownloadTailscale_Click" />
+              </Grid>
             </Expander>
+
+            <!-- 2x3 Control-Center Bento Toggle Matrix for Tailscale Preferences -->
+            <TextBlock Text="Tailscale 组网控制矩阵" Style="{StaticResource GroupHeaderTextStyle}" Margin="4,2,0,7" />
+            <art:ResponsiveColumns Margin="0,0,0,10">
+              <CheckBox x:Name="TailscaleAcceptDnsCheckBox"
+                        Style="{StaticResource BentoToggleTileStyle}"
+                        Tag="&#xE774;"
+                        Content="MagicDNS 域名解析"
+                        AutomationProperties.HelpText="自动解析组网内设备主机名" />
+              <CheckBox x:Name="TailscaleAcceptRoutesCheckBox"
+                        Style="{StaticResource BentoToggleTileStyle}"
+                        Tag="&#xE895;"
+                        Content="接收子网路由转发"
+                        AutomationProperties.HelpText="访问组网共享的内网网段" />
+              <CheckBox x:Name="TailscaleSshCheckBox"
+                        Style="{StaticResource BentoToggleTileStyle}"
+                        Tag="&#xE756;"
+                        Content="Tailscale SSH 访问"
+                        AutomationProperties.HelpText="按 ACL 策略开放安全终端" />
+              <CheckBox x:Name="TailscaleAutoUpdateCheckBox"
+                        Style="{StaticResource BentoToggleTileStyle}"
+                        Tag="&#xE777;"
+                        Content="客户端自动更新"
+                        AutomationProperties.HelpText="后台自动升级组网内核补丁" />
+              <CheckBox x:Name="TailscaleWebClientCheckBox"
+                        Style="{StaticResource BentoToggleTileStyle}"
+                        Tag="&#xE774;"
+                        Content="本机网页管理界面"
+                        AutomationProperties.HelpText="开放 Tailscale 本地网页控制台" />
+              <CheckBox x:Name="TailscaleShieldsUpCheckBox"
+                        Style="{StaticResource BentoToggleTileStyle}"
+                        Tag="&#xEA18;"
+                        Content="入口防护盾 (Shields Up)"
+                        AutomationProperties.HelpText="阻止所有外部组网设备连入本机" />
+            </art:ResponsiveColumns>
+
+            <Border Style="{StaticResource InsetGroupCardStyle}" Padding="16,12" Margin="0,0,0,14">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="TailscaleSettingsStatusText" Text="点击上方磁贴切换开关，保存后立即生效。" Foreground="{DynamicResource MutedBrush}" FontSize="12" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0" />
+                <WrapPanel Grid.Column="1" VerticalAlignment="Center">
+                  <Button x:Name="LoadTailscaleSettingsButton" Content="读取" Style="{StaticResource CompactPillButtonStyle}" Click="LoadTailscaleSettings_Click" Margin="0,0,6,0" />
+                  <Button x:Name="DisconnectTailscaleButton" Content="Disconnect" Style="{StaticResource CompactPillButtonStyle}" Click="DisconnectTailscale_Click" Margin="0,0,6,0" />
+                  <Button x:Name="LogoutTailscaleButton" Content="退出账号" Style="{StaticResource DangerCompactPillStyle}" Click="LogoutTailscale_Click" Margin="0,0,6,0" />
+                  <Button x:Name="SaveTailscaleSettingsButton" Content="保存偏好" Style="{StaticResource PrimaryCompactPillStyle}" Click="SaveTailscaleSettings_Click" />
+                </WrapPanel>
+              </Grid>
+            </Border>
+
+            <!-- Wake-on-LAN Card -->
+            <TextBlock Text="远程开机唤醒 (Wake-on-LAN)" Style="{StaticResource GroupHeaderTextStyle}" />
+            <Border Style="{StaticResource InsetGroupCardStyle}">
+              <StackPanel>
+                <Border Style="{StaticResource InsetRowStyle}">
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <art:HostArtwork x:Name="WakeOnLanStatusIcon" Symbol="WakeOnLan" Width="18" Height="18" VerticalAlignment="Center" Margin="0,0,10,0" Opacity="0.88"/>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                      <TextBlock x:Name="WakeOnLanStatusTitle" Text="{i18n:Loc Wake.Check}" FontSize="13.5" FontWeight="SemiBold" />
+                      <TextBlock x:Name="WakeOnLanStatusDetail" Text="{i18n:Loc Wake.Inspect}" Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
+                    </StackPanel>
+                    <WrapPanel Grid.Column="2" VerticalAlignment="Center">
+                      <Button Content="{i18n:Loc Common.Refresh}" Style="{StaticResource CompactPillButtonStyle}" Click="RefreshWakeOnLan_Click" Margin="0,0,6,0" />
+                      <Button Content="网卡设置" Style="{StaticResource CompactPillButtonStyle}" Click="OpenWakeDeviceManager_Click" Margin="0,0,6,0" />
+                      <Button Content="电源设置" Style="{StaticResource CompactPillButtonStyle}" Click="OpenWakePowerOptions_Click" />
+                    </WrapPanel>
+                  </Grid>
+                </Border>
+                <Border Style="{StaticResource InsetDividerStyle}" />
+                <StackPanel x:Name="WakeOnLanAdapterList" Margin="16,8,16,12" />
+              </StackPanel>
+            </Border>
           </StackPanel>
         </ScrollViewer>
 
         <!-- ========================================================================= -->
-        <!-- PAGE 5: DIAGNOSTICS & SYSTEM (Health Checks + Startup + SSH + Expert)     -->
+        <!-- PAGE 5: PREFERENCES (Segmented Pill Bar + Bento Toggles + Service Grid)   -->
         <!-- ========================================================================= -->
         <ScrollViewer x:Name="DiagnosticsPage"
                       Visibility="Collapsed"
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
-          <StackPanel Margin="0,0,0,10">
-            <Border x:Name="LocalHostDiagnosticsPanel" Style="{StaticResource CardStyle}" Padding="20" Margin="0,0,0,16">
+          <StackPanel Margin="0,0,0,8">
+
+            <!-- 分组 1 · 界面语言（零下拉框 · 分段胶囊切换器） -->
+            <TextBlock Text="界面语言与启动控制" Style="{StaticResource GroupHeaderTextStyle}" />
+            <Border Style="{StaticResource InsetGroupCardStyle}" Padding="16,14" Margin="0,0,0,12">
               <StackPanel>
                 <DockPanel>
-                  <TextBlock x:Name="DiagnosticsCheckedAt" DockPanel.Dock="Right" Text="Checking now" Foreground="{DynamicResource MutedBrush}" FontSize="12" VerticalAlignment="Center" />
-                  <TextBlock Text="本机连接与服务健康诊断" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource MutedBrush}" />
+                  <ToggleButton x:Name="MoreLanguagesToggle"
+                                DockPanel.Dock="Right"
+                                Content="更多语言"
+                                Style="{StaticResource DisclosureButton}"
+                                MinHeight="28"
+                                Padding="11,3"
+                                FontSize="11.5"
+                                VerticalAlignment="Center" />
+                  <WrapPanel VerticalAlignment="Center">
+                    <TextBlock Text="{i18n:Loc Language.Label}" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,2,12,2" />
+                    <!-- Primary 4-Option Interactive Frosted Segmented Pill Track -->
+                    <Border Background="#151619" BorderBrush="#24FFFFFF" BorderThickness="1" CornerRadius="12" Padding="3" VerticalAlignment="Center">
+                      <WrapPanel>
+                        <Button x:Name="LangSystemPill" Content="跟随系统" Tag="system" Click="LanguagePill_Click" MinHeight="27" Padding="12,3" FontSize="12" Margin="1" />
+                        <Button x:Name="LangZhCnPill" Content="简体中文" Tag="zh-CN" Click="LanguagePill_Click" MinHeight="27" Padding="12,3" FontSize="12" Margin="1" />
+                        <Button x:Name="LangZhTwPill" Content="繁體中文" Tag="zh-TW" Click="LanguagePill_Click" MinHeight="27" Padding="12,3" FontSize="12" Margin="1" />
+                        <Button x:Name="LangEnUsPill" Content="English" Tag="en-US" Click="LanguagePill_Click" MinHeight="27" Padding="12,3" FontSize="12" Margin="1" />
+                      </WrapPanel>
+                    </Border>
+                  </WrapPanel>
                 </DockPanel>
-                <TextBlock x:Name="LocalHostDiagnosisTitle" Text="正在检查本机连接…" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,6,0,0" />
-                <TextBlock x:Name="LocalHostDiagnosisDetail" Style="{StaticResource BodyMutedStyle}" FontSize="13" TextWrapping="Wrap" Margin="0,4,0,0" />
-                <TextBlock x:Name="DiagnosticsOverallStatus" Visibility="Collapsed" />
-                <art:HostArtwork x:Name="DiagnosticsStatusIcon" Symbol="Diagnostics" Visibility="Collapsed" Width="1" Height="1"/>
-                <WrapPanel Margin="0,14,0,6">
-                  <Button x:Name="LocalHostDiagnosticsRefresh" Content="重新检查" Style="{StaticResource PrimaryButtonStyle}" Click="Refresh_Click" Margin="0,0,8,4" />
-                  <Button Content="查看日志" Click="ViewLogs_Click" Margin="0,0,8,4" />
-                  <Button x:Name="ExportButton" Content="导出报告" Click="Export_Click" IsEnabled="False" Margin="0,0,8,4" />
-                </WrapPanel>
-                <Expander Header="逐项检查明细" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Diagnostics}" Margin="0,8,0,0">
-                  <ItemsControl x:Name="LocalHostDiagnosisRows">
-                    <ItemsControl.ItemTemplate>
-                      <DataTemplate>
-                        <Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Padding="0,9,0,9">
-                          <Grid>
-                            <Grid.ColumnDefinitions>
-                              <ColumnDefinition Width="*" />
-                              <ColumnDefinition Width="96" />
-                            </Grid.ColumnDefinitions>
-                            <StackPanel Margin="0,0,12,0">
-                              <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextWrapping="Wrap" />
-                              <TextBlock Text="{Binding Detail}" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,3,0,0" />
-                            </StackPanel>
-                            <TextBlock Grid.Column="1" Text="{Binding Status}" Foreground="{Binding Color}" FontWeight="SemiBold" TextAlignment="Right" TextWrapping="Wrap" />
-                          </Grid>
-                        </Border>
-                      </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                  </ItemsControl>
-                </Expander>
+
+                <!-- Expandable Full International Pill Matrix (ListBox instead of ComboBox!) -->
+                <ListBox x:Name="LanguageSelector"
+                         Style="{StaticResource SegmentedPillListBoxStyle}"
+                         Margin="0,10,0,0"
+                         Visibility="{Binding IsChecked, ElementName=MoreLanguagesToggle, Converter={StaticResource BooleanToVisibilityConverter}}"
+                         DisplayMemberPath="DisplayName"
+                         SelectedValuePath="Code"
+                         SelectionChanged="LanguageSelector_SelectionChanged"
+                         AutomationProperties.Name="{i18n:Loc Language.Label}" />
               </StackPanel>
             </Border>
 
-            <!-- System Startup & SSH Remote Terminal Dual Columns -->
-            <art:ResponsiveColumns Margin="0,0,0,16">
-              <Border Style="{StaticResource CardStyle}">
+            <!-- StartupOptions (2-Column Control-Center Bento Tiles · reparentable by BuildSections) -->
+            <StackPanel x:Name="StartupOptions" Margin="0,0,0,12">
+              <art:ResponsiveColumns>
+                <CheckBox x:Name="AutoStartCheck"
+                          Style="{StaticResource BentoToggleTileStyle}"
+                          Tag="&#xE7E8;"
+                          Content="开机自动启动 PiuLink"
+                          AutomationProperties.HelpText="登录 Windows 时后台自动就绪" />
+                <CheckBox x:Name="SilentStartCheck"
+                          Style="{StaticResource BentoToggleTileStyle}"
+                          Tag="&#xE708;"
+                          Content="启动后静默收起至托盘"
+                          AutomationProperties.HelpText="开机启动时不弹出主窗口" />
+              </art:ResponsiveColumns>
+            </StackPanel>
+
+            <!-- 分组 2 · 2-Column Spatial Bento Row (版本与自检 + OpenSSH 远端终端) -->
+            <TextBlock Text="系统状态与远端终端" Style="{StaticResource GroupHeaderTextStyle}" />
+            <art:ResponsiveColumns Margin="0,0,0,12">
+              <!-- Left Bento: 版本与服务健康自检 -->
+              <Border Style="{StaticResource InsetGroupCardStyle}" Padding="16,14">
                 <StackPanel>
-                  <TextBlock Text="系统启动与常驻" Style="{StaticResource SectionTitleStyle}" FontSize="17" />
-                  <TextBlock Text="配置 Windows 登录后自动在后台待命，随时响应手机或另一台电脑的远程连接。"
-                             Style="{StaticResource BodyMutedStyle}" FontSize="13" TextWrapping="Wrap" Margin="0,6,0,12" />
-                  <StackPanel x:Name="StartupOptions">
-                    <CheckBox x:Name="AutoStartCheck" Content="登录 Windows 后自动启动 PiuLink" Margin="0,4"/>
-                    <CheckBox x:Name="SilentStartCheck" Content="自动启动时静默收起到系统托盘" Margin="0,6,0,0"/>
-                  </StackPanel>
+                  <DockPanel>
+                    <Button DockPanel.Dock="Right" Content="{i18n:Loc Toolbar.CheckUpdate}" Style="{StaticResource CompactPillButtonStyle}" VerticalAlignment="Center" Click="CheckForUpdate_Click" />
+                    <StackPanel VerticalAlignment="Center">
+                      <TextBlock Text="当前版本" FontSize="13.5" FontWeight="SemiBold" />
+                      <TextBlock x:Name="VersionText" Text="ATIPiu Labs" Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,2,0,0" />
+                    </StackPanel>
+                  </DockPanel>
+                  <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,11" />
+                  <TextBlock x:Name="DiagnosticsOverallStatus" Text="Running all checks…" FontSize="13.5" FontWeight="SemiBold" />
+                  <TextBlock x:Name="DiagnosticsCheckedAt" Text="Checking now" Foreground="{DynamicResource MutedBrush}" FontSize="11.5" Margin="0,2,0,10" />
+                  <WrapPanel>
+                    <Button x:Name="LocalHostDiagnosticsRefresh" Content="重新自检" Style="{StaticResource PrimaryCompactPillStyle}" Click="Refresh_Click" Margin="0,0,6,4" />
+                    <Button Content="打开日志" Style="{StaticResource CompactPillButtonStyle}" Click="ViewLogs_Click" Margin="0,0,6,4" />
+                    <Button x:Name="ExportButton" Content="导出报告" Style="{StaticResource CompactPillButtonStyle}" Click="Export_Click" IsEnabled="False" Margin="0,0,0,4" />
+                  </WrapPanel>
                 </StackPanel>
               </Border>
 
-              <Border Style="{StaticResource CardStyle}">
+              <!-- Right Bento: OpenSSH PowerShell 远端终端 -->
+              <Border Style="{StaticResource InsetGroupCardStyle}" Padding="16,14">
                 <StackPanel>
-                  <StackPanel Orientation="Horizontal">
-                    <art:HostArtwork Symbol="Terminal" Width="20" Height="20" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                    <TextBlock Text="{i18n:Loc Section.Terminal}" Style="{StaticResource SectionTitleStyle}" FontSize="17" VerticalAlignment="Center" />
-                  </StackPanel>
-                  <TextBlock Text="允许已配对的手机直接打开本机 PowerShell 终端。"
-                             Style="{StaticResource BodyMutedStyle}" FontSize="13" TextWrapping="Wrap" Margin="0,6,0,10" />
-                  <Grid Margin="0,0,0,10">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="110"/></Grid.ColumnDefinitions>
-                    <TextBox x:Name="SshUsernameBox" Margin="0,0,8,0" ToolTip="Windows SSH user name" />
-                    <TextBox x:Name="SshPortBox" Grid.Column="1" ToolTip="SSH port" />
-                  </Grid>
-                  <WrapPanel>
-                    <Button Content="Save account" Click="SaveSshDefaults_Click" MinHeight="34" Padding="11,5" Margin="0,0,8,6" />
-                    <Button Content="Install / enable OpenSSH" Click="EnableOpenSsh_Click" MinHeight="34" Padding="11,5" Margin="0,0,8,6" />
-                    <Button Content="Stop OpenSSH" Click="DisableOpenSsh_Click" MinHeight="34" Padding="11,5" Margin="0,0,0,6" />
+                  <DockPanel>
+                    <WrapPanel DockPanel.Dock="Right" VerticalAlignment="Center">
+                      <Button Content="启用" Style="{StaticResource CompactPillButtonStyle}" Click="EnableOpenSsh_Click" Margin="0,0,6,0" />
+                      <Button Content="停止" Style="{StaticResource CompactPillButtonStyle}" Click="DisableOpenSsh_Click" />
+                    </WrapPanel>
+                    <TextBlock Text="OpenSSH 远端终端" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                  </DockPanel>
+                  <TextBlock x:Name="SshTerminalStatusText" Text="Checking the Windows terminal service…" Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,11" />
+                  <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,0,0,11" />
+                  <TextBlock Text="默认登录账户与端口" FontSize="12" Foreground="{DynamicResource SubtleBrush}" Margin="0,0,0,6" />
+                  <WrapPanel VerticalAlignment="Center">
+                    <TextBox x:Name="SshUsernameBox" Width="136" MinHeight="31" Padding="10,4" Margin="0,0,6,4" ToolTip="Windows SSH 账户名" />
+                    <TextBox x:Name="SshPortBox" Width="64" MinHeight="31" Padding="10,4" Margin="0,0,8,4" FontFamily="Cascadia Mono, Consolas" ToolTip="SSH 端口" />
+                    <Button Content="保存" Style="{StaticResource PrimaryCompactPillStyle}" Click="SaveSshDefaults_Click" Margin="0,0,0,4" />
                   </WrapPanel>
-                  <TextBlock x:Name="SshTerminalStatusText" Text="Checking the Windows terminal service…" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,4,0,0" />
                 </StackPanel>
               </Border>
             </art:ResponsiveColumns>
 
-            <!-- Component Health Matrix -->
-            <Expander Header="网络、防火墙与显卡状态明细" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Services}">
+            <!-- Collapsed Expander 1: 展开详细系统与本机自检项 -->
+            <Expander Header="展开详细系统与本机自检项" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Diagnostics}">
               <StackPanel>
-                <Grid Margin="4,8">
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <Border x:Name="DiagnosticsTailscaleDot" Width="9" Height="9" CornerRadius="5" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
-                  <StackPanel Grid.Column="1"><TextBlock Text="Private network" FontWeight="SemiBold" /><TextBlock x:Name="DiagnosticsTailscaleDetail" Text="Checking Tailscale…" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" /></StackPanel>
+                <Border x:Name="LocalHostDiagnosticsPanel" Background="#23252A" BorderBrush="#1CFFFFFF" BorderThickness="1" CornerRadius="12" Padding="14,12" Margin="0,0,0,12">
+                  <StackPanel>
+                    <TextBlock x:Name="LocalHostDiagnosisTitle" Text="正在检查本机连接…" FontSize="14.5" FontWeight="SemiBold" TextWrapping="Wrap" />
+                    <TextBlock x:Name="LocalHostDiagnosisDetail" Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,8" />
+                    <art:HostArtwork x:Name="DiagnosticsStatusIcon" Symbol="Diagnostics" Visibility="Collapsed" Width="1" Height="1"/>
+                    <ItemsControl x:Name="LocalHostDiagnosisRows">
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                          <Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,0" Padding="0,8,0,8">
+                            <Grid>
+                              <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="88" />
+                              </Grid.ColumnDefinitions>
+                              <StackPanel Margin="0,0,12,0">
+                                <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding Detail}" Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
+                              </StackPanel>
+                              <TextBlock Grid.Column="1" Text="{Binding Status}" Foreground="{Binding Color}" FontSize="12" FontWeight="SemiBold" TextAlignment="Right" TextWrapping="Wrap" />
+                            </Grid>
+                          </Border>
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                  </StackPanel>
+                </Border>
+
+                <!-- 5 Component Diagnostic Rows -->
+                <Grid Margin="2,6">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Border x:Name="DiagnosticsTailscaleDot" Width="8" Height="8" CornerRadius="4" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
+                  <StackPanel Grid.Column="1"><TextBlock Text="Private network" FontSize="13" FontWeight="SemiBold" /><TextBlock x:Name="DiagnosticsTailscaleDetail" Text="Checking Tailscale…" Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" /></StackPanel>
                   <TextBlock x:Name="DiagnosticsTailscaleStatus" Grid.Column="2" Text="Checking" Foreground="{DynamicResource MutedBrush}" FontSize="12" FontWeight="SemiBold" />
                 </Grid>
-                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="4,4" />
-                <Grid Margin="4,8">
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <Border x:Name="DiagnosticsSunshineDot" Width="9" Height="9" CornerRadius="5" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
-                  <StackPanel Grid.Column="1"><TextBlock Text="Streaming host" FontWeight="SemiBold" /><TextBlock x:Name="DiagnosticsSunshineDetail" Text="Checking Sunshine…" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" /></StackPanel>
+                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="2,4" />
+                <Grid Margin="2,6">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Border x:Name="DiagnosticsSunshineDot" Width="8" Height="8" CornerRadius="4" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
+                  <StackPanel Grid.Column="1"><TextBlock Text="Streaming host" FontSize="13" FontWeight="SemiBold" /><TextBlock x:Name="DiagnosticsSunshineDetail" Text="Checking Sunshine…" Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" /></StackPanel>
                   <TextBlock x:Name="DiagnosticsSunshineStatus" Grid.Column="2" Text="Checking" Foreground="{DynamicResource MutedBrush}" FontSize="12" FontWeight="SemiBold" />
                 </Grid>
-                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="4,4" />
-                <Grid Margin="4,8">
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <Border x:Name="DiagnosticsEndpointDot" Width="9" Height="9" CornerRadius="5" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
-                  <StackPanel Grid.Column="1"><TextBlock Text="Control endpoint" FontWeight="SemiBold" /><TextBlock x:Name="DiagnosticsEndpointDetail" Text="Checking the local endpoint…" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" /></StackPanel>
+                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="2,4" />
+                <Grid Margin="2,6">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Border x:Name="DiagnosticsEndpointDot" Width="8" Height="8" CornerRadius="4" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
+                  <StackPanel Grid.Column="1"><TextBlock Text="Control endpoint" FontSize="13" FontWeight="SemiBold" /><TextBlock x:Name="DiagnosticsEndpointDetail" Text="Checking the local endpoint…" Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" /></StackPanel>
                   <TextBlock x:Name="DiagnosticsEndpointStatus" Grid.Column="2" Text="Checking" Foreground="{DynamicResource MutedBrush}" FontSize="12" FontWeight="SemiBold" />
                 </Grid>
-                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="4,4" />
-                <Grid Margin="4,8">
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <Border x:Name="DiagnosticsFirewallDot" Width="9" Height="9" CornerRadius="5" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
-                  <StackPanel Grid.Column="1"><TextBlock Text="Windows Firewall" FontWeight="SemiBold" /><TextBlock x:Name="DiagnosticsFirewallDetail" Text="Checking firewall rules…" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" /></StackPanel>
+                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="2,4" />
+                <Grid Margin="2,6">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Border x:Name="DiagnosticsFirewallDot" Width="8" Height="8" CornerRadius="4" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
+                  <StackPanel Grid.Column="1"><TextBlock Text="Windows Firewall" FontSize="13" FontWeight="SemiBold" /><TextBlock x:Name="DiagnosticsFirewallDetail" Text="Checking firewall rules…" Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" /></StackPanel>
                   <TextBlock x:Name="DiagnosticsFirewallStatus" Grid.Column="2" Text="Checking" Foreground="{DynamicResource MutedBrush}" FontSize="12" FontWeight="SemiBold" />
                 </Grid>
-                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="4,4" />
-                <Grid Margin="4,8">
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                  <Border x:Name="DiagnosticsGpuDot" Width="9" Height="9" CornerRadius="5" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
-                  <StackPanel Grid.Column="1"><TextBlock Text="Display adapters" FontWeight="SemiBold" /><TextBlock x:Name="DiagnosticsGpuDetail" Text="Detecting graphics hardware…" Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" /></StackPanel>
+                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="2,4" />
+                <Grid Margin="2,6">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <Border x:Name="DiagnosticsGpuDot" Width="8" Height="8" CornerRadius="4" Background="{DynamicResource SubtleBrush}" VerticalAlignment="Top" Margin="0,5,0,0" />
+                  <StackPanel Grid.Column="1"><TextBlock Text="Display adapters" FontSize="13" FontWeight="SemiBold" /><TextBlock x:Name="DiagnosticsGpuDetail" Text="Detecting graphics hardware…" Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" /></StackPanel>
                   <TextBlock x:Name="DiagnosticsGpuStatus" Grid.Column="2" Text="Checking" Foreground="{DynamicResource MutedBrush}" FontSize="12" FontWeight="SemiBold" />
                 </Grid>
                 <TextBlock x:Name="AdvancedStatusText" Visibility="Collapsed" />
+
+                <!-- Hardware Summary Footer -->
+                <Border Background="#23252A" CornerRadius="11" Padding="12,9" Margin="0,10,0,0">
+                  <WrapPanel>
+                    <TextBlock x:Name="DeviceText" Text="Detecting device…" FontSize="12.5" FontWeight="SemiBold" Margin="0,0,12,0" />
+                    <TextBlock x:Name="SystemText" Text="Detecting Windows and CPU…" Foreground="{DynamicResource MutedBrush}" FontSize="12" Margin="0,0,12,0" />
+                    <TextBlock x:Name="GpuText" Text="Detecting GPU…" Foreground="{DynamicResource WarmAccentBrush}" FontSize="12" TextWrapping="Wrap" />
+                  </WrapPanel>
+                </Border>
               </StackPanel>
             </Expander>
 
-            <!-- Expert Engine Configuration Inspector -->
-            <Expander Header="{i18n:Loc Section.Configuration}" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Configuration}">
+            <!-- Collapsed Expander 2: 高级引擎配置视图 -->
+            <Expander Header="高级引擎配置视图" Style="{StaticResource HostSection}" Tag="{x:Static art:HostSymbol.Configuration}">
               <StackPanel>
                 <TextBlock x:Name="SunshineConfigurationHint"
                            Text="This is an expert editor. PiuLink preserves fields from newer versions and validates before saving."
-                           Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,4,0,12" />
+                           Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,10" />
                 <TextBox x:Name="SunshineConfigurationEditor"
-                         Height="220"
-                         Padding="12,10"
+                         Height="190"
+                         Padding="12,9"
                          AcceptsReturn="True"
                          AcceptsTab="True"
                          VerticalScrollBarVisibility="Auto"
@@ -1122,11 +1257,11 @@
                          TextWrapping="NoWrap"
                          IsEnabled="False"
                          AutomationProperties.Name="Engine configuration" />
-                <WrapPanel Margin="0,12,0,0">
-                  <Button x:Name="LoadSunshineConfigurationButton" Content="Load complete configuration" IsEnabled="False" Click="LoadSunshineConfiguration_Click" />
-                  <Button x:Name="SaveSunshineConfigurationButton" Content="Save and restart" Style="{StaticResource PrimaryButtonStyle}" Margin="8,0,0,0" IsEnabled="False" Click="SaveSunshineConfiguration_Click" />
+                <WrapPanel Margin="0,10,0,0">
+                  <Button x:Name="LoadSunshineConfigurationButton" Content="Load complete configuration" Style="{StaticResource CompactPillButtonStyle}" IsEnabled="False" Click="LoadSunshineConfiguration_Click" />
+                  <Button x:Name="SaveSunshineConfigurationButton" Content="Save and restart" Style="{StaticResource PrimaryCompactPillStyle}" Margin="8,0,0,0" IsEnabled="False" Click="SaveSunshineConfiguration_Click" />
                 </WrapPanel>
-                <TextBlock x:Name="SunshineConfigurationStatusText" Text="Connect secure control to load settings." Style="{StaticResource BodyMutedStyle}" FontSize="12.5" TextWrapping="Wrap" Margin="0,10,0,0" />
+                <TextBlock x:Name="SunshineConfigurationStatusText" Text="Connect secure control to load settings." Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" Margin="0,8,0,0" />
               </StackPanel>
             </Expander>
           </StackPanel>

@@ -20,11 +20,11 @@ const WIDTH: i32 = 420;
 const HEIGHT: i32 = 174;
 const REFRESH: usize = 1;
 const OVERLAY_OPACITY: u8 = 245;
-const BG: u32 = color(14, 36, 42);
-const PLATE: u32 = color(25, 55, 61);
-const EDGE: u32 = color(59, 92, 90);
-const TEXT: u32 = color(223, 242, 236);
-const ACTIVE: u32 = color(151, 238, 195);
+const BG: u32 = color(21, 22, 25);
+const PLATE: u32 = color(34, 36, 41);
+const EDGE: u32 = color(52, 54, 60);
+const TEXT: u32 = color(244, 244, 246);
+const ACTIVE: u32 = color(242, 242, 245);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct VirtualPadState {
@@ -409,10 +409,26 @@ impl Overlay {
 
     unsafe fn paint(&self, window: HWND) {
         let mut paint = PAINTSTRUCT::default();
-        let dc = BeginPaint(window, &mut paint);
-        if dc.is_null() {
+        let screen_dc = BeginPaint(window, &mut paint);
+        if screen_dc.is_null() {
             return;
         }
+        let w = self.canvas.width.max(1);
+        let h = self.canvas.height.max(1);
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mem_bmp = if !mem_dc.is_null() {
+            CreateCompatibleBitmap(screen_dc, w, h)
+        } else {
+            null_mut()
+        };
+        let (dc, old_bmp) = if !mem_dc.is_null() && !mem_bmp.is_null() {
+            (mem_dc, SelectObject(mem_dc, mem_bmp))
+        } else {
+            (screen_dc, null_mut())
+        };
+        let bg_brush = CreateSolidBrush(BG);
+        FillRect(dc, &RECT { left: 0, top: 0, right: w, bottom: h }, bg_brush);
+        DeleteObject(bg_brush);
         let key_font = font((15 * self.canvas.height / HEIGHT).max(9));
         let plate_font = font((12 * self.canvas.height / HEIGHT).max(8));
         let prior = SelectObject(dc, key_font);
@@ -450,7 +466,7 @@ impl Overlay {
                     key.circle,
                 );
             }
-            label(dc, &mut rect, key.name, if active { BG } else { TEXT });
+            label(dc, &mut rect, key.name, if active { color(20, 21, 23) } else { TEXT });
         }
         let axes = [
             [sample.axes[0], sample.axes[1]],
@@ -477,6 +493,14 @@ impl Overlay {
         SelectObject(dc, prior);
         DeleteObject(key_font);
         DeleteObject(plate_font);
+        if dc == mem_dc {
+            BitBlt(screen_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(mem_bmp);
+        }
+        if !mem_dc.is_null() {
+            DeleteDC(mem_dc);
+        }
         EndPaint(window, &paint);
     }
 }
@@ -653,19 +677,12 @@ unsafe fn label(dc: HDC, area: &mut RECT, text: &str, ink: u32) {
 }
 
 unsafe fn shape(dc: HDC, area: RECT, background: u32, border: u32, circle: bool) {
-    let brush = CreateSolidBrush(background);
-    let pen = CreatePen(PS_SOLID, 1, border);
-    let old_brush = SelectObject(dc, brush);
-    let old_pen = SelectObject(dc, pen);
-    if circle {
-        Ellipse(dc, area.left, area.top, area.right, area.bottom);
+    let radius = if circle {
+        (area.bottom - area.top).max(2)
     } else {
-        RoundRect(dc, area.left, area.top, area.right, area.bottom, 11, 11);
-    }
-    SelectObject(dc, old_pen);
-    SelectObject(dc, old_brush);
-    DeleteObject(pen);
-    DeleteObject(brush);
+        (11 * (area.bottom - area.top) / 24).max(6)
+    };
+    crate::chrome::rounded(dc, area, radius, background, Some(border));
 }
 
 const fn color(red: u8, green: u8, blue: u8) -> u32 {

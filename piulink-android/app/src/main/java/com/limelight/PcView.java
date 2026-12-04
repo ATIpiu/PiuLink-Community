@@ -220,7 +220,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         tvContinue = findViewById(R.id.tvContinue);
         if (touchHome) {
             View body = findViewById(R.id.computersPage);
-            int maxWidth = Math.round(880 * getResources().getDisplayMetrics().density);
+            int maxWidth = Math.round(940 * getResources().getDisplayMetrics().density);
             ((View) body.getParent()).addOnLayoutChangeListener((page, left, top, right, bottom, ol, ot, or, ob) -> {
                 int width = Math.min(right - left, maxWidth);
                 ViewGroup.LayoutParams params = body.getLayoutParams();
@@ -262,12 +262,20 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         homeTabs = new com.limelight.piulink.HomeTabs(this);
         homeTabs.settings.select(savedSettingsSection);
         homeTabs.select(savedHomeTab);
-        findViewById(R.id.manuallyAddPc).setOnClickListener(v -> openAddComputer());
+        View addPc = findViewById(R.id.manuallyAddPc);
+        addPc.setOnClickListener(v -> openAddComputer());
+        com.limelight.utils.FluidMotion.installPressSpring(addPc);
         View history = findViewById(R.id.homeHistory);
-        if (history != null) history.setOnClickListener(v -> openRoutePicker(null));
+        if (history != null) {
+            history.setOnClickListener(v -> openRoutePicker(null));
+            com.limelight.utils.FluidMotion.installPressSpring(history);
+        }
         View emptyAddComputerButton = findViewById(R.id.emptyAddPcButton);
         View emptyTailscaleButton = findViewById(R.id.emptyTailscaleButton);
         View emptyHelpButton = findViewById(R.id.emptyHelpButton);
+        for (View emptyBtn : new View[]{emptyAddComputerButton, emptyTailscaleButton, emptyHelpButton}) {
+            if (emptyBtn != null) com.limelight.utils.FluidMotion.installPressSpring(emptyBtn);
+        }
 
         emptyAddComputerButton.setOnClickListener(new OnClickListener() {
             @Override

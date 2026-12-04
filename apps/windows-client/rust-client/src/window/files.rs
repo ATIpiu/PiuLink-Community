@@ -66,7 +66,7 @@ impl Window {
             return;
         }
         if self.page != Page::Home {
-            self.status("在「远程控制」页选择接收设备后，可把文件或文件夹拖入窗口。");
+            self.status("在「连接」页选择接收设备后，可把文件或文件夹拖入窗口。");
             return;
         }
         let Some(device) = self.selected() else {
@@ -94,48 +94,44 @@ impl Window {
         };
         let target = device.target().to_owned();
         let destination = device.name.clone();
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        let add = |id, name| AppendMenuW(menu, MF_STRING, id, wide(name).as_ptr());
-        add(1, "发送文件…");
-        add(5, "发送文件夹…");
-        if self.file_receiver.is_some() {
-            add(3, "停止接收");
-        } else {
-            add(2, "接收这台设备的文件或文件夹");
-        }
-        add(4, "打开接收文件夹");
+        let receiving = self.file_receiver.is_some();
+        let items = vec![
+            "发送文件…".to_owned(),
+            "发送文件夹…".to_owned(),
+            if receiving {
+                "停止接收文件".to_owned()
+            } else {
+                "接收这台设备的文件或文件夹".to_owned()
+            },
+            "打开接收文件夹".to_owned(),
+        ];
         let mut position = RECT::default();
         GetWindowRect(self.controls.file_transfer, &mut position);
-        let selected = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN,
-            position.left,
-            position.bottom,
-            0,
+        let selected = style::popovers::open_popover_menu(
             self.root,
-            null(),
+            position,
+            &items,
+            None,
+            self.appearance.dark(),
         );
-        DestroyMenu(menu);
         match selected {
-            1 => match pick_files(self.root) {
+            Some(0) => match pick_files(self.root) {
                 Ok(paths) if paths.is_empty() => {}
                 Ok(paths) => self.start_files(target, Some(paths)),
                 Err(message) => self.status(&message),
             },
-            5 => match pick_folders(self.root) {
+            Some(1) => match pick_folders(self.root) {
                 Ok(paths) if paths.is_empty() => {}
                 Ok(paths) => self.confirm_paths(target, &destination, paths),
                 Err(message) => self.status(&message),
             },
-            2 => self.start_files(target, None),
-            3 => {
+            Some(2) if !receiving => self.start_files(target, None),
+            Some(2) => {
                 self.file_receiver = None;
+                InvalidateRect(self.controls.file_transfer, null(), 0);
                 self.status("已停止接收。");
             }
-            4 => match inbox().and_then(|folder| {
+            Some(3) => match inbox().and_then(|folder| {
                 std::fs::create_dir_all(&folder)
                     .map_err(|error| format!("无法创建接收目录（{error}）。"))?;
                 std::process::Command::new("explorer.exe")

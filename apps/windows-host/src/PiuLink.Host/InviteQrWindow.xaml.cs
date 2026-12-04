@@ -2,6 +2,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Windows;
 using System.Windows.Media.Imaging;
+using PiuLink.Desktop;
 using PiuLink.Rendezvous;
 
 namespace PiuLink.Host;
@@ -13,6 +14,7 @@ internal partial class InviteQrWindow : Window
     internal InviteQrWindow(HostInvite invitation)
     {
         InitializeComponent();
+        FluidWindowMotion.Attach(this, RootCard);
         MaxHeight = SystemParameters.WorkArea.Height;
         InvitationTag = CreateInvitationTag(invitation);
         var png = QRCoder.PngByteQRCodeHelper.GetQRCode(invitation.Link, QRCoder.QRCodeGenerator.ECCLevel.M, 8);

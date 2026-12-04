@@ -4,10 +4,11 @@
     android:id="@+id/connectionTopBar"
     android:layout_width="match_parent"
     android:layout_height="64dp"
-    android:orientation="horizontal"
     android:gravity="center_vertical"
-    android:paddingStart="12dp"
+    android:orientation="horizontal"
+    android:paddingStart="16dp"
     android:paddingEnd="20dp">
+
     <ImageButton
         android:id="@+id/addPcBackButton"
         android:layout_width="@dimen/piulink_touch_target"
@@ -18,12 +19,14 @@
         android:scaleType="centerInside"
         android:src="@drawable/ic_back"
         android:tint="@color/piulink_text_primary" />
+
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="@string/piulink_home_title"
+        android:layout_marginStart="12dp"
         android:fontFamily="sans-serif-medium"
-        android:textSize="21sp"
+        android:letterSpacing="-0.01"
+        android:text="@string/piulink_home_title"
         android:textColor="@color/piulink_text_primary"
-        android:layout_marginStart="12dp" />
+        android:textSize="18sp" />
 </LinearLayout>
