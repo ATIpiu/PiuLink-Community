@@ -113,6 +113,9 @@ bool pl_client_engine_verified_lan_route(const char *address, uint16_t http_port
  * from another thread while start is pending. */
 bool pl_client_engine_register_callbacks(const PlClientCallbacks *callbacks);
 int32_t pl_client_engine_start(const PlClientStartConfig *cfg);
+// -1 keeps the fixed rate; 0 balances, 1 favors quality, and 2 favors stability.
+// Enable automatic tuning only after selecting a verified LAN route.
+int32_t pl_client_engine_start_with_bitrate(const PlClientStartConfig *cfg, int32_t tuning);
 void pl_client_engine_stop(void);
 void pl_client_engine_interrupt(void);
 void pl_client_engine_request_idr(void);

@@ -228,7 +228,10 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     memcpy(params.ri_aes_key, config->remoteInputAesKey, sizeof(params.ri_aes_key));
 
     atomic_store(&usingRust, true);
-    int status = pl_client_engine_register_callbacks(&callbacks) ? pl_client_engine_start(&params) : -1;
+    // The caller has already verified the direct LAN route for this engine.
+    int tuning = (int)PLBitrateMode(NSUserDefaults.standardUserDefaults) - 1;
+    int status = pl_client_engine_register_callbacks(&callbacks)
+        ? pl_client_engine_start_with_bitrate(&params, tuning) : -1;
     if (status) PLStopRustSession();
     return status;
 }

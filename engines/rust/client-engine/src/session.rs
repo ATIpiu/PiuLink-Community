@@ -17,6 +17,7 @@ use crate::{
     audio::AudioReceiver,
     platform,
     control::{ControlStream, IncomingControl},
+    live_bitrate::{LiveBitrate, VideoRateSample},
     net_utils::{
         STAGE_AUDIO_STREAM_INIT, STAGE_AUDIO_STREAM_START, STAGE_CONTROL_STREAM_INIT,
         STAGE_CONTROL_STREAM_START, STAGE_INPUT_STREAM_INIT, STAGE_INPUT_STREAM_START,
@@ -52,6 +53,7 @@ struct SharedTelemetry {
     piulink_acks: [AtomicI32; 4],
     video_frames_seen: AtomicU32,
     video_frames_decoded: AtomicU32,
+    bitrate_sample: Option<Mutex<Option<VideoRateSample>>>,
     sunshine: bool,
     modern_gen5: bool,
     feature_flags: u32,
@@ -210,6 +212,10 @@ fn monotonic_millis() -> i64 {
 }
 
 pub fn start_connection(params: StartParams) -> i32 {
+    start_connection_with_bitrate(params, None)
+}
+
+pub(crate) fn start_connection_with_bitrate(params: StartParams, tuning: Option<i32>) -> i32 {
     let Ok(_lifecycle) = SESSION_LIFECYCLE.try_lock() else {
         return -2;
     };
@@ -223,7 +229,7 @@ pub fn start_connection(params: StartParams) -> i32 {
         }
     }
     stop_active_session();
-    let result = start_session(params, &stopped);
+    let result = start_session(params, tuning, &stopped);
     if result != 0 {
         if let Ok(mut current) = SESSION_STOP.lock() {
             *current = None;
@@ -232,7 +238,7 @@ pub fn start_connection(params: StartParams) -> i32 {
     result
 }
 
-fn start_session(mut params: StartParams, stopped: &Arc<AtomicBool>) -> i32 {
+fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<AtomicBool>) -> i32 {
     if stopped.load(Ordering::Acquire) {
         return -4;
     }
@@ -261,6 +267,14 @@ fn start_session(mut params: StartParams, stopped: &Arc<AtomicBool>) -> i32 {
         }
     };
     platform::cl_stage_complete(STAGE_NAME_RESOLUTION);
+
+    let live_bitrate = tuning.filter(|_| version[3] < 0).and_then(|tuning| {
+        LiveBitrate::new(params.width, params.height, params.fps, params.bitrate_kbps, tuning)
+    });
+    if let Some(rate) = live_bitrate.as_ref() {
+        params.bitrate_kbps = rate.initial();
+        eprintln!("PiuLink live bitrate starting at {} kbps", params.bitrate_kbps);
+    }
 
     // Stage 3: Audio stream init
     platform::cl_stage_starting(STAGE_AUDIO_STREAM_INIT);
@@ -430,6 +444,7 @@ fn start_session(mut params: StartParams, stopped: &Arc<AtomicBool>) -> i32 {
         ],
         video_frames_seen: AtomicU32::new(0),
         video_frames_decoded: AtomicU32::new(0),
+        bitrate_sample: live_bitrate.as_ref().map(|_| Mutex::new(None)),
         sunshine: version[3] < 0,
         modern_gen5: version[0] >= 5,
         feature_flags: setup.sunshine_feature_flags,
@@ -488,7 +503,7 @@ fn start_session(mut params: StartParams, stopped: &Arc<AtomicBool>) -> i32 {
     let control_thread = thread::Builder::new()
         .name("pl-control".into())
         .spawn(move || {
-            run_control_loop(&mut control, cmd_rx, ctrl_stop, ctrl_tel, ctrl_term);
+            run_control_loop(&mut control, cmd_rx, ctrl_stop, ctrl_tel, ctrl_term, live_bitrate);
         })
         .expect("spawn pl-control");
 
@@ -535,8 +550,31 @@ fn run_video_loop(
     let mut first_frame_decoded = false;
     let mut needs_idr = true;
     let mut dgram = [0u8; 4096];
+    let mut window_started = started;
+    let mut window_bytes = 0u64;
+    let mut window_received = 0i32;
+    let mut window_lost = 0i32;
+    let mut previous_frame: Option<u32> = None;
 
     while !stopped.load(Ordering::Acquire) {
+        if let Some(sample) = &telemetry.bitrate_sample {
+            let elapsed = window_started.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                if window_received > 0 {
+                    if let Ok(mut slot) = sample.lock() {
+                        *slot = Some(VideoRateSample {
+                            kbps: (window_bytes * 8 / elapsed.as_millis() as u64) as i32,
+                            lost: window_lost,
+                            frames: window_received + window_lost,
+                        });
+                    }
+                }
+                window_started = Instant::now();
+                window_bytes = 0;
+                window_received = 0;
+                window_lost = 0;
+            }
+        }
         if last_ping.elapsed() >= Duration::from_millis(500) {
             send_media_ping(&sock, ping_token.as_ref(), &mut ping_seq);
             last_ping = Instant::now();
@@ -556,6 +594,16 @@ fn run_video_loop(
                 }
                 match ev {
                     ReceiveEvent::Frame(unit) => {
+                        if telemetry.bitrate_sample.is_some() {
+                            if let Some(previous) = previous_frame.replace(unit.number) {
+                                let gap = unit.number.wrapping_sub(previous);
+                                if (1..=480).contains(&gap) {
+                                    window_lost += gap as i32 - 1;
+                                }
+                            }
+                            window_bytes += unit.bytes.len() as u64;
+                            window_received += 1;
+                        }
                         if unit.keyframe {
                             needs_idr = false;
                         }
@@ -664,8 +712,10 @@ fn run_control_loop(
     stopped: Arc<AtomicBool>,
     telemetry: Arc<SharedTelemetry>,
     terminated: Arc<AtomicBool>,
+    mut live_bitrate: Option<LiveBitrate>,
 ) {
     let mut last_rtt_update = Instant::now();
+    let started = last_rtt_update;
     while !stopped.load(Ordering::Acquire) {
         let seen = telemetry.video_frames_seen.load(Ordering::Relaxed);
         let decoded = telemetry.video_frames_decoded.load(Ordering::Acquire);
@@ -733,6 +783,9 @@ fn run_control_loop(
                     platform::cl_set_hdr_mode(enabled, metadata.as_ref().map(|m| &m[..]));
                 }
                 IncomingControl::PiuLinkAck { op, value } => {
+                    if let Some(rate) = &mut live_bitrate {
+                        rate.acknowledge(op as i32, value);
+                    }
                     if let Some(slot) = telemetry.piulink_acks.get(op as usize) {
                         slot.store(value, Ordering::Release);
                     }
@@ -763,6 +816,19 @@ fn run_control_loop(
                 telemetry.rtt_packed.store(packed, Ordering::Relaxed);
             }
             last_rtt_update = Instant::now();
+        }
+
+        if decoded > 0 {
+            if let Some(rate) = &mut live_bitrate {
+                let sample = telemetry.bitrate_sample.as_ref()
+                    .and_then(|sample| sample.lock().ok()?.take());
+                let rtt = (telemetry.rtt_packed.load(Ordering::Relaxed) >> 32) as i32;
+                if let Some((op, value)) =
+                    rate.poll(started.elapsed().as_millis() as i64, sample, rtt.max(0))
+                {
+                    let _ = control.send_piulink_control(op, value);
+                }
+            }
         }
 
         thread::sleep(Duration::from_millis(2));

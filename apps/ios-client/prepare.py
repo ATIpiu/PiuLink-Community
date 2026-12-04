@@ -79,6 +79,7 @@ def main():
         apply_patch("cloud-home", "--unidiff-zero")
         apply_patch("settings-preset-selection", "--unidiff-zero")
         apply_patch("shared-rust-audio-diagnostics", "--unidiff-zero")
+        apply_patch("live-bitrate", "--unidiff-zero")
         for name in ("PLAndroidTheme.h", "PLAndroidHome.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m"):

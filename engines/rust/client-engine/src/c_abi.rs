@@ -267,6 +267,13 @@ pub unsafe extern "C" fn pl_client_engine_register_callbacks(callbacks: *const P
 
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_engine_start(cfg: *const PlClientStartConfig) -> i32 {
+    pl_client_engine_start_with_bitrate(cfg, -1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_engine_start_with_bitrate(
+    cfg: *const PlClientStartConfig, tuning: i32,
+) -> i32 {
     if cfg.is_null() {
         return -1;
     }
@@ -278,7 +285,7 @@ pub unsafe extern "C" fn pl_client_engine_start(cfg: *const PlClientStartConfig)
         return -1;
     };
     ACTIVE_C_SESSION.store(true, std::sync::atomic::Ordering::Release);
-    let rc = session::start_connection(StartParams {
+    let rc = session::start_connection_with_bitrate(StartParams {
         address,
         app_version,
         rtsp_session_url: opt_cstr(c.rtsp_session_url),
@@ -297,7 +304,7 @@ pub unsafe extern "C" fn pl_client_engine_start(cfg: *const PlClientStartConfig)
         video_capabilities: c.video_capabilities,
         color_space: c.color_space,
         color_range: c.color_range,
-    });
+    }, (0..=2).contains(&tuning).then_some(tuning));
     if rc != 0 {
         ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
     }

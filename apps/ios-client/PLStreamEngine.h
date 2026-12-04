@@ -8,6 +8,12 @@
 #include <stdint.h>
 
 static NSString *const PLSharedRustClientPreference = @"PiuLink.SharedRustClient";
+static NSString *const PLBitrateModePreference = @"PiuLink.BitrateMode";
+
+static inline NSInteger PLBitrateMode(NSUserDefaults *defaults) {
+    NSInteger mode = [defaults integerForKey:PLBitrateModePreference];
+    return mode >= 0 && mode <= 3 ? mode : 0;
+}
 
 static inline BOOL PLSharedRustClientEnabled(NSUserDefaults *defaults) {
     return [defaults objectForKey:PLSharedRustClientPreference] == nil ||
