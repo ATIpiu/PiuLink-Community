@@ -41,6 +41,7 @@ void PLCompleteRustVideoFrame(VIDEO_FRAME_HANDLE handle, int status);
 int PLPendingRustVideoFrames(void);
 void PLRequestIdrFrame(void);
 bool PLGetEstimatedRttInfo(uint32_t *rtt, uint32_t *variance);
+void PLSetPictureInPictureAudioPaused(BOOL paused);
 
 int PLSendMouseMoveEvent(short dx, short dy);
 int PLSendMousePositionEvent(short x, short y, short width, short height);
