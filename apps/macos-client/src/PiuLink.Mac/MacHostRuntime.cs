@@ -21,7 +21,8 @@ internal sealed record MacHostSessionReply(bool Ok, MacHostSession? Session, str
 internal sealed record MacHostMicrophoneDevice(string Id, string Name);
 internal sealed record MacHostMicrophoneStatus(bool Enabled, string? DeviceId, string? DeviceName, bool Active);
 internal sealed record MacHostVirtualDisplay(uint Id, int Width, int Height, int Fps);
-internal sealed record MacHostVirtualDisplayState(bool Ok, bool Available, MacHostVirtualDisplay[] Displays, string? Error);
+internal sealed record MacHostVirtualDisplayState(bool Ok, bool Available, MacHostVirtualDisplay[] Displays, string? Error,
+    string? Reason = null);
 internal sealed record MacHostTrustedDevice(string Fingerprint, string Name)
 {
     public override string ToString() => $"{Name} · {Fingerprint[..16]}";

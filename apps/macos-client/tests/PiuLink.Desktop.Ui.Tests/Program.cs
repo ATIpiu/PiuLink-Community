@@ -292,6 +292,10 @@ internal static class Program
                 Check(!Control<Button>("创建虚拟屏幕").IsEnabled && !Control<Button>("移除虚拟屏幕").IsEnabled &&
                       !Control<Button>("刷新虚拟屏幕").IsEnabled,
                     "Mac virtual displays require a running and verified Host preview and do not start automatically");
+                Check(MainWindow.HostVirtualDisplayUnavailableMessage("desktop_locked").Contains("解锁") &&
+                      MainWindow.HostVirtualDisplayUnavailableMessage("desktop_unavailable").Contains("登录") &&
+                      MainWindow.HostVirtualDisplayUnavailableMessage("virtual_display_unsupported").Contains("无法创建"),
+                    "Mac virtual display diagnostics distinguish a locked screen from unsupported preview");
                 var virtualResolution = window.GetVisualDescendants().OfType<ComboBox>()
                     .Single(box => box.Items.Any(item => item?.ToString() == "2732 × 2048"));
                 var virtualRefresh = window.GetVisualDescendants().OfType<ComboBox>()

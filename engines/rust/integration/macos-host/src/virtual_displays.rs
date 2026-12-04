@@ -30,13 +30,32 @@ pub(crate) struct Display {
 #[derive(Deserialize)]
 struct Capability {
     available: bool,
+    reason: Option<UnavailableReason>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UnavailableReason {
+    DesktopLocked,
+    DesktopUnavailable,
+    VirtualDisplayUnsupported,
+}
+
+impl UnavailableReason {
+    fn code(self) -> &'static str {
+        match self {
+            Self::DesktopLocked => "desktop_locked",
+            Self::DesktopUnavailable => "desktop_unavailable",
+            Self::VirtualDisplayUnsupported => "virtual_display_unsupported",
+        }
+    }
 }
 
 type CommandResult<T> = Result<T, &'static str>;
 
 pub(crate) struct VirtualDisplays {
     helper: Option<PathBuf>,
-    capability: Option<(Instant, bool)>,
+    capability: Option<(Instant, Option<&'static str>)>,
     displays: Vec<Owned>,
 }
 
@@ -57,17 +76,25 @@ impl VirtualDisplays {
     }
 
     pub(crate) fn available(&mut self) -> bool {
+        self.unavailable_reason().is_none()
+    }
+
+    pub(crate) fn unavailable_reason(&mut self) -> Option<&'static str> {
         let Some(helper) = self.helper.as_ref() else {
-            return false;
+            return Some("unsupported");
         };
-        if let Some((cached, available)) = self.capability {
+        if let Some((cached, reason)) = self.capability {
             if cached.elapsed() < PROBE_TTL {
-                return available;
+                return reason;
             }
         }
-        let available = check(helper).unwrap_or(false);
-        self.capability = Some((Instant::now(), available));
-        available
+        let reason = match check(helper) {
+            Ok(Capability { available: true, .. }) => None,
+            Ok(Capability { reason: Some(reason), .. }) => Some(reason.code()),
+            _ => Some("driver_unavailable"),
+        };
+        self.capability = Some((Instant::now(), reason));
+        reason
     }
 
     pub(crate) fn displays(&mut self) -> Vec<Display> {
@@ -135,10 +162,8 @@ impl VirtualDisplays {
         physical_capture: bool,
     ) -> (Option<usize>, &'static str) {
         self.reap();
-        if self.helper.is_none() {
-            (None, "unsupported")
-        } else if !self.available() {
-            (None, "driver_unavailable")
+        if let Some(reason) = self.unavailable_reason() {
+            (None, reason)
         } else if !physical_capture {
             (None, "physical_capture_required")
         } else if self.displays.len() >= CAPACITY {
@@ -317,13 +342,12 @@ impl Drop for Helper {
     }
 }
 
-fn check(path: &Path) -> io::Result<bool> {
+fn check(path: &Path) -> io::Result<Capability> {
     let mut helper = Helper::launch(path, &["--check"], false)?;
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let output = helper.read(deadline, false)?;
     helper.wait_success(deadline)?;
-    let capability: Capability = serde_json::from_slice(&output)?;
-    Ok(capability.available)
+    Ok(serde_json::from_slice(&output)?)
 }
 
 fn create(
@@ -369,6 +393,24 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 pub(crate) mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn reports_locked_or_unavailable_preview_without_enabling_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("PiuLinkVirtualDisplay");
+        for (json, expected) in [
+            (r#"{"available":false,"reason":"desktop_locked"}"#, "desktop_locked"),
+            (r#"{"available":false,"reason":"desktop_unavailable"}"#, "desktop_unavailable"),
+            (r#"{"available":false,"reason":"virtual_display_unsupported"}"#, "virtual_display_unsupported"),
+            (r#"{"available":false}"#, "driver_unavailable"),
+        ] {
+            fs::write(&helper, format!("#!/bin/sh\nprintf '%s\\n' '{json}'\n")).unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut displays = VirtualDisplays::new(&root.path().join("PiuLinkCapture"), true);
+            assert_eq!(displays.creation_capability(true), (None, expected));
+            assert_eq!(displays.create(1920, 1080, 60), Err("virtual_displays_unavailable"));
+        }
+    }
 
     pub(crate) fn fixture(root: &Path, enabled: bool) -> VirtualDisplays {
         let helper = root.join("PiuLinkVirtualDisplay");

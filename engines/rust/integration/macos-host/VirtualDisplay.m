@@ -87,23 +87,28 @@ static BOOL boolean_value(id value, BOOL requested) {
         && CFBooleanGetValue((__bridge CFBooleanRef)value) == requested;
 }
 
-static BOOL desktop_available(void) {
+static const char *desktop_unavailable_reason(void) {
     NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
     id on_console = session[(__bridge NSString *)kCGSessionOnConsoleKey];
     id login_done = session[(__bridge NSString *)kCGSessionLoginDoneKey];
     id user = session[(__bridge NSString *)kCGSessionUserIDKey];
     if (!boolean_value(on_console, YES) || !boolean_value(login_done, YES) ||
         ![user isKindOfClass:[NSNumber class]] || [user unsignedLongValue] != geteuid()) {
-        return NO;
+        return "desktop_unavailable";
     }
     id locked = session[@"CGSSessionScreenIsLocked"];
-    if (locked != nil && !boolean_value(locked, NO)) return NO;
+    if (boolean_value(locked, YES)) return "desktop_locked";
+    if (locked != nil && !boolean_value(locked, NO)) return "desktop_unavailable";
 
     uint32_t active = 0;
-    if (CGGetActiveDisplayList(0, NULL, &active) != kCGErrorSuccess) return NO;
+    if (CGGetActiveDisplayList(0, NULL, &active) != kCGErrorSuccess) return "desktop_unavailable";
     // Some systems omit the lock marker while unlocked. When there is also
     // no drawable desktop, the process cannot safely assume it is unlocked.
-    return locked != nil || active != 0;
+    return locked != nil || active != 0 ? NULL : "desktop_unavailable";
+}
+
+static BOOL desktop_available(void) {
+    return desktop_unavailable_reason() == NULL;
 }
 
 static BOOL parse_decimal(const char *text, unsigned limit, unsigned *output) {
@@ -323,8 +328,10 @@ static int run(int argc, const char **argv) {
     PreviewClasses classes;
     if (argc == 2 && strcmp(argv[1], "--check") == 0) {
         // The probe invokes no private methods and registers no display.
-        BOOL available = desktop_available() && load_classes(&classes);
-        printf("{\"available\":%s}\n", available ? "true" : "false");
+        const char *reason = desktop_unavailable_reason();
+        if (reason == NULL && !load_classes(&classes)) reason = "virtual_display_unsupported";
+        if (reason != NULL) printf("{\"available\":false,\"reason\":\"%s\"}\n", reason);
+        else puts("{\"available\":true}");
         return 0;
     }
     Geometry initial;

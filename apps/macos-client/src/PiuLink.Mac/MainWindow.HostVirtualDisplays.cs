@@ -6,6 +6,14 @@ public sealed partial class MainWindow
 {
     private static string VirtualDisplayName(uint id) => $"虚拟屏幕 {id}";
 
+    internal static string HostVirtualDisplayUnavailableMessage(string? reason) => reason switch
+    {
+        "desktop_locked" => "Mac 已锁屏。解锁后点击「刷新虚拟屏幕」。",
+        "desktop_unavailable" => "当前没有可用的 macOS 登录桌面。登录后刷新虚拟屏幕。",
+        "virtual_display_unsupported" => "当前 macOS 无法创建此版本的虚拟屏幕。",
+        _ => "当前主机不支持虚拟屏幕预览。",
+    };
+
     private sealed class HostVirtualDisplayPanel
     {
         private const int MaxDisplays = 4;
@@ -127,7 +135,7 @@ public sealed partial class MainWindow
                 : message ?? (snapshot switch
                 {
                     null => "等待主机返回虚拟屏幕状态。",
-                    { Available: false } => "当前主机不支持虚拟屏幕预览。",
+                    { Available: false } state => HostVirtualDisplayUnavailableMessage(state.Reason),
                     _ when selectedIsCaptured => "正在串流这块虚拟屏幕。请先切换屏幕或结束串流。",
                     _ when !atLimit => "可创建虚拟屏幕。",
                     _ => string.Empty
@@ -159,7 +167,7 @@ public sealed partial class MainWindow
                 displays.ItemsSource = choices;
                 displays.SelectedItem = choices.FirstOrDefault(choice => choice.Display.Id == selectedId) ?? choices.FirstOrDefault();
                 message = reply.Ok ? success
-                    : !reply.Available ? "当前主机不支持虚拟屏幕预览。"
+                    : !reply.Available ? HostVirtualDisplayUnavailableMessage(reply.Reason)
                     : reply.Error == "display_in_use" ? "主机正在使用这块虚拟屏幕。请先切换屏幕或结束串流。"
                     : "主机未完成虚拟屏幕操作。请刷新后重试。";
                 if (mutation && reply.Ok && RefreshCaptureInventory is { } refreshCaptureInventory)

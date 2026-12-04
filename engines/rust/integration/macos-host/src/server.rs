@@ -1284,12 +1284,13 @@ impl Host {
             _ => Err("invalid_request"),
         };
         let mut virtuals = self.virtual_displays.lock().unwrap();
-        let available = virtuals.available();
+        let reason = virtuals.unavailable_reason();
+        let available = reason.is_none();
         let displays = virtuals.displays();
         match result {
-            Ok(()) => json!({"ok":true, "available":available, "displays":displays}),
+            Ok(()) => json!({"ok":true, "available":available, "reason":reason, "displays":displays}),
             Err(error) => {
-                json!({"ok":false, "available":available, "displays":displays, "error":error})
+                json!({"ok":false, "available":available, "reason":reason, "displays":displays, "error":error})
             }
         }
     }

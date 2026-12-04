@@ -220,7 +220,8 @@ public sealed partial class MainWindow
                 superScreen.IsEnabled = !pending;
                 outputs.IsEnabled = create.IsEnabled = capture.IsEnabled = remove.IsEnabled = !pending;
                 outputControls.IsVisible = windowsSuperScreen.HasValue || current is { } snapshot && (HasSessionOutputs(snapshot) || snapshot.CreateStatus is
-                        "driver_required" or "enable_driver" or "driver_unavailable" or "physical_capture_required" or "limit_reached");
+                        "driver_required" or "enable_driver" or "driver_unavailable" or "physical_capture_required" or "limit_reached" or
+                        "desktop_locked" or "desktop_unavailable" or "virtual_display_unsupported");
             }
 
             void ShowOutputs(HostCompanionClient.LiveSessionModes? snapshot)
@@ -240,6 +241,8 @@ public sealed partial class MainWindow
                     "driver_required" => "Host 需要安装虚拟屏幕驱动。",
                     "enable_driver" => "请在 Host 上启用虚拟屏幕驱动。",
                     "driver_unavailable" => "Host 的虚拟屏幕功能暂不可用。",
+                    "desktop_locked" or "desktop_unavailable" or "virtual_display_unsupported" =>
+                        HostVirtualDisplayUnavailableMessage(snapshot.CreateStatus),
                     "physical_capture_required" => "请先切回物理屏幕，再创建虚拟屏幕。",
                     "limit_reached" => "Host 已达到虚拟屏幕数量上限。",
                     _ => ""
