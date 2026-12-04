@@ -103,18 +103,40 @@ const APP_FAVORITE: u16 = 154;
 const CONNECTION_HEADING: u16 = 155;
 const COPY_LOCAL_INVITE: u16 = 156;
 const SHOW_LOCAL_QR: u16 = 157;
+const MORE_RESOLUTIONS: u16 = 158;
+const FPS_PRESET_EXT: u16 = 160;
 
 const UI_ANIM_TIMER: usize = 2;
 const LOCAL_HOST_TIMER: usize = 3;
 const COPY_FEEDBACK_TIMER: usize = 4;
 
 const RESOLUTION_PRESETS: [(&str, &str); 4] = [
-    ("720p", "1280x720"),
     ("1080p", "1920x1080"),
-    ("1440p", "2560x1440"),
+    ("2K", "2560x1440"),
+    ("2.5K", "2560x1600"),
     ("4K", "3840x2160"),
 ];
-const FPS_PRESETS: [&str; 4] = ["30", "60", "90", "120"];
+const ALL_RESOLUTION_SPECS: [(&str, &str); 18] = [
+    ("1280 × 720  ·  720p (16:9)", "1280x720"),
+    ("1366 × 768  ·  WXGA (16:9)", "1366x768"),
+    ("1600 × 900  ·  900p (16:9)", "1600x900"),
+    ("1920 × 1080  ·  1080p (16:9)", "1920x1080"),
+    ("1920 × 1200  ·  WUXGA (16:10)", "1920x1200"),
+    ("2048 × 1536  ·  Retina (4:3)", "2048x1536"),
+    ("2160 × 1440  ·  2K 平板 (3:2)", "2160x1440"),
+    ("2388 × 1668  ·  11\" 平板 (10:7)", "2388x1668"),
+    ("2400 × 1080  ·  手机全屏 (20:9)", "2400x1080"),
+    ("2560 × 1080  ·  带鱼屏 (21:9)", "2560x1080"),
+    ("2560 × 1440  ·  2K QHD (16:9)", "2560x1440"),
+    ("2560 × 1600  ·  2.5K (16:10)", "2560x1600"),
+    ("2732 × 2048  ·  13\" 平板 (4:3)", "2732x2048"),
+    ("2880 × 1800  ·  2.8K (16:10)", "2880x1800"),
+    ("3000 × 2000  ·  3K 平板 (3:2)", "3000x2000"),
+    ("3408 × 2272  ·  3.4K 平板 (3:2)", "3408x2272"),
+    ("3440 × 1440  ·  超宽带鱼屏 (21:9)", "3440x1440"),
+    ("3840 × 2160  ·  4K UHD (16:9)", "3840x2160"),
+];
+const FPS_PRESETS: [&str; 5] = ["60", "90", "120", "144", "165"];
 const ACTIVATE: u32 = WM_APP + 2;
 const OPEN_LOCAL_ACCESS: u32 = WM_APP + 3;
 
@@ -1139,6 +1161,30 @@ impl Window {
                 self.controls.redraw_presets();
                 return;
             }
+            if id == MORE_RESOLUTIONS {
+                let mut anchor = RECT::default();
+                GetWindowRect(self.controls.more_resolutions, &mut anchor);
+                let current = get_text(self.controls.resolution);
+                let current_trimmed = current.trim();
+                let active = ALL_RESOLUTION_SPECS
+                    .iter()
+                    .position(|&(_, spec)| spec.eq_ignore_ascii_case(current_trimmed));
+                let items: Vec<String> = ALL_RESOLUTION_SPECS
+                    .iter()
+                    .map(|&(label, _)| label.to_owned())
+                    .collect();
+                if let Some(chosen) = crate::window_style::popovers::open_popover_menu(
+                    self.root,
+                    anchor,
+                    &items,
+                    active,
+                    self.appearance.dark(),
+                ) {
+                    set_text(self.controls.resolution, ALL_RESOLUTION_SPECS[chosen].1);
+                    self.controls.redraw_presets();
+                }
+                return;
+            }
         }
         match (id, notification as u32) {
             (DEVICES, LBN_SELCHANGE) => {
@@ -1762,7 +1808,7 @@ impl Layout {
         let toolbar_y = apps_y + 12;
         let compact = self.body < 568;
         let filter_x = self.main + if compact { 14 } else { 92 };
-        let search_x = filter_x + 138;
+        let search_x = filter_x + 164;
         let cap_x = search_x + 36;
         let cap_w = (self.width - 276 - cap_x).min(200);
         (cap_w >= 48).then(|| Bounds::new(cap_x, toolbar_y, cap_w, 32))
@@ -1866,6 +1912,7 @@ struct Controls {
     resolution: HWND,
     fps: HWND,
     resolution_presets: [HWND; RESOLUTION_PRESETS.len()],
+    more_resolutions: HWND,
     fps_presets: [HWND; FPS_PRESETS.len()],
     bitrate: HWND,
     rate: HWND,
@@ -1975,7 +2022,7 @@ impl Controls {
             apps: list(APPLICATIONS),
             settings_label: text("分辨率与高刷档位"),
             save_settings: button(SAVE_SETTINGS, "保存设置"),
-            advanced_profile: button(ADVANCED_PROFILE, "高级工作台…"),
+            advanced_profile: button(ADVANCED_PROFILE, "高级参数"),
             resolution: edit(RESOLUTION_FIELD),
             fps: edit(FPS_FIELD),
             resolution_presets: std::array::from_fn(|index| {
@@ -1984,8 +2031,14 @@ impl Controls {
                     RESOLUTION_PRESETS[index].0,
                 )
             }),
+            more_resolutions: button(MORE_RESOLUTIONS, "规格库"),
             fps_presets: std::array::from_fn(|index| {
-                button(FPS_PRESET + index as u16, FPS_PRESETS[index])
+                let id = if index < 4 {
+                    FPS_PRESET + index as u16
+                } else {
+                    FPS_PRESET_EXT + (index - 4) as u16
+                };
+                button(id, FPS_PRESETS[index])
             }),
             bitrate: edit(0),
             rate: combo(&["固定", "自动 · 均衡", "自动 · 稳定", "自动 · 画质"]),
@@ -2093,6 +2146,7 @@ impl Controls {
         ]
         .into_iter()
         .chain(self.resolution_presets)
+        .chain([self.more_resolutions])
         .chain(self.fps_presets)
         {
             set_enabled(handle, enabled);
@@ -2449,7 +2503,7 @@ impl Controls {
         let toolbar_y = apps_y + 12;
         let compact = body < 568;
         let filter_x = main + if compact { 14 } else { 92 };
-        let search_x = filter_x + 138;
+        let search_x = filter_x + 164;
         let search_cap = frame.app_search_capsule(apps_y);
         let show_search = home && search_cap.is_some();
         show(
@@ -2460,9 +2514,9 @@ impl Controls {
             72,
             32,
         );
-        show(self.apps_all, home, filter_x, toolbar_y, 40, 32);
-        show(self.apps_recent, home, filter_x + 45, toolbar_y, 40, 32);
-        show(self.apps_favorites, home, filter_x + 90, toolbar_y, 40, 32);
+        show(self.apps_all, home, filter_x, toolbar_y, 48, 32);
+        show(self.apps_recent, home, filter_x + 53, toolbar_y, 48, 32);
+        show(self.apps_favorites, home, filter_x + 106, toolbar_y, 48, 32);
         show(
             self.app_search_label,
             show_search,
@@ -2501,29 +2555,39 @@ impl Controls {
         let res_cap = frame.settings_resolution_capsule();
         show_in_capsule(self.resolution, settings, res_cap);
 
-        let res_preset_w = (res_cap.w - 3 * 5) / 4;
+        let res_count = (self.resolution_presets.len() + 1) as i32;
+        let res_preset_w = (res_cap.w - (res_count - 1) * 4) / res_count;
         for (i, &h) in self.resolution_presets.iter().enumerate() {
             show(
                 h,
                 settings,
-                res_cap.x + i as i32 * (res_preset_w + 5),
+                res_cap.x + i as i32 * (res_preset_w + 4),
                 left_s.y + 72,
                 res_preset_w,
                 26,
             );
         }
+        show(
+            self.more_resolutions,
+            settings,
+            res_cap.x + self.resolution_presets.len() as i32 * (res_preset_w + 4),
+            left_s.y + 72,
+            res_preset_w,
+            26,
+        );
 
         show(self.setting_labels[1], settings, left_s.x + 18, left_s.y + 113, 54, 22);
         let fps_cap = frame.settings_fps_capsule();
         show_in_capsule(self.fps, settings, fps_cap);
         let fps_base_x = fps_cap.x + fps_cap.w + 8;
-        let fps_avail_w = (left_s.x + left_s.w - 18 - fps_base_x).max(96);
-        let fps_preset_w = (fps_avail_w - 3 * 4) / 4;
+        let fps_avail_w = (left_s.x + left_s.w - 18 - fps_base_x).max(116);
+        let fps_count = self.fps_presets.len() as i32;
+        let fps_preset_w = (fps_avail_w - (fps_count - 1) * 3) / fps_count;
         for (i, &h) in self.fps_presets.iter().enumerate() {
             show(
                 h,
                 settings,
-                fps_base_x + i as i32 * (fps_preset_w + 4),
+                fps_base_x + i as i32 * (fps_preset_w + 3),
                 left_s.y + 111,
                 fps_preset_w,
                 26,
@@ -2606,23 +2670,36 @@ impl Controls {
     }
 
     unsafe fn redraw_presets(&self) {
-        for &handle in self.resolution_presets.iter().chain(&self.fps_presets) {
+        for &handle in self
+            .resolution_presets
+            .iter()
+            .chain([&self.more_resolutions])
+            .chain(&self.fps_presets)
+        {
             InvalidateRect(handle, null(), 0);
         }
     }
 }
 
 fn preset_index(id: u16) -> Option<(bool, usize)> {
-    for (resolution, base, count) in [
-        (true, RESOLUTION_PRESET, RESOLUTION_PRESETS.len()),
-        (false, FPS_PRESET, FPS_PRESETS.len()),
-    ] {
-        if let Some(index) = id
-            .checked_sub(base)
-            .filter(|&offset| (offset as usize) < count)
-        {
-            return Some((resolution, index as usize));
-        }
+    if let Some(index) = id
+        .checked_sub(RESOLUTION_PRESET)
+        .filter(|&offset| (offset as usize) < RESOLUTION_PRESETS.len())
+    {
+        return Some((true, index as usize));
+    }
+    if let Some(index) = id
+        .checked_sub(FPS_PRESET)
+        .filter(|&offset| offset < 4 && (offset as usize) < FPS_PRESETS.len())
+    {
+        return Some((false, index as usize));
+    }
+    if let Some(index) = id
+        .checked_sub(FPS_PRESET_EXT)
+        .map(|offset| 4 + offset as usize)
+        .filter(|&index| index < FPS_PRESETS.len())
+    {
+        return Some((false, index));
     }
     None
 }

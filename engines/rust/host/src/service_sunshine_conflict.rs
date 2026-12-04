@@ -1,8 +1,7 @@
-use std::{ffi::OsStr, mem::size_of_val, path::Path, ptr::null};
+use std::{ffi::OsStr, ptr::null};
 use windows_sys::Win32::{
     Foundation::{GetLastError, ERROR_SERVICE_DOES_NOT_EXIST},
-    Storage::FileSystem::GetDriveTypeW,
-    System::{Environment::ExpandEnvironmentStringsW, Services::*},
+    System::Services::*,
 };
 
 struct Service(SC_HANDLE);
@@ -26,102 +25,44 @@ pub(super) fn present() -> bool {
 
 fn reserves_ports(manager: &Service, name: &str) -> bool {
     let name = super::wide(OsStr::new(name));
-    let handle = unsafe {
-        OpenServiceW(
-            manager.0,
-            name.as_ptr(),
-            SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS,
-        )
-    };
+    let handle = unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_STATUS) };
     if handle.is_null() {
         return unsafe { GetLastError() } != ERROR_SERVICE_DOES_NOT_EXIST;
     }
     let service = Service(handle);
     let mut status = SERVICE_STATUS::default();
-    if unsafe { QueryServiceStatus(service.0, &mut status) } == 0
-        || status.dwCurrentState != SERVICE_STOPPED
-    {
+    if unsafe { QueryServiceStatus(service.0, &mut status) } == 0 {
         return true;
     }
-
-    // QueryServiceConfigW returns its strings inside a buffer limited to 8 KiB.
-    let mut buffer = [0usize; 8192 / size_of_val(&0usize)];
-    let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
-    let mut needed = 0;
-    if unsafe { QueryServiceConfigW(service.0, config, size_of_val(&buffer) as u32, &mut needed) }
-        == 0
-    {
-        return true;
-    }
-    let config = unsafe { &*config };
-    if config.dwStartType == SERVICE_DISABLED {
-        return false;
-    }
-    if config.lpBinaryPathName.is_null() {
-        return true;
-    }
-    let mut command = vec![0u16; 32768];
-    let len = unsafe {
-        ExpandEnvironmentStringsW(
-            config.lpBinaryPathName,
-            command.as_mut_ptr(),
-            command.len() as u32,
-        )
-    } as usize;
-    if len == 0 || len > command.len() {
-        return true;
-    }
-    let command = String::from_utf16_lossy(&command[..len - 1]);
-    let Some(path) = executable_path(&command) else {
-        return true;
-    };
-    let path = Path::new(path);
-    // Only treat a missing binary as stale if its drive is available. Do not open network paths as SYSTEM.
-    let mut components = path.components();
-    let local_drive = matches!(components.next(), Some(std::path::Component::Prefix(prefix))
-        if matches!(prefix.kind(), std::path::Prefix::Disk(_)));
-    if !local_drive || !path.is_absolute() {
-        return true;
-    }
-    const DRIVE_FIXED: u32 = 3;
-    let Some(root) = path.ancestors().last() else {
-        return true;
-    };
-    let root = super::wide(root.as_os_str());
-    (unsafe { GetDriveTypeW(root.as_ptr()) }) != DRIVE_FIXED
-        || !matches!(path.try_exists(), Ok(false))
+    service_state_conflicts(status.dwCurrentState)
 }
 
-fn executable_path(command: &str) -> Option<&str> {
-    let command = command.trim_start();
-    if let Some(quoted) = command.strip_prefix('"') {
-        return quoted.split_once('"').map(|(path, _)| path);
-    }
-    command
-        .to_ascii_lowercase()
-        .match_indices(".exe")
-        .find_map(|(index, _)| {
-            let end = index + 4;
-            let suffix = &command[end..];
-            (suffix.is_empty() || suffix.starts_with(char::is_whitespace))
-                .then_some(&command[..end])
-        })
+const fn service_state_conflicts(current_state: u32) -> bool {
+    // A stopped legacy Sunshine service (even when configured as Automatic or Manual
+    // with its binary still installed on disk) is not running and does not hold ports.
+    current_state != SERVICE_STOPPED
 }
 
 #[cfg(test)]
 mod tests {
-    use super::executable_path;
+    use super::*;
 
     #[test]
-    fn reads_the_service_executable_without_its_arguments() {
-        assert_eq!(
-            executable_path(r#""E:\UU\Sunshine\tools\sunshinesvc.exe" --start"#),
-            Some(r"E:\UU\Sunshine\tools\sunshinesvc.exe")
-        );
-        assert_eq!(
-            executable_path(r"C:\Program Files\Sunshine\sunshinesvc.EXE --start"),
-            Some(r"C:\Program Files\Sunshine\sunshinesvc.EXE")
-        );
-        assert_eq!(executable_path(r#""E:\no closing quote.exe"#), None);
+    fn stopped_legacy_sunshine_service_never_blocks_piulink_host() {
+        assert!(!service_state_conflicts(SERVICE_STOPPED));
+    }
+
+    #[test]
+    fn active_or_transitioning_sunshine_service_blocks_port_takeover() {
+        for active_state in [
+            SERVICE_START_PENDING,
+            SERVICE_RUNNING,
+            SERVICE_CONTINUE_PENDING,
+            SERVICE_PAUSE_PENDING,
+            SERVICE_PAUSED,
+            SERVICE_STOP_PENDING,
+        ] {
+            assert!(service_state_conflicts(active_state));
+        }
     }
 }

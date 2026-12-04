@@ -244,9 +244,11 @@ public final class MonitorSelection {
             SharedPreferences saved = preferences(activity);
             String key = key(baseDisplayProfile(host)) + STREAM_RESOLUTION_SUFFIX;
             String revision = PreferenceConfiguration.displaySettingsRevision(activity);
-            int fps = revision.equals(saved.getString(key + "fps_revision", null))
+            String savedFpsRevision = saved.getString(key + "fps_revision", null);
+            int fps = (savedFpsRevision == null || revision.equals(savedFpsRevision))
                     ? saved.getInt(key + "fps", prefs.fps) : prefs.fps;
-            if (revision.equals(saved.getString(key + "revision", null))) {
+            String savedRevision = saved.getString(key + "revision", null);
+            if (savedRevision == null || revision.equals(savedRevision) || saved.getBoolean(key + "explicit", false)) {
                 int width = saved.getInt(key + "width", 0);
                 int height = saved.getInt(key + "height", 0);
                 if (width > 0 && height > 0) return new DisplayInventoryClient.Mode(width, height, fps);
@@ -277,21 +279,35 @@ public final class MonitorSelection {
     }
 
     static void rememberPhysicalResolution(Activity activity, String host, int width, int height, String revision) {
-        if (!PreferenceConfiguration.displaySettingsRevision(activity).equals(revision)) return;
+        if (width <= 0 || height <= 0) return;
+        String currentRevision = PreferenceConfiguration.displaySettingsRevision(activity);
+        String effectiveRevision = (revision == null || revision.isEmpty()) ? currentRevision : revision;
         String key = key(baseDisplayProfile(host)) + STREAM_RESOLUTION_SUFFIX;
-        preferences(activity).edit().putInt(key + "width", width).putInt(key + "height", height)
-                .putString(key + "revision", revision).apply();
+        preferences(activity).edit()
+                .putInt(key + "width", width)
+                .putInt(key + "height", height)
+                .putString(key + "revision", effectiveRevision)
+                .putBoolean(key + "explicit", true)
+                .apply();
     }
 
-    static void rememberStreamFps(Activity activity, String host, int fps, String revision) {
-        if (fps <= 0 || !PreferenceConfiguration.displaySettingsRevision(activity).equals(revision)) return;
-        if (isSuperScreenProfile(host)) {
-            preferences(activity).edit().putInt(key(host) + REFRESH_RATE_SUFFIX, fps).apply();
+    static void rememberStreamFps(Activity activity, String host, boolean virtual, int fps, String revision) {
+        if (fps <= 0) return;
+        if (virtual) {
+            String superProfile = displayProfile(baseDisplayProfile(host), true);
+            SharedPreferences.Editor editor = preferences(activity).edit()
+                    .putInt(key(superProfile) + REFRESH_RATE_SUFFIX, fps);
+            if (isSuperScreenProfile(host) && !superProfile.equals(host)) {
+                editor.putInt(key(host) + REFRESH_RATE_SUFFIX, fps);
+            }
+            editor.apply();
             return;
         }
+        String currentRevision = PreferenceConfiguration.displaySettingsRevision(activity);
+        String effectiveRevision = (revision == null || revision.isEmpty()) ? currentRevision : revision;
         String key = key(baseDisplayProfile(host)) + STREAM_RESOLUTION_SUFFIX;
         preferences(activity).edit().putInt(key + "fps", fps)
-                .putString(key + "fps_revision", revision).apply();
+                .putString(key + "fps_revision", effectiveRevision).apply();
     }
 
     public static void syncSavedSessionDisplay(Activity activity, String hostUuid, String address,
@@ -303,55 +319,72 @@ public final class MonitorSelection {
         SharedPreferences saved = preferences(activity);
         String key = key(baseDisplayProfile(hostUuid)) + STREAM_RESOLUTION_SUFFIX;
         String revision = PreferenceConfiguration.displaySettingsRevision(activity);
-        if (!revision.equals(saved.getString(key + "revision", null))) return;
+        String savedRevision = saved.getString(key + "revision", null);
+        if (savedRevision != null && !revision.equals(savedRevision) && !saved.getBoolean(key + "explicit", false)) {
+            return;
+        }
         final int targetWidth = saved.getInt(key + "width", 0);
         final int targetHeight = saved.getInt(key + "height", 0);
-        final int preferredFps = revision.equals(saved.getString(key + "fps_revision", null))
+        String savedFpsRevision = saved.getString(key + "fps_revision", null);
+        final int preferredFps = (savedFpsRevision == null || revision.equals(savedFpsRevision))
                 ? saved.getInt(key + "fps", 0) : 0;
         if (targetWidth <= 0 || targetHeight <= 0) return;
         new Thread(() -> {
-            try {
-                org.json.JSONObject state = DisplayInventoryClient.sessionDisplays(
-                        activity, address, sessionId, "list", null, -1, true, null);
-                org.json.JSONObject desktop = state.optJSONObject("captureDesktop");
-                if (desktop == null) return;
-                org.json.JSONObject current = desktop.optJSONObject("current");
-                if (current != null && current.optInt("width") == targetWidth && current.optInt("height") == targetHeight) {
-                    return;
+            for (int attempt = 0; attempt < 10; attempt++) {
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                if (attempt > 0) {
+                    try { Thread.sleep(320); } catch (InterruptedException interrupted) { return; }
                 }
-                org.json.JSONArray modes = desktop.optJSONArray("modes");
-                if (modes == null || modes.length() == 0) return;
-                int desiredFps = preferredFps > 0 ? preferredFps : (current == null ? 60 : Math.max(1, current.optInt("fps", 60)));
-                DisplayInventoryClient.Mode best = null;
-                int bestDelta = Integer.MAX_VALUE;
-                for (int i = 0; i < modes.length(); i++) {
-                    org.json.JSONObject item = modes.optJSONObject(i);
-                    if (item == null) continue;
-                    int w = item.optInt("width");
-                    int h = item.optInt("height");
-                    int f = item.optInt("fps");
-                    if (w != targetWidth || h != targetHeight || f <= 0) continue;
-                    int delta = Math.abs(f - desiredFps);
-                    if (best == null || delta < bestDelta || (delta == bestDelta && f > best.fps)) {
-                        best = new DisplayInventoryClient.Mode(w, h, f);
-                        bestDelta = delta;
+                try {
+                    org.json.JSONObject state = DisplayInventoryClient.sessionDisplays(
+                            activity, address, sessionId, "list", null, -1, true, null);
+                    org.json.JSONObject desktop = state.optJSONObject("captureDesktop");
+                    if (desktop == null) continue;
+                    org.json.JSONObject current = desktop.optJSONObject("current");
+                    org.json.JSONObject video = state.optJSONObject("encodedVideo");
+                    if (current != null && current.optInt("width") == targetWidth && current.optInt("height") == targetHeight
+                            && (video == null || (video.optInt("width") == targetWidth && video.optInt("height") == targetHeight))) {
+                        return;
                     }
-                }
-                if (best == null) return;
-                String desktopKey = desktop.optString("key", "");
-                org.json.JSONObject updated = DisplayInventoryClient.sessionDisplays(
-                        activity, address, sessionId, "resize-display-stream", desktopKey, -1, false, best);
-                DisplayInventoryClient.Mode confirmed = DisplayInventoryClient.confirmedDesktopMode(
-                        updated, desktopKey, best, "captureDesktop");
-                if (captureChanged != null) {
-                    activity.runOnUiThread(() -> {
-                        if (!activity.isFinishing() && !activity.isDestroyed()) {
-                            captureChanged.move(confirmed.width, confirmed.height);
+                    org.json.JSONArray modes = desktop.optJSONArray("modes");
+                    if (modes == null || modes.length() == 0) return;
+                    int desiredFps = preferredFps > 0 ? preferredFps : (current == null ? 60 : Math.max(1, current.optInt("fps", 60)));
+                    DisplayInventoryClient.Mode best = null;
+                    int bestDelta = Integer.MAX_VALUE;
+                    for (int i = 0; i < modes.length(); i++) {
+                        org.json.JSONObject item = modes.optJSONObject(i);
+                        if (item == null) continue;
+                        int w = item.optInt("width");
+                        int h = item.optInt("height");
+                        int f = item.optInt("fps");
+                        if (w != targetWidth || h != targetHeight || f <= 0) continue;
+                        int delta = Math.abs(f - desiredFps);
+                        if (best == null || delta < bestDelta || (delta == bestDelta && f > best.fps)) {
+                            best = new DisplayInventoryClient.Mode(w, h, f);
+                            bestDelta = delta;
                         }
-                    });
+                    }
+                    if (best == null) return;
+                    String desktopKey = desktop.optString("key", "");
+                    org.json.JSONObject updated = DisplayInventoryClient.sessionDisplays(
+                            activity, address, sessionId, "resize-display-stream", desktopKey, -1, false, best);
+                    DisplayInventoryClient.Mode confirmed = DisplayInventoryClient.confirmedDesktopMode(
+                            updated, desktopKey, best, "captureDesktop");
+                    if (captureChanged != null) {
+                        activity.runOnUiThread(() -> {
+                            if (!activity.isFinishing() && !activity.isDestroyed()) {
+                                captureChanged.move(confirmed.width, confirmed.height);
+                            }
+                        });
+                    }
+                    return;
+                } catch (DisplayInventoryClient.SessionError error) {
+                    if ("display_mode_unavailable".equals(error.reason) || "unsupported".equals(error.reason)) {
+                        return;
+                    }
+                } catch (Exception ignored) {
+                    // Retry while initial video frame or session lease settles.
                 }
-            } catch (Exception ignored) {
-                // Keep stream running cleanly if physical desktop resize is unsupported by the monitor/driver.
             }
         }, "PiuLink saved desktop sync").start();
     }
@@ -435,6 +468,7 @@ public final class MonitorSelection {
         boolean supports(int width, int height, int fps);
         void applied(int fps);
         default void resolutionApplied(DisplayInventoryClient.Mode desktop, boolean virtual, String revision) {}
+        default void superScreenSwitched(boolean superScreen, int width, int height, int fps) {}
     }
 
     public interface CaptureChanged { void move(int width, int height); }
@@ -606,70 +640,175 @@ public final class MonitorSelection {
 
     private static SessionDisplayControls showSessionPanel(Activity activity, String host, String address,
             GuardedSelection selection, LinearLayout parent) {
+        final String physicalProfile = baseDisplayProfile(host);
+        final String superProfile = displayProfile(physicalProfile, true);
+        final boolean[] liveSuperScreen = { isSuperScreenProfile(host) };
         StreamMode streamMode = new StreamMode() {
             @Override public boolean supports(int width, int height, int fps) {
                 return selection.streamMode.supports(width, height, fps);
             }
             @Override public void applied(int fps) {
-                rememberStreamFps(activity, host, fps, PreferenceConfiguration.displaySettingsRevision(activity));
+                rememberStreamFps(activity, host, liveSuperScreen[0], fps,
+                        PreferenceConfiguration.displaySettingsRevision(activity));
                 selection.streamMode.applied(fps);
             }
             @Override public void resolutionApplied(DisplayInventoryClient.Mode desktop, boolean virtual, String revision) {
                 if (!isCurrent(activity, selection)) return;
                 selection.captureChanged.move(desktop.width, desktop.height);
-                if (virtual || isSuperScreenProfile(host)) {
-                    String superProfile = displayProfile(baseDisplayProfile(host), true);
+                if (virtual) {
                     SharedPreferences.Editor editor = preferences(activity).edit()
                             .putString(key(superProfile) + RESOLUTION_SUFFIX, desktop.resolution())
                             .putInt(key(superProfile) + REFRESH_RATE_SUFFIX, desktop.fps);
-                    if (!superProfile.equals(host)) {
+                    if (isSuperScreenProfile(host) && !superProfile.equals(host)) {
                         editor.putString(key(host) + RESOLUTION_SUFFIX, desktop.resolution())
                                 .putInt(key(host) + REFRESH_RATE_SUFFIX, desktop.fps);
                     }
                     editor.apply();
                 } else {
-                    rememberPhysicalResolution(activity, host, desktop.width, desktop.height, revision);
+                    rememberPhysicalResolution(activity, physicalProfile, desktop.width, desktop.height, revision);
                 }
+            }
+            @Override public void superScreenSwitched(boolean superScreen, int width, int height, int fps) {
+                if (!isCurrent(activity, selection)) return;
+                liveSuperScreen[0] = superScreen;
+                setSuperScreenPreferred(activity, physicalProfile, superScreen);
+                selection.streamMode.superScreenSwitched(superScreen, width, height, fps);
             }
         };
         return SessionDisplayControls.open(activity, address, selection.session, streamMode, (panel, inventory) -> {
-            int currentIndex = currentScreen(activity, host, inventory.displays);
+            String activeProfile = liveSuperScreen[0] ? superProfile : physicalProfile;
+            int currentIndex = currentScreen(activity, activeProfile, inventory.displays);
             DisplayInventoryClient.Display current = currentIndex < 0 ? null : inventory.displays.get(currentIndex);
-            String physicalProfile = baseDisplayProfile(host);
             String savedPhysical = preferences(activity).getString(key(physicalProfile) + DEVICE_SUFFIX, "");
-            String savedVirtual = preferences(activity).getString(key(displayProfile(physicalProfile, true)) + DEVICE_SUFFIX, "");
+            String savedVirtual = preferences(activity).getString(key(superProfile) + DEVICE_SUFFIX, "");
             DisplayInventoryClient.Display virtual = DisplayInventoryClient.defaultDisplay(inventory, savedVirtual, true);
             boolean superScreen = current != null && current.virtual && inventory.exclusive;
+            liveSuperScreen[0] = superScreen;
             boolean canPrepare = selection.session != null && !selection.session.isEmpty();
             DisplayInventoryClient.Display physical = physicalReturnTarget(inventory.displays, savedPhysical);
             Runnable useSuperScreen = null;
             if (virtual != null && MoonBridge.rustDisplayRouteAction(true, superScreen, inventory.exclusive,
-                    isSuperScreenProfile(host), virtual.isActive(), inventory.supportsSessionDisplays,
-                    canPrepare) == PREPARE_TOPOLOGY)
-                useSuperScreen = () -> panel.trackConfirmation(changeStreamTopology(activity, host, selection, virtual, true));
-            if (canPrepare && superScreen)
-                useSuperScreen = () -> panel.trackConfirmation(changeStreamTopology(activity, host, selection, physical, false));
+                    superScreen, virtual.isActive(), inventory.supportsSessionDisplays,
+                    canPrepare) == PREPARE_TOPOLOGY) {
+                Runnable fallback = () -> panel.trackConfirmation(
+                        changeStreamTopology(activity, activeProfile, selection, virtual, true));
+                if (inventory.supportsSessionDisplays && canPrepare) {
+                    DisplayInventoryClient.Mode targetSuperMode =
+                            preferredLiveSuperScreenMode(activity, superProfile, virtual, selection.streamMode);
+                    useSuperScreen = () -> panel.switchSuperScreen(true, virtual.deviceId, targetSuperMode, fallback);
+                } else {
+                    useSuperScreen = fallback;
+                }
+            }
+            if (canPrepare && superScreen) {
+                Runnable fallback = () -> panel.trackConfirmation(
+                        changeStreamTopology(activity, activeProfile, selection, physical, false));
+                if (inventory.supportsSessionDisplays) {
+                    DisplayInventoryClient.Mode savedPhysMode = savedPhysicalSessionMode(activity, physicalProfile);
+                    String targetPhysId = physical == null ? null : physical.deviceId;
+                    useSuperScreen = () -> panel.switchSuperScreen(false, targetPhysId, savedPhysMode, fallback);
+                } else {
+                    useSuperScreen = fallback;
+                }
+            }
             panel.addSuperScreen(superScreen, virtual != null, useSuperScreen);
-            panel.addVirtualExtension(inventory, target -> switchTo(activity, host, selection, target, panel::refresh, false));
+            panel.addVirtualExtension(inventory, target -> switchTo(activity, activeProfile, selection, target, panel::refresh, false));
 
             for (DisplayInventoryClient.Display display : inventory.displays) {
                 if (display.virtual) continue;
                 boolean captured = display == current;
                 int action = MoonBridge.rustDisplayRouteAction(false, captured, inventory.exclusive,
-                        isSuperScreenProfile(host), display.isActive(), inventory.supportsSessionDisplays, canPrepare);
+                        superScreen, display.isActive(), inventory.supportsSessionDisplays, canPrepare);
                 Runnable select = switch (action) {
-                    case CAPTURE_LIVE -> () -> switchTo(activity, host, selection, display, panel::refresh);
-                    case PREPARE_TOPOLOGY -> () ->
-                            panel.trackConfirmation(changeStreamTopology(activity, host, selection, display, false));
+                    case CAPTURE_LIVE -> () -> switchTo(activity, physicalProfile, selection, display, panel::refresh);
+                    case PREPARE_TOPOLOGY -> {
+                        Runnable fallback = () -> panel.trackConfirmation(
+                                changeStreamTopology(activity, activeProfile, selection, display, false));
+                        if (superScreen && inventory.supportsSessionDisplays && canPrepare) {
+                            DisplayInventoryClient.Mode savedPhysMode = savedPhysicalSessionMode(activity, physicalProfile);
+                            yield () -> {
+                                preferences(activity).edit()
+                                        .putString(key(physicalProfile) + DEVICE_SUFFIX, display.deviceId)
+                                        .putBoolean(key(physicalProfile) + ":virtual", false)
+                                        .putBoolean(key(physicalProfile) + EXCLUSIVE_SUFFIX, false)
+                                        .apply();
+                                panel.switchSuperScreen(false, display.deviceId, savedPhysMode, fallback);
+                            };
+                        }
+                        yield fallback;
+                    }
                     default -> null;
                 };
                 panel.addTarget(display, captured, select, !inventory.exclusive);
                 if (action == TOGGLE_EXCLUSIVE) {
                     panel.addSingleDisplayOption(inventory.exclusive, () -> panel.trackConfirmation(
-                            changeStreamTopology(activity, host, selection, display, !inventory.exclusive)));
+                            changeStreamTopology(activity, physicalProfile, selection, display, !inventory.exclusive)));
                 }
             }
         }, parent);
+    }
+
+    private static DisplayInventoryClient.Mode savedPhysicalSessionMode(Activity activity, String physicalProfile) {
+        SharedPreferences saved = preferences(activity);
+        String key = key(physicalProfile) + STREAM_RESOLUTION_SUFFIX;
+        String revision = PreferenceConfiguration.displaySettingsRevision(activity);
+        String savedRevision = saved.getString(key + "revision", null);
+        if (savedRevision != null && !revision.equals(savedRevision) && !saved.getBoolean(key + "explicit", false)) {
+            return null;
+        }
+        int width = saved.getInt(key + "width", 0);
+        int height = saved.getInt(key + "height", 0);
+        String savedFpsRevision = saved.getString(key + "fps_revision", null);
+        int fps = (savedFpsRevision == null || revision.equals(savedFpsRevision))
+                ? saved.getInt(key + "fps", 0) : 0;
+        if (width > 0 && height > 0) {
+            return new DisplayInventoryClient.Mode(width, height, fps);
+        }
+        return null;
+    }
+
+    private static DisplayInventoryClient.Mode preferredLiveSuperScreenMode(Activity activity, String superProfile,
+            DisplayInventoryClient.Display virtual, StreamMode streamMode) {
+        List<DisplayInventoryClient.Mode> advertised = supportedModes(activity, virtual);
+        if (!advertised.isEmpty()) {
+            DisplayInventoryClient.Mode chosen = preferredMode(activity, superProfile, advertised);
+            if (chosen != null) return chosen;
+        }
+        SharedPreferences saved = preferences(activity);
+        String savedRes = saved.getString(key(superProfile) + RESOLUTION_SUFFIX, null);
+        int savedFps = saved.getInt(key(superProfile) + REFRESH_RATE_SUFFIX, 0);
+        if (savedRes != null && savedRes.contains("x")) {
+            String[] parts = savedRes.split("x");
+            if (parts.length == 2) {
+                try {
+                    int w = Integer.parseInt(parts[0].trim());
+                    int h = Integer.parseInt(parts[1].trim());
+                    int fps = savedFps > 0 ? savedFps : 60;
+                    if (w >= 640 && h >= 360 && (streamMode == null || streamMode.supports(w, h, fps))) {
+                        return new DisplayInventoryClient.Mode(w, h, fps);
+                    }
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        // Default to the client panel's native landscape geometry when entering Super Screen for the first time.
+        Display defaultDisplay = activity.getWindowManager().getDefaultDisplay();
+        Display.Mode current = defaultDisplay.getMode();
+        int rawW = Math.max(current.getPhysicalWidth(), current.getPhysicalHeight()) & ~1;
+        int rawH = Math.min(current.getPhysicalWidth(), current.getPhysicalHeight()) & ~1;
+        int maxHz = Math.round(defaultDisplay.getRefreshRate());
+        for (Display.Mode m : defaultDisplay.getSupportedModes()) {
+            maxHz = Math.max(maxHz, Math.round(m.getRefreshRate()));
+        }
+        int targetFps = maxHz >= 120 ? 120 : (maxHz >= 90 ? 90 : 60);
+        if (rawW >= 1280 && rawH >= 720 && rawW <= 4096 && rawH <= 2560) {
+            if (streamMode == null || streamMode.supports(rawW, rawH, targetFps)) {
+                return new DisplayInventoryClient.Mode(rawW, rawH, targetFps);
+            }
+            if (streamMode.supports(rawW, rawH, 60)) {
+                return new DisplayInventoryClient.Mode(rawW, rawH, 60);
+            }
+        }
+        return new DisplayInventoryClient.Mode(1920, 1080, 60);
     }
 
     private static DisplayInventoryClient.Display physicalReturnTarget(

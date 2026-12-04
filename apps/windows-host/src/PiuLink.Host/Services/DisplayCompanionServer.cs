@@ -20,14 +20,40 @@ public sealed class DisplayCompanionServer : IDisposable
 {
     public const int Port = 48011;
     internal const string ManagedVirtualDisplayId = "2be77985-808d-4ab4-8d1a-4428aa45642c";
-    private static readonly (int Width, int Height)[] VirtualResolutions =
+    internal static readonly (int Width, int Height)[] VirtualResolutions =
     [
+        // 16:9 Standard
+        (1280, 720),
         (1366, 768),
+        (1600, 900),
         (1920, 1080),
         (2560, 1440),
-        (3840, 2160)
+        (3200, 1800),
+        (3840, 2160),
+        // 16:10 Laptop & Tablet
+        (1280, 800),
+        (1920, 1200),
+        (2560, 1600),
+        (2880, 1800),
+        (3200, 2000),
+        (3840, 2400),
+        // 3:2 Productivity Tablet & Pad
+        (2160, 1440),
+        (2400, 1600),
+        (2880, 1920),
+        (3000, 2000),
+        (3408, 2272),
+        // 4:3 & iPad Pro
+        (2048, 1536),
+        (2388, 1668),
+        (2732, 2048),
+        // 20:9 Mobile & 21:9 Ultrawide
+        (2400, 1080),
+        (2560, 1080),
+        (3200, 1440),
+        (3440, 1440)
     ];
-    private static readonly int[] VirtualRefreshRates = [60, 90, 120, 144, 165, 244];
+    internal static readonly int[] VirtualRefreshRates = [30, 60, 90, 120, 144, 165, 240, 244];
 
     private readonly Func<CancellationToken, Task<SunshineDisplayState?>> _getState;
     private readonly Func<string?, bool, int?, int?, CancellationToken, Task<bool>> _selectDisplay;
@@ -561,16 +587,22 @@ public sealed class DisplayCompanionServer : IDisposable
             var root = json.RootElement;
             var cmd = root.Deserialize<SessionDisplayCommand>(new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
             if (cmd == null || !Guid.TryParseExact(cmd.SessionId, "D", out _) ||
-                (cmd.Action != "stream-mode" && cmd.Fps != null) ||
-                (cmd.Action is not ("stream-mode" or "resize" or "resize-stream" or "resize-display-stream") && (cmd.Width != null || cmd.Height != null)) ||
+                (cmd.Action is not ("stream-mode" or "resize-stream" or "resize-display-stream" or "enter-super-screen" or "exit-super-screen") && cmd.Fps != null) ||
+                (cmd.Action is not ("stream-mode" or "resize" or "resize-stream" or "resize-display-stream" or "enter-super-screen" or "exit-super-screen") && (cmd.Width != null || cmd.Height != null)) ||
                 cmd.Action switch {
                     "list" or "extend-virtual" or "close-virtual-extension" => cmd.Key != null || cmd.ExpectedCount != null,
                     "capture" => !Guid.TryParse(cmd.Key, out _) || cmd.ExpectedCount != null,
+                    "enter-super-screen" or "exit-super-screen" => cmd.ExpectedCount != null ||
+                        (cmd.Key is { Length: > 0 } && !Guid.TryParse(cmd.Key, out _)) ||
+                        ((cmd.Width != null) != (cmd.Height != null)) ||
+                        (cmd.Width != null && (cmd.Width is < 320 or > 8192 || cmd.Height is < 240 or > 8192 || cmd.Width % 2 != 0 || cmd.Height % 2 != 0)) ||
+                        (cmd.Fps != null && cmd.Fps is < 15 or > 480),
                     "stream-mode" => cmd.Key?.Length != 64 || !cmd.Key.All(Uri.IsHexDigit) || cmd.ExpectedCount != null ||
                         cmd.Fps is null or < 15 or > 240 || cmd.Width is null or < 320 or > 8192 || cmd.Height is null or < 240 or > 8192 ||
                         cmd.Width % 2 != 0 || cmd.Height % 2 != 0,
                     "resize" or "resize-stream" or "resize-display-stream" => cmd.Key?.Length != 64 || !cmd.Key.All(Uri.IsHexDigit) || cmd.ExpectedCount != null ||
-                        cmd.Width is null or <= 0 || cmd.Height is null or <= 0,
+                        cmd.Width is null or <= 0 || cmd.Height is null or <= 0 ||
+                        (cmd.Fps != null && cmd.Fps is < 15 or > 480),
                     "enable" or "disable" => cmd.Key?.Length != 64 || !cmd.Key.All(Uri.IsHexDigit) || cmd.ExpectedCount != null,
                     "create" => cmd.Key != null || cmd.ExpectedCount is null or < 0 or >= 16,
                     _ => true

@@ -730,16 +730,16 @@ unsafe fn paint_switch_dc(hwnd: HWND, dc: HDC, anim: &SwitchAnim) {
     let off_tile = if colors.high_contrast {
         colors.canvas
     } else if colors.dark {
-        rgb(30, 32, 37) // #1E2025
+        rgb(24, 25, 29) // #18191D deep architectural graphite
     } else {
         rgb(245, 246, 249)
     };
     let on_tile = if colors.high_contrast {
         colors.selected
     } else if colors.dark {
-        rgb(27, 43, 34) // #1B2B22 illuminated emerald-frosted glass
+        rgb(38, 41, 49) // #262931 elevated brushed titanium (no swamp green!)
     } else {
-        rgb(230, 248, 236)
+        rgb(255, 255, 255)
     };
     let mut tile_fill = lerp_color(off_tile, on_tile, t);
     if enabled && hov > 0.01 {
@@ -750,11 +750,15 @@ unsafe fn paint_switch_dc(hwnd: HWND, dc: HDC, anim: &SwitchAnim) {
     }
 
     let off_rim = if colors.dark && !colors.high_contrast {
-        rgb(46, 48, 55) // #2E3037
+        rgb(40, 42, 49) // #282A31 subtle hairline
     } else {
         colors.border
     };
-    let on_rim = colors.online; // #30D158 glowing rim
+    let on_rim = if colors.dark && !colors.high_contrast {
+        rgb(76, 81, 95) // #4C515F luminous titanium rim
+    } else {
+        rgb(180, 186, 198)
+    };
     let rim = if GetFocus() == hwnd {
         colors.accent
     } else {
@@ -762,11 +766,22 @@ unsafe fn paint_switch_dc(hwnd: HWND, dc: HDC, anim: &SwitchAnim) {
     };
     let corner_r = px(14).min(tile_h / 2).max(6);
     rounded(dc, tile, corner_r, tile_fill, Some(rim));
+    if colors.dark && !colors.high_contrast && t > 0.05 {
+        let spec = lerp_color(rim, rgb(118, 124, 142), t * 0.65);
+        let inset = corner_r.max(px(10));
+        super::stroke(
+            dc,
+            (tile.left + inset, tile.top),
+            (tile.right - inset, tile.top),
+            1,
+            spec,
+        );
+    }
 
-    // Left rounded icon squircle
+    // Left rounded icon squircle (Alabaster Pearl when active, Titanium well when inactive)
     let text = window_text(hwnd);
     let sq_size = (tile_h - px(14)).clamp(px(20), px(32));
-    let sq_left = tile.left + px(10);
+    let sq_left = tile.left + px(11);
     let sq_top = tile.top + (tile_h - sq_size) / 2;
     let sq_rect = RECT {
         left: sq_left,
@@ -775,18 +790,23 @@ unsafe fn paint_switch_dc(hwnd: HWND, dc: HDC, anim: &SwitchAnim) {
         bottom: sq_top + sq_size,
     };
     let off_sq = if colors.dark {
-        rgb(42, 44, 50)
+        rgb(38, 40, 47)
     } else {
         rgb(232, 235, 241)
     };
-    let sq_fill = lerp_color(off_sq, colors.online, t);
+    let on_sq = if colors.dark {
+        rgb(244, 245, 248) // #F4F5F8 Alabaster Pearl badge
+    } else {
+        rgb(24, 25, 28)
+    };
+    let sq_fill = lerp_color(off_sq, on_sq, t);
     let glyph_off = if colors.dark {
-        rgb(210, 212, 220)
+        rgb(174, 178, 189)
     } else {
         colors.ink
     };
     let glyph_on = if colors.dark {
-        rgb(16, 17, 19)
+        rgb(18, 19, 22)
     } else {
         WHITE
     };
@@ -812,24 +832,49 @@ unsafe fn paint_switch_dc(hwnd: HWND, dc: HDC, anim: &SwitchAnim) {
         aa_line(dc, (cx - 2.2 * s, cy + 2.4 * s), (cx + 1.5 * s, cy + 2.4 * s), th, glyph_col);
     }
 
-    // Right status indicator dot
-    let dot_r = px(4).max(2);
-    let dot_cx = tile.right - px(14);
-    let dot_cy = (tile.top + tile.bottom) / 2;
-    let dot_col = lerp_color(
-        if colors.dark {
-            rgb(72, 75, 84)
-        } else {
-            rgb(192, 196, 206)
-        },
-        colors.online,
+    // Right mini iOS sliding capsule switch (120Hz spring animated!)
+    let sw_w = px(28).max(18);
+    let sw_h = px(16).max(10);
+    let sw_right = tile.right - px(12);
+    let sw_left = sw_right - sw_w;
+    let sw_top = (tile.top + tile.bottom - sw_h) / 2;
+    let sw_rect = RECT {
+        left: sw_left,
+        top: sw_top,
+        right: sw_right,
+        bottom: sw_top + sw_h,
+    };
+    let track_off = if colors.dark {
+        rgb(40, 42, 49)
+    } else {
+        rgb(214, 218, 226)
+    };
+    let track_on = if colors.dark {
+        rgb(242, 243, 247)
+    } else {
+        rgb(24, 25, 28)
+    };
+    rounded(dc, sw_rect, sw_h, lerp_color(track_off, track_on, t), None);
+    let pad = px(2).max(1);
+    let knob_d = (sw_h - pad * 2).max(4);
+    let travel = (sw_w - pad * 2 - knob_d).max(0) as f32;
+    let knob_x = sw_left + pad + (travel * t).round() as i32;
+    let knob_rect = RECT {
+        left: knob_x,
+        top: sw_top + pad,
+        right: knob_x + knob_d,
+        bottom: sw_top + pad + knob_d,
+    };
+    let knob_col = lerp_color(
+        if colors.dark { rgb(148, 152, 164) } else { WHITE },
+        if colors.dark { rgb(18, 19, 22) } else { WHITE },
         t,
     );
-    dot(dc, dot_cx, dot_cy, dot_r, dot_col);
+    rounded(dc, knob_rect, knob_d, knob_col, None);
 
     // Title & optional 2-line subtitle on tall Bento tiles
     let text_left = sq_rect.right + px(10);
-    let text_right = dot_cx - dot_r - px(8);
+    let text_right = sw_left - px(8);
     if !text.is_empty() && text_right > text_left + px(12) {
         let active = t >= 0.5;
         let title_col = if !enabled {
@@ -875,7 +920,12 @@ unsafe fn paint_switch_dc(hwnd: HWND, dc: HDC, anim: &SwitchAnim) {
                 DEFAULT_PITCH as u32,
                 sub_face.as_ptr(),
             );
-            let sub_col = lerp_color(colors.muted, colors.online, t * 0.85);
+            let active_sub = if colors.dark {
+                rgb(202, 206, 218)
+            } else {
+                rgb(72, 76, 86)
+            };
+            let sub_col = lerp_color(colors.muted, active_sub, t);
             SetTextColor(dc, if enabled { sub_col } else { colors.muted });
             if !sub_font.is_null() {
                 SelectObject(dc, sub_font);

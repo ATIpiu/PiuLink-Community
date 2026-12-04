@@ -986,7 +986,7 @@ impl Dialog {
         self.button(
             "使用四位 PIN 码手动配对…",
             ACCESS_PIN_TOGGLE,
-            frame(220, 282, 224, 32),
+            frame(220, 282, 248, 32),
             page,
         );
 
@@ -1972,7 +1972,11 @@ impl Dialog {
                     Page::Access => {
                         card(220, 74, 504, 194, 18);
                         let badge_fill = if self.access_state.ready {
-                            colors.online_pill
+                            if colors.dark {
+                                style::rgb(38, 41, 49)
+                            } else {
+                                colors.selected
+                            }
                         } else {
                             colors.rail_light
                         };
@@ -1986,8 +1990,8 @@ impl Dialog {
                             Bounds::new(240, 92, 36, 36).rect(dpi),
                             px(11),
                             badge_fill,
-                            Some(if self.access_state.ready {
-                                colors.online
+                            Some(if self.access_state.ready && colors.dark {
+                                style::rgb(74, 80, 96)
                             } else {
                                 colors.border
                             }),

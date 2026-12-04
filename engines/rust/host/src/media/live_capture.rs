@@ -87,6 +87,30 @@ impl LiveCapture {
             .map(|capture| capture.mode.bitrate_kbps)
     }
 
+    fn lock_change(&self, timeout: Duration) -> Result<std::sync::MutexGuard<'_, ()>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(guard) = self.changing.try_lock() {
+                return Ok(guard);
+            }
+            ensure!(Instant::now() < deadline, "capture change in progress");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn current_within(&self, timeout: Duration) -> Result<Opened> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(opened) = self.opened.lock().unwrap().clone() {
+                return Ok(opened);
+            }
+            if Instant::now() >= deadline {
+                return self.current();
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     pub fn resize(&self, width: u32, height: u32, fps: u32) -> Result<(u32, u32, u32)> {
         ensure!(
             (320..=8192).contains(&width)
@@ -96,11 +120,8 @@ impl LiveCapture {
                 && (fps == 0 || (15..=240).contains(&fps)),
             "invalid encoder dimensions or frame rate"
         );
-        let _change = self
-            .changing
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("capture change in progress"))?;
-        let mut opened = self.current()?;
+        let _change = self.lock_change(Duration::from_secs(4))?;
+        let mut opened = self.current_within(Duration::from_secs(3))?;
         let mode = &mut opened.mode;
         if mode.width != width || mode.height != height || (fps != 0 && mode.fps != fps) {
             mode.width = width;
@@ -115,16 +136,44 @@ impl LiveCapture {
     }
 
     pub fn select(&self, output: &str) -> Result<()> {
-        let _change = self
-            .changing
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("capture change in progress"))?;
-        let mut opened = self.current()?;
-        if opened.output.as_deref() == Some(output) {
-            return Ok(());
+        self.select_with_mode(output, 0, 0, 0).map(|_| ())
+    }
+
+    pub fn select_with_mode(
+        &self,
+        output: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<(u32, u32, u32)> {
+        ensure!(
+            (width == 0 && height == 0)
+                || ((320..=8192).contains(&width)
+                    && width % 2 == 0
+                    && (240..=8192).contains(&height)
+                    && height % 2 == 0),
+            "invalid encoder dimensions"
+        );
+        ensure!(fps == 0 || (15..=240).contains(&fps), "invalid encoder frame rate");
+        let _change = self.lock_change(Duration::from_secs(4))?;
+        let mut opened = self.current_within(Duration::from_secs(3))?;
+        let output_changed = opened.output.as_deref() != Some(output);
+        let size_changed = width > 0 && height > 0
+            && (opened.mode.width != width || opened.mode.height != height);
+        let fps_changed = fps > 0 && opened.mode.fps != fps;
+        if output_changed || size_changed || fps_changed {
+            opened.output = Some(output.to_owned());
+            if width > 0 && height > 0 {
+                opened.mode.width = width;
+                opened.mode.height = height;
+            }
+            if fps > 0 && opened.mode.fps != fps {
+                opened.mode.fps = fps;
+                opened.mode.rate = crate::frame_rate::FrameRate::negotiated(fps, 0);
+            }
+            self.replace(opened, Duration::from_secs(6))?;
         }
-        opened.output = Some(output.to_owned());
-        self.replace(opened, Duration::from_secs(4))
+        self.video_size()
     }
 
     pub(super) fn change_rate(&self, request: RateRequest) -> Result<()> {

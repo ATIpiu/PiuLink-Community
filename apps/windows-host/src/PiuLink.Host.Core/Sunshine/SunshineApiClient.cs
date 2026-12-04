@@ -235,6 +235,36 @@ public sealed class SunshineApiClient : IDisposable
         return actual;
     }
 
+    public async Task<VideoSize> LiveSwitchCaptureAsync(string sessionId, string owner, string output,
+        VideoSize? desired, string username, string password, CancellationToken token)
+    {
+        using var request = CreateRequest(HttpMethod.Post, "api/piulink/prepared", username, password);
+        request.Content = JsonContent.Create(new
+        {
+            requestId = sessionId,
+            owner,
+            ready = true,
+            mode = "",
+            action = "capture",
+            output,
+            width = desired?.Width ?? 0,
+            height = desired?.Height ?? 0,
+            fps = desired?.Fps ?? 0
+        });
+        using var response = await _httpClient.SendAsync(request, token);
+        response.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+        if (!json.RootElement.TryGetProperty("output", out var accepted) || accepted.GetString() != output)
+            throw new InvalidDataException("The streaming engine did not confirm the selected capture output.");
+        var width = json.RootElement.TryGetProperty("width", out var w) ? w.GetInt32() : (desired?.Width ?? 0);
+        var height = json.RootElement.TryGetProperty("height", out var h) ? h.GetInt32() : (desired?.Height ?? 0);
+        var fps = json.RootElement.TryGetProperty("fps", out var r) ? r.GetInt32() : (desired?.Fps ?? 0);
+        if (desired is { Width: > 0, Height: > 0 } && (width != desired.Width || height != desired.Height ||
+            (desired.Fps > 0 && fps != desired.Fps)))
+            throw new InvalidDataException("Encoder did not confirm the switched video dimensions.");
+        return new VideoSize(width, height, fps);
+    }
+
     public async Task CloseCurrentApplicationAsync(
         string username,
         string password,

@@ -105,11 +105,40 @@ public final class SessionDisplayControls {
         content.setOrientation(LinearLayout.VERTICAL);
         panel.addView(content);
         panel.addView(displayPage);
-        heading(displayPage, activity.getString(R.string.session_displays));
-        displayPage.addView(targets);
-        refreshButton = choice(activity.getString(R.string.monitor_refresh), false);
+
+        LinearLayout headerRow = new LinearLayout(activity);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        headerRow.setPaddingRelative(dp(4), dp(8), dp(2), dp(6));
+        TextView sectionLabel = new TextView(activity);
+        sectionLabel.setText(activity.getString(R.string.session_displays));
+        sectionLabel.setTextColor(activity.getColor(R.color.home_muted));
+        sectionLabel.setTextSize(12.5f);
+        sectionLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        headerRow.addView(sectionLabel, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        refreshButton = new Button(activity);
+        refreshButton.setText(activity.getString(R.string.monitor_refresh));
+        refreshButton.setAllCaps(false);
+        refreshButton.setTextSize(12f);
+        refreshButton.setTextColor(activity.getColor(R.color.home_ink));
+        refreshButton.setMinHeight(dp(28));
+        refreshButton.setMinimumHeight(dp(28));
+        refreshButton.setMinWidth(0);
+        refreshButton.setMinimumWidth(0);
+        refreshButton.setPaddingRelative(dp(11), dp(2), dp(11), dp(2));
+        refreshButton.setStateListAnimator(null);
+        android.graphics.drawable.GradientDrawable refreshBg = new android.graphics.drawable.GradientDrawable();
+        refreshBg.setColor(0xFF1E2026);
+        refreshBg.setCornerRadius(dp(999));
+        refreshBg.setStroke(Math.max(1, dp(1)), 0xFF31343E);
+        refreshButton.setBackground(refreshBg);
+        com.limelight.utils.FluidMotion.installPressSpring(refreshButton);
         refreshButton.setOnClickListener(v -> refresh());
-        displayPage.addView(refreshButton, new LinearLayout.LayoutParams(-1, -2));
+        headerRow.addView(refreshButton, new LinearLayout.LayoutParams(-2, -2));
+
+        displayPage.addView(headerRow, new LinearLayout.LayoutParams(-1, -2));
+        displayPage.addView(targets);
         parent.addView(panel, new LinearLayout.LayoutParams(-1, -2));
     }
 
@@ -284,14 +313,24 @@ public final class SessionDisplayControls {
         CheckBox only = new CheckBox(activity);
         only.setText(R.string.stream_only_display);
         only.setChecked(checked);
+        only.setButtonDrawable(null);
+        only.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_ios_capsule_switch, 0);
+        only.setCompoundDrawablePadding(dp(12));
+        only.setBackgroundResource(R.drawable.bg_stream_action);
         only.setTextColor(activity.getColor(R.color.home_ink));
-        only.setMinHeight(dp(48));
-        only.setPaddingRelative(dp(12), 0, dp(12), 0);
+        only.setTextSize(14f);
+        only.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        only.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        only.setMinHeight(dp(46));
+        only.setPaddingRelative(dp(14), dp(8), dp(14), dp(8));
+        com.limelight.utils.FluidMotion.installPressSpring(only, 0.985f);
         only.setOnClickListener(v -> {
             only.setChecked(checked);
             runTarget(select);
         });
-        targets.addView(only, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = dp(6);
+        targets.addView(only, lp);
     }
 
     void addTarget(DisplayInventoryClient.Display display, boolean current, Runnable select, boolean manageOutputs) {
@@ -318,40 +357,60 @@ public final class SessionDisplayControls {
             int actionLabel, Runnable select, boolean manageOutputs) {
         LinearLayout row = new LinearLayout(activity);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPaddingRelative(dp(12), dp(3), dp(12), dp(3));
-        row.setBackgroundResource(R.drawable.bg_display_capture);
+        row.setPaddingRelative(dp(14), dp(10), dp(12), dp(10));
+        android.graphics.drawable.GradientDrawable card = new android.graphics.drawable.GradientDrawable();
+        card.setCornerRadius(dp(16));
+        card.setColor(current ? 0xFF22252E : 0xFF17191E);
+        card.setStroke(Math.max(1, dp(1)), current ? 0xFF454A58 : 0xFF282B33);
+        row.setBackground(card);
         LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(-1, -2);
-        space.bottomMargin = dp(6);
+        space.bottomMargin = dp(7);
         targets.addView(row, space);
         LinearLayout text = new LinearLayout(activity);
         text.setOrientation(LinearLayout.VERTICAL);
         text.setGravity(Gravity.CENTER_VERTICAL);
-        text.setMinimumHeight(dp(54));
         TextView nameView = new TextView(activity);
         nameView.setText(name);
-        nameView.setTextSize(16);
+        nameView.setTextSize(15.5f);
         nameView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         nameView.setTextColor(activity.getColor(R.color.home_ink));
         TextView caption = new TextView(activity);
         caption.setText(current ? activity.getString(R.string.screen_current_caption, detail) : detail);
-        caption.setTextSize(13);
-        caption.setTextColor(activity.getColor(current ? R.color.piulink_success : R.color.home_muted));
+        caption.setTextSize(12.5f);
+        caption.setPadding(0, dp(2), 0, 0);
+        caption.setTextColor(current ? 0xFFD4D8E4 : activity.getColor(R.color.home_muted));
         text.addView(nameView);
         text.addView(caption);
-        row.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0, -2, 1);
+        textLp.setMarginEnd(dp(10));
+        row.addView(text, textLp);
         if (select != null) {
+            boolean primaryAction = actionLabel == R.string.stream_enable_super_screen;
             Button choose = new Button(activity);
             choose.setText(actionLabel);
+            choose.setAllCaps(false);
+            choose.setTextSize(13f);
+            choose.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             choose.setContentDescription(actionLabel == R.string.screen_switch ?
                     activity.getString(R.string.screen_switch_to, name) : activity.getString(actionLabel));
-            styleAction(choose, R.drawable.ic_computer);
-            choose.setCompoundDrawables(null, null, null, null);
+            choose.setTextColor(primaryAction ? 0xFF121316 : 0xFFF2F3F7);
+            android.graphics.drawable.GradientDrawable pill = new android.graphics.drawable.GradientDrawable();
+            pill.setCornerRadius(dp(999));
+            pill.setColor(primaryAction ? 0xFFF2F3F7 : 0xFF262932);
+            if (!primaryAction) pill.setStroke(Math.max(1, dp(1)), 0xFF393D49);
+            choose.setBackground(pill);
+            choose.setStateListAnimator(null);
             choose.setGravity(Gravity.CENTER);
-            choose.setMinWidth(dp(58));
+            choose.setMinHeight(dp(34));
+            choose.setMinimumHeight(dp(34));
+            choose.setMinWidth(dp(64));
+            choose.setMinimumWidth(dp(64));
+            choose.setPaddingRelative(dp(14), dp(2), dp(14), dp(2));
+            com.limelight.utils.FluidMotion.installPressSpring(choose, 0.96f);
             View.OnClickListener switchHere = v -> runTarget(select);
             text.setOnClickListener(switchHere);
             choose.setOnClickListener(switchHere);
-            row.addView(choose);
+            row.addView(choose, new LinearLayout.LayoutParams(-2, -2));
         }
         if (!manageOutputs || output == null || output.optBoolean("capture")) return;
         String key = output.optString("key");
@@ -359,10 +418,13 @@ public final class SessionDisplayControls {
         Switch toggle = new Switch(activity);
         toggle.setContentDescription(activity.getString(R.string.screen_output_name, name,
                 activity.getString(active ? R.string.screen_on : R.string.screen_off)));
-        toggle.setMinHeight(dp(48));
-        toggle.setPaddingRelative(dp(12), 0, 0, 0);
-        toggle.setThumbTintList(activity.getColorStateList(R.color.display_switch_thumb));
-        toggle.setTrackTintList(activity.getColorStateList(R.color.display_switch_track));
+        toggle.setShowText(false);
+        toggle.setThumbDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        toggle.setTrackDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_ios_capsule_switch, 0);
+        toggle.setMinHeight(dp(36));
+        toggle.setMinWidth(0);
+        toggle.setPaddingRelative(dp(8), 0, 0, 0);
         toggle.setChecked(active);
         toggle.setEnabled(!key.isEmpty() && canManageOutputs());
         toggle.setOnCheckedChangeListener((button, wanted) -> {
@@ -372,7 +434,7 @@ public final class SessionDisplayControls {
             request(wanted ? "enable" : "disable", key, -1,
                     activity.getString(wanted ? R.string.screen_enabling : R.string.screen_disabling, name));
         });
-        row.addView(toggle);
+        row.addView(toggle, new LinearLayout.LayoutParams(-2, -2));
     }
 
     private boolean canManageOutputs() {
@@ -401,8 +463,20 @@ public final class SessionDisplayControls {
         for (int i = 0; i < group.getChildCount(); i++) {
             View child = group.getChildAt(i);
             if (child instanceof Button) child.setEnabled(false);
-            else if (child instanceof ViewGroup) disablePictureActions((ViewGroup) child);
+            else if (child instanceof ViewGroup) {
+                if (child.isClickable()) child.setEnabled(false);
+                disablePictureActions((ViewGroup) child);
+            }
         }
+    }
+
+    void switchSuperScreen(boolean enable, String targetDeviceId, DisplayInventoryClient.Mode preferredMode,
+            Runnable fallbackTopology) {
+        String action = enable ? "enter-super-screen" : "exit-super-screen";
+        String waiting = activity.getString(enable
+                ? R.string.stream_super_screen_enabling_live
+                : R.string.stream_super_screen_disabling_live);
+        requestInternal(action, targetDeviceId, -1, waiting, preferredMode, fallbackTopology);
     }
 
     private void request(String action, String key, int count, String waiting) {
@@ -410,7 +484,13 @@ public final class SessionDisplayControls {
     }
 
     private void request(String action, String key, int count, String waiting, DisplayInventoryClient.Mode mode) {
+        requestInternal(action, key, count, waiting, mode, null);
+    }
+
+    private void requestInternal(String action, String key, int count, String waiting,
+            DisplayInventoryClient.Mode mode, Runnable fallbackUnsupported) {
         boolean resizing = "resize-display-stream".equals(action) || "resize-stream".equals(action);
+        boolean switchingSuper = "enter-super-screen".equals(action) || "exit-super-screen".equals(action);
         String revision = resizing
                 ? com.limelight.preferences.PreferenceConfiguration.displaySettingsRevision(activity) : null;
         if (requesting || !visible()) return;
@@ -425,6 +505,13 @@ public final class SessionDisplayControls {
             setNavigationEnabled(false);
         }
         if (DisplayInventoryClient.lastInventoryWasLegacy(host) || (inventory != null && !inventory.supportsSessionDisplays)) {
+            if (fallbackUnsupported != null) {
+                requesting = false;
+                status.setVisibility(View.GONE);
+                setNavigationEnabled(true);
+                fallbackUnsupported.run();
+                return;
+            }
             showError("unsupported", automatic);
             return;
         }
@@ -443,6 +530,14 @@ public final class SessionDisplayControls {
                     activity.runOnUiThread(() -> {
                         if (!activity.isFinishing() && !activity.isDestroyed()) streamMode.applied(mode.fps);
                     });
+                } else if (switchingSuper) {
+                    boolean enabledSuper = "enter-super-screen".equals(action);
+                    DisplayInventoryClient.Mode switched = DisplayInventoryClient.confirmedSessionSwitchMode(result, enabledSuper);
+                    activity.runOnUiThread(() -> {
+                        if (!activity.isFinishing() && !activity.isDestroyed()) {
+                            streamMode.superScreenSwitched(enabledSuper, switched.width, switched.height, switched.fps);
+                        }
+                    });
                 } else if (resizing) {
                     boolean virtual = isVirtualDesktopResult(result, key);
                     DisplayInventoryClient.Mode desktop = DisplayInventoryClient.confirmedDesktopMode(result, key, mode,
@@ -458,6 +553,14 @@ public final class SessionDisplayControls {
                         ? ((DisplayInventoryClient.SessionError) error).reason : "";
                 activity.runOnUiThread(() -> {
                     if (isOpen() && number == requestNumber) {
+                        if (switchingSuper && fallbackUnsupported != null
+                                && ("invalid_request".equals(reason) || "unsupported".equals(reason))) {
+                            requesting = false;
+                            status.setVisibility(View.GONE);
+                            setNavigationEnabled(true);
+                            fallbackUnsupported.run();
+                            return;
+                        }
                         if (automatic && error instanceof java.io.IOException &&
                                 !(error instanceof DisplayInventoryClient.SessionError) && content.getChildCount() > 0) {
                             // A failed poll cannot invalidate the last confirmed picture mode.
@@ -469,7 +572,7 @@ public final class SessionDisplayControls {
                             schedulePoll();
                         } else {
                             showError(reason, automatic);
-                            if (resizing && error instanceof java.io.IOException &&
+                            if ((resizing || switchingSuper) && error instanceof java.io.IOException &&
                                     !(error instanceof DisplayInventoryClient.SessionError)) schedulePoll();
                         }
                     }
@@ -539,12 +642,35 @@ public final class SessionDisplayControls {
                     JSONObject desktop = state.optJSONObject("captureDesktop");
                     boolean anyDisplay = desktop != null;
                     if (!anyDisplay && output.optBoolean("virtual")) desktop = state.optJSONObject("virtualDesktop");
+                    LinearLayout bentoRow = new LinearLayout(activity);
+                    bentoRow.setOrientation(LinearLayout.HORIZONTAL);
+                    bentoRow.setBaselineAligned(false);
+                    View resTile = null;
                     if (desktop == null) {
                         label(activity.getString(R.string.screen_desktop_resize_unavailable));
                     } else {
-                        addResolutionPicker(key, desktop, video, anyDisplay ? "resize-display-stream" : "resize-stream");
+                        resTile = buildResolutionPickerTile(key, desktop, video, anyDisplay ? "resize-display-stream" : "resize-stream");
                     }
-                    addFrameRates(key, video);
+                    View fpsTile = buildFrameRatesTile(key, video);
+                    if (resTile != null && fpsTile != null) {
+                        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, -2, 1f);
+                        leftLp.setMarginEnd(dp(4));
+                        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, -2, 1f);
+                        rightLp.setMarginStart(dp(4));
+                        bentoRow.addView(resTile, leftLp);
+                        bentoRow.addView(fpsTile, rightLp);
+                        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, -2);
+                        rowLp.bottomMargin = dp(4);
+                        content.addView(bentoRow, rowLp);
+                    } else if (resTile != null) {
+                        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, -2);
+                        rowLp.bottomMargin = dp(4);
+                        content.addView(resTile, rowLp);
+                    } else if (fpsTile != null) {
+                        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, -2);
+                        rowLp.bottomMargin = dp(4);
+                        content.addView(fpsTile, rowLp);
+                    }
                     break;
                 }
             }
@@ -552,19 +678,32 @@ public final class SessionDisplayControls {
         if (captured && content.getChildCount() == 0) label(activity.getString(R.string.screen_video_resize_update));
     }
 
-    private void addResolutionPicker(String key, JSONObject desktop, JSONObject video, String action) {
+    private View buildResolutionPickerTile(String key, JSONObject desktop, JSONObject video, String action) {
         JSONObject current = desktop.optJSONObject("current");
         JSONArray modes = desktop.optJSONArray("modes");
         if (current == null || modes == null || video == null || video.optInt("fps") <= 0 ||
-                key.length() != 64 || !key.equals(desktop.optString("key"))) return;
+                key.length() != 64 || !key.equals(desktop.optString("key"))) return null;
 
         int displayHz = current.optInt("fps"), videoFps = video.optInt("fps");
         int currentWidth = current.optInt("width"), currentHeight = current.optInt("height");
         if (modes.length() == 0) {
             label(activity.getString(R.string.screen_video_resize_decoder));
-            return;
+            return null;
         }
         int[] candidates = new int[4 * modes.length()];
+        java.util.Map<String, Integer> bestHzBySize = new java.util.HashMap<>();
+        for (int i = 0; i < modes.length(); i++) {
+            JSONObject item = modes.optJSONObject(i);
+            if (item == null) continue;
+            int width = item.optInt("width"), height = item.optInt("height"), hz = item.optInt("fps");
+            if (width <= 0 || height <= 0 || hz <= 0) continue;
+            String sizeKey = width + "x" + height;
+            Integer existing = bestHzBySize.get(sizeKey);
+            if (existing == null || Math.abs(hz - displayHz) < Math.abs(existing - displayHz)
+                    || (Math.abs(hz - displayHz) == Math.abs(existing - displayHz) && hz > existing)) {
+                bestHzBySize.put(sizeKey, hz);
+            }
+        }
         for (int i = 0; i < modes.length(); i++) {
             JSONObject item = modes.optJSONObject(i);
             if (item == null) continue;
@@ -572,8 +711,10 @@ public final class SessionDisplayControls {
             int offset = 4 * i;
             candidates[offset] = width;
             candidates[offset + 1] = height;
-            candidates[offset + 2] = hz;
-            if (width > 0 && height > 0 && hz == displayHz && streamMode.supports(width, height, videoFps)) {
+            Integer chosenHz = bestHzBySize.get(width + "x" + height);
+            boolean primaryForSize = chosenHz != null && chosenHz == hz;
+            candidates[offset + 2] = primaryForSize ? displayHz : hz;
+            if (width > 0 && height > 0 && primaryForSize && streamMode.supports(width, height, videoFps)) {
                 candidates[offset + 3] = 1;
             }
         }
@@ -581,27 +722,53 @@ public final class SessionDisplayControls {
                 video.optInt("width"), video.optInt("height"), candidates);
         if (choices.length == 1) {
             label(activity.getString(R.string.screen_video_resize_decoder));
-            return;
+            return null;
         }
         int checked = choices[0];
         List<String> labels = new ArrayList<>();
         for (int offset = choices.length - 2; offset > 0; offset -= 2) {
-            labels.add(choices[offset] + " × " + choices[offset + 1]);
+            labels.add(formatResolutionSpec(choices[offset], choices[offset + 1]));
         }
-        String value = checked < 0 ? activity.getString(R.string.stream_session_resolution)
-                : activity.getString(R.string.stream_session_resolution_value, currentWidth, currentHeight);
-        addModePicker(R.string.stream_session_resolution, value, R.string.stream_session_resolution_explained,
+        String readout = checked < 0 ? "—" : (currentWidth + " × " + currentHeight);
+        return buildBentoModeTile(R.string.stream_session_resolution, readout, R.string.stream_session_resolution_explained,
                 R.drawable.ic_computer, labels, checked < 0 ? -1 : labels.size() - 1 - checked, which -> {
                     int offset = choices.length - 2 - 2 * which;
+                    int nextW = choices[offset], nextH = choices[offset + 1];
+                    Integer matchedHz = bestHzBySize.get(nextW + "x" + nextH);
                     request(action, key, -1, activity.getString(R.string.stream_session_resolution_changing),
-                            new DisplayInventoryClient.Mode(choices[offset], choices[offset + 1], displayHz));
+                            new DisplayInventoryClient.Mode(nextW, nextH, matchedHz != null ? matchedHz : displayHz));
                 });
     }
 
-    private void addFrameRates(String key, JSONObject video) {
-        if (video == null || key.length() != 64) return;
+    static String formatResolutionSpec(int width, int height) {
+        String base = width + " × " + height;
+        String aspect = describeAspectRatio(width, height);
+        return aspect.isEmpty() ? base : base + "  ·  " + aspect;
+    }
+
+    private static String describeAspectRatio(int w, int h) {
+        if (w <= 0 || h <= 0) return "";
+        double r = w / (double) h;
+        if (Math.abs(r - 16.0 / 9.0) < 0.025) {
+            if (w == 3840 && h == 2160) return "4K · 16:9";
+            if (w == 2560 && h == 1440) return "2K · 16:9";
+            if (w == 1920 && h == 1080) return "1080p · 16:9";
+            if (w == 1280 && h == 720) return "720p · 16:9";
+            return "16:9";
+        }
+        if (Math.abs(r - 16.0 / 10.0) < 0.025) return "16:10";
+        if (Math.abs(r - 3.0 / 2.0) < 0.025) return "3:2";
+        if (Math.abs(r - 4.0 / 3.0) < 0.025) return "4:3";
+        if (Math.abs(r - 2388.0 / 1668.0) < 0.02) return "10:7";
+        if (Math.abs(r - 21.0 / 9.0) < 0.06 || Math.abs(r - 43.0 / 18.0) < 0.04) return "21:9";
+        if (Math.abs(r - 20.0 / 9.0) < 0.04) return "20:9";
+        return "";
+    }
+
+    private View buildFrameRatesTile(String key, JSONObject video) {
+        if (video == null || key.length() != 64) return null;
         int width = video.optInt("width"), height = video.optInt("height"), current = video.optInt("fps");
-        if (width <= 0 || height <= 0 || current <= 0) return;
+        if (width <= 0 || height <= 0 || current <= 0) return null;
         int[] modes = MoonBridge.rustStreamModeChoices(width, height, current, true);
         List<Integer> rates = new ArrayList<>();
         List<String> labels = new ArrayList<>();
@@ -612,25 +779,60 @@ public final class SessionDisplayControls {
                 labels.add(activity.getString(R.string.stream_mode_fps, fps));
             }
         }
-        if (rates.isEmpty()) return;
-        addModePicker(R.string.session_fps, activity.getString(R.string.stream_device_frame_rate_value, current),
+        if (rates.isEmpty()) return null;
+        return buildBentoModeTile(R.string.session_fps, current + " FPS",
                 R.string.stream_device_frame_rate_explained, R.drawable.ic_stream_clock, labels, rates.indexOf(current),
                 which -> request("stream-mode", key, -1, activity.getString(R.string.stream_device_frame_rate_changing),
                         new DisplayInventoryClient.Mode(width, height, rates.get(which))));
     }
 
-    private void addModePicker(int title, String value, int description, int icon, List<String> labels,
-                               int selected, IntConsumer apply) {
-        Button action = new Button(activity);
-        styleAction(action, icon);
-        action.setText(value);
-        Drawable arrow = activity.getDrawable(R.drawable.ic_section_next).mutate();
-        arrow.setTint(activity.getColor(R.color.home_muted));
-        action.setCompoundDrawablesRelativeWithIntrinsicBounds(action.getCompoundDrawablesRelative()[0], null, arrow, null);
-        action.setOnClickListener(v -> runTarget(() -> showModePicker(title, description, labels, selected, apply)));
-        LinearLayout.LayoutParams spacing = new LinearLayout.LayoutParams(-1, -2);
-        spacing.bottomMargin = dp(6);
-        content.addView(action, spacing);
+    private View buildBentoModeTile(int title, String readout, int description, int icon, List<String> labels,
+                                    int selected, IntConsumer apply) {
+        LinearLayout tile = new LinearLayout(activity);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setPaddingRelative(dp(13), dp(11), dp(12), dp(11));
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setCornerRadius(dp(16));
+        bg.setColor(0xFF1A1C22);
+        bg.setStroke(Math.max(1, dp(1)), 0xFF2D303A);
+        tile.setBackground(bg);
+        tile.setClickable(true);
+        tile.setFocusable(true);
+        tile.setContentDescription(activity.getString(title) + " · " + readout);
+        com.limelight.utils.FluidMotion.installPressSpring(tile, 0.97f);
+        tile.setOnClickListener(v -> runTarget(() -> showModePicker(title, description, labels, selected, apply)));
+
+        LinearLayout top = new LinearLayout(activity);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        android.widget.ImageView glyph = new android.widget.ImageView(activity);
+        glyph.setImageResource(icon);
+        glyph.setColorFilter(0xFFA0A5B2);
+        top.addView(glyph, new LinearLayout.LayoutParams(dp(15), dp(15)));
+
+        TextView cap = new TextView(activity);
+        cap.setText(title);
+        cap.setTextSize(12f);
+        cap.setTextColor(0xFFA0A5B2);
+        cap.setSingleLine(true);
+        cap.setPaddingRelative(dp(6), 0, 0, 0);
+        top.addView(cap, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        android.widget.ImageView arrow = new android.widget.ImageView(activity);
+        arrow.setImageResource(R.drawable.ic_section_next);
+        arrow.setColorFilter(0xFF7D8290);
+        top.addView(arrow, new LinearLayout.LayoutParams(dp(11), dp(11)));
+        tile.addView(top, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView val = new TextView(activity);
+        val.setText(readout);
+        val.setTextSize(15.5f);
+        val.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        val.setTextColor(0xFFF4F5F8);
+        val.setSingleLine(true);
+        val.setPadding(0, dp(6), 0, 0);
+        tile.addView(val, new LinearLayout.LayoutParams(-1, -2));
+        return tile;
     }
 
     private void showModePicker(int title, int description, List<String> labels, int selected, IntConsumer apply) {

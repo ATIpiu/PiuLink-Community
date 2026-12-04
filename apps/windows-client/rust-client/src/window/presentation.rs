@@ -56,8 +56,22 @@ impl Window {
             } = frame;
             let px = |v: i32| v * dpi / 96;
             let rect = |x, y, w, h| Bounds::new(x, y, w, h).rect(dpi);
-            let card_box = |b: Bounds, radius: i32, fill, border| {
-                style::rounded(dc, b.rect(dpi), px(radius), fill, border);
+            let card_box = |b: Bounds, radius: i32, fill, border: Option<u32>| {
+                let rc = b.rect(dpi);
+                style::rounded(dc, rc, px(radius), fill, border);
+                if colors.dark && !colors.high_contrast {
+                    let spec = style::rgb(62, 66, 77);
+                    let inset = px(radius).max(px(12));
+                    if rc.right - rc.left > inset * 2 + 4 {
+                        style::stroke(
+                            dc,
+                            (rc.left + inset, rc.top),
+                            (rc.right - inset, rc.top),
+                            1,
+                            spec,
+                        );
+                    }
+                }
             };
 
             FillRect(dc, &paint.rcPaint, brushes.canvas);
@@ -128,14 +142,12 @@ impl Window {
                     let lb = frame.home_left_bento();
                     let pass_rim = if self.local_host.approval_id.is_some() {
                         style::AMBER_WARN
-                    } else if self.local_host.ready && self.local_host.link.is_some() {
-                        style::lerp_color(colors.border, colors.online, 0.45)
                     } else {
                         colors.border
                     };
                     card_box(lb, 20, colors.card, Some(pass_rim));
 
-                    // Glowing live status ring + PC icon
+                    // Refined Titanium icon squircle + PC glyph
                     let ring_active = self.local_host.ready;
                     let ring_bg = if self.local_host.approval_id.is_some() {
                         if colors.dark {
@@ -144,14 +156,18 @@ impl Window {
                             style::AMBER_PILL_LIGHT
                         }
                     } else if ring_active {
-                        colors.online_pill
+                        if colors.dark {
+                            style::rgb(38, 41, 49)
+                        } else {
+                            colors.selected
+                        }
                     } else {
                         colors.rail_light
                     };
                     let ring_fg = if self.local_host.approval_id.is_some() {
                         style::AMBER_WARN
                     } else if ring_active {
-                        colors.online
+                        colors.accent
                     } else {
                         colors.muted
                     };
@@ -508,6 +524,13 @@ impl Window {
                 } else {
                     get_text(self.controls.fps).trim() == FPS_PRESETS[index]
                 }
+            }) || (id == MORE_RESOLUTIONS && {
+                let current = get_text(self.controls.resolution);
+                let trimmed = current.trim();
+                !trimmed.is_empty()
+                    && !RESOLUTION_PRESETS
+                        .iter()
+                        .any(|&(_, spec)| spec.eq_ignore_ascii_case(trimmed))
             });
             let hero_button = matches!(
                 id,
@@ -523,7 +546,8 @@ impl Window {
             let on_card = preset.is_some()
                 || matches!(
                     id,
-                    COPY_LOCAL_INVITE
+                    MORE_RESOLUTIONS
+                        | COPY_LOCAL_INVITE
                         | SHOW_LOCAL_QR
                         | HOST
                         | SAVE

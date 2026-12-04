@@ -120,6 +120,7 @@ public partial class MainWindow : Window
         using (var preferences = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\ATIPiu Labs\PiuLink Host"))
             preferences.DeleteValue("NativeTerminalEnabled", throwOnMissingValue: false);
         Loaded += async (_, _) => await RefreshSshTerminalStatusAsync();
+        _ = VirtualDisplayControlService.EnsureCuratedSettingsAsync();
 
 
 
@@ -2732,78 +2733,89 @@ public partial class MainWindow : Window
                 _sunshineApi.LiveVideoModeAsync(command.SessionId, owner, credential.Username, credential.Secret, size, CancellationToken.None);
             if (command.Action != "list")
             {
-                if (key == null) throw new InvalidOperationException("output_protected");
-                if (entry.ManagedVirtual?.SuperScreen == true && command.Action is "capture" or "enable")
-                    throw new InvalidOperationException("output_protected");
-                if (command.Action is "extend-virtual" or "close-virtual-extension") {
+                if (command.Action is "enter-super-screen" or "exit-super-screen")
+                {
                     if (!await _sunshineApi.MatchesLiveSessionAsync(command.SessionId, owner, credential.Username, credential.Secret, token))
                         throw new UnauthorizedAccessException();
-                    entry = command.Action == "extend-virtual"
-                        ? await OpenManagedVirtualExtensionAsync(entry, key, credential, token)
-                        : await CloseManagedVirtualExtensionAsync(entry, key, credential);
-                }
-                else if (command.Action == "capture") {
-                    var state = await _sunshineApi.GetDisplayStateAsync(credential.Username, credential.Secret, token);
-                    var target = state.Displays.SingleOrDefault(d => d.Bounds != null &&
-                        string.Equals(d.DeviceId, command.Key, StringComparison.OrdinalIgnoreCase));
-                    if (target == null) throw new InvalidOperationException("outputs_changed");
-                    var next = DisplayTopologyService.CaptureOutputKey(target.DisplayName, target.FriendlyName);
-                    if (next == null) throw new InvalidOperationException("outputs_changed");
-                    if (next != key) {
-                        // Once dispatched, finish recording the acknowledged route even if the caller disconnects.
-                        await _sunshineApi.RegisterPreparedDisplayLeaseAsync(command.SessionId, owner, credential.Username,
-                            credential.Secret, CancellationToken.None, action: "capture", output: target.DeviceId);
-                        DisplayRecoveryJournal.Save(entry with { CaptureKey = next, PreparedDeviceId = target.DeviceId });
-                        key = next;
-                    }
-                }
-                else if (command.Action == "resize")
-                    DisplayTopologyService.ResizeVirtualDesktop(key, command.Key!, command.Width!.Value, command.Height!.Value);
-                else if (command.Action == "stream-mode") {
-                    if (!status.LiveVideoFrameRate || command.Key != key) throw new InvalidOperationException("outputs_changed");
-                    try { encoded = await VideoMode(new(command.Width!.Value, command.Height!.Value, command.Fps!.Value)); }
-                    catch (Exception ex) when (ex is HttpRequestException or System.IO.InvalidDataException) {
-                        throw new InvalidOperationException("display_mode_unavailable", ex);
-                    }
-                }
-                else if (command.Action is "resize-stream" or "resize-display-stream") {
-                    if (!status.LiveVideoResize || command.Key != key) throw new InvalidOperationException("outputs_changed");
-                    var virtualOnly = command.Action == "resize-stream";
-                    var before = DisplayTopologyService.GetCaptureDesktopMode(key, virtualOnly)?.Current ?? throw new InvalidOperationException("output_protected");
-                    var previousVideo = await VideoMode(null);
-                    var next = new SunshineApiClient.VideoSize(command.Width!.Value, command.Height!.Value);
-                    DisplayTopologyService.ResizeCaptureDesktop(key, command.Key, next.Width, next.Height, virtualOnly);
-                    try {
-                        encoded = await VideoMode(next);
-                        if (encoded.Width != next.Width || encoded.Height != next.Height)
-                            throw new InvalidOperationException("display_mode_unavailable");
-                    }
-                    catch (Exception resizeError) {
-                        Exception? rollbackError = null;
-                        try { DisplayTopologyService.ResizeCaptureDesktop(key, command.Key, before.Width, before.Height, virtualOnly); }
-                        catch (Exception error) { rollbackError = error; }
-                        try {
-                            var restored = await VideoMode(previousVideo);
-                            if (restored.Width != previousVideo.Width || restored.Height != previousVideo.Height)
-                                throw new InvalidOperationException("output_restore_pending");
-                        }
-                        catch (Exception error) { rollbackError = error; }
-                        if (rollbackError != null) throw new InvalidOperationException("output_restore_pending", rollbackError);
-                        throw new InvalidOperationException("display_mode_unavailable", resizeError);
-                    }
-                }
-                else if (command.Action == "create")
-                {
-                    if (managedStatus.Available) throw new InvalidOperationException("output_protected");
-                    await _virtualDisplayControl.CreateOutputAsync(key, command.ExpectedCount!.Value, token);
+                    (entry, key, encoded) = command.Action == "enter-super-screen"
+                        ? await EnterLiveSuperScreenAsync(entry, owner, command, managedStatus, credential, token)
+                        : await ExitLiveSuperScreenAsync(entry, owner, command, credential, token);
                 }
                 else
                 {
-                    if ((managedStatus.Available || entry.ManagedVirtual != null) &&
-                        DisplayTopologyService.ManagedVirtualTargets(DisplayRecoveryJournal.ManagedVirtualAdapterInstance)
-                            .Any(target => target.Key == command.Key))
+                    if (key == null) throw new InvalidOperationException("output_protected");
+                    if (entry.ManagedVirtual?.SuperScreen == true && command.Action is "capture" or "enable")
                         throw new InvalidOperationException("output_protected");
-                    DisplayTopologyService.SetSessionOutput(key, command.Key!, command.Action == "enable", original: entry.Desktop);
+                    if (command.Action is "extend-virtual" or "close-virtual-extension") {
+                        if (!await _sunshineApi.MatchesLiveSessionAsync(command.SessionId, owner, credential.Username, credential.Secret, token))
+                            throw new UnauthorizedAccessException();
+                        entry = command.Action == "extend-virtual"
+                            ? await OpenManagedVirtualExtensionAsync(entry, key, credential, token)
+                            : await CloseManagedVirtualExtensionAsync(entry, key, credential);
+                    }
+                    else if (command.Action == "capture") {
+                        var state = await _sunshineApi.GetDisplayStateAsync(credential.Username, credential.Secret, token);
+                        var target = state.Displays.SingleOrDefault(d => d.Bounds != null &&
+                            string.Equals(d.DeviceId, command.Key, StringComparison.OrdinalIgnoreCase));
+                        if (target == null) throw new InvalidOperationException("outputs_changed");
+                        var next = DisplayTopologyService.CaptureOutputKey(target.DisplayName, target.FriendlyName);
+                        if (next == null) throw new InvalidOperationException("outputs_changed");
+                        if (next != key) {
+                            // Once dispatched, finish recording the acknowledged route even if the caller disconnects.
+                            await _sunshineApi.RegisterPreparedDisplayLeaseAsync(command.SessionId, owner, credential.Username,
+                                credential.Secret, CancellationToken.None, action: "capture", output: target.DeviceId);
+                            DisplayRecoveryJournal.Save(entry with { CaptureKey = next, PreparedDeviceId = target.DeviceId });
+                            key = next;
+                        }
+                    }
+                    else if (command.Action == "resize")
+                        DisplayTopologyService.ResizeVirtualDesktop(key, command.Key!, command.Width!.Value, command.Height!.Value);
+                    else if (command.Action == "stream-mode") {
+                        if (!status.LiveVideoFrameRate || command.Key != key) throw new InvalidOperationException("outputs_changed");
+                        try { encoded = await VideoMode(new(command.Width!.Value, command.Height!.Value, command.Fps!.Value)); }
+                        catch (Exception ex) when (ex is HttpRequestException or System.IO.InvalidDataException) {
+                            throw new InvalidOperationException("display_mode_unavailable", ex);
+                        }
+                    }
+                    else if (command.Action is "resize-stream" or "resize-display-stream") {
+                        if (!status.LiveVideoResize || command.Key != key) throw new InvalidOperationException("outputs_changed");
+                        var virtualOnly = command.Action == "resize-stream";
+                        var before = DisplayTopologyService.GetCaptureDesktopMode(key, virtualOnly)?.Current ?? throw new InvalidOperationException("output_protected");
+                        var previousVideo = await ReadLiveVideoSizeWithRetryAsync(command.SessionId, owner, credential);
+                        var next = new SunshineApiClient.VideoSize(command.Width!.Value, command.Height!.Value);
+                        DisplayTopologyService.ResizeCaptureDesktop(key, command.Key, next.Width, next.Height, virtualOnly, command.Fps);
+                        try {
+                            encoded = await VideoMode(next);
+                            if (encoded.Width != next.Width || encoded.Height != next.Height)
+                                throw new InvalidOperationException("display_mode_unavailable");
+                        }
+                        catch (Exception resizeError) {
+                            Exception? rollbackError = null;
+                            try { DisplayTopologyService.ResizeCaptureDesktop(key, command.Key, before.Width, before.Height, virtualOnly, before.Fps); }
+                            catch (Exception error) { rollbackError = error; }
+                            try {
+                                var restored = await VideoMode(previousVideo);
+                                if (restored.Width != previousVideo.Width || restored.Height != previousVideo.Height)
+                                    throw new InvalidOperationException("output_restore_pending");
+                            }
+                            catch (Exception error) { rollbackError = error; }
+                            if (rollbackError != null) throw new InvalidOperationException("output_restore_pending", rollbackError);
+                            throw new InvalidOperationException("display_mode_unavailable", resizeError);
+                        }
+                    }
+                    else if (command.Action == "create")
+                    {
+                        if (managedStatus.Available) throw new InvalidOperationException("output_protected");
+                        await _virtualDisplayControl.CreateOutputAsync(key, command.ExpectedCount!.Value, token);
+                    }
+                    else
+                    {
+                        if ((managedStatus.Available || entry.ManagedVirtual != null) &&
+                            DisplayTopologyService.ManagedVirtualTargets(DisplayRecoveryJournal.ManagedVirtualAdapterInstance)
+                                .Any(target => target.Key == command.Key))
+                            throw new InvalidOperationException("output_protected");
+                        DisplayTopologyService.SetSessionOutput(key, command.Key!, command.Action == "enable", original: entry.Desktop);
+                    }
                 }
             }
             var outputs = DisplayTopologyService.SessionOutputs(key);
@@ -3215,6 +3227,7 @@ public partial class MainWindow : Window
             throw new InvalidOperationException(
                 "PiuLink could not capture the physical desktop before activating the virtual display.");
 
+        VirtualDisplayControlService.EnsureCuratedSettingsAsync().GetAwaiter().GetResult();
         DisplayTopologyService.ActivateVirtualDesktopOnly(target.DisplayName, target.FriendlyName);
         if (!DisplayTopologyService.IsVirtualDesktopOnly(target.DisplayName, target.FriendlyName))
             throw new InvalidOperationException(

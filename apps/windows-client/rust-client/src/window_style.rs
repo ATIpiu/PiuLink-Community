@@ -45,8 +45,8 @@ pub const PALE: Color = rgb(226, 229, 235);
 pub const EMERALD_ONLINE: Color = rgb(48, 209, 88);
 pub const ONLINE_PILL_DARK: Color = rgb(27, 45, 34);
 pub const ONLINE_PILL_LIGHT: Color = rgb(228, 248, 235);
-pub const DANGER_CORAL: Color = rgb(255, 105, 97);
-pub const DANGER_PILL_DARK: Color = rgb(54, 32, 32);
+pub const DANGER_CORAL: Color = rgb(245, 130, 124);
+pub const DANGER_PILL_DARK: Color = rgb(40, 31, 34);
 pub const DANGER_PILL_LIGHT: Color = rgb(254, 234, 232);
 pub const AMBER_WARN: Color = rgb(255, 179, 64);
 pub const AMBER_PILL_DARK: Color = rgb(52, 41, 24);
@@ -1046,8 +1046,8 @@ mod tests {
         assert_eq!(dark.on_accent, rgb(20, 21, 23));
         assert_eq!(dark.online, rgb(48, 209, 88));
         assert_eq!(dark.online_pill, rgb(27, 45, 34));
-        assert_eq!(dark.danger, rgb(255, 105, 97));
-        assert_eq!(dark.danger_pill, rgb(54, 32, 32));
+        assert_eq!(dark.danger, rgb(245, 130, 124));
+        assert_eq!(dark.danger_pill, rgb(40, 31, 34));
 
         let light = Colors::palette(false);
         assert_eq!(light.canvas, rgb(244, 245, 247));

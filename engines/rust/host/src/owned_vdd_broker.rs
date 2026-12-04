@@ -323,6 +323,177 @@ fn is_worker(connected_pid: u32, worker_pid: u32, worker_alive: bool) -> bool {
     worker_alive && worker_pid != 0 && connected_pid == worker_pid
 }
 
+const CURATED_VDD_RESOLUTIONS: &[(u32, u32)] = &[
+    (800, 600),
+    // 16:9 Standard
+    (1280, 720),
+    (1366, 768),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+    // 16:10 Laptop & Tablet
+    (1920, 1200),
+    (2560, 1600),
+    (2880, 1800),
+    // 3:2 Productivity Tablet & Pad
+    (2160, 1440),
+    (2880, 1920),
+    (3408, 2272),
+    // 4:3 & iPad Pro
+    (2048, 1536),
+    (2732, 2048),
+    // 21:9 Ultrawide
+    (3440, 1440),
+];
+
+fn upgrade_vdd_settings_xml(existing: Option<&str>) -> Option<String> {
+    if let Some(xml) = existing {
+        let lower = xml.to_ascii_lowercase();
+        if lower.contains("<customedid>true</customedid>") {
+            return None;
+        }
+        let mut missing = Vec::new();
+        for &(w, h) in CURATED_VDD_RESOLUTIONS {
+            let needle_w = format!("<width>{w}</width>");
+            let needle_h = format!("<height>{h}</height>");
+            let has_pair = xml.split("<resolution>").skip(1).any(|block| {
+                let block = block.split("</resolution>").next().unwrap_or("");
+                block.contains(&needle_w) && block.contains(&needle_h)
+            });
+            if !has_pair {
+                missing.push((w, h));
+            }
+        }
+        if missing.is_empty() {
+            return None;
+        }
+        if let Some(close_idx) = xml.find("</resolutions>") {
+            let mut updated = String::with_capacity(xml.len() + missing.len() * 140);
+            updated.push_str(&xml[..close_idx]);
+            for (w, h) in missing {
+                updated.push_str(&format!(
+                    "        <resolution>\r\n            <width>{w}</width>\r\n            <height>{h}</height>\r\n            <refresh_rate>30</refresh_rate>\r\n        </resolution>\r\n"
+                ));
+            }
+            updated.push_str(&xml[close_idx..]);
+            return Some(updated);
+        }
+    }
+
+    let mut fresh = String::from(
+        "<?xml version='1.0' encoding='utf-8'?>\r\n\
+<vdd_settings>\r\n\
+    <monitors>\r\n\
+        <count>1</count>\r\n\
+    </monitors>\r\n\
+    <gpu>\r\n\
+        <friendlyname>default</friendlyname>\r\n\
+    </gpu>\r\n\
+    <global>\r\n\
+        <g_refresh_rate>60</g_refresh_rate>\r\n\
+        <g_refresh_rate>90</g_refresh_rate>\r\n\
+        <g_refresh_rate>120</g_refresh_rate>\r\n\
+        <g_refresh_rate>144</g_refresh_rate>\r\n\
+        <g_refresh_rate>165</g_refresh_rate>\r\n\
+        <g_refresh_rate>244</g_refresh_rate>\r\n\
+    </global>\r\n\
+    <resolutions>\r\n",
+    );
+    for &(w, h) in CURATED_VDD_RESOLUTIONS {
+        fresh.push_str(&format!(
+            "        <resolution>\r\n            <width>{w}</width>\r\n            <height>{h}</height>\r\n            <refresh_rate>30</refresh_rate>\r\n        </resolution>\r\n"
+        ));
+    }
+    fresh.push_str(
+        "    </resolutions>\r\n\
+    <options>\r\n\
+        <CustomEdid>false</CustomEdid>\r\n\
+        <PreventSpoof>false</PreventSpoof>\r\n\
+        <EdidCeaOverride>false</EdidCeaOverride>\r\n\
+        <HardwareCursor>true</HardwareCursor>\r\n\
+        <SDR10bit>false</SDR10bit>\r\n\
+        <HDRPlus>false</HDRPlus>\r\n\
+        <logging>false</logging>\r\n\
+        <debuglogging>false</debuglogging>\r\n\
+    </options>\r\n\
+</vdd_settings>\r\n",
+    );
+    Some(fresh)
+}
+
+pub(crate) fn ensure_curated_vdd_settings() {
+    let dir = std::path::PathBuf::from(r"C:\VirtualDisplayDriver");
+    let xml_path = dir.join("vdd_settings.xml");
+    let existing = std::fs::read_to_string(&xml_path).ok();
+    let existing_clean = existing
+        .as_deref()
+        .map(|s| s.strip_prefix('\u{feff}').unwrap_or(s));
+    let had_bom = existing.as_deref().is_some_and(|s| s.starts_with('\u{feff}'));
+    if let Some(updated) = upgrade_vdd_settings_xml(existing_clean) {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let tmp = dir.join("vdd_settings.xml.piulink.tmp");
+            if std::fs::write(&tmp, updated.as_bytes()).is_ok() {
+                let _ = std::fs::rename(&tmp, &xml_path);
+            }
+        }
+    } else if had_bom {
+        if let Some(clean) = existing_clean {
+            let tmp = dir.join("vdd_settings.xml.piulink.tmp");
+            if std::fs::write(&tmp, clean.as_bytes()).is_ok() {
+                let _ = std::fs::rename(&tmp, &xml_path);
+            }
+        }
+    }
+}
+
+pub(crate) fn heal_failed_mttvdd_on_startup() {
+    ensure_curated_vdd_settings();
+    let candidates = [
+        r"ROOT\DISPLAY\PIULINK",
+        r"ROOT\DISPLAY\0000",
+        r"ROOT\DISPLAY\0001",
+        r"ROOT\DISPLAY\0002",
+        r"ROOT\DISPLAY\0003",
+    ];
+    for candidate in candidates {
+        let mut device = 0;
+        let instance = wide(candidate);
+        if unsafe { CM_Locate_DevNodeW(&mut device, instance.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) }
+            != CR_SUCCESS
+        {
+            continue;
+        }
+        let mut ids = [0u16; 256];
+        let is_mttvdd = property(
+            device,
+            &DEVPKEY_Device_HardwareIds,
+            DEVPROP_TYPE_STRING_LIST,
+            &mut ids,
+        )
+        .and_then(|s| s.strip_suffix(&[0, 0]))
+        .is_some_and(|s| {
+            s.split(|&u| u == 0)
+                .any(|id| String::from_utf16(id).is_ok_and(|id| id.eq_ignore_ascii_case(HARDWARE_ID)))
+        });
+        if !is_mttvdd {
+            continue;
+        }
+        let mut flags = 0;
+        let mut problem = 0;
+        if unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, device, 0) } != CR_SUCCESS {
+            continue;
+        }
+        // Only recover adapters stuck in CM_PROB_FAILED_POST_START (43 / 0x2B); never touch intentionally disabled devices.
+        if problem == CM_PROB_FAILED_POST_START {
+            unsafe {
+                let _ = CM_Disable_DevNode(device, CM_DISABLE_UI_NOT_OK);
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let _ = CM_Enable_DevNode(device, 0);
+            }
+        }
+    }
+}
+
 impl Server {
     fn active(&self) -> bool {
         unsafe {
@@ -402,6 +573,7 @@ impl Server {
                 }
                 let result = unsafe {
                     if enable {
+                        ensure_curated_vdd_settings();
                         CM_Enable_DevNode(device, 0)
                     } else {
                         CM_Disable_DevNode(device, CM_DISABLE_PERSIST | CM_DISABLE_UI_NOT_OK)
@@ -534,5 +706,20 @@ mod tests {
         assert!(!is_worker(41, 42, true));
         assert!(!is_worker(42, 42, false));
         assert!(!is_worker(0, 0, true));
+    }
+
+    #[test]
+    fn curated_vdd_settings_expands_stock_resolutions_and_preserves_custom_edid() {
+        let fresh = upgrade_vdd_settings_xml(None).expect("creates curated vdd_settings.xml");
+        assert!(fresh.contains("<width>3408</width>"));
+        assert!(fresh.contains("<height>2272</height>"));
+        assert!(fresh.contains("<width>2560</width>"));
+        assert!(fresh.contains("<height>1600</height>"));
+        assert!(fresh.contains("<width>3440</width>"));
+        assert!(fresh.contains("<g_refresh_rate>244</g_refresh_rate>"));
+        assert_eq!(upgrade_vdd_settings_xml(Some(&fresh)), None);
+
+        let custom_edid = "<vdd_settings><options><CustomEdid>true</CustomEdid></options></vdd_settings>";
+        assert_eq!(upgrade_vdd_settings_xml(Some(custom_edid)), None);
     }
 }

@@ -24,8 +24,24 @@ internal static class VirtualDisplaySetup
 
     internal static void Install(Guid product)
     {
+        var xmlUpgraded = VirtualDisplayControlService.UpgradeVddSettingsXml();
         // An existing adapter can be disabled intentionally or managed by its own installer.
-        if (new VirtualDisplayControlService().Inspect().Installed) return;
+        var existing = new VirtualDisplayControlService().Inspect();
+        if (existing.Installed)
+        {
+            if (existing.StateKnown && !string.IsNullOrEmpty(existing.InstanceId) &&
+                ((existing.ProblemCode is { } prob && prob != DeviceDisabled) || (existing.Enabled && xmlUpgraded)))
+            {
+                if (CM_Locate_DevNodeW(out var existingNode, existing.InstanceId, 0) == 0)
+                {
+                    _ = CM_Disable_DevNode(existingNode, DisableWithoutUi | DisablePersistently);
+                    _ = WaitForDeviceState(existingNode, started: false);
+                    _ = CM_Enable_DevNode(existingNode, 0);
+                    _ = WaitForDeviceState(existingNode, started: true);
+                }
+            }
+            return;
+        }
 
         var inf = Path.Combine(AppContext.BaseDirectory, "drivers", "display", "MttVDD.inf");
         if (!File.Exists(inf)) throw new IOException("Bundled virtual display driver is missing.");
@@ -232,6 +248,10 @@ internal static class VirtualDisplaySetup
         ref DriverInfo driver, uint flags, out bool reboot);
     [DllImport("setupapi.dll", ExactSpelling = true)]
     private static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint CM_Locate_DevNodeW(out uint devInst, string pDeviceID, uint ulFlags);
+    [DllImport("cfgmgr32.dll", ExactSpelling = true)]
+    private static extern uint CM_Enable_DevNode(uint device, uint flags);
     [DllImport("cfgmgr32.dll", ExactSpelling = true)]
     private static extern uint CM_Disable_DevNode(uint device, uint flags);
     [DllImport("cfgmgr32.dll", ExactSpelling = true)]
