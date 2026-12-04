@@ -6,7 +6,7 @@ namespace PiuLink.Host.Core.Diagnostics;
 
 public sealed class SunshineEndpointProbe
 {
-    private static int SunshineWebPort => ExecutableLocator.FindBundledRustHost() is not null ? 48990 : 47990;
+    private static int SunshineWebPort => RustHostPortConfig.AdminPort;
 
     public async Task<ComponentHealth> CheckAsync(CancellationToken cancellationToken = default)
     {

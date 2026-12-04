@@ -13,6 +13,10 @@
     <string name="settings_label">设置</string>
     <string name="view_logs_title">查看日志</string>
     <string name="view_logs_summary">查看保存在本机的连接与串流诊断信息</string>
+    <string name="scan_from_gallery">从相册选择</string>
+    <string name="scan_gallery_no_qr">未在所选图片中识别到有效二维码</string>
+    <string name="pcview_menu_set_remark">设置设备备注</string>
+    <string name="pcview_remark_reset">恢复原名</string>
     <string name="logs_older">上一页</string>
     <string name="logs_newer">下一页</string>
     <string name="logs_refresh">刷新</string>

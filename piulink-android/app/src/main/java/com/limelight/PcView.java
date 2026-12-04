@@ -203,6 +203,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     private final static int TERMINAL_ID = 12;
     private static final int CONNECTION_METHODS_ID = 25;
     private static final int AUTO_MIC_ID = 13;
+    private static final int REMARK_ID = 26;
 
     private void initializeViews() {
         if (homeTabs != null) {
@@ -635,7 +636,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     private String computerMenuTitle(ComputerObject computer) {
         int state = computer.details.state == ComputerDetails.State.ONLINE ? R.string.pcview_menu_header_online :
                 computer.details.state == ComputerDetails.State.OFFLINE ? R.string.pcview_menu_header_offline : R.string.pcview_menu_header_unknown;
-        return computer.details.name + " · " + getString(state);
+        return com.limelight.piulink.DeviceRemarks.displayName(this, computer.details) + " · " + getString(state);
     }
 
     private void showComputerActions(View anchor, ComputerObject computer) {
@@ -654,6 +655,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             case AUTO_MIC_ID: return R.drawable.ic_stream_mic;
             case PAIR_ID: return R.drawable.ic_lock;
             case FULL_APP_LIST_ID: return R.drawable.ic_computer;
+            case REMARK_ID: return android.R.drawable.ic_menu_edit;
             case DELETE_ID: return android.R.drawable.ic_menu_delete;
             case VIEW_DETAILS_ID: return android.R.drawable.ic_menu_info_details;
             case RESUME_ID: case WOL_ID: return R.drawable.ic_play;
@@ -700,8 +702,11 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         }
 
         menu.add(Menu.NONE, TEST_NETWORK_ID, 5, getResources().getString(R.string.pcview_menu_connection_assistant));
-        menu.add(Menu.NONE, DELETE_ID, 6, getResources().getString(R.string.pcview_menu_delete_pc));
-        menu.add(Menu.NONE, VIEW_DETAILS_ID, 7, getResources().getString(R.string.pcview_menu_details));
+        if (computer.details.uuid != null) {
+            menu.add(Menu.NONE, REMARK_ID, 6, getResources().getString(R.string.pcview_menu_set_remark));
+        }
+        menu.add(Menu.NONE, DELETE_ID, 7, getResources().getString(R.string.pcview_menu_delete_pc));
+        menu.add(Menu.NONE, VIEW_DETAILS_ID, 8, getResources().getString(R.string.pcview_menu_details));
         final int runningId = computer.details.runningGameId;
         for (int i = 0; i < menu.size(); i++) {
             menu.getItem(i).setOnMenuItemClickListener(item -> handleComputerAction(item, computer, runningId));
@@ -1245,6 +1250,10 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 Dialog.displayResult(PcView.this, getResources().getString(R.string.title_details), computer.details.toString());
                 return true;
 
+            case REMARK_ID:
+                showRemarkDialog(computer.details);
+                return true;
+
             case TEST_NETWORK_ID:
                 showConnectionAssistant(computer.details);
                 return true;
@@ -1258,9 +1267,36 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         }
     }
     
+    private void showRemarkDialog(final ComputerDetails details) {
+        if (details == null || details.uuid == null) return;
+        final android.widget.EditText input = new android.widget.EditText(this);
+        input.setSingleLine(true);
+        input.setHint(details.name);
+        input.setText(com.limelight.piulink.DeviceRemarks.get(this, details.uuid));
+        input.setSelection(input.getText().length());
+        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+        android.widget.FrameLayout container = new android.widget.FrameLayout(this);
+        container.setPadding(pad, pad / 2, pad, 0);
+        container.addView(input);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.pcview_menu_set_remark)
+                .setView(container)
+                .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    com.limelight.piulink.DeviceRemarks.set(this, details.uuid, input.getText().toString());
+                    pcGridAdapter.notifyDataSetChanged();
+                })
+                .setNeutralButton(R.string.pcview_remark_reset, (d, w) -> {
+                    com.limelight.piulink.DeviceRemarks.remove(this, details.uuid);
+                    pcGridAdapter.notifyDataSetChanged();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
     private void removeComputer(ComputerDetails details) {
         managerBinder.removeComputer(details);
         com.limelight.piulink.DesktopCover.remove(this, details.uuid);
+        com.limelight.piulink.DeviceRemarks.remove(this, details.uuid);
 
         new DiskAssetLoader(this).deleteAssetsForComputer(details.uuid);
 

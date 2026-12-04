@@ -189,12 +189,35 @@ public final class DiagnosticReport {
 
     public static final int MAX_DESCRIPTION_LENGTH = 500;
 
+    private static String deviceSummary() {
+        String abi = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0)
+                ? Build.SUPPORTED_ABIS[0] : "unknown";
+        String raw = "[env: Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ") | "
+                + Build.MANUFACTURER + " " + Build.MODEL + " | " + abi + "]";
+        StringBuilder clean = new StringBuilder(Math.min(raw.length(), 140));
+        for (int i = 0; i < raw.length() && clean.length() < 140; i++) {
+            char c = raw.charAt(i);
+            if (!Character.isISOControl(c)) clean.append(c);
+        }
+        return clean.toString();
+    }
+
+    private static String attachDeviceSummary(String userDescription) {
+        String env = deviceSummary();
+        if (userDescription == null || userDescription.isEmpty()) return env;
+        int budget = MAX_DESCRIPTION_LENGTH - env.length() - 1;
+        if (budget <= 0) return env;
+        String trimmed = userDescription.length() <= budget ? userDescription : userDescription.substring(0, budget);
+        return trimmed + "\n" + env;
+    }
+
     public static String upload(Context ctx, String description) throws Exception {
         description = description.trim();
         if (description.length() > MAX_DESCRIPTION_LENGTH ||
                 description.chars().anyMatch(c -> Character.isISOControl(c) && c != '\n' && c != '\t')) {
             throw new IllegalArgumentException("Invalid diagnostic description");
         }
+        String finalDescription = attachDeviceSummary(description);
         JSONArray rows = new JSONArray();
         recentEvents(LimeLog.getLogFiles(ctx), rows);
         JSONArray failures = new JSONArray(ctx.getSharedPreferences("diagnostic-connections", Context.MODE_PRIVATE)
@@ -230,7 +253,7 @@ public final class DiagnosticReport {
         if (rows.length() == 0) throw new java.io.IOException("没有可上传的日志");
         JSONObject report = new JSONObject().put("schema", 1).put("platform", "android")
                 .put("version", BuildConfig.VERSION_NAME).put("events", rows);
-        if (!description.isEmpty()) report.put("description", description);
+        if (!finalDescription.isEmpty()) report.put("description", finalDescription);
         OkHttpClient http = new OkHttpClient.Builder().callTimeout(18, TimeUnit.SECONDS)
                 .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build();
         byte[] payload = report.toString().getBytes(StandardCharsets.UTF_8);

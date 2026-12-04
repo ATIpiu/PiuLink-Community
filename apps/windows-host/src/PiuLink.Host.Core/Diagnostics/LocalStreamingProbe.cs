@@ -15,7 +15,7 @@ public enum LocalStreamingResponse
 
 public static class LocalStreamingProbe
 {
-    public static int Port => ExecutableLocator.FindBundledRustHost() is not null ? 48989 : 47989;
+    public static int Port => RustHostPortConfig.HttpPort;
     private static Uri ServerInfo => new($"http://127.0.0.1:{Port}/serverinfo");
     private static readonly HttpClient Http = new(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false })
     {

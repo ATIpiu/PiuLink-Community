@@ -354,8 +354,51 @@ fn description(input: &str) -> Result<Option<String>, String> {
     Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
 }
 
+fn device_summary() -> String {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+    let (w, h) = unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+        };
+        (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    };
+    let summary = format!(
+        "[env: Windows {} | {}C | {}x{}]",
+        std::env::consts::ARCH,
+        cores,
+        w,
+        h
+    );
+    summary.chars().filter(|c| !c.is_control()).take(120).collect()
+}
+
+fn attach_device_summary(user: Option<String>) -> String {
+    let env = device_summary();
+    let Some(text) = user.filter(|value| !value.is_empty()) else {
+        return env;
+    };
+    let env_units = env.encode_utf16().count() + 1;
+    let budget = 500usize.saturating_sub(env_units);
+    if budget == 0 {
+        return env;
+    }
+    let mut kept = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let len = ch.len_utf16();
+        if used + len > budget {
+            break;
+        }
+        kept.push(ch);
+        used += len;
+    }
+    format!("{kept}\n{env}")
+}
+
 pub(super) fn upload(version: &str, input: &str) -> Result<String, String> {
-    let described = description(input)?;
+    let described = attach_device_summary(description(input)?);
     if !valid_three_part(version) {
         return Err("无法读取用于诊断的安装版本。".into());
     }
@@ -363,12 +406,9 @@ pub(super) fn upload(version: &str, input: &str) -> Result<String, String> {
     if events.is_empty() {
         return Err("没有可上传的诊断记录。".into());
     }
-    let mut payload = serde_json::json!({
-        "schema": 1, "platform": "windows-client", "version": version, "events": events,
+    let payload = serde_json::json!({
+        "schema": 1, "platform": "windows-client", "version": version, "description": described, "events": events,
     });
-    if let Some(described) = described {
-        payload["description"] = described.into();
-    }
     let data = serde_json::to_vec(&payload).map_err(|_| "无法生成诊断摘要。")?;
     if data.len() > 16384 {
         return Err("摘要超出上传大小限制。".into());

@@ -13,4 +13,5 @@
     <Compile Include="../PiuLink.Host/Services/WindowsCredentialStore.cs" Link="WindowsCredentialStore.cs" />
     <ProjectReference Include="..\PiuLink.Host.Core\PiuLink.Host.Core.csproj" />
   </ItemGroup>
+  <Import Project="..\..\..\..\packages\diagnostics\Diagnostics.targets" />
 </Project>
