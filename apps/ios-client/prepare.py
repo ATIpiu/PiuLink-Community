@@ -76,11 +76,13 @@ def main():
         apply_patch("shared-rust-eligible", "--unidiff-zero")
         apply_patch("space-gray-bento", "--unidiff-zero")
         apply_patch("bento-accessibility", "--unidiff-zero")
-        for name in ("PLAndroidTheme.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
+        apply_patch("cloud-home", "--unidiff-zero")
+        for name in ("PLAndroidTheme.h", "PLAndroidHome.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
-        shutil.copytree(sources / "PLHostCover.imageset", checkout / "Limelight/Images.xcassets/PLHostCover.imageset")
+        for asset in ("PLHostCover.imageset", "PLRailMark.imageset"):
+            shutil.copytree(sources / asset, checkout / "Limelight/Images.xcassets" / asset)
         for ext in ("h", "m"):
             key = "PLAppleDeviceKey." + ext
             shutil.copyfile(sources.parents[1] / "packages/client-core/qt-access" / key, checkout / "Limelight" / key)

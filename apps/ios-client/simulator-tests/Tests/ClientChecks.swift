@@ -22,7 +22,7 @@ final class ClientChecks: XCTestCase {
     }
 
     func testManualHostCancel() {
-        let tile = app.buttons["Add host"].firstMatch
+        let tile = app.buttons["piulink.home.add"].firstMatch
         XCTAssertTrue(tile.waitForExistence(timeout: 10))
         tile.tap()
         XCTAssertTrue(app.alerts.firstMatch.textFields.firstMatch.waitForExistence(timeout: 10))
@@ -159,8 +159,13 @@ final class ClientChecks: XCTestCase {
     }
 
     private func openDiagnostics() {
-        app.buttons["More actions"].tap()
-        app.buttons["Diagnostics"].firstMatch.tap()
+        app.buttons["piulink.home.settings"].tap()
+        let diagnostics = app.buttons["piulink.settings.diagnostics"]
+        let settings = app.scrollViews.containing(.button, identifier: "piulink.settings.diagnostics").firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        for _ in 0..<12 where !diagnostics.isHittable { settings.swipeUp() }
+        XCTAssertTrue(diagnostics.isHittable)
+        diagnostics.tap()
     }
 
     func testCheckSelectedHostConnection() throws {
@@ -196,7 +201,7 @@ final class ClientChecks: XCTestCase {
         func button(_ english: String, _ chinese: String, in container: XCUIElement) -> XCUIElement {
             container.buttons.matching(NSPredicate(format: "label IN %@", [english, chinese])).firstMatch
         }
-        button("Add host", "添加电脑", in: app).tap()
+        app.buttons["piulink.home.add"].tap()
         let field = app.alerts.textFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.tap()
@@ -212,11 +217,10 @@ final class ClientChecks: XCTestCase {
         XCTAssertTrue(cardTitle.waitForExistence(timeout: 15), app.debugDescription)
 
         func openFixtureDetails() throws {
-            let details = app.buttons.matching(NSPredicate(format: "label IN %@", ["Details", "详情"]))
-                .allElementsBoundByIndex
-                .filter { $0.isHittable && $0.frame.minY > cardTitle.frame.maxY }
-                .min { $0.frame.minY < $1.frame.minY }
-            try XCTUnwrap(details, "The newly added card should be in view.").tap()
+            let details = app.buttons.matching(identifier: "piulink.home.details")
+                .matching(NSPredicate(format: "label IN %@", ["Device actions for \(name)", "\(name) 的设备操作"])).firstMatch
+            XCTAssertTrue(details.isHittable, "The newly added card should be in view.")
+            details.tap()
             XCTAssertTrue(app.sheets[name].waitForExistence(timeout: 5), app.debugDescription)
         }
 
@@ -252,7 +256,7 @@ final class ClientChecks: XCTestCase {
         let label = "PiuLink Simulator Host"
         let host = app.staticTexts[label].firstMatch
         if !host.waitForExistence(timeout: 4) {
-            let tile = app.buttons["Add host"].firstMatch
+            let tile = app.buttons["piulink.home.add"].firstMatch
             tile.tap()
             let field = app.alerts.textFields.firstMatch
             field.tap()
@@ -261,19 +265,19 @@ final class ClientChecks: XCTestCase {
             XCTAssertTrue(host.waitForExistence(timeout: 25), app.debugDescription)
         }
         // Refresh a reachable Host that is already listed without presenting a connection failure.
-        app.buttons["Add host"].firstMatch.tap()
+        app.buttons["piulink.home.add"].firstMatch.tap()
         let duplicate = app.alerts.textFields.firstMatch
         XCTAssertTrue(duplicate.waitForExistence(timeout: 5))
         duplicate.tap()
         duplicate.typeText("127.0.0.1:47989")
         app.alerts.buttons["OK"].tap()
-        let library = app.buttons["piulink.home.library"].firstMatch
-        let ready = expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: library)
+        let pair = app.buttons["piulink.home.pair"].firstMatch
+        let ready = expectation(for: NSPredicate(format: "hittable == true"), evaluatedWith: pair)
         wait(for: [ready], timeout: 15)
         XCTAssertFalse(app.alerts.firstMatch.exists)
         XCTAssertEqual(app.staticTexts.matching(identifier: label).count, 1)
         XCTAssertTrue(host.isHittable, "The exact added Host should be in view.")
-        library.tap()
+        pair.tap()
         let alert = app.alerts["Pairing"]
         XCTAssertTrue(alert.waitForExistence(timeout: 15))
         let message = alert.staticTexts.allElementsBoundByIndex.map(\.label).joined(separator: " ")
