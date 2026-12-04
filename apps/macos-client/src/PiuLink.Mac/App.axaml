@@ -37,7 +37,7 @@
       <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
     <Style Selector=".mac-workspace-page TextBlock.page-title">
-      <Setter Property="FontSize" Value="24" />
+      <Setter Property="FontSize" Value="28" />
     </Style>
     <Style Selector="TextBlock.dialog-title">
       <Setter Property="FontSize" Value="21" />
@@ -97,10 +97,10 @@
     <Style Selector="Border.mac-sidebar">
       <Setter Property="Background" Value="#151619" />
       <Setter Property="BorderBrush" Value="#282A30" />
-      <Setter Property="Padding" Value="10,16,10,14" />
+      <Setter Property="Padding" Value="12,20,12,16" />
     </Style>
     <Style Selector="StackPanel.workspace-brand">
-      <Setter Property="Margin" Value="8,0,4,14" />
+      <Setter Property="Margin" Value="6,0,4,18" />
     </Style>
     <Style Selector="RadioButton.mac-route">
       <Setter Property="FontSize" Value="13" />
@@ -111,7 +111,7 @@
       <Setter Property="Background" Value="#2A2C32" />
     </Style>
     <Style Selector="RadioButton.mac-route:checked">
-      <Setter Property="Background" Value="#2D3037" />
+      <Setter Property="Background" Value="#2F3239" />
       <Setter Property="Foreground" Value="#F4F4F6" />
     </Style>
     <Style Selector="RadioButton.route.client-route">
@@ -213,8 +213,8 @@
       <Setter Property="FontSize" Value="18" />
     </Style>
     <Style Selector="Border.card.client-library">
-      <Setter Property="Padding" Value="20,16" />
-      <Setter Property="Background" Value="#181A1E" />
+      <Setter Property="Padding" Value="22,18" />
+      <Setter Property="Background" Value="#1C1E22" />
       <Setter Property="BorderBrush" Value="#303239" />
     </Style>
     <Style Selector="TextBlock.client-library-empty">
@@ -223,7 +223,7 @@
     <Style Selector="Border.client-file-actions">
       <Setter Property="BorderBrush" Value="#303239" />
       <Setter Property="BorderThickness" Value="0,1,0,0" />
-      <Setter Property="Padding" Value="0,9,0,0" />
+      <Setter Property="Padding" Value="0,12,0,0" />
     </Style>
     <Style Selector="ListBox.client-app-list">
       <Setter Property="Background" Value="Transparent" />
@@ -231,31 +231,39 @@
       <Setter Property="ItemContainerTheme">
         <ControlTheme TargetType="ListBoxItem">
           <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-          <Setter Property="MinHeight" Value="44" />
-          <Setter Property="Padding" Value="9,5" />
+          <Setter Property="MinHeight" Value="48" />
+          <Setter Property="Padding" Value="10,6" />
+          <Setter Property="Margin" Value="0,0,0,3" />
           <Setter Property="Template">
             <ControlTemplate>
-              <ContentPresenter Name="AppRow"
-                                Content="{TemplateBinding Content}"
-                                ContentTemplate="{TemplateBinding ContentTemplate}"
-                                HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                VerticalContentAlignment="Center"
-                                Padding="{TemplateBinding Padding}"
-                                Background="#1D1F24" BorderThickness="1"
-                                BorderBrush="Transparent" CornerRadius="9" />
+              <Border Name="AppRow" Padding="{TemplateBinding Padding}"
+                      Background="#23252A" BorderThickness="1" BorderBrush="Transparent" CornerRadius="10">
+                <DockPanel>
+                  <Path Name="AppSelected" DockPanel.Dock="Right" IsVisible="False" Width="13" Height="10"
+                        Margin="12,0,3,0" VerticalAlignment="Center" Stretch="Uniform"
+                        Data="M1,5 L5,9 L12,1" Stroke="#E5E6EB" StrokeThickness="1.6" />
+                  <ContentPresenter Content="{TemplateBinding Content}"
+                                    ContentTemplate="{TemplateBinding ContentTemplate}"
+                                    HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                    VerticalContentAlignment="Center" />
+                </DockPanel>
+              </Border>
             </ControlTemplate>
           </Setter>
-          <Style Selector="^:pointerover /template/ ContentPresenter#AppRow">
-            <Setter Property="Background" Value="#23252A" />
+          <Style Selector="^:pointerover /template/ Border#AppRow">
+            <Setter Property="Background" Value="#2A2C32" />
           </Style>
-          <Style Selector="^:selected /template/ ContentPresenter#AppRow">
+          <Style Selector="^:selected /template/ Path#AppSelected">
+            <Setter Property="IsVisible" Value="True" />
+          </Style>
+          <Style Selector="^:selected /template/ Border#AppRow">
             <Setter Property="Background" Value="#2F3239" />
             <Setter Property="BorderBrush" Value="#656A75" />
           </Style>
-          <Style Selector="^:selected:pointerover /template/ ContentPresenter#AppRow">
+          <Style Selector="^:selected:pointerover /template/ Border#AppRow">
             <Setter Property="Background" Value="#373B43" />
           </Style>
-          <Style Selector="^:focus-visible /template/ ContentPresenter#AppRow">
+          <Style Selector="^:focus-visible /template/ Border#AppRow">
             <Setter Property="BorderBrush" Value="#F2F2F5" />
           </Style>
         </ControlTheme>
@@ -304,30 +312,31 @@
       <Setter Property="Background" Value="#17191E" />
       <Setter Property="BorderBrush" Value="#303239" />
       <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="CornerRadius" Value="18" />
-      <Setter Property="MinHeight" Value="154" />
+      <Setter Property="CornerRadius" Value="23" />
+      <Setter Property="MinHeight" Value="222" />
     </Style>
     <Style Selector="Border.client-hero-art">
-      <Setter Property="Opacity" Value="0.85" />
+      <Setter Property="Opacity" Value="1" />
     </Style>
     <Style Selector="Border.client-hero-scrim">
       <Setter Property="Background">
         <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,0%">
           <GradientStop Color="#17191E" Offset="0" />
-          <GradientStop Color="#FF17191E" Offset="0.4" />
-          <GradientStop Color="#9517191E" Offset="0.56" />
-          <GradientStop Color="#0917191E" Offset="1" />
+          <GradientStop Color="#FF17191E" Offset="0.32" />
+          <GradientStop Color="#C517191E" Offset="0.49" />
+          <GradientStop Color="#2417191E" Offset="0.76" />
+          <GradientStop Color="#0517191E" Offset="1" />
         </LinearGradientBrush>
       </Setter>
     </Style>
     <Style Selector="StackPanel.client-hero-content">
-      <Setter Property="Margin" Value="24,20" />
-      <Setter Property="MaxWidth" Value="400" />
+      <Setter Property="Margin" Value="28,25" />
+      <Setter Property="MaxWidth" Value="346" />
       <Setter Property="HorizontalAlignment" Value="Left" />
       <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
     <Style Selector="TextBlock.client-target-name">
-      <Setter Property="FontSize" Value="26" />
+      <Setter Property="FontSize" Value="33" />
       <Setter Property="FontWeight" Value="SemiBold" />
       <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
@@ -335,7 +344,23 @@
       <Setter Property="Foreground" Value="#B4B6BE" />
       <Setter Property="FontSize" Value="13" />
       <Setter Property="TextWrapping" Value="Wrap" />
-      <Setter Property="Margin" Value="0,0,0,6" />
+      <Setter Property="Margin" Value="0" />
+    </Style>
+    <Style Selector="Button.client-secondary, Button.host-compact, Button.window-header-action, Button.client-rail-action">
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style Selector="Button.client-secondary:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.window-header-action:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.client-rail-action:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#2A2C32" />
+      <Setter Property="BorderBrush" Value="#565963" />
+    </Style>
+    <Style Selector="Button.client-secondary:disabled /template/ ContentPresenter#PART_ContentPresenter, Button.host-compact:disabled /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="#26282D" />
+      <Setter Property="BorderBrush" Value="#34363C" />
+      <Setter Property="Foreground" Value="#8C8E96" />
+    </Style>
+    <Style Selector="StackPanel.client-hero-content Button.client-secondary">
+      <Setter Property="Background" Value="#C31B1D21" />
+      <Setter Property="BorderBrush" Value="#56FFFFFF" />
     </Style>
     <Style Selector="Button.connect.client-primary">
       <Setter Property="Background" Value="#F2F2F5" />
@@ -359,10 +384,38 @@
     <Style Selector="Border.card.host-overview">
       <Setter Property="Background" Value="#191B20" />
       <Setter Property="BorderBrush" Value="#32353D" />
-      <Setter Property="Padding" Value="22,18" />
+      <Setter Property="CornerRadius" Value="20" />
+      <Setter Property="Padding" Value="22,20" />
+    </Style>
+    <Style Selector="Border.card.host-identity, Border.workspace-mark">
+      <Setter Property="Background">
+        <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
+          <GradientStop Color="#2A2D34" Offset="0" />
+          <GradientStop Color="#1B1D21" Offset="0.86" />
+        </LinearGradientBrush>
+      </Setter>
+    </Style>
+    <Style Selector="Border.workspace-mark">
+      <Setter Property="CornerRadius" Value="10" />
+      <Setter Property="BorderBrush" Value="#28FFFFFF" />
+      <Setter Property="BorderThickness" Value="1" />
     </Style>
     <Style Selector="Border.card.host-invitation">
-      <Setter Property="Background" Value="#181A1E" />
+      <Setter Property="Background" Value="#1C1E22" />
+    </Style>
+    <Style Selector="Border.card.host-detail">
+      <Setter Property="Padding" Value="18,15" />
+      <Setter Property="CornerRadius" Value="15" />
+    </Style>
+    <Style Selector="Border.client-hero-rim">
+      <Setter Property="CornerRadius" Value="22" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="BorderBrush">
+        <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
+          <GradientStop Color="#28FFFFFF" Offset="0" />
+          <GradientStop Color="#0CFFFFFF" Offset="1" />
+        </LinearGradientBrush>
+      </Setter>
     </Style>
   </Application.Styles>
 </Application>

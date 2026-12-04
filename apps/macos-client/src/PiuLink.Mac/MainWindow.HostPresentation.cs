@@ -36,21 +36,22 @@ public sealed partial class MainWindow
         var inviteHeading = new TextBlock { Text = "邀请连接", Classes = { "client-section-title" } };
         qr.HorizontalAlignment = HorizontalAlignment.Left;
         qr.VerticalAlignment = VerticalAlignment.Top;
-        var actions = new MacBentoPanel([], twoColumnWidth: 306)
+        inviteActions.VerticalAlignment = VerticalAlignment.Center;
+        var actions = new MacBentoPanel([], twoColumnWidth: 284, leftRatio: 0.53)
         {
             Children = { qr, inviteActions },
         };
         var invite = new Border
         {
             Classes = { "card", "host-overview", "host-invitation" },
-            Child = new StackPanel { Spacing = 10, Children = { inviteHeading, actions, inviteOptions } },
+            Child = new StackPanel { Spacing = 14, Children = { inviteHeading, actions, inviteOptions } },
         };
         var host = new Border
         {
-            Classes = { "card", "host-overview" },
+            Classes = { "card", "host-overview", "host-identity" },
             Child = controls,
         };
-        return new MacBentoPanel([], twoColumnWidth: 620, leftRatio: 0.54)
+        return new MacBentoPanel([], twoColumnWidth: 690, leftRatio: 0.52)
         {
             Children = { host, invite },
         };
@@ -75,8 +76,7 @@ public sealed partial class MainWindow
         stack.Children.AddRange(content);
         return new Border
         {
-            Background = HostBrush("#1C1E22"), BorderBrush = HostBrush("#34363C"), BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(16), Padding = new Thickness(16, 14), Child = stack,
+            Classes = { "card", "host-detail" }, Child = stack,
         };
     }
 
@@ -127,10 +127,14 @@ public sealed partial class MainWindow
 
     private static StackPanel WorkspaceBrand(string role)
     {
+        // Same connected portal mark as PLRailMark on iOS, scaled to a 20-point viewbox.
+        var portal = HostNavigationIcon("M8.75,6.84 L5.94,5.2 C4.77,4.51 3.63,5.35 3.63,6.68 V13.32 C3.63,14.65 4.77,15.49 5.94,14.8 L8.75,13.16 Z " +
+            "M11.25,6.84 L14.06,5.2 C15.23,4.51 16.37,5.35 16.37,6.68 V13.32 C16.37,14.65 15.23,15.49 14.06,14.8 L11.25,13.16 Z M8.75,10 H11.25", 17);
+        portal.StrokeLineCap = PenLineCap.Round;
+        portal.StrokeJoin = PenLineJoin.Round;
         var mark = new Border
         {
-            Width = 34, Height = 34, CornerRadius = new CornerRadius(10), Background = HostControl,
-            Child = HostNavigationIcon("M2,2 H18 V14 H2 Z M10,14 V18 M6,18 H14", 19),
+            Classes = { "workspace-mark" }, Width = 34, Height = 34, Child = portal,
         };
         return new StackPanel
         {
@@ -157,7 +161,7 @@ public sealed partial class MainWindow
     {
         var navigation = new StackPanel { Spacing = 3, Margin = new Thickness(10, 0) };
         var brand = WorkspaceBrand("主机端");
-        brand.Margin = new Thickness(18, 16, 14, 18);
+        brand.Margin = new Thickness(18, 20, 14, 22);
         var back = ClientButton("返回连接", returnToClient);
         back.Classes.AddRange(["client-rail-action", "host-compact"]);
         back.Margin = new Thickness(10, 8, 10, 14);
@@ -173,15 +177,17 @@ public sealed partial class MainWindow
             Child = rail,
         };
 
-        var title = new TextBlock { FontSize = 22, FontWeight = FontWeight.SemiBold, Foreground = HostText };
+        var title = new TextBlock { FontSize = 28, FontWeight = FontWeight.SemiBold, Foreground = HostText };
         var subtitle = new TextBlock { FontSize = 12.5, Foreground = HostMuted, TextWrapping = TextWrapping.Wrap };
-        var refresh = new Button { Content = "↻", FontSize = 17, MinWidth = 36, MinHeight = 36 };
+        var refresh = new Button { Content = HostNavigationIcon("M16,6 A7,7 0 1 0 17,12 M16,2 V7 H11", 15),
+            Classes = { "window-header-action" }, Width = 36, Height = 36, Padding = new Thickness(0),
+            HorizontalContentAlignment = HorizontalAlignment.Center };
         AutomationProperties.SetName(refresh, "刷新状态");
         ToolTip.SetTip(refresh, "刷新状态");
         DockPanel.SetDock(refresh, Dock.Right);
         var heading = new DockPanel
         {
-            Margin = new Thickness(26, 14, 24, 14),
+            Margin = new Thickness(26, 22, 24, 18),
             Children = { refresh, new StackPanel { Spacing = 2, Margin = new Thickness(0, 0, 14, 0), Children = { title, subtitle } } },
         };
         DockPanel.SetDock(heading, Dock.Top);
@@ -191,11 +197,13 @@ public sealed partial class MainWindow
         var viewport = new DockPanel { Children = { heading, scroll } };
         var workspace = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("196,*"),
+            ColumnDefinitions = new ColumnDefinitions("184,*"),
             Background = HostCanvas,
             Children = { sidebar, viewport },
         };
         Grid.SetColumn(viewport, 1);
+        workspace.SizeChanged += (_, size) => workspace.ColumnDefinitions[0].Width =
+            new GridLength(size.NewSize.Width < 780 ? 166 : 184);
         return (workspace, navigation, content, title, subtitle, scroll, refresh);
     }
 }

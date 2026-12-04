@@ -35,7 +35,7 @@ public sealed partial class MainWindow
             Classes = { "status", "client-footer" },
             Child = new ScrollViewer { MaxHeight = 96, Content = status }
         };
-        var nav = new StackPanel { Spacing = 3, Children = { WorkspaceBrand("客户端") } };
+        var nav = new StackPanel { Spacing = 4, Children = { WorkspaceBrand("客户端") } };
         var tools = new StackPanel { Spacing = 3 };
         hosts.PlaceholderText = "选择电脑";
         hosts.Classes.Add("client-device-picker");
@@ -75,7 +75,7 @@ public sealed partial class MainWindow
         panel.Children.Add(hostContent);
 
         void SizeRail(double width) => panel.ColumnDefinitions[0].Width =
-            new GridLength(hostContent.IsVisible ? 0 : width < 780 ? 166 : 196);
+            new GridLength(hostContent.IsVisible ? 0 : width < 780 ? 166 : 184);
         panel.SizeChanged += (_, change) => SizeRail(change.NewSize.Width);
 
         foreach (var (label, page) in pages)
@@ -137,6 +137,7 @@ public sealed partial class MainWindow
     {
         var targetName = new TextBlock { Classes = { "client-target-name" } };
         var targetAddress = new SelectableTextBlock { Classes = { "client-target-address" } };
+        var targetIdentity = new StackPanel { Spacing = 5, Children = { targetName, targetAddress } };
         var emptyHint = new TextBlock
         {
             Text = "查找同一网络中的电脑，或手动输入对方的地址或邀请链接。",
@@ -160,11 +161,8 @@ public sealed partial class MainWindow
         var heroContent = new StackPanel
         {
             Classes = { "client-hero-content" },
-            Spacing = 8,
-            Children =
-            {
-                targetName, targetAddress, emptyHint, primaryActions, emptyActions, accessNotice
-            }
+            Spacing = 16,
+            Children = { targetIdentity, emptyHint, primaryActions, emptyActions, accessNotice }
         };
         var target = MacLunarHero(heroContent);
 
@@ -214,7 +212,7 @@ public sealed partial class MainWindow
         var appStage = new Border
         {
             Classes = { "card", "client-library" },
-            Child = new StackPanel { Spacing = 12, Children = { libraryHeading, libraryToolbar, appList, appHint, transferTray } }
+            Child = new StackPanel { Spacing = 12, Children = { libraryHeading, libraryToolbar, appList, appHint } }
         };
 
         bool updatingList = false;
@@ -279,7 +277,7 @@ public sealed partial class MainWindow
         return new StackPanel
         {
             Spacing = 18,
-            Children = { target, appStage }
+            Children = { target, appStage, transferTray }
         };
     }
 
@@ -298,15 +296,19 @@ public sealed partial class MainWindow
             {
                 Stretch = Stretch.UniformToFill,
                 AlignmentX = AlignmentX.Right,
-                SourceRect = new RelativeRect(0, .04, 1, .86, RelativeUnit.Relative),
-                DestinationRect = new RelativeRect(.4, 0, .6, 1, RelativeUnit.Relative)
+                SourceRect = new RelativeRect(0, .01, 1, .96, RelativeUnit.Relative),
+                DestinationRect = new RelativeRect(.30, 0, .70, 1, RelativeUnit.Relative)
             }
         };
         return new Border
         {
             Classes = { "client-target" },
             ClipToBounds = true,
-            Child = new Panel { Children = { image, new Border { Classes = { "client-hero-scrim" } }, content } }
+            Child = new Panel
+            {
+                Children = { image, new Border { Classes = { "client-hero-scrim" } }, content,
+                    new Border { Classes = { "client-hero-rim" }, IsHitTestVisible = false } }
+            }
         };
     }
 

@@ -878,7 +878,7 @@ public sealed partial class MainWindow
         heroStatus.HorizontalAlignment = HorizontalAlignment.Left;
         var heroHeading = new TextBlock
         {
-            Text = Environment.MachineName, FontSize = 26, FontWeight = FontWeight.SemiBold,
+            Text = Environment.MachineName, FontSize = 30, FontWeight = FontWeight.SemiBold,
             TextWrapping = TextWrapping.Wrap,
         };
         var addressPass = new Border
@@ -903,7 +903,7 @@ public sealed partial class MainWindow
         };
         var hero = HostOverview(new StackPanel
         {
-            Spacing = 10,
+            Spacing = 12,
             Children = { heroStatus, heroHeading, Flow(launch, stop, configureAccess), state, addressInfo },
         }, inviteQrCard, inviteCard, inviteOptions);
         var openNetwork = new Button { Content = "查看网络" };

@@ -389,8 +389,15 @@ public sealed partial class MainWindow
             HostHint("直连邀请使用局域网或虚拟组网。外部 P2P 使用邀请服务。邀请有效期为两分钟。"),
             addressField, external, Flow(create, copy, revoke, refresh),
         } };
-        var view = new StackPanel { Spacing = 5, VerticalAlignment = VerticalAlignment.Center,
-            Children = { Flow(scanQuick, copyQuick, closeQuick), status, feedback } };
+        var inviteActions = new StackPanel { Spacing = 7, HorizontalAlignment = HorizontalAlignment.Left };
+        foreach (var button in new[] { scanQuick, copyQuick, closeQuick })
+        {
+            button.HorizontalAlignment = HorizontalAlignment.Stretch;
+            button.HorizontalContentAlignment = HorizontalAlignment.Center;
+            inviteActions.Children.Add(button);
+        }
+        var view = new StackPanel { Spacing = 7, VerticalAlignment = VerticalAlignment.Center,
+            Children = { inviteActions, status, feedback } };
         Sync();
         return (view, qrCard, details, UpdateControls, Refresh, StopRegistrationAsync, action => showAccess = action, QuickInviteAsync);
     }
