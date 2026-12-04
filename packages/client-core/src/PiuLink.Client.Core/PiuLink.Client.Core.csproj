@@ -14,5 +14,7 @@
     <Compile Include="../../../rendezvous/DeviceProof.cs" Link="Rendezvous/DeviceProof.cs" />
     <Compile Include="../../../rendezvous/DeviceAccessProtocol.cs" Link="Rendezvous/DeviceAccessProtocol.cs" />
     <Compile Include="../../../rendezvous/HostInvite.cs" Link="Rendezvous/HostInvite.cs" />
+    <Compile Include="../../../../apps/windows-host/src/PiuLink.Host/Services/FileTransferSender.Transport.cs" Link="Networking/FileTransferSender.Transport.cs" />
+    <Compile Include="../../../../apps/windows-host/src/PiuLink.Host/Services/FileTransferTls.cs" Link="Networking/FileTransferTls.cs" />
   </ItemGroup>
 </Project>

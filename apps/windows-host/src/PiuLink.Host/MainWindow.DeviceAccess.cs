@@ -36,15 +36,25 @@ public partial class MainWindow
             var now = Environment.TickCount64;
             if (_lastApproval != 0 && now - _lastApproval < 4000) return OwnerDecision.Decline;
             _lastApproval = now;
-            return await Dispatcher.InvokeAsync(() => {
+            return await Dispatcher.InvokeAsync(() =>
+            {
                 if (token.IsCancellationRequested) return OwnerDecision.Decline;
+                var owner = InteractionWindow;
+                if (_trayIcon.Visible && (!owner.IsActive || owner.WindowState == System.Windows.WindowState.Minimized))
+                    _trayIcon.ShowBalloonTip(6000, "PiuLink · 远程连接请求", "请在本机确认是否允许这次远程连接。",
+                        System.Windows.Forms.ToolTipIcon.Info);
+
                 var mode = OwnerConfirmation.ForPasswordState(GetDeviceAccess().Authority.HasPassword);
                 var requestTrust = false;
                 var allowed = ConfirmAccess("远程连接请求", $"{name} 请求操作这台电脑。设备标识 {fingerprint[..12]}。仅允许本次会在断开后失效。信任后，这台设备可再次免密连接。",
                     "仅允许本次", false, token, () => requestTrust = true, mode);
                 if (!allowed || token.IsCancellationRequested) return OwnerDecision.Decline;
                 return requestTrust ? OwnerDecision.TrustDevice : OwnerDecision.AllowOnce;
-            });
+            }, System.Windows.Threading.DispatcherPriority.Normal, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return OwnerDecision.Decline;
         }
         finally { Volatile.Write(ref _approvalShowing, 0); }
     }
@@ -70,7 +80,8 @@ public partial class MainWindow
             SizeToContent = System.Windows.SizeToContent.Height, ResizeMode = System.Windows.ResizeMode.NoResize,
             WindowStartupLocation = System.Windows.WindowStartupLocation.CenterScreen, Topmost = true, ShowActivated = true, UseLayoutRounding = true };
         PiuLink.Desktop.FluidWindowMotion.Attach(dialog, card);
-        if (InteractionWindow.IsVisible) dialog.Owner = InteractionWindow;
+        var owner = InteractionWindow;
+        if (owner.IsVisible && owner.WindowState != System.Windows.WindowState.Minimized) dialog.Owner = owner;
         body.Children.Add(new System.Windows.Controls.TextBlock { Text = message, TextWrapping = System.Windows.TextWrapping.Wrap, FontSize = 16 });
         body.Children.Add(new System.Windows.Controls.TextBlock { Text = "反诈骗提醒 · " + FraudWarning, TextWrapping = System.Windows.TextWrapping.Wrap, Margin = new System.Windows.Thickness(0, 12, 0, 12) });
         var hide = new System.Windows.Controls.CheckBox { Content = "下次不再显示邀请提醒" };

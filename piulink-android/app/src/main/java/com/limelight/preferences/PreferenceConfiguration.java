@@ -573,6 +573,16 @@ public class PreferenceConfiguration {
                 Build.FINGERPRINT.contains("PPR1.180610.011/4079208_2235.1395");
     }
 
+    public void reloadTouchPreferences(Context context) {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        touchscreenTrackpad = prefs.getBoolean(TOUCHSCREEN_TRACKPAD_PREF_STRING, DEFAULT_TOUCHSCREEN_TRACKPAD);
+        String speed = prefs.getString(TOUCHPAD_SPEED_PREF, "100");
+        String[] supportedSpeeds = context.getResources().getStringArray(R.array.touchpad_pointer_speed_values);
+        touchpadSpeedPercent = java.util.Arrays.asList(supportedSpeeds).contains(speed)
+                ? Integer.parseInt(speed) : 100;
+        absoluteMouseMode = prefs.getBoolean(ABSOLUTE_MOUSE_MODE_PREF_STRING, DEFAULT_ABSOLUTE_MOUSE_MODE);
+    }
+
     public static PreferenceConfiguration readPreferences(Context context) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
         // The old observer option is now fast background continuation. Enable the new behavior
@@ -745,13 +755,8 @@ public class PreferenceConfiguration {
         config.vibrateFallbackToDeviceStrength = prefs.getInt(VIBRATE_FALLBACK_STRENGTH_PREF_STRING, DEFAULT_VIBRATE_FALLBACK_STRENGTH);
         config.flipFaceButtons = prefs.getBoolean(FLIP_FACE_BUTTONS_PREF_STRING, DEFAULT_FLIP_FACE_BUTTONS);
         config.autoTextKeyboard = prefs.getBoolean("checkbox_auto_text_keyboard", true);
-        config.touchscreenTrackpad = prefs.getBoolean(TOUCHSCREEN_TRACKPAD_PREF_STRING, DEFAULT_TOUCHSCREEN_TRACKPAD);
-        String speed = prefs.getString(TOUCHPAD_SPEED_PREF, "100");
-        String[] supportedSpeeds = context.getResources().getStringArray(R.array.touchpad_pointer_speed_values);
-        config.touchpadSpeedPercent = java.util.Arrays.asList(supportedSpeeds).contains(speed)
-                ? Integer.parseInt(speed) : 100;
+        config.reloadTouchPreferences(context);
         config.enableLatencyToast = prefs.getBoolean(LATENCY_TOAST_PREF_STRING, DEFAULT_LATENCY_TOAST);
-        config.absoluteMouseMode = prefs.getBoolean(ABSOLUTE_MOUSE_MODE_PREF_STRING, DEFAULT_ABSOLUTE_MOUSE_MODE);
         config.localCursor = prefs.getBoolean(LOCAL_CURSOR_PREF_STRING, DEFAULT_LOCAL_CURSOR);
         config.enableAudioFx = prefs.getBoolean(ENABLE_AUDIO_FX_PREF_STRING, DEFAULT_ENABLE_AUDIO_FX);
         config.reduceRefreshRate = prefs.getBoolean(REDUCE_REFRESH_RATE_PREF_STRING, DEFAULT_REDUCE_REFRESH_RATE);

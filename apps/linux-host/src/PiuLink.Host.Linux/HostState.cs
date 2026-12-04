@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Security.Cryptography;
@@ -10,16 +11,52 @@ namespace PiuLink.Host.Linux;
 
 internal sealed class HostState(string directory, string sunshineDirectory)
 {
+    internal const int DefaultHttpPort = 48989;
+    internal const int MinCustomPort = 1024;
+    internal const int MaxCustomPort = 65514;
+
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal string DirectoryPath { get; } = directory;
     internal string Inbox { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "PiuLink");
     internal int SshPort { get; } = int.TryParse(Environment.GetEnvironmentVariable("PIULINK_SSH_PORT"), out var port)
         && port is > 0 and <= 65535 ? port : 22;
+    private string CustomPortPath => Path.Combine(DirectoryPath, "config", "custom-port");
+    internal int? CustomPort => ReadCustomPort();
+    internal int HttpPort => CustomPort ?? DefaultHttpPort;
+    internal int AdminPort => HttpPort + 1;
     private string PeerPath => Path.Combine(DirectoryPath, "transfer-peers.json");
     private readonly object _peerLock = new();
     internal sealed record Peer(string DeviceId, string Name, string Fingerprint, string[] Addresses, string Token);
     internal sealed record Recipient(string Name, string Fingerprint, string[] Addresses, bool TransferReady);
+
+    private int? ReadCustomPort()
+    {
+        try
+        {
+            if (!File.Exists(CustomPortPath)) return null;
+            var raw = File.ReadAllText(CustomPortPath).Trim();
+            if (int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var port) &&
+                port is >= MinCustomPort and <= MaxCustomPort)
+                return port;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        return null;
+    }
+
+    internal void SaveCustomPort(int? port)
+    {
+        if (port is not { } value)
+        {
+            if (File.Exists(CustomPortPath)) File.Delete(CustomPortPath);
+            return;
+        }
+        if (value is < MinCustomPort or > MaxCustomPort)
+            throw new ArgumentOutOfRangeException(nameof(port),
+                $"Port must be between {MinCustomPort} and {MaxCustomPort}.");
+        Directory.CreateDirectory(Path.GetDirectoryName(CustomPortPath)!);
+        WritePrivate(CustomPortPath, Encoding.ASCII.GetBytes($"{value.ToString(CultureInfo.InvariantCulture)}\n"));
+    }
 
     internal X509Certificate2 LoadCertificate() => X509Certificate2.CreateFromPemFile(
         Path.Combine(sunshineDirectory, "credentials", "cacert.pem"),

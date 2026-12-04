@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using System.Text.Json.Serialization;
 
 namespace PiuLink.Client.Core.Models;
 
@@ -38,6 +39,12 @@ public sealed record StreamProfile(
 
     public static StreamProfile Default { get; } =
         new("1280x720", 60, 20000, "fullscreen", "auto", false, true);
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool MacClipboardOptIn { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool? MacSharedRustReceiver { get; init; }
 
     public void Validate()
     {

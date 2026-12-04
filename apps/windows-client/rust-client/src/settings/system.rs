@@ -344,10 +344,17 @@ pub(super) fn installation(executable: &Path) -> Option<Installation> {
 
 pub(super) fn same_path(left: &Path, right: &Path) -> bool {
     use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
-    let a = left.components().collect::<PathBuf>();
-    let b = right.components().collect::<PathBuf>();
-    let a = wide(&a);
-    let b = wide(&b);
+    fn normalize(path: &Path) -> PathBuf {
+        let collected = path.components().collect::<PathBuf>();
+        let raw = collected.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            PathBuf::from(stripped)
+        } else {
+            collected
+        }
+    }
+    let a = wide(&normalize(left));
+    let b = wide(&normalize(right));
     unsafe { CompareStringOrdinal(a.as_ptr(), -1, b.as_ptr(), -1, 1) == CSTR_EQUAL }
 }
 

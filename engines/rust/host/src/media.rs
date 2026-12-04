@@ -207,6 +207,7 @@ impl Mode {
                     hevc: 3,
                     av1: 3,
                     yuv444: [true; 3],
+                    yuv444_10: [true; 3],
                     invalidate: true,
                 },
             },

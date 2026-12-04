@@ -8,7 +8,10 @@ use std::{
 use uuid::Uuid;
 
 mod directory;
-pub use directory::{pack_directory, unpack_directory, MAX_DIRECTORY_BYTES};
+pub use directory::{
+    pack_directory, unpack_directory, unpack_directory_with_commit, validate_directory_name,
+    MAX_DIRECTORY_BYTES,
+};
 
 #[cfg(windows)]
 use std::os::windows::{

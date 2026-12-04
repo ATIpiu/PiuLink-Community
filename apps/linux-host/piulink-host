@@ -141,10 +141,20 @@ run)
         fi
     fi
 
+    host_port=48989
+    custom_port_file="$base/config/custom-port"
+    if [[ -f "$custom_port_file" ]]; then
+        raw_port=$(tr -d '[:space:]' < "$custom_port_file" 2>/dev/null || true)
+        if [[ "$raw_port" =~ ^[1-9][0-9]{3,4}$ ]] && (( 10#$raw_port >= 1024 && 10#$raw_port <= 65514 )); then
+            host_port=$raw_port
+        fi
+    fi
+
     config="$PIULINK_ENGINE_CONFIG/sunshine.conf"
     if [[ ! -f "$config" ]]; then
         cat > "$config" <<EOF
 sunshine_name = PiuLink Linux $(hostname -s)
+port = 48989
 origin_web_ui_allowed = pc
 upnp = disabled
 address_family = ipv4
@@ -171,7 +181,7 @@ EOF
         export PIULINK_OUTPUT_INDEX="$capture_output"
     fi
     options=(
-        "origin_web_ui_allowed=pc" "upnp=disabled" "address_family=ipv4" "lan_encryption_mode=1"
+        "port=$host_port" "origin_web_ui_allowed=pc" "upnp=disabled" "address_family=ipv4" "lan_encryption_mode=1"
         "capture=$capture" "output_name=$capture_output"
         "file_apps=$PIULINK_ENGINE_CONFIG/apps.json"
     )

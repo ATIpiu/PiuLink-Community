@@ -263,7 +263,8 @@ def opus_sdp(text):
     end = text.index("static bool parseUrlAddrFromRtspUrlString", start)
     return text[:start] + """int32_t pl_client_opus_sdp(const char*, int32_t, POPUS_MULTISTREAM_CONFIGURATION,
                              POPUS_MULTISTREAM_CONFIGURATION, bool*);
-typedef char PlClientOpusMappingSizeCheck[AUDIO_CONFIGURATION_MAX_CHANNEL_COUNT == 8 ? 1 : -1];
+typedef char PlClientOpusConfigSizeCheck[sizeof(OPUS_MULTISTREAM_CONFIGURATION) == 28 &&
+                                        AUDIO_CONFIGURATION_MAX_CHANNEL_COUNT == 8 ? 1 : -1];
 
 static int parseOpusConfigurations(PRTSP_MESSAGE response) {
     int channels = CHANNEL_COUNT_FROM_AUDIO_CONFIGURATION(StreamConfig.audioConfiguration);
@@ -372,6 +373,8 @@ def integrate(src, platform):
     # This fork marks duplicate RTSP fields and compares names case-insensitively.
     if platform != "harmony":
         replacements["RtspParser.c"] = parser
+    if platform == "ios":
+        replacements["RtspConnection.c"] = opus_sdp
     if platform == "windows":
         wire = here.parent / "wire"
         sys.path.insert(0, str(wire))

@@ -9,7 +9,7 @@
   <ItemGroup Condition="'$(DirectRustTarget)' != ''">
     <Content Include="$(DirectUnixBinary)" Link="piulink-direct" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="$(MSBuildThisFileDirectory)licenses/*.txt" Link="third_party/direct-tunnel/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <DirectRustInput Include="$(MSBuildThisFileDirectory)src/**/*.rs;$(MSBuildThisFileDirectory)Cargo.toml;$(MSBuildThisFileFullPath)" />
+    <DirectRustInput Include="$(MSBuildThisFileDirectory)src/**/*.rs;$(MSBuildThisFileDirectory)Cargo.toml;$(MSBuildThisFileDirectory)Cargo.lock;$(MSBuildThisFileFullPath)" />
   </ItemGroup>
   <Target Name="BuildUnixDirectTransport" BeforeTargets="PrepareForBuild" Condition="'$(DirectRustTarget)' != ''"
           Inputs="@(DirectRustInput)" Outputs="$(DirectUnixBinary)">

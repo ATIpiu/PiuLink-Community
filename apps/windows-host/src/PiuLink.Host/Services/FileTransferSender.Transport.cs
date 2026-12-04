@@ -11,12 +11,18 @@ namespace PiuLink.Host.Services;
 
 internal static partial class FileTransferSender
 {
+    internal const int TransferPort = 48012;
+    internal const long MaximumFileBytes = 2_147_483_648;
+    internal const long MaximumDirectoryBytes = 16L * 1024 * 1024 * 1024;
+    internal static ReadOnlySpan<byte> DirectoryMagic => "PIUDIR01"u8;
+    internal static readonly TimeSpan DirectorySaveTimeout = TimeSpan.FromMinutes(15);
+
     internal static async Task SendToPeerAsync(Stream input, long size, string filename, string deviceId,
         string transferToken, string fingerprint, IEnumerable<string> addresses, X509Certificate2 identity,
         Func<X509Certificate?, bool> isPaired, CancellationToken token, IProgress<(long Sent, long Total)>? progress = null,
-        IEnumerable<int>? tunnelPorts = null, int receiverPort = FileTransferServer.Port, bool directory = false)
+        IEnumerable<int>? tunnelPorts = null, int receiverPort = TransferPort, bool directory = false)
     {
-        var maximum = directory ? DirectoryFileTransfer.MaximumBytes : FileTransferServer.MaximumFileBytes;
+        var maximum = TransferLimit(directory);
         if (size < 0 || size > maximum) throw new IOException(directory ? "单个文件夹不能超过 16 GiB。" : "文件不能超过 2 GiB。");
         var endpoints = (tunnelPorts ?? []).Select(port => new IPEndPoint(IPAddress.Loopback, port))
             .Concat(addresses.Where(address => IPAddress.TryParse(address, out _))
@@ -33,6 +39,8 @@ internal static partial class FileTransferSender
         string deviceId, string transferToken, CancellationToken token, IProgress<(long Sent, long Total)>? progress = null,
         bool directory = false)
     {
+        if (size < 0 || size > TransferLimit(directory))
+            throw new IOException(directory ? "单个文件夹不能超过 16 GiB。" : "文件不能超过 2 GiB。");
         var device = Encoding.UTF8.GetBytes(deviceId);
         var secret = Encoding.UTF8.GetBytes(transferToken);
         var name = Encoding.UTF8.GetBytes(filename);
@@ -41,7 +49,7 @@ internal static partial class FileTransferSender
         if (name.Length is < 1 or > 512) throw new IOException("文件名过长。");
         using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
         var header = new byte[22];
-        (directory ? DirectoryFileTransfer.Magic : "PIULINK1"u8).CopyTo(header);
+        (directory ? DirectoryMagic : "PIULINK1"u8).CopyTo(header);
         BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(8), (ushort)device.Length);
         BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(10), (ushort)secret.Length);
         BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(12), (ushort)name.Length);
@@ -74,7 +82,7 @@ internal static partial class FileTransferSender
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         { throw new IOException("传输连续 2 分钟没有进展，连接已中止。请检查网络和接收设备的存储空间。"); }
         var ack = new byte[1];
-        idle.CancelAfter(directory ? DirectoryFileTransfer.SaveTimeout : TimeSpan.FromMinutes(3));
+        idle.CancelAfter(directory ? DirectorySaveTimeout : TimeSpan.FromMinutes(3));
         try { await stream.ReadExactlyAsync(ack, idle.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         { throw new IOException("未收到对方的保存确认。请先核对接收设备上的文件，再决定是否重试。"); }
@@ -82,6 +90,8 @@ internal static partial class FileTransferSender
         { throw new IOException("对方关闭连接且尚未确认保存。请检查接收日志和存储空间。"); }
         if (ack[0] != 1) throw new IOException("对方拒绝或无法保存文件，请检查接收日志。");
     }
+
+    private static long TransferLimit(bool directory) => directory ? MaximumDirectoryBytes : MaximumFileBytes;
 
     private static async Task<(TcpClient Client, SslStream Stream)> ConnectToKnownAddressAsync(
         IEnumerable<IPEndPoint> knownAddresses, string fingerprint, X509Certificate2 identity,

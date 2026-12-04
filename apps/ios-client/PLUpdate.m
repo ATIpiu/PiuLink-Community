@@ -1,5 +1,5 @@
 #import "PLUpdate.h"
-#import <Mobile/Mobile.h>
+#import "PLMobileBridge.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 

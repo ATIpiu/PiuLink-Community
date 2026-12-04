@@ -8,11 +8,11 @@ namespace PiuLink.Host.Linux;
 
 internal sealed class SunshineControl : IDisposable
 {
-    private static readonly Uri Endpoint = new("https://127.0.0.1:47990/");
     private readonly HttpClient _http;
 
     internal SunshineControl(HostState state)
     {
+        var endpoint = new Uri($"https://127.0.0.1:{state.AdminPort}/");
         var credentials = File.ReadAllLines(Path.Combine(state.DirectoryPath, "engine-auth"));
         if (credentials.Length != 2 || string.IsNullOrWhiteSpace(credentials[1]))
             throw new IOException("Sunshine control credentials are missing. Run the Host setup first.");
@@ -23,11 +23,11 @@ internal sealed class SunshineControl : IDisposable
             UseProxy = false, AllowAutoRedirect = false,
             ServerCertificateCustomValidationCallback = (_, peer, _, _) => peer is not null &&
                 CryptographicOperations.FixedTimeEquals(digest, SHA256.HashData(peer.RawData))
-        }) { BaseAddress = Endpoint, Timeout = TimeSpan.FromSeconds(8) };
+        }) { BaseAddress = endpoint, Timeout = TimeSpan.FromSeconds(8) };
         _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
             Convert.ToBase64String(Encoding.UTF8.GetBytes($"{credentials[0]}:{credentials[1]}")));
-        _http.DefaultRequestHeaders.Referrer = Endpoint;
-        _http.DefaultRequestHeaders.Add("Origin", Endpoint.GetLeftPart(UriPartial.Authority));
+        _http.DefaultRequestHeaders.Referrer = endpoint;
+        _http.DefaultRequestHeaders.Add("Origin", endpoint.GetLeftPart(UriPartial.Authority));
     }
 
     internal async Task<JsonElement> RequestAsync(string path, object? body = null, CancellationToken token = default)

@@ -7,6 +7,23 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
+if (Environment.GetEnvironmentVariable("PIULINK_TEST_PROTECTED_SIGNER") is { } signerMode && args.Length >= 3)
+{
+    bool qt = args[0] == "--piulink-access-sign";
+    var transcript = qt ? args[1..] : args;
+    if (!transcript.SequenceEqual([new string('A', 64), new string('B', 64), new string('C', 64)])) return 17;
+    if ((qt && signerMode != "qt-available") || (!qt && signerMode == "unavailable")) return 19;
+    Console.WriteLine(qt ? """{"key":"AQ==","signature":"Ag=="}""" : """{"key":"Aw==","signature":"BA=="}""");
+    return 0;
+}
+
+if (args.Length > 2 && args[0] == "stream" &&
+    Environment.GetEnvironmentVariable("PIULINK_TEST_EXTERNAL_LEASE_RECORD") is { } leaseRecord)
+{
+    await File.WriteAllTextAsync(leaseRecord, $"{args[^2]}|{Environment.GetEnvironmentVariable("PIULINK_DISPLAY_LEASE")}");
+    return 0;
+}
+
 if (args.FirstOrDefault() == "stream" && Environment.GetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER") is { } helperMode &&
     Environment.GetEnvironmentVariable("PIULINK_ENGINE_PIPE") is { } pipeName)
 {
@@ -44,12 +61,28 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Matches Host companion contract and preserves desktop preferences", CompanionTests.Run),
     ("Changes a live stream only after the Host confirms the requested mode", CompanionTests.VerifyLiveStreamModes),
     ("Switches and resizes live displays by their confirmed session identity", CompanionTests.VerifyLiveDisplays),
+    ("Reads a validated companion port from serverinfo with a legacy fallback", CompanionTests.VerifyCompanionAdvertisement),
     ("Times out on incomplete serverinfo without treating caller cancellation as timeout", CompanionTests.IncompleteServerInfo),
+    ("macOS retries a read-only serverinfo request after a stale network route", CompanionTests.RetryMacRouteRefresh),
     ("Clipboard keeps newer copies and does not echo remotely applied text", StreamClipboardTests.Run),
+    ("Clipboard discovery carries no text and exchange uses its exact prepared session", CompanionTests.VerifyClipboardSession),
+    ("Live stream mode uses paired HTTPS, the prepared session, and exact output acknowledgement", CompanionTests.VerifyLiveStreamMode),
+    ("Physical mode uses advertised same-refresh choices and confirms both desktop and encoder", CompanionTests.VerifyLivePhysicalDisplay),
+    ("Virtual desktop resize requires combined capability and confirms desktop and encoder", CompanionTests.VerifyLiveVirtualDisplayMode),
+    ("Virtual screens use session-scoped create, advertised capture, and owned removal", CompanionTests.VerifyLiveVirtualDisplays),
+    ("Windows Super Screen enters and exits on the same paired session", CompanionTests.VerifyWindowsSuperScreen),
+    ("File registration uses the Windows TLS v2 companion contract", CompanionTests.VerifyFileTransferRegistration),
+    ("Invite uploads require the exact active sidecar and its isolated listener", PairedFileSenderTests.VerifyInviteFileRoute),
+    ("Direct uploads verify the selected custom GameStream endpoint before authorizing transfer", PairedFileSenderTests.VerifyDirectFileRouteUsesSelectedHost),
+    ("Wake address is read through the paired HTTPS identity", CompanionTests.VerifyPairedWakeAddress),
     ("LAN discovery retains a valid Host alongside a malformed response", CompanionTests.DiscoverMixedResponses),
     ("Verifies HTTP XML status, quit, fast 409 failure, bounded discovery, and identity disposal", CompanionTests.VerifyBugfixContracts),
     ("Direct GameStream cancel keeps the paired HTTPS route and confirms idle", CompanionTests.VerifyGameStreamShutdown),
+    ("Direct GameStream app list uses the paired HTTPS route", CompanionTests.VerifyGameStreamAppList),
+    ("Headless GameStream probe reads only the existing paired identity and HTTPS app list", GameStreamHostProbeTests.Run),
     ("Qt child receives the selected codec policy", TestQtCodecEnvironment),
+    ("Local protected device signer is used only when the established Qt signer fails", TestProtectedDeviceSigner),
+    ("External Qt receives only the lease selected for its exact endpoint", TestExternalDisplayLease),
     ("Loss hold setting remains opt-in across saved profiles and reaches Qt", TestHoldQualityOnLossSetting),
     ("Qt startup races pipe readiness, child exit, and cancellation", TestQtStartupRace),
     ("Parses DNS host with default port", ParseDnsHost),
@@ -57,6 +90,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Parses bracketed IPv6", ParseIpv6),
     ("Rejects URL input", RejectUrl),
     ("Host invitation matches the directory protocol and supports explicit HTTPS services", TestHostInvitation),
+    ("Explicit LAN invitation ports never use alternate ports, cached routes or P2P", CompanionTests.VerifyExactInviteEndpoints),
     ("Presentation links open only the HTTPS presentation route", TestPresentationInvitation),
     ("Recognizes Tailscale IPv4", RecognizeTailscaleIpv4),
     ("Recognizes Tailscale IPv6", RecognizeTailscaleIpv6),
@@ -159,6 +193,74 @@ static async Task TestQtCodecEnvironment()
     {
         Environment.SetEnvironmentVariable("PIULINK_TEST_CODEC_RECORD", previous);
         Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", previousMode);
+        File.Delete(result);
+    }
+}
+
+static async Task TestProtectedDeviceSigner()
+{
+    const string variable = "PIULINK_TEST_PROTECTED_SIGNER";
+    string? previous = Environment.GetEnvironmentVariable(variable);
+    var executable = Path.Combine(AppContext.BaseDirectory,
+        "PiuLink.Client.Core.Tests" + (OperatingSystem.IsWindows() ? ".exe" : ""));
+    var engine = new MoonlightQtCommandService(executable);
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    Task<(byte[] Key, byte[] Signature)> Sign(MoonlightQtCommandService? fallback) =>
+        UnixAccessTarget.SignWithProtectedKeyAsync(engine, fallback, new string('A', 64), new string('B', 64),
+            new string('C', 64), timeout.Token);
+    try
+    {
+        Environment.SetEnvironmentVariable(variable, "qt-available");
+        var established = await Sign(engine);
+        Equal((byte)1, established.Key.Single());
+        Equal((byte)2, established.Signature.Single());
+
+        Environment.SetEnvironmentVariable(variable, "fallback-required");
+        var fallback = await Sign(engine);
+        Equal((byte)3, fallback.Key.Single());
+        Equal((byte)4, fallback.Signature.Single());
+        await ThrowsAsync<IOException>(() => Sign(null));
+
+        Environment.SetEnvironmentVariable(variable, "unavailable");
+        await ThrowsAsync<IOException>(() => Sign(engine));
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable(variable, previous);
+    }
+}
+
+static async Task TestExternalDisplayLease()
+{
+    var result = Path.Combine(Path.GetTempPath(), "piulink-external-lease-" + Guid.NewGuid().ToString("N"));
+    var previous = Environment.GetEnvironmentVariable("PIULINK_TEST_EXTERNAL_LEASE_RECORD");
+    Environment.SetEnvironmentVariable("PIULINK_TEST_EXTERNAL_LEASE_RECORD", result);
+    var endpoint = HostEndpoint.Parse("same-host.example:49189");
+    var alternate = HostEndpoint.Parse("same-host.example:49289");
+    string lease = Guid.NewGuid().ToString();
+    string legacy = Guid.NewGuid().ToString();
+    GameStreamHttpClient.PreparedRequests[endpoint.Host] = legacy;
+    try
+    {
+        var receiver = new MoonlightQtCommandService(Path.Combine(AppContext.BaseDirectory,
+            "PiuLink.Client.Core.Tests" + (OperatingSystem.IsWindows() ? ".exe" : "")));
+        foreach (var (target, value, expected) in new[]
+        {
+            (endpoint, lease, lease),
+            (alternate, "", ""),
+            (alternate, (string?)null, legacy)
+        })
+        {
+            using var child = receiver.LaunchExternalStream(target, "Desktop", StreamProfile.Default, value);
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Equal(0, child.ExitCode);
+            Equal($"{target.MoonlightTarget}|{expected}", await File.ReadAllTextAsync(result));
+        }
+    }
+    finally
+    {
+        GameStreamHttpClient.PreparedRequests.TryRemove(endpoint.Host, out _);
+        Environment.SetEnvironmentVariable("PIULINK_TEST_EXTERNAL_LEASE_RECORD", previous);
         File.Delete(result);
     }
 }
@@ -300,7 +402,7 @@ static Task ParseDnsHost()
     var endpoint = HostEndpoint.Parse("gaming-pc.tail1234.ts.net");
     Equal("gaming-pc.tail1234.ts.net", endpoint.Host);
     Equal(48989, endpoint.Port);
-    Equal("gaming-pc.tail1234.ts.net", endpoint.MoonlightTarget);
+    Equal("gaming-pc.tail1234.ts.net:48989", endpoint.MoonlightTarget);
 
     var customEndpoint = HostEndpoint.Parse("gaming-pc.tail1234.ts.net", 49100);
     Equal(49100, customEndpoint.Port);
@@ -309,6 +411,11 @@ static Task ParseDnsHost()
     var explicitOverride = HostEndpoint.Parse("192.168.1.50:47989", 49100);
     Equal(47989, explicitOverride.Port);
     Equal("192.168.1.50:47989", explicitOverride.MoonlightTarget);
+
+    var standardEndpoints = HostEndpoint.StandardEndpoints("192.168.1.50", 49100).ToArray();
+    SequenceEqual(
+        [new HostEndpoint("192.168.1.50", 49100), new HostEndpoint("192.168.1.50", 48989), new HostEndpoint("192.168.1.50", 47989)],
+        standardEndpoints);
     return Task.CompletedTask;
 }
 
@@ -327,7 +434,7 @@ static Task ParseIpv6()
     Equal("fd00::20", endpoint.Host);
     Equal(48000, endpoint.Port);
     Equal("[fd00::20]:48000", endpoint.MoonlightTarget);
-    Equal("[fd00::20]", HostEndpoint.Parse("fd00::20").MoonlightTarget);
+    Equal("[fd00::20]:48989", HostEndpoint.Parse("fd00::20").MoonlightTarget);
     Throws<FormatException>(() => HostEndpoint.Parse("[example.com]:48000"));
     Throws<FormatException>(() => HostEndpoint.Parse("--help"));
     return Task.CompletedTask;
@@ -354,6 +461,19 @@ static async Task TestHostInvitation()
     True(PiuLink.Rendezvous.HostInvite.Parse(access.Link) == access);
     Equal("192.168.1.8~100.70.102.126~fd7a:115c:a1e0::123", access.LocalHints);
     True(!string.Equals(access.AccessSecret, access.Room, StringComparison.OrdinalIgnoreCase));
+    True(!access.IsDirectOnly);
+    var explicitInvite = access with { LocalHints = "192.168.1.8:1024~[fd7a:115c:a1e0::123]:65514~100.70.102.126" };
+    var parsed = PiuLink.Rendezvous.HostInvite.Parse(explicitInvite.Link);
+    True(explicitInvite == parsed && parsed.IsDirectOnly);
+    foreach (var invalid in new[]
+    {
+        "192.168.1.8:1023", "192.168.1.8:65515", "192.168.1.8:", "192.168.1.8:+49189",
+        "192.168.000.8:49189", "192.168.1.8:%34", "[192.168.1.8]:49189",
+        "fd00::1:65514", "[fd00::1%0]:49189", "fd00::1%7", "[::ffff:192.168.1.8]:49189",
+        "[2001:db8::1]:49189", "127.0.0.1:49189", "203.0.113.4:49189",
+        "192.168.1.8:49189~", string.Join('~', Enumerable.Repeat("192.168.1.8:49189", 5))
+    })
+        Throws<FormatException>(() => PiuLink.Rendezvous.HostInvite.Parse((access with { LocalHints = invalid }).Link));
     Throws<FormatException>(() => PiuLink.Rendezvous.HostInvite.Parse(access.Link.Replace("192.168.1.8", "127.0.0.1")));
     Throws<FormatException>(() => PiuLink.Rendezvous.HostInvite.Parse(access.Link.Replace("192.168.1.8", "example.test")));
     Throws<FormatException>(() => PiuLink.Rendezvous.HostInvite.Parse(invitation.Link[..^1]));
@@ -423,7 +543,7 @@ static Task RecognizeTailscaleDns()
 static Task BuildPairCommand()
 {
     var command = MoonlightCommandBuilder.Pair(HostEndpoint.Parse("pc.local"), "0427");
-    SequenceEqual(["pair", "--pin", "0427", "pc.local"], command);
+    SequenceEqual(["pair", "--pin", "0427", "pc.local:48989"], command);
     return Task.CompletedTask;
 }
 
@@ -524,11 +644,14 @@ static async Task PersistHosts()
     try
     {
         var repository = new JsonHostRepository(Path.Combine(directory, "hosts.json"));
-        var expected = new HostProfile(Guid.NewGuid(), "Gaming PC", "192.168.1.50", DateTimeOffset.UtcNow);
+        var expected = new HostProfile(Guid.NewGuid(), "Gaming PC", "192.168.1.50", DateTimeOffset.UtcNow,
+            PhysicalMode: new(new string('a', 64), 1920, 1200, 60));
         await repository.SaveAsync([expected]);
+        if (!OperatingSystem.IsWindows())
+            Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(repository.FilePath));
         var actual = await repository.LoadAsync();
         Equal(1, actual.Count);
-        Equal(expected, actual[0]);
+        Equal(expected with { Address = "192.168.1.50:48989" }, actual[0]);
         var additional = Enumerable.Range(1, 6)
             .Select(i => new HostProfile(Guid.NewGuid(), $"PC {i}", $"desk-{i}.local", DateTimeOffset.UtcNow))
             .ToArray();
@@ -538,6 +661,15 @@ static async Task PersistHosts()
         Equal(1 + additional.Length, updated.Count);
         True(updated.Any(host => host.Id == expected.Id));
         True(additional.All(added => updated.Any(host => host.Id == added.Id)));
+        var legacy = expected with { Id = Guid.NewGuid(), Address = "[fd00::20]" };
+        var custom = expected with { Id = Guid.NewGuid(), Address = "pc.local:49089" };
+        await File.WriteAllTextAsync(repository.FilePath,
+            JsonSerializer.Serialize(new[] { legacy, custom }, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        var migrated = await repository.LoadAsync();
+        Equal(legacy with { Address = "[fd00::20]:47989" }, migrated[0]);
+        Equal(custom, migrated[1]);
+        await repository.MutateAsync(hosts => hosts);
+        SequenceEqual(migrated, await repository.LoadAsync());
     }
     finally
     {

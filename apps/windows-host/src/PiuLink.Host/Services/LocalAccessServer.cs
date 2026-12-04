@@ -143,17 +143,19 @@ internal sealed class LocalAccessServer : IDisposable
     {
         if (!GetNamedPipeClientProcessId(pipe, out uint id) || id is 0 or > int.MaxValue)
             return false;
-        try
-        {
-            using var process = Process.GetProcessById((int)id);
-            return process.SessionId == _session && string.Equals(process.MainModule?.FileName,
-                _controller, StringComparison.OrdinalIgnoreCase);
-        }
-        catch (Exception error) when (error is ArgumentException or InvalidOperationException or
-            System.ComponentModel.Win32Exception or UnauthorizedAccessException)
-        {
+        if (!ProcessIdToSessionId(id, out uint clientSession) || clientSession != (uint)_session)
             return false;
-        }
+        using var process = OpenProcess(ProcessQueryLimitedInformation, false, id);
+        if (process.IsInvalid)
+            return false;
+        var buffer = new char[32768];
+        uint length = (uint)buffer.Length;
+        if (!QueryFullProcessImageNameW(process, 0, buffer, ref length) || length == 0)
+            return false;
+        var actual = new string(buffer, 0, (int)length);
+        if (actual.StartsWith(@"\\?\", StringComparison.Ordinal))
+            actual = actual[4..];
+        return string.Equals(actual, _controller, StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task<Reply> DispatchAsync(Request request, CancellationToken stop)
@@ -270,7 +272,22 @@ internal sealed class LocalAccessServer : IDisposable
         _ = _listener.ContinueWith(_ => _stop.Dispose(), TaskScheduler.Default);
     }
 
+    private const uint ProcessQueryLimitedInformation = 0x1000;
+
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint clientProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(uint desiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags,
+        [Out] char[] exeName, ref uint size);
 }

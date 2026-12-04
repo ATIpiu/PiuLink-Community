@@ -1,7 +1,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod platform;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod portable_host;
 #[cfg(windows)]
 mod adapter_mac;
@@ -13,6 +13,7 @@ mod admin_browse;
 mod admin_credentials;
 #[cfg(windows)]
 mod admin_password;
+#[cfg(not(target_os = "macos"))]
 mod admin_pin;
 #[cfg(windows)]
 mod app_catalog;
@@ -24,13 +25,16 @@ mod app_process;
 mod bootstrap;
 #[cfg(windows)]
 mod process_state;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/announce.rs"]
 mod announce;
 #[cfg(windows)]
 mod stream_budget;
 #[cfg(test)]
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/annexb.rs"]
 mod annexb;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/app_id.rs"]
 mod app_id;
 #[cfg(windows)]
@@ -45,11 +49,13 @@ mod audio_route;
 mod colorspace;
 #[cfg(windows)]
 mod codec;
+#[cfg(not(target_os = "macos"))]
 mod codec_support;
 #[cfg(windows)]
 mod control_transport;
 #[cfg(windows)]
 mod encoder_policy;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/audio_sender.rs"]
 mod audio_sender;
 #[cfg(windows)]
@@ -66,6 +72,7 @@ mod display_persistence;
 mod diagnostics;
 #[cfg(windows)]
 mod diagnostics_history;
+#[cfg(not(target_os = "macos"))]
 mod enrollment;
 #[cfg(windows)]
 mod engine_config;
@@ -79,6 +86,7 @@ mod capture_topology;
 mod shared_capture;
 #[cfg(windows)]
 mod frame_rate;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/fec.rs"]
 mod fec;
 #[cfg(windows)]
@@ -87,6 +95,7 @@ mod gamepad;
 mod gamepad_report;
 #[cfg(windows)]
 mod gamestream_warning;
+#[cfg(not(target_os = "macos"))]
 mod identity;
 #[cfg(windows)]
 mod input;
@@ -100,8 +109,10 @@ mod nvprefs;
 mod pointer_geometry;
 #[cfg(windows)]
 mod pointer_packet;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/input_batch.rs"]
 mod input_batch;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/keyboard.rs"]
 mod keyboard;
 #[cfg(windows)]
@@ -139,14 +150,21 @@ mod windows_timer;
 #[cfg(windows)]
 #[path = "windows_udp.rs"]
 mod udp;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/media_crypto.rs"]
 mod media_crypto;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/pairing.rs"]
 mod pairing;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/recovery.rs"]
 mod recovery;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/rtsp_record.rs"]
 mod rtsp_record;
+#[cfg(windows)]
+mod rtsp_request;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/rtsp_setup_target.rs"]
 mod rtsp_setup_target;
 #[cfg(windows)]
@@ -161,15 +179,20 @@ mod owned_vdd_client;
 mod stream_mouse_keys;
 #[cfg(windows)]
 mod stream_platform;
+#[cfg(not(target_os = "macos"))]
 mod paired_clients;
 #[cfg(windows)]
 mod video_control;
 #[cfg(windows)]
+#[path = "../../integration/wire/video_fec.rs"]
 mod video_fec;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/video_cipher.rs"]
 mod video_cipher;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/video_header.rs"]
 mod video_header;
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/video_sender.rs"]
 mod video_sender;
 #[cfg(windows)]
@@ -180,6 +203,7 @@ mod vigembus_status;
 mod wasapi;
 
 
+#[cfg(not(target_os = "macos"))]
 #[allow(unused_imports)]
 use anyhow::{ensure, Context, Result};
 #[cfg(windows)]
@@ -921,7 +945,12 @@ mod engine_benchmarks {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() -> Result<()> {
     portable_host::run()
+}
+
+#[cfg(target_os = "macos")]
+fn main() -> anyhow::Result<()> {
+    piulink_macos_capture::run_host()
 }

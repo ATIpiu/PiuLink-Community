@@ -1,5 +1,6 @@
 package com.limelight.piulink.access;
 
+import android.os.SystemClock;
 import android.util.Base64;
 
 import com.limelight.nvstream.http.LimelightCryptoProvider;
@@ -12,6 +13,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
@@ -23,6 +25,8 @@ import javax.net.ssl.SSLSocket;
 public final class DeviceAccessClient {
     private static final int MAX_MESSAGE = 4096;
     private static final int READ_TIMEOUT_MS = 8000;
+    private static final int OWNER_APPROVAL_RESPONSE_TIMEOUT_MS = 70_000;
+    private static final int LEGACY_APPROVAL_CLOSE_THRESHOLD_MS = 24_000;
     private static final Pattern HEX_256 = Pattern.compile("[0-9A-F]{64}");
 
     public static final class Result {
@@ -77,10 +81,10 @@ public final class DeviceAccessClient {
             if (invitation != null) proof.put("invitation", Base64.encodeToString(invitation, Base64.NO_WRAP));
             if (askOwner) proof.put("requestApproval", true);
             if (directAddress) proof.put("directAddress", true);
-            if (askOwner) tls.setSoTimeout(32000);
             write(output, proof);
 
-            long waitStarted = android.os.SystemClock.elapsedRealtime();
+            if (askOwner) tls.setSoTimeout(OWNER_APPROVAL_RESPONSE_TIMEOUT_MS);
+            long waitStarted = SystemClock.elapsedRealtime();
             JSONObject reply;
             try {
                 reply = read(input);
@@ -88,8 +92,8 @@ public final class DeviceAccessClient {
                 if (!askOwner) throw interrupted;
                 // Older hosts close this authenticated channel when the owner prompt expires.
                 // No reply also means no launch permit, including a lost connection.
-                boolean expired = interrupted instanceof java.net.SocketTimeoutException ||
-                        android.os.SystemClock.elapsedRealtime() - waitStarted >= 27000;
+                boolean expired = interrupted instanceof SocketTimeoutException ||
+                        SystemClock.elapsedRealtime() - waitStarted >= LEGACY_APPROVAL_CLOSE_THRESHOLD_MS;
                 return new Result(expired ? "ApprovalTimedOut" : "ApprovalInterrupted", null, null, "");
             }
             String status = reply.getString("status");

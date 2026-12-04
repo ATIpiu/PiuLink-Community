@@ -1,6 +1,6 @@
 {
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/android-0.3.371/PiuLink-Android-0.3.371-nonRoot-arm64-v8a-release.apk": "sha256-LXMlaBAO3PU1IGcjVJ30cewTbROOVLNnjQVsPHxrA2k=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/android-0.3.371/PiuLink-Android-0.3.371-nonRoot-universal-release.apk": "sha256-Uaj3gqfHZ9dUD5dV7R8EoanZqYB8UbcyZ8tCXqauROk=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/android-0.3.371/PiuLink-Android-0.3.371-nonRoot-arm64-v8a-release.apk": "sha256-1AETBDKhChPz02i2YlodP4V47T84XbR/52GNQoDxV/A=",
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/android-0.3.371/PiuLink-Android-0.3.371-nonRoot-universal-release.apk": "sha256-u7cnH9BM247u9NXK4kLUtWaYbEye/RnmsxPqdMhqFSs=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/harmony-0.1.16/PiuLink-HarmonyOS-0.1.16-unsigned.hap": "sha256-L9MtUhpIpCJNmt+aOaOoZbP+TZJ47vWUYVcB0momLpc=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/ios-0.1.12/PiuLink-iOS-0.1.12-arm64-unsigned.ipa": "sha256-LSZQSAUuH/oqtSMR1lJXWcWJObO7jAIcMLxBIx64oMM=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/linux-client-0.1.19/PiuLink-Client-0.1.19-linux-arm64.tar.gz": "sha256-/x6UzT2n0JnBkVHTrolLWjKor6rcMehlqSUo4ahOuhM=",
@@ -13,5 +13,5 @@
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/linux-host-0.1.12/piulink-host_0.1.12-1_amd64.deb": "sha256-v26U91GEvq6l3rSgM1AjLcdHNRJOAmqZW6PKteRXY1Q=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/macos-0.1.19/PiuLink-Mac-0.1.19-osx-arm64-unsigned.zip": "sha256-iFfEvsQnr2pg28K6EdXC70SfR0LwtYS4tZg3hgAvo6g=",
   "https://github.com/ATIpiu/PiuLink-Community/releases/download/macos-0.1.19/PiuLink-Mac-0.1.19-osx-x64-unsigned.zip": "sha256-YUtcpO+5A0YHV5vder745UQLNmd/CPgwsmqLIseQZw4=",
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/windows-0.2.257/PiuLink-Windows-0.2.257-win-x64.exe": "sha256-ateb8PBCaJbuftMkpwWXZzJWygkBjPu/FFdPSOoCtwg="
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/windows-0.2.257/PiuLink-Windows-0.2.257-win-x64.exe": "sha256-/Zy54jdNLVvAZquhHs03zgVQWyX6oahBZiyh+5KOOFU="
 }

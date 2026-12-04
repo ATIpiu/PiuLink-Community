@@ -17,7 +17,8 @@ public enum DeviceAccessStatus
     RouteDisabled,
     RateLimited,
     DeviceLimit,
-    Declined
+    Declined,
+    ApprovalTimedOut
 }
 
 public sealed record DeviceAccessResult(DeviceAccessStatus Status, string? LaunchPermit = null, string? Method = null)
@@ -40,6 +41,7 @@ public sealed record DeviceAccessChannel(Guid ConnectionId, Guid RouteId,
 public sealed class DeviceAccessAuthority
 {
     private static readonly TimeSpan ChallengeLifetime = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan OwnerApprovalTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan PermitLifetime = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan PasswordWindow = TimeSpan.FromMinutes(1);
     private const int MaxPending = 32;
@@ -186,7 +188,7 @@ public sealed class DeviceAccessAuthority
             PurgeExpired(now);
             if (!_challenges.ContainsKey(channel.ConnectionId) && _challenges.Count >= MaxPending) return null;
             var nonce = RandomToken();
-            _challenges[channel.ConnectionId] = new(channel, nonce, now);
+            _challenges[channel.ConnectionId] = new(channel, nonce, now, ChallengeLifetime);
             return nonce;
         }
     }
@@ -213,9 +215,9 @@ public sealed class DeviceAccessAuthority
             var check = AuthorizeCore(channel, key, signature, name, null, invitation, directAddress, true, OwnerDecision.Decline, deferEnrollment);
             if (check.Status != DeviceAccessStatus.PasswordRequired) return check;
             var decision = await confirm(DeviceName(name), DeviceProof.Fingerprint(key), token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
             if (decision is not (OwnerDecision.AllowOnce or OwnerDecision.TrustDevice))
                 return new(DeviceAccessStatus.Declined);
-            token.ThrowIfCancellationRequested();
             return AuthorizeCore(channel, key, signature, name, null, invitation, directAddress, false, decision, deferEnrollment);
         }
         finally { EndChallenge(channel.ConnectionId); }
@@ -251,7 +253,12 @@ public sealed class DeviceAccessAuthority
                 return new(DeviceAccessStatus.DeviceLimit);
             if (device?.Trusted != true && decision == OwnerDecision.Decline)
             {
-                if (password is null) return new(DeviceAccessStatus.PasswordRequired);
+                if (password is null)
+                {
+                    if (awaitingOwner)
+                        _challenges[channel.ConnectionId] = challenge with { Issued = _clock.GetTimestamp(), Lifetime = OwnerApprovalTimeout };
+                    return new(DeviceAccessStatus.PasswordRequired);
+                }
                 if (_failedPasswords.Count >= AttemptsPerWindow) return new(DeviceAccessStatus.RateLimited);
                 if (!CheckPassword(password))
                 {
@@ -347,7 +354,7 @@ public sealed class DeviceAccessAuthority
 
     private void PurgeExpired(long now)
     {
-        foreach (var pair in _challenges.Where(item => _clock.GetElapsedTime(item.Value.Issued, now) >= ChallengeLifetime).ToArray())
+        foreach (var pair in _challenges.Where(item => _clock.GetElapsedTime(item.Value.Issued, now) >= item.Value.Lifetime).ToArray())
             _challenges.Remove(pair.Key);
         foreach (var pair in _permits.Where(item => _clock.GetElapsedTime(item.Value.Issued, now) >= PermitLifetime).ToArray())
             _permits.Remove(pair.Key);
@@ -390,7 +397,7 @@ public sealed class DeviceAccessAuthority
 
     private static string RandomToken() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 
-    private sealed record Challenge(DeviceAccessChannel Channel, string Nonce, long Issued);
+    private sealed record Challenge(DeviceAccessChannel Channel, string Nonce, long Issued, TimeSpan Lifetime);
     private sealed record Permit(string KeyFingerprint, string StreamCertificate, Guid RouteId, bool IsPublic, long Issued,
         string? RequestId = null, ConnectedDevice? PendingDevice = null, bool IsNewDevice = false);
 }

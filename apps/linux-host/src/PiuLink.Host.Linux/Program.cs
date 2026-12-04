@@ -42,7 +42,7 @@ if (args.Length == 0 || args[0] is "-h" or "--help")
     Console.WriteLine($"""
         PiuLink Host Linux {version}
         update check | update download [previous-installer]
-        doctor | apps | clients | config | pin | peers | send <device-name-or-fingerprint> <file> [file ...]
+        doctor | apps | clients | config | port [default|<1024-65514>] | pin | peers | send <device-name-or-fingerprint> <file> [file ...]
         ssh-pending | ssh-approve <request-id> <ssh-key-fingerprint>
         invite-service [official|https://service.example/]
         invite | invite-off | capture-output | capture-index | serve
@@ -124,6 +124,7 @@ try
             Print(new
             {
                 host = Environment.MachineName, platform = "linux", engineReady = webReady, display,
+                httpPort = state.HttpPort, customPort = state.CustomPort,
                 encoder = Environment.GetEnvironmentVariable("PIULINK_ENCODER") ?? "auto",
                 captureBackend = LinuxDisplay.IsNiri ? "wlr" : "x11",
                 inputBackend, inputDeviceWritable = uinput,
@@ -134,6 +135,20 @@ try
             });
             return webReady && display is not null && inputBackend != "unavailable" ? 0 : 1;
         }
+        case ["port"]:
+            Print(new { httpPort = state.HttpPort, adminPort = state.AdminPort, customPort = state.CustomPort, defaultPort = HostState.DefaultHttpPort });
+            break;
+        case ["port", "default"]:
+            state.SaveCustomPort(null);
+            Print(new { httpPort = state.HttpPort, adminPort = state.AdminPort, customPort = state.CustomPort, defaultPort = HostState.DefaultHttpPort });
+            break;
+        case ["port", var rawPort]:
+            if (!int.TryParse(rawPort, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var customPort) ||
+                customPort is < HostState.MinCustomPort or > HostState.MaxCustomPort)
+                throw new ArgumentException($"Port must be between {HostState.MinCustomPort} and {HostState.MaxCustomPort}, or 'default'.");
+            state.SaveCustomPort(customPort);
+            Print(new { httpPort = state.HttpPort, adminPort = state.AdminPort, customPort = state.CustomPort, defaultPort = HostState.DefaultHttpPort });
+            break;
         case ["apps" or "clients" or "config"]:
             using (var control = new SunshineControl(state))
             {

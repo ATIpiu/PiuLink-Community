@@ -1,6 +1,6 @@
 #import "PLKeyMappings.h"
 #include "KeyMapping.h"
-#include <Limelight.h>
+#import "PLStreamEngine.h"
 
 static NSString *const PLMappingKey = @"PiuLinkHardwareKeyMappings";
 static PLKeyMapping hardwareMap;
@@ -27,7 +27,7 @@ void PLLoadHardwareKeyMappings(void) {
 
 void PLSendMappedKey(short key, char action, char modifiers) {
     PLMappedKey event = pl_key_mapping_event(&hardwareMap, (uint8_t)key, action == KEY_ACTION_DOWN, modifiers, 0);
-    if (event.send) LiSendKeyboardEvent2(0x8000 | event.key, action, event.modifiers, event.flags);
+    if (event.send) PLSendKeyboardEvent2(0x8000 | event.key, action, event.modifiers, event.flags);
 }
 
 @interface PLKeyPicker : UITableViewController <UISearchResultsUpdating>

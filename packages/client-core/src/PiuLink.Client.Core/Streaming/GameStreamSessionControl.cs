@@ -1,28 +1,36 @@
 using System.Globalization;
 using System.Net;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Xml;
 using System.Xml.Linq;
 using PiuLink.Client.Core.Networking;
+using PiuLink.Rendezvous;
 
 namespace PiuLink.Client.Core.Streaming;
 
-/// <summary>Ends a session using the same Host certificate and client identity as the packaged Qt engine.</summary>
+public sealed class GameStreamRouteIdentityMismatchException(string message) : AuthenticationException(message);
+
+/// <summary>Uses the same paired Host certificate and client identity as the packaged Qt engine.</summary>
 public sealed class GameStreamSessionControl : IDisposable
 {
     private readonly string _hostId;
     private readonly int? _httpsPort;
     private string? _preparedRequest;
 
-    internal GameStreamSessionControl(HostEndpoint endpoint, string hostId, int? httpsPort, HttpClient client)
+    internal GameStreamSessionControl(HostEndpoint endpoint, string hostId, int? httpsPort, HttpClient client,
+        int companionPort = HostCompanionClient.DefaultPort)
     {
         Endpoint = endpoint;
         _hostId = hostId;
         _httpsPort = httpsPort;
         Client = client;
+        CompanionPort = companionPort;
     }
 
     internal HttpClient Client { get; }
     internal HostEndpoint Endpoint { get; }
+    internal int CompanionPort { get; }
     internal void RememberPreparedRequest(string id) => Interlocked.Exchange(ref _preparedRequest, id);
     internal string? TakePreparedRequest() => Interlocked.Exchange(ref _preparedRequest, null);
 
@@ -31,7 +39,80 @@ public sealed class GameStreamSessionControl : IDisposable
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
         var advertised = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, timeout.Token).ConfigureAwait(false);
-        return new(endpoint, advertised.Id, advertised.HttpsPort, QtCompanionIdentity.CreateClient(advertised.Id));
+        return new(endpoint, advertised.Id, advertised.HttpsPort, QtCompanionIdentity.CreateClient(advertised.Id), advertised.CompanionPort);
+    }
+
+    public static Task<Guid?> FindMacPairedHostAsync(HostEndpoint endpoint, CancellationToken token) =>
+        OperatingSystem.IsMacOS() ? Task.Run(() => UnixQtIdentity.FindMacPairedHost(endpoint), token) : Task.FromResult<Guid?>(null);
+
+    /// <summary>Verifies a route against an existing identity without creating, pairing, or changing any device.</summary>
+    public static Task<Guid> VerifyPairedRouteAsync(HostEndpoint endpoint, Guid? expectedHostId, string? expectedHostKey,
+        CancellationToken token) => VerifyPairedRouteAsync(endpoint, expectedHostId, expectedHostKey,
+        hostId => QtCompanionIdentity.ReadIdentity(hostId, true), token);
+
+    internal static async Task<Guid> VerifyPairedRouteAsync(HostEndpoint endpoint, Guid? expectedHostId, string? expectedHostKey,
+        Func<string, (X509Certificate2 Certificate, byte[]? Pin)> readIdentity, CancellationToken token)
+    {
+        if (expectedHostId is null && expectedHostKey is null)
+            throw new ArgumentException("无已保存的主机身份。");
+        if (expectedHostKey != null && !DeviceProof.IsFingerprint(expectedHostKey))
+            throw new AuthenticationException("已保存的主机公钥无效。");
+        var advertised = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token).ConfigureAwait(false);
+        if (!Guid.TryParse(advertised.Id, out var advertisedId) || advertisedId == Guid.Empty ||
+            (expectedHostId.HasValue && expectedHostId.Value != advertisedId))
+            throw new GameStreamRouteIdentityMismatchException("连接地址返回了不同的主机标识。");
+
+        var (certificate, pin) = readIdentity(advertised.Id);
+        using (certificate)
+        {
+            if (pin == null) throw new AuthenticationException("找不到该主机的配对证书。");
+            if (expectedHostKey != null)
+            {
+                using var previous = new X509Certificate2(pin);
+                if (!string.Equals(DeviceAccessProtocol.HostKey(previous), expectedHostKey, StringComparison.OrdinalIgnoreCase))
+                    throw new AuthenticationException("配对证书与已保存的主机公钥不一致。");
+            }
+            using var control = new GameStreamSessionControl(endpoint, advertised.Id, advertised.HttpsPort,
+                new HttpClient(QtCompanionIdentity.CreateHandler(certificate, pin)), advertised.CompanionPort);
+            var info = await control.ReadServerInfoAsync(token).ConfigureAwait(false);
+            if (!Guid.TryParse(info.Element("uniqueid")?.Value, out var authenticatedId) || authenticatedId != advertisedId)
+                throw new GameStreamRouteIdentityMismatchException("主机的已验证标识与当前线路不一致。");
+            if (info.Element("PairStatus")?.Value != "1")
+                throw new AuthenticationException("主机没有确认原有的配对身份。");
+            return advertisedId;
+        }
+    }
+
+    public async Task<IReadOnlyList<string>> ListAppsAsync(CancellationToken token)
+    {
+        int port = _httpsPort ?? HostEndpoint.StandardHttpsPort(Endpoint.Port)
+            ?? throw new IOException("Host 未公布有效的 HTTPS 应用列表端口。");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(8));
+        using var response = await SendRequestAsync(port, "applist", deadline.Token).ConfigureAwait(false);
+        var xml = await ReadSuccessXmlAsync(response, deadline.Token).ConfigureAwait(false);
+        return GameStreamHttpClient.ParseAppList(xml).Select(app => app.Name)
+            .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    public async Task<string?> ReadWakeAddressAsync(CancellationToken token)
+    {
+        var root = await ReadServerInfoAsync(token).ConfigureAwait(false);
+        if (root.Element("PairStatus")?.Value != "1" ||
+            !string.Equals(root.Element("uniqueid")?.Value, _hostId, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Host 没有确认当前配对身份。");
+        return root.Element("mac")?.Value;
+    }
+
+    internal async Task<XElement> ReadServerInfoAsync(CancellationToken token)
+    {
+        int port = _httpsPort ?? HostEndpoint.StandardHttpsPort(Endpoint.Port)
+            ?? throw new IOException("Host 未公布有效的 HTTPS 控制端口。");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        using var response = await SendRequestAsync(port, "serverinfo", deadline.Token).ConfigureAwait(false);
+        var xml = await ReadSuccessXmlAsync(response, deadline.Token).ConfigureAwait(false);
+        return XDocument.Parse(xml).Root ?? throw new IOException("Host 没有返回有效的串流状态。");
     }
 
     public async Task QuitAsync(CancellationToken token)

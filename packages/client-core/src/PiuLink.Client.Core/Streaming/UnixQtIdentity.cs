@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Xml.Linq;
+using PiuLink.Client.Core.Networking;
 
 namespace PiuLink.Client.Core.Streaming;
 
@@ -10,9 +12,21 @@ internal static class UnixQtIdentity
 {
     internal static (X509Certificate2 Certificate, byte[]? Pin) Read(string hostId, bool requirePair)
     {
+        var (stored, pin) = ReadStored(hostId, requirePair);
+        if (stored is not null) return (stored, pin);
+
+        // A new Moonlight installation creates its permanent identity at first launch.
+        // The Host must explicitly approve this first, unpaired invitation request.
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=PiuLink Invitation", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        return (request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(1)), null);
+    }
+
+    internal static (X509Certificate2? Certificate, byte[]? Pin) ReadStored(string hostId, bool requirePair = false)
+    {
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var values = OperatingSystem.IsMacOS() ? ReadMac(home) : ReadLinux(home);
-        var group = values.GetValueOrDefault("hostsbackup/size", "0") != "0" ? "hostsbackup/" : "hosts/";
+        var group = HostGroup(values);
         var pins = values.Where(kv => kv.Key.StartsWith(group, StringComparison.Ordinal) &&
             kv.Key.EndsWith("/uuid", StringComparison.Ordinal) && kv.Value.Equals(hostId, StringComparison.OrdinalIgnoreCase))
             .Select(kv => values.GetValueOrDefault(kv.Key[..^4] + "srvcert")).Where(p => !string.IsNullOrEmpty(p))
@@ -24,12 +38,45 @@ internal static class UnixQtIdentity
             return (X509Certificate2.CreateFromPem(pem, key), pin);
         if (pin != null || values.ContainsKey("certificate") || values.ContainsKey("key") || requirePair)
             throw new IOException("Moonlight 的配对身份不完整。");
-        // A new Moonlight installation creates its permanent identity at first launch.
-        // The Host must explicitly approve this first, unpaired invitation request.
-        using var rsa = RSA.Create(2048);
-        var request = new CertificateRequest("CN=PiuLink Invitation", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        return (request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(1)), null);
+        return (null, null);
     }
+
+    internal static Guid? FindMacPairedHost(HostEndpoint endpoint) =>
+        FindPairedHost(ReadMac(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)), endpoint);
+
+    internal static Guid? FindPairedHost(Dictionary<string, string> values, HostEndpoint endpoint)
+    {
+        var group = HostGroup(values);
+        var matches = new HashSet<Guid>();
+        foreach (var (key, value) in values)
+        {
+            if (!key.StartsWith(group, StringComparison.Ordinal) || !key.EndsWith("/uuid", StringComparison.Ordinal) ||
+                !Guid.TryParse(value, out var id) || id == Guid.Empty) continue;
+            var prefix = key[..^4];
+            if (string.IsNullOrWhiteSpace(values.GetValueOrDefault(prefix + "srvcert"))) continue;
+            foreach (var route in new[] { "manual", "local", "remote", "ipv6" })
+            {
+                if (!values.TryGetValue(prefix + route + "address", out var address)) continue;
+                try
+                {
+                    var saved = HostEndpoint.ParseLegacySavedAddress(address);
+                    if (values.TryGetValue(prefix + route + "port", out var separatePort))
+                    {
+                        if (!ushort.TryParse(separatePort, out var port) || port == 0) continue;
+                        saved = saved with { Port = port };
+                    }
+                    if (saved.Port == endpoint.Port && (string.Equals(saved.Host, endpoint.Host, StringComparison.OrdinalIgnoreCase) ||
+                        IPAddress.TryParse(saved.Host, out var ip) && IPAddress.TryParse(endpoint.Host, out var target) && ip.Equals(target)))
+                        matches.Add(id);
+                }
+                catch (FormatException) { }
+            }
+        }
+        return matches.Count == 1 ? matches.Single() : null;
+    }
+
+    private static string HostGroup(Dictionary<string, string> values) =>
+        values.GetValueOrDefault("hostsbackup/size", "0") != "0" ? "hostsbackup/" : "hosts/";
 
     private static Dictionary<string, string> ReadLinux(string home)
     {
@@ -57,14 +104,23 @@ internal static class UnixQtIdentity
 
     private static Dictionary<string, string> ReadMac(string home)
     {
+        const string domain = "com.moonlight-stream.Moonlight";
         var values = new Dictionary<string, string>();
-        var path = Path.Combine(home, "Library/Preferences/com.moonlight-stream.Moonlight.plist");
-        if (!File.Exists(path)) return values;
-        var start = new ProcessStartInfo("/usr/bin/plutil") { RedirectStandardOutput = true, UseShellExecute = false };
-        foreach (var arg in new[] { "-convert", "xml1", "-o", "-", path }) start.ArgumentList.Add(arg);
+        // Qt writes through CFPreferences. The backing file can lag behind the system preference store.
+        var start = new ProcessStartInfo("/usr/bin/defaults") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        foreach (var arg in new[] { "export", domain, "-" }) start.ArgumentList.Add(arg);
         using var process = Process.Start(start) ?? throw new IOException("无法读取 Moonlight 配置。");
-        var xml = process.StandardOutput.ReadToEnd();
-        process.WaitForExit();
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(5000))
+        {
+            try { process.Kill(); }
+            catch (InvalidOperationException) when (process.HasExited) { }
+            throw new IOException("读取 Moonlight 配置超时。");
+        }
+        var xml = stdout.GetAwaiter().GetResult();
+        _ = stderr.GetAwaiter().GetResult();
+        if (process.ExitCode != 0 && !File.Exists(Path.Combine(home, "Library", "Preferences", domain + ".plist"))) return values;
         if (process.ExitCode != 0) throw new IOException("无法读取 Moonlight 配置。");
         var dict = XDocument.Parse(xml).Root?.Element("dict") ?? throw new IOException("Moonlight 配置格式错误。");
         foreach (var key in dict.Elements("key"))

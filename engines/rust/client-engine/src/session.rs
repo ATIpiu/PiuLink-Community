@@ -17,6 +17,7 @@ use crate::{
     audio::AudioReceiver,
     platform,
     control::{ControlStream, IncomingControl},
+    live_bitrate::{LiveBitrate, VideoRateSample},
     net_utils::{
         STAGE_AUDIO_STREAM_INIT, STAGE_AUDIO_STREAM_START, STAGE_CONTROL_STREAM_INIT,
         STAGE_CONTROL_STREAM_START, STAGE_INPUT_STREAM_INIT, STAGE_INPUT_STREAM_START,
@@ -30,7 +31,8 @@ use crate::{
 pub const LI_ERR_UNSUPPORTED: i32 = -5501;
 
 static NETWORK_HANDLE: AtomicU64 = AtomicU64::new(0);
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static SESSION_LIFECYCLE: Mutex<()> = Mutex::new(());
+static SESSION_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static ACTIVE_SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
 
 pub enum SessionCommand {
@@ -51,10 +53,57 @@ struct SharedTelemetry {
     piulink_acks: [AtomicI32; 4],
     video_frames_seen: AtomicU32,
     video_frames_decoded: AtomicU32,
+    bitrate_sample: Option<Mutex<Option<VideoRateSample>>>,
     sunshine: bool,
     modern_gen5: bool,
     feature_flags: u32,
     pen_buttons: Mutex<u8>,
+    absolute_pointer: Mutex<AbsolutePointer>,
+}
+
+enum AbsolutePointerInput {
+    Position([i16; 2]),
+    Delta([i16; 2]),
+}
+
+struct AbsolutePointer([f64; 2]);
+
+impl Default for AbsolutePointer {
+    fn default() -> Self {
+        Self([0.5; 2])
+    }
+}
+
+impl AbsolutePointer {
+    fn packet(
+        &mut self,
+        input: AbsolutePointerInput,
+        reference: [i16; 2],
+    ) -> Option<[u8; 18]> {
+        if reference.iter().any(|&dimension| dimension < 2) {
+            return None;
+        }
+        let span = reference.map(|dimension| i32::from(dimension) - 1);
+        let position = match input {
+            AbsolutePointerInput::Position(position) => position.map(i32::from),
+            AbsolutePointerInput::Delta(delta) => [0, 1].map(|axis| {
+                let previous = (self.0[axis] * f64::from(span[axis])).round() as i32;
+                (previous + i32::from(delta[axis])).clamp(0, span[axis])
+            }),
+        };
+        self.0 = [0, 1].map(|axis| {
+            f64::from(position[axis].clamp(0, span[axis])) / f64::from(span[axis])
+        });
+        let mut packet = [0; 18];
+        pointer::pl_pointer_absolute(
+            &mut packet,
+            position[0],
+            position[1],
+            i32::from(reference[0]),
+            i32::from(reference[1]),
+        );
+        Some(packet)
+    }
 }
 
 struct ActiveSession {
@@ -75,11 +124,36 @@ pub fn network_handle() -> u64 {
 }
 
 pub fn interrupt_connection() {
-    INTERRUPTED.store(true, Ordering::Release);
+    if let Ok(current) = SESSION_STOP.lock() {
+        if let Some(stopped) = current.as_ref() {
+            stopped.store(true, Ordering::Release);
+        }
+    }
 }
 
 pub fn stop_connection() {
-    INTERRUPTED.store(true, Ordering::Release);
+    interrupt_connection();
+    let Ok(_lifecycle) = SESSION_LIFECYCLE.lock() else {
+        return;
+    };
+    interrupt_connection();
+    stop_active_session();
+    if let Ok(mut current) = SESSION_STOP.lock() {
+        *current = None;
+    }
+}
+
+pub(crate) fn with_idle_lifecycle(register: impl FnOnce() -> bool) -> bool {
+    let Ok(_lifecycle) = SESSION_LIFECYCLE.try_lock() else {
+        return false;
+    };
+    if ACTIVE_SESSION.lock().map_or(true, |active| active.is_some()) {
+        return false;
+    }
+    register()
+}
+
+fn stop_active_session() {
     let session = ACTIVE_SESSION.lock().ok().and_then(|mut g| g.take());
     if let Some(mut s) = session {
         s.stopped.store(true, Ordering::Release);
@@ -183,11 +257,37 @@ fn monotonic_millis() -> i64 {
         .unwrap_or(0)
 }
 
-pub fn start_connection(mut params: StartParams) -> i32 {
-    // Ensure any previous session is fully cleaned up
-    stop_connection();
-    INTERRUPTED.store(false, Ordering::Release);
+pub fn start_connection(params: StartParams) -> i32 {
+    start_connection_with_bitrate(params, None)
+}
+
+pub(crate) fn start_connection_with_bitrate(params: StartParams, tuning: Option<i32>) -> i32 {
+    let Ok(_lifecycle) = SESSION_LIFECYCLE.try_lock() else {
+        return -2;
+    };
     let stopped = Arc::new(AtomicBool::new(false));
+    {
+        let Ok(mut current) = SESSION_STOP.lock() else {
+            return -2;
+        };
+        if let Some(previous) = current.replace(Arc::clone(&stopped)) {
+            previous.store(true, Ordering::Release);
+        }
+    }
+    stop_active_session();
+    let result = start_session(params, tuning, &stopped);
+    if result != 0 {
+        if let Ok(mut current) = SESSION_STOP.lock() {
+            *current = None;
+        }
+    }
+    result
+}
+
+fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<AtomicBool>) -> i32 {
+    if stopped.load(Ordering::Acquire) {
+        return -4;
+    }
     let net_handle = network_handle();
 
     if params.height & 1 != 0 {
@@ -214,13 +314,20 @@ pub fn start_connection(mut params: StartParams) -> i32 {
     };
     platform::cl_stage_complete(STAGE_NAME_RESOLUTION);
 
+    let live_bitrate = tuning.filter(|_| version[3] < 0).and_then(|tuning| {
+        LiveBitrate::new(params.width, params.height, params.fps, params.bitrate_kbps, tuning)
+    });
+    if let Some(rate) = live_bitrate.as_ref() {
+        params.bitrate_kbps = rate.initial();
+        eprintln!("PiuLink live bitrate starting at {} kbps", params.bitrate_kbps);
+    }
+
     // Stage 3: Audio stream init
     platform::cl_stage_starting(STAGE_AUDIO_STREAM_INIT);
     platform::cl_stage_complete(STAGE_AUDIO_STREAM_INIT);
 
     // Stage 4: RTSP handshake
     platform::cl_stage_starting(STAGE_RTSP_HANDSHAKE);
-    let rtsp_stop = Arc::clone(&stopped);
     let rtsp_req = AndroidRtspRequest {
         peer_ip,
         session_url: params.rtsp_session_url.as_deref(),
@@ -242,10 +349,11 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         client_encryption_flags: 0xFFFF_FFFF, // Modern ARM64/x86_64 devices have hardware AES
         network_handle: net_handle,
     };
-    let setup = match negotiate(&rtsp_req, &rtsp_stop) {
+    let setup = match negotiate(&rtsp_req, stopped) {
         Ok(s) => s,
-        Err(_) => {
-            let err = if INTERRUPTED.load(Ordering::Acquire) {
+        Err(error) => {
+            eprintln!("Rust client RTSP negotiation failed: {error}");
+            let err = if stopped.load(Ordering::Acquire) {
                 -4
             } else {
                 -400
@@ -298,12 +406,14 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         version,
         setup.encryption_enabled,
         net_handle,
-        &stopped,
+        stopped,
     ) {
         Ok(c) => c,
-        Err(_) => {
-            platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, -500);
-            return -500;
+        Err(error) => {
+            eprintln!("Rust client control connection failed: {error}");
+            let err = if stopped.load(Ordering::Acquire) { -4 } else { -500 };
+            platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, err);
+            return err;
         }
     };
     platform::cl_stage_complete(STAGE_CONTROL_STREAM_START);
@@ -361,6 +471,14 @@ pub fn start_connection(mut params: StartParams) -> i32 {
     platform::cl_stage_starting(STAGE_INPUT_STREAM_START);
     platform::cl_stage_complete(STAGE_INPUT_STREAM_START);
 
+    if stopped.load(Ordering::Acquire) {
+        platform::dr_stop();
+        platform::ar_stop();
+        platform::dr_cleanup();
+        platform::ar_cleanup();
+        return -4;
+    }
+
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<SessionCommand>(512);
     let telemetry = Arc::new(SharedTelemetry {
         rtt_packed: AtomicU64::new(u64::MAX),
@@ -372,15 +490,17 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         ],
         video_frames_seen: AtomicU32::new(0),
         video_frames_decoded: AtomicU32::new(0),
+        bitrate_sample: live_bitrate.as_ref().map(|_| Mutex::new(None)),
         sunshine: version[3] < 0,
         modern_gen5: version[0] >= 5,
         feature_flags: setup.sunshine_feature_flags,
         pen_buttons: Mutex::new(0),
+        absolute_pointer: Mutex::new(AbsolutePointer::default()),
     });
     let terminated_latch = Arc::new(AtomicBool::new(false));
 
     // Spawn Video Receiver Thread
-    let video_stop = Arc::clone(&stopped);
+    let video_stop = Arc::clone(stopped);
     let video_cmd = cmd_tx.clone();
     let video_tel = Arc::clone(&telemetry);
     let video_term = Arc::clone(&terminated_latch);
@@ -406,7 +526,7 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         .expect("spawn pl-video-rx");
 
     // Spawn Audio Receiver Thread
-    let audio_stop = Arc::clone(&stopped);
+    let audio_stop = Arc::clone(stopped);
     let a_ping_token = setup.audio.ping;
     let pcm_samples_cap = setup.opus.samples_per_frame * setup.opus.channels;
     let audio_thread = thread::Builder::new()
@@ -424,19 +544,19 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         .expect("spawn pl-audio-rx");
 
     // Spawn Control & Input Worker Thread
-    let ctrl_stop = Arc::clone(&stopped);
+    let ctrl_stop = Arc::clone(stopped);
     let ctrl_tel = Arc::clone(&telemetry);
     let ctrl_term = Arc::clone(&terminated_latch);
     let control_thread = thread::Builder::new()
         .name("pl-control".into())
         .spawn(move || {
-            run_control_loop(&mut control, cmd_rx, ctrl_stop, ctrl_tel, ctrl_term);
+            run_control_loop(&mut control, cmd_rx, ctrl_stop, ctrl_tel, ctrl_term, live_bitrate);
         })
         .expect("spawn pl-control");
 
     if let Ok(mut guard) = ACTIVE_SESSION.lock() {
         *guard = Some(ActiveSession {
-            stopped,
+            stopped: Arc::clone(stopped),
             cmd_tx,
             telemetry,
             control_thread: Some(control_thread),
@@ -445,6 +565,10 @@ pub fn start_connection(mut params: StartParams) -> i32 {
         });
     }
 
+    if stopped.load(Ordering::Acquire) {
+        stop_active_session();
+        return -4;
+    }
     platform::cl_connection_started();
     0
 }
@@ -473,8 +597,31 @@ fn run_video_loop(
     let mut first_frame_decoded = false;
     let mut needs_idr = true;
     let mut dgram = [0u8; 4096];
+    let mut window_started = started;
+    let mut window_bytes = 0u64;
+    let mut window_received = 0i32;
+    let mut window_lost = 0i32;
+    let mut previous_frame: Option<u32> = None;
 
-    while !stopped.load(Ordering::Acquire) && !INTERRUPTED.load(Ordering::Acquire) {
+    while !stopped.load(Ordering::Acquire) {
+        if let Some(sample) = &telemetry.bitrate_sample {
+            let elapsed = window_started.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                if window_received > 0 {
+                    if let Ok(mut slot) = sample.lock() {
+                        *slot = Some(VideoRateSample {
+                            kbps: (window_bytes * 8 / elapsed.as_millis() as u64) as i32,
+                            lost: window_lost,
+                            frames: window_received + window_lost,
+                        });
+                    }
+                }
+                window_started = Instant::now();
+                window_bytes = 0;
+                window_received = 0;
+                window_lost = 0;
+            }
+        }
         if last_ping.elapsed() >= Duration::from_millis(500) {
             send_media_ping(&sock, ping_token.as_ref(), &mut ping_seq);
             last_ping = Instant::now();
@@ -494,6 +641,16 @@ fn run_video_loop(
                 }
                 match ev {
                     ReceiveEvent::Frame(unit) => {
+                        if telemetry.bitrate_sample.is_some() {
+                            if let Some(previous) = previous_frame.replace(unit.number) {
+                                let gap = unit.number.wrapping_sub(previous);
+                                if (1..=480).contains(&gap) {
+                                    window_lost += gap as i32 - 1;
+                                }
+                            }
+                            window_bytes += unit.bytes.len() as u64;
+                            window_received += 1;
+                        }
                         if unit.keyframe {
                             needs_idr = false;
                         }
@@ -581,7 +738,7 @@ fn run_audio_loop(
 
     let mut last_ping = Instant::now();
     let mut pkt = [0u8; 2048];
-    while !stopped.load(Ordering::Acquire) && !INTERRUPTED.load(Ordering::Acquire) {
+    while !stopped.load(Ordering::Acquire) {
         if last_ping.elapsed() >= Duration::from_millis(500) {
             send_media_ping(&sock, ping_token.as_ref(), &mut ping_seq);
             last_ping = Instant::now();
@@ -602,9 +759,11 @@ fn run_control_loop(
     stopped: Arc<AtomicBool>,
     telemetry: Arc<SharedTelemetry>,
     terminated: Arc<AtomicBool>,
+    mut live_bitrate: Option<LiveBitrate>,
 ) {
     let mut last_rtt_update = Instant::now();
-    while !stopped.load(Ordering::Acquire) && !INTERRUPTED.load(Ordering::Acquire) {
+    let started = last_rtt_update;
+    while !stopped.load(Ordering::Acquire) {
         let seen = telemetry.video_frames_seen.load(Ordering::Relaxed);
         let decoded = telemetry.video_frames_decoded.load(Ordering::Acquire);
         if decoded > 0 {
@@ -671,6 +830,9 @@ fn run_control_loop(
                     platform::cl_set_hdr_mode(enabled, metadata.as_ref().map(|m| &m[..]));
                 }
                 IncomingControl::PiuLinkAck { op, value } => {
+                    if let Some(rate) = &mut live_bitrate {
+                        rate.acknowledge(op as i32, value);
+                    }
                     if let Some(slot) = telemetry.piulink_acks.get(op as usize) {
                         slot.store(value, Ordering::Release);
                     }
@@ -703,6 +865,19 @@ fn run_control_loop(
             last_rtt_update = Instant::now();
         }
 
+        if decoded > 0 {
+            if let Some(rate) = &mut live_bitrate {
+                let sample = telemetry.bitrate_sample.as_ref()
+                    .and_then(|sample| sample.lock().ok()?.take());
+                let rtt = (telemetry.rtt_packed.load(Ordering::Relaxed) >> 32) as i32;
+                if let Some((op, value)) =
+                    rate.poll(started.elapsed().as_millis() as i64, sample, rtt.max(0))
+                {
+                    let _ = control.send_piulink_control(op, value);
+                }
+            }
+        }
+
         thread::sleep(Duration::from_millis(2));
     }
 }
@@ -720,8 +895,18 @@ where
     f(&s.cmd_tx, &s.telemetry)
 }
 
+pub fn host_feature_flags() -> u32 {
+    with_session(0, |_, telemetry| telemetry.feature_flags)
+}
+
 pub fn estimated_rtt_info() -> i64 {
     with_session(-1i64, |_, tel| tel.rtt_packed.load(Ordering::Relaxed) as i64)
+}
+
+pub fn request_idr() {
+    with_session((), |tx, _| {
+        let _ = tx.try_send(SessionCommand::RequestIdr);
+    });
 }
 
 pub fn send_piulink_control(op: i32, value: i32) -> i32 {
@@ -774,25 +959,27 @@ pub fn send_mouse_move(dx: i16, dy: i16) {
 }
 
 pub fn send_mouse_position(x: i16, y: i16, ref_w: i16, ref_h: i16) {
-    with_session((), |tx, _| {
-        let mut buf = [0u8; 18];
-        pointer::pl_pointer_absolute(
-            &mut buf,
-            i32::from(x),
-            i32::from(y),
-            i32::from(ref_w),
-            i32::from(ref_h),
-        );
+    send_absolute_pointer(AbsolutePointerInput::Position([x, y]), [ref_w, ref_h]);
+}
+
+pub fn send_mouse_move_as_position(dx: i16, dy: i16, ref_w: i16, ref_h: i16) {
+    send_absolute_pointer(AbsolutePointerInput::Delta([dx, dy]), [ref_w, ref_h]);
+}
+
+fn send_absolute_pointer(input: AbsolutePointerInput, reference: [i16; 2]) {
+    with_session((), |tx, telemetry| {
+        let Ok(mut pointer) = telemetry.absolute_pointer.lock() else {
+            return;
+        };
+        let Some(packet) = pointer.packet(input, reference) else {
+            return;
+        };
         let _ = tx.try_send(SessionCommand::Input {
-            bytes: buf.to_vec(),
+            bytes: packet.to_vec(),
             channel: 3,
             reliable: true,
         });
     });
-}
-
-pub fn send_mouse_move_as_position(dx: i16, dy: i16, ref_w: i16, ref_h: i16) {
-    send_mouse_position(dx, dy, ref_w, ref_h);
 }
 
 pub fn send_mouse_button(button_event: i8, mouse_button: i8) {
@@ -1172,4 +1359,37 @@ pub fn send_controller_battery(
             -1
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AbsolutePointer, AbsolutePointerInput::*};
+
+    fn absolute_words(packet: [u8; 18]) -> [i16; 5] {
+        assert_eq!(packet[..8], [0, 0, 0, 14, 5, 0, 0, 0]);
+        [8, 10, 12, 14, 16].map(|index| i16::from_be_bytes([packet[index], packet[index + 1]]))
+    }
+
+    #[test]
+    fn relative_motion_in_absolute_mode_accumulates_from_session_center() {
+        let mut pointer = AbsolutePointer::default();
+        for (delta, expected) in [([8, -4], [58, 21]), ([-3, 2], [55, 23]), ([0, -1], [55, 22])] {
+            let result = pointer.packet(Delta(delta), [100, 50]).unwrap();
+            assert_eq!(absolute_words(result), [expected[0], expected[1], 0, 99, 49]);
+        }
+    }
+
+    #[test]
+    fn absolute_position_anchors_later_deltas_across_reference_sizes_and_edges() {
+        let mut pointer = AbsolutePointer::default();
+        let anchor = pointer.packet(Position([20, 30]), [101, 51]).unwrap();
+        assert_eq!(absolute_words(anchor), [20, 30, 0, 100, 50]);
+        assert!(pointer.packet(Delta([8, 8]), [1, 51]).is_none());
+        let resized = pointer.packet(Delta([-5, 5]), [201, 101]).unwrap();
+        assert_eq!(absolute_words(resized), [35, 65, 0, 200, 100]);
+        let clamped = pointer.packet(Delta([i16::MAX, i16::MIN]), [201, 101]).unwrap();
+        assert_eq!(absolute_words(clamped), [200, 0, 0, 200, 100]);
+        let inward = pointer.packet(Delta([-1, 1]), [201, 101]).unwrap();
+        assert_eq!(absolute_words(inward), [199, 1, 0, 200, 100]);
+    }
 }

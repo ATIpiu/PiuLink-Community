@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::HANDLE,
+    Foundation::{GetLastError, ERROR_ACCESS_DENIED, HANDLE},
     Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER},
     System::{
         Pipes::{GetNamedPipeServerProcessId, PeekNamedPipe, WaitNamedPipeW},
@@ -461,7 +461,6 @@ fn verify_host(pipe: &File, expected: &Path) -> Result<(), String> {
         if ProcessIdToSessionId(GetCurrentProcessId(), &mut our_session) == 0
             || ProcessIdToSessionId(id, &mut theirs) == 0
             || our_session != theirs
-            || !same_user(process.as_raw_handle().cast(), GetCurrentProcess())
         {
             return Err(invalid());
         }
@@ -480,15 +479,18 @@ fn verify_host(pipe: &File, expected: &Path) -> Result<(), String> {
         if !same_path(&actual, expected) {
             return Err(invalid());
         }
+        if !same_user_or_elevated(process.as_raw_handle().cast(), GetCurrentProcess()) {
+            return Err(invalid());
+        }
     }
     Ok(())
 }
 
-unsafe fn same_user(first: HANDLE, second: HANDLE) -> bool {
-    let user = |process| {
+unsafe fn same_user_or_elevated(peer: HANDLE, current: HANDLE) -> bool {
+    let user = |process| -> Result<Vec<usize>, u32> {
         let mut token = null_mut();
         if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
-            return None;
+            return Err(GetLastError());
         }
         let token = OwnedHandle::from_raw_handle(token.cast());
         let mut size = 0u32;
@@ -500,24 +502,35 @@ unsafe fn same_user(first: HANDLE, second: HANDLE) -> bool {
             &mut size,
         );
         if size < std::mem::size_of::<TOKEN_USER>() as u32 || size > 4096 {
-            return None;
+            return Err(GetLastError());
         }
         let mut buffer = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
-        (GetTokenInformation(
+        if GetTokenInformation(
             token.as_raw_handle().cast(),
             TokenUser,
             buffer.as_mut_ptr().cast(),
             size,
             &mut size,
-        ) != 0)
-            .then_some(buffer)
+        ) == 0
+        {
+            return Err(GetLastError());
+        }
+        Ok(buffer)
     };
-    let (Some(first), Some(second)) = (user(first), user(second)) else {
+    let peer_token = match user(peer) {
+        Ok(token) => token,
+        // Medium-IL Client cannot query a same-user elevated (High-IL) Host token;
+        // Host's PipeOptions.CurrentUserOnly ACL, same login session, and exact
+        // executable path verification already bound the peer identity.
+        Err(ERROR_ACCESS_DENIED) => return true,
+        Err(_) => return false,
+    };
+    let Ok(current_token) = user(current) else {
         return false;
     };
     EqualSid(
-        (*first.as_ptr().cast::<TOKEN_USER>()).User.Sid,
-        (*second.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+        (*peer_token.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+        (*current_token.as_ptr().cast::<TOKEN_USER>()).User.Sid,
     ) != 0
 }
 
@@ -709,5 +722,8 @@ mod tests {
         let expected = std::env::current_exe().unwrap();
         assert!(verify_host(&client, &expected).is_ok());
         assert!(verify_host(&client, &expected.with_file_name("UnexpectedHost.exe")).is_err());
+        let verbatim = PathBuf::from(format!(r"\\?\{}", expected.display()));
+        assert!(same_path(&verbatim, &expected));
+        assert!(same_path(&expected, &verbatim));
     }
 }

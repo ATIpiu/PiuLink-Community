@@ -235,16 +235,45 @@ unsafe fn opt_cstr(ptr: *const c_char) -> Option<String> {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn pl_client_engine_direct_lan_route(
+    address: *const c_char,
+    http_port: u16,
+    https_port: u16,
+) -> bool {
+    opt_cstr(address)
+        .is_some_and(|address| crate::rtsp::direct_lan_route(&address, http_port, https_port))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_engine_verified_lan_route(
+    address: *const c_char,
+    http_port: u16,
+    https_port: u16,
+    rtsp_session_url: *const c_char,
+) -> bool {
+    let (Some(address), Some(session_url)) = (opt_cstr(address), opt_cstr(rtsp_session_url)) else {
+        return false;
+    };
+    crate::rtsp::verified_lan_route(&address, http_port, https_port, &session_url)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn pl_client_engine_register_callbacks(callbacks: *const PlClientCallbacks) -> bool {
     if callbacks.is_null() {
         return false;
     }
-    register_platform_bridge(Arc::new(CPlatformBridge(*callbacks)));
-    true
+    register_platform_bridge(Arc::new(CPlatformBridge(*callbacks)))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_engine_start(cfg: *const PlClientStartConfig) -> i32 {
+    pl_client_engine_start_with_bitrate(cfg, -1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_engine_start_with_bitrate(
+    cfg: *const PlClientStartConfig, tuning: i32,
+) -> i32 {
     if cfg.is_null() {
         return -1;
     }
@@ -256,7 +285,7 @@ pub unsafe extern "C" fn pl_client_engine_start(cfg: *const PlClientStartConfig)
         return -1;
     };
     ACTIVE_C_SESSION.store(true, std::sync::atomic::Ordering::Release);
-    let rc = session::start_connection(StartParams {
+    let rc = session::start_connection_with_bitrate(StartParams {
         address,
         app_version,
         rtsp_session_url: opt_cstr(c.rtsp_session_url),
@@ -275,7 +304,7 @@ pub unsafe extern "C" fn pl_client_engine_start(cfg: *const PlClientStartConfig)
         video_capabilities: c.video_capabilities,
         color_space: c.color_space,
         color_range: c.color_range,
-    });
+    }, (0..=2).contains(&tuning).then_some(tuning));
     if rc != 0 {
         ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
     }
@@ -301,6 +330,16 @@ pub extern "C" fn pl_client_engine_stop() {
 #[no_mangle]
 pub extern "C" fn pl_client_engine_interrupt() {
     session::interrupt_connection();
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_request_idr() {
+    session::request_idr();
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_estimated_rtt() -> i64 {
+    session::estimated_rtt_info()
 }
 
 #[no_mangle]
@@ -342,6 +381,84 @@ pub unsafe extern "C" fn pl_client_engine_send_utf8(text: *const u8, len: usize)
 }
 
 #[no_mangle]
+pub extern "C" fn pl_client_engine_host_feature_flags() -> u32 {
+    session::host_feature_flags()
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_touch(
+    event: u8,
+    pointer: u32,
+    x: f32,
+    y: f32,
+    pressure: f32,
+    major: f32,
+    minor: f32,
+    rotation: u16,
+) -> i32 {
+    session::send_touch_event(event, pointer, x, y, pressure, major, minor, rotation)
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_pen(
+    event: u8,
+    tool: u8,
+    buttons: u8,
+    x: f32,
+    y: f32,
+    pressure: f32,
+    major: f32,
+    minor: f32,
+    rotation: u16,
+    tilt: u8,
+) -> i32 {
+    session::send_pen_event(event, tool, buttons, x, y, pressure, major, minor, rotation, tilt)
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_controller_arrival(
+    slot: u8,
+    active_mask: u16,
+    controller_type: u8,
+    buttons: u32,
+    capabilities: u16,
+) -> i32 {
+    session::send_controller_arrival(slot, active_mask, controller_type, buttons, capabilities)
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_controller_battery(
+    slot: u8,
+    battery_state: u8,
+    battery_percentage: u8,
+) -> i32 {
+    session::send_controller_battery(slot, battery_state, battery_percentage)
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_controller_motion(
+    slot: u8,
+    motion_type: u8,
+    x: f32,
+    y: f32,
+    z: f32,
+) -> i32 {
+    session::send_controller_motion(slot, motion_type, x, y, z)
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_send_controller_touch(
+    slot: u8,
+    event: u8,
+    pointer: u32,
+    x: f32,
+    y: f32,
+    pressure: f32,
+) -> i32 {
+    session::send_controller_touch(slot, event, pointer, x, y, pressure)
+}
+
+#[no_mangle]
 pub extern "C" fn pl_client_engine_send_multi_controller(
     slot: i16,
     active_mask: i16,
@@ -354,4 +471,146 @@ pub extern "C" fn pl_client_engine_send_multi_controller(
     ry: i16,
 ) {
     session::send_multi_controller(slot, active_mask, buttons, lt, rt, lx, ly, rx, ry);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        ffi::CString,
+        io::Read,
+        net::TcpListener,
+        sync::{mpsc, Mutex},
+        thread,
+        time::Duration,
+    };
+
+    #[test]
+    fn apple_route_checks_require_the_same_private_host_and_port_family() {
+        let host = c"192.168.1.8".as_ptr();
+        unsafe {
+            assert!(pl_client_engine_direct_lan_route(host, 47989, 47984));
+            assert!(pl_client_engine_direct_lan_route(host, 48989, 48984));
+            assert!(!pl_client_engine_direct_lan_route(host, 48989, 47984));
+            assert!(pl_client_engine_verified_lan_route(
+                host, 48989, 48984, c"rtspenc://192.168.1.8:49010/".as_ptr()
+            ));
+            assert!(!pl_client_engine_verified_lan_route(
+                host, 48989, 48984, c"rtspenc://192.168.1.8:48010/".as_ptr()
+            ));
+            assert!(pl_client_engine_direct_lan_route(host, 45691, 45686));
+            assert!(pl_client_engine_verified_lan_route(
+                host, 45691, 45686, c"rtspenc://192.168.1.8:45712/".as_ptr()
+            ));
+            for url in [
+                c"rtsp://192.168.1.8:45712",
+                c"rtspenc://192.168.1.9:45712",
+                c"rtspenc://192.168.1.8:48010",
+                c"rtspenc://192.168.1.8:45712?other=1",
+                c"rtspenc://192.168.1.8:45712/#fragment",
+                c"rtspenc://guest@192.168.1.8:45712",
+                c"rtspenc://192.168.1.8:+45712",
+                c"rtspenc://192.168.1.8",
+            ] {
+                assert!(!pl_client_engine_verified_lan_route(host, 45691, 45686, url.as_ptr()));
+            }
+            assert!(!pl_client_engine_verified_lan_route(
+                host, 45691, 47984, c"rtspenc://192.168.1.8:45712".as_ptr()
+            ));
+            assert!(!pl_client_engine_verified_lan_route(host, 45691, 45686, std::ptr::null()));
+            for address in [c"127.0.0.1", c"192.168.01.8", c"203.0.113.1", c"host.local", c"fd00::8"] {
+                assert!(!pl_client_engine_direct_lan_route(address.as_ptr(), 47989, 47984));
+            }
+            assert!(pl_client_engine_direct_lan_route(c"10.1.2.3".as_ptr(), 65514, 65509));
+            assert!(!pl_client_engine_direct_lan_route(host, 65515, 65510));
+            assert!(!pl_client_engine_direct_lan_route(std::ptr::null(), 47989, 47984));
+        }
+    }
+
+    static STAGES: Mutex<Vec<(usize, i32)>> = Mutex::new(Vec::new());
+
+    extern "C" fn record_stage(context: *mut c_void, stage: i32) {
+        STAGES.lock().unwrap().push((context as usize, stage));
+    }
+
+    fn callbacks(context: usize) -> PlClientCallbacks {
+        // C callback pointers are nullable, and a null context is permitted.
+        let mut callbacks: PlClientCallbacks = unsafe { std::mem::zeroed() };
+        callbacks.context = context as *mut c_void;
+        callbacks.stage_starting = Some(record_stage);
+        callbacks
+    }
+
+    fn start(url: &str, version: &str) -> i32 {
+        let address = CString::new("127.0.0.1").unwrap();
+        let version = CString::new(version).unwrap();
+        let url = CString::new(url).unwrap();
+        let config = PlClientStartConfig {
+            address: address.as_ptr(),
+            app_version: version.as_ptr(),
+            rtsp_session_url: url.as_ptr(),
+            server_codec_modes: 1,
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_kbps: 4000,
+            packet_size: 1024,
+            streaming_remotely: 0,
+            audio_configuration: 0x0003_02ca,
+            supported_video_formats: 1,
+            client_refresh_rate_x100: 6000,
+            ri_aes_key: [0; 16],
+            ri_key_id: 0,
+            video_capabilities: 0,
+            color_space: 1,
+            color_range: 0,
+        };
+        unsafe { pl_client_engine_start(&config) }
+    }
+
+    #[test]
+    fn interrupt_cancels_a_stalled_handshake_and_next_start_uses_new_callbacks() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("rtsp://{}", server.local_addr().unwrap());
+        let (requests, request_received) = mpsc::channel();
+        let (shutdown, release_server) = mpsc::channel();
+        let server_thread = thread::spawn(move || {
+            let (mut connection, _) = server.accept().unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut first = [0];
+            connection.read_exact(&mut first).unwrap();
+            assert_eq!(first, [b'O']);
+            requests.send(()).unwrap();
+            release_server.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+
+        assert!(unsafe { pl_client_engine_register_callbacks(&callbacks(1)) });
+        let (finished, completion) = mpsc::channel();
+        let streaming = thread::spawn(move || {
+            finished.send(start(&url, "7.1.431.-1")).unwrap();
+        });
+        request_received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!unsafe { pl_client_engine_register_callbacks(&callbacks(2)) });
+
+        pl_client_engine_interrupt();
+        assert_eq!(completion.recv_timeout(Duration::from_secs(2)).unwrap(), -4);
+        streaming.join().unwrap();
+        shutdown.send(()).unwrap();
+        server_thread.join().unwrap();
+        assert!(STAGES
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|&(context, _)| context == 1));
+
+        assert!(unsafe { pl_client_engine_register_callbacks(&callbacks(2)) });
+        assert_eq!(start("rtsp://127.0.0.1", "malformed"), -1);
+        assert_eq!(
+            STAGES.lock().unwrap().last().copied(),
+            Some((2, crate::net_utils::STAGE_PLATFORM_INIT))
+        );
+        pl_client_engine_stop();
+    }
 }

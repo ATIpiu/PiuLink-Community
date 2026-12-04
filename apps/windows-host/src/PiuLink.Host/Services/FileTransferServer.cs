@@ -306,9 +306,9 @@ internal sealed class FileTransferServer : IDisposable
 // advertises directories because it carries the Rust archive implementation.
 internal static class DirectoryFileTransfer
 {
-    internal static ReadOnlySpan<byte> Magic => "PIUDIR01"u8;
-    internal const long MaximumBytes = 16L * 1024 * 1024 * 1024;
-    internal static readonly TimeSpan SaveTimeout = TimeSpan.FromMinutes(15);
+    internal static ReadOnlySpan<byte> Magic => FileTransferSender.DirectoryMagic;
+    internal const long MaximumBytes = FileTransferSender.MaximumDirectoryBytes;
+    internal static TimeSpan SaveTimeout => FileTransferSender.DirectorySaveTimeout;
     private const int MaximumSavedName = 1024;
     private const string Library = "piulink_file_transfer.dll";
     private const string PackEntry = "pl_file_transfer_directory_pack";

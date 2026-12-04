@@ -38,6 +38,11 @@ struct Attempt {
 pub struct Enrollment(Mutex<Option<Attempt>>);
 
 impl Enrollment {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn cancel_pending(&self) {
+        self.0.lock().unwrap().take();
+    }
+
     pub fn cancel(&self, addr: IpAddr, client_id: Option<&str>) {
         let mut slot = self.0.lock().unwrap();
         if slot.as_ref().is_some_and(|a| {

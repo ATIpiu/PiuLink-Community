@@ -8,29 +8,82 @@ public enum InviteConnectionStage { ExistingTunnel, PublishedAddresses, HostIden
 public sealed record HostEndpoint(string Host, int Port)
 {
     public const int DefaultSunshineHttpPort = 48989;
+    public const int LegacySunshineHttpPort = 47989;
+
+    internal static IEnumerable<HostEndpoint> StandardEndpoints(string host, int? customPort = null)
+    {
+        if (customPort is >= 1024 and <= 65514 && customPort.Value != DefaultSunshineHttpPort)
+        {
+            yield return new(host, customPort.Value);
+        }
+        yield return new(host, DefaultSunshineHttpPort);
+        if (LegacySunshineHttpPort != DefaultSunshineHttpPort && customPort != LegacySunshineHttpPort)
+        {
+            yield return new(host, LegacySunshineHttpPort);
+        }
+    }
+
+    internal static HostEndpoint ParseLegacySavedAddress(string address) =>
+        Parse(address, LegacySunshineHttpPort);
+
+    private static bool HasExplicitPort(string value)
+    {
+        value = value.Trim();
+        return value.StartsWith('[')
+            ? !value.EndsWith(']')
+            : value.Count(character => character == ':') == 1;
+    }
+
+    internal static int? StandardHttpsPort(int httpPort) =>
+        httpPort is > 5 and <= ushort.MaxValue ? httpPort - 5 : null;
+
     public static Task DisconnectInviteAsync(string? link) =>
-        link != null && PiuLink.Rendezvous.HostInvite.Parse(link) is { } invite
+        link != null && PiuLink.Rendezvous.HostInvite.Parse(link) is { IsDirectOnly: false } invite
             ? DirectInviteClient.DisconnectAsync(invite) : Task.CompletedTask;
 
-    public static async Task<HostEndpoint> ResolveAsync(string input, string? cached = null, CancellationToken token = default, bool useP2p = false,
-        IProgress<InviteConnectionStage>? progress = null, int defaultPort = DefaultSunshineHttpPort)
+    public static Task<HostEndpoint> ResolveAsync(string input, string? cached = null, CancellationToken token = default, bool useP2p = false,
+        IProgress<InviteConnectionStage>? progress = null, int? customPort = null) =>
+        ResolveAsync(input, cached, token, useP2p, progress, null, customPort);
+
+    public static async Task<HostEndpoint> ResolveAsync(string input, string? cached, CancellationToken token, bool useP2p,
+        IProgress<InviteConnectionStage>? progress, Action<Func<Task>>? tunnelCreated, int? customPort = null)
     {
+        var effectiveDefaultPort = customPort is >= 1024 and <= 65514
+            ? customPort.Value
+            : DefaultSunshineHttpPort;
         var invite = PiuLink.Rendezvous.HostInvite.Parse(input);
-        if (invite == null) return Parse(input, defaultPort);
+        if (invite == null)
+        {
+            var endpoint = Parse(input, effectiveDefaultPort);
+            if (HasExplicitPort(input)) return endpoint;
+            var available = await new LanHostDiscoveryService().ProbeEndpointsAsync(
+                StandardEndpoints(endpoint.Host, customPort), token).ConfigureAwait(false);
+            if (available.Any(host => host.Address == endpoint.MoonlightTarget)) return endpoint;
+            var standard = endpoint with { Port = DefaultSunshineHttpPort };
+            if (available.Any(host => host.Address == standard.MoonlightTarget)) return standard;
+            var legacy = endpoint with { Port = LegacySunshineHttpPort };
+            return available.Any(host => host.Address == legacy.MoonlightTarget) ? legacy : endpoint;
+        }
+        if (invite.IsDirectOnly)
+        {
+            progress?.Report(InviteConnectionStage.PublishedAddresses);
+            return Parse(await invite.ResolveAsync(null, token).ConfigureAwait(false), effectiveDefaultPort);
+        }
+
         progress?.Report(InviteConnectionStage.ExistingTunnel);
         var active = await DirectInviteClient.ActiveAddressAsync(invite, token).ConfigureAwait(false);
-        if (active != null) return Parse(active, defaultPort);
+        if (active != null) return Parse(active, effectiveDefaultPort);
         Func<CancellationToken,Task<string>>? punch = OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() ?
-            ct => DirectInviteClient.ConnectAsync(invite, ct, progress) : null;
-        if (useP2p && punch != null) return Parse(await punch(token).ConfigureAwait(false), defaultPort);
+            ct => DirectInviteClient.ConnectAsync(invite, ct, progress, tunnelCreated) : null;
+        if (useP2p && punch != null) return Parse(await punch(token).ConfigureAwait(false), effectiveDefaultPort);
         progress?.Report(InviteConnectionStage.PublishedAddresses);
-        return Parse(await invite.ResolveAsync(cached, token, punch).ConfigureAwait(false), defaultPort);
+        return Parse(await invite.ResolveAsync(cached, token, punch).ConfigureAwait(false), effectiveDefaultPort);
     }
 
     public string MoonlightTarget =>
         IPAddress.TryParse(Host, out var address) && address.AddressFamily == AddressFamily.InterNetworkV6
-            ? Port == DefaultSunshineHttpPort ? $"[{Host}]" : $"[{Host}]:{Port}"
-            : Port == DefaultSunshineHttpPort ? Host : $"{Host}:{Port}";
+            ? $"[{Host}]:{Port}"
+            : $"{Host}:{Port}";
 
     public bool IsTailscaleAddress
     {
