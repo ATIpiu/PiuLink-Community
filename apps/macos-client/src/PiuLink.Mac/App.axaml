@@ -4,25 +4,25 @@
   <Application.Styles>
     <FluentTheme>
       <FluentTheme.Palettes>
-        <ColorPaletteResources x:Key="Dark" Accent="#EBE8E2" BaseHigh="#F4F1EC"
-                               BaseMedium="#B8B7B3" ChromeLow="#18191A" ChromeHigh="#303133"
-                               ChromeMedium="#222325" RegionColor="#101112" />
+        <ColorPaletteResources x:Key="Dark" Accent="#F2F2F5" BaseHigh="#F4F4F6"
+                               BaseMedium="#9E9FA7" ChromeLow="#1C1E22" ChromeHigh="#34373E"
+                               ChromeMedium="#2A2C32" RegionColor="#101113" />
       </FluentTheme.Palettes>
     </FluentTheme>
     <Style Selector="Window">
-      <Setter Property="Background" Value="#101112" />
-      <Setter Property="Foreground" Value="#F4F1EC" />
+      <Setter Property="Background" Value="#101113" />
+      <Setter Property="Foreground" Value="#F4F4F6" />
     </Style>
     <Style Selector="Border.card">
-      <Setter Property="Background" Value="#18191A" />
-      <Setter Property="BorderBrush" Value="#353638" />
+      <Setter Property="Background" Value="#1C1E22" />
+      <Setter Property="BorderBrush" Value="#34363C" />
       <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="CornerRadius" Value="16" />
+      <Setter Property="CornerRadius" Value="18" />
       <Setter Property="Padding" Value="20" />
     </Style>
     <Style Selector="Border.sidebar">
-      <Setter Property="Background" Value="#151617" />
-      <Setter Property="BorderBrush" Value="#353638" />
+      <Setter Property="Background" Value="#151619" />
+      <Setter Property="BorderBrush" Value="#34363C" />
       <Setter Property="BorderThickness" Value="0,0,1,0" />
       <Setter Property="Padding" Value="12,22" />
     </Style>
@@ -45,8 +45,8 @@
       <Setter Property="Padding" Value="24,20" />
     </Style>
     <Style Selector="Border.status">
-      <Setter Property="Background" Value="#151617" />
-      <Setter Property="BorderBrush" Value="#353638" />
+      <Setter Property="Background" Value="#151619" />
+      <Setter Property="BorderBrush" Value="#34363C" />
       <Setter Property="BorderThickness" Value="0,1,0,0" />
       <Setter Property="Padding" Value="26,12" />
     </Style>
@@ -66,34 +66,34 @@
       </Setter>
     </Style>
     <Style Selector="RadioButton.route:pointerover">
-      <Setter Property="Background" Value="#222325" />
+      <Setter Property="Background" Value="#2A2C32" />
     </Style>
     <Style Selector="RadioButton.route:checked">
-      <Setter Property="Background" Value="#293936" />
+      <Setter Property="Background" Value="#2F3239" />
     </Style>
     <Style Selector="RadioButton.route:focus-visible /template/ Border#RouteSurface">
-      <Setter Property="BorderBrush" Value="#EBE8E2" />
+      <Setter Property="BorderBrush" Value="#F2F2F5" />
     </Style>
     <Style Selector="Button, ComboBox, TextBox">
       <Setter Property="CornerRadius" Value="10" />
       <Setter Property="MinHeight" Value="40" />
     </Style>
     <Style Selector="Button.connect">
-      <Setter Property="Background" Value="#EBE8E2" />
-      <Setter Property="Foreground" Value="#18191A" />
+      <Setter Property="Background" Value="#F2F2F5" />
+      <Setter Property="Foreground" Value="#1C1E22" />
       <Setter Property="Padding" Value="24,9" />
     </Style>
     <Style Selector="Button.connect:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.connect:pressed /template/ ContentPresenter#PART_ContentPresenter">
-      <Setter Property="Background" Value="#CECBC5" />
-      <Setter Property="Foreground" Value="#18191A" />
+      <Setter Property="Background" Value="#DCDDE2" />
+      <Setter Property="Foreground" Value="#1C1E22" />
     </Style>
     <Style Selector="TextBlock.hint">
-      <Setter Property="Foreground" Value="#B8B7B3" />
+      <Setter Property="Foreground" Value="#9E9FA7" />
       <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
     <Style Selector="Border.mac-sidebar">
-      <Setter Property="Background" Value="#131B1E" />
-      <Setter Property="BorderBrush" Value="#27363A" />
+      <Setter Property="Background" Value="#151619" />
+      <Setter Property="BorderBrush" Value="#34363C" />
       <Setter Property="Padding" Value="14,24" />
     </Style>
     <Style Selector="RadioButton.mac-route">
@@ -101,29 +101,34 @@
       <Setter Property="FontWeight" Value="Medium" />
     </Style>
     <Style Selector="RadioButton.mac-route:pointerover">
-      <Setter Property="Background" Value="#223034" />
+      <Setter Property="Background" Value="#2A2C32" />
     </Style>
     <Style Selector="RadioButton.mac-route:checked">
-      <Setter Property="Background" Value="#21423B" />
-      <Setter Property="Foreground" Value="#B7F1DF" />
+      <Setter Property="Background" Value="#2F3239" />
+      <Setter Property="Foreground" Value="#F4F4F6" />
     </Style>
     <Style Selector="RadioButton.host-section">
       <Setter Property="MinWidth" Value="68" />
       <Setter Property="HorizontalContentAlignment" Value="Center" />
-      <Setter Property="BorderBrush" Value="#34554E" />
+      <Setter Property="BorderBrush" Value="#34363C" />
     </Style>
     <Style Selector="Border.host-session">
-      <Setter Property="Background" Value="#162628" />
-      <Setter Property="BorderBrush" Value="#487268" />
+      <Setter Property="Background" Value="#23252A" />
+      <Setter Property="BorderBrush" Value="#464952" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="CornerRadius" Value="14" />
       <Setter Property="Padding" Value="16,12" />
     </Style>
     <Style Selector="Border.client-target">
-      <Setter Property="Background" Value="#162628" />
-      <Setter Property="BorderBrush" Value="#34554E" />
+      <Setter Property="Background">
+        <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
+          <GradientStop Color="#25272D" Offset="0" />
+          <GradientStop Color="#1A1C20" Offset="1" />
+        </LinearGradientBrush>
+      </Setter>
+      <Setter Property="BorderBrush" Value="#3E4047" />
       <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="CornerRadius" Value="20" />
+      <Setter Property="CornerRadius" Value="22" />
       <Setter Property="Padding" Value="26" />
     </Style>
     <Style Selector="TextBlock.client-target-name">
@@ -132,29 +137,29 @@
       <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
     <Style Selector="SelectableTextBlock.client-target-address">
-      <Setter Property="Foreground" Value="#B5D0C9" />
+      <Setter Property="Foreground" Value="#B4B6BE" />
       <Setter Property="FontSize" Value="15" />
       <Setter Property="TextWrapping" Value="Wrap" />
       <Setter Property="Margin" Value="0,0,0,6" />
     </Style>
     <Style Selector="Button.connect.client-primary">
-      <Setter Property="Background" Value="#A8EAD4" />
-      <Setter Property="Foreground" Value="#11201C" />
+      <Setter Property="Background" Value="#F2F2F5" />
+      <Setter Property="Foreground" Value="#141517" />
       <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
     <Style Selector="Button.connect.client-primary:pointerover /template/ ContentPresenter#PART_ContentPresenter, Button.connect.client-primary:pressed /template/ ContentPresenter#PART_ContentPresenter">
-      <Setter Property="Background" Value="#8ED7BF" />
-      <Setter Property="Foreground" Value="#11201C" />
+      <Setter Property="Background" Value="#DCDDE2" />
+      <Setter Property="Foreground" Value="#141517" />
     </Style>
     <Style Selector="Border.client-status">
-      <Setter Property="Background" Value="#111D1D" />
-      <Setter Property="BorderBrush" Value="#294741" />
+      <Setter Property="Background" Value="#1A1C20" />
+      <Setter Property="BorderBrush" Value="#34363C" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="CornerRadius" Value="10" />
       <Setter Property="Padding" Value="12,9" />
     </Style>
     <Style Selector="TextBlock.client-status-text">
-      <Setter Property="Foreground" Value="#BED4CF" />
+      <Setter Property="Foreground" Value="#B4B6BE" />
       <Setter Property="TextWrapping" Value="Wrap" />
     </Style>
   </Application.Styles>

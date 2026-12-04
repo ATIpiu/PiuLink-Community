@@ -836,7 +836,8 @@ public sealed partial class MainWindow
         };
         foreach (var (title, children) in tabs)
         {
-            var section = new StackPanel { Spacing = 14, IsVisible = false };
+            var section = new MacBentoPanel([inviteQrCard, topologyView, virtualDisplays.View,
+                publishedAppsCard, inviteCard, diagnosticsCard]) { IsVisible = false };
             foreach (var child in children) section.Children.Add(child);
             var tab = new RadioButton
             {
@@ -845,7 +846,12 @@ public sealed partial class MainWindow
                 GroupName = "MacHostSections",
                 Margin = new Thickness(0, 0, 6, 4),
             };
-            tab.IsCheckedChanged += (_, _) => section.IsVisible = tab.IsChecked == true;
+            tab.IsCheckedChanged += (_, _) =>
+            {
+                section.IsVisible = tab.IsChecked == true;
+                if (section.IsVisible && section.IsLoaded)
+                    _ = MacPageMotion.EnterAsync(section, lifetime.Token);
+            };
             if (ReferenceEquals(children, network)) deviceSection = tab;
             content.Children.Add(section);
             toolbar.Children.Add(tab);

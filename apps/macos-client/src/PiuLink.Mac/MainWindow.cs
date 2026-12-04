@@ -347,6 +347,7 @@ public sealed partial class MainWindow : Window
                 bool macHome = mac && ReferenceEquals(page, pages[0].Page);
                 footer.IsVisible = !macHome && !(mac && label == HostRoute);
                 if (macHome && loaded && !busy) status.Text = MacClientIdleStatus();
+                if (mac) _ = MacPageMotion.EnterAsync(page, lifetime.Token);
             };
             nav.Children.Add(item);
         }
