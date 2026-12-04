@@ -366,6 +366,17 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 0.2.252 与 Android 0.3.367：雾面玻璃景深升级、安卓首页重构与社区入口",
+    tag: "windows-0.2.252",
+    date: "2026-12-04",
+    changes: [
+      "三端设置与弹窗全面提升背景高斯模糊与磨砂玻璃层次：Android 与 Windows 控制端弹窗开启时对底层页面退景模糊，Android 12+ 原生弹窗启用系统级背景模糊，Windows 被控端为子弹窗自动施加主窗口高斯模糊。",
+      "重塑 Android 首页排版：统一顶部与内容区对齐轴线，主机卡采用左对齐层次与去端口地址胶囊，新增「应用列表」快捷按钮与磨砂内嵌「其他设备」卡片。",
+      "三端左上角 [∞] PiuLink 图标均升级为可点击「关于 PiuLink · 开源与交流」入口，首页底栏与设置页内置 GitHub 开源仓库、QQ BUG 反馈群及 @ATIPIU 社媒入口。",
+      "修复 Windows 控制端安装到只读 Program Files 后的 WebView2 缓存目录权限崩溃（0x80070005），以及 MSI 升级目录权限自定义操作顺序问题（1603/1722）。",
+    ],
+  },
+  {
     title: "Windows 整合端深空灰 Bento 界面、双区连接主页与 120Hz 弹簧动效重构",
     tag: "windows-0.2.245",
     date: "2026-12-04",
