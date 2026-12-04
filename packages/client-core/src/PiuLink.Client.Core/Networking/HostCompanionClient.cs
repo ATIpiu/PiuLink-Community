@@ -15,11 +15,13 @@ public sealed record HostDisplay(int CaptureIndex, string DeviceId, string Name,
 }
 public sealed record HostDisplayMode(int Width, int Height, int Fps) { public string Resolution => $"{Width}x{Height}"; }
 public sealed record HostResolution(int Width, int Height) { public string Id => $"{Width}x{Height}"; }
+public sealed record HostManagedDisplay(string DeviceId);
 public sealed record HostDisplayInventory(bool ExclusiveDisplay, HostDisplay[] Displays, HostResolution[] VirtualResolutions,
     int[] VirtualRefreshRates, bool SupportsWindowGathering = false, bool SupportsDisplayScaling = false,
     bool SupportsVirtualDesktopResize = false, bool SupportsSessionDisplays = false, bool SupportsSessionOutputKeys = false)
 {
     public bool SupportsLiveSessionDisplays => SupportsSessionDisplays || SupportsVirtualDesktopResize;
+    public HostManagedDisplay? ManagedVirtualDisplay { get; init; }
 }
 public sealed record VirtualDesktopSettings(string Key, HostDisplayMode Current, HostDisplayMode[] Modes);
 
@@ -35,6 +37,7 @@ public sealed partial class HostCompanionClient : IDisposable
         _http = http ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false }) { Timeout = TimeSpan.FromSeconds(25) };
     }
     internal const int DefaultPort = 48011;
+    private const string WindowsSuperScreenId = "2be77985-808d-4ab4-8d1a-4428aa45642c";
 
     public static Uri Endpoint(HostEndpoint host, string path) => new UriBuilder("http", host.Host, DefaultPort, path).Uri;
 
@@ -379,12 +382,43 @@ public sealed partial class HostCompanionClient : IDisposable
         return actual;
     }
 
+    public async Task<bool?> ReadWindowsSuperScreenAsync(Streaming.GameStreamSessionControl control,
+        LiveSessionModes current, CancellationToken token)
+    {
+        if (current.CreateStatus != "managed") return null;
+        var inventory = await GetInventoryAsync(control, token).ConfigureAwait(false);
+        if (!inventory.SupportsSessionDisplays ||
+            !string.Equals(inventory.ManagedVirtualDisplay?.DeviceId, WindowsSuperScreenId, StringComparison.OrdinalIgnoreCase))
+            return null;
+        var capture = current.Outputs.SingleOrDefault(output => output.Capture);
+        if (capture is not { Active: true } || (inventory.ExclusiveDisplay && !capture.Virtual) ||
+            current.Outputs.Any(output => output.Active && !output.Virtual) == inventory.ExclusiveDisplay) return null;
+        return inventory.ExclusiveDisplay;
+    }
+
+    public async Task<LiveSessionModes> ChangeWindowsSuperScreenAsync(Streaming.GameStreamSessionControl control,
+        string sessionId, LiveSessionModes current, bool enable, CancellationToken token)
+    {
+        ValidateSessionId(sessionId);
+        if (await ReadWindowsSuperScreenAsync(control, current, token).ConfigureAwait(false) is not bool before || before == enable)
+            throw new IOException("当前超级屏状态已过期。请读取当前画面后重试。");
+        var actual = await ChangeSessionOutputAsync(control, sessionId, enable
+            ? new { sessionId, action = "enter-super-screen", key = WindowsSuperScreenId }
+            : (object)new { sessionId, action = "exit-super-screen" }, token, TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+        if (await ReadWindowsSuperScreenAsync(control, actual, token).ConfigureAwait(false) != enable ||
+            actual.Outputs.SingleOrDefault(output => output.Capture) is not { Active: true } capture ||
+            capture.Virtual != enable || actual.EncodedSize is null ||
+            actual.Outputs.Any(output => output.Active && !output.Virtual) == enable)
+            throw new IOException("Host 尚未确认切换后的屏幕和编码画面。");
+        return actual;
+    }
+
     private static async Task<LiveSessionModes> ChangeSessionOutputAsync(Streaming.GameStreamSessionControl control,
-        string sessionId, object payload, CancellationToken token)
+        string sessionId, object payload, CancellationToken token, TimeSpan? timeout = null)
     {
         ValidateSessionId(sessionId);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(15));
         using var response = await SendSessionDisplayAsync(control, payload, deadline.Token).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.Conflict)
         {

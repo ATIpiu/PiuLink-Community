@@ -1,5 +1,7 @@
 namespace PiuLink.Client.Core.Models;
 
+public sealed record HostPhysicalModePreference(string OutputKey, int Width, int Height, int RefreshRate);
+
 public sealed record HostProfile(
     Guid Id,
     string Name,
@@ -12,7 +14,8 @@ public sealed record HostProfile(
     string? MacAddress = null,
     string? InviteLink = null,
     string? AccessHostKey = null,
-    bool AppAuthorizationRequired = false);
+    bool AppAuthorizationRequired = false,
+    HostPhysicalModePreference? PhysicalMode = null);
 
 public sealed record HostProbeResult(
     bool IsReachable,

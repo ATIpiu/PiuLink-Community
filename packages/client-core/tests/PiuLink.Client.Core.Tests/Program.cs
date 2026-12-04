@@ -70,6 +70,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Physical mode uses advertised same-refresh choices and confirms both desktop and encoder", CompanionTests.VerifyLivePhysicalDisplay),
     ("Virtual desktop resize requires combined capability and confirms desktop and encoder", CompanionTests.VerifyLiveVirtualDisplayMode),
     ("Virtual screens use session-scoped create, advertised capture, and owned removal", CompanionTests.VerifyLiveVirtualDisplays),
+    ("Windows Super Screen enters and exits on the same paired session", CompanionTests.VerifyWindowsSuperScreen),
     ("File registration uses the Windows TLS v2 companion contract", CompanionTests.VerifyFileTransferRegistration),
     ("Invite uploads require the exact active sidecar and its isolated listener", PairedFileSenderTests.VerifyInviteFileRoute),
     ("Wake address is read through the paired HTTPS identity", CompanionTests.VerifyPairedWakeAddress),

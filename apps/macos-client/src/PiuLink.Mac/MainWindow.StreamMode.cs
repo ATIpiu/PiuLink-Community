@@ -37,6 +37,8 @@ public sealed partial class MainWindow
         private Window? window;
         private bool hardwareReady;
         private bool canSave;
+        private bool restoringPhysicalMode;
+        private bool restoredPhysicalModeOnConnect;
         private bool disposed;
 
         public LiveModeSession(MainWindow owner, Guid hostId, HostCompanionClient companion, GameStreamSessionControl control,
@@ -88,20 +90,34 @@ public sealed partial class MainWindow
 
         private async Task ObserveSessionOutputsAsync(CancellationToken token)
         {
+            bool hasSavedMode = owner.saved.Any(host => host.Id == hostId && host.PhysicalMode is not null);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(25));
             try
             {
-                while (!hardwareReady)
+                while (!hardwareReady || hasSavedMode)
                 {
                     await Task.Delay(1200, deadline.Token);
-                    if (hardwareReady) return;
+                    if (hardwareReady && !hasSavedMode) return;
                     HostCompanionClient.LiveSessionModes? snapshot;
                     try { snapshot = await companion.ReadLiveSessionModesAsync(control, lease, deadline.Token); }
                     catch (Exception error) when (!deadline.IsCancellationRequested && MacStreamClipboard.IsUnavailable(error))
                     { continue; }
                     if (deadline.IsCancellationRequested || owner.activeLiveMode != this) return;
                     if (snapshot is null) continue;
+                    if (hasSavedMode && !hardwareReady) continue;
+                    if (hasSavedMode && window is null && SavedPhysicalMode(snapshot) is not null && !restoredPhysicalModeOnConnect)
+                    {
+                        restoredPhysicalModeOnConnect = true;
+                        restoringPhysicalMode = true;
+                        owner.liveStreamModeButton.IsEnabled = false;
+                        try { await RestorePhysicalModeAsync(snapshot, deadline.Token); }
+                        finally
+                        {
+                            restoringPhysicalMode = false;
+                            owner.liveStreamModeButton.IsEnabled = true;
+                        }
+                    }
                     if (snapshot.Stream is not null || HasSessionOutputs(snapshot)) owner.liveStreamModeButton.IsVisible = true;
                     return;
                 }
@@ -109,9 +125,30 @@ public sealed partial class MainWindow
             catch (Exception error) when (error is ObjectDisposedException || MacStreamClipboard.IsUnavailable(error)) { }
         }
 
+        private HostDisplayMode? SavedPhysicalMode(HostCompanionClient.LiveSessionModes current)
+        {
+            var savedMode = owner.saved.FirstOrDefault(host => host.Id == hostId)?.PhysicalMode;
+            if (savedMode is null || current.Physical is not { } physical ||
+                !string.Equals(savedMode.OutputKey, physical.Key, StringComparison.OrdinalIgnoreCase)) return null;
+            var mode = new HostDisplayMode(savedMode.Width, savedMode.Height, savedMode.RefreshRate);
+            return mode != physical.Current && mode.Fps == physical.Current.Fps && physical.Modes.Contains(mode) ? mode : null;
+        }
+
+        private async Task<HostCompanionClient.LiveSessionModes> RestorePhysicalModeAsync(
+            HostCompanionClient.LiveSessionModes current, CancellationToken token)
+        {
+            if (SavedPhysicalMode(current) is not { } mode) return current;
+            try { return await companion.ChangeLivePhysicalDisplayAsync(control, lease, current, mode, token); }
+            catch (Exception error) when (!token.IsCancellationRequested && MacStreamClipboard.IsUnavailable(error))
+            {
+                await LocalLog.WriteAsync("Could not restore the saved physical display mode: " + error.Message);
+                return current;
+            }
+        }
+
         public async Task OpenAsync()
         {
-            if (window is not null || session.IsCancellationRequested) return;
+            if (window is not null || restoringPhysicalMode || session.IsCancellationRequested) return;
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
             var size = new ComboBox { MinWidth = 148, DisplayMemberBinding = new Binding(nameof(HostResolution.Id)) };
             var fps = new ComboBox { MinWidth = 100 };
@@ -135,8 +172,9 @@ public sealed partial class MainWindow
             var create = new Button { Content = "创建虚拟屏幕" };
             var capture = new Button { Content = "切换串流到此屏幕" };
             var remove = new Button { Content = "移除虚拟屏幕" };
+            var superScreen = new Button();
             var outputControls = new StackPanel { Spacing = 8,
-                Children = { outputDetail, outputs, Flow(create, capture, remove) } };
+                Children = { outputDetail, outputs, Flow(superScreen, create, capture, remove) } };
             var refresh = new Button { Content = "读取当前画面" };
             var close = new Button { Content = "关闭" };
             var dialog = new Window {
@@ -149,6 +187,7 @@ public sealed partial class MainWindow
             };
             window = dialog;
             HostCompanionClient.LiveSessionModes? current = null;
+            bool? windowsSuperScreen = null;
             bool pending = false;
 
             HostDisplayMode? SelectedMode() => size.SelectedItem is HostResolution resolution && fps.SelectedItem is int rate
@@ -176,8 +215,11 @@ public sealed partial class MainWindow
                 create.IsVisible = current?.CanCreateVirtualDisplay == true;
                 capture.IsVisible = selectedOutput is { Active: true, Capture: false, CaptureAllowed: true };
                 remove.IsVisible = selectedOutput is { Virtual: true, Capture: false, RemoveAllowed: true };
+                superScreen.IsVisible = windowsSuperScreen.HasValue;
+                superScreen.Content = windowsSuperScreen == true ? "返回实体屏幕" : "切换到超级屏幕";
+                superScreen.IsEnabled = !pending;
                 outputs.IsEnabled = create.IsEnabled = capture.IsEnabled = remove.IsEnabled = !pending;
-                outputControls.IsVisible = current is { } snapshot && (HasSessionOutputs(snapshot) || snapshot.CreateStatus is
+                outputControls.IsVisible = windowsSuperScreen.HasValue || current is { } snapshot && (HasSessionOutputs(snapshot) || snapshot.CreateStatus is
                         "driver_required" or "enable_driver" or "driver_unavailable" or "physical_capture_required" or "limit_reached");
             }
 
@@ -243,25 +285,34 @@ public sealed partial class MainWindow
             }
 
             async Task RefreshAsync(Func<CancellationToken, Task<HostCompanionClient.LiveSessionModes?>>? change = null,
-                string working = "正在读取串流画面…", string confirmed = "已应用 · ")
+                string working = "正在读取串流画面…", string confirmed = "已应用 · ", TimeSpan? timeout = null)
             {
                 if (pending || lifetime.IsCancellationRequested) return;
                 pending = true;
                 UpdateControls();
                 detail.Text = working;
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-                deadline.CancelAfter(TimeSpan.FromSeconds(15));
+                deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(15));
                 try
                 {
                     var snapshot = change is null
                         ? await companion.ReadLiveSessionModesAsync(control, lease, deadline.Token)
                         : await change(deadline.Token);
+                    if (change is null && hardwareReady && snapshot is not null && !restoredPhysicalModeOnConnect &&
+                        SavedPhysicalMode(snapshot) is not null)
+                    {
+                        restoredPhysicalModeOnConnect = true;
+                        snapshot = await RestorePhysicalModeAsync(snapshot, deadline.Token);
+                    }
+                    windowsSuperScreen = snapshot is null ? null :
+                        await companion.ReadWindowsSuperScreenAsync(control, snapshot, deadline.Token);
                     if (!lifetime.IsCancellationRequested)
                         ShowModes(snapshot, change is null ? "当前画面 · " : confirmed);
                 }
                 catch (Exception error) when (MacStreamClipboard.IsUnavailable(error))
                 {
                     current = null;
+                    windowsSuperScreen = null;
                     if (!lifetime.IsCancellationRequested)
                         detail.Text = error is OperationCanceledException ? "等待主机响应超时。请读取当前画面。"
                             : "未确认串流屏幕状态。请读取当前画面后重试。\n" + error.Message;
@@ -327,8 +378,29 @@ public sealed partial class MainWindow
                     await RefreshAsync(async token => await companion.ChangeLiveVirtualDisplayModeAsync(control, lease, previous,
                         selected, token), "主机正在调整虚拟屏幕与串流画面…");
                 else if (previous.Physical is not null)
-                    await RefreshAsync(async token => await companion.ChangeLivePhysicalDisplayAsync(control, lease, previous,
-                        selected, token), "主机正在调整物理屏幕与串流画面…");
+                    await RefreshAsync(async token =>
+                    {
+                        var actual = await companion.ChangeLivePhysicalDisplayAsync(control, lease, previous, selected, token);
+                        if (canSave && actual.Physical is { } physical)
+                        {
+                            var mode = physical.Current;
+                            var preference = new HostPhysicalModePreference(physical.Key, mode.Width, mode.Height, mode.Fps);
+                            var next = owner.saved.Select(host => host.Id == hostId ? host with { PhysicalMode = preference } : host).ToList();
+                            try { await owner.repository.SaveAsync(next, token); owner.saved = next; }
+                            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                            { await LocalLog.WriteAsync("Could not save the confirmed physical display mode: " + error.Message); }
+                        }
+                        return actual;
+                    }, "主机正在调整物理屏幕与串流画面…");
+            };
+            superScreen.Click += async (_, _) =>
+            {
+                if (current is not { } previous || windowsSuperScreen is not bool enabled) return;
+                await RefreshAsync(async token =>
+                    {
+                        var actual = await companion.ChangeWindowsSuperScreenAsync(control, lease, previous, !enabled, token);
+                        return enabled ? await RestorePhysicalModeAsync(actual, token) : actual;
+                    }, "主机正在切换串流屏幕…", "已切换串流屏幕 · ", TimeSpan.FromSeconds(55));
             };
             create.Click += async (_, _) =>
             {

@@ -11,6 +11,78 @@ using PiuLink.Client.Core.Streaming;
 
 internal static class CompanionTests
 {
+    public static async Task VerifyWindowsSuperScreen()
+    {
+        const string managed = "2be77985-808d-4ab4-8d1a-4428aa45642c";
+        string session = Guid.NewGuid().ToString("D");
+        string physical = new('a', 64), virtualKey = new('b', 64);
+        string Inventory(bool exclusive) => JsonSerializer.Serialize(new
+        {
+            exclusiveDisplay = exclusive, supportsSessionDisplays = true,
+            managedVirtualDisplay = new { deviceId = managed, enabled = exclusive },
+            displays = new[] { new { captureIndex = 0, deviceId = managed, name = "Super Screen", isVirtual = true } },
+            virtualResolutions = Array.Empty<object>(), virtualRefreshRates = Array.Empty<int>()
+        });
+        string Snapshot(bool exclusive, bool physicalStillActive = false) => JsonSerializer.Serialize(new
+        {
+            createStatus = "managed",
+            outputs = new[]
+            {
+                new { key = physical, active = !exclusive || physicalStillActive, capture = !exclusive, @virtual = false },
+                new { key = virtualKey, active = exclusive, capture = exclusive, @virtual = true }
+            },
+            encodedVideo = new { width = 1920, height = 1200, fps = 60 }
+        });
+        var replies = new Queue<(string? Action, string Body)>();
+        using var companion = new HostCompanionClient();
+        using var control = new GameStreamSessionControl(HostEndpoint.Parse("paired.example"), "pinned-host", 47984,
+            new HttpClient(new Handler(async request =>
+            {
+                var reply = replies.Dequeue();
+                Check(request.RequestUri is { Scheme: "https", Host: "paired.example", Port: 48011 },
+                    "Super Screen uses the existing paired companion route");
+                if (reply.Action is null)
+                    Check(request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath == "/v1/displays",
+                        "Super Screen inventory is read without a mutation");
+                else
+                {
+                    Check(request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath == "/v1/displays/session",
+                        "Super Screen uses the live session endpoint");
+                    using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                    var command = json.RootElement;
+                    Check(command.GetProperty("sessionId").GetString() == session &&
+                        command.GetProperty("action").GetString() == reply.Action,
+                        "Super Screen stays bound to the same active session");
+                    Check(reply.Action == "enter-super-screen" ? command.GetProperty("key").GetString() == managed :
+                        !command.TryGetProperty("key", out _), "only entering names the managed display alias");
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(reply.Body) };
+            })));
+
+        replies.Enqueue(("list", Snapshot(false)));
+        var current = await companion.ReadLiveSessionModesAsync(control, session, default) ?? throw new Exception("Missing session.");
+        replies.Enqueue((null, Inventory(false)));
+        replies.Enqueue(("enter-super-screen", Snapshot(true, physicalStillActive: true)));
+        replies.Enqueue((null, Inventory(true)));
+        try
+        {
+            await companion.ChangeWindowsSuperScreenAsync(control, session, current, true, default);
+            throw new Exception("A still-active physical screen did not invalidate exclusive mode.");
+        }
+        catch (IOException) { }
+
+        replies.Enqueue((null, Inventory(false)));
+        replies.Enqueue(("enter-super-screen", Snapshot(true)));
+        replies.Enqueue((null, Inventory(true)));
+        var switched = await companion.ChangeWindowsSuperScreenAsync(control, session, current, true, default);
+        Check(switched.CaptureKey == virtualKey, "Super Screen confirms capture on the virtual display");
+        replies.Enqueue((null, Inventory(true)));
+        replies.Enqueue(("exit-super-screen", Snapshot(false)));
+        replies.Enqueue((null, Inventory(false)));
+        var restored = await companion.ChangeWindowsSuperScreenAsync(control, session, switched, false, default);
+        Check(restored.CaptureKey == physical && replies.Count == 0, "return confirms the physical display and its live stream");
+    }
+
     public static async Task VerifyPairedWakeAddress()
     {
         var endpoint = HostEndpoint.Parse("127.0.0.1:49189");
