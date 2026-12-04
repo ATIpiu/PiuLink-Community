@@ -863,7 +863,7 @@ public partial class MainWindow
             return;
         }
 
-        ShowFromTray();
+        ShowHostWindowFromTray();
         OverviewNavButton.IsChecked = true;
         Invite_Click(InviteButton, new RoutedEventArgs());
     }

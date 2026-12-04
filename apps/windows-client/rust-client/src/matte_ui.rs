@@ -799,14 +799,20 @@ fn App() -> Element {
         (tx, Arc::new(Mutex::new(Some(rx))))
     });
 
+    let exe_path_hook = exe_path.clone();
+    let tx_hook = tx_init.clone();
+    let startup_once = use_hook(|| Arc::new(AtomicBool::new(false)));
     let mut state = use_signal(move || MatteUiState::new(exe_path, tx_init, open_host_on_start));
 
     // Startup: LoadDevices + background FileReceiver + silent Host startup + local host polling + UiEvent loop
     use_effect(move || {
+        if startup_once.swap(true, Ordering::SeqCst) {
+            return;
+        }
         spawn_load_devices(state);
 
-        let exe = state.read().exe_path.clone();
-        let tx_poll = state.read().tx.clone();
+        let exe = exe_path_hook.clone();
+        let tx_poll = tx_hook.clone();
         if settings::local_host_installed(&exe) {
             if let Some(host_exe) = host_executable(&exe).filter(|p| p.is_file()) {
                 let _ = std::process::Command::new(&host_exe)
@@ -2011,7 +2017,7 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
         ModalKind::EditDevice => "编辑名称与地址".to_string(),
         ModalKind::Pairing => format!("PIN 配对 · {dev_name}"),
         ModalKind::AuthPrompt => "连接授权".to_string(),
-        ModalKind::Apps => format!("{dev_name} · 应用列表"),
+        ModalKind::Apps => format!("{dev_name} · 应用工作台"),
         ModalKind::Displays => format!("{dev_name} · 显示器"),
         ModalKind::Ssh => format!("{dev_name} · SSH 终端"),
         ModalKind::Transfer => format!("文件传输 · {dev_name}"),
@@ -2800,6 +2806,46 @@ fn render_auth_prompt_modal(mut state: Signal<MatteUiState>) -> Element {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppCategory {
+    Desktop,
+    Game,
+    Tool,
+    Other,
+}
+
+fn classify_app(name: &str) -> AppCategory {
+    let lower = name.to_lowercase();
+    if lower.contains("desktop") || lower.contains("桌面") || lower == "windows" {
+        AppCategory::Desktop
+    } else if lower.contains("steam")
+        || lower.contains("epic")
+        || lower.contains("xbox")
+        || lower.contains("playnite")
+        || lower.contains("game")
+        || lower.contains("游戏")
+    {
+        AppCategory::Game
+    } else if lower.contains("terminal")
+        || lower.contains("powershell")
+        || lower.contains("cmd")
+        || lower.contains("code")
+        || lower.contains("studio")
+    {
+        AppCategory::Tool
+    } else {
+        AppCategory::Other
+    }
+}
+
+fn app_monogram(name: &str) -> String {
+    name.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "A".to_string())
+}
+
 fn render_apps_modal(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
     let dev = s.selected_device().cloned();
@@ -2819,7 +2865,7 @@ fn render_apps_modal(mut state: Signal<MatteUiState>) -> Element {
         .unwrap_or_default();
     let filter = s.app_filter;
     let search = s.app_search.trim().to_lowercase();
-    let apps: Vec<Application> = s
+    let mut apps: Vec<Application> = s
         .apps
         .iter()
         .filter(|app| {
@@ -2833,6 +2879,12 @@ fn render_apps_modal(mut state: Signal<MatteUiState>) -> Element {
         })
         .cloned()
         .collect();
+    apps.sort_by_key(|app| {
+        let is_fav = app.id.is_some_and(|id| fav_set.contains(&id));
+        let is_desktop = classify_app(&app.name) == AppCategory::Desktop;
+        let is_recent = recent_names.contains(&app.name.to_lowercase());
+        (!is_fav, !is_desktop, !is_recent, app.name.to_lowercase())
+    });
     let busy = s.busy;
     drop(s);
 
@@ -2841,81 +2893,116 @@ fn render_apps_modal(mut state: Signal<MatteUiState>) -> Element {
 
     rsx! {
         div { class: "p-modal-body",
-            div { class: "p-tabs",
-                button {
-                    r#type: "button",
-                    class: if filter == AppFilter::All { "p-tab is-active" } else { "p-tab" },
-                    onclick: move |_| { state.write().app_filter = AppFilter::All; },
-                    "全部"
+            div { class: "p-app-toolbar",
+                input {
+                    class: "p-field",
+                    placeholder: "搜索远端应用或工作区…",
+                    value: "{state.read().app_search}",
+                    oninput: move |e| { state.write().app_search = e.value(); },
                 }
-                button {
-                    r#type: "button",
-                    class: if filter == AppFilter::Recent { "p-tab is-active" } else { "p-tab" },
-                    onclick: move |_| { state.write().app_filter = AppFilter::Recent; },
-                    "最近"
-                }
-                button {
-                    r#type: "button",
-                    class: if filter == AppFilter::Favorites { "p-tab is-active" } else { "p-tab" },
-                    onclick: move |_| { state.write().app_filter = AppFilter::Favorites; },
-                    "收藏"
-                }
-            }
-            input {
-                class: "p-field",
-                placeholder: "搜索远端应用…",
-                value: "{state.read().app_search}",
-                oninput: move |e| { state.write().app_search = e.value(); },
-            }
-            div { style: "margin-top: 10px;",
-                if apps.is_empty() {
-                    div { class: "p-empty-state",
-                        Icon { kind: IconKind::LayoutGrid, size: 28 }
-                        p { "没有匹配的远端应用" }
+                div { class: "p-tabs",
+                    button {
+                        r#type: "button",
+                        class: if filter == AppFilter::All { "p-tab is-active" } else { "p-tab" },
+                        onclick: move |_| { state.write().app_filter = AppFilter::All; },
+                        "全部"
                     }
-                } else {
+                    button {
+                        r#type: "button",
+                        class: if filter == AppFilter::Recent { "p-tab is-active" } else { "p-tab" },
+                        onclick: move |_| { state.write().app_filter = AppFilter::Recent; },
+                        "最近"
+                    }
+                    button {
+                        r#type: "button",
+                        class: if filter == AppFilter::Favorites { "p-tab is-active" } else { "p-tab" },
+                        onclick: move |_| { state.write().app_filter = AppFilter::Favorites; },
+                        "收藏"
+                    }
+                }
+            }
+            if apps.is_empty() {
+                div { class: "p-empty-state",
+                    Icon { kind: IconKind::LayoutGrid, size: 28 }
+                    p { "没有匹配的远端应用" }
+                }
+            } else {
+                div { class: "p-app-grid",
                     for app in apps {
                         {
                             let app_name = app.name.clone();
                             let app_id = app.id;
                             let t_launch = target.clone();
                             let is_fav = app.id.is_some_and(|id| fav_set.contains(&id));
+                            let is_recent = recent_names.contains(&app.name.to_lowercase());
                             let hid = host_id.clone();
+                            let cat = classify_app(&app.name);
+                            let badge_cls = match cat {
+                                AppCategory::Desktop => "p-app-badge is-desktop",
+                                AppCategory::Game => "p-app-badge is-game",
+                                AppCategory::Tool => "p-app-badge is-tool",
+                                AppCategory::Other => "p-app-badge",
+                            };
+                            let subtitle = if is_fav {
+                                "已收藏 · 点击直连"
+                            } else if is_recent {
+                                "最近使用"
+                            } else {
+                                match cat {
+                                    AppCategory::Desktop => "完整桌面环境",
+                                    AppCategory::Game => "游戏平台",
+                                    AppCategory::Tool => "效率与工具",
+                                    AppCategory::Other => "远端应用",
+                                }
+                            };
+                            let mono = app_monogram(&app.name);
                             rsx! {
-                                div { class: "p-app-row",
+                                div { class: "p-app-tile",
                                     button {
                                         r#type: "button",
-                                        class: "p-list-item",
+                                        class: "p-app-launch",
                                         disabled: busy,
                                         onclick: move |_| {
                                             start_stream(state, t_launch.clone(), app_name.clone(), app_id, None);
                                         },
-                                        Icon { kind: IconKind::Gamepad2, size: 17 }
-                                        span {
-                                            strong { "{app.name}" }
+                                        div { class: "{badge_cls}",
+                                            match cat {
+                                                AppCategory::Desktop => rsx! { Icon { kind: IconKind::Monitor, size: 18 } },
+                                                AppCategory::Game => rsx! { Icon { kind: IconKind::Gamepad2, size: 18 } },
+                                                AppCategory::Tool => rsx! { Icon { kind: IconKind::Terminal, size: 18 } },
+                                                AppCategory::Other => rsx! { span { "{mono}" } },
+                                            }
                                         }
-                                        Icon { kind: IconKind::ArrowRight, size: 16 }
+                                        div { class: "p-app-info",
+                                            strong { "{app.name}" }
+                                            small { "{subtitle}" }
+                                        }
+                                        span { class: "p-app-arrow",
+                                            Icon { kind: IconKind::ArrowUpRight, size: 15 }
+                                        }
                                     }
                                     if let (Some(pid), Some(aid)) = (profile_uuid, app_id) {
                                         if !hid.is_empty() {
-                                            button {
-                                                r#type: "button",
-                                                class: if is_fav { "p-icon-button p-star-btn is-fav" } else { "p-icon-button p-star-btn" },
-                                                "aria-label": if is_fav { "取消收藏" } else { "收藏应用" },
-                                                disabled: busy,
-                                                onclick: move |_| {
-                                                    spawn_action(
-                                                        state,
-                                                        Action::SetAppFavorite {
-                                                            profile: pid,
-                                                            host_id: hid.clone(),
-                                                            app_id: aid,
-                                                            favorite: !is_fav,
-                                                        },
-                                                        "正在保存应用收藏…",
-                                                    );
-                                                },
-                                                Icon { kind: IconKind::Star, size: 16, filled: is_fav }
+                                            div { class: "p-app-actions",
+                                                button {
+                                                    r#type: "button",
+                                                    class: if is_fav { "p-icon-button p-star-btn is-fav" } else { "p-icon-button p-star-btn" },
+                                                    "aria-label": if is_fav { "取消收藏" } else { "收藏应用" },
+                                                    disabled: busy,
+                                                    onclick: move |_| {
+                                                        spawn_action(
+                                                            state,
+                                                            Action::SetAppFavorite {
+                                                                profile: pid,
+                                                                host_id: hid.clone(),
+                                                                app_id: aid,
+                                                                favorite: !is_fav,
+                                                            },
+                                                            "正在保存应用收藏…",
+                                                        );
+                                                    },
+                                                    Icon { kind: IconKind::Star, size: 15, filled: is_fav }
+                                                }
                                             }
                                         }
                                     }
@@ -4241,6 +4328,7 @@ fn render_host_modal(mut state: Signal<MatteUiState>) -> Element {
                         if let Some(host_exe) = host_executable(&exe_open_host).filter(|p| p.is_file()) {
                             let _ = std::process::Command::new(&host_exe)
                                 .current_dir(host_exe.parent().unwrap())
+                                .arg("--settings")
                                 .spawn();
                             announce(state, "正在打开 PiuLink Host");
                         } else {

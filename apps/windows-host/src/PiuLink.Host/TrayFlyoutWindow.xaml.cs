@@ -142,21 +142,21 @@ public partial class TrayFlyoutWindow : Window
     private void RepairDesktop_Click(object sender, RoutedEventArgs e)
     {
         Hide();
-        _host.ShowFromTray();
+        _host.ShowHostWindowFromTray();
         _host.DisplaysNavButton.IsChecked = true;
     }
 
     private void OpenLogs_Click(object sender, RoutedEventArgs e)
     {
         Hide();
-        _host.ShowFromTray();
+        _host.ShowHostWindowFromTray();
         _host.DiagnosticsNavButton.IsChecked = true;
     }
 
     private void OpenPreferences_Click(object sender, RoutedEventArgs e)
     {
         Hide();
-        _host.ShowFromTray();
+        _host.ShowHostWindowFromTray();
         _host.DiagnosticsNavButton.IsChecked = true;
     }
 
