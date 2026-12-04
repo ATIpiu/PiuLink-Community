@@ -116,6 +116,33 @@ final class ClientChecks: XCTestCase {
         control.tap()
     }
 
+    func testBitratePresetSelectionPersists() {
+        func openPresets() -> (XCUIElement, XCUIElement) {
+            app.buttons["piulink.home.settings"].tap()
+            let ten = app.buttons["piulink.settings.bitrate.10"]
+            let thirtyFive = app.buttons["piulink.settings.bitrate.35"]
+            let settings = app.scrollViews.containing(.segmentedControl, identifier: nil).firstMatch
+            XCTAssertTrue(settings.waitForExistence(timeout: 10))
+            for _ in 0..<5 where !ten.isHittable { settings.swipeUp(velocity: .slow) }
+            XCTAssertTrue(ten.isHittable)
+            XCTAssertTrue(thirtyFive.isHittable)
+            return (ten, thirtyFive)
+        }
+
+        var (ten, thirtyFive) = openPresets()
+        ten.tap()
+        XCTAssertTrue(ten.isSelected)
+        thirtyFive.tap()
+        XCTAssertTrue(thirtyFive.isSelected)
+        XCTAssertFalse(ten.isSelected)
+        app.terminate()
+        app.launch()
+        (ten, thirtyFive) = openPresets()
+        XCTAssertTrue(thirtyFive.isSelected)
+        ten.tap()
+        XCTAssertTrue(ten.isSelected)
+    }
+
     func testSettingsControls() {
         app.buttons["Settings"].tap()
         let controls = app.segmentedControls
