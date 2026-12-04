@@ -247,7 +247,7 @@ public sealed partial class MainWindow
             password.Text = "";
             await UpdateAsync(token => saveAccessAsync(useAccess, replacement, token), "正在保存授权设置…");
         };
-        var view = Card("设备授权", status, enabled,
+        var view = HostCard("设备授权", status, enabled,
             Label("连接密码（8 至 128 字符）", password), fingerprintField, trustedField, feedback, Flow(save, refresh));
         Sync();
         return (view, Sync, () => verified is { Enabled: true, HasPassword: true }, Refresh, PollApproval);

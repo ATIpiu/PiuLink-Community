@@ -40,7 +40,7 @@ public sealed partial class MainWindow
         {
             this.host = host;
             this.lifetime = lifetime;
-            View = Card("虚拟屏幕（预览）",
+            View = HostCard("虚拟屏幕（预览）",
                 HostHint("虚拟屏幕由主机手动创建，停止主机时释放。"), status,
                 Label("新屏幕分辨率", presets), Flow(create), Label("已创建的虚拟屏幕", displays), Flow(remove, refresh));
             Avalonia.Automation.AutomationProperties.SetLiveSetting(status, Avalonia.Automation.AutomationLiveSetting.Polite);

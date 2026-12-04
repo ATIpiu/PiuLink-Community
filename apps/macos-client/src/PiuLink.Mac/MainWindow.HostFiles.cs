@@ -201,7 +201,7 @@ public sealed partial class MainWindow
             status.Text = "";
             UpdateControls();
         };
-        var view = Card("文件传输", hint, Label("收件设备", recipients), status, progressBar, Flow(send, sendFolder, refresh, stop, discard));
+        var view = HostCard("文件传输", hint, Label("收件设备", recipients), status, progressBar, Flow(send, sendFolder, refresh, stop, discard));
         UpdateControls();
         return (view, Sync, RefreshAsync);
     }

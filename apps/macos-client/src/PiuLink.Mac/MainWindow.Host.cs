@@ -1,8 +1,11 @@
 using System.Diagnostics;
 using System.Text;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Templates;
 using Avalonia.Input;
+using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
@@ -33,12 +36,12 @@ public sealed partial class MainWindow
             }
             finally { inviteChanges.Release(); }
         }
-        var page = Page(HostRoute, "在另一台设备上连接并控制这台 Mac。");
+        var (page, navigation, viewport, pageTitle, pageSubtitle, scroll, refreshStatus) = CreateHostWorkspace();
         var (publishedAppsCard, syncPublishedApps, refreshPublishedApps) = CreatePublishedAppsCard(host);
         var (accessCard, syncDeviceAccess, hasAccessPassword, refreshDeviceAccess, pollAccessApproval) = CreateHostAccessCard(host, SaveAccessAsync);
         bool changing = false;
         bool updatingDevices = false;
-        var (inviteCard, inviteQrCard, syncInvites, refreshInvites, stopInviteAsync) = CreateHostInviteCard(
+        var (inviteCard, inviteQrCard, syncInvites, refreshInvites, stopInviteAsync, setInviteAccessRoute) = CreateHostInviteCard(
             host, syncDeviceAccess, hasAccessPassword, () => !closed && !changing && !updatingDevices, inviteChanges);
         var (filesCard, syncFiles, refreshFiles) = CreateHostFilesCard(host);
         var (diagnosticsCard, syncDiagnostics) = CreateHostDiagnosticsCard(host);
@@ -49,9 +52,13 @@ public sealed partial class MainWindow
         stopExternalInviteAsync = stopInviteAsync;
         var state = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         Avalonia.Automation.AutomationProperties.SetLiveSetting(state, Avalonia.Automation.AutomationLiveSetting.Polite);
+        var onlineDot = new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(4), VerticalAlignment = VerticalAlignment.Center };
+        var onlineLabel = new TextBlock { FontSize = 12, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+        var deviceCount = new Button { Content = "已授权 0 台设备", FontSize = 12, Padding = new Thickness(10, 4) };
         var address = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
         var otherAddresses = new SelectableTextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         var otherConnections = new Expander { Header = "其他连接地址", Content = otherAddresses, IsVisible = false };
+        var copyAddress = new Button { Content = "复制连接地址" };
         var launch = new Button { Content = "启动主机", MinHeight = 40, Classes = { "connect" } };
         var stop = new Button { Content = "停止主机", MinHeight = 40 };
         var startAtLogin = new CheckBox { Content = "登录后自动启动主机", IsVisible = loginStartup is not null };
@@ -68,12 +75,11 @@ public sealed partial class MainWindow
         var pin = new TextBox { MaxLength = 4, PasswordChar = '•', Watermark = "四位配对码", MinWidth = 150 };
         var pairDevice = new Button { Content = "确认配对", MinHeight = 40 };
         var pairingHint = HostHint(string.Empty);
-        var pinCard = Card("配对设备", pairingHint, Label("客户端配对码", pin), Flow(pairDevice));
-        var pairedDevices = new ComboBox { PlaceholderText = "选择设备" };
+        var pinCard = HostCard("配对设备", pairingHint, Label("客户端配对码", pin), Flow(pairDevice));
+        var pairedDevices = new ItemsControl();
+        AutomationProperties.SetName(pairedDevices, "已配对与授信设备");
         var devicesHint = HostHint("启动主机后可管理已配对设备。");
         var refreshDevices = new Button { Content = "刷新设备", MinHeight = 40 };
-        var toggleDevice = new Button { Content = "停用设备", MinHeight = 40 };
-        var revokeDevice = new Button { Content = "撤销配对", MinHeight = 40 };
         var revokeAllDevices = new Button { Content = "撤销全部配对", MinHeight = 40 };
         var sessionState = new TextBlock { FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
         var sessionPeer = new SelectableTextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
@@ -129,6 +135,7 @@ public sealed partial class MainWindow
         string? switchDisplayMessage = null;
         CaptureDisplayChoice[] availableDisplays = [];
         Task? captureRefresh = null;
+        RadioButton? overviewSection = null;
         RadioButton? deviceSection = null;
         var hostFeedback = HostHint(string.Empty);
         var hostFeedbackCard = new Border { Classes = { "host-session" }, Child = hostFeedback, IsVisible = false };
@@ -147,8 +154,7 @@ public sealed partial class MainWindow
             DisconnectSessionAsync,
             () =>
             {
-                if (deviceSection is not { } deviceRoute) return;
-                deviceRoute.IsChecked = true;
+                if (overviewSection is { } inviteRoute) inviteRoute.IsChecked = true;
                 Dispatcher.UIThread.Post(() => inviteCard.BringIntoView());
             }, SetHostFeedback);
 
@@ -177,6 +183,8 @@ public sealed partial class MainWindow
             launch.IsEnabled = !changing && !running && !refreshingDisplays && !preparingLoginStart && host.IsAvailable && microphone.CanStart &&
                 selectedDisplay is { Available: true };
             stop.IsEnabled = !changing && running;
+            launch.IsVisible = !running;
+            stop.IsVisible = running;
             if (loginStartup is { } login)
             {
                 startAtLogin.IsChecked = login.Enabled;
@@ -209,7 +217,6 @@ public sealed partial class MainWindow
             pairedDevices.IsEnabled = manageDevices && pairedDevices.Items.Count != 0;
             refreshDevices.IsEnabled = manageDevices;
             revokeAllDevices.IsEnabled = manageDevices && pairedDevices.Items.Count != 0;
-            RefreshDeviceSelection();
             if (!running && !changing)
             {
                 pairedDevices.ItemsSource = null;
@@ -261,6 +268,9 @@ public sealed partial class MainWindow
             hostMenu?.Update(new HostMenuState(running, changing, haveSessionState, activeSession,
                 launch.IsEnabled, stop.IsEnabled, disconnectSession.IsEnabled, optedInToAccess));
             var activeDisplayId = activeSession is { Phase: "streaming" } ? activeSession.DisplayId : null;
+            onlineDot.Background = running ? HostOnline : HostMuted;
+            onlineLabel.Text = activeDisplayId.HasValue ? "正在远程串流" : running ? "可连接" : "主机已停止";
+            deviceCount.Content = $"已授权 {pairedDevices.Items.OfType<MacHostDevice>().Count(item => item.Enabled)} 台设备";
             sessionDisplayControls.IsVisible = running && activeDisplayId.HasValue;
             bool canVisitDisplays = sessionDisplayControls.IsVisible && !changing && !readingSession &&
                 !confirmingDisconnect && !refreshingDisplays && host.CanListDisplays;
@@ -286,15 +296,9 @@ public sealed partial class MainWindow
         {
             var (preferred, additional) = MacHostRuntime.GetConnectionAddresses();
             address.Text = preferred.Length == 0 ? "暂未获取到局域网地址。" : string.Join("\n", preferred);
+            copyAddress.IsEnabled = preferred.Length != 0;
             otherAddresses.Text = string.Join("\n", additional);
             otherConnections.IsVisible = additional.Length > 0;
-        }
-
-        void RefreshDeviceSelection()
-        {
-            var selected = pairedDevices.SelectedItem as MacHostDevice;
-            toggleDevice.IsEnabled = revokeDevice.IsEnabled = pairedDevices.IsEnabled && selected is not null;
-            toggleDevice.Content = selected is { Enabled: false } ? "启用设备" : "停用设备";
         }
 
         Task UpdateCaptureDisplaysAsync() => captureRefresh is { IsCompleted: false } pending
@@ -358,7 +362,6 @@ public sealed partial class MainWindow
         {
             if (closed || changing || updatingDevices || !host.IsRunning) return;
             updatingDevices = true;
-            var selectedId = (pairedDevices.SelectedItem as MacHostDevice)?.Id;
             observedPairingRevision = host.PairingRevision;
             string action = revokeAll ? "撤销全部配对" : device is null ? "读取设备" : enabled switch
             {
@@ -375,7 +378,6 @@ public sealed partial class MainWindow
                     : await host.UpdateDevicesAsync(device?.Id, lifetime.Token, enabled);
                 if (closed) return;
                 pairedDevices.ItemsSource = devices;
-                pairedDevices.SelectedItem = devices.FirstOrDefault(item => item.Id == selectedId);
                 devicesHint.Text = revokeAll ? "已撤销全部设备配对。"
                     : device is not null ? enabled switch
                 {
@@ -716,23 +718,22 @@ public sealed partial class MainWindow
         switchDisplay.Click += async (_, _) => await SwitchSessionDisplayAsync();
         pairDevice.Click += async (_, _) => await SubmitPinAsync();
         refreshDevices.Click += async (_, _) => await UpdateDeviceListAsync();
-        pairedDevices.SelectionChanged += (_, _) => RefreshDeviceSelection();
-        toggleDevice.Click += async (_, _) =>
+        async Task ToggleDeviceAsync(MacHostDevice device)
         {
-            if (pairedDevices.SelectedItem is not MacHostDevice device) return;
             if (device.Enabled && !await ConfirmAsync(this, "停用设备",
                 $"停用「{device}」？这台设备的串流会断开。可在此重新启用。", "停用设备")) return;
-            if (pairedDevices.SelectedItem is MacHostDevice current && current.Id == device.Id && current.Enabled == device.Enabled)
+            if (pairedDevices.Items.OfType<MacHostDevice>().Any(current => current.Id == device.Id && current.Enabled == device.Enabled))
                 await UpdateDeviceListAsync(device, !device.Enabled);
-        };
-        revokeDevice.Click += async (_, _) =>
+        }
+        async Task RevokeDeviceAsync(MacHostDevice device)
         {
-            if (pairedDevices.SelectedItem is not MacHostDevice device) return;
             bool approved = await ConfirmAsync(this, "撤销设备配对",
                 $"撤销「{device}」的配对？这台设备的串流会断开，重新连接需要再次配对。", "撤销配对");
-            if (approved && pairedDevices.SelectedItem is MacHostDevice current && current.Id == device.Id)
+            if (approved && pairedDevices.Items.OfType<MacHostDevice>().Any(current => current.Id == device.Id))
                 await UpdateDeviceListAsync(device);
-        };
+        }
+        pairedDevices.ItemTemplate = new FuncDataTemplate<MacHostDevice>((device, _) => device is null ? null :
+            HostPairedDeviceRow(device, ToggleDeviceAsync, RevokeDeviceAsync));
         revokeAllDevices.Click += async (_, _) =>
         {
             if (!revokeAllDevices.IsEnabled) return;
@@ -795,80 +796,145 @@ public sealed partial class MainWindow
             "无法打开辅助功能设置。");
         requestInputAccess.Click += async (_, _) => await RefreshInputAccessAsync(prompt: true);
 
+        var heroStatus = HostStatusPill(new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 6, Children = { onlineDot, onlineLabel },
+        });
+        var heroHeading = new TextBlock
+        {
+            Text = Environment.MachineName, FontSize = 22, FontWeight = FontWeight.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        var hero = HostHero(new StackPanel
+        {
+            Spacing = 8,
+            Children = { Flow(heroStatus, deviceCount), heroHeading, Flow(launch, stop), inviteCard },
+        }, inviteQrCard);
+        var addressPass = new Border
+        {
+            Background = HostBrush("#16181C"), BorderBrush = HostBrush("#18FFFFFF"), BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10), Padding = new Thickness(10, 7), Child = address,
+        };
+        address.FontFamily = new FontFamily("Menlo");
+        copyAddress.Click += async (_, _) =>
+        {
+            if (Clipboard is not { } clipboard || !copyAddress.IsEnabled || address.Text is not { } current) return;
+            await clipboard.SetTextAsync(current);
+            SetHostFeedback("已复制连接地址。");
+        };
+        var openDevices = new Button { Content = "管理设备" };
+        var openNetwork = new Button { Content = "查看网络" };
+        void OpenDevices()
+        {
+            if (deviceSection is { } route) route.IsChecked = true;
+        }
+        openDevices.Click += (_, _) => OpenDevices();
+        deviceCount.Click += (_, _) => OpenDevices();
+        setInviteAccessRoute(() =>
+        {
+            OpenDevices();
+            Dispatcher.UIThread.Post(() => accessCard.BringIntoView());
+        });
+        var loginTile = HostCard("开机自动就绪", startAtLogin, loginHint, loginSettings);
+        loginTile.IsVisible = loginStartup is not null;
         var overview = new Control[]
         {
-            Card("主机状态", state, Flow(launch, stop), startAtLogin, loginHint, loginSettings),
-            Card("连接地址", address, HostHint("在同一网络中的客户端添加上方地址。"), otherConnections),
-            inviteQrCard,
+            liveSession, hostFeedbackCard, pendingPairing, hero,
+            HostGroupHeader("快捷控制中心"), loginTile,
+            HostGroupHeader("直连通道与服务状态"),
+            HostCard("本机连接地址", addressPass, Flow(copyAddress), otherConnections),
+            HostCard("串流引擎与准入", state, Flow(openDevices)),
+            HostCard("网络", HostHint("在同一网络下连接，或从客户端唤醒已配置的主机。"), Flow(openNetwork)),
         };
         var screens = new Control[]
         {
-            topologyView,
-            Card("采集屏幕", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays)),
-            sessionDisplayControls,
-            virtualDisplays.View,
+            HostGroupHeader("显示器采集拓扑"), topologyView, virtualDisplays.View,
+            HostCard("当前采集目标", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays), sessionDisplayControls),
         };
-        var streaming = new Control[]
+        var devices = new Control[]
         {
-            publishedAppsCard,
-            microphone.View,
-            Card("输入与剪贴板", shareClipboard, inputAccessHint, gamepadHint, Flow(requestInputAccess)),
+            HostCard("已配对与授信设备", devicesHint, pairedDevices, Flow(refreshDevices, revokeAllDevices)),
+            accessCard, pinCard, microphone.View, publishedAppsCard,
+            HostCard("输入与剪贴板", shareClipboard, inputAccessHint, gamepadHint, Flow(requestInputAccess)),
         };
         var network = new Control[]
         {
-            inviteCard, accessCard, pinCard,
-            Card("已配对设备", devicesHint, Label("设备", pairedDevices), Flow(refreshDevices, toggleDevice, revokeDevice, revokeAllDevices)),
-            filesCard, CreateHostWakeCard(),
+            CreateHostWakeCard(), filesCard,
         };
-        var diagnostics = new Control[]
+        var settings = new Control[]
         {
             diagnosticsCard,
-            Card("macOS 权限",
+            HostCard("macOS 权限",
                 HostHint("第一次串流时，macOS 可能提示允许屏幕与系统录音。当前串流会随远程键鼠操作重新检查辅助功能权限。"),
                 Flow(accessibility, recording)),
-            Card("主机日志", Flow(viewLog)),
+            HostCard("主机日志", Flow(viewLog)),
         };
-        var toolbar = new WrapPanel();
-        var content = new Panel();
-        var tabs = new (string Title, Control[] Controls)[]
+        var tabs = new (string Title, string Subtitle, string Icon, Control[] Controls)[]
         {
-            ("概览", overview), ("显示器", screens), ("串流主机", streaming),
-            ("网络与设备", network), ("诊断", diagnostics),
+            ("连接", "扫码或复制邀请直连此电脑，实时管理远控状态。", "M3,3 H17 V13 H3 Z M10,13 V17 M6,17 H14", overview),
+            ("屏幕", "查看多显示器采集拓扑，管理物理显示器和虚拟屏幕。", "M2,3 H14 V13 H2 Z M6,17 H18 V8 H14", screens),
+            ("设备", "管理已配对授信设备、串流应用与远端麦克风。", "M3,4 H15 V13 H3 Z M11,16 H17 V8 H15", devices),
+            ("网络", "查看本机连接地址，管理文件传输和远程唤醒。", "M3,8 Q10,1 17,8 M6,11 Q10,7 14,11 M9,14 Q10,13 11,14 M10,16 V17", network),
+            ("偏好设置", "管理 macOS 权限并运行系统自检。", "M3,5 H17 M3,10 H17 M3,15 H17 M7,3 V7 M13,8 V12 M8,13 V17", settings),
         };
-        foreach (var (title, children) in tabs)
+        foreach (var (title, subtitle, icon, children) in tabs)
         {
-            var section = new MacBentoPanel([inviteQrCard, topologyView, virtualDisplays.View,
-                publishedAppsCard, inviteCard, diagnosticsCard]) { IsVisible = false };
+            var section = new MacBentoPanel([liveSession, hostFeedbackCard, pendingPairing, hero, topologyView,
+                publishedAppsCard, diagnosticsCard, .. children.OfType<TextBlock>(), devices[0]]);
             foreach (var child in children) section.Children.Add(child);
             var tab = new RadioButton
             {
-                Classes = { "route", "mac-route", "host-section" },
-                Content = title,
+                Classes = { "route", "mac-route" },
+                Content = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal, Spacing = 9,
+                    Children = { HostNavigationIcon(icon), new TextBlock { Text = title, VerticalAlignment = VerticalAlignment.Center } },
+                },
                 GroupName = "MacHostSections",
-                Margin = new Thickness(0, 0, 6, 4),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                MinHeight = 38,
             };
+            AutomationProperties.SetName(tab, title);
             tab.IsCheckedChanged += (_, _) =>
             {
-                section.IsVisible = tab.IsChecked == true;
-                if (section.IsVisible && section.IsLoaded)
-                    _ = MacPageMotion.EnterAsync(section, lifetime.Token);
+                if (tab.IsChecked != true) return;
+                pageTitle.Text = title;
+                pageSubtitle.Text = subtitle;
+                viewport.Content = section;
+                scroll.Offset = default;
+                if (section.IsLoaded) _ = MacPageMotion.EnterAsync(section, lifetime.Token);
             };
-            if (ReferenceEquals(children, network)) deviceSection = tab;
-            content.Children.Add(section);
-            toolbar.Children.Add(tab);
-            if (ReferenceEquals(children, overview)) tab.IsChecked = true;
+            if (ReferenceEquals(children, devices)) deviceSection = tab;
+            if (ReferenceEquals(children, network)) openNetwork.Click += (_, _) => tab.IsChecked = true;
+            if (ReferenceEquals(children, settings))
+                navigation.Children.Add(new Border { Height = 1, Background = HostDivider, Margin = new Thickness(10, 9) });
+            navigation.Children.Add(tab);
+            if (ReferenceEquals(children, overview))
+            {
+                overviewSection = tab;
+                tab.IsChecked = true;
+            }
         }
         pendingPairing.Click += (_, _) =>
         {
-            if (deviceSection is null) return;
-            deviceSection.IsChecked = true;
+            OpenDevices();
             Dispatcher.UIThread.Post(() => { pin.BringIntoView(); pin.Focus(); });
         };
-        page.Children.Add(liveSession);
-        page.Children.Add(hostFeedbackCard);
-        page.Children.Add(pendingPairing);
-        page.Children.Add(toolbar);
-        page.Children.Add(content);
+        refreshStatus.Click += async (_, _) =>
+        {
+            refreshStatus.IsEnabled = false;
+            try
+            {
+                RefreshAddresses();
+                await virtualDisplays.RefreshAsync();
+                await UpdateCaptureDisplaysAsync();
+                await UpdateSessionAsync();
+                await UpdateDeviceListAsync();
+                await refreshInvites();
+                await RefreshInputAccessAsync();
+            }
+            finally { refreshStatus.IsEnabled = true; }
+        };
 
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += async (_, _) =>
@@ -1024,7 +1090,7 @@ public sealed partial class MainWindow
             if (approved && published.SelectedItem is MacHostApp current && current.Id == app.Id)
                 await UpdateAsync(token => host.UnpublishAppAsync(app.Id, token), "正在取消发布…", $"已取消发布「{app.Name}」。");
         };
-        var view = Card("发布应用",
+        var view = HostCard("发布应用",
             HostHint("客户端打开已发布的应用时，应用会在这台 Mac 上启动，并串流当前选定的完整屏幕。"),
             hint, Label("已发布应用", published), Flow(refresh, unpublish),
             Label("显示名称", name), Label("Mac 应用路径", path), Flow(choose, publish));

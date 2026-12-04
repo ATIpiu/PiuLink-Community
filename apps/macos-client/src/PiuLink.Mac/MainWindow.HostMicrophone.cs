@@ -40,7 +40,7 @@ public sealed partial class MainWindow
         {
             this.host = host;
             this.lifetime = lifetime;
-            View = Card("麦克风回传", HostHint("Mac 应用可手动选用虚拟设备。启用临时默认麦克风后，跟随系统默认输入的应用可直接接收回传声音，回传结束时恢复之前的输入设备。"),
+            View = HostCard("麦克风回传", HostHint("Mac 应用可手动选用虚拟设备。启用临时默认麦克风后，跟随系统默认输入的应用可直接接收回传声音，回传结束时恢复之前的输入设备。"),
                 enable, Label("虚拟音频设备", devices), defaultInput, hint, inventoryHint, Flow(refresh, installGuide));
             Avalonia.Automation.AutomationProperties.SetLiveSetting(hint, Avalonia.Automation.AutomationLiveSetting.Polite);
             Avalonia.Automation.AutomationProperties.SetLiveSetting(inventoryHint, Avalonia.Automation.AutomationLiveSetting.Polite);
