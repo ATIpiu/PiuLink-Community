@@ -13,7 +13,7 @@ public sealed partial class MainWindow
         Func<MacHostAccessSettings, Task> saved)
     {
         var enabled = new CheckBox { Content = "启用设备授权", IsChecked = false };
-        var password = new TextBox { PasswordChar = '●', MaxLength = 128, Watermark = "新密码（留空保留当前密码）" };
+        var password = new SecureEntryTextBox { PasswordChar = '●', MaxLength = 128, Watermark = "新密码（留空保留当前密码）" };
         var status = HostHint("启动主机后可管理设备授权。");
         var feedback = HostHint("");
         var routeHint = HostHint("");

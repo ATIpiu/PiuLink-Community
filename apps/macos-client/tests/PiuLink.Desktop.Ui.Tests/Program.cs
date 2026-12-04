@@ -88,6 +88,11 @@ internal static class Program
             Check(Field<ComboBox>("hosts").SelectedIndex == 0, "recent computer and app restore");
             if (OperatingSystem.IsMacOS())
             {
+                var secret = new SecureEntryTextBox { PasswordChar = '●', Text = "test-fixture-input" };
+                var peer = Avalonia.Automation.Peers.ControlAutomationPeer.CreatePeerForElement(secret);
+                var value = (Avalonia.Automation.Provider.IValueProvider)peer;
+                Check(value.Value is null && secret.Text == "test-fixture-input",
+                    "password controls preserve input without publishing it through accessibility");
                 var yuv444 = Field<CheckBox>("yuv444");
                 Check(yuv444.IsChecked == true, "Mac restores the selected host's 4:4:4 preference");
                 Field<ComboBox>("hosts").SelectedIndex = 1;

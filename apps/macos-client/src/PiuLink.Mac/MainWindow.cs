@@ -600,7 +600,7 @@ public sealed partial class MainWindow : Window
             Title = "连接授权", SizeToContent = SizeToContent.Height, Width = 430, CanResize = false,
             WindowStartupLocation = WindowStartupLocation.CenterOwner
         };
-        var password = new TextBox { PasswordChar = '●', MaxLength = 128, Watermark = "连接密码" };
+        var password = new SecureEntryTextBox { PasswordChar = '●', MaxLength = 128, Watermark = "连接密码" };
         var submit = new Button { Content = "使用密码", IsEnabled = false, Classes = { "connect" } };
         var once = new Button { Content = "请求主机授权", IsVisible = canRequestOwner };
         var cancel = new Button { Content = "取消", IsCancel = true };

@@ -75,7 +75,7 @@ public sealed partial class MainWindow
         var shareClipboard = new CheckBox { Content = "允许客户端共享文字剪贴板", IsChecked = false };
         var displayHint = HostHint(string.Empty);
         var refreshDisplays = new Button { Content = "刷新屏幕", MinHeight = 40 };
-        var pin = new TextBox { MaxLength = 4, PasswordChar = '•', Watermark = "四位配对码", MinWidth = 150 };
+        var pin = new SecureEntryTextBox { MaxLength = 4, PasswordChar = '•', Watermark = "四位配对码", MinWidth = 150 };
         var pairDevice = new Button { Content = "确认配对", MinHeight = 40 };
         var pairingHint = HostHint(string.Empty);
         var pinCard = HostCard("配对设备", pairingHint, Label("客户端配对码", pin), Flow(pairDevice));
