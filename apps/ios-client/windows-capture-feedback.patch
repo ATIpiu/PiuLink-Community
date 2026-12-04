@@ -34,7 +34,22 @@
              owner->_windowsSuperScreen = windows;
              owner->_liveMacOutputs = outputs;
              if (windows != detected) PLRequestIdrFrame();
-@@ -859,6 +865,13 @@
+@@ -786,7 +792,13 @@
+     NSInteger limit = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) ? 8192 : 4096;
+     NSMutableArray<UIAction *> *items = [NSMutableArray new];
+     __weak typeof(self) weakSelf = self;
+-    for (NSDictionary *mode in desktop[@"modes"]) {
++    NSArray *advertised = desktop[@"modes"];
++    NSMutableArray *orderedModes = [NSMutableArray new];
++    if ([advertised containsObject:current]) [orderedModes addObject:current];
++    for (NSDictionary *mode in advertised.reverseObjectEnumerator) {
++        if (![mode isEqual:current]) [orderedModes addObject:mode];
++    }
++    for (NSDictionary *mode in orderedModes) {
+         NSInteger width = [mode[@"width"] integerValue], height = [mode[@"height"] integerValue];
+         if ([mode[@"fps"] integerValue] != rate || width > limit || height > limit) continue;
+         UIAction *option = [UIAction actionWithTitle:[NSString stringWithFormat:@"%ld × %ld", (long)width, (long)height]
+@@ -859,6 +871,13 @@
              if (hostDisplay) [_streamMenuContent addArrangedSubview:hostDisplay];
              UIButton *physicalDisplay = [self windowsPhysicalDisplayButton];
              if (physicalDisplay) [_streamMenuContent addArrangedSubview:physicalDisplay];
