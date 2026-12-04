@@ -83,10 +83,11 @@ def main():
         apply_patch("picture-in-picture", "--unidiff-zero")
         apply_patch("picture-in-picture-opt-in", "--unidiff-zero")
         apply_patch("picture-in-picture-manual", "--unidiff-zero")
+        apply_patch("prepared-resume", "--unidiff-zero")
         for name in ("PLAndroidTheme.h", "PLAndroidHome.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m",
-                     "PLPictureInPicture.h"):
+                     "PLPictureInPicture.h", "PLPreparedResume.h"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
         for asset in ("PLHostCover.imageset", "PLRailMark.imageset"):
             shutil.copytree(sources / asset, checkout / "Limelight/Images.xcassets" / asset)
