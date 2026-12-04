@@ -87,7 +87,7 @@ public sealed partial class MainWindow : Window
         bool mac = OperatingSystem.IsMacOS();
         Title = $"PiuLink · {DesktopPlatform.Name}"; Width = mac ? 1040 : 980; Height = 720; MinWidth = 640; MinHeight = 500;
         var home = Page(mac ? "连接" : "远程控制", mac
-            ? "允许其他设备连接这台电脑，或立即连接远端桌面"
+            ? ""
             : "选择已保存的电脑和应用，开始远程连接。");
         var devices = Page("我的设备", "添加主机、发现局域网设备或管理保存的记录。");
         var settings = Page(mac ? "画面与输入" : "画面、声音与输入", "为所选电脑选择串流参数。");

@@ -31,38 +31,20 @@ public sealed partial class MainWindow
         HorizontalAlignment = HorizontalAlignment.Center,
     };
 
-    private static Border HostHero(Control leading, Control qr)
+    private Border HostHero(Control leading, Control qr)
     {
         var layout = new Grid
         {
             RowDefinitions = new RowDefinitions("Auto,Auto"),
             ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            Classes = { "client-hero-content" },
             Children = { leading, qr },
         };
         qr.VerticalAlignment = VerticalAlignment.Center;
         qr.HorizontalAlignment = HorizontalAlignment.Left;
         Grid.SetColumn(qr, 1);
         qr.Margin = new Thickness(22, 0, 0, 0);
-        var hero = new Border
-        {
-            Padding = new Thickness(20, 16),
-            CornerRadius = new CornerRadius(20),
-            BorderThickness = new Thickness(1),
-            BorderBrush = HostBrush("#26FFFFFF"),
-            ClipToBounds = true,
-            Background = new LinearGradientBrush
-            {
-                StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
-                EndPoint = new RelativePoint(1, 1, RelativeUnit.Relative),
-                GradientStops =
-                {
-                    new GradientStop(Color.Parse("#24272D"), 0),
-                    new GradientStop(Color.Parse("#1E2025"), 0.55),
-                    new GradientStop(Color.Parse("#191B1F"), 1),
-                },
-            },
-            Child = layout,
-        };
+        var hero = MacLunarHero(layout);
         hero.SizeChanged += (_, args) =>
         {
             bool narrow = args.NewSize.Width < 520;

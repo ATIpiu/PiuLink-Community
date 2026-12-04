@@ -5,6 +5,8 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
 using Avalonia.Threading;
 
 namespace PiuLink.Mac;
@@ -14,6 +16,7 @@ public sealed partial class MainWindow
     private RadioButton? macDevicesRoute;
     private Action? returnToClientConnection;
     private StackPanel? macClientRecent;
+    private Bitmap? macLunarArtwork;
 
     private string MacClientIdleStatus() => hosts.SelectedIndex < 0 ? "尚未保存电脑。"
         : SelectedHost().AppAuthorizationRequired ? "请重新授权，然后刷新应用列表。"
@@ -50,9 +53,10 @@ public sealed partial class MainWindow
             ToolTip.SetTip(label, name);
             return label;
         });
-        var devices = new StackPanel { Spacing = 8, Children =
+        macClientRecent = new StackPanel { Spacing = 6, IsVisible = false, Margin = new Thickness(0, 12, 0, 0) };
+        var devices = new StackPanel { Spacing = 9, Children =
         {
-            new TextBlock { Text = "已保存的设备", Classes = { "client-label" } }, hosts
+            new TextBlock { Text = "已保存的设备", Classes = { "client-label" } }, hosts, macClientRecent
         } };
         var rail = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), RowSpacing = 20 };
         rail.Children.Add(nav);
@@ -149,17 +153,35 @@ public sealed partial class MainWindow
         sendFile.Classes.Add("client-secondary");
         sendFolder.Classes.Add("client-secondary");
         var transfers = Flow(sendFile, sendFolder);
+        foreach (var action in transfers.Children) action.Margin = new Thickness(0, 0, 8, 0);
+        var transferTray = new Border { Classes = { "client-file-actions" }, Child = transfers };
         liveStreamModeButton.Click += async (_, _) => await OpenActiveStreamModeAsync();
 
-        var local = ClientCard("本机被控",
-            new TextBlock { Classes = { "hint" }, Text = "在其他设备上用连接码或二维码连接这台 Mac。" },
-            ClientButton("被控管理", () => { if (macHostRoute is { } route) route.IsChecked = true; }));
-        var target = ClientCard("控制远端电脑", targetName, targetAddress, emptyHint, primaryActions, add, accessNotice);
-        target.Classes.Add("client-target");
+        var localAction = ClientButton("打开被控管理", () => { if (macHostRoute is { } route) route.IsChecked = true; });
+        localAction.Classes.Add("client-secondary");
+        var localContent = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 12 };
+        localContent.Children.Add(ClientTileIcon("M2,3 H16 V13 H2 Z M5,16 H13 M9,13 V16", 36));
+        var localTitle = new TextBlock { Text = "本机被控", Classes = { "client-section-title" },
+            VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(localTitle, 1);
+        localContent.Children.Add(localTitle);
+        Grid.SetColumn(localAction, 2);
+        localContent.Children.Add(localAction);
+        var local = new Border { Classes = { "card", "client-local" }, Child = localContent };
 
-        macClientRecent = new StackPanel { Spacing = 5, IsVisible = false };
+        var heroContent = new StackPanel
+        {
+            Classes = { "client-hero-content" },
+            Spacing = 8,
+            Children =
+            {
+                ClientTileIcon("M2,3 H16 V13 H2 Z M5,16 H13 M9,13 V16", 40),
+                targetName, targetAddress, emptyHint, primaryActions, add, accessNotice
+            }
+        };
+        var target = MacLunarHero(heroContent);
 
-        var search = new TextBox { Watermark = "搜索应用", MaxLength = 128, Width = 150,
+        var search = new TextBox { Watermark = "搜索应用", MaxLength = 128, MinWidth = 96,
             Classes = { "client-app-search" } };
         AutomationProperties.SetName(search, "搜索应用");
         var all = new RadioButton { Content = "全部", GroupName = "MacClientApps", IsChecked = true,
@@ -173,14 +195,30 @@ public sealed partial class MainWindow
             {
                 var label = new TextBlock { Text = name, VerticalAlignment = VerticalAlignment.Center,
                     TextTrimming = TextTrimming.CharacterEllipsis };
+                label.FontWeight = FontWeight.Medium;
                 ToolTip.SetTip(label, name);
-                return label;
+                var row = new DockPanel { LastChildFill = true };
+                var icon = ClientTileIcon(string.Equals(name, "Desktop", StringComparison.OrdinalIgnoreCase)
+                    ? "M2,3 H16 V13 H2 Z M5,16 H13 M9,13 V16"
+                    : "M2,3 H16 V15 H2 Z M2,6 H16", 30);
+                icon.Margin = new Thickness(0, 0, 10, 0);
+                row.Children.Add(icon);
+                row.Children.Add(label);
+                return row;
             })
         };
         AutomationProperties.SetName(appList, "远程应用");
-        var appHint = new TextBlock { Classes = { "hint" } };
+        var appHint = new TextBlock { Classes = { "hint", "client-library-empty" } };
         refreshApps.Classes.Add("client-secondary");
-        var appStage = ClientCard("远程应用", Flow(all, recent, search, refreshApps), appList, appHint);
+        var filters = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, Children = { all, recent } };
+        var libraryToolbar = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 10 };
+        libraryToolbar.Children.Add(filters);
+        Grid.SetColumn(search, 1);
+        libraryToolbar.Children.Add(search);
+        Grid.SetColumn(refreshApps, 2);
+        libraryToolbar.Children.Add(refreshApps);
+        var appStage = ClientCard("应用库", libraryToolbar, appList, appHint, transferTray);
+        appStage.Classes.Add("client-library");
 
         bool updatingList = false;
 
@@ -217,7 +255,7 @@ public sealed partial class MainWindow
             targetName.Text = selectedHost?.Name ?? "添加一台电脑";
             targetAddress.Text = selectedHost?.Address;
             targetAddress.IsVisible = primaryActions.IsVisible = hasHost;
-            transfers.IsVisible = hasHost;
+            transferTray.IsVisible = hasHost;
             connect.IsVisible = hasApp;
             pair.Classes.Set("connect", !hasApp);
             pair.Classes.Set("client-primary", !hasApp);
@@ -241,11 +279,55 @@ public sealed partial class MainWindow
         };
         RefreshTarget();
 
-        return new MacBentoPanel([appStage, transfers, macClientRecent], twoColumnWidth: 560, leftRatio: 0.60)
+        return new StackPanel
         {
-            Children = { target, local, appStage, transfers, macClientRecent }
+            Spacing = 14,
+            Children = { target, appStage, local }
         };
     }
+
+    private Border MacLunarHero(Control content)
+    {
+        if (macLunarArtwork is null)
+        {
+            using var artwork = AssetLoader.Open(new Uri("avares://PiuLink.Mac/Artwork/lunar-horizon.png"));
+            macLunarArtwork = new Bitmap(artwork);
+            Closed += (_, _) => macLunarArtwork.Dispose();
+        }
+        var image = new Border
+        {
+            Classes = { "client-hero-art" },
+            Background = new ImageBrush(macLunarArtwork) { Stretch = Stretch.UniformToFill, AlignmentX = AlignmentX.Right }
+        };
+        var backdrop = new Grid { ColumnDefinitions = new ColumnDefinitions("*,3*") };
+        Grid.SetColumn(image, 1);
+        backdrop.Children.Add(image);
+        return new Border
+        {
+            Classes = { "client-target" },
+            ClipToBounds = true,
+            Child = new Panel { Children = { backdrop, new Border { Classes = { "client-hero-scrim" } }, content } }
+        };
+    }
+
+    private static Border ClientTileIcon(string geometry, double size) => new()
+    {
+        Classes = { "client-tile-icon" },
+        Width = size,
+        Height = size,
+        HorizontalAlignment = HorizontalAlignment.Left,
+        Child = new Avalonia.Controls.Shapes.Path
+        {
+            Data = Geometry.Parse(geometry),
+            Width = size * .5,
+            Height = size * .5,
+            Stretch = Stretch.Uniform,
+            Stroke = Brushes.WhiteSmoke,
+            StrokeThickness = 1.25,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        }
+    };
 
     private Control CreateMacClientSettings(Button keyMappings, Control displays)
     {

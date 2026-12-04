@@ -44,14 +44,14 @@ public sealed partial class MainWindow
         var scanQuick = new Button { Content = "扫码配对", Classes = { "connect", "host-compact" } };
         var closeQuick = new Button { Content = "关闭邀请", Classes = { "host-compact" }, IsVisible = false };
         var qrTitle = new TextBlock { Text = "二维码配对卡", FontWeight = FontWeight.SemiBold, TextAlignment = TextAlignment.Center };
+        var qrHint = new TextBlock { Classes = { "hint" }, FontSize = 11, TextAlignment = TextAlignment.Center };
         var qrPlaceholder = new Button
         {
             Classes = { "host-qr-placeholder" },
             Content = new StackPanel
             {
                 Spacing = 7,
-                Children = { HostNavigationIcon("M2,2 H8 V8 H2 Z M12,2 H18 V8 H12 Z M2,12 H8 V18 H2 Z M12,12 H15 V15 H18 V18 H12 Z", 24), qrTitle,
-                    new TextBlock { Text = "点击展开手机扫码", Classes = { "hint" }, FontSize = 11, TextAlignment = TextAlignment.Center } },
+                Children = { HostNavigationIcon("M2,2 H8 V8 H2 Z M12,2 H18 V8 H12 Z M2,12 H8 V18 H2 Z M12,12 H15 V15 H18 V18 H12 Z", 24), qrTitle, qrHint },
             },
             HorizontalContentAlignment = HorizontalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -169,6 +169,7 @@ public sealed partial class MainWindow
             create.Content = externalSelected ? "开启外部邀请" : active is null ? "创建直连邀请" : "生成新邀请";
             copy.IsEnabled = available && authorized && copyable is not null && (active?.IsExternal != true || externalReady);
             copyQuick.IsEnabled = scanQuick.IsEnabled = qrPlaceholder.IsEnabled = available;
+            qrHint.Text = !running ? "启动主机后可扫码" : !authorized ? "需要启用设备授权" : "点击显示二维码";
             ShowQr(VisibleHostInviteQr(available && authorized && canShowQr(), active, copyable, externalReady,
                 DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
             revoke.IsEnabled = available && active is not null;

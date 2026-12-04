@@ -849,7 +849,7 @@ public sealed partial class MainWindow
         });
         var heroHeading = new TextBlock
         {
-            Text = Environment.MachineName, FontSize = 22, FontWeight = FontWeight.SemiBold,
+            Text = Environment.MachineName, FontSize = 30, FontWeight = FontWeight.SemiBold,
             TextWrapping = TextWrapping.Wrap,
         };
         var hero = HostHero(new StackPanel
