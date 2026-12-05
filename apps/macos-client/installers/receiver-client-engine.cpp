@@ -345,7 +345,7 @@ void piulinkRequestIdrFrame()
     pl_client_engine_request_idr();
 }
 
-int piulinkSendPiuLinkControl(int operation, int value)
+extern "C" int piulinkSendPiuLinkControl(int operation, int value)
 {
     return usingRust
         ? pl_client_engine_send_piulink_control(operation, value)
