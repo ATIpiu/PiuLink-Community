@@ -57,7 +57,7 @@
   <ItemGroup Condition="'$(PiuLinkRustEngineDirectory)' != ''">
     <Content Include="$(PiuLinkRustEngineDirectory)/piulink-stream-host.exe;$(PiuLinkRustEngineDirectory)/piulink-stream-service.exe;$(PiuLinkRustEngineDirectory)/piulink-device-access.required" Link="engine/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="$(PiuLinkRustEngineDirectory)/*.dll" Link="engine/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="$(PiuLinkRustEngineDirectory)/codecs/*-source.tar.xz;$(PiuLinkRustEngineDirectory)/codecs/*-Codecs-NOTICE.md;$(PiuLinkRustEngineDirectory)/codecs/*.dll;$(PiuLinkRustEngineDirectory)/codecs/ffmpeg.exe;$(PiuLinkRustEngineDirectory)/codecs/piulink-dxgi-sdr.exe" Link="engine/codecs/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(PiuLinkRustEngineDirectory)/codecs/*-Codecs-NOTICE.md;$(PiuLinkRustEngineDirectory)/codecs/*.dll;$(PiuLinkRustEngineDirectory)/codecs/ffmpeg.exe;$(PiuLinkRustEngineDirectory)/codecs/piulink-dxgi-sdr.exe" Link="engine/codecs/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <Import Project="../../../../engines/rust/tunnel/WindowsTransport.targets" />
   <Import Project="../../../../engines/rust/web-session/WebHost.targets" />

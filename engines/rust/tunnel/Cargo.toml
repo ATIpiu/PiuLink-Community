@@ -57,3 +57,9 @@ windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Network
 # mio 1.2.5 requires libc 0.2.190 or newer.
 libc = "=0.2.189"
 mio = { version = "=1.2.4", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

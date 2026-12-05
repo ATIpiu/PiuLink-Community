@@ -9,6 +9,7 @@
     <CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>false</CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>
     <HostProject>$(MSBuildThisFileDirectory)..\..\src\PiuLink.Host\PiuLink.Host.csproj</HostProject>
     <HostCliProject>$(MSBuildThisFileDirectory)..\..\src\PiuLink.Host.Cli\PiuLink.Host.Cli.csproj</HostCliProject>
+    <ShareTargetProject>$(MSBuildThisFileDirectory)..\..\src\PiuLink.ShareTarget\PiuLink.ShareTarget.csproj</ShareTargetProject>
     <PublishDirectory>$(MSBuildThisFileDirectory)..\staging\PiuLink.Host</PublishDirectory>
     <PiuLinkPublicPreview Condition="'$(PiuLinkPublicPreview)' == ''">0</PiuLinkPublicPreview>
     <BundleMicrophone Condition="'$(BundleMicrophone)' == '' And '$(LocalMicComputer)' == '' And ('$(PiuLinkPublicPreview)' != '1' Or '$(PiuLinkMicrophonePackage)' != '')">1</BundleMicrophone>
@@ -22,6 +23,8 @@
     <PiuLinkSharePublisher Condition="'$(PiuLinkSharePublisher)' == ''"></PiuLinkSharePublisher>
     <PiuLinkPrebuiltShareDirectory Condition="'$(PiuLinkPrebuiltShareDirectory)' == ''"></PiuLinkPrebuiltShareDirectory>
     <ShareBuildDirectory>$(MSBuildThisFileDirectory)..\staging\PiuLink.Share</ShareBuildDirectory>
+    <CMakeExe Condition="'$(CMakeExe)' == ''">cmake</CMakeExe>
+    <ShareLauncherBuildDir Condition="'$(ShareLauncherBuildDir)' == ''">$(MSBuildProjectDirectory)\obj\share-launcher-x64</ShareLauncherBuildDir>
     <DefineConstants>PublishDir=$(PublishDirectory)</DefineConstants>
   </PropertyGroup>
 
@@ -71,8 +74,13 @@
     <Exec Condition="'$(PiuLinkVirtualDisplayPackage)' != ''" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\display-driver\Stage-Driver.ps1&quot; -PackageDirectory &quot;$(PiuLinkVirtualDisplayPackage)&quot; -PublishDirectory &quot;$(PublishDirectory)&quot; $(DisplayLayoutArgument)" />
     <RemoveDir Directories="$(ShareBuildDirectory)" Condition="'$(ShareEnabled)' == '1'" />
     <Exec Condition="'$(PiuLinkShareSigningCertificateThumbprint)' != ''" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\share\Build-ShareTarget.ps1&quot; -SigningCertificateThumbprint &quot;$(PiuLinkShareSigningCertificateThumbprint)&quot; -SigningCertificateSubject &quot;$(PiuLinkSharePublisher)&quot; -OutputDirectory &quot;$(ShareBuildDirectory)&quot; -SelfContained &quot;$(PiuLinkSelfContained)&quot;" />
-    <Exec Condition="'$(PiuLinkPrebuiltShareDirectory)' != ''" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;Copy-Item -LiteralPath '$(PiuLinkPrebuiltShareDirectory)\PiuLink.Share.msix' -Destination '$(PublishDirectory)\PiuLink.Share.msix' -Force; Copy-Item -LiteralPath '$(PiuLinkPrebuiltShareDirectory)\ShareTarget' -Destination '$(PublishDirectory)\ShareTarget' -Recurse -Force&quot;" />
-    <Exec Condition="'$(PiuLinkShareSigningCertificateThumbprint)' != ''" Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -Command &quot;Copy-Item -LiteralPath '$(ShareBuildDirectory)\PiuLink.Share.msix' -Destination '$(PublishDirectory)\PiuLink.Share.msix' -Force; Copy-Item -LiteralPath '$(ShareBuildDirectory)\ShareTarget' -Destination '$(PublishDirectory)\ShareTarget' -Recurse -Force&quot;" />
+    <Copy Condition="'$(PiuLinkPrebuiltShareDirectory)' != ''" SourceFiles="$(PiuLinkPrebuiltShareDirectory)\PiuLink.Share.msix" DestinationFolder="$(PublishDirectory)" />
+    <Copy Condition="'$(PiuLinkShareSigningCertificateThumbprint)' != ''" SourceFiles="$(ShareBuildDirectory)\PiuLink.Share.msix" DestinationFolder="$(PublishDirectory)" />
+    <Exec Condition="'$(ShareEnabled)' == '1'" Command="&quot;$(DotNetExecutable)&quot; publish &quot;$(ShareTargetProject)&quot; -c Release -r win-x64 --self-contained $(PiuLinkSelfContained) -p:PublishSingleFile=false -p:DebugType=None -p:DebugSymbols=false -o &quot;$(PublishDirectory)&quot;" />
+    <Delete Condition="'$(ShareEnabled)' == '1' And Exists('$(PublishDirectory)\PiuLink.ShareTarget.exe')" Files="$(PublishDirectory)\PiuLink.ShareTarget.exe" />
+    <Exec Condition="'$(ShareEnabled)' == '1'" Command="&quot;$(CMakeExe)&quot; -S &quot;$(MSBuildThisFileDirectory)..\..\src\PiuLink.ShareTarget\launcher&quot; -B &quot;$(ShareLauncherBuildDir)&quot; -G &quot;Visual Studio 17 2022&quot; -A x64" />
+    <Exec Condition="'$(ShareEnabled)' == '1'" Command="&quot;$(CMakeExe)&quot; --build &quot;$(ShareLauncherBuildDir)&quot; --config Release --target PiuLink.ShareTarget" />
+    <Copy Condition="'$(ShareEnabled)' == '1'" SourceFiles="$(ShareLauncherBuildDir)\Release\PiuLink.ShareTarget.exe" DestinationFolder="$(PublishDirectory)\ShareTarget" />
     <Copy Condition="'$(ShareEnabled)' == '1'" SourceFiles="$(MSBuildThisFileDirectory)..\share\Register-ShareTarget.ps1" DestinationFolder="$(PublishDirectory)" />
     <!-- The publish tree is recreated for each build. Rebind even when a previous
          build used a different staging directory and those older inputs still exist. -->

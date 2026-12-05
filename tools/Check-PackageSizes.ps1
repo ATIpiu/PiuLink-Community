@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 
 # SoftMb marks the post-slimming target; HardMb blocks pathological regressions.
 $budgets = [ordered]@{
-    'win-suite'            = @{ SoftMb = 100.0; HardMb = 135.0 }
+    'win-suite'            = @{ SoftMb = 85.0; HardMb = 120.0 }
     'android-client'       = @{ SoftMb = 30.0;  HardMb = 38.0 }
     'android-arm64'        = @{ SoftMb = 10.0;  HardMb = 15.0 }
     'mac-arm64'            = @{ SoftMb = 75.0;  HardMb = 125.0 }

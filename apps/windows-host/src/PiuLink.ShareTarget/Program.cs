@@ -11,8 +11,16 @@ namespace PiuLink.ShareTarget;
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static int Main(string[] args)
     {
+        if (args.Length > 0 && string.Equals(args[0], "--self-test", StringComparison.Ordinal))
+        {
+            _ = typeof(ShareTargetActivatedEventArgs).Assembly;
+            _ = typeof(Application).Assembly;
+            return 0;
+        }
+
+        var exitCode = 0;
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.Startup += async (_, _) =>
         {
@@ -46,7 +54,8 @@ internal static class Program
                     paths.Add(path);
                 }
                 if (paths.Count == 0) throw new IOException("分享内容中没有可发送的文件或文本。");
-                var host = Path.Combine(AppContext.BaseDirectory, "..", "PiuLink.Host.exe");
+                var host = Path.Combine(AppContext.BaseDirectory, "PiuLink.Host.exe");
+                if (!File.Exists(host)) host = Path.Combine(AppContext.BaseDirectory, "..", "PiuLink.Host.exe");
                 if (!File.Exists(host)) host = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ATIPiu Labs", "PiuLink Host", "PiuLink.Host.exe");
                 var start = new ProcessStartInfo(Path.GetFullPath(host)) { UseShellExecute = false };
                 start.ArgumentList.Add("--send");
@@ -56,11 +65,13 @@ internal static class Program
             }
             catch (Exception error)
             {
+                exitCode = 1;
                 try { operation?.ReportError(error.Message); } catch { }
                 MessageBox.Show(error.Message, "PiuLink 文件分享");
             }
             finally { app.Shutdown(); }
         };
         app.Run();
+        return exitCode;
     }
 }

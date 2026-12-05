@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param([Parameter(Mandatory)][string]$InstallerPath, [switch]$LayoutOnly, [switch]$UseThisComputersMicrophone, [switch]$PublicPreview, [switch]$WithPreviewMicrophone, [switch]$WithVirtualDisplay, [switch]$RequireCli, [switch]$RequireEngineRuntime, [switch]$RequireVendorCodecs)
 $ErrorActionPreference = 'Stop'
 $path = (Resolve-Path -LiteralPath $InstallerPath).Path
@@ -71,9 +71,15 @@ if ($rust) {
     if (@($files | Where-Object { $_ -in @('PiuLink.Engine.exe','PiuLink.Engine.Service.exe','sunshine.exe','sunshinesvc.exe','piulink_nvenc_rate.dll') }).Count) { throw 'Mixed Rust and Sunshine engine payloads.' }
     $requiredFiles = @('piulink-stream-host.exe','piulink-stream-service.exe','piulink-dxgi-sdr.exe','ffmpeg.exe','opus.dll','piulink-device-access.required','PiuLink.ShareTarget.exe','PiuLink.Share.msix','Register-ShareTarget.ps1')
 }
+if ($rust -and $PublicPreview -and $packageVersion -ge [version]'0.2.264') {
+    if (@($files | Where-Object { $_ -eq 'coreclr.dll' }).Count -ne 1) {
+        throw 'Expected a single deduplicated .NET runtime (coreclr.dll) in the Host MSI.'
+    }
+    $requiredFiles += @('PiuLink.ShareTarget.dll', 'PiuLink.ShareTarget.deps.json', 'PiuLink.ShareTarget.runtimeconfig.json')
+}
 if ($rust -and $PublicPreview -and $packageVersion -ge [version]'0.2.228') {
     $primary = $locations['ffmpeg.exe'][-1]
-    foreach ($name in 'Primary-Codecs-NOTICE.md','primary-source.tar.xz','libx264-164.dll','libx265.dll','SvtAv1Enc.dll','opus.dll') {
+    foreach ($name in 'Primary-Codecs-NOTICE.md','libx264-164.dll','libx265.dll','SvtAv1Enc.dll','opus.dll') {
         if ($primary -notin @($locations[$name])) { throw "Missing compact primary codec payload beside ffmpeg.exe: $name" }
     }
 }
@@ -114,6 +120,9 @@ if ($WithVirtualDisplay) {
         if ($displayDirectory -notin @($locations[$name])) { throw "Missing virtual display file beside MttVDD.inf: $name" }
     }
 }
+if (@($files | Where-Object { $_ -like '*-source.tar.*' }).Count) {
+    throw 'Unexpected source archive embedded inside the user MSI.'
+}
 if ($RequireVendorCodecs) {
     $view = $database.OpenView('SELECT `File`.`FileName`, `Component`.`Directory_` FROM `File`, `Component` WHERE `File`.`Component_` = `Component`.`Component`')
     $view.Execute()
@@ -127,9 +136,6 @@ if ($RequireVendorCodecs) {
         }
     }
     $view.Close()
-    if (@($vendorFiles | Where-Object { $_ -in 'corresponding-source.tar.gz','corresponding-source.tar.xz' }).Count -ne 1) {
-        throw 'Expected one vendor corresponding source archive in the MSI.'
-    }
     foreach ($required in 'ffmpeg-vendor.exe','avcodec-62.dll','avdevice-62.dll','avfilter-11.dll','avformat-62.dll','avutil-60.dll','swresample-6.dll','swscale-9.dll','libvpl.dll','FFmpeg-LGPL-2.1.txt','Intel-libvpl-MIT.txt','AMD-AMF-LICENSE.txt','Vendor-Codecs-NOTICE.md') {
         if (@($vendorFiles | Where-Object { $_ -eq $required }).Count -ne 1) { throw "Expected one engine/codecs/vendor/$required in the MSI." }
     }

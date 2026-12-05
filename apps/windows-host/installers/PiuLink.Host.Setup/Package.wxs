@@ -27,8 +27,8 @@
     <?else?>
     <MajorUpgrade IgnoreLanguage="yes" DowngradeErrorMessage="已安装较新版本的 PiuLink 被控端。" />
     <?endif?>
-    <!-- Keep the Host and ShareTarget runtimes in the same cabinet so WiX can
-         reuse identical file data while MSI tracks both installed paths. -->
+    <!-- ShareTarget shares the Host .NET 8 runtime in INSTALLFOLDER via the
+         native launcher in ShareTarget\ so the runtime is packaged once. -->
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" MaximumUncompressedMediaSize="1024" />
     <Property Id="INSTALLFOLDER" Secure="yes">
       <RegistrySearch Id="PreviousHostInstallFolder" Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Host"

@@ -10,7 +10,7 @@ if (!$OutputDirectory) { $OutputDirectory = Join-Path $hostRoot '..\..\artifacts
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 $package = Join-Path $OutputDirectory 'package'
 New-Item -ItemType Directory -Force (Join-Path $package 'Assets') | Out-Null
-& dotnet publish (Join-Path $hostRoot 'src\PiuLink.ShareTarget\PiuLink.ShareTarget.csproj') -c Release -r win-x64 --self-contained $SelfContained -o (Join-Path $OutputDirectory 'ShareTarget')
+& dotnet publish (Join-Path $hostRoot 'src\PiuLink.ShareTarget\PiuLink.ShareTarget.csproj') -c Release -r win-x64 --self-contained $SelfContained -p:PublishSingleFile=false -p:DebugType=None -p:DebugSymbols=false -o (Join-Path $OutputDirectory 'ShareTarget')
 if ($LASTEXITCODE) { throw 'Share target build failed' }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'AppxManifest.xml') -Destination $package -Force
 foreach ($asset in @(@('StoreLogo.scale-100.png','StoreLogo.png'),@('Square150x150Logo.scale-100.png','Logo.png'),@('Square44x44Logo.scale-100.png','SmallLogo.png'))) {
