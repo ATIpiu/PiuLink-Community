@@ -13,7 +13,9 @@ public sealed partial class MainWindow
     private readonly bool useMatteWeb;
     private MacMatteWebHost? webMatte;
     private string webModal = "";
+    private string webSettingsScope = "client";
     private string webSettingsTab = "stream";
+    private string webHostTab = "security";
     private object? webMenu;
     private string webFormError = "";
     private string? webInputAddress;
@@ -26,6 +28,9 @@ public sealed partial class MainWindow
     private bool webPromptOwnerAllowed;
     private Guid? webVerifiedAppHostId;
     private string? webAppsError;
+    private object? webHostTrusted;
+    private object? webHostSettings;
+    private string webLogsText = "";
     private bool CanShowWebMattePrompt => webMatte is { IsVisible: true, IsOperational: true };
 
     private bool CanUseWebApps(HostProfile? host) =>
@@ -45,6 +50,10 @@ public sealed partial class MainWindow
         {
             if (change.Property == TextBlock.TextProperty) RefreshWebMatte();
         };
+        liveStreamModeButton.PropertyChanged += (_, change) =>
+        {
+            if (change.Property == IsVisibleProperty || change.Property == IsEnabledProperty) RefreshWebMatte();
+        };
         return web;
     }
 
@@ -61,7 +70,8 @@ public sealed partial class MainWindow
         {
             h.Id, Name = h.DisplayName, h.Remark, h.Address, h.PreferredRouteId, Recent = h.LastConnectedAt.HasValue,
             AuthorizationRequired = h.AppAuthorizationRequired, Invite = h.InviteLink != null,
-            CanDisconnectP2p = MacHostInvites(h).Any(IsP2pInvite)
+            CanDisconnectP2p = MacHostInvites(h).Any(IsP2pInvite),
+            MacAddress = h.MacAddress ?? ""
         };
         var currentStatus = status.Text ?? "";
         webMatte.Update(new
@@ -81,7 +91,9 @@ public sealed partial class MainWindow
                 ? currentStatus : "",
             Modal = webModal,
             Menu = webMenu,
+            SettingsScope = webSettingsScope,
             SettingsTab = webSettingsTab,
+            HostTab = webHostTab,
             FormError = webFormError,
             InputAddress = webInputAddress,
             InputRevision = webInputRevision,
@@ -115,23 +127,42 @@ public sealed partial class MainWindow
             Transparent = !Classes.Contains("matte-solid"),
             ReducedMotion = appearance.ReducedMotion,
             IsMac = OperatingSystem.IsMacOS(),
+            MachineName = System.Net.Dns.GetHostName(),
             DefaultPort = HostEndpoint.DefaultSunshineHttpPort,
             CustomPort = ConfiguredCustomPort(),
+            DiagnosticsSummary = PiuLink.Diagnostics.DiagnosticUpload.CollectDeviceSummary(),
+            LogsText = webLogsText,
+            Updates = new
+            {
+                HasOffered = HasOfferedUpdate,
+                OfferedVersion = OfferedUpdateVersion,
+                PreviousInstaller = PreviousInstallerName,
+            },
+            LiveStream = GetLiveStreamSnapshot(),
             HostSummary = readWebHostSummary?.Invoke(),
+            HostTrusted = webHostTrusted,
+            HostSettings = webHostSettings,
             Stream = new
             {
                 Resolution = Text(resolution), Fps = Text(fps), Bitrate = Text(bitrate), BitrateMode = Text(bitrateMode),
-                Codec = Text(codec), DisplayMode = Text(displayMode), Hdr = hdr.IsChecked == true,
-                Yuv444 = yuv444.IsChecked == true, DesktopMouse = desktopMouse.IsChecked == true,
-                Vsync = vsync.IsChecked == true, SharedRust = sharedRustReceiver.IsChecked == true,
+                Codec = Text(codec), DisplayMode = Text(displayMode), AudioMode = Text(audioMode),
+                Hdr = hdr.IsChecked == true, Yuv444 = yuv444.IsChecked == true,
+                DesktopMouse = desktopMouse.IsChecked == true, Vsync = vsync.IsChecked == true,
+                FramePacing = framePacing.IsChecked == true, AudioOnHost = audioOnHost.IsChecked == true,
+                MuteOnBlur = muteOnBlur.IsChecked == true, MultipleGamepads = multipleGamepads.IsChecked == true,
+                MacClipboard = macClipboard.IsChecked == true, SharedRust = sharedRustReceiver.IsChecked == true,
+                DisplayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id ?? "",
+                EnginePath = engine.Text ?? "",
             },
         });
     }
 
-    private void OpenWebModal(string name, string tab = "stream")
+    private void OpenWebModal(string name, string tab = "stream", string scope = "client", string hostTab = "security")
     {
         webModal = name;
+        webSettingsScope = scope;
         webSettingsTab = tab;
+        webHostTab = hostTab;
         webMenu = null;
         webFormError = "";
         webInputAddress = null;
@@ -145,6 +176,20 @@ public sealed partial class MainWindow
         OpenWebModal("apps");
         await Run(RefreshApps, "host");
         if (!CanUseWebApps(SelectedHost())) webAppsError = status.Text;
+    }
+
+    private async Task RefreshWebHostTrustedAsync()
+    {
+        if (readMacHostTrustedSnapshot != null)
+            webHostTrusted = await readMacHostTrustedSnapshot();
+        RefreshWebMatte();
+    }
+
+    private async Task RefreshWebHostSettingsAsync()
+    {
+        if (readMacHostSettingsSnapshot != null)
+            webHostSettings = await readMacHostSettingsSnapshot();
+        RefreshWebMatte();
     }
 
     private async Task HandleWebMatteAsync(JsonElement command)
@@ -188,25 +233,46 @@ public sealed partial class MainWindow
                 case "quit": Close(); return;
                 case "about": OpenWebModal("about"); return;
                 case "new": OpenWebModal("new"); return;
-                case "settings": OpenWebModal("settings"); return;
-                case "open-updates": OpenWebModal("settings", "updates"); return;
-                case "host":
-                    if (macHostRoute != null)
+                case "settings":
+                    OpenWebModal("settings", Text("tab") ?? "stream", Text("scope") ?? "client", Text("hostTab") ?? "security");
+                    if (webSettingsScope == "host") await RefreshWebHostSettingsAsync();
+                    return;
+                case "host-settings":
+                    OpenWebModal("settings", "stream", "host", Text("tab") ?? "security");
+                    await RefreshWebHostSettingsAsync();
+                    return;
+                case "settings-scope":
+                    webSettingsScope = Text("scope") == "host" ? "host" : "client";
+                    if (webSettingsScope == "host") await RefreshWebHostSettingsAsync();
+                    else RefreshWebMatte();
+                    return;
+                case "host-settings-action":
+                    if (runMacHostSettingsAction != null && Text("cmd") is { Length: > 0 } hostCmd)
                     {
-                        OpenWebModal("");
-                        macHostRoute.IsChecked = true;
-                    }
-                    else
-                    {
-                        OpenWebModal("host-guide");
+                        bool? hostFlag = command.TryGetProperty("flag", out var hf) && hf.ValueKind is JsonValueKind.True or JsonValueKind.False
+                            ? hf.GetBoolean()
+                            : null;
+                        await runMacHostSettingsAction(hostCmd, Text("value"), hostFlag);
+                        await RefreshWebHostSettingsAsync();
                     }
                     return;
+                case "open-updates": OpenWebModal("settings", "updates"); return;
+                case "host":
+                case "host-console":
+                    OpenWebModal("settings", "security", "host");
+                    await RefreshWebHostSettingsAsync();
+                    return;
                 case "host-toggle":
+                case "host-toggle-service":
                     if (toggleMacHostState != null)
                     {
                         bool running = readWebHostSummary?.Invoke() is { } summary &&
                             summary.GetType().GetProperty("Running")?.GetValue(summary) is true;
-                        await toggleMacHostState(!running);
+                        bool nextState = command.TryGetProperty("enabled", out var nextFlag) &&
+                            nextFlag.ValueKind is JsonValueKind.True or JsonValueKind.False
+                            ? nextFlag.GetBoolean()
+                            : !running;
+                        if (nextState != running) await toggleMacHostState(nextState);
                     }
                     return;
                 case "host-invite-enable":
@@ -375,6 +441,26 @@ public sealed partial class MainWindow
                 case "logs":
                     await Run(ShowLogs);
                     return;
+                case "refresh-logs":
+                    webLogsText = LocalLog.ReadAll();
+                    if (string.IsNullOrWhiteSpace(webLogsText)) webLogsText = "暂无客户端日志。";
+                    RefreshWebMatte();
+                    return;
+                case "copy-logs":
+                    var logText = string.IsNullOrWhiteSpace(webLogsText) ? LocalLog.ReadAll() : webLogsText;
+                    if (Clipboard != null) await Clipboard.SetTextAsync(logText);
+                    status.Text = "已复制日志。";
+                    return;
+                case "open-log-dir":
+                    Directory.CreateDirectory(LocalLog.DirectoryPath);
+                    await Launcher.LaunchUriAsync(new Uri("file://" + LocalLog.DirectoryPath));
+                    return;
+                case "clear-logs":
+                    LocalLog.Clear();
+                    webLogsText = "日志已清空。";
+                    status.Text = "日志已清空。";
+                    RefreshWebMatte();
+                    return;
                 case "diagnostics":
                     await ShowDiagnosticUpload(this);
                     return;
@@ -383,6 +469,98 @@ public sealed partial class MainWindow
                     return;
                 case "updates":
                     macWebUpdateButton?.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    return;
+                case "choose-update-base":
+                    await ChooseUpdateBaseAsync();
+                    return;
+                case "key-mappings":
+                    await OpenKeyMappingsAsync();
+                    return;
+                case "pick-engine":
+                    await PickEnginePathAsync();
+                    return;
+                case "reset-engine":
+                    engine.Text = DesktopPlatform.FindEngine();
+                    status.Text = "已恢复默认接收器路径。";
+                    return;
+                case "refresh-displays":
+                    if (hosts.SelectedIndex >= 0) await Run(RefreshDisplays, "host");
+                    return;
+                case "live-stream-mode":
+                    await OpenActiveStreamModeAsync();
+                    return;
+                case "live-drawer":
+                    OpenWebModal("live-stream");
+                    _ = InvokeLiveStreamCommandAsync("refresh");
+                    return;
+                case "live-command":
+                    if (Text("cmd") is { Length: > 0 } liveCmd)
+                    {
+                        int? IntOpt(string k) => command.TryGetProperty(k, out var p) && p.TryGetInt32(out var v) ? v : null;
+                        await InvokeLiveStreamCommandAsync(liveCmd, Text("value"), IntOpt("width"), IntOpt("height"), IntOpt("fps"));
+                    }
+                    return;
+                case "disconnect-stream":
+                    DisconnectActiveClientStream();
+                    return;
+                case "host-disconnect-session":
+                    if (disconnectMacHostSession != null) await disconnectMacHostSession();
+                    return;
+                case "host-approval-allow":
+                    if (handleMacHostApproval != null) await handleMacHostApproval("allow");
+                    return;
+                case "host-approval-trust":
+                    if (handleMacHostApproval != null) await handleMacHostApproval("trust");
+                    return;
+                case "host-approval-ignore":
+                    if (handleMacHostApproval != null) await handleMacHostApproval("ignore");
+                    return;
+                case "host-access":
+                    OpenWebModal("settings", "stream", "host", "security");
+                    await RefreshWebHostSettingsAsync();
+                    return;
+                case "host-trusted-devices":
+                    OpenWebModal("host-trusted");
+                    await RefreshWebHostTrustedAsync();
+                    return;
+                case "host-trusted-refresh":
+                    await RefreshWebHostTrustedAsync();
+                    return;
+                case "host-trusted-revoke":
+                    if (revokeMacHostTrustedDevice != null && Text("id") is { Length: > 0 } trustedFp)
+                    {
+                        await revokeMacHostTrustedDevice(trustedFp);
+                        await RefreshWebHostTrustedAsync();
+                    }
+                    return;
+                case "host-paired-toggle":
+                    if (toggleMacHostPairedDevice != null && Text("id") is { Length: > 0 } pairedId)
+                    {
+                        bool nextEnabled = command.TryGetProperty("enabled", out var en) && en.ValueKind == JsonValueKind.True;
+                        await toggleMacHostPairedDevice(pairedId, nextEnabled);
+                        await RefreshWebHostTrustedAsync();
+                    }
+                    return;
+                case "host-paired-revoke":
+                    if (revokeMacHostPairedDevice != null && Text("id") is { Length: > 0 } removePairedId)
+                    {
+                        await revokeMacHostPairedDevice(removePairedId);
+                        await RefreshWebHostTrustedAsync();
+                    }
+                    return;
+                case "host-paired-revoke-all":
+                    if (revokeAllMacHostPairedDevices != null)
+                    {
+                        await revokeAllMacHostPairedDevices();
+                        await RefreshWebHostTrustedAsync();
+                    }
+                    return;
+                case "host-send-files":
+                    if (openMacHostFiles != null) { OpenWebModal(""); openMacHostFiles(); }
+                    return;
+                case "host-displays":
+                    OpenWebModal("settings", "display", "host");
+                    await RefreshWebHostSettingsAsync();
                     return;
             }
 
@@ -486,6 +664,12 @@ public sealed partial class MainWindow
                     });
                     break;
                 case "wake": OpenWebModal(""); await Run(WakeSelectedHostAsync); break;
+                case "save-wake-mac":
+                    await RunWebFormAsync(async () => { await SaveWakeMacAsync(SelectedHost(), Text("mac")); });
+                    break;
+                case "read-wake-mac":
+                    await RunWebFormAsync(async () => { await ReadWebWakeMacAsync(SelectedHost()); });
+                    break;
                 case "ssh": OpenWebModal(""); await Run(OpenMacSshAsync); break;
                 case "transfer": OpenWebModal(""); await Run(() => OpenClientFileSender()); break;
                 case "transfer-folder": OpenWebModal(""); await Run(() => OpenClientFileSender(directory: true)); break;
@@ -585,11 +769,22 @@ public sealed partial class MainWindow
             BitrateKbps = Integer("bitrate", profile.BitrateKbps),
             DisplayMode = Value("displayMode", profile.DisplayMode),
             VideoCodec = Value("codec", profile.VideoCodec),
+            AudioConfiguration = Value("audioMode", profile.AudioConfiguration),
             EnableHdr = Flag("hdr", profile.EnableHdr), EnableYuv444 = Flag("yuv444", profile.EnableYuv444),
             DesktopMouseMode = Flag("desktopMouse", profile.DesktopMouseMode), EnableVsync = Flag("vsync", profile.EnableVsync),
+            FramePacing = Flag("framePacing", profile.FramePacing),
+            PlayAudioOnHost = Flag("audioOnHost", profile.PlayAudioOnHost),
+            MuteOnFocusLoss = Flag("muteOnBlur", profile.MuteOnFocusLoss),
+            MultiController = Flag("multipleGamepads", profile.MultiController),
+            MacClipboardOptIn = OperatingSystem.IsMacOS() ? Flag("macClipboard", profile.MacClipboardOptIn) : profile.MacClipboardOptIn,
             MacSharedRustReceiver = Flag("sharedRust", profile.MacSharedRustReceiver != false),
             AutoBitrate = mode != "fixed", AutoBitratePreference = mode == "fixed" ? profile.AutoBitratePreference : mode,
         };
+        if (draft.TryGetProperty("displayId", out var displayIdProp) && displayIdProp.ValueKind == JsonValueKind.String)
+            SelectHostDisplay(displayIdProp.GetString());
+        if (draft.TryGetProperty("enginePath", out var engineProp) && engineProp.ValueKind == JsonValueKind.String &&
+            engineProp.GetString() is { Length: <= 1024 } engineText)
+            engine.Text = engineText.Trim();
         next.Validate();
         ApplyStreamSettings(next);
     }

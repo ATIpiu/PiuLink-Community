@@ -19,6 +19,19 @@ public sealed partial class MainWindow
     private Func<object>? readWebHostSummary;
     private Func<bool, Task>? toggleMacHostState;
     private Func<string, Task>? runMacHostInviteAction;
+    private Func<Task>? disconnectMacHostSession;
+    private Func<string, Task>? handleMacHostApproval;
+    private Func<Task>? openMacHostAccess;
+    private Action? openMacHostFiles;
+    private Action? openMacHostDisplays;
+    private Action? openMacHostConsole;
+    private Func<Task<object>>? readMacHostTrustedSnapshot;
+    private Func<string, Task<bool>>? revokeMacHostTrustedDevice;
+    private Func<string, bool, Task<bool>>? toggleMacHostPairedDevice;
+    private Func<string, Task<bool>>? revokeMacHostPairedDevice;
+    private Func<Task<bool>>? revokeAllMacHostPairedDevices;
+    private Func<Task<object>>? readMacHostSettingsSnapshot;
+    private Func<string, string?, bool?, Task>? runMacHostSettingsAction;
     private sealed record CaptureDisplayChoice(uint? Id, string Label, bool Available = true)
     {
         public override string ToString() => Label;
@@ -46,6 +59,7 @@ public sealed partial class MainWindow
             CreateHostAccessCard(host, SaveAccessAsync, settings => onAccessSaved(settings));
         bool changing = false;
         bool updatingDevices = false;
+        int cachedTrustedCount = 0;
         HostInviteHomeState? webInviteState = null;
         bool macInviteUserClosed = false;
         bool macAutoInviteAttempted = false;
@@ -201,14 +215,24 @@ public sealed partial class MainWindow
         {
             var (preferred, _) = MacHostRuntime.GetConnectionAddresses();
             int port = host.HttpPort;
+            var approval = host.IsRunning ? host.PendingAccessApproval : null;
             return new
             {
                 Available = host.IsAvailable,
                 Running = host.IsRunning,
                 Changing = changing,
                 CanStart = launch.IsEnabled,
+                MachineName = System.Net.Dns.GetHostName(),
+                EngineStatusText = home.Readiness.Text ?? "",
+                ActiveSessionPeer = activeSession?.Address,
+                PendingApproval = approval is null ? null : $"{approval.Name} · {approval.Address}",
+                PendingApprovalCanTrust = approval?.CanTrust == true,
+                HasAccessPassword = hasAccessPassword(),
+                TrustedDeviceCount = host.IsRunning ? cachedTrustedCount : 0,
+                PairedDeviceCount = host.IsRunning ? pairedDevices.Items.Count : 0,
                 Error = actionMessage ?? host.LastError,
                 Port = port,
+                ListeningPort = port,
                 Addresses = preferred.Take(2).Select(ip => MacHostPortConfig.FormatEndpoint(ip, port)).ToArray(),
                 InviteActive = webInviteState?.Active == true,
                 InviteBusy = webInviteState?.Busy == true,
@@ -217,6 +241,120 @@ public sealed partial class MainWindow
                 InviteQrPath = webInviteState?.QrPath,
                 InviteStatus = webInviteState?.Status,
             };
+        };
+        handleMacHostApproval = async decision =>
+        {
+            if (host.PendingAccessApproval is not { } pending)
+            {
+                await pollAccessApproval();
+                return;
+            }
+            string mapped = decision switch
+            {
+                "allow" or "once" => "once",
+                "trust" => "trust",
+                _ => "deny",
+            };
+            await host.DecideDeviceAccessAsync(pending.Id, mapped, lifetime.Token);
+            await refreshDeviceAccess();
+            RefreshHostState();
+        };
+        openMacHostAccess = async () =>
+        {
+            try { await ShowHostMattePageAsync("安全密码与访问授权", accessSlot, 560, dialog => compactAccess = dialog); }
+            finally
+            {
+                compactAccess = null;
+                RefreshWebMatte();
+            }
+        };
+        openMacHostFiles = () => OpenSection(networkSection, filesCard);
+        openMacHostDisplays = () => OpenSection(screenSection);
+        openMacHostConsole = () => OpenSection(overviewSection);
+        readMacHostTrustedSnapshot = async () =>
+        {
+            if (closed || !host.IsRunning)
+                return new { Trusted = Array.Empty<object>(), Paired = Array.Empty<object>(), Error = "请先启动本机被控服务。" };
+            try
+            {
+                var access = await host.ReadDeviceAccessAsync(lifetime.Token);
+                var paired = await host.UpdateDevicesAsync(null, lifetime.Token);
+                if (!closed)
+                {
+                    pairedDevices.ItemsSource = paired;
+                    cachedTrustedCount = access.TrustedDevices?.Length ?? 0;
+                    RefreshHostState();
+                }
+                return new
+                {
+                    Trusted = (access.TrustedDevices ?? []).Select(d => new
+                    {
+                        d.Name,
+                        d.Fingerprint,
+                        CreatedAt = (string?)null
+                    }).ToArray(),
+                    Paired = paired.Select(d => new
+                    {
+                        Id = d.Id.ToString("D"),
+                        Name = d.DisplayName,
+                        d.Enabled
+                    }).ToArray(),
+                    Error = (string?)null
+                };
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+            {
+                return new { Trusted = Array.Empty<object>(), Paired = Array.Empty<object>(), Error = "操作已取消。" };
+            }
+            catch (Exception error) when (error is IOException or ArgumentException or InvalidOperationException or TimeoutException)
+            {
+                return new { Trusted = Array.Empty<object>(), Paired = Array.Empty<object>(), Error = error.Message };
+            }
+        };
+        revokeMacHostTrustedDevice = async fingerprint =>
+        {
+            if (closed || !host.IsRunning || string.IsNullOrWhiteSpace(fingerprint)) return false;
+            var updated = await host.RevokeDeviceTrustAsync(fingerprint.Trim(), lifetime.Token);
+            cachedTrustedCount = updated.TrustedDevices?.Length ?? 0;
+            await refreshDeviceAccess();
+            RefreshHostState();
+            return true;
+        };
+        toggleMacHostPairedDevice = async (id, enabled) =>
+        {
+            if (closed || !host.IsRunning || !Guid.TryParse(id, out var deviceId) || deviceId == Guid.Empty) return false;
+            var devices = await host.UpdateDevicesAsync(deviceId, lifetime.Token, enabled);
+            if (!closed)
+            {
+                pairedDevices.ItemsSource = devices;
+                RefreshHostState();
+            }
+            return true;
+        };
+        revokeMacHostPairedDevice = async id =>
+        {
+            if (closed || !host.IsRunning || !Guid.TryParse(id, out var deviceId) || deviceId == Guid.Empty) return false;
+            var devices = await host.UpdateDevicesAsync(deviceId, lifetime.Token);
+            if (!closed)
+            {
+                pairedDevices.ItemsSource = devices;
+                RefreshHostState();
+            }
+            return true;
+        };
+        revokeAllMacHostPairedDevices = async () =>
+        {
+            if (closed || !host.IsRunning) return false;
+            var devices = await host.RevokeAllDevicesAsync(lifetime.Token);
+            if (!closed)
+            {
+                pairedDevices.ItemsSource = devices;
+                await UpdateSessionAsync();
+                await refreshInvites();
+                await refreshFiles();
+                RefreshHostState();
+            }
+            return true;
         };
         home.Generate.Click += async (_, _) =>
         {
@@ -644,11 +782,19 @@ public sealed partial class MainWindow
         void ApplySession(MacHostSession? snapshot, Guid? retained = null)
         {
             var previous = activeSession;
+            var previousRetained = retainedSession;
             activeSession = snapshot;
             retainedSession = retained;
             if (previous?.Id != snapshot?.Id) switchDisplayMessage = null;
             if (previous?.Id != snapshot?.Id || previous?.DisplayId != snapshot?.DisplayId)
                 sessionDisplay.SelectedItem = availableDisplays.FirstOrDefault(choice => choice.Id == snapshot?.DisplayId);
+            if (snapshot is null && retained is null && (previous is not null || previousRetained is not null) && host.IsRunning && !closed)
+                Dispatcher.UIThread.Post(async () =>
+                {
+                    if (closed || !host.IsRunning) return;
+                    await host.RevokeUntrustedPairedDevicesAsync(lifetime.Token);
+                    if (!closed && host.IsRunning) await UpdateDeviceListAsync();
+                });
         }
 
         sessionGuardian.Click += async (_, _) =>
@@ -1022,6 +1168,7 @@ public sealed partial class MainWindow
             }
         }
         disconnectSession.Click += async (_, _) => await DisconnectSessionAsync();
+        disconnectMacHostSession = DisconnectSessionAsync;
         async Task ReleaseSessionAsync()
         {
             if (!releaseSession.IsEnabled || retainedSession is not { } session) return;
@@ -1184,12 +1331,49 @@ public sealed partial class MainWindow
         var controlHeading = HostGroupHeader("快捷控制中心");
         var guardianTile = HostCard("会话守护", sessionGuardian,
             HostHint("断开后保留 12 秒供客户端重连。超时后清除恢复记录。"));
+        var engineAdmissionOpen = new Button { Content = "设备授权与密码" };
+        engineAdmissionOpen.Click += (_, _) => OpenAccess(null);
+        var engineAdmissionCard = HostCard("串流引擎与准入",
+            HostHint("管理 PiuLinkHost 准入密码、一次性授权与已受信设备。"),
+            Flow(engineAdmissionOpen));
+        var inviteChannelOpen = new Button { Content = "查看/管理邀请" };
+        inviteChannelOpen.Click += async (_, _) => await showLocalQr(false);
+        var inviteChannelCard = HostCard("邀请通道与直连",
+            HostHint("生成局域网或 P2P 加密邀请二维码，快速配对客户端。"),
+            Flow(inviteChannelOpen));
         var overview = new Control[]
         {
             liveSession, hostFeedbackCard, hero,
             controlHeading, loginTile, guardianTile,
-            HostGroupHeader("直连通道与服务状态"), addressInfo,
-            HostCard("网络", HostHint("在同一网络下连接，或从客户端唤醒已配置的主机。"), Flow(openNetwork)),
+            HostGroupHeader("直连通道与服务状态"), addressInfo, engineAdmissionCard, inviteChannelCard,
+            HostCard("网络与唤醒", HostHint("在同一网络下连接、查看私有组网或从客户端远程唤醒。"), Flow(openNetwork)),
+        };
+
+        var openSystemDisplays = new Button { Content = "打开系统显示器设置" };
+        openSystemDisplays.Click += async (_, _) => await OpenHostItemAsync(
+            () => Launcher.LaunchUriAsync(new Uri("x-apple.systempreferences:com.apple.Displays-Settings.extension")),
+            "无法打开系统显示器设置。");
+        var refreshDisplaysToolbox = new Button { Content = "刷新显示器拓扑" };
+        refreshDisplaysToolbox.Click += async (_, _) => await UpdateCaptureDisplaysAsync();
+        var displayToolboxCard = HostCard("桌面与窗口修复工具箱",
+            HostHint("串流或切换虚拟屏后若窗口位置异常，可刷新采集列表或前往系统显示器设置调整排列。"),
+            Flow(refreshDisplaysToolbox, openSystemDisplays));
+        var guideScreenBtn = new Button { Content = "屏幕录制权限" };
+        guideScreenBtn.Click += async (_, _) => await OpenPermissionGuideAsync(MacHostPermission.ScreenRecording);
+        var guideInputBtn = new Button { Content = "辅助功能权限" };
+        guideInputBtn.Click += async (_, _) => await OpenPermissionGuideAsync(MacHostPermission.Accessibility);
+        var displayGuideExpander = new Expander
+        {
+            Header = "虚拟显示器与录屏权限指南",
+            Content = new StackPanel
+            {
+                Spacing = 10,
+                Children =
+                {
+                    HostHint("macOS 使用 ScreenCaptureKit 采集物理或虚拟显示器。如果无法发现屏幕或画面黑屏，请确认已开启「屏幕录制」与「辅助功能」权限。"),
+                    Flow(guideScreenBtn, guideInputBtn)
+                }
+            }
         };
         var screens = new Control[]
         {
@@ -1197,27 +1381,342 @@ public sealed partial class MainWindow
             HostGroupHeader("屏幕管理"),
             HostCard("当前采集目标", displayHint, Label("显示器", captureDisplay), Flow(refreshDisplays), sessionDisplayControls),
             virtualDisplays.View,
+            displayToolboxCard,
+            displayGuideExpander,
         };
+
         var pairedDevicesCard = HostCard("已配对与授信设备", devicesHint, pairedDevices, Flow(refreshDevices, revokeAllDevices));
+        var endDeviceSessionBtn = new Button { Content = "断开当前串流" };
+        endDeviceSessionBtn.Click += async (_, _) => await DisconnectSessionAsync();
+        var openOverviewFromDevice = new Button { Content = "管理会话守护" };
+        openOverviewFromDevice.Click += (_, _) => OpenSection(overviewSection);
+        var deviceSessionCard = HostCard("会话状态与守护",
+            HostHint("查看并断开当前活动串流，或前往「连接」页调整 12 秒断线守护开关。"),
+            Flow(endDeviceSessionBtn, openOverviewFromDevice));
         var devices = new Control[]
         {
             HostGroupHeader("设备授权"), pairedDevicesCard,
             accessSlot,
-            HostGroupHeader("远端应用与输入"), publishedAppsCard, microphone.View,
+            HostGroupHeader("远端应用、会话与输入"), deviceSessionCard, publishedAppsCard, microphone.View,
             HostCard("输入与剪贴板", shareClipboard, inputAccessHint, gamepadHint, Flow(requestInputAccess)),
         };
+
+        var privateNetStatus = HostHint("正在读取局域网与私有组网地址…");
+        void RefreshPrivateNetSummary()
+        {
+            var (preferred, additional) = MacHostRuntime.GetConnectionAddresses();
+            var allIps = preferred.Concat(additional).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var tailscaleIps = allIps.Where(ip => ip.StartsWith("100.", StringComparison.Ordinal)).ToArray();
+            privateNetStatus.Text = tailscaleIps.Length > 0
+                ? $"检测到私有组网（Tailscale / CGNAT）地址：{string.Join(" · ", tailscaleIps)}"
+                : allIps.Length > 0
+                    ? $"当前局域网地址：{string.Join(" · ", allIps.Take(3))}。如需跨网直连，可安装 Tailscale 或使用 P2P 邀请。"
+                    : "暂未检测到可用局域网或私有组网地址。";
+        }
+        RefreshPrivateNetSummary();
+        var refreshPrivateNet = new Button { Content = "刷新网络地址" };
+        refreshPrivateNet.Click += (_, _) =>
+        {
+            RefreshAddresses();
+            RefreshPrivateNetSummary();
+        };
+        var privateNetworkCard = HostCard("私有组网（Tailscale / 局域网）", privateNetStatus, Flow(refreshPrivateNet));
         var network = new Control[]
         {
-            HostGroupHeader("连接与远程唤醒"), portsCard, CreateHostWakeCard(),
+            HostGroupHeader("连接与私有组网"), privateNetworkCard, portsCard, CreateHostWakeCard(),
             HostGroupHeader("文件传输"), filesCard,
+        };
+
+        var langPath = Path.Combine(DesktopPlatform.Config, "language.txt");
+        string activeLang = File.Exists(langPath) ? File.ReadAllText(langPath).Trim() : "system";
+        if (activeLang is not ("system" or "zh-CN" or "zh-TW" or "en-US")) activeLang = "system";
+        var langBar = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
+        var langStatus = HostHint("更改将在下次启动或刷新页面时生效。");
+        foreach (var (code, label) in new[]
+        {
+            ("system", "跟随系统"), ("zh-CN", "简体中文"), ("zh-TW", "繁體中文"), ("en-US", "English")
+        })
+        {
+            var radio = new RadioButton
+            {
+                Classes = { "client-filter" },
+                Content = label,
+                GroupName = "MacHostLanguage",
+                IsChecked = activeLang == code,
+                Margin = new Thickness(0, 0, 6, 4),
+            };
+            radio.IsCheckedChanged += (_, _) =>
+            {
+                if (radio.IsChecked != true) return;
+                try
+                {
+                    Directory.CreateDirectory(DesktopPlatform.Config);
+                    File.WriteAllText(langPath, code);
+                    langStatus.Text = $"已保存语言偏好：{label}。";
+                }
+                catch (IOException) { langStatus.Text = "无法保存语言偏好。"; }
+            };
+            langBar.Children.Add(radio);
+        }
+        var languageCard = HostCard("界面语言", langBar, langStatus);
+        var hostVersionText = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "0.1.23";
+        var checkUpdateFromHost = new Button { Content = "检查更新" };
+        checkUpdateFromHost.Click += (_, _) => macWebUpdateButton?.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+        var exportSkillFromHost = new Button { Content = "导出诊断 Skill" };
+        exportSkillFromHost.Click += async (_, _) => await ExportDiagnoseSkillAsync();
+        var versionUpdateCard = HostCard("版本与诊断支持",
+            HostHint($"PiuLink Host · v{hostVersionText}"),
+            Flow(checkUpdateFromHost, exportSkillFromHost));
+        var openSharingPrefs = new Button { Content = "打开系统共享设置" };
+        openSharingPrefs.Click += async (_, _) => await OpenHostItemAsync(
+            () => Launcher.LaunchUriAsync(new Uri("x-apple.systempreferences:com.apple.Sharing-Settings.extension")),
+            "无法打开系统共享设置。");
+        var sshCard = HostCard("OpenSSH 远程终端",
+            HostHint("macOS 端可在「系统设置 → 通用 → 共享 → 远程登录」开启 SSH，客户端即可从设备菜单一键打开终端。"),
+            Flow(openSharingPrefs));
+        var openConfigFolder = new Button { Content = "打开配置目录" };
+        openConfigFolder.Click += async (_, _) => await OpenHostItemAsync(
+            () => Launcher.LaunchUriAsync(new Uri(new DirectoryInfo(DesktopPlatform.Config).FullName)),
+            "无法打开配置目录。");
+        var exportSkillFromAdvanced = new Button { Content = "导出诊断 Skill (ZIP)" };
+        exportSkillFromAdvanced.Click += async (_, _) => await ExportDiagnoseSkillAsync();
+        var advancedConfigExpander = new Expander
+        {
+            Header = "高级配置与诊断包",
+            Content = new StackPanel
+            {
+                Spacing = 10,
+                Children =
+                {
+                    HostHint($"配置目录：{DesktopPlatform.Config}"),
+                    Flow(exportSkillFromAdvanced, openConfigFolder)
+                }
+            }
         };
         var settings = new Control[]
         {
+            HostGroupHeader("语言与版本"), languageCard, versionUpdateCard, sshCard,
             HostGroupHeader("系统权限与自检"), diagnosticsCard,
             HostCard("macOS 权限",
                 HostHint("第一次串流时，macOS 可能提示允许屏幕与系统录音。当前串流会随远程键鼠操作重新检查辅助功能权限。"),
                 Flow(accessibility, recording)),
+            advancedConfigExpander,
             HostGroupHeader("运行日志"), logCard,
+        };
+        readMacHostSettingsSnapshot = async () =>
+        {
+            var (preferred, additional) = MacHostRuntime.GetConnectionAddresses();
+            var allIps = preferred.Concat(additional).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var tailscaleIps = allIps.Where(ip => ip.StartsWith("100.", StringComparison.Ordinal)).ToArray();
+            string inboxPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "PiuLink");
+            string currentLang = File.Exists(langPath) ? File.ReadAllText(langPath).Trim() : "system";
+            if (currentLang is not ("system" or "zh-CN" or "zh-TW" or "en-US")) currentLang = "system";
+
+            MacHostAccessSettings? access = null;
+            IReadOnlyList<MacHostDevice> paired = [];
+            MacHostVirtualDisplayState? vddState = null;
+            MacHostMicrophoneStatus? micStatus = null;
+            string? readError = null;
+            if (host.IsRunning && !closed)
+            {
+                try
+                {
+                    access = await host.ReadDeviceAccessAsync(lifetime.Token);
+                    paired = await host.UpdateDevicesAsync(null, lifetime.Token);
+                    cachedTrustedCount = access.TrustedDevices?.Length ?? 0;
+                    pairedDevices.ItemsSource = paired;
+                }
+                catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException)
+                {
+                    readError = error.Message;
+                }
+                try { vddState = await host.ListVirtualDisplaysAsync(lifetime.Token); }
+                catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException) { }
+                try { micStatus = await host.ReadMicrophoneStatusAsync(lifetime.Token); }
+                catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException) { }
+            }
+
+            var trustedList = access?.TrustedDevices ?? [];
+            var authorizedDevices = trustedList.Select(d => new
+            {
+                Key = $"trusted:{d.Fingerprint}",
+                d.Name,
+                Kind = "trusted",
+                Fingerprint = (string?)d.Fingerprint,
+                PairedId = (string?)null,
+                Trusted = true,
+                Enabled = true
+            }).Concat(paired.Select(d => new
+            {
+                Key = $"paired:{d.Id:D}",
+                Name = d.DisplayName,
+                Kind = "paired",
+                Fingerprint = (string?)null,
+                PairedId = (string?)d.Id.ToString("D"),
+                Trusted = false,
+                d.Enabled
+            })).ToArray();
+
+            string vddText = !host.IsRunning ? "主机未运行"
+                : vddState?.Available == true
+                    ? (vddState.Displays.Length > 0 ? $"已创建 {vddState.Displays.Length} 块" : "可用（未创建）")
+                    : "不可用";
+            string micText = !host.IsRunning ? "主机未运行"
+                : micStatus is { Enabled: true }
+                    ? (micStatus.Active ? "回传中" : $"已启用（{micStatus.DeviceName ?? "虚拟麦克风"}）")
+                    : "未启用";
+
+            return new
+            {
+                Installed = host.IsAvailable,
+                Ready = host.IsRunning && !changing,
+                Running = host.IsRunning,
+                HasPassword = access?.HasPassword ?? hasAccessPassword(),
+                CurrentPassword = access?.CurrentPassword,
+                Port = host.HttpPort,
+                DefaultPort = MacHostPortConfig.DefaultHttpPort,
+                Addresses = allIps.Take(6).ToArray(),
+                VirtualDisplayStatus = vddText,
+                VirtualDisplays = (vddState?.Displays ?? []).Select(d => new { d.Id, d.Width, d.Height, d.Fps }).ToArray(),
+                CanCreateVirtualDisplay = host.IsRunning && vddState?.Available == true,
+                MicrophoneStatus = micText,
+                OpenSshStatus = "系统共享（远程登录）",
+                AuthorizedDeviceCount = authorizedDevices.Length,
+                AuthorizedDevices = authorizedDevices,
+                ActiveStreamCount = activeSession is null ? 0 : 1,
+                ActiveSessionPeer = activeSession?.Address,
+                Fingerprint = access?.HostFingerprint,
+                AutoStart = startAtLogin.IsChecked == true,
+                SilentStart = startHostWithApp.IsChecked == true,
+                RecoverWindows = true,
+                SessionGuardian = sessionGuardian.IsChecked == true,
+                TailscaleStatus = tailscaleIps.Length > 0 ? $"已连接 ({string.Join(", ", tailscaleIps)})" : "未检测到",
+                AllowPublicDirect = webInviteState?.Active == true,
+                CustomPortEnabled = host.HttpPort != MacHostPortConfig.DefaultHttpPort,
+                CustomPort = host.HttpPort,
+                OpenSshRunning = false,
+                CompanionStatus = host.IsRunning ? $"运行中 · {MacHostPortConfig.CompanionPort}" : "未运行",
+                FileTransferStatus = host.IsRunning ? $"运行中 · {MacHostPortConfig.FileTransferPort}" : "未运行",
+                InboxPath = inboxPath,
+                HostLanguage = currentLang,
+                Error = readError
+            };
+        };
+        runMacHostSettingsAction = async (cmd, value, flag) =>
+        {
+            if (closed) return;
+            switch (cmd)
+            {
+                case "refresh":
+                    if (host.IsRunning)
+                    {
+                        await refreshDeviceAccess();
+                        await UpdateDeviceListAsync();
+                        await UpdateSessionAsync();
+                        await refreshInvites();
+                    }
+                    break;
+                case "set-password":
+                    if (host.IsRunning)
+                    {
+                        await SaveAccessAsync(true, string.IsNullOrWhiteSpace(value) ? null : value.Trim(), lifetime.Token);
+                        await refreshDeviceAccess();
+                    }
+                    break;
+                case "untrust-device":
+                    if (host.IsRunning && !string.IsNullOrWhiteSpace(value))
+                    {
+                        var updated = await host.RevokeDeviceTrustAsync(value.Trim(), lifetime.Token);
+                        cachedTrustedCount = updated.TrustedDevices?.Length ?? 0;
+                        await refreshDeviceAccess();
+                    }
+                    break;
+                case "remove-device":
+                    if (host.IsRunning && Guid.TryParse(value, out var removeId) && removeId != Guid.Empty)
+                        pairedDevices.ItemsSource = await host.UpdateDevicesAsync(removeId, lifetime.Token);
+                    else if (host.IsRunning && !string.IsNullOrWhiteSpace(value))
+                    {
+                        var updated = await host.RevokeDeviceTrustAsync(value.Trim(), lifetime.Token);
+                        cachedTrustedCount = updated.TrustedDevices?.Length ?? 0;
+                        await refreshDeviceAccess();
+                    }
+                    break;
+                case "toggle-device":
+                    if (host.IsRunning && Guid.TryParse(value, out var toggleId) && toggleId != Guid.Empty && flag is bool en)
+                        pairedDevices.ItemsSource = await host.UpdateDevicesAsync(toggleId, lifetime.Token, en);
+                    break;
+                case "toggle-autostart":
+                    startAtLogin.IsChecked = flag ?? !(startAtLogin.IsChecked == true);
+                    break;
+                case "toggle-silentstart":
+                    startHostWithApp.IsChecked = flag ?? !(startHostWithApp.IsChecked == true);
+                    break;
+                case "toggle-session-guardian":
+                    if (host.IsRunning)
+                    {
+                        var reply = await host.SetSessionGuardianAsync(flag ?? !(sessionGuardian.IsChecked == true), lifetime.Token);
+                        guardianEnabled = reply.GuardianEnabled;
+                        sessionGuardian.IsChecked = guardianEnabled ?? true;
+                    }
+                    break;
+                case "create-vdd":
+                    if (host.IsRunning)
+                    {
+                        await host.CreateVirtualDisplayAsync(1920, 1080, 60, lifetime.Token);
+                        await UpdateCaptureDisplaysAsync();
+                    }
+                    break;
+                case "remove-vdd":
+                    if (host.IsRunning && uint.TryParse(value, out var vddId))
+                    {
+                        await host.RemoveVirtualDisplayAsync(vddId, lifetime.Token);
+                        await UpdateCaptureDisplaysAsync();
+                    }
+                    break;
+                case "disconnect-stream":
+                    await DisconnectSessionAsync();
+                    break;
+                case "mic-settings":
+                    OpenSection(deviceSection, microphone.View);
+                    break;
+                case "toggle-public-direct":
+                    if (runMacHostInviteAction != null)
+                        await runMacHostInviteAction((flag ?? webInviteState?.Active != true) ? "enable" : "disable");
+                    break;
+                case "save-host-port":
+                    int? nextPort = string.IsNullOrWhiteSpace(value) ? null
+                        : int.TryParse(value.Trim(), out var parsedPort) ? parsedPort : throw new ArgumentException("请输入有效的端口号。");
+                    bool wasRunning = host.IsRunning;
+                    if (wasRunning) await ChangeHostStateAsync(false);
+                    await host.SaveHttpPortAsync(nextPort, lifetime.Token);
+                    if (wasRunning) await ChangeHostStateAsync(true);
+                    break;
+                case "toggle-openssh":
+                    await Launcher.LaunchUriAsync(new Uri("x-apple.systempreferences:com.apple.Sharing-Settings.extension"));
+                    break;
+                case "send-files":
+                    OpenSection(networkSection, filesCard);
+                    break;
+                case "open-inbox":
+                    var inbox = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "PiuLink");
+                    Directory.CreateDirectory(inbox);
+                    await Launcher.LaunchUriAsync(new Uri(inbox));
+                    break;
+                case "set-language":
+                    if (value is "system" or "zh-CN" or "zh-TW" or "en-US")
+                    {
+                        Directory.CreateDirectory(DesktopPlatform.Config);
+                        File.WriteAllText(langPath, value);
+                    }
+                    break;
+                case "open-logs":
+                    OpenSection(preferencesSection, logCard);
+                    break;
+                case "open-console":
+                    OpenSection(overviewSection);
+                    break;
+            }
+            if (!closed) RefreshHostState();
         };
         var tabs = new (string Title, string Subtitle, string Icon, Control[] Controls)[]
         {
@@ -1230,7 +1729,8 @@ public sealed partial class MainWindow
         foreach (var (title, subtitle, icon, children) in tabs)
         {
             var section = new MacBentoPanel([liveSession, hostFeedbackCard, hero, topologyView,
-                publishedAppsCard, diagnosticsCard, filesCard, accessSlot, pairedDevicesCard, .. children.OfType<TextBlock>()]);
+                publishedAppsCard, diagnosticsCard, filesCard, accessSlot, pairedDevicesCard,
+                displayGuideExpander, advancedConfigExpander, .. children.OfType<TextBlock>()]);
             foreach (var child in children) section.Children.Add(child);
             var tab = new RadioButton
             {

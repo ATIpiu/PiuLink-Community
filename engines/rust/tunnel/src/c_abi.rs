@@ -181,7 +181,16 @@ pub unsafe extern "C" fn pl_mobile_read_access_pin(
     host: *const c_char,
     error_out: *mut *mut c_char,
 ) -> *mut c_char {
-    match cstr_to_str(host).and_then(mobile_compat::read_access_pin) {
+    pl_mobile_read_access_pin_at(host, 0, error_out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_mobile_read_access_pin_at(
+    host: *const c_char,
+    companion_port: u16,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    match cstr_to_str(host).and_then(|h| mobile_compat::read_access_pin_at(h, companion_port)) {
         Ok(pin) => CString::new(pin).map(CString::into_raw).unwrap_or(ptr::null_mut()),
         Err(e) => {
             write_out_cstr(error_out, &e);

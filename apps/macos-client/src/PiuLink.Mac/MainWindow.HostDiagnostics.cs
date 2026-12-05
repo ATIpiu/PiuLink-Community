@@ -13,7 +13,8 @@ public sealed partial class MainWindow
         var feedback = HostHint(string.Empty);
         var check = new Button { Content = "检查本机连接" };
         var export = new Button { Content = "导出报告", IsEnabled = false };
-        var content = new StackPanel { Spacing = 10, Children = { summary, rows, Flow(check, export), feedback } };
+        var deviceFooter = HostHint($"本机环境：{PiuLink.Diagnostics.DiagnosticUpload.CollectDeviceSummary()}");
+        var content = new StackPanel { Spacing = 10, Children = { summary, rows, Flow(check, export), feedback, deviceFooter } };
         var view = new Expander { Header = "本机连接诊断", Content = content };
         Avalonia.Automation.AutomationProperties.SetLiveSetting(summary,
             Avalonia.Automation.AutomationLiveSetting.Polite);

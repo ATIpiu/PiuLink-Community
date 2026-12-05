@@ -1,6 +1,6 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             x:Class="PiuLink.Mac.App" RequestedThemeVariant="Light">
+             x:Class="PiuLink.Mac.App" RequestedThemeVariant="Default">
   <Application.Resources>
     <ResourceDictionary>
       <ResourceDictionary.ThemeDictionaries>
@@ -429,7 +429,7 @@
       <Setter Property="BoxShadow" Value="0 14 32 0 #1523323A" />
     </Style>
     <Style Selector="Window.matte-solid Border.matte-device-hero, Window.matte-solid Border.matte-device-group">
-      <Setter Property="Background" Value="#EFF5F3" />
+      <Setter Property="Background" Value="{DynamicResource SurfaceBrush}" />
       <Setter Property="BoxShadow" Value="0 0 0 0 Transparent" />
     </Style>
     <Style Selector="TabControl.matte-settings">
@@ -437,33 +437,33 @@
     </Style>
     <Style Selector="Border.matte-device-group">
       <Setter Property="Padding" Value="15,10" />
-      <Setter Property="Background" Value="#70FFFFFF" />
+      <Setter Property="Background" Value="{DynamicResource RowBrush}" />
       <Setter Property="CornerRadius" Value="17" />
       <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="BorderBrush" Value="#BFFFFFFF" />
+      <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
     </Style>
     <Style Selector="Border.matte-brand-header">
       <Setter Property="BorderThickness" Value="0,0,0,1" />
-      <Setter Property="BorderBrush" Value="#8CFFFFFF" />
+      <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
       <Setter Property="Padding" Value="0,0,0,8" />
     </Style>
     <Style Selector="Button.community-pill">
       <Setter Property="CornerRadius" Value="16" />
-      <Setter Property="Background" Value="#50FFFFFF" />
-      <Setter Property="BorderBrush" Value="#A5FFFFFF" />
+      <Setter Property="Background" Value="{DynamicResource RowBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
       <Setter Property="MinHeight" Value="30" />
       <Setter Property="Padding" Value="11,4" />
       <Setter Property="FontSize" Value="12" />
     </Style>
     <Style Selector="Window.matte-dialog">
-      <Setter Property="Background" Value="#EFF5F3" />
+      <Setter Property="Background" Value="{DynamicResource SurfaceBrush}" />
     </Style>
     <Style Selector="Border.matte-dialog">
       <Setter Property="Padding" Value="24,20" />
       <Setter Property="Background">
         <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
-          <GradientStop Color="#FFFFFF" Offset="0" />
-          <GradientStop Color="#E7F1EF" Offset="1" />
+          <GradientStop Color="{DynamicResource HeroStartColor}" Offset="0" />
+          <GradientStop Color="{DynamicResource HeroEndColor}" Offset="1" />
         </LinearGradientBrush>
       </Setter>
     </Style>

@@ -101,11 +101,11 @@ public partial class MainWindow
             foreach (var (display, isVirtual) in sorted)
             {
                 string name;
-                if (isVirtual) name = VirtualDisplayName(display.Id);
+                if (isVirtual) name = $"#{physicalIndex + 1} {VirtualDisplayName(display.Id)}";
                 else
                 {
                     physicalIndex++;
-                    name = display.Main ? "主屏幕" : $"物理屏幕 {physicalIndex}";
+                    name = display.Main ? $"#{physicalIndex} 主屏幕" : $"#{physicalIndex} 物理屏幕 {physicalIndex}";
                 }
                 bool isTarget = display.Id == target;
                 var detail = $"{display.Width} × {display.Height}";

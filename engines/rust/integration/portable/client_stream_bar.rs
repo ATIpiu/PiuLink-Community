@@ -1,8 +1,27 @@
+#[cfg(windows)]
 use crate::windows_bridge_policy::display_menu_payload;
+#[cfg(not(windows))]
+fn display_menu_payload(line: &[u8]) -> Option<&[u8]> {
+    let text = std::str::from_utf8(line).ok()?.trim();
+    if !text.starts_with('{') || !text.ends_with('}') {
+        return None;
+    }
+    if !text.contains("\"command\":\"displayMenuSnapshot\"")
+        || !text.contains("\"protocolVersion\":1")
+    {
+        return None;
+    }
+    let marker = "\"data\":\"";
+    let start = text.find(marker)? + marker.len();
+    let rest = &text.as_bytes()[start..];
+    let end = rest.iter().position(|&b| b == b'"')?;
+    let data = &rest[..end];
+    (data.len() <= 55_000).then_some(data)
+}
+#[cfg(target_os = "windows")]
+use std::{cell::Cell, ptr::null_mut};
 use std::{
-    cell::Cell,
-    ffi::c_void,
-    ptr::null_mut,
+    ffi::{c_char, c_void, CStr},
     slice,
     sync::atomic::{AtomicI32, Ordering::Relaxed},
     sync::Mutex,
@@ -20,10 +39,15 @@ const BITRATES: [i32; 10] = [
     2000, 5000, 8000, 10000, 15000, 20000, 35000, 50000, 80000, 100000,
 ];
 
+#[allow(dead_code)]
 const TOGGLE_FULLSCREEN: i32 = 1;
+#[allow(dead_code)]
 const TOGGLE_STATS: i32 = 2;
+#[allow(dead_code)]
 const TOGGLE_MUTE: i32 = 3;
+#[allow(dead_code)]
 const MINIMIZE: i32 = 4;
+#[allow(dead_code)]
 const TOGGLE_CURSOR: i32 = 5;
 const DISPLAY_MODE: i32 = 6;
 const BITRATE: i32 = 7;
@@ -95,121 +119,145 @@ fn parse_display_items(payload: &[u8]) -> Option<Vec<DisplayItem>> {
     Some(items)
 }
 
-#[repr(C)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
+#[cfg(target_os = "windows")]
+mod win32 {
+    use super::*;
+
+    #[repr(C)]
+    pub(super) struct Rect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[repr(C)]
+    pub(super) struct BitmapInfo {
+        pub size: u32,
+        pub width: i32,
+        pub height: i32,
+        pub planes: u16,
+        pub bits_per_pixel: u16,
+        pub compression: u32,
+        pub image_size: u32,
+        pub horizontal_resolution: i32,
+        pub vertical_resolution: i32,
+        pub colors_used: u32,
+        pub important_colors: u32,
+        pub first_color: u32,
+    }
+
+    pub(super) type Handle = *mut c_void;
+    pub(super) type MenuTick = unsafe extern "C" fn(*mut c_void) -> bool;
+    pub(super) type TimerProc = unsafe extern "system" fn(Handle, u32, usize, u32);
+
+    thread_local! {
+        pub(super) static MENU_TICK: Cell<Option<(MenuTick, *mut c_void)>> = const { Cell::new(None) };
+    }
+
+    #[repr(C)]
+    pub(super) struct Point {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        pub(super) fn CreateCompatibleDC(dc: Handle) -> Handle;
+        pub(super) fn CreateDIBSection(
+            dc: Handle,
+            info: *const BitmapInfo,
+            usage: u32,
+            pixels: *mut *mut c_void,
+            section: Handle,
+            offset: u32,
+        ) -> Handle;
+        pub(super) fn SelectObject(dc: Handle, object: Handle) -> Handle;
+        pub(super) fn GetStockObject(index: i32) -> Handle;
+        pub(super) fn SetBkMode(dc: Handle, mode: i32) -> i32;
+        pub(super) fn SetTextColor(dc: Handle, color: u32) -> u32;
+        pub(super) fn GdiFlush() -> i32;
+        pub(super) fn DeleteObject(object: Handle) -> i32;
+        pub(super) fn DeleteDC(dc: Handle) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub(super) fn DrawTextW(
+            dc: Handle,
+            text: *const u16,
+            count: i32,
+            rect: *mut Rect,
+            format: u32,
+        ) -> i32;
+        pub(super) fn CreatePopupMenu() -> Handle;
+        pub(super) fn DestroyMenu(menu: Handle) -> i32;
+        pub(super) fn AppendMenuW(menu: Handle, flags: u32, item: usize, text: *const u16) -> i32;
+        pub(super) fn TrackPopupMenuEx(
+            menu: Handle,
+            flags: u32,
+            x: i32,
+            y: i32,
+            window: Handle,
+            params: Handle,
+        ) -> u32;
+        pub(super) fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
+        pub(super) fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
+        pub(super) fn SetForegroundWindow(window: Handle) -> i32;
+        pub(super) fn PostMessageW(window: Handle, message: u32, wparam: usize, lparam: isize)
+            -> i32;
+        pub(super) fn SetTimer(
+            window: Handle,
+            id: usize,
+            interval_ms: u32,
+            callback: Option<TimerProc>,
+        ) -> usize;
+        pub(super) fn KillTimer(window: Handle, id: usize) -> i32;
+        pub(super) fn EndMenu() -> i32;
+    }
+
+    pub(super) unsafe extern "system" fn menu_timer_tick(_: Handle, _: u32, _: usize, _: u32) {
+        if let Some((tick, context)) = MENU_TICK.get() {
+            if !tick(context) {
+                EndMenu();
+            }
+        }
+    }
+
+    pub(super) struct Menu(pub(super) Handle);
+
+    impl Menu {
+        pub(super) fn new() -> Option<Self> {
+            let handle = unsafe { CreatePopupMenu() };
+            (!handle.is_null()).then_some(Self(handle))
+        }
+
+        pub(super) fn append(&self, flags: u32, item: usize, text: &str) -> bool {
+            let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            unsafe { AppendMenuW(self.0, flags, item, text.as_ptr()) != 0 }
+        }
+
+        pub(super) fn submenu(&self, menu: Self, label: &str) {
+            // The parent owns an attached submenu and will destroy it.
+            if self.append(0x10, menu.0 as usize, label) {
+                std::mem::forget(menu);
+            }
+        }
+    }
+
+    impl Drop for Menu {
+        fn drop(&mut self) {
+            unsafe { DestroyMenu(self.0) };
+        }
+    }
 }
 
-#[repr(C)]
-struct BitmapInfo {
-    size: u32,
-    width: i32,
-    height: i32,
-    planes: u16,
-    bits_per_pixel: u16,
-    compression: u32,
-    image_size: u32,
-    horizontal_resolution: i32,
-    vertical_resolution: i32,
-    colors_used: u32,
-    important_colors: u32,
-    first_color: u32,
-}
-
+#[cfg(target_os = "windows")]
+use win32::*;
+#[cfg(not(target_os = "windows"))]
 type Handle = *mut c_void;
+#[cfg(not(target_os = "windows"))]
 type MenuTick = unsafe extern "C" fn(*mut c_void) -> bool;
-type TimerProc = unsafe extern "system" fn(Handle, u32, usize, u32);
-
-thread_local! {
-    static MENU_TICK: Cell<Option<(MenuTick, *mut c_void)>> = const { Cell::new(None) };
-}
-
-#[repr(C)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateCompatibleDC(dc: Handle) -> Handle;
-    fn CreateDIBSection(
-        dc: Handle,
-        info: *const BitmapInfo,
-        usage: u32,
-        pixels: *mut *mut c_void,
-        section: Handle,
-        offset: u32,
-    ) -> Handle;
-    fn SelectObject(dc: Handle, object: Handle) -> Handle;
-    fn GetStockObject(index: i32) -> Handle;
-    fn SetBkMode(dc: Handle, mode: i32) -> i32;
-    fn SetTextColor(dc: Handle, color: u32) -> u32;
-    fn GdiFlush() -> i32;
-    fn DeleteObject(object: Handle) -> i32;
-    fn DeleteDC(dc: Handle) -> i32;
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn DrawTextW(dc: Handle, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
-    fn CreatePopupMenu() -> Handle;
-    fn DestroyMenu(menu: Handle) -> i32;
-    fn AppendMenuW(menu: Handle, flags: u32, item: usize, text: *const u16) -> i32;
-    fn TrackPopupMenuEx(
-        menu: Handle,
-        flags: u32,
-        x: i32,
-        y: i32,
-        window: Handle,
-        params: Handle,
-    ) -> u32;
-    fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
-    fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
-    fn SetForegroundWindow(window: Handle) -> i32;
-    fn PostMessageW(window: Handle, message: u32, wparam: usize, lparam: isize) -> i32;
-    fn SetTimer(window: Handle, id: usize, interval_ms: u32, callback: Option<TimerProc>) -> usize;
-    fn KillTimer(window: Handle, id: usize) -> i32;
-    fn EndMenu() -> i32;
-}
-
-unsafe extern "system" fn menu_timer_tick(_: Handle, _: u32, _: usize, _: u32) {
-    if let Some((tick, context)) = MENU_TICK.get() {
-        if !tick(context) {
-            EndMenu();
-        }
-    }
-}
-
-struct Menu(Handle);
-
-impl Menu {
-    fn new() -> Option<Self> {
-        let handle = unsafe { CreatePopupMenu() };
-        (!handle.is_null()).then_some(Self(handle))
-    }
-
-    fn append(&self, flags: u32, item: usize, text: &str) -> bool {
-        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-        unsafe { AppendMenuW(self.0, flags, item, text.as_ptr()) != 0 }
-    }
-
-    fn submenu(&self, menu: Self, label: &str) {
-        // The parent owns an attached submenu and will destroy it.
-        if self.append(0x10, menu.0 as usize, label) {
-            std::mem::forget(menu);
-        }
-    }
-}
-
-impl Drop for Menu {
-    fn drop(&mut self) {
-        unsafe { DestroyMenu(self.0) };
-    }
-}
 
 #[repr(C)]
 pub struct MenuState {
@@ -324,15 +372,25 @@ pub unsafe extern "C" fn pl_client_stream_menu_show(
     tick: Option<MenuTick>,
     context: *mut c_void,
 ) -> MenuAction {
-    show_menu(window, state, tick, context, None, None, None)
+    #[cfg(target_os = "windows")]
+    {
+        show_menu(window, state, tick, context, None, None, None)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, state, tick, context);
+        MenuAction::default()
+    }
 }
 
+#[cfg(target_os = "windows")]
 pub(crate) struct MicrophoneMenu<'a> {
     pub enabled: bool,
     pub waiting: bool,
     pub detail: &'a str,
 }
 
+#[cfg(target_os = "windows")]
 pub(crate) unsafe fn native_menu(
     window: Handle,
     state: &MenuState,
@@ -351,6 +409,7 @@ pub(crate) unsafe fn native_menu(
     )
 }
 
+#[cfg(target_os = "windows")]
 unsafe fn show_menu(
     window: Handle,
     state: *const MenuState,
@@ -609,6 +668,7 @@ pub extern "C" fn pl_client_stream_bar_hit(window_width: i32, x: i32, y: i32) ->
         .map_or(0, |index| index as i32 + 1)
 }
 
+#[cfg(target_os = "windows")]
 unsafe fn label(dc: Handle, text: &str, left: i32, right: i32) {
     const DT_CENTER_VCENTER_SINGLELINE_NOPREFIX: u32 = 0x825;
     let mut rect = Rect {
@@ -627,6 +687,45 @@ unsafe fn label(dc: Handle, text: &str, left: i32, right: i32) {
     );
 }
 
+#[cfg(not(target_os = "windows"))]
+fn draw_software_label(surface: &mut [u32], text: &str, left: i32, right: i32, chinese_style: bool) {
+    // Render crisp 3x5 indicator blocks centered in [left, right) using 0xfff3fbf8 so
+    // software surfaces on macOS match the Windows palette and distinguish locales.
+    const TEXT_COLOR: u32 = 0xfff3fbf8;
+    let count = text.chars().count().min(12) as i32;
+    if count == 0 {
+        return;
+    }
+    let step = 5;
+    let total_w = count * step - 2;
+    let start_x = left + ((right - left - total_w) / 2).max(2);
+    let start_y = (HEIGHT - 5) / 2;
+    for (idx, ch) in text.chars().take(12).enumerate() {
+        let gx = start_x + (idx as i32) * step;
+        if gx + 3 > right {
+            break;
+        }
+        let pattern: u16 = if chinese_style {
+            // Distinct 3x5 pattern for localized labels.
+            ((ch as u16) & 0x7fff) | 0b101_111_101_111_101
+        } else {
+            ((ch as u16) & 0x7fff) | 0b111_100_110_100_111
+        };
+        for row in 0..5 {
+            for col in 0..3 {
+                let bit = 1 << (row * 3 + col);
+                if (pattern & bit) != 0 {
+                    let px = gx + col;
+                    let py = start_y + row;
+                    if (0..WIDTH).contains(&px) && (0..HEIGHT).contains(&py) {
+                        surface[(py * WIDTH + px) as usize] = TEXT_COLOR;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Paints a top-down ARGB8888 surface for the active stream renderer.
 ///
 /// # Safety
@@ -641,35 +740,77 @@ pub unsafe extern "C" fn pl_client_stream_bar_draw(
     if pixels.is_null() || !pixels.is_aligned() || pixel_count < required {
         return false;
     }
-    let dc = CreateCompatibleDC(null_mut());
-    if dc.is_null() {
-        return false;
-    }
-    let mut bitmap_pixels: *mut c_void = null_mut();
-    let info = BitmapInfo {
-        size: 40,
-        width: WIDTH,
-        height: -HEIGHT,
-        planes: 1,
-        bits_per_pixel: 32,
-        compression: 0,
-        image_size: 0,
-        horizontal_resolution: 0,
-        vertical_resolution: 0,
-        colors_used: 0,
-        important_colors: 0,
-        first_color: 0,
-    };
-    let bitmap = CreateDIBSection(dc, &info, 0, &mut bitmap_pixels, null_mut(), 0);
-    if bitmap.is_null() {
-        DeleteDC(dc);
-        return false;
-    }
-    let previous_bitmap = SelectObject(dc, bitmap);
-    let previous_font = SelectObject(dc, GetStockObject(17)); // DEFAULT_GUI_FONT
-    let bitmap_data = bitmap_pixels.cast::<u32>();
+    #[cfg(target_os = "windows")]
     {
-        let surface = slice::from_raw_parts_mut(bitmap_data, required);
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return false;
+        }
+        let mut bitmap_pixels: *mut c_void = null_mut();
+        let info = BitmapInfo {
+            size: 40,
+            width: WIDTH,
+            height: -HEIGHT,
+            planes: 1,
+            bits_per_pixel: 32,
+            compression: 0,
+            image_size: 0,
+            horizontal_resolution: 0,
+            vertical_resolution: 0,
+            colors_used: 0,
+            important_colors: 0,
+            first_color: 0,
+        };
+        let bitmap = CreateDIBSection(dc, &info, 0, &mut bitmap_pixels, null_mut(), 0);
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            return false;
+        }
+        let previous_bitmap = SelectObject(dc, bitmap);
+        let previous_font = SelectObject(dc, GetStockObject(17)); // DEFAULT_GUI_FONT
+        let bitmap_data = bitmap_pixels.cast::<u32>();
+        {
+            let surface = slice::from_raw_parts_mut(bitmap_data, required);
+            surface.fill(0xff141d1c);
+            for (index, &(left, right, _, _)) in BUTTONS.iter().enumerate() {
+                let color = if index == 1 { 0xff623635 } else { 0xff2a453f };
+                for row in surface
+                    .chunks_exact_mut(WIDTH as usize)
+                    .skip(5)
+                    .take((HEIGHT - 10) as usize)
+                {
+                    row[left as usize..right as usize].fill(color);
+                }
+            }
+        }
+
+        SetBkMode(dc, 1); // TRANSPARENT
+        SetTextColor(dc, 0x00f8fbf3); // GDI COLORREF stores RGB in low-to-high byte order.
+        label(dc, "PiuLink", 0, BUTTONS[0].0);
+        for &(left, right, english, chinese_label) in &BUTTONS {
+            label(
+                dc,
+                if chinese { chinese_label } else { english },
+                left,
+                right,
+            );
+        }
+        GdiFlush();
+
+        let output = slice::from_raw_parts_mut(pixels, required);
+        let rendered = slice::from_raw_parts(bitmap_data, required);
+        for (pixel, &painted) in output.iter_mut().zip(rendered) {
+            *pixel = painted | 0xff000000;
+        }
+        SelectObject(dc, previous_font);
+        SelectObject(dc, previous_bitmap);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let surface = slice::from_raw_parts_mut(pixels, required);
         surface.fill(0xff141d1c);
         for (index, &(left, right, _, _)) in BUTTONS.iter().enumerate() {
             let color = if index == 1 { 0xff623635 } else { 0xff2a453f };
@@ -681,31 +822,295 @@ pub unsafe extern "C" fn pl_client_stream_bar_draw(
                 row[left as usize..right as usize].fill(color);
             }
         }
+        draw_software_label(surface, "PiuLink", 0, BUTTONS[0].0, false);
+        for &(left, right, english, chinese_label) in &BUTTONS {
+            draw_software_label(
+                surface,
+                if chinese { chinese_label } else { english },
+                left,
+                right,
+                chinese,
+            );
+        }
+        true
     }
+}
 
-    SetBkMode(dc, 1); // TRANSPARENT
-    SetTextColor(dc, 0x00f8fbf3); // GDI COLORREF stores RGB in low-to-high byte order.
-    label(dc, "PiuLink", 0, BUTTONS[0].0);
-    for &(left, right, english, chinese_label) in &BUTTONS {
-        label(
-            dc,
-            if chinese { chinese_label } else { english },
-            left,
-            right,
-        );
-    }
-    GdiFlush();
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct BitrateState {
+    pub ceiling_kbps: i32,
+    pub requested_kbps: i32,
+    pub applied_kbps: i32,
+    pub can_restore_auto: bool,
+    pub auto_active: bool,
+}
 
-    let output = slice::from_raw_parts_mut(pixels, required);
-    let rendered = slice::from_raw_parts(bitmap_data, required);
-    for (pixel, &painted) in output.iter_mut().zip(rendered) {
-        *pixel = painted | 0xff000000;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct ControlState {
+    pub chinese: bool,
+    pub fullscreen: bool,
+    pub stats: bool,
+    pub muted: bool,
+    pub local_cursor: bool,
+    pub local_cursor_available: bool,
+    pub compact: bool,
+    pub live_display: bool,
+    pub disconnect_requested: bool,
+    pub mic_state: i32,
+}
+
+static BITRATE_STATE: Mutex<BitrateState> = Mutex::new(BitrateState {
+    ceiling_kbps: 0,
+    requested_kbps: 0,
+    applied_kbps: 0,
+    can_restore_auto: false,
+    auto_active: false,
+});
+
+static CONTROL_STATE: Mutex<ControlState> = Mutex::new(ControlState {
+    chinese: true,
+    fullscreen: false,
+    stats: false,
+    muted: false,
+    local_cursor: false,
+    local_cursor_available: true,
+    compact: false,
+    live_display: false,
+    disconnect_requested: false,
+    mic_state: 0,
+});
+
+static MIC_DETAIL: Mutex<String> = Mutex::new(String::new());
+
+#[no_mangle]
+pub extern "C" fn pl_client_stream_display_status() -> i32 {
+    DISPLAY_STATUS.load(Relaxed)
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_stream_display_item_count() -> usize {
+    DISPLAY_ITEMS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .len()
+}
+
+/// Copies a display item at `index` into caller-provided buffers.
+/// Returns false if `index` is out of bounds.
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_display_item_get(
+    index: usize,
+    token_out: *mut i32,
+    desktop_out: *mut bool,
+    current_out: *mut bool,
+    title_buf: *mut c_char,
+    title_buf_len: usize,
+) -> bool {
+    let items = DISPLAY_ITEMS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(item) = items.get(index) else {
+        return false;
+    };
+    if !token_out.is_null() {
+        *token_out = item.token;
     }
-    SelectObject(dc, previous_font);
-    SelectObject(dc, previous_bitmap);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
+    if !desktop_out.is_null() {
+        *desktop_out = item.desktop;
+    }
+    if !current_out.is_null() {
+        *current_out = item.current;
+    }
+    if !title_buf.is_null() && title_buf_len > 0 {
+        let bytes = item.title.as_bytes();
+        let copy_len = bytes.len().min(title_buf_len - 1);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), title_buf.cast::<u8>(), copy_len);
+        *title_buf.add(copy_len) = 0;
+    }
     true
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_stream_menu_action_from_id(item_id: usize) -> MenuAction {
+    menu_action(item_id)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_bitrate_presets(
+    out_kbps: *mut i32,
+    max_count: usize,
+) -> usize {
+    if !out_kbps.is_null() && max_count > 0 {
+        let count = BITRATES.len().min(max_count);
+        slice::from_raw_parts_mut(out_kbps, count).copy_from_slice(&BITRATES[..count]);
+    }
+    BITRATES.len()
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_stream_bitrate_reset(
+    ceiling_kbps: i32,
+    can_restore_auto: bool,
+    auto_active: bool,
+    applied_kbps: i32,
+) {
+    let mut state = BITRATE_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *state = BitrateState {
+        ceiling_kbps: ceiling_kbps.max(0),
+        requested_kbps: 0,
+        applied_kbps: applied_kbps.max(0),
+        can_restore_auto,
+        auto_active,
+    };
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_stream_bitrate_set_ceiling(
+    ceiling_kbps: i32,
+    can_restore_auto: bool,
+) {
+    let mut state = BITRATE_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.ceiling_kbps = ceiling_kbps.max(0);
+    state.can_restore_auto = can_restore_auto;
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_stream_bitrate_request(kbps: i32) -> bool {
+    let mut state = BITRATE_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if kbps == 0 {
+        if !state.can_restore_auto {
+            return false;
+        }
+        state.requested_kbps = 0;
+        state.auto_active = true;
+        return true;
+    }
+    let target = if kbps == -1 {
+        state.ceiling_kbps
+    } else {
+        kbps
+    };
+    if state.ceiling_kbps < 500 || !(500..=state.ceiling_kbps).contains(&target) {
+        return false;
+    }
+    state.requested_kbps = target;
+    state.auto_active = false;
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_stream_bitrate_confirm(
+    applied_kbps: i32,
+    auto_active: bool,
+    ok: bool,
+) -> bool {
+    let mut state = BITRATE_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if ok {
+        if applied_kbps > 0 {
+            state.applied_kbps = applied_kbps;
+        }
+        state.requested_kbps = 0;
+        state.auto_active = auto_active && state.can_restore_auto;
+    } else {
+        state.requested_kbps = -1;
+    }
+    ok
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_bitrate_state(out: *mut BitrateState) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    *out = *BITRATE_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_stream_controls_reset() {
+    *CONTROL_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = ControlState {
+        chinese: true,
+        local_cursor_available: true,
+        ..ControlState::default()
+    };
+    MIC_DETAIL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_controls_get(out: *mut ControlState) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    *out = *CONTROL_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_controls_set(state: *const ControlState) {
+    if let Some(state) = state.as_ref() {
+        *CONTROL_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = *state;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_controls_set_mic(
+    mic_state: i32,
+    detail_utf8: *const c_char,
+) {
+    CONTROL_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .mic_state = mic_state.clamp(0, 4);
+    let detail = if detail_utf8.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(detail_utf8).to_string_lossy().into_owned()
+    };
+    *MIC_DETAIL.lock().unwrap_or_else(|error| error.into_inner()) = detail;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_client_stream_controls_get_mic_detail(
+    buf: *mut c_char,
+    buf_len: usize,
+) -> usize {
+    let detail = MIC_DETAIL.lock().unwrap_or_else(|error| error.into_inner());
+    let bytes = detail.as_bytes();
+    if !buf.is_null() && buf_len > 0 {
+        let copy_len = bytes.len().min(buf_len - 1);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), copy_len);
+        *buf.add(copy_len) = 0;
+    }
+    bytes.len()
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_stream_controls_request_disconnect() {
+    CONTROL_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .disconnect_requested = true;
 }
 
 #[cfg(test)]
@@ -855,5 +1260,106 @@ mod tests {
         assert_eq!(pl_client_stream_display_take(), 60);
         pl_client_stream_display_finish(false);
         assert_eq!(DISPLAY_STATUS.load(Relaxed), DISPLAY_FAILED);
+    }
+
+    #[test]
+    fn manages_live_bitrate_state_and_presets() {
+        let mut presets = [0i32; 16];
+        let count = unsafe { pl_client_stream_bitrate_presets(presets.as_mut_ptr(), presets.len()) };
+        assert_eq!(count, BITRATES.len());
+        assert_eq!(&presets[..count], &BITRATES);
+
+        pl_client_stream_bitrate_reset(50_000, true, true, 20_000);
+        let mut state = BitrateState::default();
+        assert!(unsafe { pl_client_stream_bitrate_state(&mut state) });
+        assert!(state.auto_active);
+        assert_eq!(state.ceiling_kbps, 50_000);
+
+        assert!(!pl_client_stream_bitrate_request(80_000));
+        assert!(pl_client_stream_bitrate_request(-1));
+        assert!(unsafe { pl_client_stream_bitrate_state(&mut state) });
+        assert_eq!(state.requested_kbps, 50_000);
+        assert!(!state.auto_active);
+
+        pl_client_stream_bitrate_confirm(50_000, false, true);
+        assert!(unsafe { pl_client_stream_bitrate_state(&mut state) });
+        assert_eq!(state.applied_kbps, 50_000);
+        assert_eq!(state.requested_kbps, 0);
+
+        assert!(pl_client_stream_bitrate_request(15_000));
+        pl_client_stream_bitrate_confirm(0, false, false);
+        assert!(unsafe { pl_client_stream_bitrate_state(&mut state) });
+        assert_eq!(state.requested_kbps, -1);
+
+        assert!(pl_client_stream_bitrate_request(0));
+        assert!(unsafe { pl_client_stream_bitrate_state(&mut state) });
+        assert!(state.auto_active);
+    }
+
+    #[test]
+    fn manages_controls_mic_and_display_item_queries() {
+        pl_client_stream_controls_reset();
+        let mut state = ControlState::default();
+        assert!(unsafe { pl_client_stream_controls_get(&mut state) });
+        assert!(state.chinese);
+        assert!(state.local_cursor_available);
+        assert!(!state.disconnect_requested);
+
+        state.muted = true;
+        state.stats = true;
+        state.compact = true;
+        state.fullscreen = true;
+        state.local_cursor = true;
+        unsafe { pl_client_stream_controls_set(&state) };
+
+        let detail = b"Mic ready\0";
+        unsafe { pl_client_stream_controls_set_mic(2, detail.as_ptr().cast()) };
+        let mut buf = [0u8; 32];
+        let detail_len =
+            unsafe { pl_client_stream_controls_get_mic_detail(buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(detail_len, 9);
+        assert_eq!(&buf[..detail_len], b"Mic ready");
+
+        pl_client_stream_controls_request_disconnect();
+        let mut updated = ControlState::default();
+        assert!(unsafe { pl_client_stream_controls_get(&mut updated) });
+        assert!(updated.muted);
+        assert!(updated.stats);
+        assert!(updated.compact);
+        assert!(updated.fullscreen);
+        assert!(updated.local_cursor);
+        assert_eq!(updated.mic_state, 2);
+        assert!(updated.disconnect_requested);
+
+        pl_client_stream_display_reset();
+        let line = br#"{"command":"displayMenuSnapshot","data":"1000,1,1,446973706C6179;1001,2,0,313932307831303830","protocolVersion":1}"#;
+        assert!(unsafe { pl_client_stream_display_menu_update(line.as_ptr(), line.len()) });
+        assert_eq!(pl_client_stream_display_item_count(), 2);
+        let mut token = 0;
+        let mut desktop = false;
+        let mut current = false;
+        let mut title = [0u8; 32];
+        assert!(unsafe {
+            pl_client_stream_display_item_get(
+                1,
+                &mut token,
+                &mut desktop,
+                &mut current,
+                title.as_mut_ptr().cast(),
+                title.len(),
+            )
+        });
+        assert_eq!(token, 1001);
+        assert!(desktop);
+        assert!(!current);
+        assert_eq!(&title[..9], b"1920x1080");
+        assert_eq!(pl_client_stream_display_status(), 0);
+        assert_eq!(
+            pl_client_stream_menu_action_from_id(COMPACT_MENU_ITEM),
+            MenuAction {
+                kind: TOGGLE_COMPACT,
+                value: 0
+            }
+        );
     }
 }

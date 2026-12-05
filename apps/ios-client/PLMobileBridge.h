@@ -75,6 +75,7 @@ MobileSession *MobileStartInvite(NSString *link, NSData *certificate, NSData *ke
 MobileAccessInvite *MobileParseAccessInvite(NSString *link, NSError **error);
 NSString *MobileCertificatePin(NSData *certificate, NSError **error);
 NSString *MobileReadAccessPin(NSString *host, NSError **error);
+NSString *MobileReadAccessPinAt(NSString *host, uint16_t companionPort, NSError **error);
 extern const uint16_t PLDefaultCompanionPort;
 extern const uint16_t PLDefaultGameStreamHTTPSPort;
 extern NSString *const PLMobileBridgeErrorDomain;

@@ -68,6 +68,10 @@ public sealed partial class MainWindow : Window
     private bool closed;
     private LinuxFileSendWindow? fileWindow;
     private HostDisplayInventory? displayInventory;
+    private PiuLink.Updates.UpdateInfo? offeredUpdate;
+    private string? previousInstaller;
+    private Button? macWebUpdateBaseButton;
+    private Process? activeClientStreamProcess;
     private sealed record DisplayChoice(string? Id, string Label)
     {
         public override string ToString() => Label;
@@ -89,7 +93,7 @@ public sealed partial class MainWindow : Window
         this.repository = repository;
         this.useMatteWeb = useMatteWeb;
         bool mac = OperatingSystem.IsMacOS();
-        RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Light;
+        SyncMacThemeVariant();
         Classes.Add("matte-workspace");
         if (mac)
         {
@@ -125,6 +129,7 @@ public sealed partial class MainWindow : Window
         deviceControls.Children.Add(Card("设备管理", Label("已保存的电脑", managedHosts), deviceActions));
         if (OperatingSystem.IsMacOS()) deviceControls.Children.Add(CreateClientWakeCard());
         devices.Children.Add(deviceControls);
+        if (mac) SetClientPageHeader(devices, CreateBackToMatteHomeButton());
 
         connect = Action("开始串流", () => mac ? StartMacConnectionAsync(null) : Stream(), "stream", primary: true);
         refreshApps = Action("刷新应用", RefreshApps, "host");
@@ -165,24 +170,9 @@ public sealed partial class MainWindow : Window
         Avalonia.Automation.AutomationProperties.SetLiveSetting(status, Avalonia.Automation.AutomationLiveSetting.Polite);
         var updateButton = new Button { Content = "检查更新" };
         macWebUpdateButton = updateButton;
-        PiuLink.Updates.UpdateInfo? offeredUpdate = null;
         var chooseBase = new Button { Content = "选择旧安装包", IsVisible = false };
-        string? previousInstaller = null;
-        chooseBase.Click += async (_, _) => {
-            chooseBase.IsEnabled = updateButton.IsEnabled = false;
-            try
-            {
-                var files = await StorageProvider.OpenFilePickerAsync(new Avalonia.Platform.Storage.FilePickerOpenOptions {
-                    Title = "选择以前下载的 PiuLink 安装包", AllowMultiple = false
-                });
-                if (!closed && files.Count == 1 && files[0].Path.IsFile) {
-                    previousInstaller = files[0].Path.LocalPath;
-                    status.Text = $"将复用 {System.IO.Path.GetFileName(previousInstaller)}。";
-                }
-            }
-            catch (Exception error) { if (!closed) status.Text = "无法选择旧安装包：" + error.Message; }
-            finally { chooseBase.IsEnabled = updateButton.IsEnabled = true; }
-        };
+        macWebUpdateBaseButton = chooseBase;
+        chooseBase.Click += async (_, _) => await ChooseUpdateBaseAsync();
         updateButton.Click += async (_, _) => {
             updateButton.IsEnabled = false;
             chooseBase.IsEnabled = false;
@@ -213,14 +203,11 @@ public sealed partial class MainWindow : Window
                 chooseBase.IsEnabled = true;
                 updateButton.Content = offeredUpdate == null ? "检查更新" : "下载更新";
                 updateButton.IsEnabled = true;
+                RefreshWebMatte();
             }
         };
         var keyMappingsButton = new Button { Content = "键盘按键映射" };
-        keyMappingsButton.Click += async (_, _) =>
-        {
-            try { await Engine().OpenKeyboardMappingsAsync(); }
-            catch (Exception error) { status.Text = error.Message; }
-        };
+        keyMappingsButton.Click += async (_, _) => await OpenKeyMappingsAsync();
         var updates = Card("软件更新", Flow(updateButton, chooseBase));
         if (!mac)
             Activated += (_, _) => linuxHostState?.SyncUi?.Invoke();
@@ -232,7 +219,7 @@ public sealed partial class MainWindow : Window
         {
             ToolTip.SetTip(yuv444, "在主机和解码器支持时，保留彩色文字和图形的边缘细节。");
             ToolTip.SetTip(macClipboard, "仅与支持此功能的主机同步串流期间新复制的文字。");
-            SetClientPageHeader(settings, saveSettings);
+            SetClientPageHeader(settings, CreateBackToMatteHomeButton(), saveSettings);
             options.Children.Add(CreateMacClientSettings(keyMappingsButton, displays));
             settings.Children.Add(options);
         }
@@ -255,7 +242,11 @@ public sealed partial class MainWindow : Window
             settings.Children.Add(CreateLinuxClientPortCard());
         }
         var diagnostics = Card("诊断", Action("查看日志", ShowLogs));
-        if (mac) support.Children.Add(CreateMacApplicationSettings(diagnostics, updates));
+        if (mac)
+        {
+            SetClientPageHeader(support, CreateBackToMatteHomeButton());
+            support.Children.Add(CreateMacApplicationSettings(diagnostics, updates));
+        }
         else support.Children.AddRange([updates, diagnostics]);
         // Engine path and format controls must share the connection's busy state.
         controls.PropertyChanged += (_, change) =>
@@ -968,10 +959,12 @@ public sealed partial class MainWindow : Window
                 throw;
             }
             using var process = launched;
+            activeClientStreamProcess = process;
             using var liveMode = reportLiveMode && control is not null
                 ? new LiveModeSession(this, host.Id, companion, control, lease!, process.StandardOutput) : null;
             receiverMayBeRunning = true;
             receiverStarted?.Invoke();
+            RefreshWebMatte();
             status.Text = $"正在启动 {EngineName}…";
             var exit = process.WaitForExitAsync(lifetime.Token);
             if (await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit && process.HasExited)
@@ -1016,6 +1009,8 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
+            activeClientStreamProcess = null;
+            RefreshWebMatte();
             // Closing the managed window can leave the receiver running. Its live lease must stay with it.
             if (control != null && !receiverMayBeRunning)
             {
@@ -1305,5 +1300,96 @@ public sealed partial class MainWindow : Window
             }
         };
         return dialog.ShowDialog(owner);
+    }
+
+    internal void SyncMacThemeVariant(string? theme = null)
+    {
+        var variant = NormalizeMacTheme(theme ?? appearance.Theme) switch
+        {
+            "dark" => Avalonia.Styling.ThemeVariant.Dark,
+            "system" => Avalonia.Styling.ThemeVariant.Default,
+            _ => Avalonia.Styling.ThemeVariant.Light,
+        };
+        RequestedThemeVariant = variant;
+        if (Application.Current is { } app) app.RequestedThemeVariant = variant;
+    }
+
+    private bool HasOfferedUpdate => offeredUpdate != null;
+    private string? OfferedUpdateVersion => offeredUpdate?.Version;
+    private string? PreviousInstallerName => string.IsNullOrEmpty(previousInstaller) ? null : Path.GetFileName(previousInstaller);
+    private bool IsClientStreamActive => activeClientStreamProcess is { HasExited: false } || macStartup != null;
+    private bool IsLiveStreamModeAvailable => liveStreamModeButton.IsVisible;
+
+    private async Task ChooseUpdateBaseAsync()
+    {
+        if (macWebUpdateBaseButton != null) macWebUpdateBaseButton.IsEnabled = false;
+        if (macWebUpdateButton != null) macWebUpdateButton.IsEnabled = false;
+        try
+        {
+            var files = await StorageProvider.OpenFilePickerAsync(new Avalonia.Platform.Storage.FilePickerOpenOptions
+            {
+                Title = "选择以前下载的 PiuLink 安装包",
+                AllowMultiple = false
+            });
+            if (!closed && files.Count == 1 && files[0].Path.IsFile)
+            {
+                previousInstaller = files[0].Path.LocalPath;
+                status.Text = $"将复用 {Path.GetFileName(previousInstaller)}。";
+                RefreshWebMatte();
+            }
+        }
+        catch (Exception error)
+        {
+            if (!closed) status.Text = "无法选择旧安装包：" + error.Message;
+        }
+        finally
+        {
+            if (macWebUpdateBaseButton != null) macWebUpdateBaseButton.IsEnabled = true;
+            if (macWebUpdateButton != null) macWebUpdateButton.IsEnabled = true;
+        }
+    }
+
+    private async Task OpenKeyMappingsAsync()
+    {
+        try { await Engine().OpenKeyboardMappingsAsync(); }
+        catch (Exception error) { status.Text = error.Message; }
+    }
+
+    private async Task PickEnginePathAsync()
+    {
+        var files = await StorageProvider.OpenFilePickerAsync(new Avalonia.Platform.Storage.FilePickerOpenOptions
+        {
+            Title = $"选择{EngineName}",
+            AllowMultiple = false
+        });
+        if (closed || files.Count != 1 || !files[0].Path.IsFile) return;
+        engine.Text = files[0].Path.LocalPath;
+        status.Text = $"已选择{EngineName}：{Path.GetFileName(engine.Text)}。";
+        RefreshWebMatte();
+    }
+
+    private bool SelectHostDisplay(string? id)
+    {
+        var choice = hostDisplay.Items.OfType<DisplayChoice>()
+            .FirstOrDefault(item => string.Equals(item.Id ?? "", id ?? "", StringComparison.Ordinal));
+        if (choice == null) return false;
+        hostDisplay.SelectedItem = choice;
+        return true;
+    }
+
+    private async Task SaveWakeMacAsync(string? macInput)
+    {
+        if (wakeAddress != null) wakeAddress.Text = macInput?.Trim() ?? "";
+        await SaveClientWakeAddressAsync();
+    }
+
+    private void DisconnectActiveClientStream()
+    {
+        macStartup?.Cancel();
+        if (activeClientStreamProcess is { HasExited: false } proc)
+        {
+            try { proc.Kill(entireProcessTree: true); }
+            catch (Exception error) when (error is InvalidOperationException or NotSupportedException or System.ComponentModel.Win32Exception) { }
+        }
     }
 }

@@ -146,12 +146,15 @@ def integrate_client_engine(source):
     app = source / "app"
     streaming = app / "streaming"
     header = "receiver-client-engine.h"
-    for name in (header, "receiver-client-engine.cpp"):
+    for name in (header, "receiver-client-engine.cpp", "MacStreamBar.mm"):
         shutil.copy2(INSTALLERS / name, streaming / name)
     shutil.copy2(CORE / "piulink_portable.h", streaming)
+    shutil.copy2(CORE / "piulink_client_stream_bar.h", streaming)
 
     with (app / "app.pro").open("a") as project:
         project.write("\nmacx: SOURCES += streaming/receiver-client-engine.cpp\n")
+        project.write("macx: OBJECTIVE_SOURCES += streaming/MacStreamBar.mm\n")
+        project.write("macx: LIBS += -framework Cocoa -framework AppKit\n")
     session = streaming / "session.cpp"
     replace_once(session, "int err = LiStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,\n"
                  "                                &m_VideoCallbacks, &m_AudioCallbacks,\n"

@@ -420,6 +420,7 @@ internal sealed class MacHostRuntime : IDisposable
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
                 await started.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
+                await RevokeUntrustedPairedDevicesAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (Exception error)
             {
@@ -455,6 +456,7 @@ internal sealed class MacHostRuntime : IDisposable
         await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (IsRunning) await RevokeUntrustedPairedDevicesAsync(cancellationToken).ConfigureAwait(false);
             await StopProcessAsync().ConfigureAwait(false);
             lock (state) lastError = null;
         }
@@ -472,6 +474,99 @@ internal sealed class MacHostRuntime : IDisposable
 
     internal Task<IReadOnlyList<MacHostDevice>> RevokeAllDevicesAsync(CancellationToken cancellationToken) =>
         RequestDevicesAsync(request => $"unpair-all {request:D}", cancellationToken);
+
+    internal async Task RevokeUntrustedPairedDevicesAsync(CancellationToken cancellationToken)
+    {
+        if (!IsRunning) return;
+        var untrustedCerts = ReadUntrustedDeviceCertificates();
+        if (untrustedCerts.Count == 0) return;
+        var pairedIds = ReadMatchingPairedDeviceIds(untrustedCerts);
+        foreach (var id in pairedIds)
+        {
+            if (!IsRunning || cancellationToken.IsCancellationRequested) break;
+            try { await UpdateDevicesAsync(id, cancellationToken).ConfigureAwait(false); }
+            catch (IOException) { }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
+        }
+    }
+
+    private HashSet<string> ReadUntrustedDeviceCertificates()
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var path = Path.Combine(profile, "device-access.json");
+        if (!File.Exists(path)) return result;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            if (!doc.RootElement.TryGetProperty("devices", out var devices) || devices.ValueKind != JsonValueKind.Array)
+                return result;
+            var trusted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var device in devices.EnumerateArray())
+            {
+                if (!device.TryGetProperty("certificate", out var certElement) || certElement.ValueKind != JsonValueKind.Array)
+                    continue;
+                var bytes = new byte[32];
+                int index = 0;
+                foreach (var item in certElement.EnumerateArray())
+                {
+                    if (index >= 32 || !item.TryGetByte(out var b)) { index = -1; break; }
+                    bytes[index++] = b;
+                }
+                if (index != 32) continue;
+                var hex = Convert.ToHexString(bytes);
+                bool isTrusted = device.TryGetProperty("trusted", out var trustFlag) && trustFlag.ValueKind == JsonValueKind.True;
+                if (isTrusted) trusted.Add(hex);
+                else result.Add(hex);
+            }
+            result.ExceptWith(trusted);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+        return result;
+    }
+
+    private List<Guid> ReadMatchingPairedDeviceIds(HashSet<string> targetCertHashes)
+    {
+        var ids = new List<Guid>();
+        var path = Path.Combine(profile, "state.json");
+        if (!File.Exists(path)) return ids;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            if (!doc.RootElement.TryGetProperty("root", out var root) ||
+                !root.TryGetProperty("named_devices", out var named) ||
+                named.ValueKind != JsonValueKind.Array)
+                return ids;
+            foreach (var entry in named.EnumerateArray())
+            {
+                if (!entry.TryGetProperty("uuid", out var uuidProp) || uuidProp.ValueKind != JsonValueKind.String ||
+                    !Guid.TryParse(uuidProp.GetString(), out var deviceId) || deviceId == Guid.Empty)
+                    continue;
+                if (!entry.TryGetProperty("cert", out var certProp) || certProp.ValueKind != JsonValueKind.String ||
+                    certProp.GetString() is not { } pem)
+                    continue;
+                if (TryHashPemCertificate(pem) is { } hash && targetCertHashes.Contains(hash))
+                    ids.Add(deviceId);
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+        return ids;
+    }
+
+    private static string? TryHashPemCertificate(string pem)
+    {
+        const string begin = "-----BEGIN CERTIFICATE-----";
+        const string end = "-----END CERTIFICATE-----";
+        int start = pem.IndexOf(begin, StringComparison.Ordinal);
+        int finish = pem.IndexOf(end, StringComparison.Ordinal);
+        if (start < 0 || finish <= start) return null;
+        var base64 = string.Concat(pem[(start + begin.Length)..finish].Where(c => !char.IsWhiteSpace(c)));
+        try
+        {
+            var der = Convert.FromBase64String(base64);
+            return Convert.ToHexString(SHA256.HashData(der));
+        }
+        catch (FormatException) { return null; }
+    }
 
     private async Task<IReadOnlyList<MacHostDevice>> RequestDevicesAsync(Func<Guid, string> command,
         CancellationToken cancellationToken)

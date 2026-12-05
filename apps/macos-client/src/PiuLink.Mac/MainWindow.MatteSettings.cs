@@ -41,6 +41,7 @@ public sealed partial class MainWindow
         Classes.Set("matte-solid", solid);
         if (macWallpaper != null) macWallpaper.IsVisible = !solid;
         Classes.Set("matte-reduced-motion", appearance.ReducedMotion);
+        SyncMacThemeVariant();
         RefreshWebMatte();
     }
 

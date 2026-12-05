@@ -751,6 +751,9 @@ public sealed partial class MainWindow
         page.Children.Insert(0, header);
     }
 
+    private Button CreateBackToMatteHomeButton() =>
+        ClientButton("← 返回简洁主页", () => returnToClientConnection?.Invoke());
+
     private static Button ClientButton(string title, Action run, bool primary = false)
     {
         var button = new Button { Content = title };

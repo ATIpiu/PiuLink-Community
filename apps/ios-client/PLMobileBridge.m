@@ -22,6 +22,7 @@ extern char *pl_mobile_windows_session_display(const char *, uint16_t, const cha
 extern char *pl_mobile_parse_access_invite(const char *, char **);
 extern char *pl_mobile_certificate_pin(const uint8_t *, size_t, char **);
 extern char *pl_mobile_read_access_pin(const char *, char **);
+extern char *pl_mobile_read_access_pin_at(const char *, uint16_t, char **);
 extern char *pl_mobile_read_pinned_server_info(const char *, uint16_t, const char *, const uint8_t *, size_t,
     const uint8_t *, size_t, char **);
 extern char *pl_mobile_authorize_device_at(const char *, uint16_t, const char *, const uint8_t *, size_t,
@@ -262,6 +263,12 @@ NSString *MobileReadAccessPin(NSString *host, NSError **error) {
     return PLTakeReply(raw, rawError, error);
 }
 
+NSString *MobileReadAccessPinAt(NSString *host, uint16_t companionPort, NSError **error) {
+    char *rawError = NULL;
+    char *raw = pl_mobile_read_access_pin_at(host.UTF8String, companionPort, &rawError);
+    return PLTakeReply(raw, rawError, error);
+}
+
 const uint16_t PLDefaultCompanionPort = 48011;
 const uint16_t PLDefaultGameStreamHTTPSPort = 48984;
 static const uint16_t PLLegacyGameStreamHTTPSPort = 47984;
@@ -354,7 +361,8 @@ uint16_t PLResolveEnrollmentCompanionPort(NSString *host, uint16_t httpsPort, NS
         // The GameStream TLS listener may reject a first-time client before its device
         // is authorized. A same-host discovery hint is usable only for the companion
         // handshake, which verifies the supplied SPKI before producing a device proof.
-        uint16_t fallback = sameHostHint ?: (PLIsStandardGameStreamHTTPSPort(servicePort) ? PLDefaultCompanionPort : 0);
+        uint16_t fallback = sameHostHint ?: (servicePort == PLDefaultGameStreamHTTPSPort ? (uint16_t)(PLDefaultGameStreamHTTPSPort + 27)
+            : (servicePort == PLLegacyGameStreamHTTPSPort ? PLDefaultCompanionPort : 0));
         PLFinishCall(rawError, fallback != 0, error);
         if (sameHostHint) {
             Log(LOG_I, @"First-use Host enrollment will verify the certificate on companion port %u", (unsigned)fallback);

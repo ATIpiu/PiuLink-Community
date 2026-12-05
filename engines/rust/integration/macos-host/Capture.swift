@@ -73,7 +73,7 @@ private enum Codec: String {
     }
 
     var encoderSpecification: CFDictionary? {
-        hdr || fullChroma ? [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true] as CFDictionary : nil
+        [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true] as CFDictionary
     }
 
     var imageBufferAttributes: CFDictionary? {
@@ -85,7 +85,9 @@ private enum Codec: String {
     var matrix: CFString { hdr ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2 }
 
     func configureProfile(_ encoder: VTCompressionSession) throws {
-        try setEncoderProperty(encoder, kVTCompressionPropertyKey_ProfileLevel, profile)
+        if self != .av1 {
+            try setEncoderProperty(encoder, kVTCompressionPropertyKey_ProfileLevel, profile)
+        }
         if hdr || fullChroma {
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_ColorPrimaries, primaries)
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_TransferFunction, transfer)
@@ -336,9 +338,13 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         do {
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
+            _ = VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps * 2))
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate))
+            let bytesPerSecond = max(bitrate / 8, 125_000)
+            let dataRateLimits: [NSNumber] = [NSNumber(value: bytesPerSecond * 3 / 2), NSNumber(value: 1)]
+            _ = VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
             try codec.configureProfile(encoder)
             let preparation = VTCompressionSessionPrepareToEncodeFrames(encoder)
             guard preparation == noErr else {
@@ -804,9 +810,7 @@ private struct Capture {
                 if Codec.supportsHDRCapture && supportsEncoder(.hevcMain10) { supported.append(.hevcMain10) }
                 if supportsEncoder(.hevc444) { supported.append(.hevc444) }
                 if Codec.supportsHDRCapture && supportsEncoder(.hevc444Main10) { supported.append(.hevc444Main10) }
-                #if PIULINK_AV1
-                if Av1Encoder.supportsCapture() { supported.append(.av1) }
-                #endif
+                if supportsEncoder(.av1) { supported.append(.av1) }
                 print(supported.map(\.rawValue).joined(separator: " "))
                 return
             }

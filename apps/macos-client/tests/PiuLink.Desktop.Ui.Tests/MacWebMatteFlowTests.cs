@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Avalonia.Controls;
+using Avalonia.Styling;
 using Avalonia.VisualTree;
 using PiuLink.Client.Core.Models;
 using PiuLink.Client.Core.Storage;
@@ -48,6 +49,10 @@ internal sealed class MacWebMatteFlowTests(MacMatteWebHost web, CancellationToke
             var added = await page.CheckDeviceAsync(repository);
             await page.CheckSettingsAsync(repository, added.Id);
             await page.CheckRoutesAsync(repository, added.Id);
+            await page.CheckParityControlsAsync(window, repository, added.Id);
+            await page.CheckLiveStreamModalAsync(window);
+            await page.CheckHostServiceCardAsync();
+            await page.CheckUnifiedHostSettingsModalAsync(window);
 
             await page.Click("#p-connect-main");
             await page.WaitFor($"!!document.querySelector({Js(ActiveSheet + "[data-action=answer-confirm]")})", "connection confirmation");
@@ -237,6 +242,232 @@ internal sealed class MacWebMatteFlowTests(MacMatteWebHost web, CancellationToke
         await Action("routes", ActiveMenu);
         await WaitFor("state.modal === 'routes' && document.querySelector('#p-route-label').value === ''", "closed route sheet discards its unfinished draft");
         await Action("close", ActiveSheet);
+        await WaitFor("document.querySelector('#p-overlay').hidden", "close routes modal before live-stream test");
+    }
+
+    private async Task CheckParityControlsAsync(MainWindow window, JsonHostRepository repository, Guid id)
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("PIULINK_SCREENSHOT_DIR");
+        async Task CaptureAsync(string name)
+        {
+            if (string.IsNullOrWhiteSpace(screenshotDir)) return;
+            Directory.CreateDirectory(screenshotDir);
+            await Task.Delay(350, token);
+            string path = Path.Combine(screenshotDir, name + ".png");
+            window.CaptureMatteWorkspace(path);
+        }
+
+        // 1. Home Footer, Header Settings Popover & Host Quick-Card parity
+        await WaitFor("!!document.querySelector('#p-footer')?.textContent.includes('客户端与被控端一体化工作台 · 默认端口') && !!document.querySelector('#p-footer [data-action=export-skill]')",
+            "footer shows Windows-parity title and export-skill action");
+        await WaitFor("document.querySelectorAll('.p-settings-popover .p-settings-pop-item').length === 2 && !!document.querySelector('.p-settings-popover [data-action=settings]') && !!document.querySelector('.p-settings-popover [data-action=host-settings]')",
+            "header settings popover exposes 2 Windows-parity entries (client settings and host settings)");
+        await WaitFor("!!document.querySelector('aside.p-host-home-card') && !document.querySelector('.p-quick-tools-section') && !document.querySelector('[data-action=host-console]') && !document.querySelector('[data-action=host-displays]') && (!state.hostSummary?.available || (!!document.querySelector('#p-host-settings-btn') && !!document.querySelector('#p-host-invite-switch')))",
+            "host quick-card shows lean MatteHomeStage controls without separate host page links");
+        await CaptureAsync("mac-matte-home");
+        Assert(true, "WebKit home renders Windows-parity footer, 2-item settings popover, and lean Host Quick-Card");
+
+        // 2. Stream Settings parity
+        await Action("settings");
+        await WaitFor("state.modal === 'settings'", "open settings for parity checks");
+        await Click("[data-action=settings-tab][data-tab=stream]");
+        await WaitFor("!!document.querySelector('select[data-setting=audioMode]') && !!document.querySelector('input[data-setting=framePacing]') && !!document.querySelector('input[data-setting=audioOnHost]') && !!document.querySelector('input[data-setting=muteOnBlur]') && !!document.querySelector('input[data-setting=multipleGamepads]') && !!document.querySelector('input[data-setting=macClipboard]') && !!document.querySelector('select[data-setting=displayId]') && !!document.querySelector('[data-action=key-mappings]') && !!document.querySelector('#p-engine-path')",
+            "stream settings tab exposes all Windows-parity controls");
+        await Fill("select[data-setting=audioMode]", "5.1-surround", "change");
+        await Click(ActiveSheet + "input[data-setting=framePacing]");
+        await Click(ActiveSheet + "input[data-setting=macClipboard]");
+        await CaptureAsync("mac-matte-settings-stream");
+        await Action("save-settings", ActiveSheet);
+        await WaitFor("!state.busy && state.stream.audioMode === '5.1-surround' && state.stream.framePacing === true && state.stream.macClipboard === true",
+            "persist new stream settings");
+        var savedStream = (await repository.LoadAsync(token)).Single(host => host.Id == id).StreamSettings!;
+        Assert(savedStream.AudioConfiguration == "5.1-surround" && savedStream.FramePacing && savedStream.MacClipboardOptIn,
+            "WebKit persists audioMode, framePacing, and macClipboard settings");
+
+        // 3. Diagnostics & Appearance Theme Sync parity
+        await Click("[data-action=settings-tab][data-tab=diagnostics]");
+        await WaitFor("!!document.querySelector('[data-action=refresh-logs]') && !!document.querySelector('[data-action=copy-logs]') && !!document.querySelector('[data-action=open-log-dir]') && !!document.querySelector('[data-action=clear-logs]') && !!document.querySelector('[data-action=diagnostics]') && !!document.querySelector('[data-action=export-skill]') && !!document.querySelector('.p-log-box')",
+            "diagnostics tab exposes logs toolbar, log viewer, upload, and skill export");
+        await Click("[data-action=settings-tab][data-tab=appearance]");
+        await Click("[data-action=set-theme][data-tab=dark]");
+        await WaitFor("document.querySelector('#piulink-demo').dataset.piuTheme === 'dark'", "switch WebMatte theme to dark");
+        Assert(window.RequestedThemeVariant == ThemeVariant.Dark, "Avalonia window RequestedThemeVariant syncs to Dark");
+        await Action("close", ActiveSheet);
+        await CaptureAsync("mac-matte-home-dark");
+
+        // Restore light theme for subsequent tests
+        await Action("settings");
+        await WaitFor("state.modal === 'settings'", "reopen settings to restore light theme");
+        await Click("[data-action=settings-tab][data-tab=appearance]");
+        await Click("[data-action=set-theme][data-tab=light]");
+        await WaitFor("document.querySelector('#piulink-demo').dataset.piuTheme === 'light'", "restore WebMatte theme to light");
+        Assert(window.RequestedThemeVariant == ThemeVariant.Light, "Avalonia window RequestedThemeVariant syncs back to Light");
+        await Action("close", ActiveSheet);
+
+        // 4. Device & WoL + File Send parity
+        await Action("menu");
+        await Action("routes", ActiveMenu);
+        await WaitFor("state.modal === 'routes' && !!document.querySelector('#p-wake-mac') && !!document.querySelector('[data-action=save-wake-mac]') && !!document.querySelector('[data-action=read-wake-mac]') && !!document.querySelector('[data-action=transfer]') && !!document.querySelector('[data-action=transfer-folder]')",
+            "routes modal exposes WoL MAC controls and file/folder transfer");
+        await Fill("#p-wake-mac", "AA:BB:CC:DD:EE:FF");
+        await CaptureAsync("mac-matte-routes-wol");
+        await Action("save-wake-mac", ActiveSheet);
+        await WaitFor("state.selected?.macAddress === 'AA:BB:CC:DD:EE:FF' && !state.busy", "save WoL MAC address");
+        var savedMac = (await repository.LoadAsync(token)).Single(host => host.Id == id).MacAddress;
+        Assert(savedMac == "AA:BB:CC:DD:EE:FF", "WebKit persists Wake-on-LAN MAC address on disk");
+        await Action("close", ActiveSheet);
+        await WaitFor("document.querySelector('#p-overlay').hidden", "close routes modal before live-stream test");
+    }
+
+    private async Task CheckLiveStreamModalAsync(MainWindow window)
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("PIULINK_SCREENSHOT_DIR");
+        async Task CaptureAsync(string name)
+        {
+            if (string.IsNullOrWhiteSpace(screenshotDir)) return;
+            Directory.CreateDirectory(screenshotDir);
+            await Task.Delay(350, token);
+            window.CaptureMatteWorkspace(Path.Combine(screenshotDir, name + ".png"));
+        }
+
+        const string livePayload = """
+            {
+                active: true,
+                available: true,
+                busy: false,
+                autoBitrate: true,
+                bitrateKbps: 20000,
+                ceilingKbps: 80000,
+                bitratePresetsMbps: [2, 5, 8, 10, 15, 20, 35, 50],
+                bitrateStatus: '主机已确认',
+                displayDetail: '当前输出：主显示器 (1920x1080 @ 60 Hz)',
+                resolutions: ['1280x720', '1920x1080', '2560x1440', '3840x2160'],
+                fpsOptions: [30, 60, 90, 120, 144, 165],
+                currentW: 1920,
+                currentH: 1080,
+                currentFps: 60,
+                outputs: [
+                    { key: 'disp-1', name: '主显示器', virtual: false, capture: true, active: true, captureAllowed: true },
+                    { key: 'disp-2', name: '虚拟屏 1', virtual: true, capture: false, active: true, captureAllowed: true, removeAllowed: true }
+                ],
+                canCreateVirtualDisplay: true,
+                windowsSuperScreen: false,
+                muted: false,
+                micState: 'off',
+                localCursor: false,
+                hud: false,
+                compact: false,
+                fullscreen: false,
+                telemetry: { fps: 60, renderedFps: 60, receivedMbps: 18.5, lossPercent: 0, rttMs: 4 }
+            }
+            """;
+
+        Evaluate($"window.PiuLinkRender({{ ...state, liveStream: {livePayload} }});");
+
+        await WaitFor("!!document.querySelector('[data-action=live-drawer]') && !!document.querySelector('[data-action=live-stream-mode]') && !!document.querySelector('[data-action=disconnect-stream]') && document.body.innerText.includes('串流进行中')",
+            "active stream banner shows telemetry and live controls");
+        await CaptureAsync("mac-matte-home-streaming");
+        Assert(true, "WebKit home renders active stream banner with live telemetry and controls");
+
+        Evaluate($"window.PiuLinkRender({{ ...state, modal: 'live-stream', liveStream: {livePayload} }});");
+        await WaitFor("state.modal === 'live-stream'", "open live-stream control modal");
+        await WaitFor("!!document.querySelector('[data-action=live-cmd][data-cmd=set-auto-bitrate]') && !!document.querySelector('[data-action=live-cmd][data-cmd=set-bitrate]')",
+            "live-stream modal exposes bitrate controls");
+        await WaitFor("!!document.querySelector('#p-live-res') && !!document.querySelector('#p-live-fps') && !!document.querySelector('[data-action=live-apply-mode]') && !!document.querySelector('[data-action=live-cmd][data-cmd=capture-output]') && !!document.querySelector('[data-action=live-cmd][data-cmd=create-virtual]') && !!document.querySelector('[data-action=live-cmd][data-cmd=toggle-super-screen]')",
+            "live-stream modal exposes display and FPS controls");
+        await WaitFor("!!document.querySelector('[data-action=live-cmd][data-cmd=toggle-mute]') && !!document.querySelector('[data-action=live-cmd][data-cmd=toggle-mic]') && !!document.querySelector('[data-action=live-cmd][data-cmd=toggle-cursor]') && !!document.querySelector('[data-action=live-cmd][data-cmd=toggle-hud]') && !!document.querySelector('[data-action=live-cmd][data-cmd=toggle-compact]') && !!document.querySelector('[data-action=live-cmd][data-cmd=toggle-fullscreen]')",
+            "live-stream modal exposes mute, mic, cursor, HUD, compact, and fullscreen controls");
+        await CaptureAsync("mac-matte-live-stream-modal");
+        Assert(true, "WebKit live-stream modal exposes all in-stream bitrate, display, audio, mic, and window controls");
+
+        Evaluate("window.PiuLinkRender({ ...state, modal: '', liveStream: { active: false, available: false } });");
+        await WaitFor("document.querySelector('#p-overlay').hidden && !document.querySelector('[data-action=live-drawer]')",
+            "restore home state after live-stream modal test");
+    }
+
+    private async Task CheckHostServiceCardAsync()
+    {
+        Evaluate("""
+            window.__savedHostState = state.hostSummary;
+            window.PiuLinkRender({
+                ...state,
+                hostSummary: {
+                    available: true,
+                    running: true,
+                    canStart: true,
+                    inviteActive: false,
+                    machineName: 'TestMacHost'
+                }
+            });
+        """);
+        await WaitFor(
+            "!!document.querySelector('#p-host-service-switch:checked') && " +
+            "document.querySelector('aside.p-host-home-card').innerText.includes('被控服务运行中 · 局域网可连接') && " +
+            "!!document.querySelector('#p-host-invite-switch:not(:checked):not(:disabled)') && " +
+            "document.querySelector('aside.p-host-home-card').innerText.includes('开启邀请（仅 P2P 链接/二维码）')",
+            "host quick-card shows running service switch and separate P2P invite switch");
+
+        Evaluate("""
+            window.PiuLinkRender({
+                ...state,
+                hostSummary: {
+                    available: true,
+                    running: false,
+                    canStart: true,
+                    inviteActive: false,
+                    machineName: 'TestMacHost'
+                }
+            });
+        """);
+        await WaitFor(
+            "!!document.querySelector('#p-host-service-switch:not(:checked)') && " +
+            "document.querySelector('aside.p-host-home-card').innerText.includes('被控服务已停止 · 不可连接') && " +
+            "!!document.querySelector('#p-host-invite-switch:disabled')",
+            "host quick-card shows stopped service switch and disables P2P invite switch");
+        Assert(true, "WebKit host quick-card separates 被控服务 switch from 开启邀请（仅 P2P 链接/二维码）");
+
+        Evaluate("window.PiuLinkRender({ ...state, hostSummary: window.__savedHostState });");
+        await WaitFor("!!document.querySelector('aside.p-host-home-card')", "restore host card state");
+    }
+
+    private async Task CheckUnifiedHostSettingsModalAsync(MainWindow window)
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("PIULINK_SCREENSHOT_DIR");
+        async Task CaptureAsync(string name)
+        {
+            if (string.IsNullOrWhiteSpace(screenshotDir)) return;
+            Directory.CreateDirectory(screenshotDir);
+            await Task.Delay(350, token);
+            window.CaptureMatteWorkspace(Path.Combine(screenshotDir, name + ".png"));
+        }
+
+        await Action("settings");
+        await WaitFor("state.modal === 'settings'", "open unified settings modal");
+        await WaitFor("!!document.querySelector('.p-scope-switch [data-action=settings-scope][data-scope=client]') && !!document.querySelector('.p-scope-switch [data-action=settings-scope][data-scope=host]')",
+            "settings modal shows unified p-scope-switch");
+        await Click("[data-action=settings-scope][data-scope=host]");
+        await WaitFor("document.querySelector('.p-host-status-grid')?.children.length === 8",
+            "host settings scope renders 8-tile status grid");
+        await WaitFor("!!document.querySelector('[data-action=host-tab][data-tab=security]') && !!document.querySelector('[data-action=host-tab][data-tab=display]') && !!document.querySelector('[data-action=host-tab][data-tab=network]') && !!document.querySelector('[data-action=host-tab][data-tab=files]')",
+            "host settings scope renders all 4 tabs (security, display, network, files)");
+        await CaptureAsync("mac-matte-host-settings");
+
+        await Click("[data-action=host-tab][data-tab=display]");
+        await WaitFor("!!document.querySelector('[data-host-toggle=toggle-autostart]') && !!document.querySelector('[data-action=host-settings-cmd][data-cmd=create-vdd]')",
+            "host display tab shows runtime toggles and virtual display controls");
+
+        await Click("[data-action=host-tab][data-tab=network]");
+        await WaitFor("!!document.querySelector('[data-host-toggle=toggle-public-direct]') && !!document.querySelector('[data-action=host-settings-cmd][data-cmd=toggle-openssh]')",
+            "host network tab shows public direct and OpenSSH controls");
+
+        await Click("[data-action=host-tab][data-tab=files]");
+        await WaitFor("!!document.querySelector('[data-action=host-settings-cmd][data-cmd=send-files]') && !!document.querySelector('[data-action=host-settings-cmd][data-cmd=open-inbox]') && !!document.querySelector('[data-action=host-settings-cmd][data-cmd=open-logs]')",
+            "host files tab shows file transfer, inbox, and logs controls");
+        Assert(true, "WebKit unified Settings modal renders p-scope-switch, 8-tile status grid, and all 4 Host tabs");
+
+        await Click("[data-action=settings-scope][data-scope=client]");
+        await Action("close", ActiveSheet);
+        await WaitFor("document.querySelector('#p-overlay').hidden", "close unified settings modal");
     }
 
     private static async Task CheckHistoryAsync(string directory, CancellationToken token)
@@ -290,7 +521,9 @@ internal sealed class MacWebMatteFlowTests(MacMatteWebHost web, CancellationToke
         Evaluate($$"""{ const field = document.querySelector({{Js(ActiveSheet + selector)}}); field.value = {{Js(value)}}; field.dispatchEvent(new Event({{Js(eventName)}}, {bubbles:true})); }""");
     }
 
-    private Task Submit(string selector) => Click(ActiveSheet + selector + " button[type=submit]");
+    private Task Submit(string selector) => selector.StartsWith('#')
+        ? Click($"{ActiveSheet}{selector} button[type=submit], {ActiveSheet}button[type=submit][form={selector[1..]}]")
+        : Click(ActiveSheet + selector + " button[type=submit]");
 
     private void Key(string key) => Evaluate($"document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {{key:{Js(key)}, bubbles:true, cancelable:true}}))");
 

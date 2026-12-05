@@ -5,6 +5,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using PiuLink.Client.Core.Models;
 using PiuLink.Client.Core.Networking;
+using PiuLink.Client.Core.Streaming;
 using PiuLink.Rendezvous;
 
 namespace PiuLink.Mac;
@@ -258,6 +259,41 @@ public sealed partial class MainWindow
         if (index >= 0) saved[index] = saved[index] with { Address = nextAddress };
         pendingPermit = null;
         refreshMatteHome?.Invoke();
+    }
+
+    private async Task SaveWakeMacAsync(HostProfile selected, string? rawMac)
+    {
+        var mac = MacNetworkWake.NormalizeAddress(rawMac);
+        if (!string.IsNullOrWhiteSpace(rawMac) && mac == null)
+            throw new ArgumentException("请输入网卡的六字节 MAC 地址（例如 AA:BB:CC:DD:EE:00）。");
+        await repository.MutateAsync(previous =>
+            previous.Select(host => host.Id == selected.Id ? host with { MacAddress = mac } : host).ToArray(),
+            lifetime.Token);
+        int index = saved.FindIndex(host => host.Id == selected.Id);
+        if (index >= 0) saved[index] = saved[index] with { MacAddress = mac };
+        if (wakeAddress != null && wakeHost == selected.Id) wakeAddress.Text = mac;
+        status.Text = mac == null ? "已清除保存的 MAC 地址。" : $"已保存唤醒 MAC 地址 {mac}。";
+        refreshMatteHome?.Invoke();
+    }
+
+    private async Task ReadWebWakeMacAsync(HostProfile selected)
+    {
+        var endpoint = HostEndpoint.Parse(selected.Address);
+        if (IsTunnelEndpoint(endpoint.Host))
+            throw new InvalidOperationException("请在同一局域网用主机的直连地址读取，或手动填写网卡的 MAC 地址。");
+        try
+        {
+            using var control = await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token);
+            string? mac = MacNetworkWake.NormalizeAddress(await control.ReadWakeAddressAsync(lifetime.Token));
+            if (closed) return;
+            if (mac == null)
+                throw new InvalidOperationException("主机未返回有效的 MAC 地址。可从主机的网络设置中复制后手动保存。");
+            await SaveWakeMacAsync(selected, mac);
+        }
+        catch (Exception error) when (error is IOException or HttpRequestException or TimeoutException)
+        {
+            throw new IOException($"无法读取 MAC 地址。{error.Message}", error);
+        }
     }
 
     private static string DescribeRoute(string address) => HostInvite.Parse(address) is null ? address : "PiuLink 主机邀请";

@@ -209,7 +209,16 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, St
 }
 
 pub fn read_access_pin(host: &str) -> Result<String, String> {
-    let mut sock = connect_tcp(host, DEFAULT_COMPANION_PORT, Duration::from_secs(3))?;
+    read_access_pin_at(host, DEFAULT_COMPANION_PORT)
+}
+
+pub fn read_access_pin_at(host: &str, companion_port: u16) -> Result<String, String> {
+    let port = if companion_port == 0 {
+        DEFAULT_COMPANION_PORT
+    } else {
+        companion_port
+    };
+    let mut sock = connect_tcp(host, port, Duration::from_secs(3))?;
     let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(3)));
     sock.write_all(&[2]).map_err(|e| e.to_string())?;
@@ -2070,5 +2079,24 @@ mod tests {
         ] {
             assert!(parse_access_invite(&format!("{prefix}{hint}")).is_err(), "{hint}");
         }
+    }
+
+    #[test]
+    fn read_access_pin_at_uses_supplied_companion_port() {
+        use std::{io::Read as _, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected = "A".repeat(64);
+        let reply = expected.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut op = [0u8; 1];
+            stream.read_exact(&mut op).unwrap();
+            assert_eq!(op[0], 2);
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        assert_eq!(read_access_pin_at("127.0.0.1", port).unwrap(), expected);
+        server.join().unwrap();
     }
 }

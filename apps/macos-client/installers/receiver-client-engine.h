@@ -44,3 +44,10 @@ int piulinkSendControllerBatteryEvent(uint8_t slot, uint8_t state, uint8_t perce
 int piulinkSendControllerMotionEvent(uint8_t slot, uint8_t type, float x, float y, float z);
 int piulinkSendControllerTouchEvent(uint8_t slot, uint8_t event, uint32_t pointer, float x, float y,
                                    float pressure);
+
+void piulinkMacStreamBarStart();
+void piulinkMacStreamBarStop();
+void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double receivedMbps,
+                                      double lossPercent, double rttMs, double hostMs,
+                                      double decodeMs, double renderMs, int targetKbps,
+                                      bool autoBitrateActive, int bitrateAck);

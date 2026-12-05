@@ -695,6 +695,12 @@ impl Sessions {
         let video = self
             .media
             .subscribe(local_address(9), client, cookie, true)?;
+        let video_sock = socket2::SockRef::from(video.socket());
+        for size in [2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+            if video_sock.set_send_buffer_size(size).is_ok() {
+                break;
+            }
+        }
         let audio = self
             .media
             .subscribe(local_address(11), client, cookie, false)?;
@@ -1504,30 +1510,43 @@ fn send_video(
     require_complete: bool,
     mut send: impl FnMut(&[u8]) -> io::Result<usize>,
 ) -> io::Result<bool> {
+    const BATCH_SIZE: usize = 12;
+    const WOULD_BLOCK_RETRIES: usize = 16;
     let mut sent = false;
-    for batch in packets.chunks(32) {
+    for (batch_idx, batch) in packets.chunks(BATCH_SIZE).enumerate() {
         if stop.load(Ordering::Acquire) {
             return Ok(false);
         }
-        for packet in batch {
-            match send(packet) {
-                Ok(bytes) if bytes == packet.len() => sent = true,
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "partial video datagram",
-                    ))
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if require_complete {
-                        return Ok(false);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if packets.len() > 32 {
+        if batch_idx > 0 {
             thread::sleep(Duration::from_micros(150));
+        }
+        for packet in batch {
+            let mut attempts = 0;
+            loop {
+                match send(packet) {
+                    Ok(bytes) if bytes == packet.len() => {
+                        sent = true;
+                        break;
+                    }
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "partial video datagram",
+                        ))
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if require_complete {
+                            return Ok(false);
+                        }
+                        attempts += 1;
+                        if attempts >= WOULD_BLOCK_RETRIES || stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_micros(150));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
     }
     Ok(sent)
@@ -1989,6 +2008,19 @@ pub(crate) mod tests {
             }
         })
         .unwrap());
+        let mut retry_calls = 0;
+        let mut delivered = 0;
+        assert!(send_video(&shards, &stop, false, |packet| {
+            retry_calls += 1;
+            if retry_calls <= 2 {
+                Err(io::ErrorKind::WouldBlock.into())
+            } else {
+                delivered += 1;
+                Ok(packet.len())
+            }
+        })
+        .unwrap());
+        assert_eq!(delivered, shards.len());
         candidate.finish(&mut incumbent, Err(DisplaySwitchError::OutputUnavailable));
         assert_eq!(
             reply.recv().unwrap(),

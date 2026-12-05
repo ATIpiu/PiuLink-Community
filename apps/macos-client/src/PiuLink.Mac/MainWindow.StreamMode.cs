@@ -1,6 +1,10 @@
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Data;
+using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
 using PiuLink.Client.Core.Models;
@@ -15,6 +19,37 @@ public sealed partial class MainWindow
     private LiveModeSession? activeLiveMode;
 
     private Task OpenActiveStreamModeAsync() => activeLiveMode?.OpenAsync() ?? Task.CompletedTask;
+    private object GetLiveStreamSnapshot() => activeLiveMode?.ToWebSnapshot(IsClientStreamActive, IsLiveStreamModeAvailable, !liveStreamModeButton.IsEnabled)
+        ?? new
+        {
+            Active = IsClientStreamActive,
+            Available = IsLiveStreamModeAvailable,
+            Busy = !liveStreamModeButton.IsEnabled,
+            Muted = false,
+            MicState = "off",
+            MicDetail = "",
+            Hud = false,
+            LocalCursor = false,
+            Compact = false,
+            Fullscreen = false,
+            AutoBitrate = false,
+            BitrateKbps = 0,
+            CeilingKbps = 0,
+            BitrateStatus = "",
+            Telemetry = (object?)null,
+            DisplayDetail = "",
+            Outputs = Array.Empty<object>(),
+            Resolutions = Array.Empty<string>(),
+            FpsOptions = Array.Empty<int>(),
+            CurrentWidth = 0,
+            CurrentHeight = 0,
+            CurrentFps = 0,
+            CanCreateVirtualDisplay = false,
+            WindowsSuperScreen = (bool?)null,
+        };
+
+    private Task InvokeLiveStreamCommandAsync(string command, string? value = null, int? width = null, int? height = null, int? fps = null) =>
+        activeLiveMode?.ExecuteCommandAsync(command, value, width, height, fps) ?? Task.CompletedTask;
 
     private static async Task<bool> HostSupportsLiveModeAsync(HostCompanionClient companion,
         GameStreamSessionControl control, CancellationToken token)
@@ -40,6 +75,29 @@ public sealed partial class MainWindow
         private bool restoringPhysicalMode;
         private bool restoredPhysicalModeOnConnect;
         private bool disposed;
+        private HostCompanionClient.LiveSessionModes? latestSnapshot;
+        private bool? latestWindowsSuperScreen;
+        private bool muted;
+        private string micState = "off";
+        private string micDetail = "";
+        private bool hudVisible;
+        private bool localCursor;
+        private bool compactMode;
+        private bool fullscreenMode;
+        private bool autoBitrate;
+        private int bitrateKbps;
+        private int ceilingKbps;
+        private string bitrateStatus = "";
+        private double telemetryFps;
+        private double telemetryRenderedFps;
+        private double telemetryMbps;
+        private double telemetryLoss;
+        private double telemetryRtt;
+        private bool hasTelemetry;
+        private readonly string ipcSocketPath;
+        private Socket? ipcListener;
+        private readonly List<StreamWriter> ipcClients = [];
+        private readonly object ipcLock = new();
 
         public LiveModeSession(MainWindow owner, Guid hostId, HostCompanionClient companion, GameStreamSessionControl control,
             string lease, StreamReader output)
@@ -49,8 +107,15 @@ public sealed partial class MainWindow
             this.companion = companion;
             this.control = control;
             this.lease = lease;
+            var profile = owner.saved.FirstOrDefault(h => h.Id == hostId)?.StreamSettings ?? StreamProfile.Default;
+            autoBitrate = profile.AutoBitrate;
+            bitrateKbps = profile.BitrateKbps;
+            ceilingKbps = Math.Max(profile.BitrateKbps, 20000);
+            fullscreenMode = string.Equals(profile.DisplayMode, "fullscreen", StringComparison.OrdinalIgnoreCase);
+            ipcSocketPath = Path.Combine(Path.GetTempPath(), $"piulink-stream-{Environment.ProcessId}.sock");
             session = CancellationTokenSource.CreateLinkedTokenSource(owner.lifetime.Token);
             owner.activeLiveMode = this;
+            StartIpcServer();
             _ = ObserveAsync(output, session.Token);
             _ = ObserveSessionOutputsAsync(session.Token);
         }
@@ -120,6 +185,9 @@ public sealed partial class MainWindow
                     }
                     if (snapshot.CaptureUnidentified || snapshot.Stream is not null || HasSessionOutputs(snapshot))
                         owner.liveStreamModeButton.IsVisible = true;
+                    latestSnapshot = snapshot;
+                    BroadcastIpcDisplays();
+                    owner.RefreshWebMatte();
                     return;
                 }
             }
@@ -147,6 +215,369 @@ public sealed partial class MainWindow
             }
         }
 
+        private void StartIpcServer()
+        {
+            try
+            {
+                if (File.Exists(ipcSocketPath)) File.Delete(ipcSocketPath);
+                ipcListener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+                ipcListener.Bind(new UnixDomainSocketEndPoint(ipcSocketPath));
+                ipcListener.Listen(4);
+                _ = AcceptIpcClientsAsync();
+            }
+            catch (Exception error) when (error is IOException or SocketException or UnauthorizedAccessException)
+            {
+                _ = LocalLog.WriteAsync("Could not start live stream IPC socket: " + error.Message);
+            }
+        }
+
+        private async Task AcceptIpcClientsAsync()
+        {
+            while (ipcListener is { } listener && !session.IsCancellationRequested)
+            {
+                Socket? client = null;
+                try
+                {
+                    client = await listener.AcceptAsync(session.Token).ConfigureAwait(false);
+                    _ = HandleIpcClientAsync(client);
+                }
+                catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or SocketException)
+                {
+                    client?.Dispose();
+                    break;
+                }
+            }
+        }
+
+        private async Task HandleIpcClientAsync(Socket client)
+        {
+            StreamWriter? writer = null;
+            try
+            {
+                using var stream = new NetworkStream(client, ownsSocket: true);
+                using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+                writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+                lock (ipcLock) ipcClients.Add(writer);
+                await SendIpcLineAsync(writer, BuildIpcStatePayload());
+                if (latestSnapshot is not null) await SendIpcLineAsync(writer, BuildIpcDisplaysPayload());
+                while (!session.IsCancellationRequested && await reader.ReadLineAsync(session.Token).ConfigureAwait(false) is { } line)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    using var doc = JsonDocument.Parse(line);
+                    var root = doc.RootElement;
+                    var type = root.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+                    if (type == "telemetry")
+                    {
+                        Dispatcher.UIThread.Post(() => ApplyTelemetry(root));
+                    }
+                    else if (type == "action" && root.TryGetProperty("cmd", out var cmdProp) && cmdProp.ValueKind == JsonValueKind.String)
+                    {
+                        var cmd = cmdProp.GetString()!;
+                        string? val = root.TryGetProperty("value", out var v) ? v.ValueKind == JsonValueKind.String ? v.GetString() : v.GetRawText() : null;
+                        Dispatcher.UIThread.Post(() => _ = ExecuteCommandAsync(cmd, val));
+                    }
+                }
+            }
+            catch (Exception error) when (error is IOException or SocketException or ObjectDisposedException or OperationCanceledException or JsonException) { }
+            finally
+            {
+                if (writer != null)
+                {
+                    lock (ipcLock) ipcClients.Remove(writer);
+                    try { writer.Dispose(); } catch { }
+                }
+            }
+        }
+
+        private void ApplyTelemetry(JsonElement root)
+        {
+            if (disposed || session.IsCancellationRequested) return;
+            double Num(string key, double fallback) => root.TryGetProperty(key, out var p) && p.TryGetDouble(out var val) ? val : fallback;
+            int Int(string key, int fallback) => root.TryGetProperty(key, out var p) && p.TryGetInt32(out var val) ? val : fallback;
+            bool Flag(string key, bool fallback) => root.TryGetProperty(key, out var p) && p.ValueKind is JsonValueKind.True or JsonValueKind.False ? p.GetBoolean() : fallback;
+
+            hasTelemetry = true;
+            telemetryFps = Num("fps", telemetryFps);
+            telemetryRenderedFps = Num("renderedFps", telemetryRenderedFps);
+            telemetryMbps = Num("receivedMbps", telemetryMbps);
+            telemetryLoss = Num("lossPercent", telemetryLoss);
+            telemetryRtt = Num("rttMs", telemetryRtt);
+            autoBitrate = Flag("autoBitrateActive", autoBitrate);
+            int target = Int("targetKbps", bitrateKbps);
+            if (target >= 500) bitrateKbps = target;
+            int ack = Int("bitrateAck", 0);
+            if (ack > 0) bitrateStatus = "主机已确认";
+            else if (ack < 0) bitrateStatus = "主机未确认码率变更";
+            refreshControls?.Invoke();
+            owner.RefreshWebMatte();
+        }
+
+        private static async Task SendIpcLineAsync(StreamWriter writer, object payload)
+        {
+            try { await writer.WriteLineAsync(JsonSerializer.Serialize(payload)); }
+            catch (Exception error) when (error is IOException or ObjectDisposedException) { }
+        }
+
+        private void BroadcastIpc(object payload)
+        {
+            var json = JsonSerializer.Serialize(payload);
+            StreamWriter[] targets;
+            lock (ipcLock) targets = [.. ipcClients];
+            foreach (var writer in targets)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await writer.WriteLineAsync(json); }
+                    catch (Exception error) when (error is IOException or ObjectDisposedException) { }
+                });
+            }
+        }
+
+        private object BuildIpcStatePayload() => new
+        {
+            type = "state",
+            muted,
+            mic = micState,
+            micDetail,
+            hud = hudVisible,
+            localCursor,
+            compact = compactMode,
+            fullscreen = fullscreenMode,
+            autoBitrate,
+            bitrateKbps,
+            ceilingKbps,
+            bitrateStatus,
+            displayStatus = latestSnapshot?.CaptureUnidentified == true ? "未确认采集屏幕" : "",
+        };
+
+        private object BuildIpcDisplaysPayload()
+        {
+            var screen = latestSnapshot?.Virtual ?? latestSnapshot?.Physical;
+            var mode = latestSnapshot?.Stream?.Mode;
+            int currentW = screen?.Current.Width ?? mode?.Width ?? 0;
+            int currentH = screen?.Current.Height ?? mode?.Height ?? 0;
+            int currentFps = mode?.Fps ?? screen?.Current.Fps ?? 0;
+            return new
+            {
+                type = "displays",
+                items = (latestSnapshot?.Outputs ?? []).Select(o => new
+                {
+                    key = o.Key, name = o.Name, @virtual = o.Virtual, capture = o.Capture, active = o.Active
+                }).ToArray(),
+                resolutions = (screen is { Modes.Count: > 0 }
+                    ? screen.Modes.Select(m => $"{m.Width}x{m.Height}").Distinct()
+                    : ["1280x720", "1920x1080", "2560x1440", "3840x2160"]).ToArray(),
+                fps = new[] { 30, 60, 90, 120, 144, 165 },
+                currentW,
+                currentH,
+                currentFps,
+            };
+        }
+
+        private void BroadcastIpcState() => BroadcastIpc(BuildIpcStatePayload());
+        private void BroadcastIpcDisplays() => BroadcastIpc(BuildIpcDisplaysPayload());
+        private void SendIpcCommand(string cmd, object? value = null) => BroadcastIpc(new { type = "command", cmd, value });
+
+        private static readonly int[] BitratePresetMbps = [2, 5, 8, 10, 15, 20, 35, 50, 80, 100];
+
+        public object ToWebSnapshot(bool isActive, bool isAvailable, bool isBusy)
+        {
+            var screen = latestSnapshot?.Virtual ?? latestSnapshot?.Physical;
+            var mode = latestSnapshot?.Stream?.Mode;
+            int currentW = screen?.Current.Width ?? mode?.Width ?? 0;
+            int currentH = screen?.Current.Height ?? mode?.Height ?? 0;
+            int currentFps = mode?.Fps ?? screen?.Current.Fps ?? 0;
+            var resolutions = (screen is { Modes.Count: > 0 }
+                ? screen.Modes.Select(m => new HostResolution(m.Width, m.Height)).Distinct().OrderBy(r => r.Width).ThenBy(r => r.Height).Select(r => r.Id)
+                : new[] { "1280x720", "1920x1080", "2560x1440", "3840x2160" }).ToArray();
+            var outputs = (latestSnapshot?.Outputs ?? []).Where(r => r.Active || r.Virtual)
+                .OrderByDescending(r => r.Capture)
+                .Select(r => new
+                {
+                    r.Key, r.Name, r.Virtual, r.Capture, r.Active, r.CaptureAllowed, r.RemoveAllowed
+                }).ToArray();
+            var activeOut = outputs.FirstOrDefault(o => o.Capture);
+            string displayDetail = activeOut != null
+                ? $"当前串流屏幕 · {activeOut.Name}"
+                : latestSnapshot?.CaptureUnidentified == true ? "主机未报告当前采集的屏幕"
+                : currentW > 0 ? $"{currentW} × {currentH} · {currentFps} fps" : "";
+            return new
+            {
+                Active = isActive,
+                Available = isAvailable,
+                Busy = isBusy,
+                Muted = muted,
+                MicState = micState,
+                MicDetail = micDetail,
+                Hud = hudVisible,
+                LocalCursor = localCursor,
+                Compact = compactMode,
+                Fullscreen = fullscreenMode,
+                AutoBitrate = autoBitrate,
+                BitrateKbps = bitrateKbps,
+                CeilingKbps = ceilingKbps,
+                BitratePresetsMbps = BitratePresetMbps.Where(mbps => mbps * 1000 < ceilingKbps).ToArray(),
+                BitrateStatus = bitrateStatus,
+                Telemetry = hasTelemetry ? new
+                {
+                    Fps = Math.Round(telemetryFps, 1),
+                    RenderedFps = Math.Round(telemetryRenderedFps, 1),
+                    ReceivedMbps = Math.Round(telemetryMbps, 2),
+                    LossPercent = Math.Round(telemetryLoss, 2),
+                    RttMs = Math.Round(telemetryRtt, 1),
+                } : null,
+                DisplayDetail = displayDetail,
+                Outputs = outputs,
+                Resolutions = resolutions,
+                FpsOptions = new[] { 30, 60, 90, 120, 144, 165 },
+                CurrentWidth = currentW,
+                CurrentHeight = currentH,
+                CurrentFps = currentFps,
+                CanCreateVirtualDisplay = latestSnapshot?.CanCreateVirtualDisplay == true,
+                WindowsSuperScreen = latestWindowsSuperScreen,
+            };
+        }
+
+        public async Task ExecuteCommandAsync(string cmd, string? value = null, int? width = null, int? height = null, int? fps = null)
+        {
+            if (disposed || session.IsCancellationRequested) return;
+            switch (cmd)
+            {
+                case "disconnect":
+                    owner.DisconnectActiveClientStream();
+                    return;
+                case "toggle-mute":
+                    muted = !muted;
+                    SendIpcCommand("set-mute", muted);
+                    break;
+                case "toggle-mic":
+                    if (micState is "on" or "starting")
+                    {
+                        micState = "off";
+                        micDetail = "已停止共享麦克风";
+                    }
+                    else
+                    {
+                        micState = "on";
+                        micDetail = "麦克风正在共享";
+                    }
+                    SendIpcCommand("set-mic", micState == "on");
+                    break;
+                case "toggle-hud":
+                    hudVisible = !hudVisible;
+                    SendIpcCommand("set-hud", hudVisible);
+                    break;
+                case "toggle-cursor":
+                    localCursor = !localCursor;
+                    SendIpcCommand("set-cursor", localCursor);
+                    break;
+                case "toggle-compact":
+                    compactMode = !compactMode;
+                    SendIpcCommand("set-compact", compactMode);
+                    break;
+                case "toggle-fullscreen":
+                    fullscreenMode = !fullscreenMode;
+                    SendIpcCommand("set-fullscreen", fullscreenMode);
+                    break;
+                case "set-auto-bitrate":
+                    autoBitrate = true;
+                    bitrateStatus = "等待主机确认";
+                    SendIpcCommand("set-auto-bitrate", true);
+                    break;
+                case "set-bitrate":
+                    if (int.TryParse(value, out var kbps) && kbps >= 500)
+                    {
+                        autoBitrate = false;
+                        bitrateKbps = kbps;
+                        bitrateStatus = "等待主机确认";
+                        SendIpcCommand("set-bitrate", kbps);
+                    }
+                    break;
+                case "refresh":
+                case "refresh-displays":
+                    await RefreshSnapshotAsync(null, session.Token);
+                    break;
+                case "create-virtual":
+                    if (latestSnapshot is { CanCreateVirtualDisplay: true } prevCreate)
+                        await RefreshSnapshotAsync(async t => await companion.CreateLiveVirtualDisplayAsync(control, lease, prevCreate, t), session.Token);
+                    break;
+                case "capture-output":
+                case "select-display":
+                    if (latestSnapshot is { } prevCap && !string.IsNullOrEmpty(value))
+                        await RefreshSnapshotAsync(async t => await companion.CaptureLiveSessionOutputAsync(control, lease, prevCap, value, t), session.Token);
+                    break;
+                case "remove-virtual":
+                    if (latestSnapshot is { } prevRem && !string.IsNullOrEmpty(value))
+                        await RefreshSnapshotAsync(async t => await companion.RemoveLiveVirtualDisplayAsync(control, lease, prevRem, value, t), session.Token);
+                    break;
+                case "toggle-super-screen":
+                    if (latestSnapshot is { } prevSuper && latestWindowsSuperScreen is bool superOn)
+                        await RefreshSnapshotAsync(async t =>
+                        {
+                            var actual = await companion.ChangeWindowsSuperScreenAsync(control, lease, prevSuper, !superOn, t);
+                            return superOn ? await RestorePhysicalModeAsync(actual, t) : actual;
+                        }, session.Token, TimeSpan.FromSeconds(55));
+                    break;
+                case "set-mode":
+                case "select-mode":
+                    if (latestSnapshot is { Stream: { } stream } prevMode)
+                    {
+                        int targetW = width ?? prevMode.Stream.Mode.Width;
+                        int targetH = height ?? prevMode.Stream.Mode.Height;
+                        int targetFps = fps ?? prevMode.Stream.Mode.Fps;
+                        if (!string.IsNullOrEmpty(value) && value.Contains('x', StringComparison.OrdinalIgnoreCase))
+                        {
+                            var parts = value.Split('x', '@');
+                            if (parts.Length >= 2 && int.TryParse(parts[0], out var pw) && int.TryParse(parts[1], out var ph))
+                            { targetW = pw; targetH = ph; }
+                            if (parts.Length >= 3 && int.TryParse(parts[2], out var pf)) targetFps = pf;
+                        }
+                        var selected = new HostDisplayMode(targetW, targetH, targetFps);
+                        var screen = prevMode.Virtual ?? prevMode.Physical;
+                        var targetDesktopMode = screen?.Modes
+                            .Where(m => m.Width == selected.Width && m.Height == selected.Height)
+                            .OrderByDescending(m => m.Fps == screen.Current.Fps).ThenByDescending(m => m.Fps).FirstOrDefault();
+                        bool resizeDesktop = screen is not null && targetDesktopMode is not null &&
+                            (selected.Width != screen.Current.Width || selected.Height != screen.Current.Height ||
+                             selected.Width != stream.Mode.Width || selected.Height != stream.Mode.Height);
+                        await RefreshSnapshotAsync(async t =>
+                        {
+                            if (!resizeDesktop)
+                                return await companion.ChangeLiveSessionStreamModeAsync(control, lease, stream.Key, selected, t);
+                            var actual = prevMode.Virtual is not null
+                                ? await companion.ChangeLiveVirtualDisplayModeAsync(control, lease, prevMode, targetDesktopMode!, t)
+                                : await companion.ChangeLivePhysicalDisplayAsync(control, lease, prevMode, targetDesktopMode!, t);
+                            if (actual.Stream is { } updatedStream && updatedStream.Mode.Fps != selected.Fps)
+                                actual = await companion.ChangeLiveSessionStreamModeAsync(control, lease, updatedStream.Key,
+                                    new HostDisplayMode(updatedStream.Mode.Width, updatedStream.Mode.Height, selected.Fps), t);
+                            return actual;
+                        }, session.Token);
+                    }
+                    break;
+            }
+            BroadcastIpcState();
+            refreshControls?.Invoke();
+            owner.RefreshWebMatte();
+        }
+
+        private async Task RefreshSnapshotAsync(Func<CancellationToken, Task<HostCompanionClient.LiveSessionModes?>>? change,
+            CancellationToken token, TimeSpan? timeout = null)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(15));
+            try
+            {
+                var snapshot = change is null
+                    ? await companion.ReadLiveSessionModesAsync(control, lease, deadline.Token)
+                    : await change(deadline.Token);
+                latestWindowsSuperScreen = snapshot is null ? null :
+                    await companion.ReadWindowsSuperScreenAsync(control, snapshot, deadline.Token);
+                latestSnapshot = snapshot;
+                BroadcastIpcDisplays();
+            }
+            catch (Exception error) when (MacStreamClipboard.IsUnavailable(error)) { }
+        }
+
         public async Task OpenAsync()
         {
             if (window is not null || restoringPhysicalMode || session.IsCancellationRequested) return;
@@ -170,13 +601,85 @@ public sealed partial class MainWindow
                 Children = { outputDetail, outputs, Flow(superScreen, create, capture, remove) } };
             var refresh = new Button { Content = "读取当前画面" };
             var close = new Button { Content = "关闭" };
+
+            // Windows-parity dark floating bar (#101113 44px) + live bitrate + audio/mic/HUD/cursor/compact/fullscreen controls
+            var compactToggle = new Button { Content = "小窗", Padding = new Thickness(10, 4) };
+            var fullscreenToggle = new Button { Content = "全屏", Padding = new Thickness(10, 4) };
+            var disconnectBarBtn = new Button
+            {
+                Content = "断开串流", Background = Brush.Parse("#AE5550"), Foreground = Brushes.White, Padding = new Thickness(12, 4)
+            };
+            var headerBar = new Border
+            {
+                Height = 44, Background = Brush.Parse("#101113"), Padding = new Thickness(14, 0),
+                Child = new DockPanel
+                {
+                    Children =
+                    {
+                        new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center,
+                            [DockPanel.DockProperty] = Dock.Right,
+                            Children = { compactToggle, fullscreenToggle, disconnectBarBtn }
+                        },
+                        new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center,
+                            Children =
+                            {
+                                new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(4), Background = Brush.Parse("#2E7D5B") },
+                                new TextBlock { Text = "PiuLink · 远程桌面", Foreground = Brushes.White, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center }
+                            }
+                        }
+                    }
+                }
+            };
+
+            var bitrateBox = new ComboBox { MinWidth = 132 };
+            var applyBitrate = new Button { Content = "应用码率" };
+            var autoBitrateBtn = new Button { Content = "自动码率" };
+            var bitrateHint = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
+            var bitrateControls = new StackPanel
+            {
+                Spacing = 8,
+                Children =
+                {
+                    new TextBlock { Text = "视频码率控制", FontWeight = FontWeight.SemiBold },
+                    Flow(bitrateBox, applyBitrate, autoBitrateBtn),
+                    bitrateHint
+                }
+            };
+
+            var muteBtn = new Button { Content = "静音串流声音" };
+            var micBtn = new Button { Content = "开启麦克风" };
+            var cursorBtn = new Button { Content = "切换本地鼠标指针" };
+            var hudBtn = new Button { Content = "性能数据 HUD" };
+            var telemetryLine = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
+            var quickControls = new StackPanel
+            {
+                Spacing = 8,
+                Children =
+                {
+                    new TextBlock { Text = "音频、输入与实时状态", FontWeight = FontWeight.SemiBold },
+                    Flow(muteBtn, micBtn, cursorBtn, hudBtn),
+                    telemetryLine
+                }
+            };
+
             var dialog = new Window {
-                Title = "调整当前串流画面", Width = 510, MinWidth = 400, MaxHeight = 660,
+                Title = "调整当前串流画面", Width = 540, MinWidth = 420, MaxHeight = 740,
                 SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                Content = new ScrollViewer { Content = new StackPanel {
-                    Margin = new Thickness(22), Spacing = 14,
-                    Children = { detail, encodedControls, outputControls, Flow(refresh, close) }
-                } }
+                Content = new DockPanel
+                {
+                    Children =
+                    {
+                        new DockPanel { [DockPanel.DockProperty] = Dock.Top, Children = { headerBar } },
+                        new ScrollViewer { Content = new StackPanel {
+                            Margin = new Thickness(22), Spacing = 14,
+                            Children = { detail, encodedControls, outputControls, bitrateControls, quickControls, Flow(refresh, close) }
+                        } }
+                    }
+                }
             };
             window = dialog;
             HostCompanionClient.LiveSessionModes? current = null;
@@ -213,6 +716,26 @@ public sealed partial class MainWindow
                 outputControls.IsVisible = windowsSuperScreen.HasValue || current is { } snapshot && (HasSessionOutputs(snapshot) || snapshot.CreateStatus is
                         "driver_required" or "enable_driver" or "driver_unavailable" or "physical_capture_required" or "limit_reached" or
                         "desktop_locked" or "desktop_unavailable" or "virtual_display_unsupported");
+
+                var presets = BitratePresetMbps.Where(mbps => mbps * 1000 < ceilingKbps).Select(mbps => $"{mbps} Mbps").Append($"会话上限 ({ceilingKbps / 1000} Mbps)").ToArray();
+                if (bitrateBox.ItemsSource is not string[] existing || !existing.SequenceEqual(presets))
+                    bitrateBox.ItemsSource = presets;
+                if (bitrateBox.SelectedIndex < 0 && presets.Length > 0)
+                    bitrateBox.SelectedIndex = Math.Max(0, presets.Length - 1);
+                autoBitrateBtn.Content = autoBitrate ? "自动码率（已启用）" : "自动码率";
+                bitrateHint.Text = string.IsNullOrEmpty(bitrateStatus)
+                    ? (autoBitrate ? $"当前：自动码率（上限 {ceilingKbps / 1000} Mbps）" : $"当前固定：{bitrateKbps / 1000.0:0.#} Mbps")
+                    : $"{bitrateStatus} · " + (autoBitrate ? "自动" : $"{bitrateKbps / 1000.0:0.#} Mbps");
+                muteBtn.Content = muted ? "取消静音" : "静音串流声音";
+                micBtn.Content = micState is "on" or "starting" ? "关闭麦克风" : "开启麦克风";
+                cursorBtn.Content = localCursor ? "隐藏本地鼠标" : "显示本地鼠标";
+                hudBtn.Content = hudVisible ? "隐藏性能 HUD" : "显示性能 HUD";
+                compactToggle.Content = compactMode ? "退出小窗" : "小窗";
+                fullscreenToggle.Content = fullscreenMode ? "退出全屏" : "全屏";
+                telemetryLine.Text = hasTelemetry
+                    ? $"实时：{telemetryFps:0.#} / {telemetryRenderedFps:0.#} FPS · {telemetryMbps:0.##} Mb/s · 丢帧 {telemetryLoss:0.##}% · RTT {telemetryRtt:0.#} ms" +
+                      (string.IsNullOrEmpty(micDetail) ? "" : $" · {micDetail}")
+                    : (string.IsNullOrEmpty(micDetail) ? "正在等待接收器遥测…" : micDetail);
             }
 
             void ShowOutputs(HostCompanionClient.LiveSessionModes? snapshot)
@@ -296,6 +819,10 @@ public sealed partial class MainWindow
                     }
                     windowsSuperScreen = snapshot is null ? null :
                         await companion.ReadWindowsSuperScreenAsync(control, snapshot, deadline.Token);
+                    latestSnapshot = snapshot;
+                    latestWindowsSuperScreen = windowsSuperScreen;
+                    BroadcastIpcDisplays();
+                    owner.RefreshWebMatte();
                     if (!lifetime.IsCancellationRequested)
                         ShowModes(snapshot, change is null ? "当前画面 · " : confirmed);
                 }
@@ -438,6 +965,23 @@ public sealed partial class MainWindow
                         selected.Key, token), "Host 正在移除虚拟屏幕…", "已移除虚拟屏幕 · ");
             };
             close.Click += (_, _) => dialog.Close();
+            compactToggle.Click += async (_, _) => await ExecuteCommandAsync("toggle-compact");
+            fullscreenToggle.Click += async (_, _) => await ExecuteCommandAsync("toggle-fullscreen");
+            disconnectBarBtn.Click += async (_, _) => await ExecuteCommandAsync("disconnect");
+            muteBtn.Click += async (_, _) => await ExecuteCommandAsync("toggle-mute");
+            micBtn.Click += async (_, _) => await ExecuteCommandAsync("toggle-mic");
+            cursorBtn.Click += async (_, _) => await ExecuteCommandAsync("toggle-cursor");
+            hudBtn.Click += async (_, _) => await ExecuteCommandAsync("toggle-hud");
+            autoBitrateBtn.Click += async (_, _) => await ExecuteCommandAsync("set-auto-bitrate");
+            applyBitrate.Click += async (_, _) =>
+            {
+                if (bitrateBox.SelectedItem is string label)
+                {
+                    var digits = new string(label.Where(char.IsDigit).ToArray());
+                    if (int.TryParse(digits, out var mbps))
+                        await ExecuteCommandAsync("set-bitrate", (mbps * 1000).ToString());
+                }
+            };
             dialog.Closing += (_, _) => lifetime.Cancel();
             dialog.Opened += async (_, _) => await RefreshAsync();
             refreshControls = UpdateControls;
@@ -457,6 +1001,14 @@ public sealed partial class MainWindow
             if (disposed) return;
             disposed = true;
             session.Cancel();
+            try { ipcListener?.Dispose(); } catch { }
+            ipcListener = null;
+            lock (ipcLock)
+            {
+                foreach (var w in ipcClients) { try { w.Dispose(); } catch { } }
+                ipcClients.Clear();
+            }
+            try { if (File.Exists(ipcSocketPath)) File.Delete(ipcSocketPath); } catch { }
             if (owner.activeLiveMode == this)
             {
                 owner.activeLiveMode = null;

@@ -2,6 +2,7 @@
 #include "backend/nvhttp.h"
 
 extern "C" {
+#include "piulink_client_stream_bar.h"
 #include "piulink_portable.h"
 }
 
@@ -189,7 +190,11 @@ int piulinkStartConnection(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION con
 {
     if (!verifiedRoute || !wantsSharedRust(config, decoder)) {
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PiuLink compatibility client selected");
-        return LiStartConnection(server, config, listener, decoder, audioRenderer, nullptr, 0, nullptr, 0);
+        int compatResult = LiStartConnection(server, config, listener, decoder, audioRenderer, nullptr, 0, nullptr, 0);
+        if (compatResult == 0) {
+            piulinkMacStreamBarStart();
+        }
+        return compatResult;
     }
     resetQueue();
     {
@@ -280,12 +285,15 @@ int piulinkStartConnection(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION con
     int result = pl_client_engine_register_callbacks(&callbacks) ? pl_client_engine_start(&params) : -1;
     if (result != 0) {
         piulinkStopConnection();
+    } else {
+        piulinkMacStreamBarStart();
     }
     return result;
 }
 
 void piulinkStopConnection()
 {
+    piulinkMacStreamBarStop();
     if (!usingRust) {
         LiStopConnection();
         return;

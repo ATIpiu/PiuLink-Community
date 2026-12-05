@@ -232,6 +232,32 @@ diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/Vie
                          [self hideLoadingFrame:^{
                              [self showHostSelectionView];
                          }];
+@@ -750,18 +900,23 @@
+         void (^launch)(MobileAccessGrant *) = ^(MobileAccessGrant *grant) {
+             self->_awaitingAccess = NO;
+-            if (!grant || self->_selectedHost != host || config != self->_streamConfig ||
++            if (!grant) {
++                [self plFinishWebConnection];
++                return;
++            }
++            if (self->_selectedHost != host || config != self->_streamConfig ||
+                 ![address isEqual:host.activeAddress] || ![config.host isEqual:grant.gameStreamRoute] ||
+                 config.httpsPort != grant.gameStreamHTTPSPort || !grant.companionPort) return;
+             config.serverCert = grant.certificate;
+             config.accessPermit = grant.permit;
+             config.companionPort = grant.companionPort;
+             [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
+         };
+         MobileAccessGrant *cached = _pendingGrant;
+         _pendingGrant = nil;
+         if (cached && host == _grantHost && [_grantAddress isEqual:address] &&
+             [config.host isEqual:cached.gameStreamRoute] && config.httpsPort == cached.gameStreamHTTPSPort &&
+             NSProcessInfo.processInfo.systemUptime - _grantTime < 25) { launch(cached); return; }
+         _awaitingAccess = YES;
+-        [PLDeviceAccess authorizeHost:host from:self completion:launch];
++        [PLDeviceAccess authorizeHost:host from:self challenge:[self plWebAccessChallengeForHost:host]
++            attempt:_plWebRouteAttempt completion:launch];
+         return;
 @@ -969,12 +1118,43 @@
  }
  
