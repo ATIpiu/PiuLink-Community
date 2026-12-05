@@ -76,6 +76,18 @@ if ($rust -and $PublicPreview -and $packageVersion -ge [version]'0.2.264') {
         throw 'Expected a single deduplicated .NET runtime (coreclr.dll) in the Host MSI.'
     }
     $requiredFiles += @('PiuLink.ShareTarget.dll', 'PiuLink.ShareTarget.deps.json', 'PiuLink.ShareTarget.runtimeconfig.json')
+    $versionView = $database.OpenView('SELECT `FileName`, `Version` FROM `File`')
+    $versionView.Execute()
+    $shareTargetVersion = $null
+    while ($row = $versionView.Fetch()) {
+        if (($row.StringData(1) -split '\|')[-1] -eq 'PiuLink.ShareTarget.exe') {
+            $shareTargetVersion = $row.StringData(2)
+        }
+    }
+    $versionView.Close()
+    if ([string]::IsNullOrWhiteSpace($shareTargetVersion) -or [version]$shareTargetVersion -lt [version]'2.0.0.0') {
+        throw "Expected PiuLink.ShareTarget.exe MSI file version >= 2.0.0.0 for clean major upgrades (found: '$shareTargetVersion')."
+    }
 }
 if ($rust -and $PublicPreview -and $packageVersion -ge [version]'0.2.228') {
     $primary = $locations['ffmpeg.exe'][-1]
