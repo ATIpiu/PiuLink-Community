@@ -107,7 +107,6 @@
 | Button | SaveHostButton · 保存 | Click=SaveHost_Click |
 | Button | 添加电脑 | Click=ShowAddHost_Click |
 | Button | RefreshHostButton · 刷新 | Click=RefreshHost_Click |
-| Button | PairHostButton · 配对 | Click=PairHost_Click |
 | Button | WakeHostButton · 唤醒 | Click=WakeHost_Click |
 | ToggleButton | MoreHostActions · 更多操作 | 框架行为或程序注册 |
 | Button | SshHostButton · SSH 终端 | Click=SshHost_Click |
@@ -312,7 +311,6 @@
 | Button | View source | Click=OpenSunshineSource_Click |
 | CheckBox | SunshineInstallConsentCheckBox | Checked=SunshineInstallConsent_Changed, Unchecked=SunshineInstallConsent_Changed |
 | Button | SunshineInstallButton · Install Sunshine | Click=InstallSunshine_Click |
-| Button | SubmitPairingPinButton · {i18n:Loc Pair.Action} | Click=SubmitPairingPin_Click |
 | Button | SunshineConnectButton · {i18n:Loc Engine.Setup} | Click=ConnectSunshine_Click |
 | Button | SunshineRefreshButton · {i18n:Loc Common.Refresh} | Click=RefreshSunshineControl_Click |
 | CheckBox | SessionGuardianCheckBox · Automatically repair retained sessions | Checked=SessionGuardianPreference_Changed, Unchecked=SessionGuardianPreference_Changed |

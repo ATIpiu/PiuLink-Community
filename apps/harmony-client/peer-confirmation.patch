@@ -46,14 +46,14 @@
      }
  
      const address = portStr ? `${host}:${portStr}` : host;
-+    this.showConfirmDialog({
-+      title: '核对配对设备',
-+      message: `${serverName}\n${address}\n\n扫码配对会保存设备关系。请当面核对电脑主人，只扫描自己或认识的人提供的配对码。`,
-+      confirmButton: { text: '确认配对', onClick: () => { this.pairQrHost(address, serverName, pin); } }
-+    });
-+  }
-+
-+  private async pairQrHost(address: string, serverName: string, pin: string): Promise<void> {
++    if (address.length >= 0) {
++      this.showConfirmDialog({
++        title: '请改用设备授权连接',
++        message: `${serverName}\n${address}\n\n旧版 4 位配对码方式已移除。请扫描电脑首页的 PiuLink 邀请二维码，或手动添加主机后通过密码/主机确认授权。`,
++        confirmButton: { text: '知道了', onClick: () => {} }
++      });
++      return;
++    }
      ToastQueue.show({ message: `正在连接 ${serverName}...`, duration: 2000 });
  
      try {
@@ -64,7 +64,7 @@
            .margin({ bottom: AppSpacing.Medium })
  
 -        Text(`请在 ${this.computerName} 上输入以下 PIN 码：`)
-+        Text(`请在 ${this.computerName} 上输入配对码。配对会保存设备关系，请勿将此码交给陌生人。`)
++        Text(`旧版 4 位配对码方式已停用，请升级主机端 PiuLink 并使用设备授权连接。`)
            .fontSize(AppSizes.FontBody)
            .fontColor(AppColors.TextSecondary)
            .textAlign(TextAlign.Center)

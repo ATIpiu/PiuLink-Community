@@ -7,7 +7,6 @@ use crate::{
     settings::{self, Appearance, Layout as SettingsLayout, LocalHostSummary},
     window_style::{self as style, Bounds, Brushes, Fonts, FrameClock, Spring},
 };
-use rand::Rng;
 use std::{
     cell::RefCell,
     ffi::c_void,
@@ -60,7 +59,6 @@ const LOAD: u16 = 102;
 const DISCOVER: u16 = 103;
 const SAVE: u16 = 104;
 const REMOVE: u16 = 105;
-const PAIR: u16 = 106;
 const LOAD_APPS: u16 = 107;
 const LOAD_DISPLAYS: u16 = 108;
 const WAKE: u16 = 109;
@@ -1252,18 +1250,6 @@ impl Window {
                     self.start(Action::Remove(id), "正在删除本机设备记录…");
                 }
             }
-            (PAIR, BN_CLICKED) => {
-                if let Some(device) = self.selected() {
-                    let target = device.target().to_owned();
-                    let pin = format!("{:04}", rand::thread_rng().gen_range(0..10_000));
-                    self.start(
-                        Action::Pair(target, pin.clone()),
-                        &format!("请在远端 PiuLink Host 输入 PIN {pin}。"),
-                    );
-                } else {
-                    self.status("请先选择一台电脑。");
-                }
-            }
             (APPS_ALL, BN_CLICKED) => self.set_app_view(AppView::All),
             (APPS_RECENT, BN_CLICKED) => self.set_app_view(AppView::Recent),
             (APPS_FAVORITES, BN_CLICKED) => self.set_app_view(AppView::Favorites),
@@ -1667,10 +1653,6 @@ impl Window {
                 self.show_page(Page::Home, self.controls.devices);
                 "已从本机删除设备记录。".into()
             }
-            Ok(Reply::Paired) => {
-                self.with_target(Action::Apps, "配对成功，正在读取应用…");
-                return;
-            }
             Ok(Reply::Apps { host_id, items }) => {
                 let count = items.len();
                 self.app_catalog_host = Some(host_id);
@@ -1906,7 +1888,6 @@ struct Controls {
     save: HWND,
     remove: HWND,
     selected: HWND,
-    pair: HWND,
     load_apps: HWND,
     load_displays: HWND,
     wake: HWND,
@@ -2020,7 +2001,6 @@ impl Controls {
             save: button(SAVE, "保存设备"),
             remove: button(REMOVE, "移除设备"),
             selected: label(SELECTED_DEVICE, "添加一台电脑"),
-            pair: button(PAIR, "配对"),
             load_apps: button(LOAD_APPS, "读取应用"),
             load_displays: button(LOAD_DISPLAYS, "刷新屏幕"),
             wake: button(WAKE, "唤醒"),
@@ -2114,7 +2094,6 @@ impl Controls {
             self.save,
             self.import_qr,
             self.remove,
-            self.pair,
             self.load_apps,
             self.load_displays,
             self.wake,
@@ -2461,7 +2440,6 @@ impl Controls {
         set_text(self.quit_remote, if wide_rb { "结束应用" } else { "结束" });
         let chips: &[(HWND, i32)] = if wide_rb {
             &[
-                (self.pair, 54),
                 (self.wake, 54),
                 (self.edit_device, 76),
                 (self.device_routes, 76),
@@ -2469,7 +2447,6 @@ impl Controls {
             ]
         } else {
             &[
-                (self.pair, 44),
                 (self.wake, 44),
                 (self.edit_device, 50),
                 (self.device_routes, 50),

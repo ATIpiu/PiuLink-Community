@@ -110,7 +110,6 @@ pub enum Action {
         favorite: bool,
     },
     Remove(String),
-    Pair(String, String),
     Apps(String),
     Displays(String),
     Stream {
@@ -134,7 +133,6 @@ pub enum Reply {
     Saved(Device),
     Configured(Device),
     Removed,
-    Paired,
     Apps {
         host_id: String,
         items: Vec<Application>,
@@ -217,14 +215,6 @@ impl Backend {
                     devices::save_invite_route(name, address, &route, cancelled)
                 } else {
                     devices::save(name, address, cancelled).map_err(devices::SaveError::message)
-                };
-            }
-            Action::Pair(target, pin) => {
-                let (address, route) = Self::resolve(target, cancelled)?;
-                let expected_key = route.as_ref().and_then(invite::Route::host_key);
-                return match native_session::pair(&address, pin, expected_key, cancelled)? {
-                    native_session::NativePair::Paired => Ok(Reply::Paired),
-                    native_session::NativePair::Cancelled => Ok(Reply::Cancelled),
                 };
             }
             Action::Apps(target) => {

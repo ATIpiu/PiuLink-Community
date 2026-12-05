@@ -1,6 +1,6 @@
 use crate::{
-    app_catalog::Application, app_lifecycle::ApplicationSession, encoder_policy::Selection, enrollment::Query, media,
-    rtsp_record, rtsp_request,
+    app_catalog::Application, app_lifecycle::ApplicationSession, encoder_policy::Selection, media,
+    rtsp_record, rtsp_request, Query,
 };
 use crate::{
     audio_route::{AudioRouteCoordinator, Route},

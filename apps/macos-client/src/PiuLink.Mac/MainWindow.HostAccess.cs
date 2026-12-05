@@ -12,7 +12,6 @@ public sealed partial class MainWindow
         MacHostRuntime host, Func<bool, string?, CancellationToken, Task<MacHostAccessSettings>> saveAccessAsync,
         Func<MacHostAccessSettings, Task> saved)
     {
-        var enabled = new CheckBox { Content = "启用设备授权", IsChecked = false };
         var password = new SecureEntryTextBox { PasswordChar = '●', MaxLength = 128, Watermark = "新密码（留空保留当前密码）" };
         var status = HostHint("启动主机后可管理设备授权。");
         var feedback = HostHint("");
@@ -42,26 +41,23 @@ public sealed partial class MainWindow
             if (!running)
             {
                 verified = null;
-                if (enabled.IsChecked == true) enabled.IsChecked = false;
                 if (!string.IsNullOrEmpty(password.Text)) password.Text = "";
                 feedback.Text = "";
             }
             bool editable = running && !updating && verified is not null;
-            enabled.IsEnabled = password.IsEnabled = editable;
+            password.IsEnabled = editable;
             refresh.IsEnabled = running && !updating;
             bool changingPassword = !string.IsNullOrEmpty(password.Text);
             bool validPassword = password.Text is { Length: >= 8 and <= 128 } text &&
                 !text.All(char.IsWhiteSpace) && !text.Any(char.IsControl);
-            save.IsEnabled = editable && (changingPassword ? validPassword : (enabled.IsChecked == true) != verified?.Enabled);
+            save.IsEnabled = editable && changingPassword && validPassword;
             status.Text = !running ? "启动主机后可管理设备授权。"
                 : verified is null ? "正在核对主机的设备授权状态。"
-                : verified.Enabled ? verified.HasPassword ? "已启用设备授权，已设置连接密码。"
-                    : "已启用设备授权，可在 Mac 上批准连接。"
-                    : verified.HasPassword ? "已保存连接密码。启用设备授权并保存后，密码才会用于连接。"
-                    : "当前使用 PIN 配对。";
+                : verified.HasPassword ? "已启用设备授权，已设置连接密码。"
+                : "已启用设备授权，可在 Mac 上批准连接。";
             validation.Text = changingPassword && !validPassword ? "密码须为 8 至 128 个字符，且不能全为空白或含控制字符。" : "";
             validation.IsVisible = !string.IsNullOrEmpty(validation.Text);
-            fingerprintField.IsVisible = verified?.Enabled == true;
+            fingerprintField.IsVisible = verified is not null;
             fingerprint.Text = verified?.HostFingerprint;
             feedback.IsVisible = !string.IsNullOrEmpty(feedback.Text);
             var devices = verified?.TrustedDevices;
@@ -78,7 +74,7 @@ public sealed partial class MainWindow
             trustedActions.IsVisible = current.Length > 0;
             trusted.IsEnabled = editable;
             revokeTrust.IsEnabled = editable && trusted.SelectedItem is MacHostTrustedDevice;
-            return verified?.Enabled == true;
+            return running && verified is not null;
         }
 
         async Task<MacHostAccessSettings?> UpdateAsync(Func<CancellationToken, Task<MacHostAccessSettings>> action,
@@ -95,7 +91,6 @@ public sealed partial class MainWindow
                 verified = settings;
                 if (progress is not null)
                 {
-                    enabled.IsChecked = settings.Enabled;
                     feedback.Text = "";
                 }
                 return settings;
@@ -135,14 +130,14 @@ public sealed partial class MainWindow
             }
             if (approvalDialog is { } current)
             {
-                if (active?.Id != shownApproval || verified?.Enabled != true || !host.IsRunning)
+                if (active?.Id != shownApproval || verified is null || !host.IsRunning)
                 {
                     approvalLifetime?.Cancel();
                     if (current.IsVisible) current.Close();
                 }
                 return;
             }
-            if (closed || !host.IsRunning || verified?.Enabled != true || active is null || active.Id == shownApproval) return;
+            if (closed || !host.IsRunning || verified is null || active is null || active.Id == shownApproval) return;
             // The status menu brings this window forward before presenting a modal approval.
             if (!IsActive || WindowState == WindowState.Minimized) return;
 
@@ -238,7 +233,6 @@ public sealed partial class MainWindow
             }
         }
 
-        enabled.IsCheckedChanged += (_, _) => Sync();
         password.TextChanged += (_, _) => Sync();
         refresh.Click += async (_, _) => await Refresh();
         trusted.SelectionChanged += (_, _) => Sync();
@@ -253,21 +247,20 @@ public sealed partial class MainWindow
         save.Click += async (_, _) =>
         {
             if (!save.IsEnabled) return;
-            bool useAccess = enabled.IsChecked == true;
             string? replacement = string.IsNullOrEmpty(password.Text) ? null : password.Text;
-            var result = await UpdateAsync(token => saveAccessAsync(useAccess, replacement, token), "正在保存授权设置…", saving: true);
+            var result = await UpdateAsync(token => saveAccessAsync(true, replacement, token), "正在保存授权设置…", saving: true);
             if (result is null) return;
             password.Text = "";
             feedback.Text = replacement is null ? "已保存授权设置。" : "连接密码已保存。";
             Sync();
             await saved(result);
         };
-        var view = HostCard("设备授权", status, enabled,
+        var view = HostCard("设备授权", status,
             routeHint, Label("连接密码（8 至 128 字符）", password), validation,
             Flow(save, refresh), feedback, fingerprintField, trustedField);
         routeHint.IsVisible = false;
         Sync();
-        return (view, Sync, () => verified is { Enabled: true, HasPassword: true }, Refresh, PollApproval, message =>
+        return (view, Sync, () => verified is { HasPassword: true }, Refresh, PollApproval, message =>
         {
             routeHint.Text = message;
             routeHint.IsVisible = !string.IsNullOrEmpty(message);

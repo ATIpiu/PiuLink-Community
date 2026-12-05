@@ -7,7 +7,6 @@ using System.Security;
 using System.Text.Json;
 using System.Windows.Threading;
 using Microsoft.Win32.SafeHandles;
-using PiuLink.Host.Core.Sunshine;
 using PiuLink.Host.Localization;
 using PiuLink.Rendezvous;
 
@@ -24,7 +23,7 @@ internal sealed class LocalAccessServer : IDisposable
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     };
 
-    private sealed record Request(int Version, string Command, string? Pin, string? Name, string? Approval,
+    private sealed record Request(int Version, string Command, string? Approval,
         string? LanguageCode, string? DeviceFingerprint, string? Password = null, string? NewPassword = null,
         bool? PublicEnabled = null, int? HostPort = null, string? PrefName = null, bool? PrefValue = null,
         string? ActionName = null);
@@ -242,12 +241,6 @@ internal sealed class LocalAccessServer : IDisposable
                 case "hostAction" when request.ActionName is { Length: > 0 } actionName:
                     await _window.ExecuteNativeHostActionAsync(actionName, request.Password, stop);
                     break;
-                case "pair" when initial.Ready && request.Pin is { Length: 4 } pin &&
-                    SunshineApiClient.IsValidPairingPin(pin) &&
-                    request.Name is { Length: > 0 and <= 80 } name &&
-                    !string.IsNullOrWhiteSpace(name) && !name.Any(char.IsControl):
-                    await _window.AllowNewDeviceAsync(pin, name.Trim(), stop);
-                    break;
                 case "approve" when Guid.TryParseExact(request.Approval, "D", out Guid approval) &&
                     _window.ApproveNativeNetworkRequest(approval):
                     break;
@@ -281,12 +274,12 @@ internal sealed class LocalAccessServer : IDisposable
         catch (InvalidOperationException error)
         {
             return new(1, null, string.IsNullOrWhiteSpace(error.Message)
-                ? "配对码未匹配或已失效，请先在控制端发起配对后再输入 4 位配对码。"
+                ? "本机接收服务暂时无法完成该操作，请刷新状态后重试。"
                 : error.Message);
         }
         catch (System.Net.Http.HttpRequestException)
         {
-            return new(1, null, "串流服务暂时无法处理配对码，请确认服务已就绪后重试。");
+            return new(1, null, "串流服务暂时无法响应，请确认服务已就绪后重试。");
         }
         catch (Exception)
         {

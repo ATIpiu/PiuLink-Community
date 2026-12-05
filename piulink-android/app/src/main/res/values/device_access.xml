@@ -38,6 +38,7 @@
     <string-array name="display_theme_names"><item>Light</item><item>Dark</item></string-array>
     <string-array name="display_theme_values" translatable="false"><item>light</item><item>dark</item></string-array>
     <string name="device_access_unavailable">The host could not authorize this connection. Check that PiuLink is open on the PC, then retry.</string>
+    <string name="device_access_required_upgrade">Device authorization is not enabled on this host. Upgrade PiuLink on the host and try again.</string>
     <string name="scan_invite_hint">Point the camera at the invitation QR code on the PC you want to connect to.</string>
     <string name="two_shortcut_rows">Two shortcut rows</string>
     <string name="use_pc_keyboard">Use built-in PC keyboard</string>

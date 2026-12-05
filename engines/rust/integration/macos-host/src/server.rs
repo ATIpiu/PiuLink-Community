@@ -8,8 +8,8 @@ use crate::{
     },
     display_modes::{self, DisplayKind},
     displays::{self, Inventory, SessionAction},
-    enrollment::{Enrollment, Query},
     enrollment_transport::{self, AUTHENTICATE, DISCOVER, TLS_HANDSHAKE},
+    Query,
     identity::{self, Identity},
     input::Input,
     listener::HostAddress,
@@ -428,7 +428,6 @@ pub(crate) fn run() -> Result<()> {
         enrollment_tls: enrollment_transport::tls(&identity)?,
         identity,
         catalog: Catalog::new(&options.profile),
-        enrollment: Enrollment::default(),
         authority,
         access: Mutex::new(AccessState::default()),
         sessions: (if options.headless_capture {
@@ -717,7 +716,6 @@ fn advertise(bind: HostAddress, name: &str, port: u16) -> Option<Advertisement> 
 struct Host {
     identity: Identity,
     catalog: Catalog,
-    enrollment: Enrollment,
     enrollment_tls: Arc<ServerConfig>,
     authority: Authority,
     access: Mutex<AccessState>,
@@ -1115,8 +1113,13 @@ fn observed_channel(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeviceAccessSettings {
+    #[serde(default = "default_device_access_enabled")]
     enabled: bool,
     password: Option<String>,
+}
+
+fn default_device_access_enabled() -> bool {
+    true
 }
 
 struct AccessConnection<'a>(&'a AtomicUsize);
@@ -1278,18 +1281,7 @@ impl Host {
                         println!("Invite reply {request} {reply}");
                     }
                 }
-                Some(nonce) => {
-                    if let (Some(pin), None) = (parts.next(), parts.next()) {
-                        let _access = self.access.lock().unwrap();
-                        if self.authority.enabled() || self.enrollment.approve(nonce, pin).is_err()
-                        {
-                            println!("Pairing PIN rejected: {nonce}");
-                        } else {
-                            println!("Pairing PIN submitted: {nonce}");
-                        }
-                    }
-                }
-                None => {}
+                _ => {}
             }
         }
         if let Some(files) = &self.files {
@@ -1785,10 +1777,11 @@ impl Host {
                 ensure!(payload.len() <= 4096, "Invalid device access settings");
                 let settings: DeviceAccessSettings = serde_json::from_str(payload)
                     .map_err(|_| anyhow::anyhow!("Invalid device access settings"))?;
+                ensure!(settings.enabled, "device access is always enabled");
                 let password = settings.password.map(Zeroizing::new);
-                let changed = settings.enabled != self.authority.enabled() || password.is_some();
+                let changed = password.is_some();
                 let password = password.as_ref().map(|value| value.as_str());
-                self.authority.configure(settings.enabled, password)?;
+                self.authority.configure(true, password)?;
                 if changed {
                     access.pending_display = None;
                     access.invitation = None;
@@ -1796,7 +1789,6 @@ impl Host {
                     if let Some(approval) = &mut access.approval {
                         approval.sender.take();
                     }
-                    self.enrollment.cancel_pending();
                 }
             }
             "device-access-revoke-trust" => {
@@ -1842,7 +1834,7 @@ impl Host {
             _ => bail!("Invalid device access command"),
         }
         Ok(json!({
-            "enabled": self.authority.enabled(),
+            "enabled": true,
             "hasPassword": self.authority.has_password(),
             "hostFingerprint": self.authority.host_pin(),
             "trustedDevices": self.authority.trusted_devices(),
@@ -2155,7 +2147,6 @@ impl Host {
         access.approval = None;
         access.invitation = None;
         access.close_tunnel();
-        self.enrollment.cancel_pending();
         self.sessions.stop_clients(|_| true);
         if let Some(files) = &self.files {
             for job in files.jobs.lock().unwrap().values() {
@@ -3154,7 +3145,7 @@ impl Host {
                     && paired.is_some_and(|cert| self.admitted(cert).unwrap_or(false));
                 (200, self.server_info(local, remote, paired))
             }
-            ("/pair", None) if owner.is_none() => self.legacy_pair(remote.ip(), &args),
+            ("/pair", None) => (403, "<paired>0</paired>".into()),
             ("/pair", Some(_)) if args.get("phrase").is_some_and(|v| v == "pairchallenge") => {
                 (200, "<paired>1</paired>".into())
             }
@@ -3206,7 +3197,7 @@ impl Host {
                     format!("<cancel>{}</cancel>", u8::from(cancelled)),
                 )
             }
-            ("/applist" | "/appasset" | "/launch" | "/resume" | "/cancel" | "/pair", None) => {
+            ("/applist" | "/appasset" | "/launch" | "/resume" | "/cancel", None) => {
                 (403, String::new())
             }
             _ => (404, String::new()),
@@ -3231,32 +3222,6 @@ impl Host {
 
     fn authorization_open(&self) -> bool {
         !self.stopped.load(Ordering::Acquire) && !self.revocation_pending.load(Ordering::Acquire)
-    }
-
-    fn legacy_pair(&self, remote: IpAddr, args: &Query) -> (u16, String) {
-        let access = self.access.lock().unwrap();
-        if !self.authorization_open() || self.authority.enabled() {
-            return (403, "<paired>0</paired>".into());
-        }
-        let initial = args
-            .get("phrase")
-            .is_some_and(|value| value == "getservercert");
-        let _guard = if initial {
-            // The initial legacy request blocks waiting for the owner's PIN.
-            drop(access);
-            None
-        } else {
-            // The final phase must persist its certificate before a mode change.
-            Some(access)
-        };
-        match self.enrollment.handle(&self.identity, remote, args) {
-            Ok(("", _)) => {
-                println!("Client paired: {remote}");
-                (200, "<paired>1</paired>".into())
-            }
-            Ok((tag, value)) => (200, format!("<paired>1</paired><{tag}>{value}</{tag}>")),
-            Err(_) => (400, "<paired>0</paired>".into()),
-        }
     }
 
     fn application_list(&self) -> String {
@@ -4356,7 +4321,6 @@ mod tests {
             enrollment_tls: enrollment_transport::tls(&identity).unwrap(),
             identity,
             catalog: Catalog::new(profile),
-            enrollment: Enrollment::default(),
             access: Mutex::new(AccessState::default()),
             sessions: Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None),
             guardian_path: profile.join("session-guardian.json"),
@@ -4573,6 +4537,7 @@ mod tests {
         )
         .unwrap();
         recover_bulk_unpair(&profile, &identity, &authority).unwrap();
+        assert!(!identity.authorized_for_mode(cert.as_ref(), true).unwrap());
         assert!(!identity.authorized_for_mode(cert.as_ref(), false).unwrap());
         assert!(TransferPeers::open(&profile).unwrap().list().is_empty());
         assert!(!profile.join(BULK_UNPAIR_MARKER).exists());

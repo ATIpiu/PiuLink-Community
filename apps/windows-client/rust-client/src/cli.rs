@@ -3,7 +3,6 @@ use crate::{
     devices::{self, cli as profiles, Endpoint, Invite},
     invite, native_session, settings, stream,
 };
-use rand::{rngs::OsRng, Rng};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -31,7 +30,6 @@ const HELP: &str = "PiuLink Client CLI for Windows
     piulink hosts [--json]                   List saved Host profiles
     piulink discover [--json]                Find Hosts on the local network
     piulink probe <host> [--json]            Check whether the streaming port responds
-    piulink pair <host>                      Generate a PIN for local approval on the Host
     piulink apps <host> [--json]             Read the paired Host's application list
     piulink displays <host> [--json]         Read the paired Host's available displays
     piulink stream <host> <app> [options]    Open a stream and wait for the window to close
@@ -171,11 +169,6 @@ fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
             }))?;
         }
         ["probe", target] => return probe(profiles::target(target)?, json_output, cancel),
-        ["pair", target, options @ ..]
-            if !json_output && matches!(*options, [] | ["--pin-stdin"]) =>
-        {
-            pair(profiles::target(target)?, !options.is_empty(), cancel)?;
-        }
         ["apps", target] => {
             let (address, _route) = resolve(profiles::target(target)?, cancel)?;
             let items: Vec<_> = native_session::apps(&address, cancel)?
@@ -320,27 +313,6 @@ fn timespan(duration: Duration) -> String {
         text
     } else {
         format!("{text}.{fractional_ticks:07}")
-    }
-}
-
-fn pair(target: profiles::Target, supplied: bool, cancel: &AtomicBool) -> Result<(), Error> {
-    let pin = if supplied {
-        protected_line(4, cancel)?
-            .filter(|pin| pin.len() == 4 && pin.bytes().all(|byte| byte.is_ascii_digit()))
-            .ok_or_else(|| {
-                Error::Usage("Expected exactly four ASCII digits on standard input.".into())
-            })?
-    } else {
-        Zeroizing::new(format!("{:04}", OsRng.gen_range(0..10_000)))
-    };
-    let (address, route) = resolve(target, cancel)?;
-    if !supplied {
-        eprintln!("Enter PIN {} in PiuLink Host on {address}.", pin.as_str());
-    }
-    let expected_key = route.as_ref().and_then(invite::Route::host_key);
-    match native_session::pair(&address, &pin, expected_key, cancel)? {
-        native_session::NativePair::Paired => outln(format_args!("Pairing completed.")),
-        native_session::NativePair::Cancelled => Err(Error::Cancelled),
     }
 }
 

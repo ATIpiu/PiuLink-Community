@@ -97,9 +97,6 @@ public partial class MainWindow
         "公网直连" => "允许设备通过公网直接连接这台电脑。更改此设置需要在本机验证身份。",
         "设备信任" => "设为信任后，该设备可免密连接。取消信任后，下次连接需要输入密码或由主机确认。",
         "邀请设置与历史" => "可以查看以前的邀请，也可以选择用哪台服务器发送邀请。",
-        "设备名称" => "给这次配对的手机或电脑起个容易认的名字，以后可以在已配对设备里找到它。",
-        "四位连接码" => "填写发起连接的设备上显示的数字，帮助确认你允许的是哪台设备。",
-        "确认配对" => "确认后，这台设备以后可以用保存的配对重新连接。先核对两边显示的信息。",
         "网页访问" => "邀请对方用浏览器观看演示或临时操作桌面。生成链接后，由你核对请求并同意。",
         "设备" => "选择已经配对过的设备，查看或管理它的连接资格。",
         "管理配对" => "刷新会重新读取列表。移除选中的设备后，它下次连接需要重新配对。",
@@ -241,35 +238,16 @@ public partial class MainWindow
             : Stack(connectionActions, _inviteOptions, Row("网页访问", BrowserAccessButton), _browserOptions));
         connectionOptions.Header = "更多连接选项";
 
-        var pinActions = new WrapPanel { Orientation = Orientation.Horizontal };
-        pinActions.Children.Add(Inline(PairingPinBox));
-        pinActions.Children.Add(Inline(SubmitPairingPinButton));
-        SubmitPairingPinButton.Margin = new Thickness(6, 0, 0, 0);
-        var deviceName = Row("设备名称", PairingNameBox);
-        PairingPinBox.Width = 76;
-        foreach (var input in new[] { PairingNameBox, PairingPinBox }) {
-            input.Height = 32;
-            input.MinHeight = 32;
-            input.Padding = new Thickness(6, 2, 6, 2);
-            input.FontSize = 14;
-            input.VerticalContentAlignment = VerticalAlignment.Center;
-        }
-        PairingPinBox.HorizontalContentAlignment = System.Windows.HorizontalAlignment.Center;
-        AutomationProperties.SetName(PairingPinBox, "四位连接码");
         if (!deviceAccess) _guideInviteTarget.Child = Row("连接邀请", InviteButton, InviteStatus);
-        _guidePinTarget.Child = Row("四位连接码", pinActions);
         _sections["Access"] = deviceAccess
             ? BuildSharingOverview()
             : Stack(BuildTabletGuide(), _guideInviteTarget, Inline(PunchApproval), Inline(InviteLinkFallback),
-                Group("配对新设备", deviceName, _guidePinTarget, Inline(PairingStatusText)),
                 PairedDevicesSection(), connectionOptions);
 
         if (deviceAccess)
         {
             var deviceSettings = BuildDeviceAccessSettings();
-            var pin = Disclosure(HostSymbol.Shield, Stack(_guidePinTarget, Inline(PairingStatusText)));
-            pin.Header = "手机显示四位配对码？";
-            _sections["AccessOptions"] = Stack(deviceSettings, pin, connectionOptions);
+            _sections["AccessOptions"] = Stack(deviceSettings, connectionOptions);
         }
 
         var recovery = Disclosure(HostSymbol.Recovery, Stack(

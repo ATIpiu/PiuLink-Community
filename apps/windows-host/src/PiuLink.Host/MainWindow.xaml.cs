@@ -586,7 +586,6 @@ public partial class MainWindow : Window
         {
             _sunshineAuthenticated = false;
             SunshineRefreshButton.IsEnabled = false;
-            SubmitPairingPinButton.IsEnabled = false;
             SunshineAppsCountText.Text = "—";
             SunshineClientsCountText.Text = "—";
             BindMessage(SunshineControlStatusText, TextBlock.TextProperty, "Engine.Missing");
@@ -1888,7 +1887,6 @@ public partial class MainWindow : Window
             _sunshineAuthenticated = false;
             BindMessage(SunshineControlStatusText, TextBlock.TextProperty, "Engine.Credentials");
             SunshineControlStatusText.Foreground = ResourceBrush("WarningBrush");
-            BindMessage(PairingStatusText, TextBlock.TextProperty, "Engine.RequireConnection");
             SetSunshineControlsBusy(isBusy: false);
             return;
         }
@@ -1911,9 +1909,6 @@ public partial class MainWindow : Window
             }
             BindMessage(SunshineControlStatusText, TextBlock.TextProperty, "Engine.Connected");
             SunshineControlStatusText.Foreground = ResourceBrush("SuccessBrush");
-            BindMessage(PairingStatusText, TextBlock.TextProperty,
-                PairedDisplaySecurity.IsRustHost ? "Pair.DeviceApproval" : "Pair.Ready");
-            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
             await _log.WriteAsync("Connected to the local Sunshine API from the native host page.");
         }
         catch (Exception exception)
@@ -1928,8 +1923,6 @@ public partial class MainWindow : Window
             EndSunshineSessionButton.Visibility = Visibility.Collapsed;
             ShowEngineFailure(SunshineControlStatusText, exception);
             SunshineControlStatusText.Foreground = ResourceBrush("ErrorBrush");
-            BindMessage(PairingStatusText, TextBlock.TextProperty, "Engine.RequireConnection");
-            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
             await _log.WriteAsync($"Local Sunshine API connection failed: {DescribeExceptionForLog(exception)}");
 
             // The engine and Credential Manager are separate stores.  If an engine
@@ -3803,70 +3796,6 @@ public partial class MainWindow : Window
             UseShellExecute = true
         });
 
-    private async void SubmitPairingPin_Click(object sender, RoutedEventArgs e)
-    {
-        if (PairedDisplaySecurity.IsRustHost)
-        {
-            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.DeviceApproval");
-            return;
-        }
-
-        var pin = PairingPinBox.Text.Trim();
-        var clientName = PairingNameBox.Text.Trim();
-        if (!SunshineApiClient.IsValidPairingPin(pin))
-        {
-            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Invalid");
-            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "WarningBrush");
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(clientName))
-        {
-            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Name");
-            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "WarningBrush");
-            return;
-        }
-
-        SetSunshineControlsBusy(isBusy: true);
-        PageArtwork.PlayPairing();
-        BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Sending");
-        PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
-
-        try
-        {
-            var credential = ReadSunshineCredential();
-            if (credential is null)
-            {
-                throw new InvalidOperationException("Set up PiuLink secure control before pairing a client.");
-            }
-
-            await _sunshineApi.SubmitPinAsync(
-                pin,
-                clientName,
-                credential.Username,
-                credential.Secret);
-            PairingPinBox.Clear();
-            if (_tabletStep is TabletStep.Pin or TabletStep.Add) SetTabletStep(TabletStep.Open);
-            BindMessage(PairingStatusText, TextBlock.TextProperty, "Pair.Done");
-            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "SuccessBrush");
-            var overview = await _sunshineApi.GetOverviewAsync(
-                credential.Username,
-                credential.Secret);
-            RenderSunshineOverview(overview);
-            await _log.WriteAsync("A Moonlight client was paired through the native Sunshine control page.");
-        }
-        catch (Exception exception)
-        {
-            ShowEngineFailure(PairingStatusText, exception);
-            PairingStatusText.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush");
-            await _log.WriteAsync($"Sunshine pairing failed: {exception.GetType().Name}");
-        }
-        finally
-        {
-            SetSunshineControlsBusy(isBusy: false);
-        }
-    }
-
     private void RenderSunshineOverview(SunshineOverview overview)
     {
         _sunshineOverview = overview;
@@ -4017,14 +3946,9 @@ public partial class MainWindow : Window
         SunshineConnectButton.IsEnabled = !isBusy && sunshineInstalled && !_sunshineAuthenticated;
         UpdateSunshineConnectionAction(isBusy);
         SunshineRefreshButton.IsEnabled = !isBusy && _sunshineAuthenticated;
-        var supportsManualPin = !PairedDisplaySecurity.IsRustHost;
-        SubmitPairingPinButton.IsEnabled = supportsManualPin && !isBusy && _sunshineAuthenticated;
         EndSunshineSessionButton.IsEnabled = !isBusy &&
                                             _sunshineAuthenticated &&
                                             _sunshineOverview?.HasRetainedApplication == true;
-        PairingNameBox.IsEnabled = supportsManualPin && !isBusy;
-        PairingPinBox.IsEnabled = supportsManualPin && !isBusy;
-        PairingPinHint.Visibility = supportsManualPin ? Visibility.Visible : Visibility.Collapsed;
         var configurationAvailable = _sunshineAuthenticated && !_sunshineConfigurationBusy;
         var rustHost = PairedDisplaySecurity.IsRustHost;
         LoadSunshineConfigurationButton.IsEnabled = configurationAvailable;

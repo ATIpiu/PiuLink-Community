@@ -20,6 +20,6 @@ cargo run --locked --example capture -- "$scratch/piulink-mac-capture" \
 
 `input::Input` 在获得 macOS 辅助功能权限后，可对已通过会话认证的键盘、绝对及相对坐标、鼠标按钮和滚轮报告调用 CoreGraphics。在退出时释放会话按住的键和按钮。
 
-整合包将 `PiuLinkHost`、画面采集和系统音频辅助程序放入 `PiuLinkHost.app`，由「本机被控」页启动。Host 提供 Bonjour 发现、PIN 配对、双向 TLS、加密 RTSP、H.264、HEVC 或 AV1 视频和 Opus 音频。由整合版启动 Host 时，「串流会话」会显示客户端地址、分辨率、帧率和当前状态。断开操作使用会话 ID，配对会保留。
+整合包将 `PiuLinkHost`、画面采集和系统音频辅助程序放入 `PiuLinkHost.app`，由「本机被控」页启动。Host 提供 Bonjour 发现、设备授权、双向 TLS、加密 RTSP、H.264、HEVC 或 AV1 视频和 Opus 音频。由整合版启动 Host 时，「串流会话」会显示客户端地址、分辨率、帧率和当前状态。断开操作使用会话 ID，设备信任会保留。
 
 同机回环使用随包的 Client 连接 `127.0.0.1`，验证配对和音视频收包。Rust 测试还用加密 ENet 通道将键鼠报告传到虚拟接收器。真实桌面控制需要 macOS 辅助功能授权。

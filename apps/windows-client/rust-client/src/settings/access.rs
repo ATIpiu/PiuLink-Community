@@ -85,10 +85,6 @@ pub(super) enum Command {
     Enable,
     Rotate,
     Disable,
-    Pair {
-        pin: Zeroizing<String>,
-        name: String,
-    },
     Approve(uuid::Uuid),
     Language,
     SetLanguage(String),
@@ -427,8 +423,6 @@ struct WireRequest<'a> {
     version: u32,
     command: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pin: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     approval: Option<String>,
@@ -463,7 +457,6 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut request = WireRequest {
         version: 1,
         command: "",
-        pin: None,
         name: None,
         approval: None,
         language_code: None,
@@ -534,19 +527,6 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
         Command::Enable => "enableInvite",
         Command::Rotate => "rotateInvite",
         Command::Disable => "disableInvite",
-        Command::Pair { pin, name } => {
-            if pin.len() != 4
-                || !pin.bytes().all(|byte| byte.is_ascii_digit())
-                || name.trim().is_empty()
-                || name.encode_utf16().count() > 80
-                || name.chars().any(char::is_control)
-            {
-                return Err("请填写设备名称和四位连接码。".into());
-            }
-            request.pin = Some(pin);
-            request.name = Some(name);
-            "pair"
-        }
         Command::Approve(id) => {
             if id.is_nil() {
                 return Err("请选择正在等待批准的请求。".into());
@@ -734,20 +714,18 @@ mod tests {
     }
 
     #[test]
-    fn checks_pair_arguments_and_roundtrips_the_current_user_protocol() {
-        let request = Command::Pair {
-            pin: Zeroizing::new("0110".into()),
-            name: "测试设备".into(),
+    fn roundtrips_the_current_user_protocol() {
+        let status: serde_json::Value =
+            serde_json::from_slice(&encode(&Command::Status).unwrap()).unwrap();
+        assert_eq!(status["command"], "status");
+        let request = Command::SetPublic {
+            enabled: true,
+            password: Some(Zeroizing::new("secret123".into())),
         };
         let row: serde_json::Value = serde_json::from_slice(&encode(&request).unwrap()).unwrap();
-        assert_eq!(row["command"], "pair");
-        assert_eq!(row["pin"], "0110");
-        assert_eq!(row["name"], "测试设备");
-        assert!(encode(&Command::Pair {
-            pin: Zeroizing::new("１２３４".into()),
-            name: "a".into()
-        })
-        .is_err());
+        assert_eq!(row["command"], "setPublic");
+        assert_eq!(row["publicEnabled"], true);
+        assert_eq!(row["password"], "secret123");
         assert!(encode(&Command::Approve(uuid::Uuid::nil())).is_err());
         let state = decode(br#"{"version":1,"state":{"ready":true,"enabled":false}}"#).unwrap();
         assert!(state.ready);

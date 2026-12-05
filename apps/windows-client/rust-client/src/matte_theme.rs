@@ -1190,7 +1190,6 @@ html, body, #main {
 .p-switch:checked::after { transform: translateX(18px); }
 .p-range { width: 100%; accent-color: var(--piu-primary); }
 
-.p-pin { display: flex; justify-content: center; gap: 16px; font-size: 36px; font-weight: 600; padding: 20px 12px; background: var(--piu-glass-soft); border-radius: 15px; margin: 14px 0; }
 .p-banner { display: flex; align-items: center; gap: 9px; padding: 12px; background: var(--piu-glass-soft); border-radius: 12px; margin: 10px 0; flex-wrap: wrap; }
 .p-banner small { margin-left: auto; color: var(--muted); }
 .p-banner.p-error { background: var(--piu-error-bg); color: var(--piu-error); }

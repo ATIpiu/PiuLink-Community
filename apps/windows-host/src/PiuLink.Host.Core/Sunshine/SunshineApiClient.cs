@@ -340,48 +340,6 @@ public sealed class SunshineApiClient : IDisposable
         } finally { _virtualAppRegistration.Release(); }
     }
 
-    public async Task SubmitPinAsync(
-        string pin,
-        string clientName,
-        string username,
-        string password,
-        CancellationToken cancellationToken = default)
-    {
-        ValidateCredentials(username, password);
-        if (!IsValidPairingPin(pin))
-        {
-            throw new ArgumentException("The Moonlight pairing PIN must contain exactly four digits.", nameof(pin));
-        }
-
-        if (string.IsNullOrWhiteSpace(clientName))
-        {
-            throw new ArgumentException("A client name is required.", nameof(clientName));
-        }
-
-        for (var attempt = 0; ; attempt++)
-        {
-            using var request = CreateRequest(HttpMethod.Post, "api/pin", username, password);
-            // The Sunshine service may have restarted since this client was
-            // created. Never submit a PIN over a pooled pre-restart connection.
-            request.Headers.ConnectionClose = true;
-            request.Content = JsonContent.Create(new { pin, name = clientName.Trim() });
-            try
-            {
-                using var response = await _httpClient.SendAsync(request, cancellationToken);
-                response.EnsureSuccessStatusCode();
-                using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
-                if (!result.RootElement.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.True)
-                    throw new InvalidOperationException("The engine did not accept the pairing PIN.");
-                return;
-            }
-            catch (HttpRequestException exception) when (exception.StatusCode is null &&
-                attempt == 0 && !cancellationToken.IsCancellationRequested)
-            {
-                await Task.Delay(150, cancellationToken);
-            }
-        }
-    }
-
     public async Task<SunshineDisplayState> GetDisplayStateAsync(
         string username,
         string password,
@@ -626,36 +584,6 @@ public sealed class SunshineApiClient : IDisposable
             cancellationToken);
     }
 
-    public async Task ApplyTrustedPairingSettingsAsync(
-        bool autoPairLan,
-        bool autoPairTailnet,
-        string username,
-        string password,
-        CancellationToken cancellationToken = default)
-    {
-        ValidateCredentials(username, password);
-        var configuration = await GetConfigurationAsync(username, password, cancellationToken);
-        RemoveResponseMetadata(configuration);
-        configuration["piulink_auto_pair_lan"] = JsonSerializer.SerializeToElement(autoPairLan);
-        configuration["piulink_auto_pair_tailnet"] = JsonSerializer.SerializeToElement(autoPairTailnet);
-
-        using (var request = CreateRequest(HttpMethod.Post, "api/config", username, password))
-        {
-            request.Content = JsonContent.Create(configuration);
-            using var response = await _httpClient.SendAsync(request, cancellationToken);
-            response.EnsureSuccessStatusCode();
-        }
-
-        await RestartAsync(username, password, cancellationToken);
-
-        await VerifyTrustedPairingSettingsAfterRestartAsync(
-            autoPairLan,
-            autoPairTailnet,
-            username,
-            password,
-            cancellationToken);
-    }
-
     public async Task RestartAsync(
         string username,
         string password,
@@ -827,9 +755,6 @@ public sealed class SunshineApiClient : IDisposable
         !string.IsNullOrWhiteSpace(display.DisplayName) &&
         !string.Equals(display.DisplayName, "Unattached display", StringComparison.OrdinalIgnoreCase);
 
-    public static bool IsValidPairingPin(string? pin) =>
-        pin is { Length: 4 } && pin.All(character => character is >= '0' and <= '9');
-
     public void Dispose()
     {
         if (_ownsHttpClient)
@@ -907,69 +832,6 @@ public sealed class SunshineApiClient : IDisposable
         throw new InvalidOperationException(
             "Sunshine did not return with the selected display settings after restart.",
             lastFailure);
-    }
-
-    private async Task VerifyTrustedPairingSettingsAfterRestartAsync(
-        bool autoPairLan,
-        bool autoPairTailnet,
-        string username,
-        string password,
-        CancellationToken cancellationToken)
-    {
-        Exception? lastFailure = null;
-        var delays = new[]
-        {
-            TimeSpan.FromMilliseconds(200),
-            TimeSpan.FromMilliseconds(350),
-            TimeSpan.FromMilliseconds(600),
-            TimeSpan.FromSeconds(1),
-            TimeSpan.FromSeconds(1.5),
-            TimeSpan.FromSeconds(2)
-        };
-
-        foreach (var delay in delays)
-        {
-            await Task.Delay(delay, cancellationToken);
-            try
-            {
-                var configuration = await GetConfigurationAsync(username, password, cancellationToken);
-                if (GetConfigurationBoolean(configuration, "piulink_auto_pair_lan") == autoPairLan &&
-                    GetConfigurationBoolean(configuration, "piulink_auto_pair_tailnet") == autoPairTailnet)
-                {
-                    return;
-                }
-
-                lastFailure = new InvalidDataException(
-                    "Sunshine restarted but did not preserve the trusted pairing settings.");
-            }
-            catch (Exception exception) when (exception is HttpRequestException or IOException)
-            {
-                lastFailure = exception;
-            }
-        }
-
-        throw new InvalidOperationException(
-            "Sunshine did not return with the trusted pairing settings after restart.",
-            lastFailure);
-    }
-
-    private static bool GetConfigurationBoolean(
-        IReadOnlyDictionary<string, JsonElement> configuration,
-        string name)
-    {
-        if (!configuration.TryGetValue(name, out var value))
-        {
-            return false;
-        }
-
-        return value.ValueKind switch
-        {
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            JsonValueKind.String => bool.TryParse(value.GetString(), out var parsed) && parsed,
-            JsonValueKind.Number => value.TryGetInt32(out var number) && number != 0,
-            _ => false
-        };
     }
 
     private static bool DisplaySettingsMatch(

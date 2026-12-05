@@ -214,7 +214,7 @@ fn invalid_usage_writes_only_to_stderr() {
     let cases: &[(&[&str], Option<&[u8]>)] = &[
         (&["--json", "hosts"], None),
         (&["probe", "localhost:0", "--json"], None),
-        (&["pair", "localhost", "--pin-stdin"], Some(b"x123\n")),
+        (&["pair", "localhost"], None),
         (&["wake", "localhost", "invalid"], None),
     ];
     for &(args, input) in cases {
@@ -222,6 +222,5 @@ fn invalid_usage_writes_only_to_stderr() {
         assert_eq!(result.status.code(), Some(64), "{args:?}");
         assert!(result.stdout.is_empty());
         assert!(!result.stderr.is_empty());
-        assert!(!String::from_utf8_lossy(&result.stderr).contains("x123"));
     }
 }

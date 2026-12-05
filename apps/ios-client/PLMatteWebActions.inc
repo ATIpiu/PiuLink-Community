@@ -129,9 +129,6 @@
     [self plFinishWebConnection];
     _plResolvingRoute = NO;
     ++_plWebRouteGeneration;
-    _plPairCallbacks = nil;
-    [_plWebPairOperation cancel];
-    _plWebPairOperation = nil;
     [_discMan startDiscovery];
     [self hideLoadingFrame:^{ [self showHostSelectionView]; }];
 }
@@ -149,9 +146,8 @@
         _plWebAccessAttempt = nil;
         _awaitingAccess = NO;
     }
-    if (!_plWebConnectID.length && !_plWebPairing) return;
+    if (!_plWebConnectID.length) return;
     _plWebConnectID = nil;
-    _plWebPairing = NO;
     _plWebAccessAnswer = nil;
     [_plMatteWeb updatePairing:@{@"type":@"dismiss"}];
     [_plMatteWeb updateConnecting:NO message:nil hostID:nil];

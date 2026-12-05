@@ -418,47 +418,9 @@ final class ClientChecks: XCTestCase {
         XCTAssertEqual(app.staticTexts.matching(identifier: label).count, 1)
         XCTAssertTrue(host.isHittable, "The exact added Host should be in view.")
         pair.tap()
-        XCTAssertTrue(matte.staticTexts["配对电脑"].waitForExistence(timeout: 15))
-        let message = matte.staticTexts.allElementsBoundByIndex.map(\.label).joined(separator: " ")
-        let range = try XCTUnwrap(message.range(of: "[0-9]{4}", options: .regularExpression))
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:18589/pin")!)
-        request.httpMethod = "POST"
-        request.httpBody = Data(message[range].utf8)
-        let response = expectation(description: "Host accepted the PIN")
-        URLSession.shared.dataTask(with: request) { _, result, _ in
-            XCTAssertEqual((result as? HTTPURLResponse)?.statusCode, 204)
-            response.fulfill()
-        }.resume()
-        wait(for: [response], timeout: 15)
-        let desktop = app.buttons["Desktop"].firstMatch
-        // The new home can start the desktop directly after pairing. The app picker is the
-        // fallback when the host exposes the app but cannot resume through the direct path.
-        if desktop.waitForExistence(timeout: 10) {
-            desktop.tap()
-            let connect = app.buttons["Launch App"].firstMatch
-            XCTAssertTrue(connect.waitForExistence(timeout: 5))
-            connect.tap()
-        }
-        sleep(6)
-        var sample = URLRequest(url: URL(string: "http://127.0.0.1:18589/sample")!)
-        sample.httpMethod = "POST"
-        let started = expectation(description: "Measure live desktop and audio")
-        URLSession.shared.dataTask(with: sample) { _, result, _ in
-            XCTAssertEqual((result as? HTTPURLResponse)?.statusCode, 202)
-            started.fulfill()
-        }.resume()
-        wait(for: [started], timeout: 10)
-        for frame in 1...10 {
-            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-            shot.name = "Desktop stream sample " + String(frame)
-            shot.lifetime = .keepAlways
-            add(shot)
-            if frame == 2 || frame == 4 {
-                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-            }
-            Thread.sleep(forTimeInterval: 2.5)
-        }
-        Thread.sleep(forTimeInterval: 1)
+        let required = matte.staticTexts["目标主机未启用设备授权，请升级对方 PiuLink 后重试。"]
+        XCTAssertTrue(required.waitForExistence(timeout: 15), matte.debugDescription)
+        XCTAssertFalse(matte.staticTexts["配对电脑"].exists)
     }
 }
 

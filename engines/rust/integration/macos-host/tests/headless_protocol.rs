@@ -2,17 +2,6 @@
 //! Run from macos-host with `cargo test --locked --test headless_protocol`.
 #![cfg(target_os = "macos")]
 
-use aes_gcm::aes::{
-    cipher::{BlockDecrypt, BlockEncrypt, KeyInit},
-    Aes128,
-};
-use rsa::{
-    pkcs1::DecodeRsaPrivateKey,
-    pkcs1v15::{Signature, SigningKey, VerifyingKey},
-    pkcs8::{DecodePrivateKey, DecodePublicKey},
-    signature::{SignatureEncoding, Signer, Verifier},
-    RsaPrivateKey, RsaPublicKey,
-};
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{ring, verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms},
@@ -29,12 +18,11 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{mpsc, Arc},
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-use x509_parser::parse_x509_certificate;
 
 const CLIENT_ID: &str = "macos-headless-fixture";
 const TIMEOUT: Duration = Duration::from_secs(8);
@@ -318,94 +306,194 @@ impl ServerCertVerifier for Pin {
     }
 }
 
+#[derive(Debug)]
+struct PinCapture(Mutex<Option<CertificateDer<'static>>>, WebPkiSupportedAlgorithms);
+
+impl ServerCertVerifier for PinCapture {
+    fn verify_server_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        *self.0.lock().unwrap() = Some(cert.clone().into_owned());
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, signed, &self.1)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, signed, &self.1)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.1.supported_schemes()
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn write_access_frame(stream: &mut impl Write, value: &Value) {
+    let payload = value.to_string();
+    stream
+        .write_all(&(payload.len() as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(payload.as_bytes()).unwrap();
+    stream.flush().unwrap();
+}
+
+fn read_access_frame(stream: &mut impl Read) -> Value {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).unwrap();
+    let len = u32::from_be_bytes(header) as usize;
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).unwrap();
+    serde_json::from_slice(&payload).unwrap()
+}
+
+fn enroll_device_access(
+    host: &mut Host,
+    root: &Path,
+    client: &Client,
+) -> CertificateDer<'static> {
+    let companion = host.port + 22;
+    let mut discover = socket(companion);
+    discover.write_all(&[2]).unwrap();
+    discover.flush().unwrap();
+    let mut host_pin = String::new();
+    discover.read_to_string(&mut host_pin).unwrap();
+    assert_eq!(host_pin.len(), 64);
+
+    let ec_key = root.join("device-access-p256.pem");
+    let ec_spki = root.join("device-access-p256.spki");
+    assert!(Command::new("/usr/bin/openssl")
+        .args(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out"])
+        .arg(&ec_key)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("/usr/bin/openssl")
+        .args(["pkey", "-in"])
+        .arg(&ec_key)
+        .args(["-pubout", "-outform", "DER", "-out"])
+        .arg(&ec_spki)
+        .status()
+        .unwrap()
+        .success());
+    let spki_bytes = fs::read(&ec_spki).unwrap();
+
+    let provider = Arc::new(ring::default_provider());
+    let capture = Arc::new(PinCapture(
+        Mutex::new(None),
+        provider.signature_verification_algorithms,
+    ));
+    let pem = fs::read(&client.key_file).unwrap();
+    let key = rustls_pemfile::private_key(&mut pem.as_slice())
+        .unwrap()
+        .unwrap();
+    let cfg = Arc::new(
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(capture.clone())
+            .with_client_auth_cert(vec![client.cert.clone()], key)
+            .unwrap(),
+    );
+
+    let mut tcp = socket(companion);
+    tcp.write_all(&[1]).unwrap();
+    tcp.flush().unwrap();
+    let conn = ClientConnection::new(cfg, "localhost".try_into().unwrap()).unwrap();
+    let mut tls_stream = StreamOwned::new(conn, tcp);
+    let challenge = read_access_frame(&mut tls_stream);
+    let nonce = challenge["nonce"].as_str().unwrap();
+
+    let owner_hex = hex::encode_upper(Sha256::digest(client.cert.as_ref()));
+    let transcript = format!("piulink-device-access-v1\n{host_pin}\n{nonce}\n{owner_hex}");
+    let transcript_path = root.join("transcript.txt");
+    let sig_path = root.join("transcript.sig");
+    fs::write(&transcript_path, transcript.as_bytes()).unwrap();
+    assert!(Command::new("/usr/bin/openssl")
+        .args(["dgst", "-sha256", "-sign"])
+        .arg(&ec_key)
+        .arg("-out")
+        .arg(&sig_path)
+        .arg(&transcript_path)
+        .status()
+        .unwrap()
+        .success());
+    let signature = fs::read(&sig_path).unwrap();
+
+    write_access_frame(
+        &mut tls_stream,
+        &json!({
+            "key": base64_encode(&spki_bytes),
+            "signature": base64_encode(&signature),
+            "name": "Headless fixture",
+            "requestApproval": true,
+            "directAddress": true,
+        }),
+    );
+
+    let prompt = host.line("Device access approval ");
+    let approval: Value =
+        serde_json::from_str(&prompt["Device access approval ".len()..]).unwrap();
+    let approval_id = approval["id"].as_str().unwrap();
+    let req = Uuid::new_v4();
+    host.send(&format!("device-access-decide {req} {approval_id} trust"));
+    let reply_prefix = format!("Device access reply {req} ");
+    let cmd_reply: Value =
+        serde_json::from_str(&host.line(&reply_prefix)[reply_prefix.len()..]).unwrap();
+    assert_eq!(cmd_reply["ok"], true);
+
+    let reply = read_access_frame(&mut tls_stream);
+    assert_eq!(reply["status"], "Authorized");
+    assert_eq!(reply["method"], "trusted");
+    let host_cert = capture.0.lock().unwrap().take().unwrap();
+    host_cert
+}
+
 fn tls(config: &Arc<ClientConfig>, port: u16) -> StreamOwned<ClientConnection, TcpStream> {
     let connection =
         ClientConnection::new(config.clone(), "localhost".try_into().unwrap()).unwrap();
     StreamOwned::new(connection, socket(port))
-}
-
-fn pair(host: &mut Host, client: &Client) -> CertificateDer<'static> {
-    let port = host.port;
-    let salt = [0x32; 16];
-    let pin = "0482";
-    let begin = format!(
-        "/pair?uniqueid={CLIENT_ID}&phrase=getservercert&salt={}&clientcert={}",
-        hex::encode(salt),
-        hex::encode(&client.pem)
-    );
-    let worker = thread::spawn(move || get(socket(port), &begin).unwrap());
-    let notice = host.line("Pairing request ");
-    let nonce = notice["Pairing request ".len()..]
-        .split_once('.')
-        .unwrap()
-        .0;
-    host.send(&format!("{} {pin}", Uuid::new_v4()));
-    host.line("Pairing PIN rejected: ");
-    host.send(&format!("{nonce} {pin}"));
-    let initial = worker.join().unwrap();
-    assert_game_status(&initial, 200);
-    let pem = hex::decode(field(body(&initial), "plaincert")).unwrap();
-    let cert = rustls_pemfile::certs(&mut pem.as_slice())
-        .next()
-        .unwrap()
-        .unwrap();
-    let (_, host_cert) = parse_x509_certificate(cert.as_ref()).unwrap();
-    let (_, client_cert) = parse_x509_certificate(client.cert.as_ref()).unwrap();
-
-    // Exercise both proofs as a client, without calling the Host's pairing implementation.
-    let key = Sha256::new()
-        .chain_update(salt)
-        .chain_update(pin)
-        .finalize();
-    let aes = Aes128::new_from_slice(&key[..16]).unwrap();
-    let challenge = [0x71; 16];
-    let mut encrypted = challenge;
-    aes.encrypt_block((&mut encrypted).into());
-    let next = |name, bytes: &[u8]| {
-        let path = format!("/pair?uniqueid={CLIENT_ID}&{name}={}", hex::encode(bytes));
-        let response = get(socket(port), &path).unwrap();
-        assert_game_status(&response, 200);
-        response
-    };
-    let response = next("clientchallenge", &encrypted);
-    let mut answer = hex::decode(field(body(&response), "challengeresponse")).unwrap();
-    assert_eq!(answer.len(), 48);
-    for block in answer.chunks_exact_mut(16) {
-        aes.decrypt_block(block.into());
-    }
-    let client_secret = [0x94; 16];
-    let mut proof: [u8; 32] = Sha256::new()
-        .chain_update(&answer[32..])
-        .chain_update(client_cert.signature_value.data.as_ref())
-        .chain_update(client_secret)
-        .finalize()
-        .into();
-    for block in proof.chunks_exact_mut(16) {
-        aes.encrypt_block(block.into());
-    }
-    let response = next("serverchallengeresp", &proof);
-    let secret = hex::decode(field(body(&response), "pairingsecret")).unwrap();
-    let (host_secret, host_signature) = secret.split_at(16);
-    let host_public_key = RsaPublicKey::from_public_key_der(host_cert.public_key().raw).unwrap();
-    VerifyingKey::<Sha256>::new(host_public_key)
-        .verify(host_secret, &Signature::try_from(host_signature).unwrap())
-        .unwrap();
-    let expected_proof = Sha256::new()
-        .chain_update(challenge)
-        .chain_update(host_cert.signature_value.data.as_ref())
-        .chain_update(host_secret)
-        .finalize();
-    assert_eq!(&answer[..32], expected_proof.as_slice());
-
-    let pem = fs::read_to_string(&client.key_file).unwrap();
-    let key = RsaPrivateKey::from_pkcs8_pem(&pem)
-        .or_else(|_| RsaPrivateKey::from_pkcs1_pem(&pem))
-        .unwrap();
-    let signature = SigningKey::<Sha256>::new(key).sign(&client_secret);
-    let signed = [client_secret.as_slice(), signature.to_bytes().as_ref()].concat();
-    let response = next("clientpairingsecret", &signed);
-    assert_eq!(field(body(&response), "paired"), "1");
-    cert
 }
 
 fn post_companion(
@@ -429,7 +517,7 @@ fn post_companion(
 }
 
 #[test]
-fn headless_discovery_pin_pairing_applist_and_session_admission() {
+fn headless_discovery_device_access_applist_and_session_admission() {
     let root = tempfile::tempdir().unwrap();
     let mut host = Host::start(root.path(), false);
     let port = host.port;
@@ -444,11 +532,19 @@ fn headless_discovery_pin_pairing_applist_and_session_admission() {
     assert_eq!(field(body(&info), "hostname"), "Headless protocol fixture");
     assert_eq!(field(body(&info), "HttpsPort"), (port - 5).to_string());
     assert_eq!(field(body(&info), "PairStatus"), "0");
+    assert_eq!(field(body(&info), "PiuLinkDeviceAccess"), "1");
     assert_game_status(&get(socket(port), "/applist").unwrap(), 403);
+    let unauthenticated_pair = get(
+        socket(port),
+        &format!("/pair?uniqueid={CLIENT_ID}&phrase=getservercert"),
+    )
+    .unwrap();
+    assert_game_status(&unauthenticated_pair, 403);
+    assert_eq!(field(body(&unauthenticated_pair), "paired"), "0");
     assert_eq!(host.devices("devices"), json!([]));
 
     let client = Client::create(root.path(), "Headless fixture");
-    let host_cert = pair(&mut host, &client);
+    let host_cert = enroll_device_access(&mut host, root.path(), &client);
     let config = client.configuration(host_cert.clone());
     let paired = get(
         tls(&config, port - 5),
@@ -547,9 +643,9 @@ fn diagnostics_report_the_bound_host_identity_and_optional_listener() {
     let info = get(socket(host.port), "/serverinfo").unwrap();
     assert_eq!(field(body(&info), "uniqueid"), host.id.to_string());
     let features = &status["features"];
+    assert_eq!(features["deviceAccess"], true, "deviceAccess");
     for feature in [
         "discovery",
-        "deviceAccess",
         "clipboard",
         "microphone",
         "virtualDisplays",

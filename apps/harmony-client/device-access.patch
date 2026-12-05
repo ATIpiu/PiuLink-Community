@@ -72,7 +72,7 @@
  /*
   * Moonlight for HarmonyOS
   * Copyright (C) 2024-2025 Moonlight/AlkaidLab
-@@ -130,6 +132,27 @@
+@@ -130,6 +132,29 @@
        ToastQueue.show({ message: '电脑离线，无法配对' });
        return;
      }
@@ -94,6 +94,8 @@
 +        AppNav.push('AppListPageV2', { computerId: computer.uuid } as AppListPageParams);
 +        return;
 +      }
++      ToastQueue.show({ message: '目标主机未启用设备授权，请升级对方 PiuLink 后重试。' });
++      return;
 +    } catch (error) {
 +      ToastQueue.show({ message: (error as Error).message }); return;
 +    }

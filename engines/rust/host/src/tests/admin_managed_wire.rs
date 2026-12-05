@@ -32,7 +32,6 @@ fn host(directory: &Path, admin_port: u16) -> Host {
         catalog,
         identity,
         sessions,
-        enrollment: crate::Enrollment::default(),
         name: "Managed credential test".into(),
         port: admin_port - 1,
         connections: AtomicUsize::new(0),

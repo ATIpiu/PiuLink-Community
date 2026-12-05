@@ -30,9 +30,8 @@ pub mod input;
 pub mod video;
 
 #[cfg(target_os = "macos")]
-#[path = "../../../host/src/admin_pin.rs"]
-#[allow(dead_code)]
-mod admin_pin;
+pub(crate) type Query = std::collections::HashMap<String, String>;
+
 #[cfg(target_os = "macos")]
 mod applications;
 #[cfg(target_os = "macos")]
@@ -51,10 +50,6 @@ mod display_modes;
 #[cfg(target_os = "macos")]
 mod displays;
 #[cfg(target_os = "macos")]
-#[path = "../../../host/src/enrollment.rs"]
-#[allow(dead_code)]
-mod enrollment;
-#[cfg(target_os = "macos")]
 mod enrollment_transport;
 #[cfg(target_os = "macos")]
 mod gamepad_input;
@@ -72,9 +67,6 @@ mod network;
 #[path = "../../../host/src/paired_clients.rs"]
 #[allow(dead_code)]
 mod paired_clients;
-#[cfg(target_os = "macos")]
-#[path = "../../wire/pairing.rs"]
-mod pairing;
 #[cfg(target_os = "macos")]
 mod server;
 #[cfg(target_os = "macos")]

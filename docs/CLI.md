@@ -16,7 +16,6 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 | `hosts [--json]` | 读取当前 Windows 用户在 PiuLink Client 保存的主机列表与配置 ID。 |
 | `discover [--json]` | 在局域网发现 Host。 |
 | `probe <host> [--json]` | 检查 Host 的 GameStream TCP 端口。 |
-| `pair <host>` | 生成一次性四位 PIN，在 Host 端确认。 |
 | `apps <host> [--json]` | 列出已配对 Host 发布的应用。 |
 | `displays <host> [--json]` | 通过配对证书读取 Host 的屏幕、设备 ID 和支持的模式。 |
 | `stream <host> <app> [选项]` | 启动串流窗口，等待窗口关闭。 |
@@ -25,11 +24,10 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 | `diagnose [--json] [--upload] [--dry-run] [--yes] [--description TEXT]` | 无状态输出仅含应用信息与脱敏事件码的诊断 JSON；加 `--upload --dry-run` 仅本地预览，经确认后加 `--yes` 上传。 |
 | `upload-logs [--json] [--dry-run] [--yes] [--description TEXT]` | 先用 `--dry-run --json` 无状态生成脱敏预览，经用户明确允许后再传入 `--yes` 上传客户端日志。 |
 
-`<host>` 支持保存的名称、配置 ID、IPv4、IPv6 或主机名，包括 Tailscale 地址。重名时用 `hosts` 列出的 ID。指定端口时用 `host:port` 或 `[IPv6]:port`。配对身份与同一 Windows 用户下的 PiuLink Client 图形界面共用。首次配对时保持客户端命令运行，在 Host 界面输入 PIN，或在 Host 的另一个终端运行 `piulink-host pair "设备名"`。
+`<host>` 支持保存的名称、配置 ID、IPv4、IPv6 或主机名，包括 Tailscale 地址。重名时用 `hosts` 列出的 ID。指定端口时用 `host:port` 或 `[IPv6]:port`。连接身份与同一 Windows 用户下的 PiuLink Client 图形界面共用。首次连接启用了设备授权的 Host 时，请先在图形客户端完成密码验证、主机确认或邀请链接授权。
 
 ```powershell
 & $client discover --json
-& $client pair my-host
 & $client apps my-host
 & $client displays my-host --json
 & $client stream my-host Desktop --resolution 1920x1080 --fps 60 --bitrate 20000
@@ -49,14 +47,12 @@ $hostCli = "$env:ProgramFiles\ATIPiu Labs\PiuLink Host\piulink-host.exe"
 | `check [--json] [--upload] [--dry-run] [--yes]` | 运行无状态完整连接自检（端口、监听、服务与设备状态），加 `--upload --dry-run` 本地生成脱敏预览，经确认后上传。 |
 | `upload-logs [--json] [--dry-run] [--yes] [--description TEXT]` | 无状态预览仅含应用信息的脱敏主机诊断报告，经用户确认后上传。 |
 | `status [--json]` | 查看发布应用数、配对客户端数、当前活动串流与保留应用状态。 |
-| `pair <name>` | 从终端或标准输入读取客户端显示的四位 PIN，提交本机配对。 |
 | `end-stream` | 结束当前 Sunshine 应用和串流。 |
 | `repair-desktop` | 调用 Host 的桌面恢复流程。 |
 
 ```powershell
 & $hostCli doctor --json
 & $hostCli status
-& $hostCli pair "客厅电脑"
 ```
 
 支持 `--json` 的命令将 JSON 输出到标准输出，错误写到标准错误。退出码 `0` 表示成功，`1` 表示执行失败，`2` 表示 `doctor` 检查未就绪或 `probe` 未连通，`64` 表示用法错误，`130` 表示取消正在等待或串流的命令。

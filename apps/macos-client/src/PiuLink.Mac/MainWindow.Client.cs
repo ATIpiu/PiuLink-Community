@@ -25,7 +25,7 @@ public sealed partial class MainWindow
     private string MacClientIdleStatus() => hosts.SelectedIndex < 0 ? "尚未保存电脑。"
         : SelectedHost().AppAuthorizationRequired ? "请重新授权，然后刷新应用列表。"
         : apps.SelectedIndex >= 0 ? "已选择应用，可以启动串流。"
-        : "首次连接请配对或向主机申请授权。已有配对可刷新应用列表。";
+        : "首次连接请向主机申请授权。已授权的主机可直接刷新应用列表。";
 
     private Control MacClientWorkspace((string Label, Control Page)[] pages)
     {
@@ -185,7 +185,7 @@ public sealed partial class MainWindow
         var desktop = Action("连接桌面", () => StartMacConnectionAsync("Desktop"), "stream", primary: true);
         desktop.Classes.Add("client-primary");
         connect.Classes.Add("client-primary");
-        pair.Content = "配对或授权";
+        pair.Content = "授权并连接";
         pair.Classes.Add("client-secondary");
         var showLibrary = ClientButton("打开应用列表", () => { });
         showLibrary.Classes.Add("client-secondary");
@@ -335,7 +335,7 @@ public sealed partial class MainWindow
                 selectedHost?.FavoriteApplications?.Contains(selectedApp, StringComparer.Ordinal) == true
                     ? "取消收藏" : "收藏应用";
             appHint.Text = selectedHost is null ? "添加电脑后可读取该电脑的应用。"
-                : selectedHost.AppAuthorizationRequired || apps.Items.Count == 0 ? "配对或授权后，可刷新应用列表。"
+                : selectedHost.AppAuthorizationRequired || apps.Items.Count == 0 ? "授权后，可刷新应用列表。"
                 : favorites.IsChecked == true && string.IsNullOrWhiteSpace(search.Text) ? "这台电脑还没有收藏的应用。"
                 : "没有符合此筛选的应用。";
         }
@@ -351,8 +351,8 @@ public sealed partial class MainWindow
                 libraryOpen = false;
             }
             targetName.Text = selectedHost?.DisplayName ?? "连接第一台电脑";
-            targetStatus.Text = selectedHost?.AppAuthorizationRequired == true ? "等待配对或授权"
-                : hasApp ? "已保存 · 可直接连接" : "已保存 · 可打开应用或配对";
+            targetStatus.Text = selectedHost?.AppAuthorizationRequired == true ? "等待授权"
+                : hasApp ? "已保存 · 可直接连接" : "已保存 · 可打开应用或授权";
             targetStatus.IsVisible = hasHost;
             targetAddress.Text = selectedHost?.Address;
             targetAddress.IsVisible = primaryActions.IsVisible = hasHost;
@@ -554,7 +554,7 @@ public sealed partial class MainWindow
 
         Item("连接桌面", () => _ = Run(() => StartMacConnectionAsync("Desktop"), "stream"));
         Item("打开应用列表", () => openLibrary(true));
-        Item("配对或授权", () => _ = Run(Pair, "pair"));
+        Item("授权并连接", () => _ = Run(AuthorizeHostAsync, "pair"));
         Item("编辑备注", () => _ = Run(EditMacDeviceRemarkAsync));
         Item("主机屏幕", () =>
         {

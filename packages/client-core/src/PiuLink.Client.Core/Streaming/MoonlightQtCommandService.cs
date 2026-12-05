@@ -75,23 +75,6 @@ public sealed class MoonlightQtCommandService
         catch (OperationCanceledException) when (startupWindow.IsCancellationRequested) { }
     }
 
-    public Task<MoonlightCommandResult> PairAsync(
-        HostEndpoint endpoint,
-        string pin,
-        TimeSpan timeout,
-        CancellationToken cancellationToken = default) =>
-        OperatingSystem.IsMacOS() && Path.GetFileName(ExecutablePath) == "PiuLinkStream"
-            ? PairWithPipeAsync(endpoint, pin, timeout, cancellationToken)
-            : ExecuteAsync(MoonlightCommandBuilder.Pair(endpoint, pin), timeout, cancellationToken);
-
-    private Task<MoonlightCommandResult> PairWithPipeAsync(
-        HostEndpoint endpoint, string pin, TimeSpan timeout, CancellationToken cancellationToken)
-    {
-        var arguments = MoonlightCommandBuilder.Pair(endpoint, pin).ToArray();
-        arguments[2] = "stdin";
-        return ExecuteCoreAsync(arguments, timeout, cancellationToken, pin);
-    }
-
     public Task<MoonlightCommandResult> ListAppsAsync(
         HostEndpoint endpoint,
         TimeSpan timeout,
@@ -174,16 +157,10 @@ public sealed class MoonlightQtCommandService
             AutoCodecPolicy.Decide(endpoint, profile), displayLease ?? GameStreamHttpClient.PreparedRequests.GetValueOrDefault(endpoint.Host, ""),
             reportLiveStreamMode: reportLiveStreamMode, preferSharedRustClient: preferSharedRustClient);
 
-    public Task<MoonlightCommandResult> ExecuteAsync(
+    public async Task<MoonlightCommandResult> ExecuteAsync(
         IReadOnlyList<string> arguments,
         TimeSpan timeout,
         CancellationToken cancellationToken = default)
-    {
-        return ExecuteCoreAsync(arguments, timeout, cancellationToken, null);
-    }
-
-    private async Task<MoonlightCommandResult> ExecuteCoreAsync(
-        IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken, string? pairingPin)
     {
         ArgumentNullException.ThrowIfNull(arguments);
         if (arguments.Count == 0 || arguments.Any(string.IsNullOrWhiteSpace))
@@ -201,7 +178,7 @@ public sealed class MoonlightQtCommandService
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
-                RedirectStandardInput = pairingPin != null
+                RedirectStandardInput = false
             }
         };
         process.StartInfo.Environment["PIULINK_QT_HEADLESS"] = "1";
@@ -222,11 +199,6 @@ public sealed class MoonlightQtCommandService
 
         try
         {
-            if (pairingPin != null)
-            {
-                await process.StandardInput.WriteLineAsync(pairingPin).ConfigureAwait(false);
-                process.StandardInput.Close();
-            }
             await process.WaitForExitAsync(timeoutCancellation.Token).ConfigureAwait(false);
             return new MoonlightCommandResult(process.ExitCode, await outputTask.ConfigureAwait(false), await errorTask.ConfigureAwait(false));
         }

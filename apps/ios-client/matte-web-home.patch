@@ -10,42 +10,7 @@ diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/Vie
  #import "../Network/PiuLinkInvite.h"
  #define PL_ANDROID_HOME_IMPLEMENTATION
  #import "../PLAndroidHome.h"
-@@ -106,6 +108,34 @@
- @end
- #endif
- 
-+static void PLPairOnMain(dispatch_block_t work, BOOL synchronous) {
-+    if (NSThread.isMainThread) work();
-+    else if (synchronous) dispatch_sync(dispatch_get_main_queue(), work);
-+    else dispatch_async(dispatch_get_main_queue(), work);
-+}
-+
-+#if !TARGET_OS_TV
-+@interface PLHostPairCallbacks : NSObject <PairCallback>
-+@property (nonatomic, weak) id<PairCallback> target;
-+@property (nonatomic, copy) BOOL (^isCurrent)(void);
-+@end
-+
-+@implementation PLHostPairCallbacks
-+- (void)startPairing:(NSString *)PIN {
-+    PLPairOnMain(^{ if (self.isCurrent()) [self.target startPairing:PIN]; }, YES);
-+}
-+- (void)pairFailed:(NSString *)message {
-+    PLPairOnMain(^{ if (self.isCurrent()) [self.target pairFailed:message]; }, NO);
-+}
-+- (void)pairSuccessful:(NSData *)certificate {
-+    PLPairOnMain(^{ if (self.isCurrent()) [self.target pairSuccessful:certificate]; }, NO);
-+}
-+- (void)alreadyPaired {
-+    PLPairOnMain(^{ if (self.isCurrent()) [self.target alreadyPaired]; }, NO);
-+}
-+@end
-+#endif
-+
- @implementation MainFrameViewController {
-     NSOperationQueue* _opQueue;
-     TemporaryHost* _selectedHost;
-@@ -141,6 +171,14 @@
+@@ -141,6 +171,11 @@
      UIBarButtonItem *_plBack, *_plMore;
      UISearchController *_plSearch;
      NSString *_plDesktopHostID, *_plPrivacyDisplayID;
@@ -53,86 +18,10 @@ diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/Vie
 +    NSString *_plWebConnectID, *_plWebAppsRequest;
 +    NSUInteger _plWebRouteGeneration;
 +    NSProgress *_plWebRouteAttempt, *_plWebAccessAttempt;
-+    BOOL _plWebPairing;
-+    NSOperation *_plWebPairOperation;
-+    PLHostPairCallbacks *_plPairCallbacks;
 +    PLDeviceAccessAnswer _plWebAccessAnswer;
      NSString *_plHostToReveal;
      NSString *_plLibraryFilter;
  #endif
-@@ -160,7 +198,16 @@
- - (void)startPairing:(NSString *)PIN {
-     // Needs to be synchronous to ensure the alert is shown before any potential
-     // failure callback could be invoked.
--    dispatch_sync(dispatch_get_main_queue(), ^{
-+    PLPairOnMain(^{
-+#if !TARGET_OS_TV
-+        if (self->_plWebConnectID.length && [self->_plMatteWeb usesPage]) {
-+            if (!self->_selectedHost) return;
-+            self->_plWebPairing = YES;
-+            [self->_plMatteWeb updatePairing:@{@"mode":@"pin", @"pin":PIN ?: @"", @"title":@"配对电脑",
-+                @"message":@"请在主机上输入此配对码。"}];
-+            return;
-+        }
-+#endif
-         self->_pairAlert = [UIAlertController alertControllerWithTitle:PLClientText(@"Pairing", @"配对电脑")
-                                                                message:[NSString stringWithFormat:PLClientText(
-                                                                    @"PIN: %@\n\nEnter this code in the pairing prompt on %@. Keep it private.",
-@@ -175,7 +222,7 @@
-             }];
-         }]];
-         [[self activeViewController] presentViewController:self->_pairAlert animated:YES completion:nil];
--    });
-+    }, YES);
- }
- 
- - (void)displayPairingFailureDialog:(NSString *)message {
-@@ -197,18 +244,33 @@
- #if !TARGET_OS_TV
-     PLConnectionFailed(@"pair", 0);
- #endif
--    dispatch_async(dispatch_get_main_queue(), ^{
-+    PLPairOnMain(^{
-+#if !TARGET_OS_TV
-+        if (self->_plWebPairing) {
-+            [self showHostSelectionView];
-+            [self->_plMatteWeb toast:message];
-+            [self->_discMan startDiscovery];
-+            return;
-+        }
-+#endif
-         if (self->_pairAlert != nil) {
-             [self->_pairAlert dismissViewControllerAnimated:YES completion:^{
-                 [self displayPairingFailureDialog:message];
-             }];
-             self->_pairAlert = nil;
-         }
--    });
-+    }, NO);
- }
- 
- - (void)pairSuccessful:(NSData*)serverCert {
--    dispatch_async(dispatch_get_main_queue(), ^{
-+    PLPairOnMain(^{
-+        if (!self->_selectedHost) return;
-+#if !TARGET_OS_TV
-+        if (self->_plWebPairing) {
-+            self->_plWebPairing = NO;
-+            [self->_plMatteWeb updatePairing:@{@"type":@"dismiss"}];
-+        }
-+#endif
-         // Store the cert from pairing with the host
-         self->_selectedHost.serverCert = serverCert;
-         
-@@ -217,7 +279,7 @@
-         
-         [self->_discMan startDiscovery];
-         [self alreadyPaired];
--    });
-+    }, NO);
- }
- 
- - (void)disableUpButton {
 @@ -263,6 +325,9 @@
      // Capture the host here because it can change once we
      // leave the main thread
@@ -183,13 +72,10 @@ diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/Vie
                  [self updateApplist:[appListResp getAppList] forHost:host];
  
                  if (host != self->_selectedHost) {
-@@ -423,6 +500,10 @@
+@@ -423,6 +500,7 @@
      _showHiddenApps = NO;
  #if !TARGET_OS_TV
      _selectedHost.selectedConnectionRoute = nil;
-+    _plPairCallbacks = nil;
-+    [_plWebPairOperation cancel];
-+    _plWebPairOperation = nil;
 +    [self plFinishWebConnection];
  #endif
      _selectedHost = nil;
@@ -305,34 +191,37 @@ diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/Vie
                                      self->_awaitingAccess = NO;
                                      if (host != self->_selectedHost) return;
                                      if (!grant) { [self showHostSelectionView]; return; }
-@@ -591,12 +716,36 @@
-                     Log(LOG_I, @"Trying to pair");
-                     // Polling the server while pairing causes the server to screw up
-                     [self->_discMan stopDiscoveryBlocking];
+@@ -591,12 +716,35 @@
+-                    Log(LOG_I, @"Trying to pair");
+-                    // Polling the server while pairing causes the server to screw up
+-                    [self->_discMan stopDiscoveryBlocking];
 -                    PairManager* pMan = [[PairManager alloc] initWithManager:hMan clientCert:self->_clientCert callback:self];
+-                    [self->_opQueue addOperation:pMan];
++                    dispatch_async(dispatch_get_main_queue(), ^{
++                        [self hideLoadingFrame:^{
 +#if !TARGET_OS_TV
-+                    PLHostPairCallbacks *callbacks = [PLHostPairCallbacks new];
-+                    callbacks.target = self;
-+                    __weak typeof(self) weakSelf = self;
-+                    __weak PLHostPairCallbacks *weakCallbacks = callbacks;
-+                    callbacks.isCurrent = ^BOOL {
-+                        MainFrameViewController *owner = weakSelf;
-+                        return owner && owner->_selectedHost == host && owner->_plPairCallbacks == weakCallbacks;
-+                    };
-+                    PairManager *pMan = [[PairManager alloc] initWithManager:hMan clientCert:self->_clientCert callback:callbacks];
-+                    __block BOOL shouldPair = NO;
-+                    dispatch_sync(dispatch_get_main_queue(), ^{
-+                        if (host != self->_selectedHost || (connectionAttempt && self->_plWebRouteAttempt != connectionAttempt)) return;
-+                        [self->_plWebPairOperation cancel];
-+                        self->_plWebPairOperation = pMan;
-+                        self->_plPairCallbacks = callbacks;
-+                        shouldPair = YES;
-+                    });
-+                    if (!shouldPair) { [self->_discMan startDiscovery]; return; }
-+#else
-+                    PairManager *pMan = [[PairManager alloc] initWithManager:hMan clientCert:self->_clientCert callback:self];
++                            if (connectionAttempt && self->_plWebRouteAttempt != connectionAttempt) return;
++                            if (host != self->_selectedHost) return;
++                            if (self->_plWebConnectID.length && [self->_plMatteWeb usesPage]) {
++                                [self plFinishWebConnection];
++                                [self->_plMatteWeb toast:@"目标主机未启用设备授权，请升级对方 PiuLink 后重试。"];
++                                [self showHostSelectionView];
++                                return;
++                            }
 +#endif
-                     [self->_opQueue addOperation:pMan];
++                            if (host != self->_selectedHost) return;
++                            UIAlertController *alert = [UIAlertController alertControllerWithTitle:
++                                PLClientText(@"Device authorization required", @"需要设备授权")
++                                message:PLClientText(@"This host does not advertise PiuLink device authorization. Upgrade PiuLink on the host and try again.",
++                                    @"目标主机未启用设备授权，请升级对方 PiuLink 后重试。")
++                                preferredStyle:UIAlertControllerStyleAlert];
++                            [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"确定")
++                                style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *action) {
++                                [self showHostSelectionView];
++                            }]];
++                            [[self activeViewController] presentViewController:alert animated:YES completion:nil];
++                        }];
++                    });
                  }
                  else {
                      // Not user action, so just return to host screen

@@ -65,14 +65,6 @@ public class NvHTTP {
     // on Sunshine and can eventually starve its single HTTPS event loop. Each NvHTTP instance
     // therefore uses a non-retaining pool. TLS session resumption still avoids a full handshake.
     private String uniqueId;
-    private PairingManager pm;
-    private okhttp3.Call currentPairingCall;
-    private boolean pairingCancelled;
-
-    public synchronized void cancelPairing() {
-        pairingCancelled = true;
-        if (currentPairingCall != null) currentPairingCall.cancel();
-    }
 
     private static final int DEFAULT_HTTPS_PORT = 48984;
     public static final int DEFAULT_HTTP_PORT = 48989;
@@ -285,8 +277,6 @@ public class NvHTTP {
             // Encapsulate IllegalArgumentException into IOException for callers to handle more easily
             throw new IOException(e);
         }
-
-        this.pm = new PairingManager(this, cryptoProvider);
     }
 
     public static boolean supportsPiuLinkControl(String serverInfo) throws XmlPullParserException, IOException {
@@ -447,12 +437,6 @@ public class NvHTTP {
         HttpUrl completeUrl = getCompleteUrl(baseUrl, path, query);
         Request request = new Request.Builder().url(completeUrl).get().build();
         okhttp3.Call call = performAndroidTlsHack(client).newCall(request);
-        if ("pair".equals(path)) {
-            synchronized (this) {
-                if (pairingCancelled) throw new java.io.InterruptedIOException("Pairing cancelled");
-                currentPairingCall = call;
-            }
-        }
         Response response = call.execute();
 
         ResponseBody body = response.body();
@@ -643,10 +627,6 @@ public class NvHTTP {
         return null;
     }
 
-    public PairingManager getPairingManager() {
-        return pm;
-    }
-    
     public static LinkedList<NvApp> getAppListByReader(Reader reader) throws XmlPullParserException, IOException {
         StringBuilder xml = new StringBuilder();
         char[] buffer = new char[8192];
@@ -664,16 +644,6 @@ public class NvHTTP {
     
     public LinkedList<NvApp> getAppList() throws HostHttpResponseException, IOException, XmlPullParserException {
         return HostXml.apps(getAppListRaw());
-    }
-
-    String executePairingCommand(String additionalArguments, boolean shortResponseExpected) throws HostHttpResponseException, IOException {
-        return openHttpConnectionToString(shortResponseExpected ? httpClientLongConnectTimeout : httpClientOperatorTimeout,
-                baseUrlHttp, "pair", "devicename=roth&updateState=1&" + additionalArguments);
-    }
-
-    String executePairingChallenge() throws HostHttpResponseException, IOException {
-        return openHttpConnectionToString(httpClientLongConnectTimeout, getHttpsUrl(true),
-                "pair", "devicename=roth&updateState=1&phrase=pairchallenge");
     }
 
     public void unpair() throws IOException {

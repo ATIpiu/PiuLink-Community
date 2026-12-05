@@ -49,8 +49,8 @@ public sealed partial class MainWindow
         HostInviteHomeState? webInviteState = null;
         bool macInviteUserClosed = false;
         bool macAutoInviteAttempted = false;
-        var (inviteCard, inviteQrCard, inviteOptions, syncInvites, refreshInvites, stopInviteAsync, setInviteAccessRoute, showLocalQr, homeInvites) = CreateHostInviteCard(
-            host, syncDeviceAccess, hasAccessPassword, () => !closed && !changing && !updatingDevices, inviteChanges);
+        var (inviteCard, inviteQrCard, inviteOptions, syncInvites, refreshInvites, stopInviteAsync, showLocalQr, homeInvites) = CreateHostInviteCard(
+            host, hasAccessPassword, () => !closed && !changing && !updatingDevices, inviteChanges);
         var (filesCard, syncFiles, refreshFiles) = CreateHostFilesCard(host);
         var accessSlot = new ContentControl { Content = accessCard, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         var (diagnosticsCard, syncDiagnostics) = CreateHostDiagnosticsCard(host);
@@ -89,10 +89,6 @@ public sealed partial class MainWindow
         var shareClipboard = new CheckBox { Content = "允许客户端共享文字剪贴板", IsChecked = false };
         var displayHint = HostHint(string.Empty);
         var refreshDisplays = new Button { Content = "刷新屏幕", MinHeight = 40 };
-        var pin = new SecureEntryTextBox { MaxLength = 4, PasswordChar = '•', Watermark = "四位配对码", MinWidth = 150 };
-        var pairDevice = new Button { Content = "确认配对", MinHeight = 40 };
-        var pairingHint = HostHint(string.Empty);
-        var pinCard = HostCard("配对设备", pairingHint, Label("客户端配对码", pin), Flow(pairDevice));
         var pairedDevices = new ItemsControl();
         AutomationProperties.SetName(pairedDevices, "已配对与授信设备");
         var devicesHint = HostHint("启动主机后可管理已配对设备。");
@@ -112,7 +108,6 @@ public sealed partial class MainWindow
             IsVisible = false,
         };
         Avalonia.Automation.AutomationProperties.SetLiveSetting(sessionState, Avalonia.Automation.AutomationLiveSetting.Polite);
-        var pendingPairing = new Button { Content = "收到配对请求 · 输入配对码", IsVisible = false };
         var sessionDisplay = new ComboBox { PlaceholderText = "选择要切换到的屏幕" };
         var currentDisplayHint = HostHint(string.Empty);
         var switchDisplayHint = HostHint(string.Empty);
@@ -130,7 +125,6 @@ public sealed partial class MainWindow
         var gamepadHint = HostHint(string.Empty);
         Avalonia.Automation.AutomationProperties.SetLiveSetting(inputAccessHint, Avalonia.Automation.AutomationLiveSetting.Polite);
 
-        bool submitting = false;
         bool refreshingDisplays = false;
         bool readingSession = false;
         bool confirmingDisconnect = false;
@@ -152,7 +146,6 @@ public sealed partial class MainWindow
         MacHostSession? activeSession = null;
         Guid? retainedSession = null;
         bool haveSessionState = false;
-        string? displayedRequest = null;
         string? actionMessage = null;
         string? displayMessage = null;
         string? sessionMessage = null;
@@ -227,31 +220,23 @@ public sealed partial class MainWindow
         };
         home.Generate.Click += async (_, _) =>
         {
-            if (!syncDeviceAccess() || !hasAccessPassword())
+            if (!hasAccessPassword())
             {
-                setAccessHint("P2P 邀请需要开启设备授权并设置连接密码。");
+                setAccessHint("P2P 邀请需要设置连接密码。");
                 try { await ShowHostMattePageAsync("安全密码与访问授权", accessSlot, 560, dialog => compactAccess = dialog); }
                 finally
                 {
                     compactAccess = null;
                     setAccessHint(null);
                 }
-                if (closed || !syncDeviceAccess() || !hasAccessPassword()) return;
+                if (closed || !hasAccessPassword()) return;
             }
             await homeInvites.Generate();
         };
-        home.ShowQr.Click += async (_, _) =>
-        {
-            if (!syncDeviceAccess()) OpenAccess(false, returnToCompact: true);
-            else await homeInvites.ShowQr(CompactQrIsCurrent);
-        };
+        home.ShowQr.Click += async (_, _) => await homeInvites.ShowQr(CompactQrIsCurrent);
         home.Revoke.Click += async (_, _) => await homeInvites.Revoke();
         home.Disconnect.Click += async (_, _) => await DisconnectSessionAsync();
-        home.Pairing.Click += async (_, _) =>
-        {
-            if (syncDeviceAccess()) await pollAccessApproval();
-            else FocusPairingPin();
-        };
+        home.Pairing.Click += async (_, _) => await pollAccessApproval();
         homeInvites.Observe(invite =>
         {
             webInviteState = invite;
@@ -311,21 +296,14 @@ public sealed partial class MainWindow
         void RefreshHostState()
         {
             syncPublishedApps();
-            bool optedInToAccess = syncDeviceAccess();
-            syncInvites(optedInToAccess);
-            pinCard.IsVisible = !optedInToAccess;
+            syncDeviceAccess();
+            syncInvites();
             bool running = host.IsRunning;
             syncDiagnostics(running, changing);
             syncPorts(running || changing || preparingLoginStart);
             microphone.Sync(running, changing || preparingLoginStart);
             virtualDisplays.Sync(running && !changing, activeSession?.DisplayId);
             syncFiles(running && !changing);
-            string? request = host.PendingPairing;
-            if (displayedRequest != request)
-            {
-                displayedRequest = request;
-                pin.Text = string.Empty;
-            }
             bool selectDisplay = !changing && !running && !refreshingDisplays && !preparingLoginStart && host.CanListDisplays;
             var selectedDisplay = captureDisplay.SelectedItem as CaptureDisplayChoice;
             captureDisplay.IsEnabled = selectDisplay;
@@ -359,13 +337,6 @@ public sealed partial class MainWindow
                 : refreshingDisplays ? "正在读取屏幕…"
                 : selectedDisplay is { Available: false } ? "所选屏幕已断开。请选择另一块屏幕。"
                 : displayMessage ?? "启动主机时使用此屏幕。";
-            pin.IsEnabled = running && !optedInToAccess && request is not null && !changing && !submitting;
-            pairDevice.IsEnabled = pin.IsEnabled && IsHostPin(pin.Text);
-            pendingPairing.IsVisible = running && !optedInToAccess && request is not null;
-            pairingHint.Text = submitting ? "正在提交配对码…"
-                : request is not null ? "收到配对请求。输入客户端显示的四位配对码。"
-                : host.PairedAddress is { } paired ? $"设备 {paired} 已配对。"
-                : "在客户端发起配对后，这里会显示请求。";
             viewLog.IsEnabled = File.Exists(host.LogPath);
             bool manageDevices = running && !changing && !updatingDevices;
             pairedDevices.IsEnabled = manageDevices && pairedDevices.Items.Count != 0;
@@ -412,19 +383,19 @@ public sealed partial class MainWindow
             liveSession.IsVisible = running && (activeSession is not null || retainedSession.HasValue || sessionHint.IsVisible);
             disconnectSession.IsVisible = activeSession is not null;
             disconnectSession.IsEnabled = running && !changing && !readingSession && !confirmingDisconnect &&
-                !updatingDevices && !submitting && activeSession is not null;
+                !updatingDevices && activeSession is not null;
             releaseSession.IsVisible = retainedSession.HasValue;
             releaseSession.IsEnabled = running && !changing && !readingSession && !confirmingDisconnect &&
-                !updatingDevices && !submitting && retainedSession.HasValue;
+                !updatingDevices && retainedSession.HasValue;
             hostMenu?.Update(new HostMenuState(running, changing, haveSessionState, activeSession,
-                launch.IsEnabled, stop.IsEnabled, disconnectSession.IsEnabled, optedInToAccess,
-                running && optedInToAccess ? host.PendingAccessApproval?.Id : null,
+                launch.IsEnabled, stop.IsEnabled, disconnectSession.IsEnabled, true,
+                running ? host.PendingAccessApproval?.Id : null,
                 retainedSession, releaseSession.IsEnabled, loginStartup is not null, startAtLogin.IsChecked == true,
                 startAtLogin.IsVisible && startAtLogin.IsEnabled));
             var activeDisplayId = activeSession is { Phase: "streaming" } ? activeSession.DisplayId : null;
             onlineDot.Background = running ? HostOnline : HostMuted;
             onlineLabel.Text = activeDisplayId.HasValue ? "正在远程串流" : running ? "可连接" : "主机已停止";
-            localHostStatus.Text = running && optedInToAccess && host.PendingAccessApproval is not null
+            localHostStatus.Text = running && host.PendingAccessApproval is not null
                 ? "有设备请求连接"
                 : changing ? "正在更新主机状态…"
                 : host.IsAvailable ? onlineLabel.Text : "主机组件不可用";
@@ -488,9 +459,9 @@ public sealed partial class MainWindow
             if (revealPermissions) _ = MacPageMotion.EnterAsync(home.Permissions, lifetime.Token);
             home.Session.IsVisible = disconnectSession.IsVisible;
             home.Disconnect.IsEnabled = disconnectSession.IsEnabled;
-            home.PairingPill.IsVisible = running && (optedInToAccess ? host.PendingAccessApproval is not null : request is not null);
-            home.PairingText.Text = optedInToAccess ? "收到远程访问请求" : "收到远程配对请求";
-            if (running && !changing && !closed && optedInToAccess && !macInviteUserClosed &&
+            home.PairingPill.IsVisible = running && host.PendingAccessApproval is not null;
+            home.PairingText.Text = "收到远程访问请求";
+            if (running && !changing && !closed && !macInviteUserClosed &&
                 !macAutoInviteAttempted && webInviteState is not { Active: true, Busy: true } &&
                 homeInvites.EnsureOrRotate is { } autoEnsure)
             {
@@ -623,7 +594,7 @@ public sealed partial class MainWindow
         async Task UpdateSessionAsync(Guid? target = null, bool releaseRetained = false)
         {
             if (closed || changing || readingSession || !host.IsRunning) return;
-            if (!target.HasValue && (confirmingDisconnect || updatingDevices || submitting)) return;
+            if (!target.HasValue && (confirmingDisconnect || updatingDevices)) return;
             readingSession = true;
             lastSessionUpdate = Stopwatch.GetTimestamp();
             if (target.HasValue) sessionMessage = releaseRetained ? "正在清除可恢复会话…" : "正在断开串流…";
@@ -882,7 +853,6 @@ public sealed partial class MainWindow
                 }
                 finally { inviteChanges.Release(); }
                 actionMessage = null;
-                pin.Text = string.Empty;
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             catch (Exception error)
@@ -942,32 +912,6 @@ public sealed partial class MainWindow
             finally
             {
                 preparingLoginStart = false;
-                if (!closed) RefreshHostState();
-            }
-        }
-
-        async Task SubmitPinAsync()
-        {
-            string? code = pin.Text;
-            string? request = displayedRequest;
-            if (!pairDevice.IsEnabled || code is null || request is null) return;
-            SetHostFeedback(null);
-            submitting = true;
-            pin.Text = string.Empty;
-            RefreshHostState();
-            try
-            {
-                await host.SubmitPinAsync(request, code, lifetime.Token);
-                SetHostFeedback("已发送配对码。请在客户端查看配对结果。");
-            }
-            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
-            catch (Exception error)
-            {
-                SetHostFeedback("无法提交配对码：" + error.Message);
-            }
-            finally
-            {
-                submitting = false;
                 if (!closed) RefreshHostState();
             }
         }
@@ -1033,7 +977,6 @@ public sealed partial class MainWindow
         loginSettings.Click += (_, _) => loginStartup?.OpenSettings();
         sessionDisplay.SelectionChanged += (_, _) => RefreshHostState();
         switchDisplay.Click += async (_, _) => await SwitchSessionDisplayAsync();
-        pairDevice.Click += async (_, _) => await SubmitPinAsync();
         refreshDevices.Click += async (_, _) => await UpdateDeviceListAsync();
         async Task ToggleDeviceAsync(MacHostDevice device)
         {
@@ -1097,13 +1040,6 @@ public sealed partial class MainWindow
             }
         }
         releaseSession.Click += async (_, _) => await ReleaseSessionAsync();
-        pin.TextChanged += (_, _) => RefreshHostState();
-        pin.KeyDown += async (_, input) =>
-        {
-            if (input.Key != Key.Enter || !pairDevice.IsEnabled) return;
-            input.Handled = true;
-            await SubmitPinAsync();
-        };
         viewLog.Click += async (_, _) => await OpenHostItemAsync(
             () => Launcher.LaunchFileInfoAsync(new FileInfo(host.LogPath)), "无法打开主机日志。");
         async Task OpenPermissionGuideAsync(MacHostPermission permission)
@@ -1209,18 +1145,13 @@ public sealed partial class MainWindow
         {
             OpenSection(deviceSection);
         }
-        void FocusPairingPin()
-        {
-            OpenDevices();
-            Dispatcher.UIThread.Post(() => { pin.BringIntoView(); pin.Focus(); });
-        }
         deviceCount.Click += (_, _) => OpenDevices();
         void OpenAccess(bool? finishInvite, bool returnToCompact = false)
         {
             inviteAfterAccess = finishInvite;
             compactInviteAfterAccess = returnToCompact;
             setAccessHint(finishInvite.HasValue
-                ? "勾选「启用设备授权」并保存，PiuLink 会返回连接页生成局域网二维码。连接密码可留空，由机主在 Mac 上批准连接。"
+                ? "设置连接密码后保存，PiuLink 会返回连接页生成局域网二维码。连接密码可留空，由机主在 Mac 上批准连接。"
                 : null);
             OpenDevices();
             Dispatcher.UIThread.Post(() => accessCard.BringIntoView());
@@ -1232,7 +1163,6 @@ public sealed partial class MainWindow
             setAccessHint(null);
         }
         configureAccess.Click += (_, _) => OpenAccess(null);
-        setInviteAccessRoute(copyLink => OpenAccess(copyLink));
         onAccessSaved = async settings =>
         {
             if (compactAccess is { } dialog && settings is { Enabled: true, HasPassword: true })
@@ -1240,7 +1170,7 @@ public sealed partial class MainWindow
                 dialog.Close();
                 return;
             }
-            if (!settings.Enabled || inviteAfterAccess is not { } copyLink || !hostPageVisible ||
+            if (inviteAfterAccess is not { } copyLink || !hostPageVisible ||
                 macHostRoute?.IsChecked != true || !console.IsEffectivelyVisible || deviceSection?.IsChecked != true) return;
             bool openCompactQr = compactInviteAfterAccess && !copyLink;
             if (compactInviteAfterAccess) setConsole(false);
@@ -1256,7 +1186,7 @@ public sealed partial class MainWindow
             HostHint("断开后保留 12 秒供客户端重连。超时后清除恢复记录。"));
         var overview = new Control[]
         {
-            liveSession, hostFeedbackCard, pendingPairing, hero,
+            liveSession, hostFeedbackCard, hero,
             controlHeading, loginTile, guardianTile,
             HostGroupHeader("直连通道与服务状态"), addressInfo,
             HostCard("网络", HostHint("在同一网络下连接，或从客户端唤醒已配置的主机。"), Flow(openNetwork)),
@@ -1271,8 +1201,8 @@ public sealed partial class MainWindow
         var pairedDevicesCard = HostCard("已配对与授信设备", devicesHint, pairedDevices, Flow(refreshDevices, revokeAllDevices));
         var devices = new Control[]
         {
-            HostGroupHeader("设备授权与配对"), pairedDevicesCard,
-            accessSlot, pinCard,
+            HostGroupHeader("设备授权"), pairedDevicesCard,
+            accessSlot,
             HostGroupHeader("远端应用与输入"), publishedAppsCard, microphone.View,
             HostCard("输入与剪贴板", shareClipboard, inputAccessHint, gamepadHint, Flow(requestInputAccess)),
         };
@@ -1299,7 +1229,7 @@ public sealed partial class MainWindow
         };
         foreach (var (title, subtitle, icon, children) in tabs)
         {
-            var section = new MacBentoPanel([liveSession, hostFeedbackCard, pendingPairing, hero, topologyView,
+            var section = new MacBentoPanel([liveSession, hostFeedbackCard, hero, topologyView,
                 publishedAppsCard, diagnosticsCard, filesCard, accessSlot, pairedDevicesCard, .. children.OfType<TextBlock>()]);
             foreach (var child in children) section.Children.Add(child);
             var tab = new RadioButton
@@ -1348,7 +1278,6 @@ public sealed partial class MainWindow
                 tab.IsChecked = true;
             }
         }
-        pendingPairing.Click += (_, _) => FocusPairingPin();
         refreshStatus.Click += async (_, _) =>
         {
             refreshStatus.IsEnabled = false;
@@ -1545,9 +1474,6 @@ public sealed partial class MainWindow
         Sync();
         return (view, Sync, Refresh);
     }
-
-    private static bool IsHostPin(string? value) =>
-        value is { Length: 4 } && value.All(char.IsAsciiDigit);
 
     private static TextBlock HostHint(string text) =>
         new() { Classes = { "hint" }, Text = text, TextWrapping = TextWrapping.Wrap };

@@ -26,7 +26,6 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-pub(crate) use access::remember_paired_host;
 use display::{Inventory, Lease, Mode, PrepareError, COMPANION_PORT};
 use pipe::{EnginePipe, ReadStatus};
 pub(crate) use player::edit_key_mappings;

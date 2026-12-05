@@ -1,4 +1,4 @@
-use crate::{admin_password, admin_pin, app_catalog::changes::Change, identity::certificate, listener::HostAddress, paired_clients, Host};
+use crate::{admin_password, app_catalog::changes::Change, identity::certificate, listener::HostAddress, paired_clients, Host};
 use anyhow::{ensure, Context, Result};
 use base64ct::{Base64, Encoding};
 use rustls::{ServerConnection, StreamOwned};
@@ -380,13 +380,10 @@ fn handle<R: BufRead>(
         transfer_body(input, field("Content-Length")?, field("Transfer-Encoding")?, cover_limit, &mut io::sink())
     };
     let change_password = req.method == Some("POST") && req_path == Some("/api/password");
-    let submit_pin = req.method == Some("POST") && req_path == Some("/api/pin");
     let csrf_token = req.method == Some("GET") && req_path == Some("/api/csrf-token");
-    if host.gate.is_none() && !submit_pin && !csrf_token {
+    if host.gate.is_none() && !csrf_token {
         return Ok((404, json!({"status":false})).into());
     }
-    let pin_body = submit_pin
-        .then(|| read_body(r, field("Content-Length")?, field("Transfer-Encoding")?));
     let password_body = change_password
         .then(|| read_body(r, field("Content-Length")?, field("Transfer-Encoding")?));
     let save_app = req.method == Some("POST") && req_path == Some("/api/apps");
@@ -461,21 +458,6 @@ fn handle<R: BufRead>(
         }
         let value = crate::vigembus_install::install();
         return Ok(Response(200, Body::Json { value, deny_frames: true }));
-    }
-    if let Some(body) = pin_body {
-        if let Some(rejection) = mutation_rejection()? {
-            return Ok(rejection);
-        }
-        let result = (|| -> Result<bool> {
-            admin_password::require_json(field("Content-Type")?)?;
-            let request = admin_pin::Request::parse(&body?)?;
-            Ok(host.gate.is_none() && host.enrollment.approve_local(&request).is_ok())
-        })();
-        let (status, value) = match result {
-            Ok(accepted) => (200, json!({"status":accepted})),
-            Err(_) => (400, json!({"status":false,"status_code":400,"error":"Invalid PIN request"})),
-        };
-        return Ok(Response(status, Body::Json { value, deny_frames: true }));
     }
     if let Some(body) = password_body {
         if let Some(rejection) = mutation_rejection()? {

@@ -105,7 +105,6 @@ fn paired_and_unpaired_https_over_both_families() {
         identity,
         catalog,
         sessions,
-        enrollment: Enrollment::default(),
         name: "Windows dual-stack fixture".into(),
         port: http.local_addr().unwrap().port(),
         connections: AtomicUsize::new(0),

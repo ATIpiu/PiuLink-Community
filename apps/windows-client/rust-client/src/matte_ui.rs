@@ -10,7 +10,6 @@ use dioxus::desktop::tao::platform::windows::WindowExtWindows;
 use dioxus::desktop::tao::window::{Icon as TaoIcon, Theme};
 use dioxus::desktop::{window, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
-use rand::Rng;
 use tokio::sync::mpsc as tokio_mpsc;
 use zeroize::{Zeroize, Zeroizing};
 use uuid::Uuid;
@@ -100,7 +99,6 @@ enum ModalKind {
     HistoryRoutes { profile_filter: Option<Uuid>, retry_reason: Option<String> },
     DeviceRoutes,
     EditDevice,
-    Pairing,
     AuthPrompt,
     Apps,
     Displays,
@@ -190,7 +188,6 @@ enum UiEvent {
         result: Result<settings::HostLanguagesState, String>,
         notice: Option<&'static str>,
     },
-    LocalPairCompleted(Result<LocalHostSummary, String>),
     LocalHostSettingsUpdated {
         kind: HostUpdateKind,
         result: Result<LocalHostSummary, String>,
@@ -261,7 +258,7 @@ struct MatteUiState {
     active_reconfigure: Option<Arc<ReconfigureControl>>,
     pending_prompt: Option<PendingPrompt>,
 
-    // Add / Edit / Pair inputs
+    // Add / Edit inputs
     new_conn_tab: NewConnTab,
     new_invite_input: String,
     new_manual_port: String,
@@ -273,9 +270,6 @@ struct MatteUiState {
     edit_name_input: String,
     edit_addr_input: String,
     edit_error: String,
-    pair_pin: String,
-    pair_busy: bool,
-    pair_error: String,
 
     // Modal & Menu
     modal: ModalKind,
@@ -301,8 +295,6 @@ struct MatteUiState {
     auth_devices: Vec<AuthorizedDeviceSummary>,
     auth_devices_loading: bool,
     auth_devices_error: String,
-    pair_name_input: String,
-    pair_pin_input: String,
 
     // File Transfer & Receiver
     transfers: Vec<TransferItem>,
@@ -401,9 +393,6 @@ impl MatteUiState {
             edit_name_input: String::new(),
             edit_addr_input: String::new(),
             edit_error: String::new(),
-            pair_pin: format!("{:04}", rand::thread_rng().gen_range(1000..10_000)),
-            pair_busy: false,
-            pair_error: String::new(),
             modal: if open_host_on_start {
                 ModalKind::Settings
             } else {
@@ -433,8 +422,6 @@ impl MatteUiState {
             auth_devices: Vec::new(),
             auth_devices_loading: false,
             auth_devices_error: String::new(),
-            pair_name_input: String::new(),
-            pair_pin_input: String::new(),
             transfers: Vec::new(),
             transfer_serial: 0,
             file_picker_busy: false,
@@ -518,7 +505,6 @@ impl MatteUiState {
         self.connection_text.clear();
         self.apps_loading = false;
         self.displays_loading = false;
-        self.pair_busy = false;
     }
 }
 
@@ -1179,7 +1165,6 @@ fn App() -> Element {
                                 s.busy = false;
                                 s.apps_loading = false;
                                 s.displays_loading = false;
-                                s.pair_busy = false;
                                 match res {
                                     Ok(Reply::Devices(devices)) => {
                                         s.devices = devices;
@@ -1233,11 +1218,6 @@ fn App() -> Element {
                                         refresh_devices = true;
                                         toast_msg = Some("已移除设备".to_string());
                                     }
-                                    Ok(Reply::Paired) => {
-                                        s.pair_error.clear();
-                                        s.modal = ModalKind::None;
-                                        toast_msg = Some("配对成功，现在可以连接或打开应用列表".to_string());
-                                    }
                                     Ok(Reply::Apps { host_id, items }) => {
                                         s.app_host_id = Some(host_id);
                                         s.apps = items;
@@ -1273,7 +1253,6 @@ fn App() -> Element {
                                         match s.modal {
                                             ModalKind::NewConnection => s.new_addr_error = err,
                                             ModalKind::EditDevice => s.edit_error = err,
-                                            ModalKind::Pairing => s.pair_error = err,
                                             _ => {
                                                 s.error = err.clone();
                                                 toast_msg = Some(err);
@@ -1430,27 +1409,6 @@ fn App() -> Element {
                                 announce(state, err);
                             }
                         },
-                        UiEvent::LocalPairCompleted(result) => {
-                            let mut s = state.write();
-                            s.local_host_busy = false;
-                            match result {
-                                Ok(summary) => {
-                                    s.local_host_gen += 1;
-                                    s.local_host_gen_atomic
-                                        .store(s.local_host_gen, Ordering::Release);
-                                    s.local_host = summary;
-                                    s.auth_devices_error.clear();
-                                    s.pair_pin_input.clear();
-                                    s.pair_name_input.clear();
-                                    drop(s);
-                                    announce(state, "已允许这台设备连接");
-                                    spawn_load_authorized_devices(state);
-                                }
-                                Err(err) => {
-                                    s.auth_devices_error = err;
-                                }
-                            }
-                        }
                         UiEvent::FileStatus(msg) => {
                             announce(state, msg);
                         }
@@ -2324,7 +2282,6 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
     };
     let target = dev.target().to_owned();
     let t_apps = target.clone();
-    let t_pair = target.clone();
     let t_disp = target.clone();
     let t_wake = target.clone();
     let dev_id_opt = dev.id.clone();
@@ -2356,21 +2313,6 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                 },
                 Icon { kind: IconKind::LayoutGrid, size: 16 }
                 span { "打开应用列表" }
-            }
-            button {
-                r#type: "button",
-                role: "menuitem",
-                class: "p-menu-item",
-                onclick: move |_| {
-                    let mut st = state.write();
-                    st.menu_open = false;
-                    st.pair_pin = format!("{:04}", rand::thread_rng().gen_range(1000..10_000));
-                    st.pair_error.clear();
-                    st.modal = ModalKind::Pairing;
-                    let _ = &t_pair;
-                },
-                Icon { kind: IconKind::KeyRound, size: 16 }
-                span { "PIN 配对设备" }
             }
             button {
                 r#type: "button",
@@ -2534,7 +2476,6 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
         ModalKind::HistoryRoutes { .. } => "连接历史路线".to_string(),
         ModalKind::DeviceRoutes => format!("{dev_name} · 连接线路"),
         ModalKind::EditDevice => "编辑名称与地址".to_string(),
-        ModalKind::Pairing => format!("PIN 配对 · {dev_name}"),
         ModalKind::AuthPrompt => "连接授权".to_string(),
         ModalKind::Apps => format!("{dev_name} · 应用工作台"),
         ModalKind::Displays => format!("{dev_name} · 显示器"),
@@ -2607,7 +2548,6 @@ fn ModalBody(mut state: Signal<MatteUiState>, modal: ModalKind) -> Element {
         } => render_history_routes_modal(state, profile_filter, retry_reason),
         ModalKind::DeviceRoutes => render_device_routes_modal(state),
         ModalKind::EditDevice => render_edit_device_modal(state),
-        ModalKind::Pairing => render_pairing_modal(state),
         ModalKind::AuthPrompt => render_auth_prompt_modal(state),
         ModalKind::Apps => render_apps_modal(state),
         ModalKind::Displays => render_displays_modal(state),
@@ -3356,65 +3296,6 @@ fn render_edit_device_modal(mut state: Signal<MatteUiState>) -> Element {
                     spawn_action(state, Action::Edit(target.clone(), name, addr), "正在保存设备修改…");
                 },
                 "保存修改"
-            }
-        }
-    }
-}
-
-fn render_pairing_modal(mut state: Signal<MatteUiState>) -> Element {
-    let s = state.read();
-    let target = s.selected_device().map(|d| d.target().to_owned()).unwrap_or_default();
-    let pin = s.pair_pin.clone();
-    let digits: Vec<char> = pin.chars().collect();
-    let busy = s.busy;
-    let err = s.pair_error.clone();
-    drop(s);
-
-    rsx! {
-        div { class: "p-modal-body",
-            p { "请在远端 PiuLink Host 界面输入以下 4 位 PIN 码完成设备配对：" }
-            div { class: "p-pin", "aria-label": "配对码 {pin}",
-                for ch in digits {
-                    span { "{ch}" }
-                }
-            }
-            label { class: "p-form-field", "自定义 4 位 PIN（可选）" }
-            input {
-                class: "p-field",
-                maxlength: 4,
-                value: "{pin}",
-                oninput: move |e| {
-                    let mut st = state.write();
-                    st.pair_pin = e.value().chars().filter(|c| c.is_ascii_digit()).take(4).collect();
-                    st.pair_error.clear();
-                },
-            }
-            if !err.is_empty() {
-                p { class: "p-form-error", "{err}" }
-            }
-            if busy {
-                p { class: "p-note", "正在等待 Host 端输入 PIN 确认…" }
-            }
-        }
-        div { class: "p-modal-foot",
-            button {
-                r#type: "button",
-                class: "p-btn p-ghost",
-                onclick: move |_| {
-                    state.write().cancel_active_work();
-                    state.write().modal = ModalKind::None;
-                },
-                "取消"
-            }
-            button {
-                r#type: "button",
-                class: "p-btn p-primary",
-                disabled: busy || pin.len() != 4,
-                onclick: move |_| {
-                    state.write().pair_busy = true;
-                    spawn_action(state, Action::Pair(target.clone(), pin.clone()), "正在配对…");
-                },
-                if busy { "等待 Host 输入 PIN…" } else { "开始配对" }
             }
         }
     }
@@ -5183,20 +5064,16 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
     let devices = s.auth_devices.clone();
     let loading = s.auth_devices_loading;
     let dev_err = s.auth_devices_error.clone();
-    let pair_name = s.pair_name_input.clone();
-    let pair_pin = s.pair_pin_input.clone();
     drop(s);
 
     let exe_pwd = exe_path.clone();
     let exe_pub = exe_path.clone();
     let exe_port_reset = exe_path.clone();
     let exe_port_save = exe_path.clone();
-    let exe_pair = exe_path.clone();
     let tx_pwd = tx.clone();
     let tx_pub = tx.clone();
     let tx_port_reset = tx.clone();
-    let tx_port_save = tx.clone();
-    let tx_pair = tx;
+    let tx_port_save = tx;
 
     let port_now = if host.host_port == 0 {
         crate::devices::DEFAULT_PORT
@@ -5409,52 +5286,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                 }
 
                 section { class: "p-modal-group",
-                    div { class: "p-modal-group-title", "新设备 4 位码配对与已授权设备 ({devices.len()})" }
-                    div { class: "p-inline-actions", style: "margin-top: 8px;",
-                        input {
-                            class: "p-field",
-                            style: "flex: 1.3; min-width: 140px;",
-                            placeholder: "设备名称（如：我的手机）",
-                            value: "{pair_name}",
-                            oninput: move |e| { state.write().pair_name_input = e.value(); },
-                        }
-                        input {
-                            class: "p-field",
-                            style: "flex: 0.7; min-width: 100px;",
-                            placeholder: "4 位配对码",
-                            maxlength: 4,
-                            value: "{pair_pin}",
-                            oninput: move |e| { state.write().pair_pin_input = e.value(); },
-                        }
-                        button {
-                            r#type: "button",
-                            class: "p-btn p-primary",
-                            disabled: busy || !host.ready,
-                            onclick: move |_| {
-                                let (pin, name) = {
-                                    let st = state.read();
-                                    (st.pair_pin_input.trim().to_string(), st.pair_name_input.trim().to_string())
-                                };
-                                if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) || name.is_empty() {
-                                    state.write().auth_devices_error = "请填写设备名称和 4 位数字配对码。".to_string();
-                                    return;
-                                }
-                                {
-                                    let mut st = state.write();
-                                    st.local_host_busy = true;
-                                    st.auth_devices_error.clear();
-                                }
-                                let exe_c = exe_pair.clone();
-                                let tx_c = tx_pair.clone();
-                                std::thread::spawn(move || {
-                                    let stop = AtomicBool::new(false);
-                                    let result = settings::pair_local_device(&exe_c, &pin, &name, &stop);
-                                    let _ = tx_c.send(UiEvent::LocalPairCompleted(result));
-                                });
-                            },
-                            if busy { "配对中…" } else { "允许配对" }
-                        }
-                    }
+                    div { class: "p-modal-group-title", "已授权设备 ({devices.len()})" }
                     if !dev_err.is_empty() {
                         p { class: "p-form-error", "{dev_err}" }
                     }

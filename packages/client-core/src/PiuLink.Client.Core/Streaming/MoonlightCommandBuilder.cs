@@ -5,16 +5,6 @@ namespace PiuLink.Client.Core.Streaming;
 
 public static class MoonlightCommandBuilder
 {
-    public static IReadOnlyList<string> Pair(HostEndpoint endpoint, string pin)
-    {
-        if (pin.Length != 4 || pin.Any(character => !char.IsAsciiDigit(character)))
-        {
-            throw new ArgumentException("Pairing PIN must contain exactly four digits.", nameof(pin));
-        }
-
-        return ["pair", "--pin", pin, endpoint.MoonlightTarget];
-    }
-
     public static IReadOnlyList<string> ListApps(HostEndpoint endpoint) => ["list", endpoint.MoonlightTarget];
     public static IReadOnlyList<string> Quit(HostEndpoint endpoint) => ["quit", endpoint.MoonlightTarget];
 

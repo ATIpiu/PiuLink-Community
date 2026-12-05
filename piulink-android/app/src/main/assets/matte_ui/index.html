@@ -731,10 +731,6 @@ html, body {
 .p-switch:checked::after { transform: translateX(16px); }
 .p-range { width: 100%; accent-color: var(--accent); margin-top: 6px; }
 
-.p-pin {
-  display: flex; justify-content: center; gap: 12px; font-size: 34px; font-weight: 700;
-  letter-spacing: 6px; padding: 20px 12px; background: #ffffff75; border-radius: 16px; margin: 14px 0;
-}
 .p-banner {
   display: flex; align-items: center; gap: 10px; padding: 12px;
   background: #ffffff69; border-radius: 13px; margin: 10px 0 14px;
@@ -861,7 +857,7 @@ const state = {
   addressInput: '',
   addressError: '',
   accessPasswordInput: '',
-  pairing: { active: false, mode: '', pin: '', title: '', message: '', error: '', targetRaw: '', expectedUuid: '', busy: false },
+  pairing: { active: false, mode: '', title: '', message: '', error: '', targetRaw: '', expectedUuid: '', busy: false },
   apps: { loading: false, error: '', items: [], search: '', uuid: '' },
   remarkInput: '',
   settings: {
@@ -958,8 +954,7 @@ window.onPairingEvent = function(jsonStr) {
     }
     state.pairing = {
       active: true,
-      mode: evt.mode || 'pin',
-      pin: evt.pin || '',
+      mode: evt.mode || 'access',
       title: evt.title || '配对与授权',
       message: evt.message || '',
       error: evt.error || '',
@@ -1076,7 +1071,7 @@ function renderHome() {
 
   let heroSub = '';
   if (isConn) heroSub = state.connectingText || '正在检测最优路线…';
-  else if (!primary.paired) heroSub = '首次连接需在电脑端确认 4 位配对码或访问授权。';
+  else if (!primary.paired) heroSub = '首次连接需在电脑端完成连接密码或访问授权。';
 
   root.innerHTML = `
     <div class="p-home-single">
@@ -1367,40 +1362,24 @@ function renderModal() {
 
   if (state.modal === 'pairing') {
     const p = state.pairing;
-    if (p.mode === 'pin') {
-      modal.innerHTML = `
-        <div class="p-modal-head">
-          <h2>${esc(p.title || '配对电脑')}</h2>
-          <button class="p-icon-button" type="button" onclick="closeModal()">${ico('x', 19)}</button>
-        </div>
-        <div class="p-modal-body">
-          <p>${esc(p.message || '请在被控端电脑输入以下 4 位配对码：')}</p>
-          <div class="p-pin">${esc(p.pin || '----')}</div>
-          <p class="p-note">配对成功后将保存设备证书，后续连接无需再次输入。</p>
-        </div>
-        <div class="p-modal-foot">
-          <button class="p-btn p-secondary" type="button" onclick="closeModal()">取消</button>
-        </div>`;
-    } else {
-      modal.innerHTML = `
-        <div class="p-modal-head">
-          <h2>${esc(p.title || '设备访问授权')}</h2>
-          <button class="p-icon-button" type="button" onclick="closeModal()">${ico('x', 19)}</button>
-        </div>
-        <div class="p-modal-body">
-          <p>${esc(p.message || '输入被控端设置的安全密码，或在电脑端点击确认授权：')}</p>
-          <label class="p-form-label" for="access-pwd-input">安全密码</label>
-          <input id="access-pwd-input" type="password" class="p-field" placeholder="输入安全密码" onkeydown="if(event.key==='Enter')submitAccessPassword()">
-          ${p.error ? `<div class="p-form-error">${esc(p.error)}</div>` : ''}
-          <button class="p-btn p-primary p-wide" type="button" onclick="submitAccessPassword()" ${p.busy ? 'disabled' : ''}>
-            ${p.busy ? ico('loader', 17, 'p-spinner') : ico('key', 17)}<span>验证密码并连接</span>
-          </button>
-          <div class="p-divider-label">或者</div>
-          <button class="p-btn p-secondary p-wide" type="button" onclick="requestOwnerApproval()" ${p.busy ? 'disabled' : ''}>
-            ${ico('check', 17)}<span>请求电脑端点击确认</span>
-          </button>
-        </div>`;
-    }
+    modal.innerHTML = `
+      <div class="p-modal-head">
+        <h2>${esc(p.title || '设备访问授权')}</h2>
+        <button class="p-icon-button" type="button" onclick="closeModal()">${ico('x', 19)}</button>
+      </div>
+      <div class="p-modal-body">
+        <p>${esc(p.message || '输入被控端设置的安全密码，或在电脑端点击确认授权：')}</p>
+        <label class="p-form-label" for="access-pwd-input">安全密码</label>
+        <input id="access-pwd-input" type="password" class="p-field" placeholder="输入安全密码" onkeydown="if(event.key==='Enter')submitAccessPassword()">
+        ${p.error ? `<div class="p-form-error">${esc(p.error)}</div>` : ''}
+        <button class="p-btn p-primary p-wide" type="button" onclick="submitAccessPassword()" ${p.busy ? 'disabled' : ''}>
+          ${p.busy ? ico('loader', 17, 'p-spinner') : ico('key', 17)}<span>验证密码并连接</span>
+        </button>
+        <div class="p-divider-label">或者</div>
+        <button class="p-btn p-secondary p-wide" type="button" onclick="requestOwnerApproval()" ${p.busy ? 'disabled' : ''}>
+          ${ico('check', 17)}<span>请求电脑端点击确认</span>
+        </button>
+      </div>`;
     return;
   }
 

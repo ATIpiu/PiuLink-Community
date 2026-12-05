@@ -95,9 +95,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Recognizes Tailscale IPv4", RecognizeTailscaleIpv4),
     ("Recognizes Tailscale IPv6", RecognizeTailscaleIpv6),
     ("Recognizes Tailscale MagicDNS", RecognizeTailscaleDns),
-    ("Builds safe pairing command", BuildPairCommand),
     ("Locates packaged Qt Moonlight engine", LocateQtMoonlightEngine),
-    ("Rejects invalid pairing PIN", RejectInvalidPin),
     ("Builds stream preferences", BuildStreamCommand),
     ("Validates stream range", ValidateStreamRange),
     ("Parses Moonlight app list", ParseAppList),
@@ -540,13 +538,6 @@ static Task RecognizeTailscaleDns()
     return Task.CompletedTask;
 }
 
-static Task BuildPairCommand()
-{
-    var command = MoonlightCommandBuilder.Pair(HostEndpoint.Parse("pc.local"), "0427");
-    SequenceEqual(["pair", "--pin", "0427", "pc.local:48989"], command);
-    return Task.CompletedTask;
-}
-
 static Task LocateQtMoonlightEngine()
 {
     var original = Environment.GetEnvironmentVariable("PIULINK_MOONLIGHT_QT_EXE_PATH");
@@ -567,12 +558,6 @@ static Task LocateQtMoonlightEngine()
         Directory.Delete(directory, recursive: true);
     }
 
-    return Task.CompletedTask;
-}
-
-static Task RejectInvalidPin()
-{
-    Throws<ArgumentException>(() => MoonlightCommandBuilder.Pair(HostEndpoint.Parse("pc.local"), "12ab"));
     return Task.CompletedTask;
 }
 

@@ -30,7 +30,6 @@ import com.limelight.binding.crypto.AndroidCryptoProvider;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
-import com.limelight.nvstream.http.PairingManager;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import org.junit.Test;
@@ -275,9 +274,8 @@ public final class LocalCursorEmulatorDeviceTest {
                                X509Certificate certificate, String uniqueId) {}
 
     private static HostFixture discoverHost(Instrumentation instrumentation) throws Exception {
-        String pin = InstrumentationRegistry.getArguments().getString("qaPin");
         String hostCertificate = InstrumentationRegistry.getArguments().getString("qaHostCertificate");
-        assumeTrue("Requires the isolated Windows emulator test Host", pin != null && hostCertificate != null);
+        assumeTrue("Requires the isolated Windows emulator test Host", hostCertificate != null);
         String uniqueId = "a4d7bb2d5d114a90";
         var context = instrumentation.getTargetContext();
         var crypto = new AndroidCryptoProvider(context);
@@ -289,15 +287,7 @@ public final class LocalCursorEmulatorDeviceTest {
         X509Certificate cert = (X509Certificate) CertificateFactory.getInstance("X.509")
                 .generateCertificate(new ByteArrayInputStream(Base64.decode(hostCertificate, Base64.DEFAULT)));
         var pinnedHost = new NvHTTP(address, 49884, uniqueId, cert, crypto);
-        NvApp desktop;
-        try {
-            desktop = findDesktop(pinnedHost);
-        } catch (IOException unpaired) {
-            PairingManager pairing = http.getPairingManager();
-            assertEquals(PairingManager.PairState.PAIRED, pairing.pair(info, pin));
-            assertEquals("Pairing returned a different test Host certificate", cert, pairing.getPairedCert());
-            desktop = findDesktop(pinnedHost);
-        }
+        NvApp desktop = findDesktop(pinnedHost);
         return new HostFixture(host, desktop, address, cert, uniqueId);
     }
 

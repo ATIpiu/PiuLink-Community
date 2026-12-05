@@ -13,8 +13,6 @@ mod admin_browse;
 mod admin_credentials;
 #[cfg(windows)]
 mod admin_password;
-#[cfg(not(target_os = "macos"))]
-mod admin_pin;
 #[cfg(windows)]
 mod app_catalog;
 #[cfg(windows)]
@@ -72,8 +70,6 @@ mod display_persistence;
 mod diagnostics;
 #[cfg(windows)]
 mod diagnostics_history;
-#[cfg(not(target_os = "macos"))]
-mod enrollment;
 #[cfg(windows)]
 mod engine_config;
 #[cfg(windows)]
@@ -154,9 +150,6 @@ mod udp;
 #[path = "../../integration/wire/media_crypto.rs"]
 mod media_crypto;
 #[cfg(not(target_os = "macos"))]
-#[path = "../../integration/wire/pairing.rs"]
-mod pairing;
-#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/recovery.rs"]
 mod recovery;
 #[cfg(not(target_os = "macos"))]
@@ -204,10 +197,11 @@ mod wasapi;
 
 
 #[cfg(not(target_os = "macos"))]
+pub(crate) type Query = std::collections::HashMap<String, String>;
+
+#[cfg(not(target_os = "macos"))]
 #[allow(unused_imports)]
 use anyhow::{ensure, Context, Result};
-#[cfg(windows)]
-use enrollment::{Enrollment, Query};
 #[cfg(windows)]
 use identity::Identity;
 #[cfg(windows)]
@@ -217,7 +211,7 @@ use rustls::{ServerConnection, StreamOwned};
 #[cfg(windows)]
 use std::{
     env,
-    io::{self, BufRead, Read, Write},
+    io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -226,15 +220,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-#[cfg(windows)]
-use zeroize::Zeroizing;
 
 #[cfg(windows)]
 struct Host {
     catalog: app_catalog::Catalog,
     advertised_encoder: Mutex<Option<encoder_policy::Selection>>,
     identity: Identity,
-    enrollment: Enrollment,
     sessions: session::Sessions,
     name: String,
     port: u16,
@@ -343,28 +334,14 @@ impl Host {
                 200,
                 self.server_info(authenticated, q.contains_key("uniqueid"), local)?,
             ),
-            "/pair" if self.gate.is_some() => (403, "<paired>0</paired>".into()),
-            "/pair" if !authenticated => match self.enrollment.handle(&self.identity, peer.ip(), &q) {
-                Ok((tag, value)) => {
-                    let mut xml = String::from("<paired>1</paired>");
-                    if !tag.is_empty() {
-                        xml.push_str(&format!("<{tag}>{value}</{tag}>"));
-                    }
-                    (200, xml)
-                }
-                Err(_) => (400, String::from("<paired>0</paired>")),
-            },
             "/pair"
                 if authenticated
                     && q.get("phrase").map(String::as_str) == Some("pairchallenge") =>
             {
                 (200, "<paired>1</paired>".into())
             }
-            "/unpair" => {
-                self.enrollment
-                    .cancel(peer.ip(), q.get("uniqueid").map(String::as_str));
-                (200, String::new())
-            }
+            "/pair" => (403, "<paired>0</paired>".into()),
+            "/unpair" => (200, String::new()),
             "/applist" if authenticated => {
                 let mut body = String::new();
                 let hdr = u8::from(self.video_support()?.hevc >= 3);
@@ -623,7 +600,6 @@ fn main() -> Result<()> {
     let installed = stop_event.is_some() || (args.len() == 2 && args[1] == "--installed");
     let managed_profile = env::var_os("LOCALAPPDATA")
         .map(|path| std::path::PathBuf::from(path).join("PiuLink").join("RustHost"));
-    let standalone_pin_admin = args.get(4).is_some_and(|arg| arg == "--local-pin-admin");
 const DEFAULT_INSTALLED_HTTP_PORT: u16 = 48989;
 
 fn parse_configured_port(config: &str) -> Option<u16> {
@@ -666,8 +642,8 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
         )
     } else {
         ensure!(
-            args.len() == 4 || args.len() == 5 && standalone_pin_admin,
-            "usage: piulink-stream-host PROFILE HTTP_PORT HOST_NAME [--local-pin-admin] or --installed"
+            args.len() == 4,
+            "usage: piulink-stream-host PROFILE HTTP_PORT HOST_NAME or --installed"
         );
         let port = args[2].parse::<u16>()?;
         ensure!(port > 5 && port <= u16::MAX - 21, "invalid base port");
@@ -686,15 +662,9 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
             gated,
         )
     };
-    // Keep optional PIN management out of the installed Windows profile.
     let managed = installed || managed_profile
         .and_then(|managed| managed.canonicalize().ok())
         .is_some_and(|managed| profile.canonicalize().is_ok_and(|path| path == managed));
-    ensure!(
-        !standalone_pin_admin
-            || (!gated && !managed && standalone_bind.is_some_and(Bind::is_ipv4_loopback)),
-        "local PIN management requires an ungated standalone loopback profile"
-    );
     let identity = if installed { Identity::open(&profile)? } else { Identity::open_or_create(&profile)? };
     if let Err(error) = stream_mouse_keys::recover() {
         eprintln!("Mouse Keys: pending session restoration: {error:#}");
@@ -713,7 +683,7 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
     };
     let http = bind.tcp(port)?;
     let https = bind.tcp(port - 5)?;
-    let management = (gated || standalone_pin_admin)
+    let management = gated
         .then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1)))
         .transpose()?;
     let mut sessions = session::Sessions::new(
@@ -764,7 +734,6 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
         identity,
         sessions,
         catalog,
-        enrollment: Enrollment::default(),
         advertised_encoder: Mutex::default(),
         name,
         port,
@@ -786,21 +755,6 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
         };
         admin::start(host.clone(), management, credentials)?;
     }
-    let admin = host.clone();
-    thread::spawn(move || {
-        let mut input = io::stdin().lock();
-        loop {
-            let mut line = Zeroizing::new(String::new());
-            if !matches!(input.read_line(&mut line),Ok(n) if n>0) {
-                break;
-            }
-            if let Some((nonce, pin)) = line.trim().split_once(' ') {
-                if admin.enrollment.approve(nonce, pin).is_err() {
-                    eprintln!("No matching pending PIN request");
-                }
-            }
-        }
-    });
     let secure = host.clone();
     thread::spawn(move || listen(secure, https, true));
     let startup = host.clone();

@@ -68,37 +68,6 @@
                     Padding="18,8" />
           </StackPanel>
         </Border>
-
-        <!-- Legacy Manual PIN Section (hidden automatically on Rust Host) -->
-        <Border x:Name="LegacyPinSection"
-                Background="{DynamicResource PanelBrush}"
-                BorderBrush="{DynamicResource BorderBrush}"
-                BorderThickness="1"
-                CornerRadius="18"
-                Padding="18,16"
-                Margin="0,12,0,0">
-          <StackPanel>
-            <TextBlock Text="手动输入四位配对码" FontSize="15" FontWeight="SemiBold" />
-            <TextBlock Text="兼容客户端显示四位数字时，在此核对并确认本人设备。" Style="{StaticResource BodyMutedStyle}" FontSize="12" Margin="0,3,0,12" TextWrapping="Wrap" />
-            <Grid>
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="10" />
-                <ColumnDefinition Width="120" />
-              </Grid.ColumnDefinitions>
-              <StackPanel>
-                <TextBlock Text="设备名称" FontSize="12" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,4" />
-                <TextBox x:Name="DeviceName" Style="{StaticResource FormTextBoxStyle}" MaxLength="80" />
-              </StackPanel>
-              <StackPanel Grid.Column="2">
-                <TextBlock Text="四位连接码" FontSize="12" Foreground="{DynamicResource MutedBrush}" Margin="0,0,0,4" />
-                <TextBox x:Name="Digits" Style="{StaticResource FormTextBoxStyle}" MaxLength="4" FontFamily="Cascadia Mono, Consolas" />
-              </StackPanel>
-            </Grid>
-            <Button x:Name="Allow" Content="允许这台设备" Style="{StaticResource PrimaryButtonStyle}" Click="Allow_Click" HorizontalAlignment="Left" Margin="0,12,0,0" Padding="18,7" />
-            <TextBlock x:Name="PairFeedback" Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" Margin="0,8,0,0" />
-          </StackPanel>
-        </Border>
       </StackPanel>
     </ScrollViewer>
 

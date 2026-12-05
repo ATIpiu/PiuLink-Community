@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     env,
-    io::{self, BufRead, Read, Write},
+    io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     sync::{
@@ -14,15 +14,13 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use rustls::{ServerConnection, StreamOwned};
-use zeroize::Zeroizing;
 
 use crate::{
     announce, app_id,
     codec_support::CodecSupport,
-    enrollment::{Enrollment, Query},
     identity::Identity,
     platform::{self, HostPlatformBackend, VideoCaptureRequest, VideoCodec},
-    rtsp_record, video_cipher::VideoCipher, video_header::pl_write_header,
+    rtsp_record, video_cipher::VideoCipher, video_header::pl_write_header, Query,
 };
 
 struct PortableSession {
@@ -37,7 +35,6 @@ struct PortableSession {
 
 struct PortableHost {
     identity: Identity,
-    enrollment: Enrollment,
     platform: Box<dyn HostPlatformBackend>,
     name: String,
     port: u16,
@@ -149,28 +146,14 @@ impl PortableHost {
             "/pair" if authenticated && q.get("phrase").map(String::as_str) == Some("pairchallenge") => {
                 (200, "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><paired>1</paired></root>".into())
             }
-            "/pair" => match self.enrollment.handle(&self.identity, peer.ip(), &q) {
-                Ok((tag, val)) => {
-                    let extra = if tag.is_empty() {
-                        String::new()
-                    } else {
-                        format!("<{tag}>{val}</{tag}>")
-                    };
-                    (
-                        200,
-                        format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><paired>1</paired>{extra}</root>"),
-                    )
-                }
-                Err(_) => (
-                    200,
-                    "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><paired>0</paired></root>".into(),
-                ),
-            },
-            "/unpair" => {
-                self.enrollment
-                    .cancel(peer.ip(), q.get("uniqueid").map(String::as_str));
-                (200, "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"/>".into())
-            }
+            "/pair" => (
+                403,
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"403\"><paired>0</paired></root>".into(),
+            ),
+            "/unpair" => (
+                200,
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"/>".into(),
+            ),
             "/applist" if authenticated => {
                 let id = Self::desktop_id();
                 (
@@ -531,29 +514,12 @@ pub fn run() -> Result<()> {
 
     let host = Arc::new(PortableHost {
         identity,
-        enrollment: Enrollment::default(),
         platform,
         name,
         port,
         connections: AtomicUsize::new(0),
         current_app: AtomicI32::new(0),
         pending_session: Mutex::new(None),
-    });
-
-    let pin_host = Arc::clone(&host);
-    thread::spawn(move || {
-        let mut input = io::stdin().lock();
-        loop {
-            let mut line = Zeroizing::new(String::new());
-            if !matches!(input.read_line(&mut line), Ok(n) if n > 0) {
-                break;
-            }
-            if let Some((nonce, pin)) = line.trim().split_once(' ') {
-                if pin_host.enrollment.approve(nonce, pin).is_err() {
-                    eprintln!("No matching pending PIN request");
-                }
-            }
-        }
     });
 
     let rtsp_host = Arc::clone(&host);

@@ -458,8 +458,6 @@ public partial class MainWindow
     {
         if (!PairedDisplaySecurity.IsRustHost) return;
         SunshineInstallCard.Visibility = Visibility.Collapsed;
-        PinRow.Visibility = Visibility.Collapsed;
-        LegacyEngineConnectRow.Visibility = Visibility.Collapsed;
     }
 
     internal static BitmapImage? CreateInviteQrBitmap(string? link)

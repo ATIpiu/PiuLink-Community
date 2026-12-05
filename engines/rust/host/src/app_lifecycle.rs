@@ -1,8 +1,8 @@
 use crate::{
     app_catalog::{Application, LaunchPlan},
     app_process::Process,
-    enrollment::Query,
     teardown_watchdog::SessionStop,
+    Query,
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{

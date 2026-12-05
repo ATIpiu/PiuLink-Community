@@ -5,8 +5,6 @@ import com.limelight.utils.TouchDialog;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.net.UnknownHostException;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 
 import com.limelight.binding.PlatformBinding;
 import com.limelight.binding.crypto.AndroidCryptoProvider;
@@ -135,8 +133,6 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     private ComputerManagerService.ComputerManagerBinder managerBinder;
     private boolean serviceBound;
     private android.app.AlertDialog connectionAssistantDialog;
-    private android.app.AlertDialog pairingPinDialog;
-    private NvHTTP pinConnection;
     private boolean pairingInProgress;
     private boolean openingLibrary;
     private static final int REQUEST_DESKTOP_ROUTE = 4803;
@@ -210,7 +206,6 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         }
     }
 
-    private final static int PAIR_ID = 2;
     private final static int UNPAIR_ID = 3;
     private final static int WOL_ID = 4;
     private final static int DELETE_ID = 5;
@@ -636,10 +631,10 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
     @Override
     public void onDestroy() {
-        cancelPinPairing();
-        dismissPairingPinDialog();
+        pairingCancelled = true;
         cancelMatteDeviceAccess();
         if (matteHome != null) {
+            matteHome.dismissPairing();
             matteHome.destroy();
             matteHome = null;
         }
@@ -689,9 +684,6 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         com.limelight.piulink.MonitorSelection.cancel(this);
         super.onStop();
 
-        // Pairing can legitimately outlive a transient onStop() (permission UI, notification
-        // shade, task switch, etc). The PIN prompt has its own lifecycle and must not be swept
-        // up with ordinary informational dialogs while Sunshine is waiting for the PIN.
         Dialog.closeDialogs(this);
         if (connectionAssistantDialog != null) {
             connectionAssistantDialog.dismiss();
@@ -733,7 +725,6 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             case CONNECTION_METHODS_ID: return R.drawable.ic_private_network;
             case TERMINAL_ID: return R.drawable.ic_terminal;
             case AUTO_MIC_ID: return R.drawable.ic_stream_mic;
-            case PAIR_ID: return R.drawable.ic_lock;
             case FULL_APP_LIST_ID: return R.drawable.ic_computer;
             case REMARK_ID: return android.R.drawable.ic_menu_edit;
             case DELETE_ID: return android.R.drawable.ic_menu_delete;
@@ -759,15 +750,11 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             menu.add(Menu.NONE, GAMESTREAM_EOL_ID, 2, getResources().getString(R.string.pcview_menu_eol));
         }
         else if (computer.details.pairState != PairState.PAIRED) {
-            menu.add(Menu.NONE, PAIR_ID, 1, getResources().getString(R.string.pcview_menu_pair_pc));
             if (computer.details.nvidiaServer) {
                 menu.add(Menu.NONE, GAMESTREAM_EOL_ID, 2, getResources().getString(R.string.pcview_menu_eol));
             }
         }
         else {
-            // Keep an explicit repair path available when the Host has been reinstalled
-            // or regenerated its certificate while Android still has the old pin.
-            menu.add(Menu.NONE, PAIR_ID, 0, getResources().getString(R.string.pcview_menu_pair_pc));
             if (computer.details.runningGameId != 0) {
                 menu.add(Menu.NONE, RESUME_ID, 1, getResources().getString(R.string.applist_menu_resume));
                 menu.add(Menu.NONE, QUIT_ID, 2, getResources().getString(R.string.applist_menu_quit));
@@ -907,39 +894,8 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                         if (requiresDeviceAccess) {
                             message = null;
                         } else {
-                            final String pinStr = PairingManager.generatePinString();
-                            showPairingPinDialogAndWait(pinStr, httpConn);
-
-                            if (pairingCancelled) throw new java.io.InterruptedIOException("Pairing cancelled");
-                            PairingManager pairingManager = httpConn.getPairingManager();
-
-                            PairState pairState = pairingManager.pair(serverInfo, pinStr);
-                            if (pairState == PairState.PIN_WRONG) {
-                                message = getResources().getString(R.string.pair_incorrect_pin);
-                            }
-                            else if (pairState == PairState.FAILED) {
-                                if (computer.runningGameId != 0) {
-                                    message = getResources().getString(R.string.pair_pc_ingame);
-                                }
-                                else {
-                                    message = getResources().getString(R.string.pair_fail);
-                                }
-                            }
-                            else if (pairState == PairState.ALREADY_IN_PROGRESS) {
-                                message = getResources().getString(R.string.pair_already_in_progress);
-                            }
-                            else if (pairState == PairState.PAIRED) {
-                                // Just navigate to the app view without displaying a toast
-                                message = null;
-                                success = true;
-
-                                // Pin this certificate for later HTTPS use
-                                persistPairingCertificate(computer, pairingManager);
-                            }
-                            else {
-                                // Should be no other values
-                                message = null;
-                            }
+                            failureReason = "device_access_required";
+                            message = getString(R.string.device_access_required_upgrade);
                         }
                     }
                 } catch (UnknownHostException e) {
@@ -961,8 +917,6 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     LimeLog.warning("Pairing stopped: " + invalidReply.getClass().getSimpleName());
                     message = getString(R.string.pair_fail);
                 }
-
-                dismissPairingPinDialog();
 
                 // The touch library checks file access in parallel with opening the desktop.
                 // Other client layouts do not have that entry point.
@@ -1011,90 +965,6 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 });
             }
         }).start();
-    }
-
-    private void persistPairingCertificate(ComputerDetails computer, PairingManager pairingManager) {
-        ComputerManagerService.ComputerManagerBinder binder = managerBinder;
-        ComputerDetails managedComputer = binder == null ? null : binder.getComputer(computer.uuid);
-        if (managedComputer != null) {
-            managedComputer.serverCert = pairingManager.getPairedCert();
-            managedComputer.pairState = PairState.PAIRED;
-            // Keep the object held by the click handler coherent until the next poll too.
-            computer.serverCert = managedComputer.serverCert;
-            computer.pairState = PairState.PAIRED;
-            binder.persistPairedCertificate(computer.uuid);
-        }
-    }
-
-    /**
-     * Displays the pairing PIN as a dedicated, non-suppressible dialog. Waiting until onShow()
-     * prevents a fast worker failure or lifecycle callback from racing the UI creation runnable.
-     */
-    private void showPairingPinDialogAndWait(final String pin, NvHTTP request) throws IOException {
-        final CountDownLatch shown = new CountDownLatch(1);
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                if (pairingCancelled || isFinishing() || isDestroyed()) {
-                    request.cancelPairing();
-                    shown.countDown();
-                    return;
-                }
-
-                dismissPairingPinDialogOnUiThread();
-                pinConnection = request;
-                if (matteHome != null && matteHome.isPageLoaded()) {
-                    matteHome.showPinPairing(pin,
-                            getString(R.string.pair_pairing_title),
-                            getString(R.string.pair_pairing_msg));
-                    shown.countDown();
-                    return;
-                }
-                pairingPinDialog = new TouchDialog(PcView.this)
-                        .setTitle(getResources().getString(R.string.pair_pairing_title))
-                        .setMessage(getResources().getString(R.string.pair_pairing_msg) + " " + pin + "\n\n" +
-                                getResources().getString(R.string.pair_pairing_help))
-                        .setNegativeButton(android.R.string.cancel, (dialog, which) -> cancelPinPairing())
-                        .setOnCancelListener(dialog -> cancelPinPairing())
-                        .create();
-                pairingPinDialog.setCanceledOnTouchOutside(false);
-                pairingPinDialog.setOnShowListener(dialog -> shown.countDown());
-                pairingPinDialog.show();
-            }
-        });
-
-        try {
-            if (!shown.await(5, TimeUnit.SECONDS)) {
-                throw new IOException("Pairing PIN window could not be displayed");
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Pairing was interrupted before the PIN window appeared", e);
-        }
-    }
-
-    private void cancelPinPairing() {
-        pairingCancelled = true;
-        if (pinConnection != null) pinConnection.cancelPairing();
-        cancelMatteDeviceAccess();
-    }
-
-    private void dismissPairingPinDialog() {
-        runOnUiThread(this::dismissPairingPinDialogOnUiThread);
-    }
-
-    private void dismissPairingPinDialogOnUiThread() {
-        pinConnection = null;
-        if (matteHome != null) {
-            matteHome.dismissPairing();
-        }
-        if (pairingPinDialog != null) {
-            pairingPinDialog.setOnShowListener(null);
-            if (pairingPinDialog.isShowing()) {
-                pairingPinDialog.dismiss();
-            }
-            pairingPinDialog = null;
-        }
     }
 
     private void doWakeOnLan(final ComputerDetails computer) {
@@ -1286,9 +1156,6 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 return true;
             case TERMINAL_ID:
                 openTerminal(computer.details);
-                return true;
-            case PAIR_ID:
-                doPair(computer.details);
                 return true;
 
             case UNPAIR_ID:
@@ -1722,7 +1589,11 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
             @Override
             public void cancelPairing() {
-                cancelPinPairing();
+                pairingCancelled = true;
+                cancelMatteDeviceAccess();
+                if (matteHome != null) {
+                    matteHome.dismissPairing();
+                }
             }
 
             @Override

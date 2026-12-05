@@ -1,7 +1,6 @@
 package com.limelight.piulink;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Notification;
 import android.app.PendingIntent;
 import android.app.ProgressDialog;
@@ -46,19 +45,9 @@ import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
 import org.robolectric.shadows.ShadowToast;
 
-import java.io.IOException;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.net.InetAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
 import java.net.URI;
 import java.util.List;
-import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
 import static org.robolectric.Shadows.shadowOf;
@@ -568,50 +557,6 @@ public class MobileFeatureAuditTest {
         action.performClick();
         assertEquals("去配对电脑", action.getText());
         assertFalse(share.isFinishing());
-    }
-
-    @Test public void cancellingThePinDialogClosesTheWaitingCall() throws Exception {
-        PcView view = Robolectric.buildActivity(PcView.class).get();
-        InetAddress loopback = InetAddress.getByName("127.0.0.1");
-        try (ServerSocket server = new ServerSocket(0, 1, loopback)) {
-            server.setSoTimeout(4000);
-            NvHTTP client = new NvHTTP(new ComputerDetails.AddressTuple("127.0.0.1", server.getLocalPort()),
-                    0, "fixture", null, new AndroidCryptoProvider(view));
-            ExecutorService worker = Executors.newSingleThreadExecutor();
-            try {
-                Future<?> shown = worker.submit(() -> {
-                    invoke(view, "showPairingPinDialogAndWait", new Class<?>[]{String.class, NvHTTP.class}, "1234", client);
-                    return null;
-                });
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
-                while (!shown.isDone() && System.nanoTime() < deadline) {
-                    shadowOf(Looper.getMainLooper()).idle();
-                    Thread.sleep(10);
-                }
-                shown.get(1, TimeUnit.SECONDS);
-                AlertDialog dialog = getField(view, "pairingPinDialog");
-                assertTrue(dialog.isShowing());
-                Callable<Boolean> requestCancelled = () -> {
-                    try {
-                        invoke(client, "executePairingCommand", new Class<?>[]{String.class, boolean.class}, "fixture=1", false);
-                        return false;
-                    } catch (InvocationTargetException result) {
-                        return result.getCause() instanceof IOException;
-                    }
-                };
-
-                Future<Boolean> waiting = worker.submit(requestCancelled);
-                try (Socket stalled = server.accept()) {
-                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
-                    shadowOf(Looper.getMainLooper()).idle();
-                    assertTrue(waiting.get(2, TimeUnit.SECONDS));
-                    assertTrue(worker.submit(requestCancelled).get(1, TimeUnit.SECONDS));
-                }
-                assertTrue((boolean) getField(view, "pairingCancelled"));
-            } finally {
-                worker.shutdownNow();
-            }
-        }
     }
 
     @Test public void staleNotificationsCannotStopALaterStreamOrTheForegroundStream() throws Exception {

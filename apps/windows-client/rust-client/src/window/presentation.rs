@@ -537,7 +537,6 @@ impl Window {
                 STREAM
                     | FILE_TRANSFER
                     | DEVICE_SSH
-                    | PAIR
                     | WAKE
                     | EDIT_DEVICE
                     | DEVICE_ROUTES
@@ -638,7 +637,7 @@ impl Window {
             };
             let font = if primary || active_preset || active_filter {
                 self.fonts.emphasis
-            } else if matches!(id, PAIR | WAKE | EDIT_DEVICE | DEVICE_ROUTES | QUIT_REMOTE)
+            } else if matches!(id, WAKE | EDIT_DEVICE | DEVICE_ROUTES | QUIT_REMOTE)
                 || preset.is_some()
             {
                 self.fonts.small

@@ -42,7 +42,7 @@ if (args.Length == 0 || args[0] is "-h" or "--help")
     Console.WriteLine($"""
         PiuLink Host Linux {version}
         update check | update download [previous-installer]
-        doctor | apps | clients | config | port [default|<1024-65514>] | pin | peers | send <device-name-or-fingerprint> <file> [file ...]
+        doctor | apps | clients | config | port [default|<1024-65514>] | peers | send <device-name-or-fingerprint> <file> [file ...]
         ssh-pending | ssh-approve <request-id> <ssh-key-fingerprint>
         invite-service [official|https://service.example/]
         invite | invite-off | capture-output | capture-index | serve
@@ -156,16 +156,6 @@ try
                 var path = args[0] == "clients" ? "api/clients/list" : "api/" + args[0];
                 Print(await control.RequestAsync(path, token: token));
             }
-            break;
-        case ["pin"]:
-            Console.Error.WriteLine("配对会让此设备再次访问本机。请当面核对设备上的配对码，勿按陌生来电或客服要求配对。");
-            Console.Error.Write("Client pairing PIN: ");
-            var pin = Console.ReadLine();
-            if (pin is null || pin.Length != 4 || !pin.All(char.IsAsciiDigit))
-                throw new ArgumentException("Enter exactly four digits.");
-            using (var control = new SunshineControl(state))
-                await control.RequestAsync("api/pin", new { pin, name = "PiuLink client" }, token);
-            Console.WriteLine("PIN submitted.");
             break;
         case ["peers"]:
             Print(state.Recipients());

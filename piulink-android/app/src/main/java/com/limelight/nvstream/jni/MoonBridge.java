@@ -371,11 +371,6 @@ public class MoonBridge {
     public static native int rustAutoBitrateFeedbackStep(byte[] state, int applied, int received, int lost, int frames, int rtt, long now);
     public static native long rustAutoBitrateStartup(int route, int width, int height, int fps,
             int downstreamEstimateKbps, boolean saveDataOnMetered, int tuning, boolean vpnInvite);
-    public interface PairBackend {
-        byte[] step(int stage, byte[] data) throws java.io.IOException, org.xmlpull.v1.XmlPullParserException;
-    }
-    public static native int rustPair(boolean modern, byte[] pin, PairBackend backend)
-            throws java.io.IOException, org.xmlpull.v1.XmlPullParserException;
 
     public interface CodecBackend { int step(int operation, int value); }
     public static native int rustCodec(int kind, int argument, boolean option, CodecBackend backend);

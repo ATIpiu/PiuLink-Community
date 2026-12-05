@@ -81,7 +81,7 @@ let state = {}, tab = 'stream', filter = 'all', search = '', lastModal = '';
 let seenToast = '', toastTimeout;
 let streamDraft, newName = '', newAddress = '', newPort = '', newMode = 'invite', inputRevision;
 let routeAddress = '', routeName = '', routeTunnel = false, renameRouteId = '', renameRouteValue = '';
-let remarkDraft = '', addressDraft = '', pairPin = '', opener = '', lastMenu = false;
+let remarkDraft = '', addressDraft = '', opener = '', lastMenu = false;
 let customPortEnabled = false, customPortDraft = '48989';
 function hostHomeCard() {
   const hs = state.hostSummary || {};
@@ -166,7 +166,7 @@ function home() {
       (connecting ? withAction('cancel-startup','取消',null,'p-btn p-ghost p-cancel') : '');
     const live = connecting
       ? '<div class="p-connect-status" role="status">'+esc(state.status || '正在连接…')+'</div>'
-      : d.authorizationRequired ? '<span class="p-status pending" role="status"><span class="p-dot pending"></span>等待配对或授权</span>' : '';
+      : d.authorizationRequired ? '<span class="p-status pending" role="status"><span class="p-dot pending"></span>等待授权</span>' : '';
     const failure = state.error ? '<div class="p-banner p-error" role="alert">'+glyph('CircleAlert')+'<span>'+esc(state.error)+'</span></div>' : '';
     left = '<section class="p-hero-card">'+moreBtn+'<div class="p-hero"><div class="p-hero-text">'+
       (d.recent ? '<div class="p-eyebrow"><span>最近使用</span></div>' : '')+
@@ -278,7 +278,7 @@ function apps() {
   if (!state.appsVerified) {
     const recovery = !state.busy && state.appsError;
     return '<div class="p-modal-body"><p class="p-note" role="status">'+esc(recovery||'正在读取远端应用…')+'</p></div>'+
-      foot((recovery?withAction('pair','配对或重新授权','KeyRound','p-btn p-primary')+
+      foot((recovery?withAction('connect','重新授权并连接','KeyRound','p-btn p-primary')+
         withAction('refresh-apps','刷新应用','RefreshCw','p-btn p-secondary'):'')+close());
   }
   const values = state.apps || [];
@@ -313,13 +313,6 @@ function routeList() {
     formError()+
     '<button type="submit" class="p-btn p-primary p-wide" '+disabled(state.busy)+'>添加备用线路</button></form></div>'+foot(close());
 }
-function pairing() {
-  return '<div class="p-modal-body"><form id="p-pair-form"><p>请在远端 PiuLink Host 界面输入以下 4 位 PIN 码完成设备配对：</p>'+
-    '<div class="p-pin" aria-hidden="true">'+[...pairPin].map(digit=>'<span>'+esc(digit)+'</span>').join('')+
-    '</div><label class="p-form-field" for="p-pair-pin">自定义 4 位 PIN（可选）</label><input class="p-field" id="p-pair-pin" inputmode="numeric" maxlength="4" value="'+
-    esc(pairPin)+'">'+formError()+'</form></div>'+
-    foot(withAction('close','取消',null,'p-btn p-ghost')+'<button type="submit" form="p-pair-form" class="p-btn p-primary" data-action="pair-submit" '+disabled(state.busy)+'>开始配对</button>');
-}
 function prompt() {
   const info = state.prompt || {};
   const auth = state.modal === 'authorization';
@@ -336,8 +329,7 @@ function modal() {
   if (!mode) { paint('#p-modal-content',''); return; }
   const title={new:'新连接',about:'关于 PiuLink · 开源与交流','host-invite':'邀请连接','host-guide':'被控端设置指引',settings:'设置',apps:(state.selected?.name||'电脑')+' · 应用列表',
     discovered:'发现附近的电脑',history:'连接历史路线',routes:(state.selected?.name||'电脑')+' · 连接线路',
-    renaming:'重命名线路',remark:'编辑设备备注','edit-address':'编辑默认地址',pairing:'PIN 配对 · '+(state.selected?.name||'电脑'),
-    'pair-progress':'正在配对 · '+(state.selected?.name||'电脑'),
+    renaming:'重命名线路',remark:'编辑设备备注','edit-address':'编辑默认地址',
     authorization:'连接授权',confirm:state.prompt?.title,displays:(state.selected?.name||'电脑')+' · 显示器'}[mode]||'PiuLink';
   $('#p-modal').className=mode==='host-invite'?'p-modal-qr':['about','settings','apps','routes'].includes(mode)?'p-modal-wide':'';
   $('#p-modal').setAttribute('aria-label',title);
@@ -359,9 +351,6 @@ function modal() {
   else if (mode==='remark') body='<div class="p-modal-body"><form id="p-remark-form">'+
     field('设备名称','p-remark-value',remarkDraft,state.selected?.name || '',64)+formError()+
     '<button type="submit" class="p-btn p-primary p-wide" '+disabled(state.busy)+'>保存修改</button></form></div>'+foot(withAction('routes','连接线路管理','History'));
-  else if (mode==='pairing') body=pairing();
-  else if (mode==='pair-progress') body='<div class="p-modal-body"><p role="status">'+esc(state.status)+'</p></div>'+
-    foot(withAction('close','取消配对',null,'p-btn p-secondary'));
   else if (mode==='authorization'||mode==='confirm') body=prompt();
   else if (mode==='displays') body='<div class="p-modal-body">'+((state.displays||[]).map(item=>
     row('select-display',item.label,item.selected?'当前设置':'','Monitor','data-id="'+esc(item.id||'')+'"','ArrowRight')).join('')||
@@ -385,7 +374,7 @@ function context() {
   if (!state.menu) return;
   context.className='is-open';
   paint('#p-context', [
-    ['apps','打开应用列表','LayoutGrid'],['pair','PIN 配对设备','KeyRound'],['remark','编辑备注','Pencil'],
+    ['apps','打开应用列表','LayoutGrid'],['remark','编辑备注','Pencil'],
     ['displays','显示器列表','Monitor'],['routes','连接线路管理','History'],['wake','发送唤醒包','Power'],
     ['ssh','SSH 终端','Terminal'],['transfer','发送文件','Send'],['transfer-folder','发送文件夹','Folder'],
     ...(state.selected?.canDisconnectP2p?[['disconnect-p2p','断开 P2P 连接','Power']]:[]),['remove','移除设备','Trash2'],
@@ -408,7 +397,6 @@ window.PiuLinkRender = next => {
     if(nextMode==='settings') { tab=next.settingsTab||'stream'; streamDraft={...next.stream}; customPortEnabled=!!next.customPort; customPortDraft=String(next.customPort||next.defaultPort||48989); }
     if(nextMode==='apps') { filter='all'; search=''; }
     if(nextMode==='new' && lastModal!=='discovered') { newName=''; newAddress=''; newPort=''; newMode='invite'; }
-    if(nextMode==='pairing') pairPin=next.pin||'';
     if(nextMode==='remark') remarkDraft=next.selected?.remark||'';
     if(nextMode==='edit-address') addressDraft=next.selected?.address||'';
     lastModal=nextMode;
@@ -472,7 +460,7 @@ document.addEventListener('click', event => {
   if(action==='save-settings') { msg(action,{draft:streamDraft});return; }
   if(action==='save-custom-port') { msg(action,{enabled:customPortEnabled,port:customPortDraft});return; }
   if(action==='rename-route') { const route=(state.routes||[]).find(item=>item.id===button.dataset.id); if(route) { renameRouteId=route.id; renameRouteValue=route.label; msg(action); } return; }
-  if(action==='pair-submit'||action==='answer-password') return;
+  if(action==='answer-password') return;
   msg(action,{id:button.dataset.id,index:button.dataset.index,app:button.dataset.app});
 });
 document.addEventListener('change', event => {
@@ -507,10 +495,6 @@ document.addEventListener('input', event => {
   if(event.target.id==='p-default-address') addressDraft=event.target.value;
   if(event.target.id==='p-custom-port-value') customPortDraft=event.target.value;
   if(event.target.id==='p-remark-value') remarkDraft=event.target.value;
-  if(event.target.id==='p-pair-pin') {
-    pairPin=event.target.value;
-    paint('.p-pin',[...pairPin].map(digit=>'<span>'+esc(digit)+'</span>').join(''));
-  }
   if(event.target.id==='p-app-search') {
     search=event.target.value;
     paint('#p-app-results',appResults((state.apps||[]).filter(item=>item.name.toLowerCase().includes(search.toLowerCase())&&
@@ -529,7 +513,6 @@ document.addEventListener('submit', event => {
   if(event.target.id==='p-route-rename') msg('route-rename',{id:renameRouteId,name:renameRouteValue});
   if(event.target.id==='p-remark-form') msg('save-remark',{name:remarkDraft});
   if(event.target.id==='p-address-form') msg('save-address',{address:addressDraft});
-  if(event.target.id==='p-pair-form') msg('pair-submit',{pin:pairPin});
   if(event.target.id==='p-auth-form') {
     const input=$('#p-auth-password');
     if(input.value) msg('answer-password',{password:input.value});

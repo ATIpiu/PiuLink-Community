@@ -1480,6 +1480,9 @@
                 <TextBlock x:Name="SunshineSessionStatusText" />
                 <TextBlock x:Name="SessionGuardianStatusText" />
                 <TextBlock x:Name="SunshineAppsCountText" Text="—" />
+                <Button x:Name="SunshineConnectButton" Content="{i18n:Loc Engine.Setup}" Style="{StaticResource CompactPillButtonStyle}" Click="ConnectSunshine_Click" />
+                <Button x:Name="SunshineRefreshButton" Content="{i18n:Loc Common.Refresh}" Style="{StaticResource CompactPillButtonStyle}" IsEnabled="False" Click="RefreshSunshineControl_Click" />
+                <TextBlock x:Name="SunshineControlStatusText" Text="{i18n:Loc Engine.Local}" />
               </StackPanel>
             </Border>
 
@@ -1503,32 +1506,6 @@
                             Checked="SunshineInstallConsent_Changed" Unchecked="SunshineInstallConsent_Changed" />
                   <Button x:Name="SunshineInstallButton" Content="Install Sunshine" Style="{StaticResource PrimaryCompactPillStyle}"
                           Margin="0,10,0,0" IsEnabled="False" Click="InstallSunshine_Click" />
-                </StackPanel>
-              </Grid>
-            </Border>
-
-            <Border x:Name="PinRow" Style="{StaticResource CardStyle}" Margin="0,0,0,12">
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="230" />
-                </Grid.ColumnDefinitions>
-                <StackPanel Margin="0,0,20,0">
-                  <TextBlock Text="{i18n:Loc Engine.Pin}" Style="{StaticResource SectionTitleStyle}" />
-                  <TextBlock x:Name="PairingStatusText" Text="{i18n:Loc Engine.RequireConnection}" Style="{StaticResource BodyMutedStyle}" TextWrapping="Wrap" Margin="0,4,0,0" />
-                  <TextBlock x:Name="PairingPinHint" Text="{i18n:Loc Engine.PinHint}" Style="{StaticResource BodyMutedStyle}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0" />
-                  <WrapPanel x:Name="LegacyEngineConnectRow" Margin="0,10,0,0">
-                    <Button x:Name="SunshineConnectButton" Content="{i18n:Loc Engine.Setup}" Style="{StaticResource CompactPillButtonStyle}" Click="ConnectSunshine_Click" Margin="0,0,8,0" />
-                    <Button x:Name="SunshineRefreshButton" Content="{i18n:Loc Common.Refresh}" Style="{StaticResource CompactPillButtonStyle}" IsEnabled="False" Click="RefreshSunshineControl_Click" />
-                  </WrapPanel>
-                  <TextBlock x:Name="SunshineControlStatusText" Visibility="Collapsed" Text="{i18n:Loc Engine.Local}" />
-                </StackPanel>
-                <StackPanel Grid.Column="1">
-                  <TextBlock Text="Client name" FontSize="12" FontWeight="SemiBold" Margin="1,0,0,4" />
-                  <TextBox x:Name="PairingNameBox" Text="PiuLink" Style="{StaticResource FormTextBoxStyle}" />
-                  <TextBlock Text="4-digit PIN" FontSize="12" FontWeight="SemiBold" Margin="1,8,0,4" />
-                  <TextBox x:Name="PairingPinBox" MaxLength="4" Style="{StaticResource FormTextBoxStyle}" FontFamily="Cascadia Mono, Consolas" FontSize="16" CharacterCasing="Upper" />
-                  <Button x:Name="SubmitPairingPinButton" Content="{i18n:Loc Pair.Action}" Style="{StaticResource PrimaryCompactPillStyle}" Margin="0,10,0,0" IsEnabled="False" Click="SubmitPairingPin_Click" />
                 </StackPanel>
               </Grid>
             </Border>

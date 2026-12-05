@@ -51,9 +51,9 @@ public sealed partial class MainWindow
         Action<Action<HostInviteHomeState>> Observe,
         Func<bool, Task>? EnsureOrRotate = null, Func<Task>? CopyLink = null, Func<Task>? RevokeDirect = null);
 
-    private (Control View, Control QrCard, Control Options, Action<bool> Sync, Func<Task> Refresh, Func<Task> StopExternalAsync,
-        Action<Action<bool>> SetAccessRoute, Func<bool, Task> ShowLocalQr, HostInviteHomeActions Home) CreateHostInviteCard(
-        MacHostRuntime host, Func<bool> accessEnabled, Func<bool> hasAccessPassword, Func<bool> canShowQr,
+    private (Control View, Control QrCard, Control Options, Action Sync, Func<Task> Refresh, Func<Task> StopExternalAsync,
+        Func<bool, Task> ShowLocalQr, HostInviteHomeActions Home) CreateHostInviteCard(
+        MacHostRuntime host, Func<bool> hasAccessPassword, Func<bool> canShowQr,
         SemaphoreSlim inviteChanges)
     {
         var address = new ComboBox { PlaceholderText = "选择接收方能访问的地址" };
@@ -107,7 +107,6 @@ public sealed partial class MainWindow
             Padding = new Thickness(12, 10), HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
         };
-        Action<bool> showAccess = _ => details.IsExpanded = true;
         Action<HostInviteHomeState>? updateHome = null;
         HostInvite? displayedQr = null;
         HostInvite? modalInvite = null;
@@ -161,10 +160,10 @@ public sealed partial class MainWindow
             await registrationCompletion;
         }
 
-        void UpdateControls(bool optedInToAccess)
+        void UpdateControls()
         {
             bool running = host.IsRunning;
-            bool authorized = running && optedInToAccess;
+            bool authorized = running;
             long currentRevision = host.DeviceAccessRevision;
             if (accessRevision != currentRevision)
             {
@@ -209,8 +208,7 @@ public sealed partial class MainWindow
             copyQuick.Content = active?.IsExternal == true ? "复制外部邀请" : "复制连接邀请";
             copyQuick.IsEnabled = available && (active?.IsExternal != true || CanCopyInvite());
             scanQuick.IsEnabled = qrPlaceholder.IsEnabled = available;
-            qrHint.Text = !running ? "启动主机后可扫码"
-                : !authorized ? "需要启用设备授权" : "点击显示二维码";
+            qrHint.Text = !running ? "启动主机后可扫码" : "点击显示二维码";
             ShowQr(VisibleHostInviteQr(available && authorized && canShowQr(), active, copyable, externalReady,
                 DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
             closeQuick.IsEnabled = available && active is not null;
@@ -219,7 +217,6 @@ public sealed partial class MainWindow
                     externalReady, DateTimeOffset.UtcNow.ToUnixTimeSeconds())))
                 qrDialog.Close();
             status.Text = !running ? "启动主机后可创建邀请。"
-                : !authorized ? "请先启用设备授权，再创建邀请。"
                 : snapshot is null ? "请刷新以获取可用地址和邀请状态。"
                 : active is { } invitation
                     ? $"{(invitation.IsExternal ? externalReady ? "外部 P2P 已就绪" : "外部 P2P 尚未就绪"
@@ -239,7 +236,7 @@ public sealed partial class MainWindow
                 running ? feedback.Text : null, liveLink?.Link, qrSize, qrPath));
         }
 
-        void Sync() => UpdateControls(accessEnabled());
+        void Sync() => UpdateControls();
 
         async Task MaintainExternalInviteAsync(MacHostInvitation invitation, string owner, HostInvite link, bool copyWhenReady)
         {
@@ -384,7 +381,7 @@ public sealed partial class MainWindow
                 var next = await host.ListInvitesAsync(lifetime.Token);
                 if (closed) return;
                 SetSnapshot(next);
-                if (!accessEnabled() || ActiveInvitation()?.Id != current.Id)
+                if (ActiveInvitation()?.Id != current.Id)
                 {
                     feedback.Text = "该邀请已失效。请创建新邀请。";
                     return;
@@ -419,9 +416,9 @@ public sealed partial class MainWindow
                 Sync();
                 return;
             }
-            if (!accessEnabled() || !hasAccessPassword())
+            if (!hasAccessPassword())
             {
-                feedback.Text = "请在「安全密码与访问授权」中启用设备授权并设置连接密码。";
+                feedback.Text = "请在「安全密码与访问授权」中设置连接密码。";
                 Sync();
                 return;
             }
@@ -439,11 +436,6 @@ public sealed partial class MainWindow
         async Task QuickInviteAsync(bool copyLink)
         {
             if (!host.IsRunning || busy || closed) return;
-            if (!accessEnabled())
-            {
-                showAccess(copyLink);
-                return;
-            }
             if (snapshot is null) await Refresh();
             if (snapshot is null) return;
             if (copyable is null && ActiveInvitation()?.IsExternal != true)
@@ -530,7 +522,7 @@ public sealed partial class MainWindow
         }
         async Task EnsureOrRotateHomeAsync(bool rotate)
         {
-            if (closed || busy || !host.IsRunning || !accessEnabled()) return;
+            if (closed || busy || !host.IsRunning) return;
             if (!rotate && ActiveInvitation() is not null && copyable is not null) return;
             if (snapshot is null) await Refresh();
             if (closed || snapshot is null) return;
@@ -624,7 +616,7 @@ public sealed partial class MainWindow
             Children = { status, feedback, Flow(copyQuick, scanQuick, closeQuick) },
         };
         Sync();
-        return (view, qrCard, details, UpdateControls, Refresh, StopRegistrationAsync, action => showAccess = action, QuickInviteAsync,
+        return (view, qrCard, details, UpdateControls, Refresh, StopRegistrationAsync, QuickInviteAsync,
             new HostInviteHomeActions(StartExternalAsync, OpenQrDialogAsync, RevokeAsync, observer => updateHome = observer,
                 EnsureOrRotateHomeAsync, CopyAsync, RevokeDirectAsync));
     }

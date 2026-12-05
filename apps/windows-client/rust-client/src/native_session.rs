@@ -15,9 +15,6 @@ use std::{
 
 #[path = "native_session/identity.rs"]
 pub(crate) mod identity;
-#[cfg(windows)]
-#[path = "native_session/pairing.rs"]
-mod pairing;
 #[path = "native_session/wire.rs"]
 mod wire;
 
@@ -25,8 +22,6 @@ use identity::Identity;
 use wire::Endpoint;
 use zeroize::Zeroizing;
 
-#[cfg(windows)]
-pub(crate) use pairing::{pair, NativePair};
 pub(crate) use wire::DeadlineSocket;
 pub(crate) use wire::HttpResponse;
 
@@ -57,10 +52,6 @@ pub(crate) struct StreamAdvertisement {
     pub(crate) endpoint_port: u16,
     pub(crate) device_access: bool,
     pub(crate) https_port: Option<u16>,
-}
-
-pub(crate) fn stream_advertisement(address: &str) -> Result<StreamAdvertisement, String> {
-    stream_advertisement_cancellable(address, None)
 }
 
 pub(crate) fn stream_advertisement_cancellable(

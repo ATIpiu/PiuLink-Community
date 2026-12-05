@@ -27,8 +27,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-#[cfg(windows)]
-use std::os::windows::fs::MetadataExt;
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use x509_parser::parse_x509_certificate;

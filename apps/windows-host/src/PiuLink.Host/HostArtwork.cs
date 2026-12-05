@@ -35,7 +35,6 @@ public sealed class HostArtwork : FrameworkElement
     public bool Illustrated { get => (bool)GetValue(IllustratedProperty); set => SetValue(IllustratedProperty, value); }
     public bool Engaged { get => (bool)GetValue(EngagedProperty); set => SetValue(EngagedProperty, value); }
     public Brush PlateBrush => (Brush)GetValue(PlateBrushProperty);
-    private bool _pairing;
     private HostSymbol _playingSymbol;
 
     private sealed record Ink(Brush Accent, Brush Shade, Pen Outline, Pen Fine, Brush Plate);
@@ -109,14 +108,10 @@ public sealed class HostArtwork : FrameworkElement
         SetValue(PlateBrushKey, plate);
     }
 
-    public void Replay() => Play(false);
-    public void PlayPairing() => Play(true);
-
-    private void Play(bool pairing)
+    public void Replay()
     {
-        if (_pairing == pairing && _playingSymbol == Symbol && HasAnimatedProperties) return;
+        if (_playingSymbol == Symbol && HasAnimatedProperties) return;
         BeginAnimation(PhaseProperty, null);
-        _pairing = pairing;
         _playingSymbol = Symbol;
         if (!IsVisible || !IsLoaded || !HostMotion.Enabled) return;
         var animation = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(Illustrated ? 680 : 360))
@@ -147,21 +142,8 @@ public sealed class HostArtwork : FrameworkElement
         var scale = Math.Min(ActualWidth / width, ActualHeight / height);
         dc.PushTransform(new MatrixTransform(scale, 0, 0, scale, (ActualWidth - width * scale) / 2, (ActualHeight - height * scale) / 2));
         var phase = (double)GetValue(PhaseProperty);
-        var pairingWeight = _pairing ? SmoothStep(phase, 0, .16) * (1 - SmoothStep(phase, .73, 1)) : 0;
-        if (pairingWeight < 1)
-        {
-            if (pairingWeight > 0) dc.PushOpacity(1 - pairingWeight);
-            var scenePhase = _pairing ? 1 : phase;
-            if (wide) DrawScene(dc, ink, scenePhase);
-            else DrawGlyph(dc, ink, scenePhase);
-            if (pairingWeight > 0) dc.Pop();
-        }
-        if (pairingWeight > 0)
-        {
-            dc.PushOpacity(pairingWeight);
-            DrawPairing(dc, SmoothStep(phase, .11, .7), wide);
-            dc.Pop();
-        }
+        if (wide) DrawScene(dc, ink, phase);
+        else DrawGlyph(dc, ink, phase);
         dc.Pop();
     }
 
@@ -205,22 +187,6 @@ public sealed class HostArtwork : FrameworkElement
         else SettingsIconSheet.Draw(dc, Symbol, new Rect(0, 0, 24, 24));
         dc.Pop();
         dc.Pop();
-    }
-
-    private static void DrawPairing(DrawingContext dc, double t, bool wide)
-    {
-        if (wide)
-        {
-            SettingsIconSheet.Draw(dc, HostSymbol.Device, new Rect(21 + 9*t, 9, 42, 46));
-            SettingsIconSheet.Draw(dc, HostSymbol.Displays, new Rect(99 - 9*t, 10, 48, 44));
-            dc.PushOpacity(t);
-            SettingsIconSheet.Draw(dc, HostSymbol.Invitation, new Rect(68, 20, 25, 24));
-            dc.Pop();
-        }
-        else
-        {
-            SettingsIconSheet.Draw(dc, HostSymbol.Invitation, new Rect(0, 2*(1-t), 24, 24));
-        }
     }
 
     private void DrawScene(DrawingContext dc, Ink ink, double t)

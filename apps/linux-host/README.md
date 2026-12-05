@@ -71,7 +71,7 @@ Headless 模式通过私有 X11 连接接收已配对串流的键盘和鼠标事
 
 ## 连接和管理
 
-- 在同一局域网等待发现，或手动添加 Host 的 LAN 或 Tailscale IPv4 地址。客户端显示配对码时，通过本机或已授权 SSH 运行 `~/.local/bin/piulink-host pin` 并输入该码。
+- 在同一局域网等待发现，或手动添加 Host 的 LAN 或 Tailscale IPv4 地址（已保存配对证书的设备可直接复用，新客户端接入设备授权需迁移至统一 Rust 引擎 `piulink-stream-host`）。
 - 普通客户端使用 Sunshine 的应用列表。默认发布 Desktop 和 Terminal。应用表存放在 `config/sunshine/apps.json`，可用 `piulink-host apps` 检查，修改后重启服务以加载变更。
 - `piulink-host peers` 列出已配对设备。每个设备的 `transferReady` 表示是否已建立文件授权和保存收件地址。运行 `piulink-host send "Xiaomi M367FC" photo.jpg clip.mp4`，可按设备名称或完整证书指纹发送一批文件。每个文件单独报告传输进度和收件确认。遇到同名设备须用完整指纹指定目标。首次显示等待授权时，在收件设备上打开 PiuLink 并点一下这台 Linux 主机。收到的文件保存在 `~/Downloads/PiuLink`。
 - Android 的 SSH 设备授权发出请求后，运行 `piulink-host ssh-pending` 查看设备、来源和公钥指纹。核对设备公钥后，使用 `piulink-host ssh-approve <request-id> <ssh-key-fingerprint>` 进行本机批准。持续终端会话要求 SSH 命令环境中的 `PATH` 能找到 `tmux`。

@@ -112,11 +112,6 @@ internal static class Program
                 current.InvokeMatteWorkspaceAction("routes");
                 await CaptureAsync(current, "mac-routes");
                 current.InvokeMatteWorkspaceAction("close");
-                current.InvokeMatteWorkspaceAction("menu");
-                await Task.Delay(140, token);
-                current.InvokeMatteWorkspaceAction("pair");
-                await CaptureAsync(current, "mac-pairing");
-                current.InvokeMatteWorkspaceAction("close");
                 current.InvokeMatteWorkspaceAction("connect");
                 await CaptureAsync(current, "mac-confirm");
                 current.InvokeMatteWorkspaceAction("answer-cancel");
@@ -414,8 +409,8 @@ internal static class Program
                     "Mac recent apps use the selected computer's saved app history");
                 Control<RadioButton>("全部").IsChecked = true;
                 Field<ComboBox>("hosts").SelectedIndex = 1;
-                Check(Control<Button>("配对或授权").Classes.Contains("client-primary") && !Field<Button>("connect").IsVisible,
-                    "Mac landing prioritizes pairing or authorization when no app is selected");
+                Check(Control<Button>("授权并连接").Classes.Contains("client-primary") && !Field<Button>("connect").IsVisible,
+                    "Mac landing prioritizes authorization when no app is selected");
                 Field<ComboBox>("hosts").SelectedIndex = 0;
                 Route("我的设备");
                 async Task ChangeRemarkAsync(string value)
@@ -501,8 +496,6 @@ internal static class Program
                 Check(Control<Button>("辅助功能设置").IsEnabled,
                     "Mac exposes system input authorization settings from Host preferences");
                 HostSection("设备");
-                Check(!Control<Button>("确认配对").IsEnabled,
-                    "opening the app leaves Mac pairing stopped");
                 Check(Control<CheckBox>("允许客户端回传麦克风").IsChecked == false &&
                       window.GetVisualDescendants().OfType<ComboBox>().Any(combo =>
                           combo.PlaceholderText == "选择虚拟音频设备" && combo.SelectedItem is null && !combo.IsEnabled),
@@ -512,9 +505,10 @@ internal static class Program
                     "Mac Host leaves input status unknown and disables its permission request when the helpers are missing");
                 Check(!window.GetVisualDescendants().OfType<StackPanel>().Single(panel => panel.Name == "HostStartupPermissions").IsVisible,
                     "Mac Host does not offer system permission actions when the helpers are missing");
-                var accessMode = Control<CheckBox>("启用设备授权");
-                Check(accessMode.IsChecked == false && !accessMode.IsEnabled && !Control<Button>("保存授权设置").IsEnabled,
-                    "Mac Host device access is opt-in and only editable for a verified running Host");
+                Check(!window.GetVisualDescendants().OfType<CheckBox>().Any(box => Equals(box.Content, "启用设备授权")) &&
+                      !Control<Button>("保存授权设置").IsEnabled && !Control<Button>("刷新授权状态").IsEnabled &&
+                      window.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "启动主机后可管理设备授权。"),
+                    "Mac Host device access is always enabled and only editable for a verified running Host");
                 Check(!Control<Button>("刷新发布列表").IsEnabled && !Control<Button>("发布应用").IsEnabled &&
                       !Control<Button>("取消发布").IsEnabled,
                     "Mac published-app management requires a running Host");

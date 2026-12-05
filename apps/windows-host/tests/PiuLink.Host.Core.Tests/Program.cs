@@ -27,9 +27,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Sunshine overview uses local basic authentication", TestSunshineOverview),
     ("Sunshine read retries are bounded and preserve HTTP errors", TestSunshineReadFailures),
     ("Sunshine closes a retained application through the local API", TestSunshineCloseCurrentApplication),
-    ("Sunshine pairing sends the Moonlight PIN", TestSunshinePairing),
     ("Revoking a pairing preserves the exact ID returned by the engine", TestPairingRemoval),
-    ("Sunshine pairing PIN validation is strict", TestSunshinePinValidation),
     ("Sunshine display inventory parses physical and virtual displays", TestSunshineDisplayParsing),
     ("Sunshine display inventory uses the newest topology", TestSunshineLatestDisplayParsing),
     ("Sunshine display inventory removes transient duplicates", TestSunshineDuplicateDisplayParsing),
@@ -304,54 +302,6 @@ static async Task TestPairingRemoval()
     using var client = new SunshineApiClient(http, new Uri("https://localhost:47990/"));
     var device = (await client.GetPairedDevicesAsync("admin", "secret")).Single();
     await client.RevokePairingAsync(device.Id, "admin", "secret");
-}
-
-static async Task TestSunshinePairing()
-{
-    string? requestBody = null;
-    var accepted = true;
-    using var httpClient = new HttpClient(new FakeHttpHandler(async (request, cancellationToken) =>
-    {
-        AssertEqual(HttpMethod.Post, request.Method);
-        AssertEqual("/api/pin", request.RequestUri?.AbsolutePath);
-        requestBody = request.Content is null
-            ? null
-            : await request.Content.ReadAsStringAsync(cancellationToken);
-        return new HttpResponseMessage(HttpStatusCode.OK)
-        {
-            Content = new StringContent(JsonSerializer.Serialize(new { status = accepted }))
-        };
-    }));
-    using var client = new SunshineApiClient(httpClient, new Uri("https://localhost:47990/"));
-
-    await client.SubmitPinAsync("1234", "PiuLink tablet", "admin", "secret");
-
-    if (requestBody is null ||
-        !requestBody.Contains("\"pin\":\"1234\"", StringComparison.Ordinal) ||
-        !requestBody.Contains("\"name\":\"PiuLink tablet\"", StringComparison.Ordinal))
-    {
-        throw new InvalidOperationException($"Unexpected pairing payload: {requestBody}");
-    }
-
-    accepted = false;
-    try
-    {
-        await client.SubmitPinAsync("1234", "PiuLink tablet", "admin", "secret");
-        throw new Exception("Expected the engine's HTTP 200 pairing refusal to fail the request.");
-    }
-    catch (InvalidOperationException exception)
-    {
-        AssertEqual("The engine did not accept the pairing PIN.", exception.Message);
-    }
-}
-
-static Task TestSunshinePinValidation()
-{
-    AssertEqual(true, SunshineApiClient.IsValidPairingPin("1234"));
-    AssertEqual(false, SunshineApiClient.IsValidPairingPin("123"));
-    AssertEqual(false, SunshineApiClient.IsValidPairingPin("12A4"));
-    AssertEqual(false, SunshineApiClient.IsValidPairingPin(null));
-    return Task.CompletedTask;
 }
 
 static Task TestSunshineDisplayParsing()

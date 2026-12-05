@@ -61,9 +61,6 @@ internal sealed record MacHostApp(int Id, string Name, string? Path, bool Deskto
 
 internal sealed class MacHostRuntime : IDisposable
 {
-    private const string PendingPrefix = "Pairing request ";
-    private const string SubmittedPrefix = "Pairing PIN submitted: ";
-    private const string RejectedPrefix = "Pairing PIN rejected: ";
     private const string PairedPrefix = "Client paired: ";
     private const string HostIdentityPrefix = "Host identity ";
     private const string DeviceReplyPrefix = "Device reply ";
@@ -112,13 +109,9 @@ internal sealed class MacHostRuntime : IDisposable
     private bool stopping;
     private bool disposed;
     private string? lastError;
-    private string? pendingNonce;
     private string? pairedAddress;
     private long pairingRevision;
     private long deviceAccessRevision;
-    private long pendingSince;
-    private string? submittedNonce;
-    private TaskCompletionSource<bool>? pinResult;
     private Guid? adminRequestId;
     private string? adminReplyPrefix;
     private TaskCompletionSource<string>? adminReply;
@@ -169,15 +162,6 @@ internal sealed class MacHostRuntime : IDisposable
             lock (state)
                 return accessApproval is not null && Stopwatch.GetElapsedTime(accessApprovalSince) < TimeSpan.FromSeconds(25)
                     ? accessApproval : null;
-        }
-    }
-    internal string? PendingPairing
-    {
-        get
-        {
-            lock (state)
-                return pendingNonce is not null && Stopwatch.GetElapsedTime(pendingSince) < TimeSpan.FromSeconds(120)
-                    ? pendingNonce : null;
         }
     }
     internal string LogPath => Path.Combine(DesktopPlatform.Logs, "Host", "host.log");
@@ -413,10 +397,8 @@ internal sealed class MacHostRuntime : IDisposable
                     if (engine != process || stopping) return;
                     ready = false;
                     hostIdentity = null;
-                    pendingNonce = null;
                     pairedAddress = null;
                     accessApproval = null;
-                    pinResult?.TrySetResult(false);
                     lastError = DescribeExit(process.ExitCode, port);
                     started.TrySetException(new InvalidOperationException(lastError));
                     adminReply?.TrySetException(new InvalidOperationException(lastError));
@@ -474,45 +456,6 @@ internal sealed class MacHostRuntime : IDisposable
         {
             await StopProcessAsync().ConfigureAwait(false);
             lock (state) lastError = null;
-        }
-        finally { lifecycle.Release(); }
-    }
-
-    internal async Task SubmitPinAsync(string request, string pin, CancellationToken cancellationToken)
-    {
-        if (pin.Length != 4 || !pin.All(char.IsAsciiDigit))
-            throw new ArgumentException("请输入四位数字配对码。", nameof(pin));
-        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            Process process;
-            var result = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            lock (state)
-            {
-                process = engine is not null && ready ? engine : throw new InvalidOperationException("主机未运行。");
-                if (PendingPairing != request) throw new InvalidOperationException("配对请求已过期。请在客户端重新发起配对。");
-                pendingNonce = null;
-                submittedNonce = request;
-                pinResult = result;
-            }
-            try
-            {
-                await process.StandardInput.WriteLineAsync($"{request} {pin}".AsMemory(), cancellationToken).ConfigureAwait(false);
-                if (!await result.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false))
-                    throw new InvalidOperationException("主机未接受此配对请求。请在客户端重新发起配对。");
-            }
-            catch (TimeoutException error)
-            {
-                throw new InvalidOperationException("主机未确认收到配对码。", error);
-            }
-            finally
-            {
-                lock (state)
-                {
-                    submittedNonce = null;
-                    pinResult = null;
-                }
-            }
         }
         finally { lifecycle.Release(); }
     }
@@ -1087,31 +1030,6 @@ internal sealed class MacHostRuntime : IDisposable
                 ready = true;
                 started.TrySetResult();
             }
-            else if (line.StartsWith(PendingPrefix, StringComparison.Ordinal))
-            {
-                int end = line.IndexOf('.', PendingPrefix.Length);
-                if (end > PendingPrefix.Length)
-                {
-                    string nonce = line[PendingPrefix.Length..end];
-                    if (Guid.TryParseExact(nonce, "D", out _))
-                    {
-                        pendingNonce = nonce;
-                        pairedAddress = null;
-                        pendingSince = Stopwatch.GetTimestamp();
-                    }
-                }
-                return;
-            }
-            else if (line.StartsWith(SubmittedPrefix, StringComparison.Ordinal))
-            {
-                if (line[SubmittedPrefix.Length..] == submittedNonce) pinResult?.TrySetResult(true);
-                return;
-            }
-            else if (line.StartsWith(RejectedPrefix, StringComparison.Ordinal))
-            {
-                if (line[RejectedPrefix.Length..] == submittedNonce) pinResult?.TrySetResult(false);
-                return;
-            }
             else if (line.StartsWith(PairedPrefix, StringComparison.Ordinal))
             {
                 if (IPAddress.TryParse(line[PairedPrefix.Length..], out var address))
@@ -1229,7 +1147,6 @@ internal sealed class MacHostRuntime : IDisposable
             stopping = true;
             ready = false;
             hostIdentity = null;
-            pendingNonce = null;
             pairedAddress = null;
             accessApproval = null;
             fileSend?.Completion.TrySetException(new IOException("主机已停止。"));

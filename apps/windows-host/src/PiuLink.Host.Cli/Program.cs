@@ -23,7 +23,6 @@ const string help = """
     piulink-host port                          Show active PiuLink base port and derived streaming ports
     piulink-host set-port <1024-65514|default> Configure a custom base port in sunshine.conf
     piulink-host status [--json]               Show pairing and streaming status
-    piulink-host pair <name>                   Approve the client's four-digit PIN on this PC
     piulink-host end-stream                    Close the current Host application
     piulink-host repair-desktop                Run the Host's display recovery
 
@@ -33,11 +32,8 @@ const string help = """
 Console.OutputEncoding = new UTF8Encoding(false);
 using var cancellation = new CancellationTokenSource();
 var token = cancellation.Token;
-var readingPin = false;
 Console.CancelKeyPress += (_, e) =>
 {
-    // An interrupted PIN prompt has no resources or pending operations to clean up.
-    if (Volatile.Read(ref readingPin)) return;
     e.Cancel = true;
     cancellation.Cancel();
 };
@@ -95,24 +91,6 @@ try
             }
             return 0;
         }
-        case ["pair", var name] when !string.IsNullOrWhiteSpace(name) && !name.StartsWith('-'):
-        {
-            var credential = ReadCredential();
-            if (!Console.IsInputRedirected) Console.Error.Write("Enter the four-digit PIN shown by the client: ");
-            Volatile.Write(ref readingPin, true);
-            var pin = Console.ReadLine()?.Trim();
-            Volatile.Write(ref readingPin, false);
-            if (!SunshineApiClient.IsValidPairingPin(pin))
-            {
-                Console.Error.WriteLine("The pairing PIN must contain exactly four digits.");
-                return 64;
-            }
-
-            using var api = SunshineApiClient.CreateForLoopback();
-            await api.SubmitPinAsync(pin!, name, credential.Username, credential.Secret, token);
-            Console.WriteLine("PIN submitted. Check the client for the pairing result.");
-            return 0;
-        }
         case ["end-stream"] or ["--end-stream"]:
         {
             var credential = ReadCredential();
@@ -123,22 +101,8 @@ try
         }
         case ["repair-desktop"] or ["--restore-physical-desktop"]:
             return await RepairDesktopAsync();
-        case ["--require-pairing-pin"]:
-        {
-            var credential = ReadCredential();
-            using var api = SunshineApiClient.CreateForLoopback();
-            var state = await api.GetOverviewAsync(credential.Username, credential.Secret, token);
-            if (state.HasActiveStreams || state.HasCurrentApplication)
-                throw new InvalidOperationException("End the current stream or retained application before applying engine settings.");
-
-            await api.ApplyTrustedPairingSettingsAsync(false, false, credential.Username, credential.Secret, token);
-            HostPreferences.AutoPairLan = false;
-            HostPreferences.AutoPairTailnet = false;
-            Console.WriteLine("First-time pairing requires a local PIN on LAN and Tailnet.");
-            return 0;
-        }
         case ["--enable-auto-pair"]:
-            Console.Error.WriteLine("To pair a client, enter its PIN in PiuLink Host or run piulink-host pair <name>.");
+            Console.Error.WriteLine("To pair a client, share an invitation link or QR code from PiuLink Host and approve the connection on this PC.");
             return 2;
         default:
             Console.Error.WriteLine("Invalid command or arguments. Run piulink-host --help.");

@@ -24,8 +24,6 @@ public sealed partial class MainWindow
     private object? webPrompt;
     private TaskCompletionSource<(string? Password, bool Once)?>? webPromptResult;
     private bool webPromptOwnerAllowed;
-    private string webPairPin = "";
-    private CancellationTokenSource? macPairing;
     private Guid? webVerifiedAppHostId;
     private string? webAppsError;
     private bool CanShowWebMattePrompt => webMatte is { IsVisible: true, IsOperational: true };
@@ -96,7 +94,6 @@ public sealed partial class MainWindow
                          (row.Host.ConnectionRoutes?.FirstOrDefault(route => route.Id == row.Entry.RouteId)?.Label ?? row.Entry.Address)
             }).ToArray(),
             Prompt = webPrompt,
-            Pin = webPairPin,
             Routes = (host?.ConnectionRoutes ?? []).Select(route => new
             {
                 route.Id, route.Label, Detail = DescribeRoute(route.Address),
@@ -177,8 +174,7 @@ public sealed partial class MainWindow
 
         if (action == "close")
         {
-            if (webModal == "pair-progress") macPairing?.Cancel();
-            else if (webMenu != null) { webMenu = null; RefreshWebMatte(); }
+            if (webMenu != null) { webMenu = null; RefreshWebMatte(); }
             else OpenWebModal("");
             return;
         }
@@ -412,19 +408,6 @@ public sealed partial class MainWindow
                     if (CanUseWebApps(SelectedHost()) && Text("app") is { } favorite && apps.Items.Contains(favorite))
                         await Run(() => ToggleMacAppFavoriteAsync(SelectedHost().Id, favorite));
                     break;
-                case "pair":
-                    webPairPin = System.Security.Cryptography.RandomNumberGenerator.GetInt32(10000).ToString("D4");
-                    OpenWebModal("pairing");
-                    break;
-                case "pair-submit":
-                    if (Text("pin") is not { Length: 4 } pin || !pin.All(char.IsAsciiDigit))
-                    {
-                        webFormError = "请输入 4 位数字 PIN 码。";
-                        break;
-                    }
-                    OpenWebModal("");
-                    await Run(() => RunWebPairingAsync(pin), "pair");
-                    break;
                 case "remark": OpenWebModal("remark"); break;
                 case "save-remark":
                     await RunWebFormAsync(async () =>
@@ -547,7 +530,7 @@ public sealed partial class MainWindow
         var result = new TaskCompletionSource<(string? Password, bool Once)?>(TaskCreationOptions.RunContinuationsAsynchronously);
         webPromptResult = result;
         OpenWebModal(modal);
-        try { return await result.Task.WaitAsync(macStartup?.Token ?? macPairing?.Token ?? lifetime.Token); }
+        try { return await result.Task.WaitAsync(macStartup?.Token ?? lifetime.Token); }
         finally
         {
             webPromptResult = null;
@@ -573,29 +556,6 @@ public sealed partial class MainWindow
         {
             busy = false;
             if (!closed) UpdateControls();
-        }
-    }
-
-    private async Task RunWebPairingAsync(string pin)
-    {
-        using var pairing = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-        macPairing = pairing;
-        webPairPin = pin;
-        Func<Task>? releaseTunnel = null;
-        try
-        {
-            await PairWithPinAsync(pin, pairing.Token, () =>
-            {
-                status.Text = "正在核对主机并准备配对…";
-                OpenWebModal("pair-progress");
-            }, release => releaseTunnel = release);
-            releaseTunnel = null;
-        }
-        finally
-        {
-            macPairing = null;
-            await ReleaseUnclaimedTunnelAsync(releaseTunnel);
-            if (webModal == "pair-progress") OpenWebModal("");
         }
     }
 

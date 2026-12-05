@@ -451,25 +451,6 @@ pub(crate) fn set_local_host_language(
     Ok(state.languages.map(HostLanguagesState::from).unwrap_or_default())
 }
 
-pub(crate) fn pair_local_device(
-    executable: &Path,
-    pin: &str,
-    name: &str,
-    stop: &AtomicBool,
-) -> Result<LocalHostSummary, String> {
-    let target = access::Target::beside(executable)
-        .filter(|t| t.is_installed())
-        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
-    let state = target.request(
-        access::Command::Pair {
-            pin: zeroize::Zeroizing::new(pin.to_owned()),
-            name: name.to_owned(),
-        },
-        stop,
-    )?;
-    Ok(LocalHostSummary::from_state(state))
-}
-
 pub(crate) fn load_logs() -> Result<String, String> {
     logs::recent()
 }
@@ -589,16 +570,12 @@ const SET_HOST_LANGUAGE: u16 = 532;
 const ACCESS_REFRESH: u16 = 540;
 const ACCESS_INVITE: u16 = 541;
 const ACCESS_STOP: u16 = 542;
-const ACCESS_ALLOW: u16 = 543;
 const ACCESS_APPROVE: u16 = 544;
-const ACCESS_NAME: u16 = 545;
-const ACCESS_PIN: u16 = 546;
 const ACCESS_INFO: u16 = 547;
 const ACCESS_QR: u16 = 548;
 const ACCESS_BACK: u16 = 549;
 const ACCESS_QR_COPY: u16 = 550;
 const STATUS: u16 = 552;
-const ACCESS_PIN_TOGGLE: u16 = 553;
 const ACCESS_TIMER: usize = 1;
 const RAIL_ANIM_TIMER: usize = 3;
 
@@ -852,7 +829,6 @@ struct Control {
     id: u16,
     bounds: Bounds,
     capsule: Option<(Bounds, bool)>,
-    manual_pin: bool,
     font: Typography,
     page: Option<Page>,
 }
@@ -928,7 +904,6 @@ enum AccessReply {
     Refreshed,
     Enabled,
     Disabled,
-    Paired,
     Approved,
 }
 
@@ -962,7 +937,6 @@ pub(super) struct Dialog {
     page: Page,
     rail_pill_y: Spring,
     anim_clock: FrameClock,
-    manual_pin_expanded: bool,
     pending_copy_invite: bool,
     pending_show_qr: bool,
     heading: HWND,
@@ -1022,7 +996,6 @@ impl Dialog {
             page,
             rail_pill_y: Spring::new(tab_target_y(page)),
             anim_clock: FrameClock::new(),
-            manual_pin_expanded: false,
             pending_copy_invite: false,
             pending_show_qr: false,
             heading: null_mut(),
@@ -1406,32 +1379,6 @@ impl Dialog {
             page,
         );
 
-        // Collapsible legacy manual PIN pairing toggle
-        self.button(
-            "使用四位 PIN 码手动配对…",
-            ACCESS_PIN_TOGGLE,
-            frame(220, 282, 248, 32),
-            page,
-        );
-
-        let pin_start = self.controls.len();
-        self.section("局域网四位 PIN 手动配对", frame(240, 332, 260, 20), page);
-        self.muted(
-            "输入控制端屏幕上显示的四位数字 PIN，允许同一局域网设备配对",
-            frame(240, 356, 464, 20),
-            page,
-        );
-        self.text("设备名称", frame(240, 386, 210, 20), page);
-        self.text("四位连接码", frame(468, 386, 100, 20), page);
-        let name = self.edit_capsule(ACCESS_NAME, frame(240, 410, 216, 34), 0, page);
-        let pin = self.edit_capsule(ACCESS_PIN, frame(468, 410, 96, 34), ES_NUMBER as u32, page);
-        SendMessageW(name, EM_SETLIMITTEXT, 80, 0);
-        SendMessageW(pin, EM_SETLIMITTEXT, 4, 0);
-        self.button("允许这台设备", ACCESS_ALLOW, frame(576, 410, 128, 34), page);
-        for ctrl in &mut self.controls[pin_start..] {
-            ctrl.manual_pin = true;
-        }
-
         let qr = Some(Page::InviteCode);
         self.button("返回准入", ACCESS_BACK, frame(28, 22, 106, 34), qr);
         self.button("复制邀请链接", ACCESS_QR_COPY, frame(286, 462, 180, 36), qr);
@@ -1471,7 +1418,6 @@ impl Dialog {
             i32::from(idle && (state.link.is_some() || (!state.enabled && state.ready))),
         );
         EnableWindow(button(ACCESS_QR_COPY), i32::from(state.link.is_some()));
-        EnableWindow(button(ACCESS_ALLOW), i32::from(idle && state.ready));
         EnableWindow(
             button(ACCESS_APPROVE),
             i32::from(idle && state.approval.is_some()),
@@ -1665,7 +1611,6 @@ impl Dialog {
             id,
             bounds,
             capsule: None,
-            manual_pin: false,
             font,
             page,
         });
@@ -1772,8 +1717,6 @@ impl Dialog {
                 sidebar
             } else if control.id == CLOSE && qr_page {
                 false
-            } else if control.manual_pin {
-                self.page == Page::Access && self.manual_pin_expanded
             } else {
                 control.page.is_none() || control.page == Some(self.page)
             };
@@ -1983,7 +1926,6 @@ impl Dialog {
                     AccessReply::Refreshed => self.status("已刷新本机接收状态。"),
                     AccessReply::Enabled => self.status("邀请准备好后，可以复制链接或显示二维码。"),
                     AccessReply::Disabled => self.status("已关闭邀请。"),
-                    AccessReply::Paired => self.status("已允许这台设备连接。"),
                     AccessReply::Approved => self.status("已允许此次网络请求。"),
                 }
             }
@@ -2051,21 +1993,6 @@ impl Dialog {
             GUIDE_TAB => self.show(Page::Guide),
             ACCESS_REFRESH => self.refresh_access(false),
             authorized_devices::OPEN => self.open_authorized_devices(),
-            ACCESS_PIN_TOGGLE => {
-                self.manual_pin_expanded = !self.manual_pin_expanded;
-                set_text(
-                    GetDlgItem(self.hwnd, ACCESS_PIN_TOGGLE as i32),
-                    if self.manual_pin_expanded {
-                        "收起四位 PIN 码手动配对"
-                    } else {
-                        "使用四位 PIN 码手动配对…"
-                    },
-                );
-                self.layout();
-                if self.manual_pin_expanded {
-                    SetFocus(GetDlgItem(self.hwnd, ACCESS_NAME as i32));
-                }
-            }
             ACCESS_INVITE | ACCESS_QR_COPY => self.access_invite(),
             ACCESS_QR => self.show_invite_code(),
             ACCESS_BACK => self.close_invite_code(),
@@ -2076,7 +2003,6 @@ impl Dialog {
                     "正在关闭邀请…",
                 )
             }
-            ACCESS_ALLOW => self.access_pair(),
             ACCESS_APPROVE => self.access_approve(),
             SET_HOST_LANGUAGE => self.set_host_language(),
             CLOSE => self.close(),
@@ -2264,27 +2190,6 @@ impl Dialog {
         self.show(Page::Access);
     }
 
-    unsafe fn access_pair(&mut self) {
-        let field = GetDlgItem(self.hwnd, ACCESS_PIN as i32);
-        let pin = zeroize::Zeroizing::new(get_text(field));
-        let name = get_text(GetDlgItem(self.hwnd, ACCESS_NAME as i32));
-        if pin.len() != 4
-            || !pin.bytes().all(|byte| byte.is_ascii_digit())
-            || name.trim().is_empty()
-        {
-            self.status("请填写设备名称和四位连接码。");
-            return;
-        }
-        if self.cancellation.is_none() {
-            set_text(field, "");
-            self.start_access(
-                access::Command::Pair { pin, name },
-                AccessReply::Paired,
-                "正在确认配对…",
-            );
-        }
-    }
-
     unsafe fn access_approve(&mut self) {
         let Some(request) = &self.access_state.approval else {
             return;
@@ -2421,9 +2326,6 @@ impl Dialog {
                             }),
                         );
                         style::dot(context, px(258), px(110), px(5).max(3), badge_ink);
-                        if self.manual_pin_expanded {
-                            card(220, 320, 504, 146, 16);
-                        }
                     }
                     Page::AuthorizedDevices => {
                         card(220, 74, 504, 420, 16);
@@ -2463,9 +2365,6 @@ impl Dialog {
                 let Some((cap, is_edit)) = ctrl.capsule else {
                     continue;
                 };
-                if ctrl.manual_pin && !(self.page == Page::Access && self.manual_pin_expanded) {
-                    continue;
-                }
                 if ctrl.page.is_some() && ctrl.page != Some(self.page) {
                     continue;
                 }
@@ -2506,7 +2405,6 @@ impl Dialog {
                 id,
                 CLOSE
                     | ACCESS_REFRESH
-                    | ACCESS_PIN_TOGGLE
                     | authorized_devices::OPEN
                     | authorized_devices::BACK
                     | authorized_devices::REFRESH
@@ -2525,7 +2423,6 @@ impl Dialog {
                 | UPLOAD
                 | ACCESS_INVITE
                 | ACCESS_QR_COPY
-                | ACCESS_ALLOW
                 | ACCESS_APPROVE
                 | authorized_devices::TRUST
                 | routes::ADD
@@ -2612,8 +2509,6 @@ impl Dialog {
             (colors.accent, colors.on_accent, None)
         } else if destructive {
             (colors.danger_pill, colors.danger, Some(colors.border))
-        } else if id == ACCESS_PIN_TOGGLE {
-            (colors.card, colors.muted, Some(colors.border))
         } else if on_canvas {
             (colors.card, colors.ink, Some(colors.border))
         } else {
@@ -2949,14 +2844,6 @@ mod tests {
             );
             assert_eq!(lb.lbColor, style::Colors::palette(true).card);
             assert_ne!(lb.lbColor, 0x00ff_ffff);
-
-            // Manual PIN fields remain queryable via GetDlgItem while collapsed by default
-            assert!(!GetDlgItem(hwnd, ACCESS_NAME as i32).is_null());
-            assert_eq!(
-                GetWindowLongW(GetDlgItem(hwnd, ACCESS_NAME as i32), GWL_STYLE) as u32
-                    & WS_VISIBLE,
-                0
-            );
 
             drop(_active_borrow);
             DeleteDC(dc);

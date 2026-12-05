@@ -37,6 +37,7 @@
     <string name="display_theme">外觀主題</string>
     <string-array name="display_theme_names"><item>淺色</item><item>深色</item></string-array>
     <string name="device_access_unavailable">電腦暫時無法授權此次連線。請確認電腦上的 PiuLink 已開啟，稍後重試。</string>
+    <string name="device_access_required_upgrade">目標主機未啟用裝置授權，請升級對方 PiuLink 後重試。</string>
     <string name="scan_invite_hint">將電腦上的邀請 QR 碼置於取景框，辨識後會自動連線。</string>
     <string name="two_shortcut_rows">快速鍵雙排顯示</string>
     <string name="use_pc_keyboard">使用內建電腦鍵盤</string>

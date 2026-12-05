@@ -190,7 +190,7 @@ mod registry {
 
     const MAX_VALUE_BYTES: u32 = 128 * 1024;
     const UNPAIRED: RegistryError =
-        RegistryError::Data("该地址未绑定到唯一的已配对 Host，请刷新并重新配对。");
+        RegistryError::Data("该主机尚未完成设备授权，请确认对方已开启 PiuLink 设备授权后重新连接。");
 
     pub(super) fn remembered_paired_host(
         address: &crate::devices::Endpoint,

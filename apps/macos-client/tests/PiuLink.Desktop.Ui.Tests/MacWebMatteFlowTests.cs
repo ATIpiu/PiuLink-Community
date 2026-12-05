@@ -44,7 +44,6 @@ internal sealed class MacWebMatteFlowTests(MacMatteWebHost web, CancellationToke
             var protectedHost = (await repository.LoadAsync(token)).Single();
             Assert(protectedHost.AppAuthorizationRequired && protectedHost.RecentApplications?.SequenceEqual([StaleApp]) == true &&
                    !server.Pending(), "declining authorization retains app history privately and makes no additional host request");
-            await page.CheckPairProgressAsync(server);
 
             var added = await page.CheckDeviceAsync(repository);
             await page.CheckSettingsAsync(repository, added.Id);
@@ -129,22 +128,6 @@ internal sealed class MacWebMatteFlowTests(MacMatteWebHost web, CancellationToke
         Assert(!nativeViewport.IsEffectivelyVisible, "manual retry replenishes automatic recovery for the new document");
     }
 
-    private async Task CheckPairProgressAsync(TcpListener server)
-    {
-        var pairingRequest = ReplyToAdvertisementAsync(server, Task.CompletedTask, token, deviceAccess: false);
-        await Action("menu");
-        await Action("pair", ActiveMenu);
-        await Fill("#p-pair-pin", "4321");
-        await Action("pair-submit", ActiveSheet);
-        await Action("answer-confirm", ActiveSheet);
-        await WaitFor("state.modal === 'pair-progress'", "enter PIN pairing progress");
-        await WaitFor("document.querySelector('#p-modal [role=status]')?.textContent.includes('4321')", "show the actual entered PIN while waiting");
-        await pairingRequest;
-        Key("Escape");
-        await WaitFor("document.querySelector('#p-overlay').hidden && !state.busy", "cancel pending pairing probe");
-        Assert(true, "WebKit shows the entered PIN and Escape cancels an in-flight pairing process");
-    }
-
     private async Task CheckAppAccessAsync(TaskCompletionSource advertise)
     {
         await Action("menu");
@@ -155,20 +138,15 @@ internal sealed class MacWebMatteFlowTests(MacMatteWebHost web, CancellationToke
         advertise.TrySetResult();
         await WaitFor("state.modal === 'confirm' && state.prompt.title === '需要主机授权'", "prompt for protected host authorization");
         await Action("answer-cancel", ActiveSheet);
-        await WaitFor($"state.modal === 'apps' && state.selected.authorizationRequired && !state.busy && !!document.querySelector({Js(ActiveSheet + "[data-action=pair]")})",
+        await WaitFor($"state.modal === 'apps' && state.selected.authorizationRequired && !state.busy && !!document.querySelector({Js(ActiveSheet + "[data-action=connect]")})",
             "declining authorization returns to a recoverable app list");
         Assert(await Holds($"state.apps.length === 0 && !document.body.innerText.includes({Js(StaleApp)}) && !document.querySelector({Js(ActiveSheet + "[data-action=open-app]")})"),
-            "WebKit shows re-pair and refresh without exposing stale apps");
-        await Action("pair", ActiveSheet);
-        await WaitFor("state.modal === 'pairing'", "recovery opens PIN pairing");
-        await Fill("#p-pair-pin", "bad");
-        await Action("pair-submit", ActiveSheet);
-        await WaitFor("document.querySelector('#p-modal [role=alert]')?.textContent.includes('4 位数字')", "invalid PIN validation");
-        await Fill("#p-pair-pin", "1234");
-        await Action("pair-submit", ActiveSheet);
+            "WebKit shows re-authorize and refresh without exposing stale apps");
+        await Action("connect", ActiveSheet);
+        await WaitFor("state.modal === 'confirm'", "recovery connect opens connection confirmation");
         await Action("answer-cancel", ActiveSheet);
-        await WaitFor("document.querySelector('#p-overlay').hidden && !state.busy", "cancel pairing before host contact");
-        Assert(true, "WebKit supports PIN validation and cancellation from app-list recovery");
+        await WaitFor("document.querySelector('#p-overlay').hidden && !state.busy", "cancel recovery connection before host contact");
+        Assert(true, "WebKit supports re-authorization recovery and cancellation from app-list recovery");
     }
 
     private async Task<HostProfile> CheckDeviceAsync(JsonHostRepository repository)

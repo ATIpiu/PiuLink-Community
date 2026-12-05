@@ -1,7 +1,6 @@
 using System.Windows;
 using System.Windows.Threading;
 using PiuLink.Desktop;
-using PiuLink.Host.Core.Sunshine;
 using PiuLink.Host.Services;
 using PiuLink.Rendezvous;
 
@@ -18,7 +17,6 @@ public partial class AccessWindow : Window
         _local = local;
         InitializeComponent();
         FluidWindowMotion.Attach(this, RootCard);
-        LegacyPinSection.Visibility = PairedDisplaySecurity.IsRustHost ? Visibility.Collapsed : Visibility.Visible;
         Refresh();
         _timer.Tick += (_, _) => Refresh();
         _timer.Start();
@@ -61,17 +59,6 @@ public partial class AccessWindow : Window
         try { _local.DisableInvitation(); InviteFeedback.Text = "已关闭邀请，旧链接将在约 90 秒内失效。已确认的设备仍可连接。"; }
         catch (Exception) { InviteFeedback.Text = "没有成功关闭邀请，请重试。"; }
         Refresh();
-    }
-
-    private async void Allow_Click(object sender, RoutedEventArgs e)
-    {
-        if (!SunshineApiClient.IsValidPairingPin(Digits.Text.Trim()) || string.IsNullOrWhiteSpace(DeviceName.Text)) {
-            PairFeedback.Text = "请填写设备名称和四位数字。"; return;
-        }
-        Allow.IsEnabled = false;
-        try { await _local.AllowNewDeviceAsync(Digits.Text.Trim(), DeviceName.Text.Trim()); Digits.Clear(); PairFeedback.Text = "已允许这台设备连接。"; }
-        catch (Exception) { PairFeedback.Text = "确认失败。请让对方重新发起连接，并输入新显示的数字。"; }
-        finally { Allow.IsEnabled = true; }
     }
 
     private void NetworkRequest_Click(object sender, RoutedEventArgs e)
@@ -155,10 +142,5 @@ public partial class MainWindow
     {
         StopInvite_Click(this, new RoutedEventArgs());
         if (_inviteSession != null) throw new InvalidOperationException();
-    }
-    internal Task AllowNewDeviceAsync(string pin, string name, CancellationToken cancellationToken = default)
-    {
-        var credential = ReadSunshineCredential() ?? throw new InvalidOperationException("串流服务尚未就绪。");
-        return _sunshineApi.SubmitPinAsync(pin, name, credential.Username, credential.Secret, cancellationToken);
     }
 }

@@ -128,7 +128,7 @@ public sealed partial class MainWindow : Window
 
         connect = Action("开始串流", () => mac ? StartMacConnectionAsync(null) : Stream(), "stream", primary: true);
         refreshApps = Action("刷新应用", RefreshApps, "host");
-        pair = Action("首次配对", Pair, "pair");
+        pair = Action("授权并连接", AuthorizeHostAsync, "pair");
         if (mac)
         {
             sendToHost = Action("发送文件到所选电脑", () => OpenClientFileSender());
@@ -307,14 +307,14 @@ public sealed partial class MainWindow : Window
             saved = (await repository.LoadAsync(lifetime.Token)).ToList();
             loaded = true; RenderHosts(saved.MaxBy(h => h.LastConnectedAt)?.Id);
             if (saved.Count == 0) status.Text = mac ? MacClientIdleStatus()
-                : "添加主机后点击“首次配对”。已配对的主机可直接刷新应用。";
+                : "添加主机后点击“授权并连接”。已授权的主机可直接刷新应用。";
             if (!mac) _ = RefreshLinuxHostStatusAsync(quiet: true);
             if (StartupHostProbe is { } requestedHost)
             {
                 var endpoint = HostEndpoint.Parse(requestedHost, EffectiveDefaultPort);
                 var probe = await GameStreamHostProbe.ReadAsync(endpoint, lifetime.Token);
                 status.Text = probe.Ok ? $"已验证 {probe.Host} 的配对和应用列表。"
-                    : probe.Error is "not_paired" or "authentication_failed" ? "主机可达，请重新完成「配对或授权」。"
+                    : probe.Error is "not_paired" or "authentication_failed" ? "主机可达，请重新完成「授权并连接」。"
                     : $"暂未验证 {endpoint.MoonlightTarget} 的连接。";
                 await LocalLog.WriteAsync($"Host probe {endpoint.MoonlightTarget}: {probe.Error ?? "paired"}");
             }
@@ -419,10 +419,10 @@ public sealed partial class MainWindow : Window
             peerAddress = $"{preferred.Label} · {DescribeRoute(preferred.Address)}";
         var address = compare == null ? peerAddress : $"请与主机首页核对设备标识 {compare}，一致后再继续。";
         var warning = pairing
-            ? "反诈骗提醒：配对会保存设备关系。请通过熟悉的联系方式核对电脑主人，只与自己或认识的人配对。"
+            ? "反诈骗提醒：授权连接会保存设备关系。请通过熟悉的联系方式核对电脑主人，只授权自己或认识的人的电脑。"
             : "反诈骗提醒：请核对目标电脑。有人以退款、贷款或办案为由要求远程操作时，请取消连接。";
-        return ConfirmAsync(this, pairing ? "核对配对设备" : "核对本次连接",
-            $"{host.Name}\n{address}\n\n{warning}", pairing ? "确认配对" : "连接此电脑");
+        return ConfirmAsync(this, pairing ? "核对授权设备" : "核对本次连接",
+            $"{host.Name}\n{address}\n\n{warning}", pairing ? "确认授权" : "连接此电脑");
     }
 
     private static StackPanel Label(string text, Control control)
@@ -790,37 +790,18 @@ public sealed partial class MainWindow : Window
         return result.LaunchPermit;
     }
 
-    private Task Pair() => PairWithPinAsync(null);
-
-    private async Task PairWithPinAsync(string? enteredPin, CancellationToken? operationToken = null, Action? confirmed = null,
-        Action<Func<Task>>? tunnelCreated = null)
+    private async Task AuthorizeHostAsync()
     {
         var host = SelectedHost();
-        var token = operationToken ?? lifetime.Token;
+        var token = lifetime.Token;
         if (!await ConfirmPeer(true, connectionHost: host)) return;
         token.ThrowIfCancellationRequested();
-        confirmed?.Invoke();
-        var endpoint = await ResolveHostAsync(host, token, tunnelCreated: tunnelCreated, allowBonjourRecovery: false);
-        var permit = await RequestPermit(endpoint, token, host);
-        if (permit != null)
-        {
-            pendingPermit = (host.Id, endpoint, ActiveInviteLink(host), permit, Environment.TickCount64);
-            if (OperatingSystem.IsMacOS()) await RefreshApps(endpoint, justAuthorized: true, operationToken: token);
-            else await RefreshApps();
-            return;
-        }
-        var service = Engine();
-        var pin = enteredPin ?? RandomNumberGenerator.GetInt32(10000).ToString("D4");
-        bool localHost = OperatingSystem.IsMacOS() &&
-            (endpoint.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-             System.Net.IPAddress.TryParse(endpoint.Host, out var ip) && System.Net.IPAddress.IsLoopback(ip));
-        string instruction = localHost ? "切换到「本机被控」并输入配对码。"
-            : "在主机的配对页面输入，或在 Linux Host 执行 piulink-host pin。";
-        string confirmation = OperatingSystem.IsMacOS() ? "配对成功后，请关闭串流客户端的确认窗口。" : "";
-        status.Text = $"配对码 {pin}。{instruction}{confirmation}等待最多 120 秒…";
-        var result = await service.PairAsync(endpoint, pin, TimeSpan.FromSeconds(120), token);
-        if (!result.IsSuccess) throw new InvalidOperationException("配对失败，请确认主机地址和 PIN。" + result.StandardError);
-        await RefreshApps(endpoint, operationToken: token);
+        var endpoint = await ResolveHostAsync(host, token, allowBonjourRecovery: false);
+        var permit = await RequestPermit(endpoint, token, host)
+            ?? throw new InvalidOperationException("目标主机未启用设备授权（TCP 48011），请升级对方 PiuLink 后重试。");
+        pendingPermit = (host.Id, endpoint, ActiveInviteLink(host), permit, Environment.TickCount64);
+        if (OperatingSystem.IsMacOS()) await RefreshApps(endpoint, justAuthorized: true, operationToken: token);
+        else await RefreshApps();
     }
     private async Task RefreshApps() => await RefreshApps(await ResolveSelectedAsync());
 
@@ -867,12 +848,12 @@ public sealed partial class MainWindow : Window
             string message = existingPairRejected
                 ? $"「{host.Name}」未接受这台 Mac 的现有配对。重新授权后可读取应用列表。"
                 : $"请先获得「{host.Name}」的授权，再读取它的应用列表。";
-            if (!await ConfirmAsync(this, "需要主机授权", message, "配对或授权"))
+            if (!await ConfirmAsync(this, "需要主机授权", message, "授权并连接"))
             {
-                status.Text = "可点击「配对或授权」后重试。";
+                status.Text = "可点击「授权并连接」后重试。";
                 return;
             }
-            var permit = await RequestPermit(endpoint, token, host) ?? throw new IOException("主机未返回设备授权。");
+            var permit = await RequestPermit(endpoint, token, host) ?? throw new IOException("目标主机未启用设备授权（TCP 48011），请升级对方 PiuLink 后重试。");
             pendingPermit = (host.Id, endpoint, ActiveInviteLink(host), permit, Environment.TickCount64);
             status.Text = "已获得主机授权，正在读取应用…";
             names = await ReadPairedApps();

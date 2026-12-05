@@ -260,7 +260,7 @@
 +    NSArray<NSString *> *steps = @[
 +        PLClientText(@"1. Open PiuLink Host on the computer and enable connections.", @"1. 在电脑端打开 PiuLink Host 并允许连接。"),
 +        PLClientText(@"2. Scan its invitation or enter its LAN address.", @"2. 扫描主机邀请二维码或输入局域网地址。"),
-+        PLClientText(@"3. Confirm the pairing code or access request on the host.", @"3. 在电脑端确认配对码或访问授权。")
++        PLClientText(@"3. Complete the connection password or access approval on the host.", @"3. 在电脑端完成连接密码或访问授权。")
 +    ];
 +    NSMutableArray<UIView *> *rows = [NSMutableArray array];
 +    for (NSString *step in steps) {
@@ -509,8 +509,8 @@
 +            meta.spacing = 8;
 +            [identityContent addObjectsFromArray:@[meta, title]];
 +            if (!available && online) {
-+                UILabel *hint = PLHomeLabel(PLClientText(@"Confirm the PIN or access request on the host.",
-+                    @"首次连接需在电脑端确认配对码或访问授权。"), 13, UIFontWeightRegular, UIFontTextStyleFootnote);
++                UILabel *hint = PLHomeLabel(PLClientText(@"Complete the connection password or access approval on the host.",
++                    @"首次连接需在电脑端完成连接密码或访问授权。"), 13, UIFontWeightRegular, UIFontTextStyleFootnote);
 +                hint.textColor = PLClientMuted();
 +                hint.numberOfLines = 0;
 +                [identityContent addObject:hint];

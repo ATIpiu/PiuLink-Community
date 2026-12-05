@@ -335,10 +335,10 @@ public sealed partial class MainWindow
         };
         var pairingText = new TextBlock
         {
-            Text = "收到远程配对请求", FontSize = 12.5, FontWeight = FontWeight.SemiBold,
+            Text = "收到远程访问请求", FontSize = 12.5, FontWeight = FontWeight.SemiBold,
             Foreground = HostBrush("#A86820"), VerticalAlignment = VerticalAlignment.Center,
         };
-        var pairing = HostMatteButton("处理配对请求", primary: true);
+        var pairing = HostMatteButton("处理授权请求", primary: true);
         DockPanel.SetDock(pairing, Dock.Right);
         var pairingPill = new Border
         {

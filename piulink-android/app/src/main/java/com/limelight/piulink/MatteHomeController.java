@@ -202,19 +202,6 @@ public final class MatteHomeController {
         pushConnectingState(connectingActive, connectingText, connectingUuid);
     }
 
-    public void showPinPairing(String pin, String title, String message) {
-        try {
-            JSONObject obj = new JSONObject();
-            obj.put("mode", "pin");
-            obj.put("pin", pin != null ? pin : "");
-            obj.put("title", title != null ? title : "");
-            obj.put("message", message != null ? message : "");
-            activePairingJson = obj.toString();
-            pushPairingEvent(activePairingJson);
-        } catch (JSONException ignored) {
-        }
-    }
-
     public void showAccessPrompt(String title, String message, String error, String expectedUuid, boolean busy) {
         try {
             JSONObject obj = new JSONObject();

@@ -57,6 +57,10 @@ pub(super) fn authorize(
             Ok(pin) => pin,
             Err(_) if !host.device_access => {
                 cancelled(cancel)?;
+                if crate::native_session::identity::paired_host_fingerprint(&host.host_id).is_err()
+                {
+                    return Err("对方主机未启用 PiuLink 设备授权（TCP 48011），请升级对方 PiuLink 或开启设备授权后再连接。".into());
+                }
                 return Ok(None);
             }
             Err(_) => return Err("已找到电脑，但无法联系主机授权服务。请在对方电脑打开 PiuLink，检查 TCP 48011 后重新连接。".into()),
@@ -153,18 +157,6 @@ pub(super) fn authorize(
         cancel,
     )?;
     Ok(Some(permit))
-}
-
-pub(crate) fn remember_paired_host(
-    host: &StreamAdvertisement,
-    title: Option<&str>,
-    client_der: &[u8],
-    peer_der: &[u8],
-    cancel: &AtomicBool,
-) -> Result<(), String> {
-    let id = Uuid::parse_str(&host.host_id).map_err(|_| "主机标识无效。")?;
-    let pin = certificate_key(peer_der)?;
-    registry::remember(host, title, &id, client_der, peer_der, &pin, cancel)
 }
 
 fn advertised_pin(host: &StreamAdvertisement, port: u16) -> Result<String, String> {

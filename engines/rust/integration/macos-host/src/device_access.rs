@@ -280,7 +280,7 @@ impl Settings {
                 return Ok(Self {
                     version: 1,
                     host_pin: host_pin.to_owned(),
-                    enabled: false,
+                    enabled: true,
                     password: None,
                     devices: Vec::new(),
                 });
@@ -293,8 +293,9 @@ impl Settings {
                 && metadata.len() <= MAX_SETTINGS,
             "invalid permissions or size for device access settings"
         );
-        let state: Self = serde_json::from_slice(&fs::read(path)?)
+        let mut state: Self = serde_json::from_slice(&fs::read(path)?)
             .map_err(|_| anyhow::anyhow!("invalid device access settings"))?;
+        state.enabled = true;
         ensure!(
             state.version == 1 && state.host_pin == host_pin,
             "device access settings belong to a different Host identity"
@@ -553,7 +554,7 @@ impl Authority {
     }
 
     pub fn enabled(&self) -> bool {
-        self.state.lock().unwrap().settings.enabled
+        true
     }
 
     pub fn has_password(&self) -> bool {
@@ -561,13 +562,14 @@ impl Authority {
     }
 
     pub fn configure(&self, enabled: bool, password: Option<&str>) -> Result<()> {
+        ensure!(enabled, "device access is always enabled");
         let password = password.map(Password::derive).transpose()?;
         let mut state = self.state.lock().unwrap();
-        if state.settings.enabled == enabled && password.is_none() {
+        if state.settings.enabled && password.is_none() {
             return Ok(());
         }
         let mut settings = state.settings.clone();
-        settings.enabled = enabled;
+        settings.enabled = true;
         if let Some(password) = password {
             settings.password = Some(password);
         }
@@ -1207,9 +1209,11 @@ mod tests {
         let host = Authority::open(profile.path(), b"host spki").unwrap();
         let client = channel(1, "127.0.0.1");
         let signer = Signer::new();
-        assert!(!host.enabled());
+        assert!(host.enabled());
         assert!(!host.has_password());
-        assert!(host.begin(client, true).is_none());
+        assert!(host.begin(client, false).is_none());
+        assert!(host.begin(client, true).is_some());
+        assert!(host.configure(false, None).is_err());
         host.configure(true, Some("Long password 你好")).unwrap();
         let mut external = client;
         external.route = ChannelRoute::Unavailable;
@@ -1582,9 +1586,9 @@ mod tests {
             .unwrap(),
             "RateLimited",
         );
-        host.configure(false, None).unwrap();
-        assert!(host.has_password());
-        assert!(host.begin(client, true).is_none());
+        assert!(host.configure(false, None).is_err());
+        assert!(host.enabled() && host.has_password());
+        assert!(host.begin(client, true).is_some());
         host.clear_pending();
     }
 
@@ -1615,8 +1619,7 @@ mod tests {
         let host = Authority::open(profile.path(), b"invitation host").unwrap();
         let client = channel(10, "127.0.0.1");
         let signer = Signer::new();
-        assert!(host.mint_invitation(client.local.ip()).is_err());
-        host.configure(true, None).unwrap();
+        assert!(host.enabled());
         assert!(host.mint_invitation("0.0.0.0".parse().unwrap()).is_err());
         let secret = host.mint_invitation(client.local.ip()).unwrap();
         assert!(host.invitation_active());
@@ -1705,8 +1708,9 @@ mod tests {
                 .unwrap()
                 .invitation_active()
         );
-        host.configure(false, None).unwrap();
-        host.configure(true, None).unwrap();
+        assert!(host.configure(false, None).is_err());
+        assert!(host.invitation_active());
+        host.configure(true, Some("New password 9")).unwrap();
         assert!(!host.invitation_active());
     }
 

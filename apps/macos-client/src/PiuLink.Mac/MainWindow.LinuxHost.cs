@@ -155,7 +155,7 @@ public sealed partial class MainWindow
                 new TextBlock { Classes = { "hint" }, Text = "选择已保存主机发起低延迟串流，未写端口时默认使用 48989。" },
                 Label("电脑", hosts),
                 Label("应用", apps),
-                Flow(connect, refreshApps, pair),
+                Flow(connect, refreshApps),
                 accessNotice,
             },
         };
@@ -442,7 +442,7 @@ public sealed partial class MainWindow
     private Control CreateLinuxHostPage()
     {
         var state = EnsureLinuxHostState();
-        var page = Page(HostRoute, "管理本机被控服务、设备配对、连接邀请、中继地址、端口与 SSH 授权。");
+        var page = Page(HostRoute, "管理本机被控服务、已授权设备、连接邀请、中继地址、端口与 SSH 授权。");
         page.MaxWidth = 1040;
 
         var statusSummary = new TextBlock { FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
@@ -471,42 +471,9 @@ public sealed partial class MainWindow
         };
         checkHostUpdateButton.Click += async (_, _) => await CheckLinuxHostUpdateAsync();
 
-        var pinBox = new TextBox
-        {
-            MaxLength = 4,
-            Watermark = "4 位配对码",
-            MinWidth = 140,
-            HorizontalAlignment = HorizontalAlignment.Left,
-        };
-        var pairDeviceButton = new Button { Content = "配对设备", Classes = { "connect" } };
         var refreshClientsButton = new Button { Content = "刷新已授权设备" };
         var clientsText = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
-        var pinFeedback = new TextBlock { Classes = { "hint" }, IsVisible = false, TextWrapping = TextWrapping.Wrap };
         refreshClientsButton.Click += async (_, _) => await RefreshLinuxHostClientsAsync();
-        pairDeviceButton.Click += async (_, _) =>
-        {
-            var code = pinBox.Text?.Trim() ?? "";
-            if (code.Length != 4 || !code.All(char.IsAsciiDigit))
-            {
-                pinFeedback.Text = "请输入客户端显示的 4 位数字配对码。";
-                pinFeedback.IsVisible = true;
-                return;
-            }
-            pinFeedback.IsVisible = false;
-            var ok = await SubmitLinuxHostPinAsync(code);
-            if (ok && !closed)
-            {
-                pinBox.Text = "";
-                pinFeedback.Text = "配对请求已提交。";
-                pinFeedback.IsVisible = true;
-                await RefreshLinuxHostClientsAsync();
-            }
-            else if (!closed && !string.IsNullOrEmpty(state.Feedback))
-            {
-                pinFeedback.Text = state.Feedback;
-                pinFeedback.IsVisible = true;
-            }
-        };
 
         var qrImage = new Image { Width = 140, Height = 140 };
         RenderOptions.SetBitmapInterpolationMode(qrImage, BitmapInterpolationMode.None);
@@ -626,8 +593,6 @@ public sealed partial class MainWindow
             inboxButton.IsEnabled = !string.IsNullOrWhiteSpace(state.Inbox);
             checkHostUpdateButton.IsEnabled = state.Available && !state.Busy;
 
-            pinBox.IsEnabled = state.Available && !state.Busy;
-            pairDeviceButton.IsEnabled = state.Available && !state.Busy;
             refreshClientsButton.IsEnabled = state.Available && !state.Busy;
             clientsText.Text = state.ClientsSummary;
 
@@ -677,19 +642,17 @@ public sealed partial class MainWindow
             new StackPanel { Spacing = 10, Children = { statusSummary, detailText, updateInfoText } },
             LinuxButtonBar(2, refreshStatusButton, transferButton, inboxButton, checkHostUpdateButton));
 
-        var pairCard = LinuxCard("配对与已授权客户端", "4位PIN",
+        var clientsCard = LinuxCard("已授权客户端", "设备授权",
             new StackPanel
             {
                 Spacing = 10,
                 Children =
                 {
-                    new TextBlock { Classes = { "hint" }, Text = "客户端显示 4 位配对码时在此确认；下方可查看当前已授权设备与收件授权。" },
-                    Label("客户端配对码", pinBox),
-                    pinFeedback,
+                    new TextBlock { Classes = { "hint" }, Text = "查看当前已授权的串流客户端与收件设备；新设备可通过邀请链接或二维码接入。" },
                     clientsText,
                 },
             },
-            Flow(pairDeviceButton, refreshClientsButton));
+            Flow(refreshClientsButton));
 
         var inviteCard = LinuxCard("连接邀请与中继服务", "P2P",
             new StackPanel
@@ -732,8 +695,8 @@ public sealed partial class MainWindow
             RowSpacing = 16,
         };
         grid.Children.Add(statusCard);
-        Grid.SetColumn(pairCard, 1);
-        grid.Children.Add(pairCard);
+        Grid.SetColumn(clientsCard, 1);
+        grid.Children.Add(clientsCard);
         Grid.SetRow(inviteCard, 1);
         grid.Children.Add(inviteCard);
         Grid.SetColumn(portSshCard, 1);
@@ -745,7 +708,7 @@ public sealed partial class MainWindow
             bool stacked = change.NewSize.Width > 0 && change.NewSize.Width < 760;
             grid.ColumnDefinitions = stacked ? new ColumnDefinitions("*") : new ColumnDefinitions("*,*");
             Grid.SetColumn(statusCard, 0); Grid.SetRow(statusCard, 0);
-            Grid.SetColumn(pairCard, stacked ? 0 : 1); Grid.SetRow(pairCard, stacked ? 1 : 0);
+            Grid.SetColumn(clientsCard, stacked ? 0 : 1); Grid.SetRow(clientsCard, stacked ? 1 : 0);
             Grid.SetColumn(inviteCard, 0); Grid.SetRow(inviteCard, stacked ? 2 : 1);
             Grid.SetColumn(portSshCard, stacked ? 0 : 1); Grid.SetRow(portSshCard, stacked ? 3 : 1);
         };
@@ -1198,52 +1161,6 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task<bool> SubmitLinuxHostPinAsync(string pin)
-    {
-        var state = EnsureLinuxHostState();
-        if (closed || state.Busy) return false;
-        if (ResolveLinuxHostTool() is null)
-        {
-            state.Available = false;
-            state.Feedback = "未检测到 piulink-host。";
-            state.SyncUi?.Invoke();
-            return false;
-        }
-
-        state.Busy = true;
-        state.Feedback = "正在提交配对码…";
-        state.SyncUi?.Invoke();
-        try
-        {
-            var result = await RunLinuxHostCliAsync(["pin"], lifetime.Token, stdinLine: pin);
-            if (closed) return false;
-            if (result.ExitCode != 0)
-            {
-                state.Feedback = FirstMeaningfulLine(result.Stderr) ?? "配对失败，请确认被控服务正在运行。";
-                return false;
-            }
-            state.Feedback = "配对码已提交。";
-            status.Text = "已向本机被控服务提交配对码。";
-            return true;
-        }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return false; }
-        catch (OperationCanceledException)
-        {
-            if (!closed) state.Feedback = "提交配对码超时。";
-            return false;
-        }
-        catch (Exception error) when (error is IOException or Win32Exception)
-        {
-            if (!closed) state.Feedback = "提交配对码失败：" + error.Message;
-            return false;
-        }
-        finally
-        {
-            state.Busy = false;
-            if (!closed) state.SyncUi?.Invoke();
-        }
-    }
-
     private static bool IsValidLinuxCustomPort(int port)
     {
         if (port is < LanHostDiscoveryService.MinCustomPort or > LanHostDiscoveryService.MaxCustomPort) return false;
@@ -1379,7 +1296,7 @@ public sealed partial class MainWindow
                     : doc.RootElement.TryGetProperty("named_certs", out var arr) && arr.ValueKind == JsonValueKind.Array ? arr.GetArrayLength()
                     : 0;
                 state.ClientsSummary = count == 0
-                    ? "当前暂无已配对的串流客户端。"
+                    ? "当前暂无已授权的串流客户端。"
                     : $"已授权 {count} 台串流客户端。";
             }
         }
