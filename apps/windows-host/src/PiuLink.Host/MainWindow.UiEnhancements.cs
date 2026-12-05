@@ -551,10 +551,15 @@ public partial class MainWindow
         _trayFlyout?.RefreshFromHost();
     }
 
-    internal async Task DisconnectActiveOrRetainedSessionAsync(bool confirmWhenStreaming = true)
+    internal async Task DisconnectActiveOrRetainedSessionAsync(bool confirmWhenStreaming = true, bool showDialogOnError = true)
     {
         var credential = ReadSunshineCredential();
-        if (credential is null) return;
+        if (credential is null)
+        {
+            if (!showDialogOnError)
+                throw new InvalidOperationException("串流引擎未就绪或未完成初始化，暂时无法断开串流。");
+            return;
+        }
 
         if (confirmWhenStreaming && _sunshineOverview is { HasActiveStreams: true, ActiveStreamCount: > 0 })
         {
@@ -580,6 +585,8 @@ public partial class MainWindow
         catch (Exception ex)
         {
             await _log.WriteAsync($"Disconnect session from Host UI failed: {DescribeExceptionForLog(ex)}");
+            if (!showDialogOnError)
+                throw new InvalidOperationException($"未能立即结束当前会话：{ex.Message}", ex);
             DesktopDialog.Show(
                 InteractionWindow,
                 $"未能立即结束当前会话：{ex.Message}",

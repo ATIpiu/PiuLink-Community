@@ -1,4 +1,4 @@
-use super::{access, set_text, wide, Bounds, Dialog, Page, Typography, Work, CLOSE};
+use super::{access, get_text, set_text, wide, Bounds, Dialog, Page, Typography, Work, CLOSE};
 use crate::auth_dialog::field_text;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 use windows_sys::Win32::{
@@ -8,6 +8,7 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
+use zeroize::Zeroizing;
 
 pub(super) const OPEN: u16 = 551;
 pub(super) const LIST: u16 = 660;
@@ -16,6 +17,8 @@ pub(super) const REFRESH: u16 = 662;
 pub(super) const TRUST: u16 = 663;
 pub(super) const REMOVE: u16 = 664;
 const DETAIL: u16 = 665;
+const PASSWORD_LABEL: u16 = 666;
+const PASSWORD: u16 = 667;
 
 impl Dialog {
     pub(super) unsafe fn initialize_authorized_devices(&mut self) {
@@ -25,7 +28,7 @@ impl Dialog {
         self.button("刷新设备", REFRESH, frame(620, 22, 104, 34), page);
         self.boxed_list(
             LIST,
-            frame(240, 96, 464, 252),
+            frame(240, 96, 464, 212),
             page,
         );
         self.add(
@@ -33,9 +36,24 @@ impl Dialog {
             "",
             0,
             DETAIL,
-            frame(240, 360, 464, 44),
+            frame(240, 318, 464, 38),
             page,
             Typography::SmallMuted,
+        );
+        self.add(
+            "STATIC",
+            "连接密码（已设密码时必填）：",
+            0,
+            PASSWORD_LABEL,
+            frame(240, 370, 206, 26),
+            page,
+            Typography::SmallMuted,
+        );
+        self.edit_capsule(
+            PASSWORD,
+            frame(450, 364, 254, 34),
+            ES_PASSWORD as u32,
+            page,
         );
         self.button("设为信任", TRUST, frame(240, 438, 134, 36), page);
         self.button("移除设备", REMOVE, frame(386, 438, 126, 36), page);
@@ -64,6 +82,7 @@ impl Dialog {
             (LIST, idle),
             (BACK, idle),
             (REFRESH, idle),
+            (PASSWORD, idle && selected.is_some()),
             (TRUST, idle && selected.is_some()),
             (REMOVE, idle && selected.is_some()),
         ] {
@@ -113,11 +132,15 @@ impl Dialog {
                     (_, true) => access::DeviceAction::RevokeTrust,
                     (_, false) => access::DeviceAction::Trust,
                 };
+                let pwd_hwnd = GetDlgItem(self.hwnd, PASSWORD.into());
+                let pwd = Zeroizing::new(get_text(pwd_hwnd));
+                set_text(pwd_hwnd, "");
+                let password = (!pwd.is_empty()).then_some(pwd);
                 self.authorized_request(
                     access::Command::ChangeDevice {
                         fingerprint: device.fingerprint.clone(),
                         action,
-                        password: None,
+                        password,
                     },
                     "请在本机窗口中确认设备权限变更…",
                 );

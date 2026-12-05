@@ -90,7 +90,7 @@ pub(crate) fn resolve(link: &str, cached: &str, cancelled: &AtomicBool) -> Resul
         if digest != invite_digest {
             return Err("此设备的另一条邀请仍在使用。请先关闭原来的串流或文件传输。".into());
         }
-        return Ok(make_route(&invite, live.address().to_string(), Some(live)));
+        return Ok(make_route(&invite, format!("{}:{}", live.address(), crate::devices::DEFAULT_PORT), Some(live)));
     }
 
     match invite.resolve_direct(cached, cancelled) {
@@ -99,7 +99,7 @@ pub(crate) fn resolve(link: &str, cached: &str, cancelled: &AtomicBool) -> Resul
         Err(DirectInviteError::Unavailable) => {}
     }
     let tunnel = Arc::new(connect(&invite, cancelled)?);
-    let address = tunnel.address().to_string();
+    let address = format!("{}:{}", tunnel.address(), crate::devices::DEFAULT_PORT);
     active.insert(
         invite.host_id,
         Active {
@@ -246,7 +246,10 @@ fn connect(invite: &Invite<'_>, cancelled: &AtomicBool) -> Result<native::Tunnel
         }
     } })?;
     check(cancelled)?;
-    let endpoint = Endpoint::parse(&IpAddr::V4(address).to_string())?;
+    let endpoint = Endpoint {
+        host: IpAddr::V4(address).to_string(),
+        port: crate::devices::DEFAULT_PORT,
+    };
     let verified = invite.verify_route(&endpoint);
     check(cancelled)?;
     if !verified || !route.is_live() {

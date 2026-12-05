@@ -24,7 +24,7 @@ import java.util.regex.Pattern;
 public final class HostInvite {
     static final String BASE = "https://atipiu.org:8443/piulink/";
     private static final Pattern FRAGMENT = Pattern.compile("([a-f0-9]{64})\\.([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})");
-    private static final Pattern ACCESS = Pattern.compile("\\.([A-F0-9]{64})\\.([A-F0-9]{64})\\.([0-9a-fA-F:.~]{0,192})");
+    private static final Pattern ACCESS = Pattern.compile("\\.([A-F0-9]{64})\\.([A-F0-9]{64})\\.([0-9a-fA-F:.~\\[\\]]{0,192})");
     final String room, uuid, serviceBase;
     final String hostKey, accessSecret, hints;
     private HostInvite(URI uri, Matcher match) {
@@ -114,13 +114,40 @@ public final class HostInvite {
         if (hints == null || hints.isEmpty()) return result;
         String[] addresses = hints.split("~", -1);
         if (addresses.length > 4) return result;
-        for (String address : addresses) {
-            InetAddress ip = Os.inet_pton(address.contains(":") ? OsConstants.AF_INET6 : OsConstants.AF_INET, address);
+        for (String rawHint : addresses) {
+            if (rawHint == null || rawHint.isEmpty() || rawHint.contains("%")) continue;
+            String host = rawHint;
+            int hintPort = 0;
+            if (rawHint.startsWith("[")) {
+                int close = rawHint.indexOf(']');
+                if (close <= 1) continue;
+                host = rawHint.substring(1, close);
+                if (close + 1 < rawHint.length()) {
+                    if (rawHint.charAt(close + 1) != ':') continue;
+                    String portPart = rawHint.substring(close + 2);
+                    if (!portPart.matches("\\d{4,5}")) continue;
+                    int parsed = Integer.parseInt(portPart);
+                    if (parsed < 1024 || parsed > 65514) continue;
+                    hintPort = parsed;
+                }
+            } else {
+                int firstColon = rawHint.indexOf(':');
+                int lastColon = rawHint.lastIndexOf(':');
+                if (firstColon > 0 && firstColon == lastColon) {
+                    host = rawHint.substring(0, firstColon);
+                    String portPart = rawHint.substring(firstColon + 1);
+                    if (!portPart.matches("\\d{4,5}")) continue;
+                    int parsed = Integer.parseInt(portPart);
+                    if (parsed < 1024 || parsed > 65514) continue;
+                    hintPort = parsed;
+                }
+            }
+            InetAddress ip = Os.inet_pton(host.contains(":") ? OsConstants.AF_INET6 : OsConstants.AF_INET, host);
             if (ip == null) continue;
             byte[] bytes = ip.getAddress();
             boolean tailnet = bytes.length == 4 && (bytes[0] & 255) == 100 && (bytes[1] & 255) >= 64 && (bytes[1] & 255) <= 127;
             boolean local = ip.isSiteLocalAddress() || tailnet || (bytes.length == 16 && (bytes[0] & 254) == 252);
-            if (local) result.add(new AddressTuple(ip.getHostAddress(), defaultPort));
+            if (local) result.add(new AddressTuple(ip.getHostAddress(), hintPort > 0 ? hintPort : defaultPort));
         }
         return result;
     }

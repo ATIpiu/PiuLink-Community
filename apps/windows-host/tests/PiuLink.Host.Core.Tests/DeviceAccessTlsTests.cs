@@ -150,6 +150,20 @@ internal static class DeviceAccessTlsTests
             Require(!authority.ConsumeLaunchPermit(trusted.LaunchPermit, streamCertificate, route), "Trusted permit could be replayed.");
             Require(authority.SetTrustFromLocalOwner(fingerprint, false), "Cannot cancel trust.");
             Require((await Connect(deviceKey, hostKey, null, null)).Status == "PasswordRequired", "Canceled trust still bypassed password.");
+
+            Require(authority.CheckConfiguredPasswordRateLimited(password) == LocalPasswordCheckStatus.Matched, "Local password verification failed.");
+            for (var attempt = 0; attempt < 12; attempt++)
+            {
+                Require(authority.CheckConfiguredPasswordRateLimited("wrong-password") == LocalPasswordCheckStatus.Rejected,
+                    "Invalid local password was not rejected.");
+            }
+            Require(authority.CheckConfiguredPasswordRateLimited("wrong-password") == LocalPasswordCheckStatus.RateLimited,
+                "Local password verification did not rate-limit.");
+            Require(authority.CheckConfiguredPasswordRateLimited(password) == LocalPasswordCheckStatus.RateLimited,
+                "Rate-limited window still allowed password verification.");
+            clock.Advance(TimeSpan.FromMinutes(1));
+            Require(authority.CheckConfiguredPasswordRateLimited(password) == LocalPasswordCheckStatus.Matched,
+                "Rate-limited local password did not recover after window expiry.");
             return;
 
             async Task<DeviceAccessClientResult> Connect(TestDeviceKey key, string expectedHost, string? suppliedPassword, byte[]? suppliedInvite, bool ask = false, bool direct = false,

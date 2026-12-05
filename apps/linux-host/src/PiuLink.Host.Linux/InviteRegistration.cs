@@ -2,7 +2,7 @@ using PiuLink.Rendezvous;
 
 namespace PiuLink.Host.Linux;
 
-internal sealed class InviteRegistration(string directory)
+internal sealed class InviteRegistration(string directory, HostState? state = null)
 {
     private string SecretPath => Path.Combine(directory, "invite.key");
     private string ServicePath => Path.Combine(directory, "invite-service");
@@ -52,7 +52,7 @@ internal sealed class InviteRegistration(string directory)
             if (!File.Exists(SecretPath)) WriteSettingsFile(SecretPath, InvitePublisher.NewOwner());
             owner = File.ReadAllText(SecretPath);
         }
-        return (await InvitePublisher.PublishAsync(owner, token, service)).Link;
+        return (await InvitePublisher.PublishAsync(owner, token, service, state?.ActiveHttpPort)).Link;
     }
 
     public void Disable()
@@ -103,7 +103,7 @@ internal sealed class InviteRegistration(string directory)
                         owner = File.ReadAllText(SecretPath);
                         service = GetService();
                     }
-                    await InvitePublisher.PublishAsync(owner, token, service);
+                    await InvitePublisher.PublishAsync(owner, token, service, state?.ActiveHttpPort);
                 }
                 catch (Exception) when (!token.IsCancellationRequested)
                 { Console.Error.WriteLine("Invite registration failed. Retrying in 30 seconds."); }

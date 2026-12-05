@@ -209,9 +209,10 @@ public partial class MainWindow
                     HostInvite invite;
                     if (access is not null)
                     {
-                        var id = await HostInvite.ReadHostIdAsync(System.Net.IPAddress.Loopback, token);
+                        var configuredPort = PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort;
+                        var id = await HostInvite.ReadHostIdAsync(System.Net.IPAddress.Loopback, configuredPort, token);
                         invite = HostInvite.FromOwner(owner, id, service)
-                            .WithDeviceAccess(owner, access.HostKey, InvitePublisher.LocalCandidates());
+                            .WithDeviceAccess(owner, access.HostKey, InvitePublisher.LocalCandidates(), configuredPort);
                         token.ThrowIfCancellationRequested();
                         var inviteSecret = Convert.FromHexString(invite.AccessSecret!);
                         try { access.Authority.SetInvitation(inviteSecret, DateTimeOffset.UtcNow.AddMinutes(2)); }
@@ -221,7 +222,7 @@ public partial class MainWindow
                         SetInviteButtonText("复制连接邀请");
                         InviteButton.IsEnabled = true;
                         RefreshInviteRoute();
-                        try { await InvitePublisher.PublishAsync(owner, token, service); }
+                        try { await InvitePublisher.PublishAsync(owner, token, service, configuredPort); }
                         catch (Exception failure) when (!token.IsCancellationRequested)
                         {
                             _inviteAddressRegistered = false;
@@ -231,7 +232,7 @@ public partial class MainWindow
                             continue;
                         }
                     }
-                    else invite = await InvitePublisher.PublishAsync(owner, token, service);
+                    else invite = await InvitePublisher.PublishAsync(owner, token, service, PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort);
                     token.ThrowIfCancellationRequested();
                     _inviteAddressRegistered = true;
                     if(punch == null || punch.IsCompleted)

@@ -14,6 +14,15 @@ internal sealed class HostState(string directory, string sunshineDirectory)
     internal const int DefaultHttpPort = 48989;
     internal const int MinCustomPort = 1024;
     internal const int MaxCustomPort = 65514;
+    private const int CompanionPort = 48011;
+    private const int FileTransferPort = 48012;
+
+    internal static bool IsValidCustomPort(int port)
+    {
+        if (port is < MinCustomPort or > MaxCustomPort) return false;
+        int[] derived = [port, port - 5, port + 1, port + 9, port + 10, port + 11, port + 21];
+        return !derived.Any(p => p is CompanionPort or FileTransferPort);
+    }
 
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal string DirectoryPath { get; } = directory;
@@ -22,22 +31,27 @@ internal sealed class HostState(string directory, string sunshineDirectory)
     internal int SshPort { get; } = int.TryParse(Environment.GetEnvironmentVariable("PIULINK_SSH_PORT"), out var port)
         && port is > 0 and <= 65535 ? port : 22;
     private string CustomPortPath => Path.Combine(DirectoryPath, "config", "custom-port");
+    private string ActivePortPath => Path.Combine(DirectoryPath, "config", "active-port");
     internal int? CustomPort => ReadCustomPort();
     internal int HttpPort => CustomPort ?? DefaultHttpPort;
     internal int AdminPort => HttpPort + 1;
+    internal int ActiveHttpPort => ReadPortFile(ActivePortPath) ?? HttpPort;
+    internal int ActiveAdminPort => ActiveHttpPort + 1;
     private string PeerPath => Path.Combine(DirectoryPath, "transfer-peers.json");
     private readonly object _peerLock = new();
     internal sealed record Peer(string DeviceId, string Name, string Fingerprint, string[] Addresses, string Token);
     internal sealed record Recipient(string Name, string Fingerprint, string[] Addresses, bool TransferReady);
 
-    private int? ReadCustomPort()
+    private int? ReadCustomPort() => ReadPortFile(CustomPortPath);
+
+    private static int? ReadPortFile(string path)
     {
         try
         {
-            if (!File.Exists(CustomPortPath)) return null;
-            var raw = File.ReadAllText(CustomPortPath).Trim();
+            if (!File.Exists(path)) return null;
+            var raw = File.ReadAllText(path).Trim();
             if (int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var port) &&
-                port is >= MinCustomPort and <= MaxCustomPort)
+                IsValidCustomPort(port))
                 return port;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
@@ -51,9 +65,9 @@ internal sealed class HostState(string directory, string sunshineDirectory)
             if (File.Exists(CustomPortPath)) File.Delete(CustomPortPath);
             return;
         }
-        if (value is < MinCustomPort or > MaxCustomPort)
+        if (!IsValidCustomPort(value))
             throw new ArgumentOutOfRangeException(nameof(port),
-                $"Port must be between {MinCustomPort} and {MaxCustomPort}.");
+                $"Port must be between {MinCustomPort} and {MaxCustomPort} and must not overlap PiuLink service ports ({CompanionPort}/{FileTransferPort}).");
         Directory.CreateDirectory(Path.GetDirectoryName(CustomPortPath)!);
         WritePrivate(CustomPortPath, Encoding.ASCII.GetBytes($"{value.ToString(CultureInfo.InvariantCulture)}\n"));
     }

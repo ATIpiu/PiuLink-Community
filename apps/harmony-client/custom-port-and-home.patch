@@ -932,7 +932,7 @@ index 9e8c245..3c032fe 100644
          await this.addComputerInternal(discovered.address, {
            discoveredName: discovered.name,
 -          httpPort: discovered.port,
-+          httpPort: discovered.port !== NvHttp.DEFAULT_HTTP_PORT ? discovered.port : undefined,
++          httpPort: discovered.port ?? NvHttp.DEFAULT_HTTP_PORT,
            discoveredIpv6: discovered.ipv6Address
          });
        } catch (err) {
@@ -941,7 +941,7 @@ index 9e8c245..3c032fe 100644
      if (discovered.port && discovered.port !== NvHttp.DEFAULT_HTTP_PORT) {
        existing.httpPort = discovered.port;
 +    } else if (discovered.port === NvHttp.DEFAULT_HTTP_PORT && existing.httpPort === LEGACY_HTTP_PORT) {
-+      existing.httpPort = undefined;
++      existing.httpPort = discovered.port;
      }
    }
  
@@ -962,7 +962,7 @@ index 9e8c245..3c032fe 100644
        computer.macAddress,
        collectKnownAddresses(computer),
 -      computer.httpPort || NvHttp.DEFAULT_HTTP_PORT
-+      computer.httpPort || NvHttp.getEffectiveDefaultHttpPort()
++      computer.httpPort || NvHttp.DEFAULT_HTTP_PORT
      );
    }
  
@@ -1075,7 +1075,7 @@ index b914012..49c9062 100644
     */
    static fromAddress(address: string, computer: NvHttpHost, context?: common.UIAbilityContext): NvHttp {
 -    const httpFallback = computer.httpPort || NvHttp.DEFAULT_HTTP_PORT;
-+    const httpFallback = computer.httpPort || NvHttp.getEffectiveDefaultHttpPort();
++    const httpFallback = computer.httpPort || NvHttp.DEFAULT_HTTP_PORT;
      const targetPort = NvHttp.resolveHttpPort(address, httpFallback);
      const activePort = computer.address ? NvHttp.resolveHttpPort(computer.address, httpFallback) : 0;
      const portMatches = activePort > 0 && activePort === targetPort;

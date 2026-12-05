@@ -12,7 +12,7 @@ internal sealed class SunshineControl : IDisposable
 
     internal SunshineControl(HostState state)
     {
-        var endpoint = new Uri($"https://127.0.0.1:{state.AdminPort}/");
+        var endpoint = new Uri($"https://127.0.0.1:{state.ActiveAdminPort}/");
         var credentials = File.ReadAllLines(Path.Combine(state.DirectoryPath, "engine-auth"));
         if (credentials.Length != 2 || string.IsNullOrWhiteSpace(credentials[1]))
             throw new IOException("Sunshine control credentials are missing. Run the Host setup first.");

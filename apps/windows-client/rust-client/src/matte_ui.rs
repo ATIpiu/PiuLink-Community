@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::ptr::null;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use dioxus::desktop::{window, Config, LogicalSize, WindowBuilder};
 use dioxus::prelude::*;
 use rand::Rng;
 use tokio::sync::mpsc as tokio_mpsc;
+use zeroize::{Zeroize, Zeroizing};
 use uuid::Uuid;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_VendorMicrosoft,
@@ -39,7 +40,7 @@ use crate::devices::routes::{self, HistoryEntry, RouteInfo, RouteKind};
 use crate::matte_icons::{Icon, IconKind, PiuLinkMark};
 use crate::matte_theme::PIULINK_THEME_CSS;
 use crate::native_files::{FileReceiver, FileSession};
-use crate::settings::{self, AuthorizedDeviceSummary, LocalHostSummary, UpdateRelease};
+use crate::settings::{self, AuthorizedDeviceSummary, LocalHostPoll, LocalHostSummary, UpdateRelease};
 use crate::ssh::{self, HostKeyPin, Profile as SshProfile, Session as SshSession, Store as SshStore};
 use crate::stream::ReconfigureControl;
 use crate::window::{files, qr_import, wide};
@@ -122,11 +123,12 @@ struct TransferItem {
 struct PendingPrompt {
     prompt: Prompt,
     reply: Option<std_mpsc::Sender<Answer>>,
-    password_input: String,
+    password_input: Zeroizing<String>,
 }
 
 impl Drop for PendingPrompt {
     fn drop(&mut self) {
+        self.password_input.zeroize();
         if let Some(tx) = self.reply.take() {
             let _ = tx.send(Answer {
                 id: self.prompt.id,
@@ -145,6 +147,14 @@ struct ActiveFileReceiver {
     _route: Option<crate::invite::Route>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostUpdateKind {
+    General,
+    Password,
+    Public,
+    Port,
+}
+
 enum UiEvent {
     DevicesLoaded(Result<Vec<Device>, String>),
     Prompt(Prompt, std_mpsc::Sender<Answer>),
@@ -156,7 +166,10 @@ enum UiEvent {
     },
     ActionFinished(Result<Reply, String>),
     QrImported(Result<qr_import::Import, &'static str>),
-    LocalHost(LocalHostSummary),
+    LocalHost {
+        gen: u64,
+        poll: LocalHostPoll,
+    },
     LocalInviteUpdated {
         result: Result<LocalHostSummary, String>,
         notice: &'static str,
@@ -171,6 +184,7 @@ enum UiEvent {
     },
     LocalPairCompleted(Result<LocalHostSummary, String>),
     LocalHostSettingsUpdated {
+        kind: HostUpdateKind,
         result: Result<LocalHostSummary, String>,
         notice: &'static str,
         clear_passwords: bool,
@@ -251,15 +265,19 @@ struct MatteUiState {
 
     // Local Host
     local_host: LocalHostSummary,
+    local_host_gen: u64,
+    local_host_gen_atomic: Arc<AtomicU64>,
     local_host_busy: bool,
     local_host_error: String,
     host_public_confirm_open: bool,
     host_public_target: bool,
+    public_toggle_rev: u64,
     host_public_pwd_input: String,
     host_cur_pwd_input: String,
     host_new_pwd_input: String,
     host_pwd_error: String,
     host_port_custom_enabled: bool,
+    host_port_toggle_rev: u64,
     host_port_input: String,
     host_port_dirty: bool,
     host_port_error: String,
@@ -371,15 +389,19 @@ impl MatteUiState {
                 host_port: crate::devices::DEFAULT_PORT,
                 ..LocalHostSummary::default()
             },
+            local_host_gen: 0,
+            local_host_gen_atomic: Arc::new(AtomicU64::new(0)),
             local_host_busy: false,
             local_host_error: String::new(),
             host_public_confirm_open: false,
             host_public_target: false,
+            public_toggle_rev: 0,
             host_public_pwd_input: String::new(),
             host_cur_pwd_input: String::new(),
             host_new_pwd_input: String::new(),
             host_pwd_error: String::new(),
             host_port_custom_enabled: false,
+            host_port_toggle_rev: 0,
             host_port_input: crate::devices::DEFAULT_PORT.to_string(),
             host_port_dirty: false,
             host_port_error: String::new(),
@@ -685,6 +707,16 @@ fn qr_svg_markup_sized(text: &str, px: u32) -> Option<String> {
     ))
 }
 
+fn clear_host_passwords(s: &mut MatteUiState) {
+    s.host_public_pwd_input.zeroize();
+    s.host_cur_pwd_input.zeroize();
+    s.host_new_pwd_input.zeroize();
+    s.host_action_pwd_input.zeroize();
+    if let Some(p) = s.pending_prompt.as_mut() {
+        p.password_input.zeroize();
+    }
+}
+
 fn announce(mut state: Signal<MatteUiState>, msg: impl Into<String>) {
     let msg = msg.into();
     let serial = {
@@ -699,6 +731,7 @@ fn announce(mut state: Signal<MatteUiState>, msg: impl Into<String>) {
         let mut s = state.write();
         if s.toast_serial == serial {
             s.toast_visible = false;
+            s.toast.clear();
         }
     });
 }
@@ -895,6 +928,7 @@ fn App() -> Element {
 
         let exe = exe_path_hook.clone();
         let tx_poll = tx_hook.clone();
+        let gen_atomic = state.read().local_host_gen_atomic.clone();
         if settings::local_host_installed(&exe) {
             if let Some(host_exe) = host_executable(&exe).filter(|p| p.is_file()) {
                 let _ = std::process::Command::new(&host_exe)
@@ -905,8 +939,9 @@ fn App() -> Element {
             std::thread::spawn(move || {
                 loop {
                     let stop = AtomicBool::new(false);
-                    let summary = settings::query_local_access_summary(&exe, &stop);
-                    if tx_poll.send(UiEvent::LocalHost(summary)).is_err() {
+                    let gen = gen_atomic.load(Ordering::Acquire);
+                    let poll = settings::query_local_access_summary(&exe, &stop);
+                    if tx_poll.send(UiEvent::LocalHost { gen, poll }).is_err() {
                         break;
                     }
                     std::thread::sleep(Duration::from_secs(3));
@@ -979,7 +1014,7 @@ fn App() -> Element {
                                 s.pending_prompt = Some(PendingPrompt {
                                     prompt,
                                     reply: Some(tx),
-                                    password_input: String::new(),
+                                    password_input: Zeroizing::new(String::new()),
                                 });
                                 s.modal = ModalKind::AuthPrompt;
                             }
@@ -1209,35 +1244,49 @@ fn App() -> Element {
                                 announce(state, err);
                             }
                         },
-                        UiEvent::LocalHost(summary) => {
+                        UiEvent::LocalHost { gen, poll } => {
                             let mut s = state.write();
-                            if !s.host_port_dirty {
-                                let port = if summary.host_port == 0 {
-                                    crate::devices::DEFAULT_PORT
-                                } else {
-                                    summary.host_port
-                                };
-                                s.host_port_custom_enabled = port != crate::devices::DEFAULT_PORT;
-                                s.host_port_input = port.to_string();
+                            if gen != s.local_host_gen {
+                                continue;
                             }
-                            s.local_host = summary;
+                            if let LocalHostPoll::Ready(summary) | LocalHostPoll::Offline(summary) =
+                                poll
+                            {
+                                if !s.host_port_dirty {
+                                    let port = if summary.host_port == 0 {
+                                        crate::devices::DEFAULT_PORT
+                                    } else {
+                                        summary.host_port
+                                    };
+                                    s.host_port_custom_enabled =
+                                        port != crate::devices::DEFAULT_PORT;
+                                    s.host_port_input = port.to_string();
+                                }
+                                s.local_host = summary;
+                            }
                         }
                         UiEvent::LocalInviteUpdated { result, notice } => {
                             let mut s = state.write();
                             s.local_host_busy = false;
                             match result {
                                 Ok(summary) => {
+                                    s.local_host_gen += 1;
+                                    s.local_host_gen_atomic
+                                        .store(s.local_host_gen, Ordering::Release);
                                     s.local_host = summary;
                                     s.local_host_error.clear();
                                     drop(s);
                                     announce(state, notice);
                                 }
                                 Err(err) => {
-                                    s.local_host_error = err;
+                                    s.local_host_error = err.clone();
+                                    drop(s);
+                                    announce(state, err);
                                 }
                             }
                         }
                         UiEvent::LocalHostSettingsUpdated {
+                            kind,
                             result,
                             notice,
                             clear_passwords,
@@ -1251,26 +1300,37 @@ fn App() -> Element {
                                     } else {
                                         summary.host_port
                                     };
+                                    s.local_host_gen += 1;
+                                    s.local_host_gen_atomic
+                                        .store(s.local_host_gen, Ordering::Release);
                                     s.local_host = summary;
                                     s.local_host_error.clear();
                                     s.host_pwd_error.clear();
                                     s.host_port_error.clear();
                                     s.host_port_dirty = false;
-                                    s.host_port_custom_enabled = port != crate::devices::DEFAULT_PORT;
+                                    s.host_port_custom_enabled =
+                                        port != crate::devices::DEFAULT_PORT;
                                     s.host_port_input = port.to_string();
                                     s.host_public_confirm_open = false;
                                     if clear_passwords {
-                                        s.host_cur_pwd_input.clear();
-                                        s.host_new_pwd_input.clear();
-                                        s.host_public_pwd_input.clear();
+                                        clear_host_passwords(&mut s);
                                     }
                                     drop(s);
                                     announce(state, notice);
                                 }
                                 Err(err) => {
-                                    s.host_pwd_error = err.clone();
-                                    s.host_port_error = err.clone();
-                                    s.local_host_error = err;
+                                    match kind {
+                                        HostUpdateKind::Password => s.host_pwd_error = err.clone(),
+                                        HostUpdateKind::Public | HostUpdateKind::Port => {
+                                            s.host_port_error = err.clone();
+                                            s.public_toggle_rev += 1;
+                                            s.host_port_toggle_rev += 1;
+                                        }
+                                        HostUpdateKind::General => {}
+                                    }
+                                    s.local_host_error = err.clone();
+                                    drop(s);
+                                    announce(state, err);
                                 }
                             }
                         }
@@ -1299,7 +1359,8 @@ fn App() -> Element {
                                 }
                             }
                             Err(err) => {
-                                state.write().local_host_error = err;
+                                state.write().local_host_error = err.clone();
+                                announce(state, err);
                             }
                         },
                         UiEvent::LocalPairCompleted(result) => {
@@ -1307,6 +1368,9 @@ fn App() -> Element {
                             s.local_host_busy = false;
                             match result {
                                 Ok(summary) => {
+                                    s.local_host_gen += 1;
+                                    s.local_host_gen_atomic
+                                        .store(s.local_host_gen, Ordering::Release);
                                     s.local_host = summary;
                                     s.auth_devices_error.clear();
                                     s.pair_pin_input.clear();
@@ -1664,7 +1728,7 @@ fn App() -> Element {
                         class: if toast_visible { "is-visible" } else { "" },
                         role: "status",
                         "aria-live": "polite",
-                        hidden: !toast_visible && toast.is_empty(),
+                        hidden: !toast_visible,
                         "{toast}"
                     }
                 }
@@ -2113,33 +2177,43 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                             strong { "允许公网直连" }
                             small { if host.public_enabled { "已开启 · 允许跨网 P2P / 公网请求" } else { "仅限同一局域网直连" } }
                         }
-                        input {
-                            class: "p-switch",
-                            r#type: "checkbox",
-                            disabled: busy || !host.installed || !host.ready,
-                            checked: host.public_enabled,
-                            onchange: move |e| {
-                                let desired = e.checked();
-                                if host.has_password {
-                                    let mut st = state.write();
-                                    st.host_public_confirm_open = true;
-                                    st.host_public_target = desired;
-                                    st.local_host_error.clear();
-                                    return;
+                        for _k in [format!("{}-{}", state.read().public_toggle_rev, host.public_enabled)] {
+                            {
+                                let exe_public = exe_public.clone();
+                                rsx! {
+                                    input {
+                                        key: "{_k}",
+                                        class: "p-switch",
+                                        r#type: "checkbox",
+                                        disabled: busy || !host.installed || !host.ready,
+                                        checked: host.public_enabled,
+                                        onchange: move |e| {
+                                            let desired = e.checked();
+                                            if host.has_password {
+                                                let mut st = state.write();
+                                                st.host_public_confirm_open = true;
+                                                st.host_public_target = desired;
+                                                st.public_toggle_rev = st.public_toggle_rev.saturating_add(1);
+                                                st.local_host_error.clear();
+                                                return;
+                                            }
+                                            state.write().local_host_busy = true;
+                                            let exe = exe_public.clone();
+                                            let tx = state.read().tx.clone();
+                                            std::thread::spawn(move || {
+                                                let stop = AtomicBool::new(false);
+                                                let result = settings::set_local_public(&exe, desired, None, &stop);
+                                                let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                                    kind: HostUpdateKind::Public,
+                                                    result,
+                                                    notice: if desired { "已开启公网直连" } else { "已关闭公网直连" },
+                                                    clear_passwords: false,
+                                                });
+                                            });
+                                        },
+                                    }
                                 }
-                                state.write().local_host_busy = true;
-                                let exe = exe_public.clone();
-                                let tx = state.read().tx.clone();
-                                std::thread::spawn(move || {
-                                    let stop = AtomicBool::new(false);
-                                    let result = settings::set_local_public(&exe, desired, None, &stop);
-                                    let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                        result,
-                                        notice: if desired { "已开启公网直连" } else { "已关闭公网直连" },
-                                        clear_passwords: false,
-                                    });
-                                });
-                            },
+                            }
                         }
                     }
                     if public_confirm_open {
@@ -2156,7 +2230,7 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                 class: "p-btn p-primary",
                                 disabled: busy,
                                 onclick: move |_| {
-                                    let pwd = state.read().host_public_pwd_input.clone();
+                                    let pwd = Zeroizing::new(state.read().host_public_pwd_input.clone());
                                     state.write().local_host_busy = true;
                                     let exe = exe_public_confirm.clone();
                                     let tx = state.read().tx.clone();
@@ -2164,6 +2238,7 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                         let stop = AtomicBool::new(false);
                                         let result = settings::set_local_public(&exe, public_target, Some(&pwd), &stop);
                                         let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                            kind: HostUpdateKind::Public,
                                             result,
                                             notice: if public_target { "已开启公网直连" } else { "已关闭公网直连" },
                                             clear_passwords: true,
@@ -2178,7 +2253,8 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                 onclick: move |_| {
                                     let mut st = state.write();
                                     st.host_public_confirm_open = false;
-                                    st.host_public_pwd_input.clear();
+                                    st.public_toggle_rev += 1;
+                                    st.host_public_pwd_input.zeroize();
                                 },
                                 "取消"
                             }
@@ -2558,6 +2634,9 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
                 if st.modal == ModalKind::AuthPrompt {
                     st.pending_prompt = None;
                 }
+                if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt) {
+                    clear_host_passwords(&mut st);
+                }
                 st.modal = ModalKind::None;
             },
             section {
@@ -2578,6 +2657,9 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
                                 let mut st = state.write();
                                 if st.modal == ModalKind::AuthPrompt {
                                     st.pending_prompt = None;
+                                }
+                                if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt) {
+                                    clear_host_passwords(&mut st);
                                 }
                                 st.modal = ModalKind::None;
                             },
@@ -2897,7 +2979,11 @@ fn render_history_routes_modal(
             button {
                 r#type: "button",
                 class: "p-btn p-ghost",
-                onclick: move |_| { state.write().modal = ModalKind::None; },
+                onclick: move |_| {
+                    let mut st = state.write();
+                    clear_host_passwords(&mut st);
+                    st.modal = ModalKind::None;
+                },
                 "关闭"
             }
         }
@@ -3178,21 +3264,23 @@ fn render_pairing_modal(mut state: Signal<MatteUiState>) -> Element {
 fn send_prompt_decision(
     mut state: Signal<MatteUiState>,
     decision: &'static str,
-    password: Option<String>,
+    password: Option<Zeroizing<String>>,
 ) {
     let mut st = state.write();
     if let Some(mut p) = st.pending_prompt.take() {
+        p.password_input.zeroize();
         if let Some(tx) = p.reply.take() {
             let _ = tx.send(Answer {
                 id: p.prompt.id,
                 decision,
-                password,
+                password: password.map(|s| s.to_string()),
                 sequence: None,
                 text: None,
                 applied: false,
             });
         }
     }
+    clear_host_passwords(&mut st);
     st.modal = ModalKind::None;
 }
 
@@ -3230,10 +3318,10 @@ fn render_auth_prompt_modal(mut state: Signal<MatteUiState>) -> Element {
                     r#type: "password",
                     autocomplete: "off",
                     placeholder: "输入 Host 安全密码",
-                    value: "{pwd}",
+                    value: "{pwd.as_str()}",
                     oninput: move |e| {
                         if let Some(p) = state.write().pending_prompt.as_mut() {
-                            p.password_input = e.value();
+                            p.password_input = Zeroizing::new(e.value());
                         }
                     },
                 }
@@ -4777,7 +4865,11 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
             button {
                 r#type: "button",
                 class: "p-btn p-ghost",
-                onclick: move |_| { state.write().modal = ModalKind::None; },
+                onclick: move |_| {
+                    let mut st = state.write();
+                    clear_host_passwords(&mut st);
+                    st.modal = ModalKind::None;
+                },
                 "关闭"
             }
             if scope == SettingsScope::Client && tab == SettingsTab::Stream && !dev_id.is_empty() {
@@ -4811,11 +4903,14 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
     let host_tab = s.host_tab;
     let host_langs = s.host_languages.clone();
     let busy = s.local_host_busy;
+    let local_host_err = s.local_host_error.clone();
     let cur_pwd = s.host_cur_pwd_input.clone();
     let new_pwd = s.host_new_pwd_input.clone();
     let pwd_err = s.host_pwd_error.clone();
     let action_pwd = s.host_action_pwd_input.clone();
     let host_port_custom = s.host_port_custom_enabled;
+    let public_rev = s.public_toggle_rev;
+    let port_rev = s.host_port_toggle_rev;
     let host_port_input = s.host_port_input.clone();
     let host_port_err = s.host_port_error.clone();
     let devices = s.auth_devices.clone();
@@ -4855,9 +4950,9 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                     "未检测到本机被控组件"
                 } else if host.ready {
                     if host.active_stream_count > 0 {
-                        "正在被远程连接 ({host.active_stream_count}) · 端口 {port_now}/{port_now + 1}"
+                        "正在被远程连接 ({host.active_stream_count}) · 端口 {port_now}/{port_now.saturating_add(1)}"
                     } else {
-                        "本机被控服务已就绪 · 端口 {port_now}/{port_now + 1}"
+                        "本机被控服务已就绪 · 端口 {port_now}/{port_now.saturating_add(1)}"
                     }
                 } else {
                     "正在启动本机被控服务…"
@@ -4872,9 +4967,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                     class: "p-text-button",
                     disabled: busy || !host.installed,
                     onclick: move |_| {
-                        spawn_host_action(state, "refreshStatus", "已刷新本机被控状态");
-                        spawn_load_authorized_devices(state);
-                        spawn_load_host_languages(state);
+                        spawn_refresh_host_all(state);
                     },
                     "刷新"
                 }
@@ -4908,6 +5001,34 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                     spawn_load_host_languages(state);
                 },
                 "文件与服务"
+            }
+        }
+
+        if !local_host_err.is_empty() {
+            div { class: "p-banner p-error", role: "alert",
+                Icon { kind: IconKind::CircleAlert, size: 16 }
+                span { "{local_host_err}" }
+            }
+        }
+
+        if host.has_password {
+            div { class: "p-modal-group", style: "padding-top: 10px; padding-bottom: 10px;",
+                label { class: "p-form-field", style: "margin-top: 0;",
+                    "操作授权密码（设备信任、公网直连、端口及敏感主机操作前填写）"
+                }
+                input {
+                    class: "p-field",
+                    r#type: "password",
+                    placeholder: "输入本机连接密码",
+                    value: "{action_pwd}",
+                    oninput: move |e| {
+                        let mut st = state.write();
+                        st.host_action_pwd_input = e.value();
+                        st.local_host_error.clear();
+                        st.host_port_error.clear();
+                        st.auth_devices_error.clear();
+                    },
+                }
             }
         }
 
@@ -4957,7 +5078,10 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                             onclick: move |_| {
                                 let (cur, next) = {
                                     let st = state.read();
-                                    (st.host_cur_pwd_input.clone(), st.host_new_pwd_input.clone())
+                                    (
+                                        Zeroizing::new(st.host_cur_pwd_input.clone()),
+                                        Zeroizing::new(st.host_new_pwd_input.clone()),
+                                    )
                                 };
                                 if next.len() < 8 || next.len() > 128 {
                                     state.write().host_pwd_error = "请输入 8 到 128 个字符的连接密码。".to_string();
@@ -4975,6 +5099,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                     let cur_opt = if host.has_password { Some(cur.as_str()) } else { None };
                                     let result = settings::set_local_password(&exe, cur_opt, &next, &stop);
                                     let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                        kind: HostUpdateKind::Password,
                                         result,
                                         notice: "本机连接密码已更新",
                                         clear_passwords: true,
@@ -4991,21 +5116,6 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
 
                 section { class: "p-modal-group",
                     div { class: "p-modal-group-title", "新设备 4 位码配对与已授权设备 ({devices.len()})" }
-                    if host.has_password {
-                        label { class: "p-form-field", style: "margin-top: 2px;", "操作授权密码（用于下方设备信任 / 移除与网络开关）" }
-                        input {
-                            class: "p-field",
-                            r#type: "password",
-                            placeholder: "输入本机连接密码后直接操作授权列表",
-                            value: "{action_pwd}",
-                            oninput: move |e| {
-                                let mut st = state.write();
-                                st.host_action_pwd_input = e.value();
-                                st.host_port_error.clear();
-                                st.auth_devices_error.clear();
-                            },
-                        }
-                    }
                     div { class: "p-inline-actions", style: "margin-top: 8px;",
                         input {
                             class: "p-field",
@@ -5084,7 +5194,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                                 class: if trusted { "p-btn p-secondary" } else { "p-btn p-ghost" },
                                                 disabled: loading,
                                                 onclick: move |_| {
-                                                    let pwd = state.read().host_action_pwd_input.clone();
+                                                    let pwd = Zeroizing::new(state.read().host_action_pwd_input.clone());
                                                     if has_pwd && pwd.is_empty() {
                                                         state.write().auth_devices_error = "请在上方「操作授权密码」中输入连接密码。".to_string();
                                                         return;
@@ -5109,7 +5219,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                                 class: "p-btn p-danger",
                                                 disabled: loading,
                                                 onclick: move |_| {
-                                                    let pwd = state.read().host_action_pwd_input.clone();
+                                                    let pwd = Zeroizing::new(state.read().host_action_pwd_input.clone());
                                                     if has_pwd && pwd.is_empty() {
                                                         state.write().auth_devices_error = "请在上方「操作授权密码」中输入连接密码。".to_string();
                                                         return;
@@ -5291,51 +5401,52 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                             "Tailscale 未连接或未安装（跨网自动通过 P2P 打洞直连）。"
                         }
                     }
-                    if host.has_password {
-                        label { class: "p-form-field", style: "margin-top: 8px;", "操作授权密码（修改公网直连与被控端口需验证）" }
-                        input {
-                            class: "p-field",
-                            r#type: "password",
-                            placeholder: "输入本机连接密码",
-                            value: "{action_pwd}",
-                            oninput: move |e| {
-                                let mut st = state.write();
-                                st.host_action_pwd_input = e.value();
-                                st.host_port_error.clear();
-                            },
-                        }
-                    }
                     label { class: "p-setting-row",
                         span {
                             "允许公网直连"
                             small { "允许从其他网络发起 P2P 或公网连接请求" }
                         }
-                        input {
-                            class: "p-switch",
-                            r#type: "checkbox",
-                            disabled: busy || !host.ready,
-                            checked: host.public_enabled,
-                            onchange: move |e| {
-                                let desired = e.checked();
-                                let pwd = state.read().host_action_pwd_input.clone();
-                                if host.has_password && pwd.is_empty() {
-                                    state.write().host_port_error = "请先在上方输入本机连接密码。".to_string();
-                                    return;
+                        for _k in [format!("{public_rev}-{}", host.public_enabled)] {
+                            {
+                                let exe_pub = exe_pub.clone();
+                                let tx_pub = tx_pub.clone();
+                                rsx! {
+                                    input {
+                                        key: "{_k}",
+                                        class: "p-switch",
+                                        r#type: "checkbox",
+                                        disabled: busy || !host.ready,
+                                        checked: host.public_enabled,
+                                        onchange: move |e| {
+                                            let desired = e.checked();
+                                            let pwd = Zeroizing::new(state.read().host_action_pwd_input.clone());
+                                            if host.has_password && pwd.is_empty() {
+                                                let mut st = state.write();
+                                                st.host_port_error = "请先在上方输入本机连接密码。".to_string();
+                                                st.local_host_error = st.host_port_error.clone();
+                                                st.public_toggle_rev = st.public_toggle_rev.saturating_add(1);
+                                                drop(st);
+                                                announce(state, "请先输入本机连接密码");
+                                                return;
+                                            }
+                                            state.write().local_host_busy = true;
+                                            let exe = exe_pub.clone();
+                                            let tx = tx_pub.clone();
+                                            std::thread::spawn(move || {
+                                                let stop = AtomicBool::new(false);
+                                                let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
+                                                let result = settings::set_local_public(&exe, desired, pwd_opt, &stop);
+                                                let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                                    kind: HostUpdateKind::Public,
+                                                    result,
+                                                    notice: if desired { "已开启公网直连" } else { "已关闭公网直连" },
+                                                    clear_passwords: false,
+                                                });
+                                            });
+                                        },
+                                    }
                                 }
-                                state.write().local_host_busy = true;
-                                let exe = exe_pub.clone();
-                                let tx = tx_pub.clone();
-                                std::thread::spawn(move || {
-                                    let stop = AtomicBool::new(false);
-                                    let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
-                                    let result = settings::set_local_public(&exe, desired, pwd_opt, &stop);
-                                    let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                        result,
-                                        notice: if desired { "已开启公网直连" } else { "已关闭公网直连" },
-                                        clear_passwords: false,
-                                    });
-                                });
-                            },
+                            }
                         }
                     }
                     label { class: "p-setting-row",
@@ -5343,40 +5454,60 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                             "启用高级自定义被控端口"
                             small { "默认端口 {crate::devices::DEFAULT_PORT}，修改后会重启本机串流服务" }
                         }
-                        input {
-                            class: "p-switch",
-                            r#type: "checkbox",
-                            disabled: busy || !host.ready,
-                            checked: host_port_custom,
-                            onchange: move |e| {
-                                let on = e.checked();
-                                {
-                                    let mut st = state.write();
-                                    st.host_port_custom_enabled = on;
-                                    st.host_port_dirty = true;
-                                    st.host_port_error.clear();
-                                }
-                                if !on {
-                                    let pwd = state.read().host_action_pwd_input.clone();
-                                    if host.has_password && pwd.is_empty() {
-                                        state.write().host_port_error = "恢复默认端口需在上方输入本机连接密码。".to_string();
-                                        return;
+                        for _k in [format!("{port_rev}-{host_port_custom}")] {
+                            {
+                                let exe_port_reset = exe_port_reset.clone();
+                                let tx_port_reset = tx_port_reset.clone();
+                                rsx! {
+                                    input {
+                                        key: "{_k}",
+                                        class: "p-switch",
+                                        r#type: "checkbox",
+                                        disabled: busy || !host.ready,
+                                        checked: host_port_custom,
+                                        onchange: move |e| {
+                                            let on = e.checked();
+                                            if !on {
+                                                let pwd = Zeroizing::new(state.read().host_action_pwd_input.clone());
+                                                if host.has_password && pwd.is_empty() {
+                                                    let mut st = state.write();
+                                                    st.host_port_error = "恢复默认端口需在上方输入本机连接密码。".to_string();
+                                                    st.local_host_error = st.host_port_error.clone();
+                                                    st.host_port_toggle_rev = st.host_port_toggle_rev.saturating_add(1);
+                                                    drop(st);
+                                                    announce(state, "恢复默认端口需先输入本机连接密码");
+                                                    return;
+                                                }
+                                                {
+                                                    let mut st = state.write();
+                                                    st.host_port_custom_enabled = false;
+                                                    st.host_port_dirty = true;
+                                                    st.host_port_error.clear();
+                                                    st.local_host_busy = true;
+                                                }
+                                                let exe = exe_port_reset.clone();
+                                                let tx = tx_port_reset.clone();
+                                                std::thread::spawn(move || {
+                                                    let stop = AtomicBool::new(false);
+                                                    let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
+                                                    let result = settings::set_local_host_port(&exe, None, pwd_opt, &stop);
+                                                    let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                                        kind: HostUpdateKind::Port,
+                                                        result,
+                                                        notice: "已恢复默认被控端口，正在重启串流服务",
+                                                        clear_passwords: false,
+                                                    });
+                                                });
+                                            } else {
+                                                let mut st = state.write();
+                                                st.host_port_custom_enabled = true;
+                                                st.host_port_dirty = true;
+                                                st.host_port_error.clear();
+                                            }
+                                        },
                                     }
-                                    state.write().local_host_busy = true;
-                                    let exe = exe_port_reset.clone();
-                                    let tx = tx_port_reset.clone();
-                                    std::thread::spawn(move || {
-                                        let stop = AtomicBool::new(false);
-                                        let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
-                                        let result = settings::set_local_host_port(&exe, None, pwd_opt, &stop);
-                                        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
-                                            result,
-                                            notice: "已恢复默认被控端口，正在重启串流服务",
-                                            clear_passwords: false,
-                                        });
-                                    });
                                 }
-                            },
+                            }
                         }
                     }
                     if host_port_custom {
@@ -5399,7 +5530,10 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                 onclick: move |_| {
                                     let (raw, pwd) = {
                                         let st = state.read();
-                                        (st.host_port_input.trim().to_string(), st.host_action_pwd_input.clone())
+                                        (
+                                            st.host_port_input.trim().to_string(),
+                                            Zeroizing::new(st.host_action_pwd_input.clone()),
+                                        )
                                     };
                                     let Ok(port) = raw.parse::<u16>() else {
                                         state.write().host_port_error = "请输入有效的数字端口。".to_string();
@@ -5425,6 +5559,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                         let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
                                         let result = settings::set_local_host_port(&exe, Some(port), pwd_opt, &stop);
                                         let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+                                            kind: HostUpdateKind::Port,
                                             result,
                                             notice: "被控端口已保存，正在重启串流服务",
                                             clear_passwords: false,
@@ -5552,6 +5687,7 @@ fn spawn_host_pref(
         let stop = AtomicBool::new(false);
         let result = settings::set_local_host_pref(&exe, name, value, &stop);
         let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+            kind: HostUpdateKind::General,
             result,
             notice,
             clear_passwords: false,
@@ -5564,16 +5700,67 @@ fn spawn_host_action(
     action: &'static str,
     notice: &'static str,
 ) {
-    let exe = state.read().exe_path.clone();
-    let tx = state.read().tx.clone();
+    let requires_pwd = matches!(
+        action,
+        "enableSsh" | "disableSsh" | "disableVdd" | "wingetVdd" | "openHostConsole"
+    );
+    let (exe, tx, pwd, has_pwd) = {
+        let s = state.read();
+        (
+            s.exe_path.clone(),
+            s.tx.clone(),
+            Zeroizing::new(s.host_action_pwd_input.clone()),
+            s.local_host.has_password,
+        )
+    };
+    if requires_pwd && has_pwd && pwd.is_empty() {
+        let msg = "请先在上方「操作授权密码」中输入本机连接密码。";
+        state.write().local_host_error = msg.to_string();
+        announce(state, msg);
+        return;
+    }
     state.write().local_host_busy = true;
     std::thread::spawn(move || {
         let stop = AtomicBool::new(false);
-        let result = settings::run_local_host_action(&exe, action, &stop);
+        let pwd_opt = (requires_pwd && !pwd.is_empty()).then_some(pwd.as_str());
+        let result = settings::run_local_host_action(&exe, action, pwd_opt, &stop);
         let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+            kind: HostUpdateKind::General,
             result,
             notice,
             clear_passwords: false,
+        });
+    });
+}
+
+fn spawn_refresh_host_all(mut state: Signal<MatteUiState>) {
+    let (exe, tx) = {
+        let s = state.read();
+        (s.exe_path.clone(), s.tx.clone())
+    };
+    {
+        let mut s = state.write();
+        s.local_host_busy = true;
+        s.auth_devices_loading = true;
+    }
+    std::thread::spawn(move || {
+        let stop = AtomicBool::new(false);
+        let result = settings::run_local_host_action(&exe, "refreshStatus", None, &stop);
+        let _ = tx.send(UiEvent::LocalHostSettingsUpdated {
+            kind: HostUpdateKind::General,
+            result,
+            notice: "已刷新本机被控状态",
+            clear_passwords: false,
+        });
+        let devices = settings::list_authorized_devices(&exe, &stop);
+        let _ = tx.send(UiEvent::AuthorizedDevicesLoaded {
+            result: devices,
+            notice: None,
+        });
+        let langs = settings::local_host_languages(&exe, &stop);
+        let _ = tx.send(UiEvent::HostLanguagesLoaded {
+            result: langs,
+            notice: None,
         });
     });
 }
@@ -5622,7 +5809,7 @@ fn spawn_change_authorized_device(
     mut state: Signal<MatteUiState>,
     fingerprint: String,
     command: &'static str,
-    password: Option<String>,
+    password: Option<Zeroizing<String>>,
     notice: &'static str,
 ) {
     let exe = state.read().exe_path.clone();
@@ -5634,7 +5821,7 @@ fn spawn_change_authorized_device(
             &exe,
             &fingerprint,
             command,
-            password.as_deref(),
+            password.as_deref().map(|s| s.as_str()),
             &stop,
         );
         let _ = tx.send(UiEvent::AuthorizedDevicesLoaded {

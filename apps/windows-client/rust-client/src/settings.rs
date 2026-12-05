@@ -171,18 +171,27 @@ pub(crate) fn local_host_installed(executable: &Path) -> bool {
     access::Target::beside(executable).is_some_and(|target| target.is_installed())
 }
 
-pub(crate) fn query_local_access_summary(executable: &Path, stop: &AtomicBool) -> LocalHostSummary {
+pub(crate) enum LocalHostPoll {
+    Ready(LocalHostSummary),
+    Offline(LocalHostSummary),
+    TransientBusy,
+}
+
+pub(crate) fn query_local_access_summary(executable: &Path, stop: &AtomicBool) -> LocalHostPoll {
     let Some(target) = access::Target::beside(executable) else {
-        return LocalHostSummary::default();
+        return LocalHostPoll::Offline(LocalHostSummary::default());
     };
     if !target.is_installed() {
-        return LocalHostSummary::default();
+        return LocalHostPoll::Offline(LocalHostSummary::default());
     }
     match target.request(access::Command::Status, stop) {
-        Ok(state) => LocalHostSummary::from_state(state),
-        Err(_) => LocalHostSummary {
-            installed: true,
-            ..LocalHostSummary::default()
+        Ok(state) => LocalHostPoll::Ready(LocalHostSummary::from_state(state)),
+        Err(_) => match target.check_pipe_state() {
+            access::ConnectFailure::NotRunning => LocalHostPoll::Offline(LocalHostSummary {
+                installed: true,
+                ..LocalHostSummary::default()
+            }),
+            _ => LocalHostPoll::TransientBusy,
         },
     }
 }
@@ -382,6 +391,7 @@ pub(crate) fn set_local_host_pref(
 pub(crate) fn run_local_host_action(
     executable: &Path,
     action: &str,
+    password: Option<&str>,
     stop: &AtomicBool,
 ) -> Result<LocalHostSummary, String> {
     let target = access::Target::beside(executable)
@@ -391,6 +401,7 @@ pub(crate) fn run_local_host_action(
         .request(
             access::Command::HostAction {
                 action: action.to_owned(),
+                password: password.map(|p| zeroize::Zeroizing::new(p.to_owned())),
             },
             stop,
         )

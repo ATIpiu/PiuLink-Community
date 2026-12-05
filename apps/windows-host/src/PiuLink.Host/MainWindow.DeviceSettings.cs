@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
+using System.Security.Principal;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -605,9 +606,23 @@ public partial class MainWindow
         return Task.CompletedTask;
     }
 
-    internal async Task ExecuteNativeHostActionAsync(string action, CancellationToken token)
+    internal async Task ExecuteNativeHostActionAsync(string action, string? password, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        var requiredLabel = action switch
+        {
+            "enableSsh" => "开启 OpenSSH 远程终端",
+            "disableSsh" => "关闭 OpenSSH 远程终端",
+            "disableVdd" => "停用虚拟超级屏",
+            "wingetVdd" => "安装虚拟显示驱动 (WinGet)",
+            "openHostConsole" => "打开独立 Host 控制台",
+            _ => null
+        };
+        if (requiredLabel is not null)
+        {
+            await VerifyControllerPasswordIfRequiredAsync(GetDeviceAccess(), password, requiredLabel, token);
+        }
+
         switch (action)
         {
             case "refreshStatus":
@@ -617,19 +632,24 @@ public partial class MainWindow
                 await ConfigureMicrophoneDeviceAsync(automatic: true);
                 break;
             case "createVdd":
-                await RunCreateVirtualDisplayAsync();
+                await RunCreateVirtualDisplayAsync(throwOnBlocked: true);
                 break;
             case "disableVdd":
-                await RunDisableVirtualDisplayAsync();
+                await RunDisableVirtualDisplayAsync(throwOnBlocked: true);
                 break;
             case "wingetVdd":
+            {
+                using var identity = WindowsIdentity.GetCurrent();
+                if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                    throw new InvalidOperationException("请使用普通权限运行或通过下载页安装虚拟屏驱动。");
                 Process.Start(new ProcessStartInfo(
                     "powershell.exe",
-                    "-NoProfile -Command \"winget install --id=VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements; Write-Host ''; Write-Host '安装完成后请回到 PiuLink 点击刷新状态。'; Pause\"")
+                    "-NoProfile -NonInteractive -Command \"winget install --id=VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements\"")
                 {
                     UseShellExecute = true
                 });
                 break;
+            }
             case "openVddReleases":
                 Process.Start(new ProcessStartInfo(OfficialLinks.VirtualDisplayDriverReleases)
                 {
@@ -643,7 +663,7 @@ public partial class MainWindow
                 await DisplayRecoveryJournal.RepairDesktopAsync();
                 break;
             case "disconnectStream":
-                await DisconnectActiveOrRetainedSessionAsync(confirmWhenStreaming: false);
+                await DisconnectActiveOrRetainedSessionAsync(confirmWhenStreaming: false, showDialogOnError: false);
                 break;
             case "installMic":
                 await ConfigureMicrophoneDeviceAsync(automatic: false);
@@ -660,11 +680,14 @@ public partial class MainWindow
                 await RefreshSshTerminalStatusAsync();
                 break;
             case "openWebAccess":
-                ShowHostWindowFromTray();
-                OpenWebAccess(this, new RoutedEventArgs());
+                _ = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    ShowHostWindowFromTray();
+                    OpenWebAccess(this, new RoutedEventArgs());
+                }));
                 break;
             case "openSendFiles":
-                SendFilesToPhone();
+                _ = Dispatcher.BeginInvoke(new Action(() => SendFilesToPhone()));
                 break;
             case "openInbox":
             {
@@ -681,8 +704,11 @@ public partial class MainWindow
                 Process.Start(new ProcessStartInfo("explorer.exe", _log.DirectoryPath) { UseShellExecute = true });
                 break;
             case "openHostConsole":
-                SetConsoleMode(showConsole: true);
-                ShowHostWindowFromTray();
+                _ = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    SetConsoleMode(showConsole: true);
+                    ShowHostWindowFromTray();
+                }));
                 break;
             default:
                 throw new InvalidOperationException("不支持的被控端操作。");
@@ -693,7 +719,7 @@ public partial class MainWindow
     internal async Task SetNativePublicAsync(bool enabled, string? password, CancellationToken token)
     {
         var access = GetDeviceAccess();
-        VerifyControllerPasswordIfRequired(access, password, "修改公网直连设置");
+        await VerifyControllerPasswordIfRequiredAsync(access, password, "修改公网直连设置", token);
         await access.SetPublicAsync(enabled, token);
         RefreshInviteRoute();
         UpdateMatteHomeSummary();
@@ -704,16 +730,16 @@ public partial class MainWindow
         if (!DeviceAccessAuthority.ValidPassword(newPassword))
             throw new InvalidOperationException("请输入 8 到 128 个字符的连接密码，不能全为空白或包含控制字符。");
         var access = GetDeviceAccess();
-        VerifyControllerPasswordIfRequired(access, currentPassword, "修改本机连接密码");
+        await VerifyControllerPasswordIfRequiredAsync(access, currentPassword, "修改本机连接密码", token);
         await access.SetPasswordAsync(newPassword, token);
         try { new WindowsCredentialStore().Write("PiuLink/ConnectionPassword/" + access.HostKey, new("local", newPassword)); }
         catch (System.ComponentModel.Win32Exception) { }
     }
 
-    internal Task SetNativeHostPortAsync(int? port, string? password, CancellationToken token)
+    internal async Task SetNativeHostPortAsync(int? port, string? password, CancellationToken token)
     {
         var access = GetDeviceAccess();
-        VerifyControllerPasswordIfRequired(access, password, "修改被控端口");
+        await VerifyControllerPasswordIfRequiredAsync(access, password, "修改被控端口", token);
         if (port is int value && !RustHostPortConfig.IsValidBasePort(value))
             throw new InvalidOperationException($"端口必须在 {RustHostPortConfig.MinPort} 到 {RustHostPortConfig.MaxPort} 之间。");
 
@@ -724,15 +750,21 @@ public partial class MainWindow
 
         if (RustHostPortConfig.AdminPort != previousAdminPort && ReadSunshineCredential() is { } credential)
         {
-            _ = RestartEngineOnPortAsync(previousAdminPort, credential, token);
+            await RestartEngineOnPortAsync(previousAdminPort, credential, token);
         }
-        return Task.CompletedTask;
+        if (_inviteSession is not null)
+        {
+            DisableInvitation();
+            EnableInvitation();
+        }
     }
 
     private static async Task RestartEngineOnPortAsync(int previousAdminPort, SunshineDeviceCredential credential, CancellationToken token)
     {
         try
         {
+            using var restartCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            restartCts.CancelAfter(TimeSpan.FromSeconds(6));
             var handler = new HttpClientHandler
             {
                 UseProxy = false,
@@ -740,17 +772,20 @@ public partial class MainWindow
             };
             using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
             using var api = new SunshineApiClient(http, new Uri($"https://127.0.0.1:{previousAdminPort}/"));
-            await api.RestartAsync(credential.Username, credential.Secret, token);
+            await api.RestartAsync(credential.Username, credential.Secret, restartCts.Token);
         }
         catch { }
     }
 
-    private static void VerifyControllerPasswordIfRequired(DeviceAccessCoordinator access, string? password, string actionLabel)
+    private static async Task VerifyControllerPasswordIfRequiredAsync(DeviceAccessCoordinator access, string? password, string actionLabel, CancellationToken token)
     {
         if (!access.Authority.HasPassword) return;
         if (string.IsNullOrEmpty(password))
             throw new InvalidOperationException($"请输入本机连接密码以确认「{actionLabel}」。");
-        if (!access.Authority.MatchesConfiguredPassword(password))
+        var check = await Task.Run(() => access.Authority.CheckConfiguredPasswordRateLimited(password), token);
+        if (check == LocalPasswordCheckStatus.RateLimited)
+            throw new InvalidOperationException("密码尝试次数过多，请一分钟后重试。");
+        if (check == LocalPasswordCheckStatus.Rejected)
             throw new InvalidOperationException("连接密码不正确，请重试。");
     }
 
@@ -761,7 +796,7 @@ public partial class MainWindow
         var device = access.Authority.GetDevices().FirstOrDefault(row => row.KeyFingerprint == fingerprint);
         if (device is null || trusted == device.Trusted) return NativeDeviceResult.Stale;
         var action = trusted switch { true => "设为信任", false => "取消信任", null => "移除设备" };
-        VerifyControllerPasswordIfRequired(access, password, action);
+        await VerifyControllerPasswordIfRequiredAsync(access, password, action, token);
         token.ThrowIfCancellationRequested();
         var changed = trusted is bool decision
             ? await access.ChangeTrustAsync(fingerprint, decision, token, expectedTrust: device.Trusted)

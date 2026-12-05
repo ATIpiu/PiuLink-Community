@@ -216,12 +216,14 @@ public sealed partial class MainWindow
                         enabledFlag.ValueKind == JsonValueKind.True;
                     if (!enabled)
                     {
+                        webFormError = "";
                         SaveConfiguredCustomPort(null);
                         status.Text = $"已恢复默认发现端口 {HostEndpoint.DefaultSunshineHttpPort}。";
                     }
                     else if (int.TryParse(Text("port")?.Trim(), out var parsedPort) &&
                              parsedPort is >= LanHostDiscoveryService.MinCustomPort and <= LanHostDiscoveryService.MaxCustomPort)
                     {
+                        webFormError = "";
                         SaveConfiguredCustomPort(parsedPort);
                         status.Text = $"已保存自定义默认端口 {parsedPort}。";
                     }

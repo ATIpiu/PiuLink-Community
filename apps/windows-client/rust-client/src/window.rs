@@ -519,7 +519,7 @@ enum WorkerMessage {
     FileStatus(String),
     FileFinished(Result<FileOutcome, String>),
     QrImported(Result<qr_import::Import, &'static str>),
-    LocalHostState(LocalHostSummary),
+    LocalHostState(crate::settings::LocalHostPoll),
     LocalInviteAction {
         show_qr: bool,
         result: Result<LocalHostSummary, String>,
@@ -578,9 +578,13 @@ unsafe fn complete_worker(hwnd: HWND, state: &RefCell<Window>) {
                 view.complete_qr(result);
                 return;
             }
-            Ok(WorkerMessage::LocalHostState(summary)) => {
+            Ok(WorkerMessage::LocalHostState(poll)) => {
                 view.local_host_polling = false;
-                view.local_host = summary;
+                if let crate::settings::LocalHostPoll::Ready(summary)
+                | crate::settings::LocalHostPoll::Offline(summary) = poll
+                {
+                    view.local_host = summary;
+                }
                 view.sync_local_host_controls();
                 if view.page == Page::Home {
                     let frame = Layout::read(view.root, view.fonts.dpi);

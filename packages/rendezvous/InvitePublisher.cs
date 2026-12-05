@@ -9,9 +9,9 @@ public static class InvitePublisher
 {
     public static string NewOwner() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
 
-    public static async Task<HostInvite> PublishAsync(string owner, CancellationToken token, string serviceBase = HostInvite.Base)
+    public static async Task<HostInvite> PublishAsync(string owner, CancellationToken token, string serviceBase = HostInvite.Base, int? httpPort = null)
     {
-        var id = await HostInvite.ReadHostIdAsync(IPAddress.Loopback, token).ConfigureAwait(false);
+        var id = await HostInvite.ReadHostIdAsync(IPAddress.Loopback, httpPort, token).ConfigureAwait(false);
         var addresses = LocalCandidates().Take(12).Select(ip => ip.ToString()).ToArray();
         var invite = HostInvite.FromOwner(owner, id, serviceBase);
         using var request = invite.Post("publish", owner);

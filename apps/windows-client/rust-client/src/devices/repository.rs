@@ -368,7 +368,7 @@ fn validate(profiles: &[Profile]) -> Result<(), String> {
         let device = profile.device()?;
         if !ids.insert(id)
             || device.name.trim().is_empty()
-            || Endpoint::parse(&device.address).is_err()
+            || Endpoint::parse_persisted(&device.address).is_err()
         {
             return Err(INVALID.into());
         }

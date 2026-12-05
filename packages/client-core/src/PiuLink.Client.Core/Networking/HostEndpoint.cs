@@ -57,7 +57,7 @@ public sealed record HostEndpoint(string Host, int Port)
             var endpoint = Parse(input, effectiveDefaultPort);
             if (HasExplicitPort(input)) return endpoint;
             var available = await new LanHostDiscoveryService().ProbeEndpointsAsync(
-                StandardEndpoints(endpoint.Host, customPort), token).ConfigureAwait(false);
+                StandardEndpoints(endpoint.Host, customPort), token, customPort).ConfigureAwait(false);
             if (available.Any(host => host.Address == endpoint.MoonlightTarget)) return endpoint;
             var standard = endpoint with { Port = DefaultSunshineHttpPort };
             if (available.Any(host => host.Address == standard.MoonlightTarget)) return standard;
@@ -67,7 +67,7 @@ public sealed record HostEndpoint(string Host, int Port)
         if (invite.IsDirectOnly)
         {
             progress?.Report(InviteConnectionStage.PublishedAddresses);
-            return Parse(await invite.ResolveAsync(null, token).ConfigureAwait(false), effectiveDefaultPort);
+            return Parse(await invite.ResolveAsync(null, token, preferredPort: customPort).ConfigureAwait(false), effectiveDefaultPort);
         }
 
         progress?.Report(InviteConnectionStage.ExistingTunnel);
@@ -77,7 +77,7 @@ public sealed record HostEndpoint(string Host, int Port)
             ct => DirectInviteClient.ConnectAsync(invite, ct, progress, tunnelCreated) : null;
         if (useP2p && punch != null) return Parse(await punch(token).ConfigureAwait(false), effectiveDefaultPort);
         progress?.Report(InviteConnectionStage.PublishedAddresses);
-        return Parse(await invite.ResolveAsync(cached, token, punch).ConfigureAwait(false), effectiveDefaultPort);
+        return Parse(await invite.ResolveAsync(cached, token, punch, customPort).ConfigureAwait(false), effectiveDefaultPort);
     }
 
     public string MoonlightTarget =>

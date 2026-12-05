@@ -56,7 +56,7 @@ var data = Environment.GetEnvironmentVariable("PIULINK_DATA")
 var sunshine = Environment.GetEnvironmentVariable("PIULINK_ENGINE_CONFIG")
     ?? Path.Combine(data, "config", "sunshine");
 var state = new HostState(data, sunshine);
-var invitations = new InviteRegistration(data);
+var invitations = new InviteRegistration(data, state);
 using var cancellation = new CancellationTokenSource();
 using var signal = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context => { context.Cancel = true; cancellation.Cancel(); });
 Console.CancelKeyPress += (_, eventArgs) => { eventArgs.Cancel = true; cancellation.Cancel(); };
@@ -124,7 +124,8 @@ try
             Print(new
             {
                 host = Environment.MachineName, platform = "linux", engineReady = webReady, display,
-                httpPort = state.HttpPort, customPort = state.CustomPort,
+                httpPort = state.ActiveHttpPort, configuredPort = state.HttpPort, customPort = state.CustomPort,
+                restartRequired = state.ActiveHttpPort != state.HttpPort,
                 encoder = Environment.GetEnvironmentVariable("PIULINK_ENCODER") ?? "auto",
                 captureBackend = LinuxDisplay.IsNiri ? "wlr" : "x11",
                 inputBackend, inputDeviceWritable = uinput,
@@ -136,18 +137,18 @@ try
             return webReady && display is not null && inputBackend != "unavailable" ? 0 : 1;
         }
         case ["port"]:
-            Print(new { httpPort = state.HttpPort, adminPort = state.AdminPort, customPort = state.CustomPort, defaultPort = HostState.DefaultHttpPort });
+            Print(new { httpPort = state.ActiveHttpPort, adminPort = state.ActiveAdminPort, configuredPort = state.HttpPort, customPort = state.CustomPort, defaultPort = HostState.DefaultHttpPort, restartRequired = state.ActiveHttpPort != state.HttpPort });
             break;
         case ["port", "default"]:
             state.SaveCustomPort(null);
-            Print(new { httpPort = state.HttpPort, adminPort = state.AdminPort, customPort = state.CustomPort, defaultPort = HostState.DefaultHttpPort });
+            Print(new { httpPort = state.ActiveHttpPort, adminPort = state.ActiveAdminPort, configuredPort = state.HttpPort, customPort = state.CustomPort, defaultPort = HostState.DefaultHttpPort, restartRequired = state.ActiveHttpPort != state.HttpPort });
             break;
         case ["port", var rawPort]:
             if (!int.TryParse(rawPort, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var customPort) ||
-                customPort is < HostState.MinCustomPort or > HostState.MaxCustomPort)
-                throw new ArgumentException($"Port must be between {HostState.MinCustomPort} and {HostState.MaxCustomPort}, or 'default'.");
+                !HostState.IsValidCustomPort(customPort))
+                throw new ArgumentException($"Port must be between {HostState.MinCustomPort} and {HostState.MaxCustomPort} without overlapping PiuLink service ports (48011/48012), or 'default'.");
             state.SaveCustomPort(customPort);
-            Print(new { httpPort = state.HttpPort, adminPort = state.AdminPort, customPort = state.CustomPort, defaultPort = HostState.DefaultHttpPort });
+            Print(new { httpPort = state.ActiveHttpPort, adminPort = state.ActiveAdminPort, configuredPort = state.HttpPort, customPort = state.CustomPort, defaultPort = HostState.DefaultHttpPort, restartRequired = state.ActiveHttpPort != state.HttpPort });
             break;
         case ["apps" or "clients" or "config"]:
             using (var control = new SunshineControl(state))

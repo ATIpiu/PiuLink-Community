@@ -169,7 +169,7 @@ fn original_host(history: &History, active: &TargetMetadata) -> Result<Option<Uu
     }
     match &active.invite_link {
         Some(link) => Ok(Some(crate::devices::Invite::parse(link)?.host_id)),
-        None => remembered_paired_host(&Endpoint::parse(&active.raw_address)?),
+        None => remembered_paired_host(&Endpoint::parse_persisted(&active.raw_address)?),
     }
 }
 

@@ -285,7 +285,7 @@ fn run_stream(
     ) {
         return Err("画面模式、编码或声道设置无效。".into());
     }
-    let address = crate::devices::Endpoint::parse(request.address)?.moonlight_target();
+    let address = crate::devices::Endpoint::parse_persisted(request.address)?.moonlight_target();
     let player = Player::find()?;
     let label = request.label.unwrap_or(&address);
     let announcement = match request.paired_route {

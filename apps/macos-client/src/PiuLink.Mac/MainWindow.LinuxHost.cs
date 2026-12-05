@@ -406,7 +406,9 @@ public sealed partial class MainWindow
                 try
                 {
                     Directory.CreateDirectory(inbox);
-                    Process.Start(new ProcessStartInfo("xdg-open", inbox) { UseShellExecute = true });
+                    var psi = new ProcessStartInfo("xdg-open") { UseShellExecute = false };
+                    psi.ArgumentList.Add(inbox);
+                    Process.Start(psi);
                 }
                 catch { state.Feedback = $"收件目录：{inbox}"; state.SyncUi?.Invoke(); }
             }
@@ -515,9 +517,9 @@ public sealed partial class MainWindow
         {
             var raw = customPortInput.Text?.Trim();
             if (!int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var port) ||
-                port is < LanHostDiscoveryService.MinCustomPort or > LanHostDiscoveryService.MaxCustomPort)
+                !IsValidLinuxCustomPort(port))
             {
-                portFeedback.Text = $"端口必须在 {LanHostDiscoveryService.MinCustomPort} 到 {LanHostDiscoveryService.MaxCustomPort} 之间。";
+                portFeedback.Text = $"端口必须在 {LanHostDiscoveryService.MinCustomPort} 到 {LanHostDiscoveryService.MaxCustomPort} 之间，且不能与内部服务端口 48011/48012 冲突。";
                 portFeedback.IsVisible = true;
                 return;
             }
@@ -1019,7 +1021,7 @@ public sealed partial class MainWindow
         {
             if (!closed) state.Feedback = "生成邀请超时，请检查网络与信令服务。";
         }
-        catch (Exception error) when (error is IOException or Win32Exception)
+        catch (Exception error) when (error is IOException or Win32Exception or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
         {
             if (!closed) state.Feedback = "生成邀请失败：" + error.Message;
         }
@@ -1058,12 +1060,23 @@ public sealed partial class MainWindow
             state.SyncUi?.Invoke();
             return;
         }
-        await clipboard.SetTextAsync(state.InviteLink);
-        if (!closed)
+        try
         {
-            state.Feedback = "已复制邀请链接。";
-            status.Text = "已复制本机邀请链接。";
-            state.SyncUi?.Invoke();
+            await clipboard.SetTextAsync(state.InviteLink);
+            if (!closed)
+            {
+                state.Feedback = "已复制邀请链接。";
+                status.Text = "已复制本机邀请链接。";
+                state.SyncUi?.Invoke();
+            }
+        }
+        catch (Exception error)
+        {
+            if (!closed)
+            {
+                state.Feedback = "复制邀请链接失败：" + error.Message;
+                state.SyncUi?.Invoke();
+            }
         }
     }
 
@@ -1153,6 +1166,17 @@ public sealed partial class MainWindow
             state.Busy = false;
             if (!closed) state.SyncUi?.Invoke();
         }
+    }
+
+    private static bool IsValidLinuxCustomPort(int port)
+    {
+        if (port is < LanHostDiscoveryService.MinCustomPort or > LanHostDiscoveryService.MaxCustomPort) return false;
+        int[] derived = [port, port - 5, port + 1, port + 9, port + 10, port + 11, port + 21];
+        foreach (var candidate in derived)
+        {
+            if (candidate is 48011 or 48012) return false;
+        }
+        return true;
     }
 
     private async Task<bool> SaveLinuxHostPortAsync(int? port)
@@ -1364,10 +1388,10 @@ public sealed partial class MainWindow
             var root = doc.RootElement;
             if (root.ValueKind == JsonValueKind.Object)
             {
-                state.PendingSshId = root.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
-                state.PendingSshFingerprint = root.TryGetProperty("fingerprint", out var fpEl) ? fpEl.GetString() : null;
-                var dev = root.TryGetProperty("device", out var dEl) ? dEl.GetString() : "远端设备";
-                var addr = root.TryGetProperty("address", out var aEl) ? aEl.GetString() : "";
+                state.PendingSshId = root.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String ? idEl.GetString() : null;
+                state.PendingSshFingerprint = root.TryGetProperty("fingerprint", out var fpEl) && fpEl.ValueKind == JsonValueKind.String ? fpEl.GetString() : null;
+                var dev = root.TryGetProperty("device", out var dEl) && dEl.ValueKind == JsonValueKind.String ? dEl.GetString() : "远端设备";
+                var addr = root.TryGetProperty("address", out var aEl) && aEl.ValueKind == JsonValueKind.String ? aEl.GetString() : "";
                 state.PendingSshSummary = !string.IsNullOrWhiteSpace(state.PendingSshId)
                     ? $"待审批：{dev} ({addr}) · 指纹 {state.PendingSshFingerprint}"
                     : "当前没有待审批的 SSH 密钥请求。";

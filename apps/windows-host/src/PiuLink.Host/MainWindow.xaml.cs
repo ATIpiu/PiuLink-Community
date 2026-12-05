@@ -3540,10 +3540,12 @@ public partial class MainWindow : Window
     private async void CreateVirtualDisplay_Click(object sender, RoutedEventArgs e) =>
         await RunCreateVirtualDisplayAsync();
 
-    internal async Task RunCreateVirtualDisplayAsync()
+    internal async Task RunCreateVirtualDisplayAsync(bool throwOnBlocked = false)
     {
         if (_virtualDisplayBusy || _remoteDisplaySettingsBusy || DisplayRecoveryJournal.Read()?.ManagedVirtual != null)
         {
+            if (throwOnBlocked)
+                throw new InvalidOperationException("正在执行其他显示操作，或当前有托管超级屏处于激活状态，请稍后再试。");
             return;
         }
 
@@ -3553,6 +3555,8 @@ public partial class MainWindow : Window
         VirtualDisplayActionStatusText.Text = "Waiting for Windows. Approve the administrator prompt to create the display…";
         VirtualDisplayActionStatusText.Foreground = ResourceBrush("PrimaryBrush");
 
+        bool busy = false;
+        string? failureMessage = null;
         try
         {
             var result = await _virtualDisplayControl.SetEnabledAsync(enabled: true);
@@ -3566,7 +3570,11 @@ public partial class MainWindow : Window
             await _log.WriteAsync(
                 $"Virtual display enable completed. Succeeded={result.Succeeded}; Cancelled={result.Cancelled}; Instance={result.Status.InstanceId ?? "none"}");
 
-            if (result.Succeeded)
+            if (!result.Succeeded)
+            {
+                failureMessage = result.Message;
+            }
+            else
             {
                 _displayInventoryRefreshAttempted = false;
                 await Task.Delay(TimeSpan.FromMilliseconds(900));
@@ -3579,33 +3587,43 @@ public partial class MainWindow : Window
         }
         catch (Exception exception)
         {
+            failureMessage = exception.Message;
             VirtualDisplayActionStatusText.Text = $"PiuLink could not create the display: {exception.Message}";
             VirtualDisplayActionStatusText.Foreground = ResourceBrush("ErrorBrush");
             await _log.WriteAsync($"Virtual display enable failed: {DescribeExceptionForLog(exception)}");
         }
         finally
         {
-            _virtualDisplayBusy = false;
+            _virtualDisplayBusy = busy;
             LoadVirtualDisplayStatus();
         }
+        if (throwOnBlocked && !string.IsNullOrWhiteSpace(failureMessage))
+            throw new InvalidOperationException(failureMessage);
     }
 
     private async void DisableVirtualDisplay_Click(object sender, RoutedEventArgs e) =>
         await RunDisableVirtualDisplayAsync();
 
-    internal async Task RunDisableVirtualDisplayAsync()
+    internal async Task RunDisableVirtualDisplayAsync(bool throwOnBlocked = false)
     {
         if (_virtualDisplayBusy || _remoteDisplaySettingsBusy || DisplayRecoveryJournal.Read()?.ManagedVirtual != null)
         {
+            if (throwOnBlocked)
+                throw new InvalidOperationException("正在执行其他显示操作，或托管超级屏尚未关闭，请稍后再试。");
             return;
         }
 
         if (_sunshineOverview?.ActiveStreamCount != 0)
         {
+            var reason = _sunshineOverview?.ActiveStreamCount > 0
+                ? "当前仍有客户端正在串流，请先断开串流后再停用虚拟超级屏。"
+                : WaitingForSessionState();
             VirtualDisplayActionStatusText.Text = _sunshineOverview?.ActiveStreamCount > 0
                 ? "A client is streaming now. End the stream before closing its display."
                 : WaitingForSessionState();
             VirtualDisplayActionStatusText.Foreground = ResourceBrush("WarningBrush");
+            if (throwOnBlocked)
+                throw new InvalidOperationException(reason);
             return;
         }
 
@@ -3615,6 +3633,7 @@ public partial class MainWindow : Window
         VirtualDisplayActionStatusText.Text = "Returning app windows to the primary display…";
         VirtualDisplayActionStatusText.Foreground = ResourceBrush("PrimaryBrush");
 
+        string? failureMessage = null;
         try
         {
             var primaryScreen = Forms.Screen.PrimaryScreen ?? Forms.Screen.AllScreens.FirstOrDefault();
@@ -3644,6 +3663,7 @@ public partial class MainWindow : Window
             }
             else
             {
+                failureMessage = result.Message;
                 VirtualDisplayActionStatusText.Text = result.Message;
                 VirtualDisplayActionStatusText.Foreground = result.Cancelled
                     ? ResourceBrush("WarningBrush")
@@ -3666,6 +3686,7 @@ public partial class MainWindow : Window
         }
         catch (Exception exception)
         {
+            failureMessage = exception.Message;
             VirtualDisplayActionStatusText.Text = $"PiuLink could not close the display: {exception.Message}";
             VirtualDisplayActionStatusText.Foreground = ResourceBrush("ErrorBrush");
             await _log.WriteAsync($"Virtual display disable failed: {DescribeExceptionForLog(exception)}");
@@ -3675,6 +3696,8 @@ public partial class MainWindow : Window
             _virtualDisplayBusy = false;
             LoadVirtualDisplayStatus();
         }
+        if (throwOnBlocked && !string.IsNullOrWhiteSpace(failureMessage))
+            throw new InvalidOperationException(failureMessage);
     }
 
     private void OpenVddReleases_Click(object sender, RoutedEventArgs e) =>

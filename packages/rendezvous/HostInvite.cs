@@ -61,14 +61,18 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
     public static HostInvite FromOwner(string owner, Guid id, string serviceBase = Base) => new(
         Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes($"{owner}\n{id:D}"))).ToLowerInvariant(), id, NormalizeService(serviceBase));
 
-    public HostInvite WithDeviceAccess(string owner, string hostKey, IEnumerable<IPAddress> addresses)
+    public HostInvite WithDeviceAccess(string owner, string hostKey, IEnumerable<IPAddress> addresses, int? port = null)
     {
         var key = Convert.FromHexString(owner);
         try
         {
             var secret = Convert.ToHexString(HMACSHA256.HashData(key,
                 Encoding.ASCII.GetBytes($"piulink-device-invite-v1\n{HostId:D}")));
-            var local = string.Join('~', addresses.Where(IsLocalHint).Distinct().Take(4).Select(address => address.ToString()));
+            var customPort = port is >= 1024 and <= 65514 && port != 48989 ? port : null;
+            var local = string.Join('~', addresses.Where(IsLocalHint).Distinct().Take(4).Select(address =>
+                customPort is int p
+                    ? (address.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{address}]:{p}" : $"{address}:{p}")
+                    : address.ToString()));
             return this with { HostKey = hostKey, AccessSecret = secret, LocalHints = local };
         }
         finally { CryptographicOperations.ZeroMemory(key); }
@@ -122,9 +126,12 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
             : ip.ScopeId == 0 && (b[0] >> 5 == 1 || (b[0] & 0xfe) == 0xfc);
     }
 
-    public static async Task<Guid> ReadHostIdAsync(IPAddress ip, CancellationToken token)
+    public static Task<Guid> ReadHostIdAsync(IPAddress ip, CancellationToken token) =>
+        ReadHostIdAsync(ip, (int?)null, token);
+
+    public static async Task<Guid> ReadHostIdAsync(IPAddress ip, int? preferredPort, CancellationToken token)
     {
-        foreach (int port in ProbePorts(null))
+        foreach (int port in ProbePorts(preferredPort))
         {
             if (await TryReadHostIdAsync(Direct, new IPEndPoint(ip, port), token).ConfigureAwait(false) is { } id)
                 return id;
@@ -166,18 +173,19 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
         return null;
     }
 
-    private async Task<IPEndPoint?> ProbeHintAsync(HttpClient client, IPEndPoint hint, CancellationToken token)
+    private async Task<IPEndPoint?> ProbeHintAsync(HttpClient client, IPEndPoint hint, int? preferredPort, CancellationToken token)
     {
         if (hint.Port == 0)
-            return await ProbeAsync(client, hint.Address, null, token).ConfigureAwait(false);
+            return await ProbeAsync(client, hint.Address, preferredPort, token).ConfigureAwait(false);
         return await TryReadHostIdAsync(client, hint, token).ConfigureAwait(false) == HostId ? hint : null;
     }
 
     public Task<string> ResolveAsync(string? cached, CancellationToken token,
-        Func<CancellationToken,Task<string>>? punch = null) => ResolveWithClientsAsync(cached, token, Direct, DirectoryClient, punch);
+        Func<CancellationToken,Task<string>>? punch = null, int? preferredPort = null) =>
+        ResolveWithClientsAsync(cached, token, Direct, DirectoryClient, punch, preferredPort);
 
     internal async Task<string> ResolveWithClientsAsync(string? cached, CancellationToken token,
-        HttpClient direct, HttpClient directory, Func<CancellationToken,Task<string>>? punch = null)
+        HttpClient direct, HttpClient directory, Func<CancellationToken,Task<string>>? punch = null, int? preferredPort = null)
     {
         token.ThrowIfCancellationRequested();
         var hints = string.IsNullOrEmpty(LocalHints)
@@ -191,14 +199,14 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
         else if (cached is not null && IPEndPoint.TryParse(cached, out var explicitEndpoint))
             previous = explicitEndpoint;
         if (!directOnly && previous is not null && IsCandidate(previous.Address) &&
-            await ProbeAsync(direct, previous.Address, previous.Port == 0 ? null : previous.Port, token)
+            await ProbeAsync(direct, previous.Address, previous.Port == 0 ? preferredPort : previous.Port, token)
                 .ConfigureAwait(false) is { } matched)
             return matched.ToString();
 
         if (hints.Length > 0)
         {
             using var stopHints = CancellationTokenSource.CreateLinkedTokenSource(token);
-            var pendingHints = hints.Select(hint => ProbeHintAsync(direct, hint, stopHints.Token)).ToList();
+            var pendingHints = hints.Select(hint => ProbeHintAsync(direct, hint, preferredPort, stopHints.Token)).ToList();
             try
             {
                 while (pendingHints.Count > 0)
@@ -237,7 +245,7 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
             throw new InvalidDataException("邀请与服务返回的 Host 信息不符。");
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         var pending = info.Addresses.Select(s => IPAddress.TryParse(s, out var ip) ? ip : null)
-            .OfType<IPAddress>().Where(IsCandidate).Distinct().Select(ip => ProbeAsync(direct, ip, null, stop.Token)).ToList();
+            .OfType<IPAddress>().Where(IsCandidate).Distinct().Select(ip => ProbeAsync(direct, ip, preferredPort, stop.Token)).ToList();
         try
         {
             while (pending.Count > 0)

@@ -71,7 +71,7 @@ internal static class Program
         var cssSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             Encoding.UTF8.GetBytes(markup[styleStart..styleEnd]))).ToLowerInvariant();
         Console.WriteLine("Windows stylesheet SHA256: " + cssSha);
-        Check(cssSha == "fb61efc334f530c4962ec62045204e9a719d288015c0e793203a70bc2bbabed2",
+        Check(cssSha == "120313d13d2150726fac170d3f2321fe1920f6287dc176c4cb6339bf953d1542",
             "the Mac browser directly imports the canonical Windows stylesheet");
         File.WriteAllText(Path.Combine(directory, "mac-matte.html"), markup);
         var repository = new JsonHostRepository(Path.Combine(directory, "matte-hosts.json"));

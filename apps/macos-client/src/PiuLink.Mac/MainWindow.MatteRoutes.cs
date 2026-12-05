@@ -242,7 +242,7 @@ public sealed partial class MainWindow
     private async Task SaveDefaultMacAddressAsync(HostProfile selected, string? address)
     {
         if (selected.InviteLink != null) throw new ArgumentException("邀请连接的默认地址由主机发布，请添加新的备用线路。");
-        string nextAddress = HostEndpoint.Parse(address ?? "").MoonlightTarget;
+        string nextAddress = HostEndpoint.Parse(address ?? "", EffectiveDefaultPort).MoonlightTarget;
         if (nextAddress == selected.Address) return;
         await repository.MutateAsync(previous =>
         {

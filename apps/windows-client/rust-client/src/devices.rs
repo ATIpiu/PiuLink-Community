@@ -87,6 +87,10 @@ impl Endpoint {
         Self::parse_with_default(input, configured_default_port())
     }
 
+    pub(crate) fn parse_persisted(input: &str) -> Result<Self, String> {
+        Self::parse_with_default(input, DEFAULT_PORT)
+    }
+
     pub(crate) fn parse_with_default(input: &str, default_port: u16) -> Result<Self, String> {
         let input = input.trim();
         let invalid = || "请输入有效的 IP 地址、主机名或 PiuLink 邀请链接。".to_owned();
@@ -130,7 +134,7 @@ impl Endpoint {
         } else {
             self.host.clone()
         };
-        if self.port == DEFAULT_PORT {
+        if self.port == DEFAULT_PORT && custom_port().is_none() {
             host
         } else {
             format!("{host}:{}", self.port)
@@ -232,7 +236,7 @@ pub(crate) fn resolve_metadata(
             (route.address().to_owned(), Some(route))
         }
         None => (
-            Endpoint::parse(&metadata.raw_address)?.moonlight_target(),
+            Endpoint::parse_persisted(&metadata.raw_address)?.moonlight_target(),
             None,
         ),
     };
@@ -384,7 +388,7 @@ pub(crate) fn save_invite_route(
         if invite.host_id != route.host_id() {
             return Err("该连接与邀请中的主机不符。".into());
         }
-        let endpoint = Endpoint::parse(route.address())?;
+        let endpoint = Endpoint::parse_persisted(route.address())?;
         store_device(
             validate_name(name)?,
             &endpoint,
@@ -451,7 +455,7 @@ fn edit_profile(
         .position(|profile| profile.id() == Some(id))
         .ok_or(repository::MISSING)?;
     let previous = profiles[index].device()?;
-    let previous_address = Endpoint::parse(&previous.address)?;
+    let previous_address = Endpoint::parse_persisted(&previous.address)?;
     let address_changed = !previous_address
         .moonlight_target()
         .eq_ignore_ascii_case(address);
@@ -481,7 +485,7 @@ fn ensure_address_available(
     if profiles.iter().any(|profile| {
         profile.id() != except
             && profile.string("address").is_some_and(|value| {
-                Endpoint::parse(value)
+                Endpoint::parse_persisted(value)
                     .is_ok_and(|endpoint| endpoint.moonlight_target().eq_ignore_ascii_case(address))
             })
     }) {
@@ -635,5 +639,37 @@ mod tests {
         );
         assert_eq!(profiles[1].string("macAddress"), None);
         assert_eq!(profiles[1].id(), Some(direct_id));
+    }
+
+    #[test]
+    fn custom_default_port_preserves_persisted_and_explicit_48989_targets() {
+        struct RestoreCache(u16);
+        impl Drop for RestoreCache {
+            fn drop(&mut self) {
+                CUSTOM_PORT_CACHE.store(self.0, Ordering::Release);
+            }
+        }
+        let prev = CUSTOM_PORT_CACHE.swap(50000, Ordering::AcqRel);
+        let _guard = RestoreCache(prev);
+
+        assert_eq!(configured_default_port(), 50000);
+        // Bare user input adopts configured custom port.
+        let manual = Endpoint::parse("192.168.1.42").unwrap();
+        assert_eq!(manual.port, 50000);
+        assert_eq!(manual.moonlight_target(), "192.168.1.42:50000");
+
+        // Persisted bare host keeps DEFAULT_PORT (48989) and retains explicit :48989.
+        let saved = Endpoint::parse_persisted("192.168.1.42").unwrap();
+        assert_eq!(saved.port, DEFAULT_PORT);
+        assert_eq!(saved.moonlight_target(), "192.168.1.42:48989");
+
+        // Explicit :48989 survives round-trip when custom port is active.
+        let explicit = Endpoint::parse("192.168.1.42:48989").unwrap();
+        assert_eq!(explicit.port, DEFAULT_PORT);
+        assert_eq!(explicit.moonlight_target(), "192.168.1.42:48989");
+        assert_eq!(
+            Endpoint::parse_persisted(&explicit.moonlight_target()).unwrap().port,
+            DEFAULT_PORT
+        );
     }
 }

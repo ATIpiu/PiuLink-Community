@@ -74,8 +74,9 @@ run)
     sink_module=
     capture=x11
     input_ready="$base/config/headless-input.ready"
+    active_port_file="$base/config/active-port"
     cleanup() {
-        rm -f -- "$input_ready"
+        rm -f -- "$input_ready" "$active_port_file"
         if (("${#pids[@]}")); then
             kill "${pids[@]}" 2>/dev/null || true
             wait "${pids[@]}" 2>/dev/null || true
@@ -146,9 +147,20 @@ run)
     if [[ -f "$custom_port_file" ]]; then
         raw_port=$(tr -d '[:space:]' < "$custom_port_file" 2>/dev/null || true)
         if [[ "$raw_port" =~ ^[1-9][0-9]{3,4}$ ]] && (( 10#$raw_port >= 1024 && 10#$raw_port <= 65514 )); then
-            host_port=$raw_port
+            p=$((10#$raw_port))
+            conflict=0
+            for derived in "$p" "$((p-5))" "$((p+1))" "$((p+9))" "$((p+10))" "$((p+11))" "$((p+21))"; do
+                if (( derived == 48011 || derived == 48012 )); then
+                    conflict=1
+                    break
+                fi
+            done
+            if (( conflict == 0 )); then
+                host_port=$p
+            fi
         fi
     fi
+    printf '%s\n' "$host_port" > "$active_port_file"
 
     config="$PIULINK_ENGINE_CONFIG/sunshine.conf"
     if [[ ! -f "$config" ]]; then

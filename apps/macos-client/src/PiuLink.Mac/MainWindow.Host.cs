@@ -188,6 +188,8 @@ public sealed partial class MainWindow
                 Available = host.IsAvailable,
                 Running = host.IsRunning,
                 Changing = changing,
+                CanStart = launch.IsEnabled,
+                Error = actionMessage ?? host.LastError,
                 Port = port,
                 Addresses = preferred.Take(2).Select(ip => MacHostPortConfig.FormatEndpoint(ip, port)).ToArray(),
             };
@@ -804,7 +806,15 @@ public sealed partial class MainWindow
         {
             if (changing) return;
             var selectedDisplay = captureDisplay.SelectedItem as CaptureDisplayChoice;
-            if (start && (selectedDisplay is not { Available: true } || (useConfiguredMedia && !microphone.CanStart))) return;
+            if (start && (selectedDisplay is not { Available: true } || (useConfiguredMedia && !microphone.CanStart)))
+            {
+                actionMessage = selectedDisplay is not { Available: true }
+                    ? "未检测到可用显示器，请先检查采集权限或显示器设置。"
+                    : "虚拟音频/麦克风尚未就绪，请在独立控制台检查音频设置。";
+                SetHostFeedback(actionMessage);
+                RefreshHostState();
+                return;
+            }
             string? microphoneDeviceId = useConfiguredMedia ? microphone.DeviceId : null;
             SetHostFeedback(null);
             changing = true;

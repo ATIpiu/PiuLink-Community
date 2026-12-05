@@ -893,6 +893,19 @@ internal static class CompanionTests
         Check(requests == 2 && bonjour.Count == 1 && bonjour[0].HostId == identity &&
             bonjour[0].Address == "[fe80::2%7]:41715" && bonjour[0].Name == "Bonjour Host",
             "advertised endpoint, port, protocol status and host identity must agree");
+
+        using var legacyPreferredHttp = new HttpClient(new Handler(request => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                $"<root status_code=\"200\"><appversion>7.1</appversion><hostname>Dual Port</hostname><uniqueid>{identity:D}</uniqueid></root>")
+        })));
+        var deduped = await LanHostDiscoveryService.ProbeEndpointsAsync(
+            legacyPreferredHttp,
+            [new HostEndpoint("127.0.0.4", 47989), new HostEndpoint("127.0.0.4", 48989)],
+            default,
+            47989);
+        Check(deduped.Count == 1 && deduped[0].Address == "127.0.0.4:47989",
+            "explicit customPort 47989 must win dedup over 48989");
         var invite = new PiuLink.Rendezvous.HostInvite(new string('0', 64), identity);
         var attempts = new List<int>();
         using var inviteHttp = new HttpClient(new Handler(request =>
@@ -978,6 +991,29 @@ internal static class CompanionTests
             Check(stages.SequenceEqual(new[] { InviteConnectionStage.PublishedAddresses }),
                 "the regular entry point must skip tunnel reuse and P2P, even when explicitly requested");
         }
+
+        var customInvite = new PiuLink.Rendezvous.HostInvite(new string('0', 64), identity)
+            .WithDeviceAccess(new string('1', 64), new string('A', 64), [IPAddress.Parse("192.168.1.25")], 49100);
+        Check(customInvite.IsDirectOnly && customInvite.LocalHints == "192.168.1.25:49100",
+            "WithDeviceAccess must encode non-default custom port hints");
+        var defaultPortInvite = new PiuLink.Rendezvous.HostInvite(new string('0', 64), identity)
+            .WithDeviceAccess(new string('1', 64), new string('A', 64), [IPAddress.Parse("192.168.1.25")], 48989);
+        Check(!defaultPortInvite.IsDirectOnly && defaultPortInvite.LocalHints == "192.168.1.25",
+            "WithDeviceAccess on default port must preserve bare local hints");
+
+        attempts.Clear();
+        var customDirInvite = defaultPortInvite with { LocalHints = "192.168.2.8" };
+        using var customPortHttp = new HttpClient(new Handler(request =>
+        {
+            attempts.Add(request.RequestUri!);
+            var uri = request.RequestUri!;
+            var id = uri.Port == 49100 ? identity : Guid.Empty;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
+                $"<root status_code=\"200\"><uniqueid>{id:D}</uniqueid></root>") });
+        }));
+        var resolvedCustom = await customDirInvite.ResolveWithClientsAsync(null, default, customPortHttp, directory, Punch, preferredPort: 49100);
+        Check(resolvedCustom == "192.168.2.8:49100" && attempts.Count == 1,
+            "bare invitation hints must probe preferredPort first");
     }
 
     public static async Task VerifyBugfixContracts()

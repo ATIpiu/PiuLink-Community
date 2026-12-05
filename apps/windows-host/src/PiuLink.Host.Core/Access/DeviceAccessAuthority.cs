@@ -21,6 +21,14 @@ public enum DeviceAccessStatus
     ApprovalTimedOut
 }
 
+public enum LocalPasswordCheckStatus
+{
+    NotConfigured,
+    Matched,
+    Rejected,
+    RateLimited
+}
+
 public sealed record DeviceAccessResult(DeviceAccessStatus Status, string? LaunchPermit = null, string? Method = null)
 {
     public override string ToString() => Status.ToString();
@@ -57,6 +65,7 @@ public sealed class DeviceAccessAuthority
     private readonly Dictionary<Guid, Challenge> _challenges = [];
     private readonly Dictionary<string, Permit> _permits = new(StringComparer.Ordinal);
     private readonly Queue<long> _failedPasswords = new();
+    private readonly Queue<long> _failedLocalPasswords = new();
     private DeviceAccessState _state;
     private byte[]? _invitationHash;
     private DateTimeOffset _invitationExpiry;
@@ -75,6 +84,47 @@ public sealed class DeviceAccessAuthority
     public bool HasPublicRecoveryCode { get { lock (_gate) return _state.PublicRecoveryHash is not null; } }
     public bool MatchesConfiguredPassword(string password) { lock (_gate) return CheckPassword(password); }
 
+    public LocalPasswordCheckStatus CheckConfiguredPasswordRateLimited(string? password)
+    {
+        byte[] salt;
+        byte[] expectedHash;
+        lock (_gate)
+        {
+            var now = _clock.GetTimestamp();
+            PurgeExpired(now);
+            if (_state.Password is not { } stored) return LocalPasswordCheckStatus.NotConfigured;
+            if (_failedLocalPasswords.Count >= AttemptsPerWindow) return LocalPasswordCheckStatus.RateLimited;
+            salt = stored.Salt;
+            expectedHash = stored.Hash;
+        }
+        if (password is null || !ValidPassword(password))
+        {
+            RecordLocalPasswordFailure();
+            return LocalPasswordCheckStatus.Rejected;
+        }
+        var hash = DerivePassword(password, salt);
+        bool matched;
+        try { matched = CryptographicOperations.FixedTimeEquals(hash, expectedHash); }
+        finally { CryptographicOperations.ZeroMemory(hash); }
+        if (matched)
+        {
+            lock (_gate) _failedLocalPasswords.Clear();
+            return LocalPasswordCheckStatus.Matched;
+        }
+        RecordLocalPasswordFailure();
+        return LocalPasswordCheckStatus.Rejected;
+    }
+
+    private void RecordLocalPasswordFailure()
+    {
+        lock (_gate)
+        {
+            var now = _clock.GetTimestamp();
+            PurgeExpired(now);
+            _failedLocalPasswords.Enqueue(now);
+        }
+    }
+
     public void SetPassword(string password)
     {
         if (!ValidPassword(password)) throw new ArgumentException("Use 8 to 128 characters for the connection password.", nameof(password));
@@ -86,6 +136,7 @@ public sealed class DeviceAccessAuthority
             _challenges.Clear();
             _permits.Clear();
             _failedPasswords.Clear();
+            _failedLocalPasswords.Clear();
         }
     }
 
@@ -360,6 +411,8 @@ public sealed class DeviceAccessAuthority
             _permits.Remove(pair.Key);
         while (_failedPasswords.TryPeek(out var oldest) && _clock.GetElapsedTime(oldest, now) >= PasswordWindow)
             _failedPasswords.Dequeue();
+        while (_failedLocalPasswords.TryPeek(out var localOldest) && _clock.GetElapsedTime(localOldest, now) >= PasswordWindow)
+            _failedLocalPasswords.Dequeue();
     }
 
     private ConnectedDevice? FindDevice(string key) => _state.Devices.FirstOrDefault(device => device.KeyFingerprint == key);

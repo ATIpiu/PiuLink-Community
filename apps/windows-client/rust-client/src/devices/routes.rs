@@ -151,7 +151,7 @@ impl Destination {
 
     fn remembered_host(&self) -> Result<Option<Uuid>, String> {
         match self {
-            Self::Direct { address } => remembered_paired_host(&Endpoint::parse(address)?),
+            Self::Direct { address } => remembered_paired_host(&Endpoint::parse_persisted(address)?),
             Self::Invite { .. } => self.invitation_host(),
         }
     }
@@ -239,14 +239,14 @@ impl History {
                         .as_deref()
                         .is_some_and(|value| date(value).is_none())
                     || match &route.destination {
-                        Destination::Direct { address } => Endpoint::parse(address).is_err(),
+                        Destination::Direct { address } => Endpoint::parse_persisted(address).is_err(),
                         Destination::Invite {
                             link,
                             cached_address,
                         } => {
                             link.is_empty()
                                 || (!cached_address.is_empty()
-                                    && Endpoint::parse(cached_address).is_err())
+                                    && Endpoint::parse_persisted(cached_address).is_err())
                         }
                     }
             })
@@ -310,7 +310,7 @@ impl StoredRoute {
         let (kind, address, default) = match &self.destination {
             Destination::Direct { address } => (
                 RouteKind::Direct,
-                Some(Endpoint::parse(address)?.moonlight_target()),
+                Some(Endpoint::parse_persisted(address)?.moonlight_target()),
                 "直接连接",
             ),
             Destination::Invite { .. } => (RouteKind::Invite, None, "PiuLink 邀请"),

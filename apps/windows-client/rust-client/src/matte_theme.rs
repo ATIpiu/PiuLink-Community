@@ -36,7 +36,7 @@ html, body, #main {
 
 #piulink-demo [hidden] { display: none !important; }
 #piulink-demo button, #piulink-demo input, #piulink-demo select, #piulink-demo textarea { font: inherit; }
-#piulink-demo button {
+:where(#piulink-demo button) {
   min-height: 34px;
   border-radius: 10px;
   border: 0;
@@ -437,7 +437,7 @@ html, body, #main {
 }
 
 .p-connect-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 20px; }
-.p-connect-button.p-btn {
+#piulink-demo .p-connect-button.p-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -454,8 +454,9 @@ html, body, #main {
   backdrop-filter: blur(12px);
   font-weight: 600;
 }
-.p-connect-button.p-btn:hover {
+#piulink-demo .p-connect-button.p-btn:hover {
   background: linear-gradient(145deg, #ffffffde, #f0f8f5b3);
+  color: #213b48;
   box-shadow: inset 0 1px 1px #ffffffe6, 0 7px 17px #38515c1f;
 }
 .p-cancel { background: transparent; padding: 10px 12px; }
@@ -908,7 +909,7 @@ html, body, #main {
   backdrop-filter: blur(16px);
   color: #f5f8f9;
   box-shadow: 0 10px 26px #1d2f2b2e;
-  animation: p-matte-sheet .18s both;
+  animation: p-toast-in .18s both;
 }
 
 .p-connecting .p-device-art { opacity: .65; }
@@ -935,4 +936,5 @@ html, body, #main {
 @keyframes p-matte-spin { to { transform: rotate(360deg); } }
 @keyframes p-matte-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes p-matte-sheet { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes p-toast-in { from { opacity: 0; transform: translate(-50%, 20px); } to { opacity: 1; transform: translate(-50%, 8px); } }
 "#;

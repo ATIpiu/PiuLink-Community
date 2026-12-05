@@ -92,6 +92,7 @@ internal sealed class LocalAccessServer : IDisposable
 
                 var mutation = request.Command is "trustDevice" or "revokeDeviceTrust" or "removeDevice";
                 if (mutation || request.Command == "hostAction") deadline.CancelAfter(TimeSpan.FromSeconds(100));
+                else if (request.Command is "setHostPort" or "setPassword" or "setPublic") deadline.CancelAfter(TimeSpan.FromSeconds(25));
                 using var watchStop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
                 Task monitor = mutation ? WatchRequesterAsync(pipe, deadline, watchStop.Token) : Task.CompletedTask;
                 Reply reply;
@@ -236,7 +237,7 @@ internal sealed class LocalAccessServer : IDisposable
                     await _window.SetNativeHostPrefAsync(prefName, prefVal, stop);
                     break;
                 case "hostAction" when request.ActionName is { Length: > 0 } actionName:
-                    await _window.ExecuteNativeHostActionAsync(actionName, stop);
+                    await _window.ExecuteNativeHostActionAsync(actionName, request.Password, stop);
                     break;
                 case "pair" when initial.Ready && request.Pin is { Length: 4 } pin &&
                     SunshineApiClient.IsValidPairingPin(pin) &&

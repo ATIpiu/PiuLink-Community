@@ -95,7 +95,9 @@ function hostHomeCard() {
     return '<aside class="p-host-home-card" aria-label="本机被控">' +
       '<div class="p-host-home-head"><div><div class="p-eyebrow" style="margin-bottom:4px"><span>本机被控</span></div>' +
       '<h2>让此电脑被连接</h2></div><span class="p-badge">独立主机</span></div>' +
-      '<p class="p-note" style="margin:0">Linux 客户端与主机分开安装。请在被控 Windows 或 macOS 电脑上开启 PiuLink 主机并分享二维码或邀请链接。</p>' +
+      '<p class="p-note" style="margin:0">' + (state.isMac
+        ? '本机被控组件暂未启用。请在完整主机设置检查录屏、辅助功能权限与采集显示器。'
+        : 'Linux 客户端与主机分开安装。请在被控 Windows 或 macOS 电脑上开启 PiuLink 主机并分享二维码或邀请链接。') + '</p>' +
       '<div class="p-connect-row" style="margin-top:4px">' +
       withAction('host','查看被控端指引','ArrowDownToLine','p-btn p-secondary') + '</div></aside>';
   }
@@ -104,10 +106,13 @@ function hostHomeCard() {
   const addrHtml = addrs.length
     ? '<div class="p-host-hint" style="margin-top:2px">局域网地址：' + addrs.map(esc).join(' · ') + '</div>'
     : '<div class="p-host-hint" style="margin-top:2px">打开本机被控工作区，生成连接二维码、P2P 邀请链接并管理连接密码与授权设备。</div>';
+  const hostErrHtml = !changing && hs.error
+    ? '<div class="p-banner p-error" role="alert" style="margin-top:6px">' + glyph('CircleAlert') + '<span>' + esc(hs.error) + '</span></div>'
+    : '';
   return '<aside class="p-host-home-card" aria-label="本机被控">' +
     '<div class="p-host-home-head"><div><div class="p-eyebrow" style="margin-bottom:4px"><span>本机被控</span></div>' +
     '<h2>让此电脑被连接</h2></div>' + badge + '</div>' +
-    addrHtml +
+    addrHtml + hostErrHtml +
     '<div class="p-host-quick-actions" style="margin-top:4px">' +
     withAction('host','二维码与邀请设置','QrCode','p-btn p-primary',disabled(state.busy)) +
     withAction('host-toggle',running ? '停止主机' : '启动主机','Power','p-btn p-secondary',disabled(changing || state.busy)) +

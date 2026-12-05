@@ -856,10 +856,12 @@ const state = {
     version: '0.3.371'
   },
   toastTimer: null,
+  customPortDraftEnabled: null,
+  customPortDraftValue: '',
 };
 
 function esc(s) {
-  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 function native() { return window.PiuLinkNative || null; }
@@ -1076,12 +1078,12 @@ function renderHome() {
           const oname = d.remark || d.name || '未命名电脑';
           return `
             <div class="p-device-row">
-              <button class="p-device-main" type="button" onclick="selectAndConnect('${esc(d.uuid)}')">
+              <button class="p-device-main" type="button" data-act="select-connect" data-uuid="${esc(d.uuid)}">
                 ${ico('monitor', 19)}
                 <span class="p-device-name">${esc(oname)}</span>
                 <span class="p-device-meta"><span class="p-dot ${os.dot}"></span><span>${esc(os.text)}</span></span>
               </button>
-              <button class="p-icon-button" type="button" aria-label="更多操作" onclick="openDeviceActions('${esc(d.uuid)}')">${ico('ellipsis', 18)}</button>
+              <button class="p-icon-button" type="button" aria-label="更多操作" data-act="device-actions" data-uuid="${esc(d.uuid)}">${ico('ellipsis', 18)}</button>
             </div>`;
         }).join('')}
       </div>
@@ -1100,18 +1102,18 @@ function renderHome() {
             <h1>${esc(displayName)}</h1>
             <div class="p-status ${st.cls}"><span class="p-dot ${st.dot}"></span><span>${esc(st.text)}</span></div>
             <div class="p-connect-row">
-              <button class="p-btn p-primary p-connect-button" type="button" onclick="primaryAction('${esc(primary.uuid)}')" ${isConn ? 'disabled' : ''}>
+              <button class="p-btn p-primary p-connect-button" type="button" data-act="primary-action" data-uuid="${esc(primary.uuid)}" ${isConn ? 'disabled' : ''}>
                 ${isConn ? ico('loader', 18, 'p-spinner') : ico('arrowUpRight', 18)}
                 <span>${esc(primaryBtnLabel)}</span>
               </button>
               ${isConn
                 ? `<button class="p-btn p-secondary p-apps-pill" type="button" onclick="cancelConnecting()">取消</button>`
-                : `<button class="p-more-pill" type="button" aria-label="设备操作" onclick="openDeviceActions('${esc(primary.uuid)}')">${ico('ellipsis', 19)}</button>`}
+                : `<button class="p-more-pill" type="button" aria-label="设备操作" data-act="device-actions" data-uuid="${esc(primary.uuid)}">${ico('ellipsis', 19)}</button>`}
             </div>
             ${isConn ? `<div class="p-progress"><span></span></div>` : ''}
             ${heroSub ? `<p class="p-hero-sub">${esc(heroSub)}</p>` : ''}
           </div>
-          <div class="p-device-art" onclick="primaryAction('${esc(primary.uuid)}')">
+          <div class="p-device-art" data-act="primary-action" data-uuid="${esc(primary.uuid)}">
             <div class="p-display-object">
               <div class="p-glass-screen"><div class="p-glass-mark">${PIULINK_MARK}</div></div>
               <div class="p-glass-neck"></div>
@@ -1175,27 +1177,36 @@ document.addEventListener('click', closeSettingsMenu);
 function openSettings() {
   closeSettingsMenu();
   loadSettingsFromNative();
+  state.customPortDraftEnabled = state.settings.customPort > 0;
+  state.customPortDraftValue = String(state.settings.customPort > 0 ? state.settings.customPort : (state.settings.defaultPort || 48989));
   openModal('settings');
 }
 
 function toggleCustomPort(checked) {
   if (!checked) {
+    state.customPortDraftEnabled = false;
     setPref('piulink_custom_http_port', 0);
     renderHome();
     showToast('已恢复默认端口 ' + (state.settings.defaultPort || 48989));
   } else {
-    state.settings.customPort = state.settings.customPort > 0 ? state.settings.customPort : (state.settings.defaultPort || 48989);
+    state.customPortDraftEnabled = true;
+    if (!state.customPortDraftValue) {
+      state.customPortDraftValue = String(state.settings.customPort > 0 ? state.settings.customPort : (state.settings.defaultPort || 48989));
+    }
     renderModal();
   }
 }
 
 function saveCustomPort() {
   const input = document.getElementById('custom-port-input');
-  const val = parseInt((input ? input.value : '').trim(), 10);
+  const raw = (input ? input.value : state.customPortDraftValue).trim();
+  const val = parseInt(raw, 10);
   if (!Number.isInteger(val) || val < 1024 || val > 65514) {
     showToast('请输入 1024 到 65514 之间的端口');
     return;
   }
+  state.customPortDraftEnabled = true;
+  state.customPortDraftValue = String(val);
   setPref('piulink_custom_http_port', val);
   renderHome();
   showToast('已保存自定义连接端口 ' + val);
@@ -1357,7 +1368,7 @@ function renderModal() {
       <div class="p-modal-body">
         <div class="p-banner">${ico('loader', 17, 'p-spinner')}<span>正在通过 mDNS 探测局域网主机…</span></div>
         ${online.length ? `<div class="p-modal-group">${online.map(x => `
-          <button class="p-list-item" type="button" onclick="closeModal(); selectAndConnect('${esc(x.uuid)}')">
+          <button class="p-list-item" type="button" data-act="discover-connect" data-uuid="${esc(x.uuid)}">
             ${ico('monitor', 19)}
             <span><strong>${esc(x.remark || x.name)}</strong><small>${esc(cleanRoute(x.activeAddress) || '局域网')}</small></span>
             ${ico('chevronRight', 17)}
@@ -1416,38 +1427,38 @@ function renderModal() {
       </div>
       <div class="p-modal-body">
         <div class="p-modal-group">
-          <button class="p-list-item" type="button" onclick="closeModal(); primaryAction('${esc(d.uuid)}')">
+          <button class="p-list-item" type="button" data-act="modal-primary" data-uuid="${esc(d.uuid)}">
             ${ico('monitor', 19)}<span><strong>进入桌面</strong><small>${esc(cleanRoute(d.activeAddress) || '自动探测最优路线')}</small></span>${ico('chevronRight', 17)}
           </button>
-          <button class="p-list-item" type="button" onclick="openAppsModal('${esc(d.uuid)}')">
+          <button class="p-list-item" type="button" data-act="open-apps" data-uuid="${esc(d.uuid)}">
             ${ico('grid', 19)}<span><strong>打开应用列表</strong><small>查看已发布应用或恢复正在运行的会话</small></span>${ico('chevronRight', 17)}
           </button>
           ${d.hasInvite ? `
-          <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().connectDesktop('${esc(d.uuid)}', true);">
+          <button class="p-list-item" type="button" data-act="connect-p2p" data-uuid="${esc(d.uuid)}">
             ${ico('radar', 19)}<span><strong>仅用 P2P 邀请重连</strong><small>跳过局域网探测，直接建立 P2P 隧道</small></span>${ico('chevronRight', 17)}
           </button>` : ''}
-          <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openDeviceRoutes('${esc(d.uuid)}');">
+          <button class="p-list-item" type="button" data-act="open-routes" data-uuid="${esc(d.uuid)}">
             ${ico('clock', 19)}<span><strong>连接路线选择</strong><small>手动切换直连地址、Tailscale 或历史路线</small></span>${ico('chevronRight', 17)}
           </button>
-          <button class="p-list-item" type="button" onclick="state.remarkInput = '${esc(d.remark || '')}'; openModal('edit_remark')">
+          <button class="p-list-item" type="button" data-act="open-remark" data-uuid="${esc(d.uuid)}">
             ${ico('settings2', 19)}<span><strong>修改设备备注</strong><small>${esc(d.remark ? '当前备注：' + d.remark : '为设备设置便于识别的名称')}</small></span>${ico('chevronRight', 17)}
           </button>
         </div>
         <div class="p-modal-group">
-          <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().wakeComputer('${esc(d.uuid)}');">
+          <button class="p-list-item" type="button" data-act="wake" data-uuid="${esc(d.uuid)}">
             ${ico('power', 19)}<span><strong>网络唤醒 (WOL)</strong><small>发送局域网魔术包唤醒睡眠主机</small></span>${ico('chevronRight', 17)}
           </button>
-          <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openSsh('${esc(d.uuid)}');">
+          <button class="p-list-item" type="button" data-act="ssh" data-uuid="${esc(d.uuid)}">
             ${ico('terminal', 19)}<span><strong>SSH 终端</strong><small>打开交互式远程命令终端</small></span>${ico('chevronRight', 17)}
           </button>
-          <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().sendFile('${esc(d.uuid)}');">
+          <button class="p-list-item" type="button" data-act="send-file" data-uuid="${esc(d.uuid)}">
             ${ico('send', 19)}<span><strong>发送文件到电脑</strong><small>通过加密通道高速发送本地文件</small></span>${ico('chevronRight', 17)}
           </button>
-          <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openAssistant('${esc(d.uuid)}');">
+          <button class="p-list-item" type="button" data-act="assistant" data-uuid="${esc(d.uuid)}">
             ${ico('alert', 19)}<span><strong>连接诊断助手</strong><small>排查端口、配对状态或网络连通性</small></span>${ico('chevronRight', 17)}
           </button>
           ${d.runningGameId && d.runningGameId !== 0 ? `
-          <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().quitRunningApp('${esc(d.uuid)}');">
+          <button class="p-list-item" type="button" data-act="quit-app" data-uuid="${esc(d.uuid)}">
             ${ico('power', 19)}<span><strong>退出正在运行的应用</strong><small>结束当前远端挂起会话</small></span>${ico('chevronRight', 17)}
           </button>` : ''}
         </div>
@@ -1487,7 +1498,7 @@ function renderModal() {
       </div>
       <div class="p-modal-foot">
         <button class="p-btn p-secondary" type="button" onclick="openModal('device_actions')">取消</button>
-        <button class="p-btn p-danger" type="button" onclick="closeModal(); if(native()) native().removeComputer('${esc(d.uuid)}');">确认移除</button>
+        <button class="p-btn p-danger" type="button" data-act="confirm-remove" data-uuid="${esc(d.uuid)}">确认移除</button>
       </div>`;
     return;
   }
@@ -1506,17 +1517,20 @@ function renderModal() {
         ${state.apps.error ? `<div class="p-banner p-error">${ico('alert', 17)}<span>${esc(state.apps.error)}</span></div>` : ''}
         ${list.length ? `
         <div class="p-modal-group" style="margin-top:10px;">
-          ${list.map(a => `
-            <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().launchApp('${esc(state.apps.uuid)}', ${a.id}, '${esc(a.name)}', ${!!a.hdr});">
+          ${list.map(a => {
+            const idx = state.apps.items.indexOf(a);
+            return `
+            <button class="p-list-item" type="button" data-act="launch-app" data-app-idx="${idx}">
               ${ico(a.running ? 'play' : 'grid', 18)}
               <span><strong>${esc(a.name)}</strong><small>${a.running ? '正在运行 · 点击恢复' : '点击启动串流'}</small></span>
               ${ico('chevronRight', 17)}
-            </button>`).join('')}
+            </button>`;
+          }).join('')}
         </div>` : ''}
         ${!state.apps.loading && !list.length && !state.apps.error ? '<p class="p-note">没有匹配的应用。</p>' : ''}
       </div>
       <div class="p-modal-foot">
-        <button class="p-btn p-secondary" type="button" onclick="closeModal(); if(native()) native().openAppList('${esc(state.apps.uuid)}', true);">打开原生应用页</button>
+        <button class="p-btn p-secondary" type="button" data-act="open-native-apps">打开原生应用页</button>
       </div>`;
     return;
   }
@@ -1558,18 +1572,23 @@ function renderModal() {
         </div>
         <div class="p-divider-label">高级网络端口（一般无需开启）</div>
         <div class="p-modal-group">
+          ${(() => {
+            const draftEnabled = state.customPortDraftEnabled !== null ? state.customPortDraftEnabled : (s.customPort > 0);
+            const draftVal = state.customPortDraftValue || String(s.customPort > 0 ? s.customPort : (s.defaultPort || 48989));
+            return `
           <div class="p-setting-row">
             <div>
               <div>使用自定义默认连接端口</div>
               <small>未开启时默认使用 PiuLink 端口 ${s.defaultPort || 48989}</small>
             </div>
-            <input class="p-switch" type="checkbox" ${s.customPort > 0 ? 'checked' : ''} onchange="toggleCustomPort(this.checked)">
+            <input class="p-switch" type="checkbox" ${draftEnabled ? 'checked' : ''} onchange="toggleCustomPort(this.checked)">
           </div>
-          ${s.customPort > 0 ? `
+          ${draftEnabled ? `
           <div class="p-port-row" style="padding:4px 0 8px;">
-            <input id="custom-port-input" class="p-field" type="number" min="1024" max="65514" value="${s.customPort}">
+            <input id="custom-port-input" class="p-field" type="number" min="1024" max="65514" value="${esc(draftVal)}" oninput="state.customPortDraftValue=this.value">
             <button class="p-btn p-secondary" type="button" onclick="saveCustomPort()">保存端口</button>
-          </div>` : ''}
+          </div>` : ''}`;
+          })()}
         </div>
         <div class="p-divider-label">更多原生工具与设置</div>
         <div class="p-modal-group">
@@ -1811,6 +1830,41 @@ function renderModal() {
       </div>`;
   }
 }
+
+document.addEventListener('click', function (e) {
+  const el = e.target && e.target.closest ? e.target.closest('[data-act]') : null;
+  if (!el) return;
+  const act = el.getAttribute('data-act');
+  const uuid = el.getAttribute('data-uuid') || '';
+  if (act === 'select-connect') { selectAndConnect(uuid); }
+  else if (act === 'discover-connect') { closeModal(); selectAndConnect(uuid); }
+  else if (act === 'primary-action') { primaryAction(uuid); }
+  else if (act === 'modal-primary') { closeModal(); primaryAction(uuid); }
+  else if (act === 'device-actions') { openDeviceActions(uuid); }
+  else if (act === 'open-apps') { openAppsModal(uuid); }
+  else if (act === 'connect-p2p') { closeModal(); if (native()) native().connectDesktop(uuid, true); }
+  else if (act === 'open-routes') { closeModal(); if (native()) native().openDeviceRoutes(uuid); }
+  else if (act === 'open-remark') {
+    const dev = state.devices.find(x => x.uuid === uuid);
+    state.remarkInput = dev && dev.remark ? dev.remark : '';
+    openModal('edit_remark');
+  }
+  else if (act === 'wake') { closeModal(); if (native()) native().wakeComputer(uuid); }
+  else if (act === 'ssh') { closeModal(); if (native()) native().openSsh(uuid); }
+  else if (act === 'send-file') { closeModal(); if (native()) native().sendFile(uuid); }
+  else if (act === 'assistant') { closeModal(); if (native()) native().openAssistant(uuid); }
+  else if (act === 'quit-app') { closeModal(); if (native()) native().quitRunningApp(uuid); }
+  else if (act === 'confirm-remove') { closeModal(); if (native()) native().removeComputer(uuid); }
+  else if (act === 'launch-app') {
+    const idx = parseInt(el.getAttribute('data-app-idx') || '-1', 10);
+    const app = idx >= 0 ? state.apps.items[idx] : null;
+    if (app && native()) {
+      closeModal();
+      native().launchApp(state.apps.uuid, app.id, app.name || '', !!app.hdr);
+    }
+  }
+  else if (act === 'open-native-apps') { closeModal(); if (native()) native().openAppList(state.apps.uuid, true); }
+});
 
 document.getElementById('brand-logo').innerHTML = PIULINK_MARK;
 document.getElementById('ico-top-plus').innerHTML = ico('plus', 17);

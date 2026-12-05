@@ -115,7 +115,29 @@ pub(super) enum Command {
     },
     HostAction {
         action: String,
+        password: Option<Zeroizing<String>>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConnectFailure {
+    NotRunning,
+    BusyOrTimeout,
+    Other,
+}
+
+impl Target {
+    pub fn check_pipe_state(&self) -> ConnectFailure {
+        if !self.0.is_file() {
+            return ConnectFailure::NotRunning;
+        }
+        match OpenOptions::new().read(true).write(true).open(PIPE) {
+            Ok(_) => ConnectFailure::Other,
+            Err(error) if error.raw_os_error() == Some(231) => ConnectFailure::BusyOrTimeout,
+            Err(error) if error.raw_os_error() == Some(2) => ConnectFailure::NotRunning,
+            Err(_) => ConnectFailure::Other,
+        }
+    }
 }
 
 impl Command {
@@ -358,6 +380,9 @@ fn decode(response: &[u8]) -> Result<State, String> {
     if state.device_outcome.is_some() && state.devices.is_none() {
         return Err("本机接收组件没有返回授权设备清单。".into());
     }
+    if state.host_port != 0 && !(1024..=65514).contains(&state.host_port) {
+        return Err("本机接收组件返回的端口无效。".into());
+    }
     Ok(State {
         ready: state.ready,
         enabled: state.enabled,
@@ -495,8 +520,9 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
             request.pref_value = Some(*value);
             "setHostPref"
         }
-        Command::HostAction { action } => {
+        Command::HostAction { action, password } => {
             request.action_name = Some(action.as_str());
+            request.password = password.as_ref().map(|p| p.as_str()).filter(|p| !p.is_empty());
             "hostAction"
         }
         Command::SetLanguage(code) if language_code(code) => {

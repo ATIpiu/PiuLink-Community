@@ -132,7 +132,7 @@ public partial class MainWindow
             return false;
         }
         allow.Click += (_, _) => {
-            if (selectTrust is not null || AcceptConfirmation()) dialog.DialogResult = true;
+            if (AcceptConfirmation()) dialog.DialogResult = true;
         };
         if (selectTrust is null) body.Children.Add(Buttons(deny, allow));
         else {
