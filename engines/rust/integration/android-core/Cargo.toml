@@ -28,6 +28,8 @@ libc = "0.2"
 piulink-tunnel = { path = "../../tunnel" }
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "thin"
+codegen-units = 1
 panic = "abort"
+strip = "debuginfo"

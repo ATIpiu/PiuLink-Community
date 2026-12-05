@@ -54,6 +54,7 @@ jobs:
           version=$(value CFBundleShortVersionString)
           binary="$app/$(value CFBundleExecutable)"
           lipo "$binary" -verify_arch arm64
+          xcrun strip -S "$binary"
           bash apps/ios-client/verify-rust-link.sh "$app"
           test -s "$app/PiuLinkMatte.html"
           stage=$(mktemp -d)
@@ -64,7 +65,7 @@ jobs:
           cp -R "$RUNNER_TEMP/iphone/PiuLink-Transport-Licenses" "$resources/"
           echo "Source, build recipe and pinned dependencies: https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/apps/ios-client" > "$resources/PiuLink-Source.txt"
           cd "$stage"
-          /usr/bin/zip -qry "$GITHUB_WORKSPACE/PiuLink-iOS-$version-arm64-unsigned.ipa" Payload
+          /usr/bin/zip -9qry "$GITHUB_WORKSPACE/PiuLink-iOS-$version-arm64-unsigned.ipa" Payload
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: piulink-ios-unsigned

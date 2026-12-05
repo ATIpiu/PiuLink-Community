@@ -78,6 +78,16 @@ def thin_and_strip_macho(root, arch):
         strip_macho_debug(path)
 
 
+def prune_qt_bloat(root):
+    """Remove headers, debug bundles, static archives, and qmake metadata before thinning/signing."""
+    for candidate in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        if candidate.name == "Headers" or candidate.suffix in (".dSYM", ".prl", ".a", ".debug"):
+            if candidate.is_symlink() or candidate.is_file():
+                candidate.unlink(missing_ok=True)
+            elif candidate.is_dir():
+                shutil.rmtree(candidate, ignore_errors=True)
+
+
 def gamepad_profile_entitlements(profile):
     if not isinstance(profile, dict) or not isinstance(profile.get("Entitlements"), dict):
         raise ValueError("The Host provisioning profile has no valid entitlements dictionary.")
@@ -340,7 +350,11 @@ def main():
             for entry in binaries.iterdir():
                 if entry.name != "PiuLink.Mac":
                     entry.rename(managed / entry.name)
+            thin_and_strip_macho(managed, arch)
             tunnel = managed / "piulink-direct"
+            for item in managed.rglob("*"):
+                if item.is_file() and not item.is_symlink() and item != tunnel and is_macho(item):
+                    sign(item, args.sign_identity)
             run("xcrun", "lipo", tunnel, "-verify_arch", arch)
             strip_macho_debug(tunnel)
             sign(tunnel, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.direct-tunnel")
@@ -354,6 +368,7 @@ def main():
             shutil.copy2(INSTALLERS.parent / "README.md", resources)
             receiver_copy = helpers / "PiuLinkStream.app"
             run("ditto", receiver, receiver_copy)
+            prune_qt_bloat(receiver_copy)
             thin_and_strip_macho(receiver_copy, arch)
             sign(receiver_copy, args.sign_identity, "--deep")
             signer = helpers / "PiuLinkDeviceSigner"

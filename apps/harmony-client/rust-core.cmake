@@ -33,4 +33,5 @@ add_custom_command(OUTPUT "${PIULINK_ARCHIVE}"
 add_custom_target(piulink_rust_archive DEPENDS "${PIULINK_ARCHIVE}")
 add_dependencies(moonlight_nativelib piulink_rust_archive)
 target_link_libraries(moonlight_nativelib PRIVATE "${PIULINK_ARCHIVE}")
+target_compile_options(moonlight_nativelib PRIVATE $<$<CONFIG:Release>:-ffunction-sections -fdata-sections>)
 target_link_options(moonlight_nativelib PRIVATE $<$<CONFIG:Release>:-Wl,--gc-sections -Wl,--strip-debug>)

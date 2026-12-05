@@ -195,7 +195,7 @@ def compress_deb_payload(package: Path):
                 last = end
         # Single standard XZ stream. The decoder and package manager need no extensions.
         with tar.open("rb") as source, (folder / "data.tar.xz").open("wb") as out:
-            subprocess.run(["xz", "-T1", "-3", "-c", "--block-list=" + ",".join(sizes)],
+            subprocess.run(["xz", "-T1", "-9", "-c", "--block-list=" + ",".join(sizes)],
                            stdin=source, stdout=out, check=True)
         subprocess.run(["ar", "rD", str(package.resolve()), "data.tar.xz"], cwd=folder, check=True)
 
@@ -281,7 +281,7 @@ def build(role, arch, version, args):
               + f"Description: {desc}\n")
         with tempfile.TemporaryDirectory(dir=output.parent) as staging:
             pending = Path(staging) / output.name
-            subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "-z3", "--build", str(root), str(pending)], check=True)
+            subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "-z9", "--build", str(root), str(pending)], check=True)
             compress_deb_payload(pending)
             os.replace(pending, output)
     print(output.name, output.stat().st_size, flush=True)

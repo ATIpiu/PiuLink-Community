@@ -45,6 +45,13 @@ def main():
             for candidate in (payload / "piulink-direct", payload / "engine/PiuLink-Stream"):
                 if candidate.is_file():
                     subprocess.run([strip_bin, "--strip-unneeded", str(candidate)], check=True)
+            for item in payload.rglob("*"):
+                if not item.is_file() or item.is_symlink():
+                    continue
+                if item.name.endswith(".so") or ".so." in item.name:
+                    with item.open("rb") as elf:
+                        if elf.read(4) == b"\x7fELF":
+                            subprocess.run([strip_bin, "--strip-debug", str(item)], check=False)
         staging_archive = Path(stage) / archive.name
         with tarfile.open(staging_archive, "w:gz", compresslevel=9) as bundle:
             for item in sorted(payload.rglob("*")):
