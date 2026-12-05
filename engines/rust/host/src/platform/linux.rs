@@ -1,6 +1,7 @@
 use std::{
     env,
-    process::{Child, Command, Stdio},
+    io::Write,
+    process::{Child, ChildStdin, Command, Stdio},
 };
 
 use anyhow::{Context, Result};
@@ -12,25 +13,88 @@ pub struct LinuxHostBackend;
 
 struct LinuxX11Input {
     display: String,
+    worker: Option<Child>,
+    stdin: Option<ChildStdin>,
 }
 
-impl InputSink for LinuxX11Input {
-    fn mouse_move_rel(&mut self, dx: i16, dy: i16) {
+impl LinuxX11Input {
+    fn new(display: String) -> Self {
+        let mut this = Self {
+            display,
+            worker: None,
+            stdin: None,
+        };
+        this.ensure_worker();
+        this
+    }
+
+    fn ensure_worker(&mut self) {
+        if self.stdin.is_some() {
+            return;
+        }
+        if let Ok(mut child) = Command::new("xdotool")
+            .env("DISPLAY", &self.display)
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            self.stdin = child.stdin.take();
+            self.worker = Some(child);
+        }
+    }
+
+    fn send_cmd(&mut self, line: &str, fallback_args: &[&str]) {
+        self.ensure_worker();
+        if let Some(stdin) = &mut self.stdin {
+            if stdin
+                .write_all(line.as_bytes())
+                .and_then(|()| stdin.write_all(b"\n"))
+                .and_then(|()| stdin.flush())
+                .is_ok()
+            {
+                return;
+            }
+        }
+        self.stdin = None;
+        if let Some(mut old) = self.worker.take() {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
         let _ = Command::new("xdotool")
             .env("DISPLAY", &self.display)
-            .args(["mousemove_relative", "--", &dx.to_string(), &dy.to_string()])
+            .args(fallback_args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
     }
+}
+
+impl Drop for LinuxX11Input {
+    fn drop(&mut self) {
+        self.stdin = None;
+        if let Some(mut child) = self.worker.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl InputSink for LinuxX11Input {
+    fn mouse_move_rel(&mut self, dx: i16, dy: i16) {
+        let xs = dx.to_string();
+        let ys = dy.to_string();
+        self.send_cmd(
+            &format!("mousemove_relative -- {xs} {ys}"),
+            &["mousemove_relative", "--", &xs, &ys],
+        );
+    }
 
     fn mouse_move_abs(&mut self, x: i16, y: i16, _ref_w: i16, _ref_h: i16) {
-        let _ = Command::new("xdotool")
-            .env("DISPLAY", &self.display)
-            .args(["mousemove", &x.max(0).to_string(), &y.max(0).to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let xs = x.max(0).to_string();
+        let ys = y.max(0).to_string();
+        self.send_cmd(&format!("mousemove {xs} {ys}"), &["mousemove", &xs, &ys]);
     }
 
     fn mouse_button(&mut self, down: bool, button: u8) {
@@ -43,55 +107,32 @@ impl InputSink for LinuxX11Input {
             _ => "1",
         };
         let action = if down { "mousedown" } else { "mouseup" };
-        let _ = Command::new("xdotool")
-            .env("DISPLAY", &self.display)
-            .args([action, xbtn])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        self.send_cmd(&format!("{action} {xbtn}"), &[action, xbtn]);
     }
 
     fn mouse_scroll(&mut self, clicks: i16) {
         let btn = if clicks >= 0 { "4" } else { "5" };
-        let _ = Command::new("xdotool")
-            .env("DISPLAY", &self.display)
-            .args(["click", btn])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        self.send_cmd(&format!("click {btn}"), &["click", btn]);
     }
 
     fn key_event(&mut self, vk_code: u16, down: bool) {
+        let action = if down { "keydown" } else { "keyup" };
         let keysym = match vk_code {
-            0x08 => "BackSpace",
-            0x09 => "Tab",
-            0x0D => "Return",
-            0x1B => "Escape",
-            0x20 => "space",
-            0x25 => "Left",
-            0x26 => "Up",
-            0x27 => "Right",
-            0x28 => "Down",
+            0x08 => "BackSpace".to_owned(),
+            0x09 => "Tab".to_owned(),
+            0x0D => "Return".to_owned(),
+            0x1B => "Escape".to_owned(),
+            0x20 => "space".to_owned(),
+            0x25 => "Left".to_owned(),
+            0x26 => "Up".to_owned(),
+            0x27 => "Right".to_owned(),
+            0x28 => "Down".to_owned(),
             c if (0x30..=0x39).contains(&c) || (0x41..=0x5A).contains(&c) => {
-                let ch = (c as u8 as char).to_ascii_lowercase().to_string();
-                let action = if down { "keydown" } else { "keyup" };
-                let _ = Command::new("xdotool")
-                    .env("DISPLAY", &self.display)
-                    .args([action, &ch])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-                return;
+                (c as u8 as char).to_ascii_lowercase().to_string()
             }
             _ => return,
         };
-        let action = if down { "keydown" } else { "keyup" };
-        let _ = Command::new("xdotool")
-            .env("DISPLAY", &self.display)
-            .args([action, keysym])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        self.send_cmd(&format!("{action} {keysym}"), &[action, &keysym]);
     }
 }
 
@@ -171,12 +212,22 @@ impl HostPlatformBackend for LinuxHostBackend {
             }
         };
 
+        let draw_mouse = match env::var("PIULINK_DRAW_MOUSE").as_deref() {
+            Ok("1") => "1",
+            _ => "0",
+        };
         let mut cmd = Command::new(ffmpeg);
         cmd.args([
             "-loglevel",
             "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
             "-f",
             "x11grab",
+            "-draw_mouse",
+            draw_mouse,
             "-framerate",
             &req.fps.max(1).to_string(),
             "-video_size",
@@ -208,6 +259,6 @@ impl HostPlatformBackend for LinuxHostBackend {
 
     fn open_input_sink(&self) -> Box<dyn InputSink> {
         let display = env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
-        Box::new(LinuxX11Input { display })
+        Box::new(LinuxX11Input::new(display))
     }
 }

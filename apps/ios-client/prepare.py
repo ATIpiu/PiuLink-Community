@@ -161,6 +161,22 @@ def main():
             raise ValueError("Unexpected Moonlight library iOS deployment target settings")
         common_project.write_text(common_text.replace(recommended_target, 'IPHONEOS_DEPLOYMENT_TARGET = 15.0;'))
         subprocess.run([sys.executable, sources / "prepare-matte-web.py", checkout], check=True)
+        stream_vc = checkout / "Limelight/ViewControllers/StreamFrameViewController.m"
+        vc_text = stream_vc.read_text(encoding="utf-8")
+        vc_text = vc_text.replace(
+            'PLClientText(@"Physical display resolution", @"实体屏幕分辨率")',
+            'PLClientText(@"Resolution", @"分辨率")',
+        ).replace(
+            'PLClientText(@"Video resolution", @"视频分辨率")',
+            'PLClientText(@"Resolution", @"分辨率")',
+        ).replace(
+            '[NSString stringWithFormat:@"%@ × %@ · %ld Hz", current[@"width"], current[@"height"], (long)rate]',
+            'rate > 0 ? [NSString stringWithFormat:@"%@ × %@ · %ld Hz", current[@"width"], current[@"height"], (long)rate] : [NSString stringWithFormat:@"%@ × %@", current[@"width"], current[@"height"]]',
+        ).replace(
+            '            if (self.applyVideoMode) {\n                [_streamMenuContent addArrangedSubview:[self streamVideoModePickerForFrameRates:NO]];',
+            '            if (self.applyVideoMode) {\n                if (!physicalDisplay) [_streamMenuContent addArrangedSubview:[self streamVideoModePickerForFrameRates:NO]];',
+        )
+        stream_vc.write_text(vc_text, encoding="utf-8")
         if not args.sources_only:
             if sys.platform != "darwin":
                 parser.error("Building the iOS transport requires Xcode. Use --sources-only to inspect the sources.")

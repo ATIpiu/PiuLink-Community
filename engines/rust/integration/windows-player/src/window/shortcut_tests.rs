@@ -62,7 +62,7 @@ fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
         event,
         Input::Extension {
             operation: 4,
-            value: 1
+            value: 0
         }
     )));
     assert!(sent
@@ -85,7 +85,14 @@ fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
         clip_before,
         "The hidden window changed desktop pointer confinement"
     );
-    received.try_iter().for_each(drop);
+    let back_to_abs: Vec<_> = received.try_iter().collect();
+    assert!(back_to_abs.iter().any(|event| matches!(
+        event,
+        Input::Extension {
+            operation: 4,
+            value: 1
+        }
+    )));
     mouse_move();
     assert!(matches!(received.try_recv(), Ok(Input::Position { .. })));
 

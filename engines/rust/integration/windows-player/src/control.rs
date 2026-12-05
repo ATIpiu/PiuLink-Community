@@ -209,6 +209,10 @@ impl Control {
         self.video_decoded = true;
     }
 
+    pub(crate) fn flush(&mut self) {
+        self.host.flush();
+    }
+
     pub(crate) fn request_keyframe(&mut self) -> io::Result<()> {
         if let Protocol::V1(legacy) = &self.protocol {
             return self.queue_legacy(legacy.recovery_record(), true);

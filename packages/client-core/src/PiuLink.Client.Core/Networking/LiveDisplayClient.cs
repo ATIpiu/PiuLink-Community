@@ -156,7 +156,7 @@ public sealed partial class HostCompanionClient
         if (FindActiveCapture(state) is not { } capture || !IsEncodedMode(state.EncodedVideo))
             return null;
         var desktop = state.CaptureDesktop ?? (capture.Virtual ? state.VirtualDesktop : null);
-        if (desktop?.Current is not { Width: > 0, Height: > 0, Fps: > 0 } actual ||
+        if (desktop?.Current is not { Width: > 0, Height: > 0, Fps: >= 0 } actual ||
             desktop.Modes is not { Length: > 0 } advertised || !SameId(desktop.Key, capture.Key))
             return null;
         var modes = advertised.Where(mode => mode is { Width: >= 320 and <= 8192, Height: >= 240 and <= 8192 }

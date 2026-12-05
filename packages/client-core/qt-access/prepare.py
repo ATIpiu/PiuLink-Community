@@ -44,6 +44,27 @@ macx {
     SOURCES += device-access/nss-signer.cpp
 }
 """ + anchor)
+    input_cpp = app / "streaming/input/input.cpp"
+    insert(input_cpp, '#include <Limelight.h>', '#include <Limelight.h>\nextern "C" int LiSendPiuLinkControl(int operation, int value);')
+    insert(input_cpp,
+           'm_MouseCursorCapturedVisibilityState(SDL_DISABLE),',
+           'm_MouseCursorCapturedVisibilityState(prefs.absoluteMouseMode ? SDL_ENABLE : SDL_DISABLE),')
+    insert(input_cpp,
+           '    // Now update the keyboard grab\n    updateKeyboardGrabState();',
+           """    // Now update the keyboard grab
+    updateKeyboardGrabState();
+
+    const bool hideRemoteCursor = m_AbsoluteMouseMode && !SDL_GetRelativeMouseMode() &&
+                                  (!active || m_MouseCursorCapturedVisibilityState == SDL_ENABLE);
+    LiSendPiuLinkControl(4, hideRemoteCursor ? 1 : 0);""")
+    keyboard_cpp = app / "streaming/input/keyboard.cpp"
+    insert(keyboard_cpp, '#include <Limelight.h>', '#include <Limelight.h>\nextern "C" int LiSendPiuLinkControl(int operation, int value);')
+    insert(keyboard_cpp,
+           '            m_MouseCursorCapturedVisibilityState = !m_MouseCursorCapturedVisibilityState;\n'
+           '            SDL_ShowCursor(m_MouseCursorCapturedVisibilityState);',
+           """            m_MouseCursorCapturedVisibilityState = !m_MouseCursorCapturedVisibilityState;
+            SDL_ShowCursor(m_MouseCursorCapturedVisibilityState);
+            LiSendPiuLinkControl(4, m_MouseCursorCapturedVisibilityState == SDL_ENABLE ? 1 : 0);""")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

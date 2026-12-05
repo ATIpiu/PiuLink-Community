@@ -32,8 +32,8 @@ public sealed partial class MainWindow : Window
     private readonly TextBox engine = new() { Text = DesktopPlatform.FindEngine(), Watermark = $"{EngineName}可执行文件路径" };
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, Text = "正在读取主机…" };
     private readonly TextBlock accessNotice = new() { IsVisible = false, TextWrapping = TextWrapping.Wrap };
-    private readonly ComboBox resolution = Options("1920x1080", "1280x720", "2560x1440", "3840x2160");
-    private readonly ComboBox fps = OperatingSystem.IsMacOS() ? Options("60", "30", "90", "120") : Options("60", "30", "120");
+    private readonly ComboBox resolution = Options("1920x1080", "1280x720", "1920x1200", "2560x1440", "2560x1600", "3440x1440", "3840x2160");
+    private readonly ComboBox fps = Options("60", "30", "90", "120", "144", "165");
     private readonly ComboBox bitrate = Options("20000", "10000", "40000", "80000");
     private readonly ComboBox bitrateMode = LabeledOptions(("fixed", "固定"), ("balanced", "自动 · 均衡"),
         ("stable", "自动 · 稳定"), ("quality", "自动 · 画质"));

@@ -935,7 +935,7 @@ impl Mode {
             && self.width % 2 == 0
             && (64..=2160).contains(&self.height)
             && self.height % 2 == 0
-            && (1..=120).contains(&self.fps)
+            && (1..=240).contains(&self.fps)
     }
 
     fn negotiate(self, body: &str, codecs: CodecSupport) -> Result<Offer, u16> {
@@ -1259,13 +1259,14 @@ impl Session {
         let initial = self.capture_state.lock().unwrap().output;
         let mut current_display = initial.display;
         let mut display_power = display_power::IdleDisplay::new();
-        let mut capture = CaptureWorker::start(
+        let mut capture = CaptureWorker::start_with_cursor(
             &self.capture,
             Mode::from(initial),
             offer.codec,
             offer.bitrate_kbps,
             initial.display,
             !self.headless,
+            !self.control.cursor_hidden(),
         )?;
         let mut packetizer = Packetizer::with_codec(
             &self.key,
@@ -1319,13 +1320,14 @@ impl Session {
                     // candidate used packet counters before losing its socket write.
                     if incumbent_lost && !self.stop.load(Ordering::Acquire) {
                         let current = self.capture_state.lock().unwrap().output;
-                        capture = CaptureWorker::start(
+                        capture = CaptureWorker::start_with_cursor(
                             &self.capture,
                             Mode::from(current),
                             offer.codec,
                             offer.bitrate_kbps,
                             current.display,
                             false,
+                            !self.control.cursor_hidden(),
                         )?;
                     } else if !incumbent_lost {
                         capture.request_keyframe();
@@ -1344,7 +1346,10 @@ impl Session {
             if self.control.take_keyframe_request() && !first_frame {
                 capture.request_keyframe();
             }
-            match capture.frames.recv_timeout(Duration::from_millis(30)) {
+            if let Some(hidden) = self.control.take_cursor_change() {
+                capture.set_cursor_visible(!hidden);
+            }
+            match capture.frames.recv_timeout(Duration::from_millis(5)) {
                 Ok(Ok(frame)) => {
                     if first_frame
                         && offer.codec == Codec::Av1
@@ -1417,7 +1422,13 @@ impl Session {
                 return None;
             }
         }
-        match CaptureSwitch::start(&self.capture, offer.codec, offer.bitrate_kbps, request) {
+        match CaptureSwitch::start(
+            &self.capture,
+            offer.codec,
+            offer.bitrate_kbps,
+            !self.control.cursor_hidden(),
+            request,
+        ) {
             Ok(staged) => Some(staged),
             Err((request, error)) => {
                 eprintln!("Display switch capture failed: {error}");
@@ -1639,16 +1650,18 @@ impl CaptureSwitch {
         path: &Path,
         codec: Codec,
         bitrate_kbps: u32,
+        shows_cursor: bool,
         request: SwitchRequest,
     ) -> Result<Self, (SwitchRequest, anyhow::Error)> {
         let output = request.target;
-        let capture = CaptureWorker::start(
+        let capture = CaptureWorker::start_with_cursor(
             path,
             Mode::from(output),
             codec,
             bitrate_kbps,
             output.display,
             false,
+            shows_cursor,
         );
         match capture {
             Ok(capture) => Ok(Self { request, capture }),
@@ -1713,10 +1726,12 @@ fn decoder_start(codec: Codec, frame: &[u8]) -> bool {
 
 struct CaptureWorker {
     child: Child,
+    stdin: Option<std::process::ChildStdin>,
     frames: mpsc::Receiver<io::Result<Vec<u8>>>,
 }
 
 impl CaptureWorker {
+    #[cfg(test)]
     fn start(
         executable: &Path,
         mode: Mode,
@@ -1725,6 +1740,26 @@ impl CaptureWorker {
         display: u32,
         request_access: bool,
     ) -> Result<Self> {
+        Self::start_with_cursor(
+            executable,
+            mode,
+            codec,
+            bitrate_kbps,
+            display,
+            request_access,
+            true,
+        )
+    }
+
+    fn start_with_cursor(
+        executable: &Path,
+        mode: Mode,
+        codec: Codec,
+        bitrate_kbps: u32,
+        display: u32,
+        request_access: bool,
+        shows_cursor: bool,
+    ) -> Result<Self> {
         let mut command = Command::new(executable);
         if codec != Codec::Avc {
             command.args(["--codec", codec.capture_arg()]);
@@ -1732,6 +1767,9 @@ impl CaptureWorker {
         command.arg("--display-id").arg(display.to_string());
         if request_access {
             command.arg("--request-access");
+        }
+        if !shows_cursor {
+            command.arg("--hide-cursor");
         }
         let mut child = command
             .args([
@@ -1745,9 +1783,10 @@ impl CaptureWorker {
                 "--bitrate-kbps",
                 &bitrate_kbps.to_string(),
             ])
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
+        let stdin = child.stdin.take();
         let mut output = BufReader::new(child.stdout.take().context("missing capture output")?);
         let (send, frames) = mpsc::sync_channel(2);
         thread::spawn(move || loop {
@@ -1764,7 +1803,18 @@ impl CaptureWorker {
                 }
             }
         });
-        Ok(Self { child, frames })
+        Ok(Self {
+            child,
+            stdin,
+            frames,
+        })
+    }
+
+    fn set_cursor_visible(&mut self, visible: bool) {
+        if let Some(stdin) = &mut self.stdin {
+            let cmd: &[u8] = if visible { b"cursor 1\n" } else { b"cursor 0\n" };
+            let _ = stdin.write_all(cmd).and_then(|()| stdin.flush());
+        }
     }
 
     fn request_keyframe(&self) {

@@ -50,7 +50,7 @@ pub enum SessionCommand {
 
 struct SharedTelemetry {
     rtt_packed: AtomicU64,
-    piulink_acks: [AtomicI32; 4],
+    piulink_acks: [AtomicI32; 5],
     video_frames_seen: AtomicU32,
     video_frames_decoded: AtomicU32,
     bitrate_sample: Option<Mutex<Option<VideoRateSample>>>,
@@ -487,6 +487,7 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
             AtomicI32::new(-1),
             AtomicI32::new(-1),
             AtomicI32::new(-1),
+            AtomicI32::new(-1),
         ],
         video_frames_seen: AtomicU32::new(0),
         video_frames_decoded: AtomicU32::new(0),
@@ -763,6 +764,7 @@ fn run_control_loop(
 ) {
     let mut last_rtt_update = Instant::now();
     let started = last_rtt_update;
+    let mut pending_cmd: Option<SessionCommand> = None;
     while !stopped.load(Ordering::Acquire) {
         let seen = telemetry.video_frames_seen.load(Ordering::Relaxed);
         let decoded = telemetry.video_frames_decoded.load(Ordering::Acquire);
@@ -775,8 +777,8 @@ fn run_control_loop(
         );
 
         let mut flushed = false;
-        for _ in 0..64 {
-            let Ok(cmd) = cmd_rx.try_recv() else {
+        for _ in 0..128 {
+            let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.try_recv().ok()) else {
                 break;
             };
             match cmd {
@@ -874,11 +876,16 @@ fn run_control_loop(
                     rate.poll(started.elapsed().as_millis() as i64, sample, rtt.max(0))
                 {
                     let _ = control.send_piulink_control(op, value);
+                    control.flush();
                 }
             }
         }
 
-        thread::sleep(Duration::from_millis(2));
+        match cmd_rx.recv_timeout(Duration::from_millis(1)) {
+            Ok(cmd) => pending_cmd = Some(cmd),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
 }
 
@@ -910,7 +917,7 @@ pub fn request_idr() {
 }
 
 pub fn send_piulink_control(op: i32, value: i32) -> i32 {
-    if !(0..4).contains(&op) {
+    if !(0..=4).contains(&op) {
         return -1;
     }
     with_session(-2, |tx, tel| {
@@ -930,7 +937,7 @@ pub fn send_piulink_control(op: i32, value: i32) -> i32 {
 }
 
 pub fn get_piulink_ack(op: i32) -> i32 {
-    if !(0..4).contains(&op) {
+    if !(0..=4).contains(&op) {
         return -1;
     }
     with_session(-1, |_, tel| tel.piulink_acks[op as usize].load(Ordering::Acquire))

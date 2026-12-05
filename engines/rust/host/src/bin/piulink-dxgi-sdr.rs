@@ -214,7 +214,7 @@ fn frame_period(rate: &str) -> Result<Duration> {
     let (n, d) = rate.split_once('/').context("invalid frame rate")?;
     let (n, d) = (n.parse::<u32>()? as u64, d.parse::<u32>()? as u64);
     ensure!(
-        d != 0 && n >= d && n <= 120 * d,
+        d != 0 && n >= d && n <= 240 * d,
         "unsupported capture frame rate"
     );
     Ok(Duration::from_nanos(1_000_000_000 * d / n))

@@ -395,7 +395,7 @@ impl ControlStream {
             0x55a1 if body.len() >= 8 => {
                 let op = u32::from_le_bytes(body[0..4].try_into().ok()?);
                 let val = i32::from_le_bytes(body[4..8].try_into().ok()?);
-                (op < 4).then_some(IncomingControl::PiuLinkAck { op, value: val })
+                (op <= 4).then_some(IncomingControl::PiuLinkAck { op, value: val })
             }
             TERMINATION_EXT | TERMINATION_LEGACY => {
                 let (reason, ext) = match body {

@@ -54,7 +54,8 @@ public sealed class LiveDisplayCoordinator(HostCompanionClient companion, HostEn
                 {
                     var result = await companion.ResizeLiveDesktopAsync(endpoint, sessionId, key, requested, deadline.Token);
                     fps = result.EncodedVideo.Fps;
-                    status = $"主机桌面已切换到 {result.Current.Width} × {result.Current.Height} · {result.Current.Fps} Hz。";
+                    var rateLabel = result.Current.Fps > 0 ? $" · {result.Current.Fps} Hz" : "";
+                    status = $"主机已切换到 {result.Current.Width} × {result.Current.Height}{rateLabel}。";
                 }
                 else throw new IOException("当前显示选项不可用。");
             }
@@ -96,7 +97,9 @@ public sealed class LiveDisplayCoordinator(HostCompanionClient companion, HostEn
                 foreach (var mode in desktop.Modes.OrderByDescending(mode => mode == desktop.Current).Take(MaximumDesktopModes))
                 {
                     var active = mode == desktop.Current && mode.Width == desktop.EncodedVideo.Width && mode.Height == desktop.EncodedVideo.Height;
-                    var title = FormattableString.Invariant($"{mode.Width} × {mode.Height} · {mode.Fps} Hz");
+                    var title = mode.Fps > 0
+                        ? FormattableString.Invariant($"{mode.Width} × {mode.Height} · {mode.Fps} Hz")
+                        : FormattableString.Invariant($"{mode.Width} × {mode.Height}");
                     Add(2, title, active, new MenuEntry(null, desktop.Key, mode));
                 }
             }

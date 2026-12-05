@@ -375,6 +375,20 @@ def integrate(src, platform):
         replacements["RtspParser.c"] = parser
     if platform == "ios":
         replacements["RtspConnection.c"] = opus_sdp
+    if platform in ("macos", "linux"):
+        def unix_control_extension(text):
+            if "LiSendPiuLinkControl(" in text:
+                return text
+            return text + """
+int LiSendPiuLinkControl(int operation, int value) {
+    if (operation < 0 || operation > 4 || !encryptedControlStream || !IS_SUNSHINE()) {
+        return -1;
+    }
+    uint32_t payload[2] = { LE32((uint32_t)operation), LE32((uint32_t)value) };
+    return sendMessageAndForget(0x55A0, sizeof(payload), payload, 0, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -1;
+}
+"""
+        replacements["ControlStream.c"] = unix_control_extension
     if platform == "windows":
         wire = here.parent / "wire"
         sys.path.insert(0, str(wire))

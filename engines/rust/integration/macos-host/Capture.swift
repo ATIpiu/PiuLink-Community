@@ -187,11 +187,13 @@ private struct Options {
     var displayID: CGDirectDisplayID?
     var framed = false
     var requestAccess = false
+    var showsCursor = true
 
     static let usage = """
     Usage: piulink-mac-capture [--display-id ID] [--width WIDTH --height HEIGHT]
                                [--fps FPS] [--bitrate-kbps KBPS] [--frames COUNT]
                                [--codec CODEC] [--framed] [--request-access]
+                               [--hide-cursor | --show-cursor]
     Writes H.264/HEVC Annex-B or AV1 low-overhead OBUs to stdout. With --framed,
     prefixes each access unit with its four-byte big-endian byte count.
     Use --encoder-capabilities, --list-displays or --display-diagnostics to query the host without starting capture.
@@ -207,6 +209,10 @@ private struct Options {
                 framed = true
             case "--request-access":
                 requestAccess = true
+            case "--hide-cursor":
+                showsCursor = false
+            case "--show-cursor":
+                showsCursor = true
             case "--codec":
                 guard let value = remaining.next(), let selected = Codec(rawValue: value) else {
                     throw CaptureFailure("Codec must be h264, hevc, hevc-main10, hevc-444, hevc-444-main10, or av1.")
@@ -242,7 +248,7 @@ private struct Options {
         if let width, let height {
             try Self.validateSize(width: width, height: height)
         }
-        guard fps <= 120 else { throw CaptureFailure("Frame rate must be between 1 and 120.") }
+        guard fps <= 240 else { throw CaptureFailure("Frame rate must be between 1 and 240.") }
     }
 
     static func validateSize(width: Int, height: Int) throws {
@@ -1007,9 +1013,9 @@ private struct Capture {
         configuration.width = width
         configuration.height = height
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: Int32(options.fps))
-        configuration.queueDepth = 4
+        configuration.queueDepth = 3
         configuration.pixelFormat = options.codec.capturePixelFormat
-        configuration.showsCursor = true
+        configuration.showsCursor = options.showsCursor
 
         let (events, completion) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let output = try CaptureOutput(
@@ -1047,6 +1053,18 @@ private struct Capture {
         }
 
         try await stream.startCapture()
+        DispatchQueue(label: "org.piulink.macos-capture.stdin").async {
+            while let line = readLine(strippingNewline: true) {
+                let command = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if command == "cursor 0" {
+                    configuration.showsCursor = false
+                    stream.updateConfiguration(configuration) { _ in }
+                } else if command == "cursor 1" {
+                    configuration.showsCursor = true
+                    stream.updateConfiguration(configuration) { _ in }
+                }
+            }
+        }
         var iterator = events.makeAsyncIterator()
         _ = await iterator.next()
         do {

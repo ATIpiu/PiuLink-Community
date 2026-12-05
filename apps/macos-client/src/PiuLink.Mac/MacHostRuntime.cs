@@ -823,7 +823,7 @@ internal sealed class MacHostRuntime : IDisposable
         CancellationToken cancellationToken)
     {
         if (width is < 320 or > 3840 || height is < 240 or > 2160 || width % 2 != 0 || height % 2 != 0 ||
-            fps is < 24 or > 120)
+            fps is < 24 or > 240)
             throw new ArgumentException("请选择支持的虚拟显示器模式。");
         return RequestVirtualDisplaysAsync(request =>
             FormattableString.Invariant($"virtual-create {request:D} {width} {height} {fps}"), cancellationToken);

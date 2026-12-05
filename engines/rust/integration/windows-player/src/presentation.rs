@@ -90,6 +90,7 @@ pub struct D3dPresenter {
     chain: IDXGISwapChain3,
     renderer: VideoProcessor,
     size: (u32, u32),
+    allow_tearing: bool,
 }
 
 impl D3dPresenter {
@@ -104,8 +105,23 @@ impl D3dPresenter {
             return Err(Error::from(E_INVALIDARG));
         }
         let renderer = VideoProcessor::new(color)?;
+        if let Ok(dxgi_device1) = renderer.device.cast::<IDXGIDevice1>() {
+            let _ = dxgi_device1.SetMaximumFrameLatency(1);
+        }
         let adapter = renderer.device.cast::<IDXGIDevice>()?.GetAdapter()?;
         let factory: IDXGIFactory2 = adapter.GetParent()?;
+        let mut tearing_flag = windows::core::BOOL(0);
+        let allow_tearing = factory
+            .cast::<IDXGIFactory5>()
+            .and_then(|factory5| {
+                factory5.CheckFeatureSupport(
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    (&mut tearing_flag as *mut windows::core::BOOL).cast(),
+                    std::mem::size_of_val(&tearing_flag) as u32,
+                )
+            })
+            .is_ok()
+            && tearing_flag.as_bool();
         let (_, _, format, _) = color.format();
         let chain: IDXGISwapChain3 = factory
             .CreateSwapChainForHwnd(
@@ -124,6 +140,11 @@ impl D3dPresenter {
                     Scaling: DXGI_SCALING_STRETCH,
                     SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                     AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                    Flags: if allow_tearing {
+                        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                    } else {
+                        0
+                    },
                     ..Default::default()
                 },
                 None,
@@ -135,6 +156,7 @@ impl D3dPresenter {
             chain,
             renderer,
             size,
+            allow_tearing,
         };
         presenter.configure_color_space()?;
         Ok(presenter)
@@ -160,14 +182,23 @@ impl D3dPresenter {
                     target.0,
                     target.1,
                     DXGI_FORMAT_UNKNOWN,
-                    DXGI_SWAP_CHAIN_FLAG(0),
+                    if self.allow_tearing {
+                        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+                    } else {
+                        DXGI_SWAP_CHAIN_FLAG(0)
+                    },
                 )?;
                 self.size = target;
                 self.configure_color_space()?;
             }
             let back_buffer: ID3D11Texture2D = self.chain.GetBuffer(0)?;
             self.renderer.blit(data, source, target, &back_buffer)?;
-            self.chain.Present(u32::from(vsync), DXGI_PRESENT(0)).ok()
+            let present_flags = if !vsync && self.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            self.chain.Present(u32::from(vsync), present_flags).ok()
         }
     }
 

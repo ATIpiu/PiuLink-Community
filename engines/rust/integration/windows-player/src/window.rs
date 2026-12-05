@@ -13,9 +13,9 @@ use crate::{
     virtual_pad::{VirtualPad, VirtualPadInput},
 };
 use piulink_windows_player::{
-    play, BitrateController, BitrateSample, Codec, Input, Nv12Frame, P010Frame, Packed444Format,
-    Packed444Frame, PlaybackHooks, SetupRequest, StartupPhase, VideoColor, VideoProfile,
-    VideoSurface,
+    play, BitrateController, BitrateSample, Codec, Decoder, Input, Nv12Frame, P010Frame,
+    Packed444Format, Packed444Frame, PlaybackHooks, SetupRequest, StartupPhase, VideoColor,
+    VideoProfile, VideoSurface,
 };
 use serde::Deserialize;
 use std::{
@@ -175,6 +175,19 @@ impl Config {
                 Codec::Av1
             }
             "auto" if self.hdr => Codec::Hevc,
+            "auto"
+                if self
+                    .server_codec_modes
+                    .is_some_and(|modes| modes & 0x0100 != 0)
+                    && Decoder::supports_hardware(
+                        Codec::Hevc,
+                        self.width,
+                        self.height,
+                        self.fps,
+                    ) =>
+            {
+                Codec::Hevc
+            }
             "auto" | "H.264" => Codec::H264,
             "HEVC" => Codec::Hevc,
             "AV1" => Codec::Av1,
@@ -267,6 +280,97 @@ impl PictureFormat {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ChromeLayout {
+    client: [i32; 4],
+    viewport: [i32; 4],
+    target: Option<[i32; 4]>,
+    overlays: [Option<[i32; 4]>; 3],
+    fullscreen: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct GpuPresentKey {
+    serial: u64,
+    target: [i32; 4],
+    overlays: [Option<[i32; 4]>; 3],
+    monitor: isize,
+}
+
+fn rect_key(r: RECT) -> [i32; 4] {
+    [r.left, r.top, r.right, r.bottom]
+}
+
+struct PaintBuffer {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl Default for PaintBuffer {
+    fn default() -> Self {
+        Self {
+            dc: null_mut(),
+            bitmap: null_mut(),
+            previous: null_mut(),
+            width: 0,
+            height: 0,
+        }
+    }
+}
+
+impl PaintBuffer {
+    unsafe fn acquire(&mut self, target_dc: HDC, width: i32, height: i32) -> HDC {
+        if width <= 0 || height <= 0 {
+            return target_dc;
+        }
+        if self.dc.is_null() || self.width != width || self.height != height {
+            self.release();
+            let mem_dc = CreateCompatibleDC(target_dc);
+            if mem_dc.is_null() {
+                return target_dc;
+            }
+            let bmp = CreateCompatibleBitmap(target_dc, width, height);
+            if bmp.is_null() {
+                DeleteDC(mem_dc);
+                return target_dc;
+            }
+            let previous = SelectObject(mem_dc, bmp);
+            self.dc = mem_dc;
+            self.bitmap = bmp;
+            self.previous = previous;
+            self.width = width;
+            self.height = height;
+        }
+        self.dc
+    }
+
+    unsafe fn release(&mut self) {
+        if !self.dc.is_null() {
+            if !self.previous.is_null() {
+                SelectObject(self.dc, self.previous);
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+            DeleteDC(self.dc);
+            self.dc = null_mut();
+            self.bitmap = null_mut();
+            self.previous = null_mut();
+            self.width = 0;
+            self.height = 0;
+        }
+    }
+}
+
+impl Drop for PaintBuffer {
+    fn drop(&mut self) {
+        unsafe { self.release() };
+    }
+}
+
 struct State {
     stop: Arc<AtomicBool>,
     picture: FrameSlot,
@@ -302,6 +406,9 @@ struct State {
     surface: RefCell<Option<VideoSurface>>,
     surface_unavailable: Cell<bool>,
     surface_monitor: Cell<isize>,
+    last_gpu_present: Cell<Option<GpuPresentKey>>,
+    last_chrome_layout: Cell<Option<ChromeLayout>>,
+    paint_buffer: RefCell<PaintBuffer>,
     full_color_range: bool,
     enable_vsync: bool,
     key_policy: SystemKeyPolicy,
@@ -362,6 +469,9 @@ impl PlaybackHooks for Hooks {
     fn negotiated_video(&mut self, profile: VideoProfile) {
         if let Ok(mut performance) = self.controls.performance.lock() {
             performance.profile = Some(profile);
+        }
+        if self.controls.stats.load(Ordering::Relaxed) {
+            unsafe { InvalidateRect(self.window as HWND, null(), 0) };
         }
     }
 
@@ -691,6 +801,9 @@ fn new_state(
         surface: RefCell::new(None),
         surface_unavailable: Cell::new(false),
         surface_monitor: Cell::new(0),
+        last_gpu_present: Cell::new(None),
+        last_chrome_layout: Cell::new(None),
+        paint_buffer: RefCell::new(PaintBuffer::default()),
         full_color_range: config.color_range == "full",
         enable_vsync: config.enable_vsync.unwrap_or(true),
         key_policy: SystemKeyPolicy::from_setting(&config.capture_system_keys),
@@ -851,6 +964,7 @@ pub fn run() -> io::Result<()> {
             operation: 0,
             value: 0,
         });
+        state.sync_remote_cursor();
         let worker = thread::spawn(move || {
             let result = config
                 .setup()
@@ -987,7 +1101,8 @@ unsafe extern "system" fn wndproc(
             if state.failure.get().is_some() {
                 return 0;
             }
-            if !state.playing.replace(true) {
+            let first_frame = !state.playing.replace(true);
+            if first_frame {
                 KillTimer(window, SPINNER);
                 state.hovered.set(Button::None);
                 state.pressed.set(Button::None);
@@ -1012,7 +1127,9 @@ unsafe extern "system" fn wndproc(
                     state.update_pointer_lock(window);
                 }
             }
-            InvalidateRect(window, null(), 0);
+            if first_frame || state.present_new_frame_needs_paint(window) {
+                InvalidateRect(window, null(), 0);
+            }
         }
         STARTUP_PHASE => {
             state
@@ -1038,6 +1155,8 @@ unsafe extern "system" fn wndproc(
             state.update_system_keys(window);
             state.release();
             state.surface.borrow_mut().take();
+            state.last_gpu_present.set(None);
+            state.last_chrome_layout.set(None);
             if let Ok(mut picture) = state.picture.lock() {
                 *picture = None;
             }
@@ -1072,6 +1191,8 @@ unsafe extern "system" fn wndproc(
                 state.failure.set(Some(description));
             }
             state.surface.borrow_mut().take();
+            state.last_gpu_present.set(None);
+            state.last_chrome_layout.set(None);
             state.release();
             InvalidateRect(window, null(), 0);
         }
@@ -1083,6 +1204,9 @@ unsafe extern "system" fn wndproc(
             state.update_system_keys(window);
             state.release();
             state.surface.borrow_mut().take();
+            state.last_gpu_present.set(None);
+            state.last_chrome_layout.set(None);
+            state.paint_buffer.borrow_mut().release();
             DestroyWindow(window);
         }
         WM_DESTROY => PostQuitMessage(0),
@@ -1572,20 +1696,26 @@ impl State {
         true
     }
 
+    fn sync_remote_cursor(&self) {
+        let hide_remote =
+            self.absolute.get() && !self.controls.cursor_hidden.load(Ordering::Relaxed);
+        self.enqueue(Input::Extension {
+            operation: 4,
+            value: u32::from(hide_remote),
+        });
+    }
+
     unsafe fn toggle_mouse_mode(&self, window: HWND) {
         self.release();
         let absolute = !self.absolute.get();
         self.absolute.set(absolute);
         if absolute {
+            self.sync_remote_cursor();
             self.update_pointer_lock(window);
             return;
         }
-        if self.controls.cursor_hidden.swap(false, Ordering::Relaxed) {
-            self.enqueue(Input::Extension {
-                operation: 4,
-                value: 1,
-            });
-        }
+        self.controls.cursor_hidden.store(false, Ordering::Relaxed);
+        self.sync_remote_cursor();
         if self.compact.get().is_none() && self.controls.focused.load(Ordering::Relaxed) {
             if let Some(video) = self.video_bounds(window) {
                 self.relative_mouse.capture(window, video);
@@ -1598,10 +1728,7 @@ impl State {
             .controls
             .cursor_hidden
             .fetch_xor(true, Ordering::Relaxed);
-        self.enqueue(Input::Extension {
-            operation: 4,
-            value: u32::from(was_hidden),
-        });
+        self.sync_remote_cursor();
         SetCursor(if was_hidden {
             LoadCursorW(null_mut(), IDC_ARROW)
         } else {
@@ -1837,12 +1964,21 @@ impl State {
         if self.surface_unavailable.get() {
             return false;
         }
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) as isize;
+        let key = GpuPresentKey {
+            serial: picture.serial,
+            target: rect_key(area),
+            overlays: overlays.map(|o| o.map(rect_key)),
+            monitor,
+        };
+        if self.surface.borrow().is_some() && self.last_gpu_present.get() == Some(key) {
+            return true;
+        }
         let mut surface = self.surface.borrow_mut();
         if surface.is_none() {
             let color = picture.format.color(self.full_color_range);
             *surface = VideoSurface::new(window, area, color).ok();
         }
-        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) as isize;
         let moved = self.surface_monitor.replace(monitor) != monitor;
         let succeeded = surface.as_mut().is_some_and(|surface| {
             let frame = (picture.width, picture.height);
@@ -1854,9 +1990,74 @@ impl State {
         });
         if !succeeded {
             surface.take();
+            self.last_gpu_present.set(None);
             self.surface_unavailable.set(true);
+        } else {
+            self.last_gpu_present.set(Some(key));
         }
         succeeded
+    }
+
+    unsafe fn present_new_frame_needs_paint(&self, window: HWND) -> bool {
+        if !self.controls.painting.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.surface_unavailable.get() {
+            return true;
+        }
+        let Some(frame) = self.picture.lock().ok().and_then(|slot| slot.clone()) else {
+            return false;
+        };
+        let rect = client_area(window);
+        let chrome = self.chrome.borrow();
+        let fullscreen = self.windowed.get().is_some();
+        let viewport = chrome
+            .as_ref()
+            .map_or(rect, |skin| skin.viewport(rect, fullscreen));
+        let toolbar = chrome
+            .as_ref()
+            .filter(|_| fullscreen && self.show_toolbar.get())
+            .map(|skin| skin.fullscreen_panel(viewport));
+        let stats_panel = self
+            .controls
+            .stats
+            .load(Ordering::Relaxed)
+            .then(|| chrome.as_ref()?.performance_panel(viewport, toolbar))
+            .flatten();
+        let mic_panel = self
+            .controls
+            .microphone
+            .as_ref()
+            .and_then(|status| status.lock().ok())
+            .and_then(|status| match status.state {
+                MicrophoneState::Starting | MicrophoneState::On | MicrophoneState::Stopping => {
+                    chrome.as_ref().map(|skin| skin.microphone_panel(viewport))
+                }
+                _ => None,
+            });
+        let target = letterbox(viewport, frame.width as i32, frame.height as i32);
+        let overlays = [toolbar, stats_panel, mic_panel];
+        let layout = ChromeLayout {
+            client: rect_key(rect),
+            viewport: rect_key(viewport),
+            target: Some(rect_key(target)),
+            overlays: overlays.map(|o| o.map(rect_key)),
+            fullscreen,
+        };
+        drop(chrome);
+        let now = Instant::now();
+        let on_gpu = self.draw_surface(window, &frame, target, overlays);
+        if !on_gpu {
+            return true;
+        }
+        if frame.serial != self.presented.replace(frame.serial) {
+            self.controls.first_presented.store(true, Ordering::Release);
+            if let Ok(mut render) = self.controls.render_measurement.lock() {
+                render.0 = render.0.saturating_add(1);
+                render.1 += now.elapsed();
+            }
+        }
+        self.last_chrome_layout.get() != Some(layout)
     }
 
     unsafe fn paint(&self, window: HWND, print_dc: HDC) {
@@ -1903,19 +2104,17 @@ impl State {
         let target = frame
             .as_ref()
             .map(|frame| letterbox(viewport, frame.width as i32, frame.height as i32));
+        let overlays = [
+            toolbar,
+            stats.as_ref().map(|(panel, _)| *panel),
+            microphone.map(|(_, rect)| rect),
+        ];
         let now = Instant::now();
         let presenting = print_dc.is_null() && self.controls.painting.load(Ordering::Relaxed);
         let on_gpu = match (frame.as_ref(), target) {
-            (Some(frame), Some(target)) if presenting => self.draw_surface(
-                window,
-                frame,
-                target,
-                [
-                    toolbar,
-                    stats.as_ref().map(|(panel, _)| *panel),
-                    microphone.map(|(_, rect)| rect),
-                ],
-            ),
+            (Some(frame), Some(target)) if presenting => {
+                self.draw_surface(window, frame, target, overlays)
+            }
             _ => false,
         };
         if presenting && !on_gpu && frame.as_ref().is_some_and(|frame| frame.format.hdr()) {
@@ -1926,14 +2125,18 @@ impl State {
             frame = None;
         }
         let mut update = PAINTSTRUCT::default();
-        let dc = if print_dc.is_null() {
+        let screen_dc = if print_dc.is_null() {
             BeginPaint(window, &mut update)
         } else {
             print_dc
         };
-        if dc.is_null() {
+        if screen_dc.is_null() {
             return;
         }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let mut buffer = self.paint_buffer.borrow_mut();
+        let dc = buffer.acquire(screen_dc, width, height);
         if let Some(skin) = chrome.as_ref().filter(|_| !fullscreen) {
             skin.paint_title(
                 dc,
@@ -1978,16 +2181,34 @@ impl State {
                     skin.paint_microphone(dc, panel, label);
                 }
             }
-        } else if let Some(skin) = chrome.as_ref() {
-            skin.paint_wait(
-                dc,
-                viewport,
-                self.phase.get(),
-                self.failure.get(),
-                self.tick.get(),
-                self.hovered.get(),
-            );
+            if print_dc.is_null() {
+                self.last_chrome_layout.set(Some(ChromeLayout {
+                    client: rect_key(rect),
+                    viewport: rect_key(viewport),
+                    target: Some(rect_key(target)),
+                    overlays: overlays.map(|o| o.map(rect_key)),
+                    fullscreen,
+                }));
+            }
+        } else {
+            if let Some(skin) = chrome.as_ref() {
+                skin.paint_wait(
+                    dc,
+                    viewport,
+                    self.phase.get(),
+                    self.failure.get(),
+                    self.tick.get(),
+                    self.hovered.get(),
+                );
+            }
+            if print_dc.is_null() {
+                self.last_chrome_layout.set(None);
+            }
         }
+        if dc != screen_dc {
+            BitBlt(screen_dc, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+        }
+        drop(buffer);
         if print_dc.is_null() {
             EndPaint(window, &update);
         }

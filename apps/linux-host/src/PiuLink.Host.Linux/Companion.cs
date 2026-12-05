@@ -139,11 +139,12 @@ internal sealed class Companion(HostState state)
                     var requestId = ReadString(body, "requestId");
                     if (requestId is not null && !Guid.TryParseExact(requestId, "D", out _)) throw new InvalidDataException();
                     if (display is null) { await ReplyAsync(stream, 503, new { error = "display_unavailable" }, token); break; }
+                    var exclusive = ReadFlag(body, "exclusive");
                     if ((id is not null && id != display.DeviceId) || ReadFlag(body, "gatherWindows") ||
-                        (ReadFlag(body, "exclusive") && !display.IsVirtual) ||
+                        (exclusive && !display.IsVirtual) ||
                         (ReadNumber(body, "width") is int width && width != display.Width) ||
                         (ReadNumber(body, "height") is int height && height != display.Height) ||
-                        (ReadNumber(body, "fps") is > 0 and var fps && fps != display.RefreshRate) ||
+                        (exclusive && ReadNumber(body, "fps") is > 0 and var fps && fps != display.RefreshRate) ||
                         ReadNumber(body, "scalePercent") is > 0)
                     {
                         await ReplyAsync(stream, 409, new { error = "display_mode_unavailable" }, token);

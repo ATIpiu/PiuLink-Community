@@ -632,7 +632,7 @@ public sealed partial class HostCompanionClient : IDisposable
         int selection, CancellationToken token)
     {
         ValidateLiveSession(sessionId);
-        if (selection is not (-1280 or -1920 or -2560 or -3840 or 24 or 30 or 45 or 60 or 90 or 120 or 144))
+        if (selection is not (-1280 or -1920 or -2560 or -3840 or 24 or 30 or 45 or 60 or 90 or 120 or 144 or 165))
             throw new ArgumentOutOfRangeException(nameof(selection));
 
         using var paired = await OpenPairedAsync(endpoint, token);

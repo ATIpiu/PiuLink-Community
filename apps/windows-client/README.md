@@ -22,16 +22,12 @@ The menu controls full screen, minimize, stream audio mute, performance statisti
 cursor in desktop mouse mode. **断开连接** is available in the menu and in the full screen controls. In relative mouse
 mode, `Ctrl+Alt+Shift+Z` releases the pointer.
 
-On a compatible paired Host, **串流分辨率** and **帧率** use the same live video-mode endpoint as
-Android. Resolution choices preserve the current aspect ratio. The client checks the Host's
-returned width, height, and FPS before reporting success. Bitrate choices respect the session's
-negotiated ceiling. A session started with automatic bitrate can use a fixed rate temporarily and
-return to automatic. These changes apply to the current session.
-
-For Hosts that support live display management, **切换显示器** enumerates active capture targets
-and **桌面分辨率** changes the captured screen and encoded video together. The menu updates from
-the Host's confirmed state. On Hosts that expose stable output IDs, identical monitor names can
-still be selected individually. The session needs the usual paired access and an active capture.
+On a compatible paired Host, **分辨率** and **帧率** adjust the active session live. When the Host
+advertises desktop modes for the captured screen, **分辨率** updates the captured screen and encoded
+video together; otherwise it scales the encoded video while preserving aspect ratio. **切换显示器**
+enumerates active capture targets. The menu updates from the Host's confirmed state, and bitrate
+choices respect the session's negotiated ceiling. A session started with automatic bitrate can use
+a fixed rate temporarily and return to automatic.
 
 Open **文件传输** on a paired device to send files or receive files from the Host. Direct transfers
 use mutual TLS with the existing Host pin. A received file is acknowledged after it is saved

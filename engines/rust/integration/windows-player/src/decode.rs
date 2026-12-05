@@ -52,6 +52,7 @@ pub type Nv12Frame = DecodedFrame<Nv12>;
 pub type P010Frame = DecodedFrame<P010>;
 
 mod chroma444;
+mod h264_sps;
 pub use chroma444::{Decoder444, Packed444Format, Packed444Frame};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -209,6 +210,7 @@ impl Aperture {
 
 pub struct Decoder {
     transform: IMFTransform,
+    codec: Codec,
     width: u32,
     height: u32,
     stride: u32,
@@ -225,6 +227,10 @@ impl Decoder {
     pub fn open(codec: Codec, width: u32, height: u32, fps: u16) -> Result<Self> {
         Self::open_mode(codec, width, height, fps, PixelFormat::Nv12, true)
             .or_else(|_| Self::open_software(codec, width, height, fps))
+    }
+
+    pub fn supports_hardware(codec: Codec, width: u32, height: u32, fps: u16) -> bool {
+        Self::open_mode(codec, width, height, fps, PixelFormat::Nv12, true).is_ok()
     }
 
     pub fn open_software(codec: Codec, width: u32, height: u32, fps: u16) -> Result<Self> {
@@ -282,10 +288,12 @@ impl Decoder {
             }
             if let Ok(attributes) = transform.GetAttributes() {
                 let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+                let _ = attributes.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
             }
             transform.SetInputType(0, &input, 0)?;
             let mut decoder = Self {
                 transform,
+                codec,
                 width,
                 height,
                 stride: width * pixel.bytes_per_sample(),
@@ -321,6 +329,12 @@ impl Decoder {
         if access_unit.is_empty() || access_unit.len() > MAX_ACCESS_UNIT {
             return Err(Error::from(E_INVALIDARG));
         }
+        let prepared = if self.codec == Codec::H264 {
+            h264_sps::ensure_low_latency_sps(access_unit)
+        } else {
+            std::borrow::Cow::Borrowed(access_unit)
+        };
+        let access_unit = prepared.as_ref();
         unsafe {
             let sample = sample_with_capacity(access_unit.len() as u32, 0)?;
             let buffer = sample.GetBufferByIndex(0)?;

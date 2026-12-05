@@ -34,6 +34,8 @@ const REPLAY_WINDOW: u32 = 1024;
 const INPUT_DATA: u16 = 0x0206;
 const REQUEST_IDR: u16 = 0x0302;
 const HDR_MODE: u16 = 0x010e;
+const PIULINK_EXT: u16 = 0x55a0;
+const PIULINK_ACK: u16 = 0x55a1;
 
 pub struct Control {
     address: SocketAddr,
@@ -54,6 +56,8 @@ struct Signals {
     hdr: AtomicBool,
     connected: AtomicBool,
     keyframe: AtomicBool,
+    cursor_hidden: AtomicBool,
+    cursor_dirty: AtomicBool,
 }
 
 impl Control {
@@ -136,6 +140,8 @@ impl Control {
             hdr: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             keyframe: AtomicBool::new(false),
+            cursor_hidden: AtomicBool::new(false),
+            cursor_dirty: AtomicBool::new(false),
         });
         let worker_signals = signals.clone();
         let key = Zeroizing::new(key);
@@ -192,6 +198,17 @@ impl Control {
     /// Coalesces multiple encrypted keyframe requests between encoder ticks.
     pub fn take_keyframe_request(&self) -> bool {
         self.signals.keyframe.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn cursor_hidden(&self) -> bool {
+        self.signals.cursor_hidden.load(Ordering::Acquire)
+    }
+
+    pub fn take_cursor_change(&self) -> Option<bool> {
+        self.signals
+            .cursor_dirty
+            .swap(false, Ordering::AcqRel)
+            .then(|| self.signals.cursor_hidden.load(Ordering::Acquire))
     }
 
     /// Excludes input dispatch while the first replacement frame is sent.
@@ -436,17 +453,50 @@ fn authenticate<'a>(
     Some((sequence, kind, &record[RECORD_HEADER..]))
 }
 
-fn hdr_record(key: &[u8; 16]) -> io::Result<[u8; RECORD_HEADER + 27]> {
+fn hdr_record(key: &[u8; 16], sequence: u32) -> io::Result<[u8; RECORD_HEADER + 27]> {
     let mut record = [0; RECORD_HEADER + 27];
     record[24..26].copy_from_slice(&HDR_MODE.to_le_bytes());
     record[26..28].copy_from_slice(&27u16.to_le_bytes());
     record[28] = 1;
     // The HEVC stream supplies its colorimetry. The desktop capture does not
     // supply measured mastering luminance or content light levels.
-    if !media_crypto::control(key, true, true, 0, &mut record) {
+    if !media_crypto::control(key, true, true, sequence, &mut record) {
         return Err(io::Error::other("HDR control encryption failed"));
     }
     Ok(record)
+}
+
+fn piulink_ack_record(
+    key: &[u8; 16],
+    sequence: u32,
+    operation: u32,
+    value: u32,
+) -> io::Result<[u8; RECORD_HEADER + 8]> {
+    let mut record = [0; RECORD_HEADER + 8];
+    record[24..26].copy_from_slice(&PIULINK_ACK.to_le_bytes());
+    record[26..28].copy_from_slice(&8u16.to_le_bytes());
+    record[28..32].copy_from_slice(&operation.to_le_bytes());
+    record[32..36].copy_from_slice(&value.to_le_bytes());
+    if !media_crypto::control(key, true, true, sequence, &mut record) {
+        return Err(io::Error::other("PiuLink control ack encryption failed"));
+    }
+    Ok(record)
+}
+
+#[cfg(unix)]
+fn wait_socket_readable(socket: &UdpSocket, timeout_ms: i32) {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+}
+
+#[cfg(not(unix))]
+fn wait_socket_readable(_socket: &UdpSocket, timeout_ms: i32) {
+    thread::sleep(Duration::from_millis(timeout_ms.max(0) as u64));
 }
 
 fn serve(
@@ -459,6 +509,7 @@ fn serve(
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut selected = None;
     let mut received = Sequences::default();
+    let mut server_sequence = 0u32;
     while !signals.stopped.load(Ordering::Acquire) {
         let connected = signals.connected.load(Ordering::Acquire);
         if !connected {
@@ -500,8 +551,12 @@ fn serve(
                 if let Some((sequence, kind, body)) = authenticate(key, &mut record, &mut received)
                 {
                     if !connected && signals.hdr.load(Ordering::Relaxed) {
+                        server_sequence = server_sequence.wrapping_add(1);
                         host.peer_mut(peer)
-                            .send(0, &Packet::reliable(hdr_record(key)?.as_slice()))
+                            .send(
+                                0,
+                                &Packet::reliable(hdr_record(key, server_sequence)?.as_slice()),
+                            )
                             .map_err(io::Error::other)?;
                         host.flush();
                     }
@@ -515,12 +570,43 @@ fn serve(
                             }
                         }
                         REQUEST_IDR => signals.keyframe.store(true, Ordering::Release),
+                        PIULINK_EXT if body.len() == 8 => {
+                            let op = u32::from_le_bytes(body[..4].try_into().unwrap());
+                            let val = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                            match (op, val) {
+                                (0, _) => {
+                                    server_sequence = server_sequence.wrapping_add(1);
+                                    let ack = piulink_ack_record(key, server_sequence, 0, 4)?;
+                                    host.peer_mut(peer)
+                                        .send(0, &Packet::reliable(ack.as_slice()))
+                                        .map_err(io::Error::other)?;
+                                    host.flush();
+                                }
+                                (2 | 4, 0 | 1) => {
+                                    let hide = val == 1;
+                                    signals.cursor_hidden.store(hide, Ordering::Release);
+                                    signals.cursor_dirty.store(true, Ordering::Release);
+                                    server_sequence = server_sequence.wrapping_add(1);
+                                    let ack = piulink_ack_record(
+                                        key,
+                                        server_sequence,
+                                        op,
+                                        if hide { 1 } else { 2 },
+                                    )?;
+                                    host.peer_mut(peer)
+                                        .send(0, &Packet::reliable(ack.as_slice()))
+                                        .map_err(io::Error::other)?;
+                                    host.flush();
+                                }
+                                _ => {}
+                            }
+                        }
                         _ => {}
                     }
                     signals.connected.store(true, Ordering::Release);
                 }
             }
-            None => thread::sleep(Duration::from_millis(1)),
+            None => wait_socket_readable(&host.socket().0, 1),
             _ => {}
         }
     }
@@ -543,7 +629,7 @@ mod tests {
     #[test]
     fn hdr_control_is_host_authenticated_and_omits_unknown_metadata() {
         let key = [0x32; 16];
-        let record = hdr_record(&key).unwrap();
+        let record = hdr_record(&key, 0).unwrap();
         let mut wrong_direction = record;
         assert!(!media_crypto::control(
             &key,

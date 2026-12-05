@@ -108,7 +108,7 @@ impl Mode {
         let offer = crate::announce::parse(s.as_bytes())
             .context(AnnounceFailure::BadRequest)?;
         ensure!(
-            (1..=120).contains(&offer.fps),
+            (1..=240).contains(&offer.fps),
             "unsupported video frame rate"
         );
         let codec = match offer.codec {

@@ -479,7 +479,10 @@ document.addEventListener('change', event => {
   if(!key) return;
   const value=event.target.type==='checkbox'?event.target.checked:event.target.value;
   if(key==='transparent'||key==='reducedMotion') msg('appearance',{key,value});
-  else if(streamDraft) streamDraft[key]=value;
+  else if(streamDraft) {
+    streamDraft[key]=value;
+    if(state.selected && !state.busy) msg('save-settings',{draft:streamDraft});
+  }
 });
 document.addEventListener('input', event => {
   if(event.target.id==='p-new-name') newName=event.target.value;

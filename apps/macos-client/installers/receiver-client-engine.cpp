@@ -333,6 +333,8 @@ void piulinkWakeWaitForVideoFrame()
     queued.notify_all();
 }
 
+extern "C" int LiSendPiuLinkControl(int operation, int value);
+
 void piulinkRequestIdrFrame()
 {
     if (!usingRust) {
@@ -341,6 +343,13 @@ void piulinkRequestIdrFrame()
     }
     resetQueue();
     pl_client_engine_request_idr();
+}
+
+int piulinkSendPiuLinkControl(int operation, int value)
+{
+    return usingRust
+        ? pl_client_engine_send_piulink_control(operation, value)
+        : LiSendPiuLinkControl(operation, value);
 }
 
 bool piulinkGetEstimatedRttInfo(uint32_t* rtt, uint32_t* variance)

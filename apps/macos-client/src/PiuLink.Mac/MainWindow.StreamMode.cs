@@ -156,17 +156,9 @@ public sealed partial class MainWindow
             var detail = new TextBlock { TextWrapping = TextWrapping.Wrap, Classes = { "hint" } };
             var apply = new Button { Content = "应用到当前串流", Classes = { "connect" } };
             var remember = new Button { Content = "记住当前画面" };
-            var desktop = new ComboBox { MinWidth = 148, DisplayMemberBinding = new Binding(nameof(HostDisplayMode.Resolution)) };
-            var desktopTitle = new TextBlock();
-            Avalonia.Automation.AutomationProperties.SetLabeledBy(desktop, desktopTitle);
-            var desktopDetail = new TextBlock { TextWrapping = TextWrapping.Wrap, Classes = { "hint" } };
-            var resizeDesktop = new Button();
             var modeEditor = new StackPanel { Spacing = 8,
-                Children = { Flow(Label("编码分辨率", size), Label("帧率", fps)), Flow(apply) } };
+                Children = { Flow(Label("分辨率", size), Label("帧率", fps)), Flow(apply) } };
             var encodedControls = new StackPanel { Spacing = 8, Children = { modeEditor, Flow(remember) } };
-            var desktopControls = new StackPanel { Spacing = 8,
-                Children = { desktopDetail,
-                    Flow(new StackPanel { Spacing = 6, Children = { desktopTitle, desktop } }, resizeDesktop) } };
             var outputs = new ComboBox { MinWidth = 220, PlaceholderText = "选择屏幕",
                 DisplayMemberBinding = new Binding(nameof(SessionOutputChoice.Label)) };
             var outputDetail = new TextBlock { TextWrapping = TextWrapping.Wrap, Classes = { "hint" } };
@@ -183,7 +175,7 @@ public sealed partial class MainWindow
                 SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner,
                 Content = new ScrollViewer { Content = new StackPanel {
                     Margin = new Thickness(22), Spacing = 14,
-                    Children = { detail, encodedControls, desktopControls, outputControls, Flow(refresh, close) }
+                    Children = { detail, encodedControls, outputControls, Flow(refresh, close) }
                 } }
             };
             window = dialog;
@@ -203,15 +195,13 @@ public sealed partial class MainWindow
             {
                 encodedControls.IsVisible = current?.Stream is not null;
                 modeEditor.IsVisible = hardwareReady;
-                desktopControls.IsVisible = hardwareReady && (current?.Virtual ?? current?.Physical) is { } screen &&
-                    screen.Modes.Any(mode => mode != screen.Current);
                 size.IsEnabled = fps.IsEnabled = modeEditor.IsVisible && !pending;
-                desktop.IsEnabled = desktopControls.IsVisible && !pending;
                 refresh.IsEnabled = !pending;
+                var activeScreen = current?.Virtual ?? current?.Physical;
                 apply.IsEnabled = modeEditor.IsVisible && current?.Stream is { } stream && !pending && SelectedMode() is { } selected &&
-                    selected != stream.Mode;
+                    (selected != stream.Mode || (activeScreen is not null &&
+                        (selected.Width != activeScreen.Current.Width || selected.Height != activeScreen.Current.Height)));
                 remember.IsEnabled = canSave && encodedControls.IsVisible && !pending;
-                resizeDesktop.IsEnabled = desktopControls.IsVisible && !pending && desktop.SelectedItem is HostDisplayMode;
                 var selectedOutput = SelectedOutput();
                 create.IsVisible = current?.CanCreateVirtualDisplay == true;
                 capture.IsVisible = selectedOutput is { Active: true, Capture: false, CaptureAllowed: true };
@@ -259,16 +249,6 @@ public sealed partial class MainWindow
                 ShowOutputs(snapshot);
                 string desktopName = snapshot?.Virtual is null ? "物理屏幕" : "虚拟屏幕";
                 var screen = snapshot?.Virtual ?? snapshot?.Physical;
-                if (screen is not null)
-                {
-                    desktop.ItemsSource = screen.Modes.Where(mode => mode != screen.Current)
-                        .OrderBy(mode => mode.Width).ThenBy(mode => mode.Height).ToArray();
-                    desktop.SelectedIndex = -1;
-                    desktopTitle.Text = $"{desktopName}分辨率";
-                    resizeDesktop.Content = $"应用到{desktopName}";
-                    desktopDetail.Text = $"当前{desktopName} · {DesktopModeLabel(screen.Current)}";
-                    desktopDetail.IsVisible = snapshot?.Stream is not null;
-                }
                 if (snapshot?.Stream is not { Mode: { } mode })
                 {
                     detail.Text = snapshot?.CaptureUnidentified == true
@@ -280,14 +260,18 @@ public sealed partial class MainWindow
                             : "主机暂未提供可调整的当前会话画面模式。";
                     return;
                 }
-                var resolution = new HostResolution(mode.Width, mode.Height);
-                HostResolution[] resolutions = [new(1280, 720), new(1920, 1080), new(2560, 1440), new(3840, 2160), resolution];
-                int[] rates = [30, 60, 90, 120, mode.Fps];
+                var activeWidth = screen?.Current.Width ?? mode.Width;
+                var activeHeight = screen?.Current.Height ?? mode.Height;
+                var resolution = new HostResolution(activeWidth, activeHeight);
+                HostResolution[] resolutions = screen is { Modes.Count: > 0 }
+                    ? screen.Modes.Select(item => new HostResolution(item.Width, item.Height)).Append(resolution).ToArray()
+                    : [new(1280, 720), new(1920, 1080), new(2560, 1440), new(3840, 2160), resolution];
+                int[] rates = [30, 60, 90, 120, 144, 165, mode.Fps];
                 size.ItemsSource = resolutions.Distinct().OrderBy(item => item.Width).ThenBy(item => item.Height).ToArray();
                 fps.ItemsSource = rates.Distinct().Order().ToArray();
                 size.SelectedItem = resolution;
                 fps.SelectedItem = mode.Fps;
-                detail.Text = $"{prefix}{mode.Width} × {mode.Height} · {mode.Fps} fps";
+                detail.Text = $"{prefix}{activeWidth} × {activeHeight} · {mode.Fps} fps";
             }
 
             async Task RefreshAsync(Func<CancellationToken, Task<HostCompanionClient.LiveSessionModes?>>? change = null,
@@ -332,23 +316,72 @@ public sealed partial class MainWindow
 
             size.SelectionChanged += (_, _) => UpdateControls();
             fps.SelectionChanged += (_, _) => UpdateControls();
-            desktop.SelectionChanged += (_, _) => UpdateControls();
             outputs.SelectionChanged += (_, _) => UpdateControls();
             refresh.Click += async (_, _) => await RefreshAsync();
             apply.Click += async (_, _) =>
             {
-                if (hardwareReady && SelectedMode() is { } selected && current?.Stream is { } stream)
+                if (!hardwareReady || SelectedMode() is not { } selected || current is not { Stream: { } stream } previous) return;
+                var screen = previous.Virtual ?? previous.Physical;
+                var targetDesktopMode = screen?.Modes
+                    .Where(mode => mode.Width == selected.Width && mode.Height == selected.Height)
+                    .OrderByDescending(mode => mode.Fps == screen.Current.Fps)
+                    .ThenByDescending(mode => mode.Fps)
+                    .FirstOrDefault();
+                bool resizeDesktopTogether = screen is not null && targetDesktopMode is not null &&
+                    (selected.Width != screen.Current.Width || selected.Height != screen.Current.Height ||
+                     selected.Width != stream.Mode.Width || selected.Height != stream.Mode.Height);
+                if (resizeDesktopTogether)
+                {
+                    await RefreshAsync(async token =>
+                    {
+                        HostCompanionClient.LiveSessionModes actual;
+                        if (previous.Virtual is not null)
+                        {
+                            actual = await companion.ChangeLiveVirtualDisplayModeAsync(control, lease, previous, targetDesktopMode!, token);
+                        }
+                        else
+                        {
+                            actual = await companion.ChangeLivePhysicalDisplayAsync(control, lease, previous, targetDesktopMode!, token);
+                            if (canSave && actual.Physical is { } physical)
+                            {
+                                var mode = physical.Current;
+                                var preference = new HostPhysicalModePreference(physical.Key, mode.Width, mode.Height, mode.Fps);
+                                try
+                                {
+                                    await owner.repository.MutateAsync(hosts => hosts.Select(host =>
+                                        host.Id == hostId ? host with { PhysicalMode = preference } : host).ToArray(), token);
+                                    int index = owner.saved.FindIndex(host => host.Id == hostId);
+                                    if (index >= 0) owner.saved[index] = owner.saved[index] with { PhysicalMode = preference };
+                                }
+                                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                                { await LocalLog.WriteAsync("Could not save the confirmed physical display mode: " + error.Message); }
+                            }
+                        }
+                        if (actual.Stream is { } updatedStream && updatedStream.Mode.Fps != selected.Fps)
+                        {
+                            actual = await companion.ChangeLiveSessionStreamModeAsync(control, lease, updatedStream.Key,
+                                new HostDisplayMode(updatedStream.Mode.Width, updatedStream.Mode.Height, selected.Fps), token);
+                        }
+                        return actual;
+                    }, "主机正在调整画面分辨率与帧率…");
+                }
+                else
+                {
                     await RefreshAsync(async token => await companion.ChangeLiveSessionStreamModeAsync(control, lease, stream.Key,
-                        selected, token), "主机正在调整编码画面…");
+                        selected, token), "主机正在调整串流画面…");
+                }
             };
             remember.Click += async (_, _) =>
             {
                 if (!canSave || pending || current?.Stream is not { Mode: { } mode }) return;
                 var host = owner.saved.FirstOrDefault(item => item.Id == hostId);
                 if (host is null) return;
+                var activeScreen = current?.Virtual ?? current?.Physical;
+                var width = activeScreen?.Current.Width ?? mode.Width;
+                var height = activeScreen?.Current.Height ?? mode.Height;
                 var profile = (host.StreamSettings ?? StreamProfile.Default with { DisplayMode = "windowed" }) with
                 {
-                    Resolution = $"{mode.Width}x{mode.Height}",
+                    Resolution = $"{width}x{height}",
                     FramesPerSecond = mode.Fps,
                 };
                 pending = true;
@@ -364,7 +397,7 @@ public sealed partial class MainWindow
                         SelectOption(owner.resolution, profile.Resolution);
                         SelectOption(owner.fps, profile.FramesPerSecond.ToString());
                     }
-                    detail.Text = $"下次连接将使用 {mode.Width} × {mode.Height} · {mode.Fps} fps。";
+                    detail.Text = $"下次连接将使用 {width} × {height} · {mode.Fps} fps。";
                 }
                 catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
@@ -376,33 +409,6 @@ public sealed partial class MainWindow
                     pending = false;
                     if (!lifetime.IsCancellationRequested) UpdateControls();
                 }
-            };
-            resizeDesktop.Click += async (_, _) =>
-            {
-                if (!hardwareReady || desktop.SelectedItem is not HostDisplayMode selected || current is not { } previous) return;
-                if (previous.Virtual is not null)
-                    await RefreshAsync(async token => await companion.ChangeLiveVirtualDisplayModeAsync(control, lease, previous,
-                        selected, token), "主机正在调整虚拟屏幕与串流画面…");
-                else if (previous.Physical is not null)
-                    await RefreshAsync(async token =>
-                    {
-                        var actual = await companion.ChangeLivePhysicalDisplayAsync(control, lease, previous, selected, token);
-                        if (canSave && actual.Physical is { } physical)
-                        {
-                            var mode = physical.Current;
-                            var preference = new HostPhysicalModePreference(physical.Key, mode.Width, mode.Height, mode.Fps);
-                            try
-                            {
-                                await owner.repository.MutateAsync(hosts => hosts.Select(host =>
-                                    host.Id == hostId ? host with { PhysicalMode = preference } : host).ToArray(), token);
-                                int index = owner.saved.FindIndex(host => host.Id == hostId);
-                                if (index >= 0) owner.saved[index] = owner.saved[index] with { PhysicalMode = preference };
-                            }
-                            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-                            { await LocalLog.WriteAsync("Could not save the confirmed physical display mode: " + error.Message); }
-                        }
-                        return actual;
-                    }, "主机正在调整物理屏幕与串流画面…");
             };
             superScreen.Click += async (_, _) =>
             {

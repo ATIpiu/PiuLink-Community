@@ -189,7 +189,7 @@ impl VirtualDisplays {
         } else {
             (1920, 1080)
         };
-        self.create_owned(width, height, fps.clamp(24, 120), Some(session))
+        self.create_owned(width, height, fps.clamp(24, 240), Some(session))
     }
 
     fn create_owned(
@@ -199,7 +199,7 @@ impl VirtualDisplays {
         fps: u32,
         session: Option<Arc<AtomicBool>>,
     ) -> CommandResult<u32> {
-        if !supported_dimensions(width, height) || !(24..=120).contains(&fps) {
+        if !supported_dimensions(width, height) || !(24..=240).contains(&fps) {
             return Err("invalid_display_mode");
         }
         let existing = self.displays();

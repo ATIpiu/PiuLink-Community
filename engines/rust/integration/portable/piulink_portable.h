@@ -119,6 +119,8 @@ int32_t pl_client_engine_start_with_bitrate(const PlClientStartConfig *cfg, int3
 void pl_client_engine_stop(void);
 void pl_client_engine_interrupt(void);
 void pl_client_engine_request_idr(void);
+int32_t pl_client_engine_send_piulink_control(int32_t op, int32_t value);
+int32_t pl_client_engine_get_piulink_ack(int32_t op);
 int64_t pl_client_engine_estimated_rtt(void);
 void pl_client_engine_send_mouse_move(int16_t dx, int16_t dy);
 void pl_client_engine_send_mouse_position(int16_t x, int16_t y, int16_t ref_w, int16_t ref_h);

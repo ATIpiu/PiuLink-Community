@@ -338,6 +338,16 @@ pub extern "C" fn pl_client_engine_request_idr() {
 }
 
 #[no_mangle]
+pub extern "C" fn pl_client_engine_send_piulink_control(op: i32, value: i32) -> i32 {
+    session::send_piulink_control(op, value)
+}
+
+#[no_mangle]
+pub extern "C" fn pl_client_engine_get_piulink_ack(op: i32) -> i32 {
+    session::get_piulink_ack(op)
+}
+
+#[no_mangle]
 pub extern "C" fn pl_client_engine_estimated_rtt() -> i64 {
     session::estimated_rtt_info()
 }

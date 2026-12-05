@@ -30,6 +30,16 @@ replace(source / "resources/base/profile/route_map.json", '      "name": "Update
     },
     {
       "name": "UpdatePage",''')
+replace(ets / "pages/SettingsPageV2.ets", "                title: '视频分辨率',", "                title: '分辨率',")
+settings_v2 = ets / "pages/SettingsPageV2.ets"
+settings_text = settings_v2.read_text(encoding="utf-8")
+settings_text = re.sub(
+    r",\s*\{\s*title:\s*'外网视频分辨率',[\s\S]*?\n\s*\}",
+    "",
+    settings_text,
+    count=1,
+)
+settings_v2.write_text(settings_text, encoding="utf-8")
 replace(ets / "pages/SettingsPageV2.ets", "                title: '显示本地光标',", '''                title: '键盘按键映射',
                 subtitle: '管理本地按键发送到远端的键位',
                 type: 'action',

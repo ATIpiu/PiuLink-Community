@@ -145,10 +145,15 @@ impl<'a> Coordinator<'a> {
             modes.sort_by_key(|mode| *mode != desktop.current);
             for mode in modes.into_iter().take(96) {
                 let active = mode == desktop.current && same_size(mode, encoded);
+                let title = if mode.fps == 0 {
+                    format!("{} × {}", mode.width, mode.height)
+                } else {
+                    format!("{} × {} · {} Hz", mode.width, mode.height, mode.fps)
+                };
                 self.add(
                     &mut rows,
                     2,
-                    format!("{} × {} · {} Hz", mode.width, mode.height, mode.fps),
+                    title,
                     active,
                     Entry::Desktop {
                         mode,
@@ -305,7 +310,7 @@ fn acknowledge(pipe: &mut EnginePipe, value: i32, cancel: &AtomicBool) -> Result
 
 fn stream_mode(current: Mode, value: i32) -> Result<Mode, String> {
     let target = match value {
-        24 | 30 | 45 | 60 | 90 | 120 | 144 => Mode {
+        24 | 30 | 45 | 60 | 90 | 120 | 144 | 165 => Mode {
             fps: value as u16,
             ..current
         },
@@ -428,7 +433,6 @@ fn live_desktop(state: &State) -> Option<(&Desktop, Mode)> {
     })?;
     if desktop.current.width == 0
         || desktop.current.height == 0
-        || desktop.current.fps == 0
         || desktop.modes.is_empty()
         || !same(&desktop.key, key)
     {

@@ -855,6 +855,31 @@ fn spawn_background_receiver(mut state: Signal<MatteUiState>, target: String, de
     });
 }
 
+fn persist_draft_settings(mut state: Signal<MatteUiState>) {
+    let (dev_id, stgs, disp) = {
+        let mut st = state.write();
+        let Some(id) = st.selected_device().and_then(|d| d.id.clone()) else {
+            return;
+        };
+        let stgs = st.draft_settings.clone();
+        let disp = st.draft_display.clone();
+        if let Some(entry) = st.devices.iter_mut().find(|d| d.id.as_deref() == Some(id.as_str())) {
+            entry.stream_settings = Some(stgs.clone());
+            entry.display_id = disp.clone();
+        }
+        (id, stgs, disp)
+    };
+    let tx = state.read().tx.clone();
+    std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        if let Ok(Reply::Configured(device)) =
+            Backend::call(Action::Configure(dev_id, stgs, disp), &cancel, |_, _| {})
+        {
+            let _ = tx.send(UiEvent::Activity(device));
+        }
+    });
+}
+
 fn start_stream(
     mut state: Signal<MatteUiState>,
     target: String,
@@ -870,7 +895,7 @@ fn start_stream(
     let settings = dev
         .as_ref()
         .and_then(|d| d.stream_settings.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|| s.draft_settings.clone());
     let display = dev.and_then(|d| d.display_id);
     let cancel = Arc::new(AtomicBool::new(false));
     let reconfigure = Arc::new(ReconfigureControl::default());
@@ -1610,11 +1635,20 @@ fn App() -> Element {
                     let has_menu = state.read().menu_open;
                     let connecting = state.read().connecting;
                     if has_modal {
-                        let mut st = state.write();
-                        if st.modal == ModalKind::AuthPrompt {
-                            st.pending_prompt = None;
+                        let was_settings = state.read().modal == ModalKind::Settings;
+                        {
+                            let mut st = state.write();
+                            if st.modal == ModalKind::AuthPrompt {
+                                st.pending_prompt = None;
+                            }
+                            if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt) {
+                                clear_host_passwords(&mut st);
+                            }
+                            st.modal = ModalKind::None;
                         }
-                        st.modal = ModalKind::None;
+                        if was_settings {
+                            persist_draft_settings(state);
+                        }
                     } else if has_menu {
                         state.write().menu_open = false;
                     } else if connecting {
@@ -2494,14 +2528,20 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
             id: "p-overlay",
             class: "is-open",
             onclick: move |_| {
-                let mut st = state.write();
-                if st.modal == ModalKind::AuthPrompt {
-                    st.pending_prompt = None;
+                let was_settings = state.read().modal == ModalKind::Settings;
+                {
+                    let mut st = state.write();
+                    if st.modal == ModalKind::AuthPrompt {
+                        st.pending_prompt = None;
+                    }
+                    if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt) {
+                        clear_host_passwords(&mut st);
+                    }
+                    st.modal = ModalKind::None;
                 }
-                if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt) {
-                    clear_host_passwords(&mut st);
+                if was_settings {
+                    persist_draft_settings(state);
                 }
-                st.modal = ModalKind::None;
             },
             section {
                 id: "p-modal",
@@ -2518,14 +2558,20 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
                             class: "p-icon-button",
                             "aria-label": "关闭面板",
                             onclick: move |_| {
-                                let mut st = state.write();
-                                if st.modal == ModalKind::AuthPrompt {
-                                    st.pending_prompt = None;
+                                let was_settings = state.read().modal == ModalKind::Settings;
+                                {
+                                    let mut st = state.write();
+                                    if st.modal == ModalKind::AuthPrompt {
+                                        st.pending_prompt = None;
+                                    }
+                                    if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt) {
+                                        clear_host_passwords(&mut st);
+                                    }
+                                    st.modal = ModalKind::None;
                                 }
-                                if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt) {
-                                    clear_host_passwords(&mut st);
+                                if was_settings {
+                                    persist_draft_settings(state);
                                 }
-                                st.modal = ModalKind::None;
                             },
                             Icon { kind: IconKind::X, size: 16 }
                         }
@@ -4522,7 +4568,10 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             select {
                                 class: "p-field",
                                 value: "{stgs.resolution}",
-                                onchange: move |e| { state.write().draft_settings.resolution = e.value(); },
+                                onchange: move |e| {
+                                    state.write().draft_settings.resolution = e.value();
+                                    persist_draft_settings(state);
+                                },
                                 for res_opt in ["1280x720", "1920x1080", "1920x1200", "2560x1440", "2560x1600", "3440x1440", "3840x2160"] {
                                     option { value: "{res_opt}", selected: stgs.resolution == res_opt, "{res_opt}" }
                                 }
@@ -4536,6 +4585,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 onchange: move |e| {
                                     if let Ok(v) = e.value().parse::<u16>() {
                                         state.write().draft_settings.frames_per_second = v;
+                                        persist_draft_settings(state);
                                     }
                                 },
                                 for fps_opt in [30u16, 60, 90, 120, 144, 165] {
@@ -4559,6 +4609,12 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                     state.write().draft_settings.bitrate_kbps = v;
                                 }
                             },
+                            onchange: move |e| {
+                                if let Ok(v) = e.value().parse::<u32>() {
+                                    state.write().draft_settings.bitrate_kbps = v;
+                                    persist_draft_settings(state);
+                                }
+                            },
                         }
                         label { class: "p-setting-row",
                             span { "自动码率策略" }
@@ -4567,13 +4623,16 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 value: if !stgs.auto_bitrate { "fixed" } else { stgs.auto_bitrate_preference.as_str() },
                                 onchange: move |e| {
                                     let val = e.value();
-                                    let mut st = state.write();
-                                    if val == "fixed" {
-                                        st.draft_settings.auto_bitrate = false;
-                                    } else {
-                                        st.draft_settings.auto_bitrate = true;
-                                        st.draft_settings.auto_bitrate_preference = val;
+                                    {
+                                        let mut st = state.write();
+                                        if val == "fixed" {
+                                            st.draft_settings.auto_bitrate = false;
+                                        } else {
+                                            st.draft_settings.auto_bitrate = true;
+                                            st.draft_settings.auto_bitrate_preference = val;
+                                        }
                                     }
+                                    persist_draft_settings(state);
                                 },
                                 option { value: "balanced", selected: stgs.auto_bitrate && stgs.auto_bitrate_preference == "balanced", "自动 · 均衡" }
                                 option { value: "stable", selected: stgs.auto_bitrate && stgs.auto_bitrate_preference == "stable", "自动 · 稳定" }
@@ -4586,7 +4645,10 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             select {
                                 class: "p-field",
                                 value: "{stgs.video_codec}",
-                                onchange: move |e| { state.write().draft_settings.video_codec = e.value(); },
+                                onchange: move |e| {
+                                    state.write().draft_settings.video_codec = e.value();
+                                    persist_draft_settings(state);
+                                },
                                 for codec in ["auto", "H.264", "HEVC", "AV1"] {
                                     option { value: "{codec}", selected: stgs.video_codec == codec, "{codec}" }
                                 }
@@ -4600,7 +4662,10 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             select {
                                 class: "p-field",
                                 value: "{stgs.display_mode}",
-                                onchange: move |e| { state.write().draft_settings.display_mode = e.value(); },
+                                onchange: move |e| {
+                                    state.write().draft_settings.display_mode = e.value();
+                                    persist_draft_settings(state);
+                                },
                                 option { value: "fullscreen", selected: stgs.display_mode == "fullscreen", "全屏" }
                                 option { value: "windowed", selected: stgs.display_mode == "windowed", "窗口" }
                                 option { value: "borderless", selected: stgs.display_mode == "borderless", "无边框全屏" }
@@ -4612,7 +4677,10 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 class: "p-switch",
                                 r#type: "checkbox",
                                 checked: stgs.desktop_mouse_mode,
-                                onchange: move |e| { state.write().draft_settings.desktop_mouse_mode = e.checked(); },
+                                onchange: move |e| {
+                                    state.write().draft_settings.desktop_mouse_mode = e.checked();
+                                    persist_draft_settings(state);
+                                },
                             }
                         }
                         label { class: "p-setting-row",
@@ -4621,7 +4689,10 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 class: "p-switch",
                                 r#type: "checkbox",
                                 checked: stgs.enable_hdr,
-                                onchange: move |e| { state.write().draft_settings.enable_hdr = e.checked(); },
+                                onchange: move |e| {
+                                    state.write().draft_settings.enable_hdr = e.checked();
+                                    persist_draft_settings(state);
+                                },
                             }
                         }
                         label { class: "p-setting-row",
@@ -4630,7 +4701,10 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 class: "p-switch",
                                 r#type: "checkbox",
                                 checked: stgs.share_clipboard,
-                                onchange: move |e| { state.write().draft_settings.share_clipboard = e.checked(); },
+                                onchange: move |e| {
+                                    state.write().draft_settings.share_clipboard = e.checked();
+                                    persist_draft_settings(state);
+                                },
                             }
                         }
                         label { class: "p-setting-row",
@@ -4639,7 +4713,10 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 class: "p-switch",
                                 r#type: "checkbox",
                                 checked: stgs.extras.show_performance_overlay,
-                                onchange: move |e| { state.write().draft_settings.extras.show_performance_overlay = e.checked(); },
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.show_performance_overlay = e.checked();
+                                    persist_draft_settings(state);
+                                },
                             }
                         }
                         label { class: "p-setting-row",
@@ -4648,7 +4725,10 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 class: "p-switch",
                                 r#type: "checkbox",
                                 checked: stgs.enable_vsync,
-                                onchange: move |e| { state.write().draft_settings.enable_vsync = e.checked(); },
+                                onchange: move |e| {
+                                    state.write().draft_settings.enable_vsync = e.checked();
+                                    persist_draft_settings(state);
+                                },
                             }
                         }
                     }
@@ -5014,9 +5094,12 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                 r#type: "button",
                 class: "p-btn p-ghost",
                 onclick: move |_| {
-                    let mut st = state.write();
-                    clear_host_passwords(&mut st);
-                    st.modal = ModalKind::None;
+                    {
+                        let mut st = state.write();
+                        clear_host_passwords(&mut st);
+                        st.modal = ModalKind::None;
+                    }
+                    persist_draft_settings(state);
                 },
                 "关闭"
             }

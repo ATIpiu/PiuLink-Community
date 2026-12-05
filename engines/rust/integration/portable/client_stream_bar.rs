@@ -15,7 +15,7 @@ const BUTTONS: [(i32, i32, &str, &str); 2] = [
     (212, 308, "Disconnect", "断开串流"),
 ];
 const SIZE_EDGES: [i32; 4] = [1280, 1920, 2560, 3840];
-const FRAME_RATES: [i32; 7] = [24, 30, 45, 60, 90, 120, 144];
+const FRAME_RATES: [i32; 8] = [24, 30, 45, 60, 90, 120, 144, 165];
 const BITRATES: [i32; 10] = [
     2000, 5000, 8000, 10000, 15000, 20000, 35000, 50000, 80000, 100000,
 ];
@@ -239,7 +239,7 @@ fn menu_action(id: usize) -> MenuAction {
         8 => (DISCONNECT, 0),
         9 => (TOGGLE_MICROPHONE, 0),
         10..=13 => (DISPLAY_MODE, -SIZE_EDGES[id - 10]),
-        20..=26 => (DISPLAY_MODE, FRAME_RATES[id - 20]),
+        20..=27 => (DISPLAY_MODE, FRAME_RATES[id - 20]),
         30 => (BITRATE, 0),
         31..=40 => (BITRATE, BITRATES[id - 31]),
         41 => (BITRATE, -1),
@@ -375,33 +375,14 @@ unsafe fn show_menu(
         } else {
             0
         };
-        if let (Some(sizes), Some(rates)) = (Menu::new(), Menu::new()) {
-            for (index, edge) in SIZE_EDGES.iter().enumerate() {
-                sizes.append(
-                    disabled,
-                    10 + index,
-                    &format!("{edge} px {}", local("long edge", "长边")),
-                );
-            }
-            for (index, rate) in FRAME_RATES.iter().enumerate() {
-                rates.append(disabled, 20 + index, &format!("{rate} FPS"));
-            }
-            menu.submenu(sizes, local("Stream resolution", "串流分辨率"));
-            menu.submenu(rates, local("Frame rate", "帧率"));
-        }
         let items = DISPLAY_ITEMS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        for (is_desktop, label) in [
-            (false, local("Capture display", "切换显示器")),
-            (true, local("Host desktop resolution", "主机桌面分辨率")),
-        ] {
-            if !items.iter().any(|item| item.desktop == is_desktop) {
-                continue;
-            }
+        let has_desktop_resolutions = items.iter().any(|item| item.desktop);
+        if has_desktop_resolutions {
             if let Some(choices) = Menu::new() {
-                for item in items.iter().filter(|item| item.desktop == is_desktop) {
+                for item in items.iter().filter(|item| item.desktop) {
                     let flags = if item.current {
                         CHECKED | DISABLED
                     } else {
@@ -409,7 +390,35 @@ unsafe fn show_menu(
                     };
                     choices.append(flags, item.token as usize, &item.title.replace('&', "&&"));
                 }
-                menu.submenu(choices, label);
+                menu.submenu(choices, local("Resolution", "分辨率"));
+            }
+        } else if let Some(sizes) = Menu::new() {
+            for (index, edge) in SIZE_EDGES.iter().enumerate() {
+                sizes.append(
+                    disabled,
+                    10 + index,
+                    &format!("{edge} px {}", local("long edge", "长边")),
+                );
+            }
+            menu.submenu(sizes, local("Resolution", "分辨率"));
+        }
+        if let Some(rates) = Menu::new() {
+            for (index, rate) in FRAME_RATES.iter().enumerate() {
+                rates.append(disabled, 20 + index, &format!("{rate} FPS"));
+            }
+            menu.submenu(rates, local("Frame rate", "帧率"));
+        }
+        if items.iter().any(|item| !item.desktop) {
+            if let Some(choices) = Menu::new() {
+                for item in items.iter().filter(|item| !item.desktop) {
+                    let flags = if item.current {
+                        CHECKED | DISABLED
+                    } else {
+                        disabled
+                    };
+                    choices.append(flags, item.token as usize, &item.title.replace('&', "&&"));
+                }
+                menu.submenu(choices, local("Capture display", "切换显示器"));
             }
         }
         menu.append(disabled, 42, local("Refresh displays", "刷新显示器列表"));
