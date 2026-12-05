@@ -3,7 +3,7 @@ import CoreGraphics
 import CoreMedia
 import Darwin
 import Foundation
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 import UniformTypeIdentifiers
 import VideoToolbox
 

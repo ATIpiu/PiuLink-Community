@@ -1975,7 +1975,7 @@ pub(crate) mod tests {
         send_and_check(&mut packets, &first, 9000, 0, 1);
 
         let (request, reply, busy) = reserve();
-        let candidate = CaptureSwitch::start(&helper, Codec::Avc, 4_500, request).unwrap();
+        let candidate = CaptureSwitch::start(&helper, Codec::Avc, 4_500, true, request).unwrap();
         let replacement = await_ready(&candidate);
         assert_eq!(replacement, new_frame);
         let shards = packets.packetize(&replacement, 12000).unwrap();
@@ -2001,7 +2001,7 @@ pub(crate) mod tests {
         send_and_check(&mut packets, &retained, 15000, 4, 3);
 
         let (request, reply, busy) = reserve();
-        let candidate = CaptureSwitch::start(&helper, Codec::Avc, 4_500, request).unwrap();
+        let candidate = CaptureSwitch::start(&helper, Codec::Avc, 4_500, true, request).unwrap();
         let replacement = await_ready(&candidate);
         send_and_check(&mut packets, &replacement, 18000, 6, 4);
         candidate.finish(&mut incumbent, Ok(()));
