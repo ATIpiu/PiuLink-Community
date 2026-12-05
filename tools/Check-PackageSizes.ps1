@@ -9,17 +9,17 @@ $ErrorActionPreference = 'Stop'
 # SoftMb marks the post-slimming target; HardMb blocks pathological regressions.
 $budgets = [ordered]@{
     'win-suite'            = @{ SoftMb = 85.0; HardMb = 120.0 }
-    'android-client'       = @{ SoftMb = 30.0;  HardMb = 38.0 }
-    'android-arm64'        = @{ SoftMb = 10.0;  HardMb = 15.0 }
-    'mac-arm64'            = @{ SoftMb = 75.0;  HardMb = 125.0 }
-    'mac-x64'              = @{ SoftMb = 80.0;  HardMb = 130.0 }
-    'ios-client'           = @{ SoftMb = 7.0;   HardMb = 12.0 }
-    'harmony-client'       = @{ SoftMb = 32.0;  HardMb = 45.0 }
-    'linux-arm64'          = @{ SoftMb = 34.0;  HardMb = 45.0 }
-    'linux-arm64-portable' = @{ SoftMb = 42.0;  HardMb = 55.0 }
-    'linux-x64'            = @{ SoftMb = 36.0;  HardMb = 48.0 }
-    'linux-x64-portable'   = @{ SoftMb = 44.0;  HardMb = 58.0 }
-    'linux-host'           = @{ SoftMb = 4.0;   HardMb = 8.0 }
+    'android-client'       = @{ SoftMb = 25.0; HardMb = 35.0 }
+    'android-arm64'        = @{ SoftMb = 9.0;  HardMb = 14.0 }
+    'mac-arm64'            = @{ SoftMb = 75.0; HardMb = 115.0 }
+    'mac-x64'              = @{ SoftMb = 80.0; HardMb = 120.0 }
+    'ios-client'           = @{ SoftMb = 6.5;  HardMb = 10.0 }
+    'harmony-client'       = @{ SoftMb = 33.0; HardMb = 42.0 }
+    'linux-arm64'          = @{ SoftMb = 32.0; HardMb = 42.0 }
+    'linux-arm64-portable' = @{ SoftMb = 42.0; HardMb = 52.0 }
+    'linux-x64'            = @{ SoftMb = 36.0; HardMb = 48.0 }
+    'linux-x64-portable'   = @{ SoftMb = 44.0; HardMb = 58.0 }
+    'linux-host'           = @{ SoftMb = 4.0;  HardMb = 8.0 }
 }
 
 if (!(Test-Path -LiteralPath $ChannelsFile -PathType Leaf)) {

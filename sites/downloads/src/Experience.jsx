@@ -366,6 +366,16 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "全平台标准瘦身版同步上线（Windows 0.2.266 / Android 0.3.374 / macOS & Linux ARM64 0.1.23 / iOS 0.1.15 / 鸿蒙 0.1.19）",
+    tag: "windows-0.2.266",
+    date: "2026-12-05",
+    changes: [
+      "Windows 整合版从 110.02 MiB 降至 82.08 MiB（Host MSI 74.50 MiB、Client MSI 7.27 MiB）：剔除随安装包内嵌的源码压缩包、通过原生 HostFXR 启动器复用 ShareTarget 单份 .NET 8 运行时（274 份重复文件归一）并优化 Rust 原生包体积。",
+      "macOS Apple Silicon / Intel 分别从 109.99 / 113.05 MiB 降至 71.75 / 78.46 MiB（移除 Qt Headers/.dSYM/.a/.prl 冗余文件、单架构裁剪并重签 Avalonia/SkiaSharp 动态库、开启目录传输工具发布剥离）。",
+      "Android ARM64 / 通用版降至 7.94 / 22.79 MiB，鸿蒙 HAP 降至 31.57 MiB，iOS IPA 降至 5.81 MiB，Linux ARM64 DEB / TAR.GZ 降至 30.81 / 41.26 MiB。",
+    ],
+  },
+  {
     title: "全端同步更新（Windows 0.2.264 / Android 0.3.373 / macOS & Linux ARM64 0.1.22 / iOS 0.1.14 / 鸿蒙 0.1.18）：移除 PIN 配对、统一连接密码与低延迟高刷优化",
     tag: "windows-0.2.264",
     date: "2026-12-05",
