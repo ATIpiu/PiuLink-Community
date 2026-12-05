@@ -126,7 +126,7 @@ impl Sender {
             .map(|index| {
                 let seq = self
                     .sequence
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     .ok()?
                     + 1;
                 let mut header = [0u8; HEADER_LEN];

@@ -4,15 +4,13 @@
 +    _plSearch.active = NO;
 @@ -397,0 +399 @@
 +    self.navigationItem.searchController = nil;
-@@ -1317,0 +1320,9 @@
+@@ -1317,0 +1320,7 @@
 +    _plSearch.searchBar.accessibilityIdentifier = @"piulink.library.search";
 +    if (@available(iOS 16.0, *)) {
 +        self.navigationItem.preferredSearchBarPlacement = UINavigationItemSearchBarPlacementStacked;
 +    }
 +    if (@available(iOS 26.0, *)) {
-+        if ([self.navigationItem respondsToSelector:@selector(setSearchBarPlacementAllowsToolbarIntegration:)]) {
-+            [self.navigationItem setValue:@NO forKey:@"searchBarPlacementAllowsToolbarIntegration"];
-+        }
++        if ([self.navigationItem respondsToSelector:@selector(setSearchBarPlacementAllowsToolbarIntegration:)]) [self.navigationItem setValue:@NO forKey:@"searchBarPlacementAllowsToolbarIntegration"];
 +    }
 @@ -2564,0 +2574 @@
 +    BOOL openingLibrary = !_plHome.hidden;

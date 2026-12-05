@@ -391,7 +391,7 @@ fn enroll_device_access(
     host: &mut Host,
     root: &Path,
     client: &Client,
-) -> CertificateDer<'static> {
+) -> (CertificateDer<'static>, String) {
     let companion = host.port + 22;
     let mut discover = socket(companion);
     discover.write_all(&[2]).unwrap();
@@ -486,8 +486,9 @@ fn enroll_device_access(
     let reply = read_access_frame(&mut tls_stream);
     assert_eq!(reply["status"], "Authorized");
     assert_eq!(reply["method"], "trusted");
+    let permit = reply["launchPermit"].as_str().unwrap().to_owned();
     let host_cert = capture.0.lock().unwrap().take().unwrap();
-    host_cert
+    (host_cert, permit)
 }
 
 fn tls(config: &Arc<ClientConfig>, port: u16) -> StreamOwned<ClientConnection, TcpStream> {
@@ -544,7 +545,7 @@ fn headless_discovery_device_access_applist_and_session_admission() {
     assert_eq!(host.devices("devices"), json!([]));
 
     let client = Client::create(root.path(), "Headless fixture");
-    let host_cert = enroll_device_access(&mut host, root.path(), &client);
+    let (host_cert, permit) = enroll_device_access(&mut host, root.path(), &client);
     let config = client.configuration(host_cert.clone());
     let paired = get(
         tls(&config, port - 5),
@@ -567,7 +568,7 @@ fn headless_discovery_device_access_applist_and_session_admission() {
         &config,
         companion,
         "/v1/displays/select",
-        json!({"requestId":lease.to_string(),"deviceId":"macos:7","exclusive":false}),
+        json!({"requestId":lease.to_string(),"deviceId":"macos:7","exclusive":false,"accessPermit":permit}),
         200,
     );
     assert_eq!(
