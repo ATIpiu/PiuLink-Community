@@ -68,6 +68,10 @@ jobs:
             lipo "$app/Contents/Resources/managed/piulink-direct" -verify_arch "$arch"
             codesign --verify --strict "$app/Contents/Resources/managed/piulink-direct"
             codesign --verify --strict "$host"
+            for dmg in "$RUNNER_TEMP"/piulink-mac/*-"$rid"-unsigned.dmg; do
+              test -s "$dmg"
+              hdiutil verify "$dmg"
+            done
             if [ "$arch" = "$(uname -m)" ]; then
               python3 apps/macos-client/tests/host-loopback.py "$app" --headless \
                 --ipv6 --verify-audio --verify-protected-access
@@ -88,4 +92,9 @@ jobs:
         with:
           name: piulink-macos-unsigned
           path: ${{ runner.temp }}/piulink-mac/*-unsigned.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: piulink-macos-dmg
+          path: ${{ runner.temp }}/piulink-mac/*-unsigned.dmg
           if-no-files-found: error

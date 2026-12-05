@@ -272,6 +272,21 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
                 raise RuntimeError("The virtual display helper returned an invalid availability result.")
 
 
+def create_dmg(bundle, dmg_path):
+    """Build a compressed drag-and-drop disk image preserving .app symlinks and signatures."""
+    dmg_path.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix="piulink-dmg-", dir=dmg_path.parent) as staging:
+        stage = Path(staging)
+        volume = stage / "volume"
+        volume.mkdir()
+        run("ditto", bundle, volume / bundle.name)
+        (volume / "Applications").symlink_to("/Applications")
+        temp_dmg = stage / dmg_path.name
+        run("hdiutil", "create", "-volname", "PiuLink", "-srcfolder", str(volume), "-ov", "-format", "ULMO", str(temp_dmg))
+        run("hdiutil", "verify", str(temp_dmg))
+        temp_dmg.replace(dmg_path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -323,7 +338,8 @@ def main():
         arch = RUNTIMES[rid]
         signature_label = "unsigned" if args.sign_identity == "-" else "signed"
         archive = output / f"PiuLink-Mac-{version}-{rid}-{signature_label}.zip"
-        if archive.exists():
+        dmg = output / f"PiuLink-Mac-{version}-{rid}-{signature_label}.dmg"
+        if archive.exists() or dmg.exists():
             parser.error(f"Choose a fresh output directory: {archive}")
         with tempfile.TemporaryDirectory(prefix=f"{rid}-", dir=output) as staging:
             stage = Path(staging)
@@ -397,7 +413,9 @@ def main():
             (output / rid).mkdir(parents=True, exist_ok=True)
             bundle.rename(output / rid / bundle.name)
             temporary_archive.rename(archive)
+        create_dmg(output / rid / bundle.name, dmg)
         run("shasum", "-a", "256", archive)
+        run("shasum", "-a", "256", dmg)
 
 
 if __name__ == "__main__":

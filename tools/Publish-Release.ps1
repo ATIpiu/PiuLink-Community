@@ -267,9 +267,17 @@ function Write-Sha256Sums([string]$Directory) {
 }
 
 function Deploy-VpsDelta([string]$SiteDist, [string]$HostName, [string]$ReleaseSlug) {
+    $indexHtml = Get-Content -LiteralPath (Join-Path $SiteDist 'index.html') -Raw
+    if ($indexHtml -notmatch 'src="/piulink/assets/' -or $indexHtml -notmatch 'href="/piulink/assets/') {
+        throw 'Refusing VPS deployment: dist/index.html does not use /piulink/assets/.'
+    }
+    $includeItems = @('index.html', 'assets')
+    if (Test-Path -LiteralPath (Join-Path $SiteDist 'sitemap.xml') -PathType Leaf) {
+        $includeItems += 'sitemap.xml'
+    }
     $deltaTgz = Join-Path ([IO.Path]::GetTempPath()) "piulink-delta-$ReleaseSlug.tgz"
     $remoteTgz = "/tmp/piulink-delta-$ReleaseSlug.tgz"
-    & tar -C $SiteDist -czf $deltaTgz index.html assets
+    & tar -C $SiteDist -czf $deltaTgz @includeItems
     if ($LASTEXITCODE -ne 0) { throw 'Failed to create VPS delta archive.' }
     try {
         & scp $deltaTgz "${HostName}:$remoteTgz"
@@ -282,6 +290,9 @@ mkdir -p "`$rel"
 cp -al /var/www/atipiu-blog/current/. "`$rel/"
 rm -rf "`$rel/piulink/assets" "`$rel/piulink/index.html"
 tar -xzf "$remoteTgz" -C "`$rel/piulink"
+chmod -R a+rX "`$rel/piulink/assets"
+chmod 644 "`$rel/piulink/index.html"
+[ -f "`$rel/piulink/sitemap.xml" ] && chmod 644 "`$rel/piulink/sitemap.xml"
 ln -sfn "`$rel" /var/www/atipiu-blog/current_tmp
 mv -Tf /var/www/atipiu-blog/current_tmp /var/www/atipiu-blog/current
 rm -f "$remoteTgz"
@@ -472,7 +483,7 @@ if (-not $SkipSite) {
             & npm --prefix $siteDir ci --no-audit --no-fund
             if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
         }
-        & npm --prefix $siteDir run build
+        & npm --prefix $siteDir run build -- --base=/piulink/
         if ($LASTEXITCODE -ne 0) { throw 'Website build failed.' }
     } finally {
         Pop-Location
