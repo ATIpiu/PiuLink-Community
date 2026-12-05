@@ -12,6 +12,8 @@ mod logs;
 mod profile;
 #[path = "settings/routes.rs"]
 mod routes;
+#[path = "settings/skill_export.rs"]
+mod skill_export;
 #[path = "settings/ssh.rs"]
 mod ssh;
 #[path = "settings/system.rs"]
@@ -52,8 +54,11 @@ use windows_sys::Win32::{
 pub(crate) use connection_history::{choose_connection_history, Selection as HistorySelection};
 pub(crate) use profile::edit_profile;
 pub(crate) use routes::edit_routes;
+pub(crate) use skill_export::{export_skill_zip, pick_skill_save_path};
 pub(crate) use ssh::open_device_ssh;
-pub(crate) use system::{Appearance, Layout, Theme};
+pub(crate) use system::{
+    load_matte_theme, save_matte_theme, system_prefers_dark, Appearance, Layout, MatteTheme, Theme,
+};
 pub(crate) const APPEARANCE_CHANGED: u32 = WM_APP + 20;
 
 #[derive(Clone, Default)]
@@ -196,14 +201,15 @@ pub(crate) fn query_local_access_summary(executable: &Path, stop: &AtomicBool) -
     }
 }
 
-pub(crate) fn enable_local_invite(
+fn issue_and_poll_invite(
     executable: &Path,
+    command: access::Command,
     stop: &AtomicBool,
 ) -> Result<LocalHostSummary, String> {
     let target = access::Target::beside(executable)
         .filter(|t| t.is_installed())
         .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
-    let mut state = target.request(access::Command::Enable, stop)?;
+    let mut state = target.request(command, stop)?;
     for _ in 0..18 {
         if state.link.is_some() || stop.load(Ordering::Relaxed) {
             break;
@@ -214,6 +220,20 @@ pub(crate) fn enable_local_invite(
         }
     }
     Ok(LocalHostSummary::from_state(state))
+}
+
+pub(crate) fn enable_local_invite(
+    executable: &Path,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    issue_and_poll_invite(executable, access::Command::Enable, stop)
+}
+
+pub(crate) fn rotate_local_invite(
+    executable: &Path,
+    stop: &AtomicBool,
+) -> Result<LocalHostSummary, String> {
+    issue_and_poll_invite(executable, access::Command::Rotate, stop)
 }
 
 pub(crate) fn approve_local_request(
@@ -468,6 +488,19 @@ pub(crate) fn installed_version_label(executable: &Path) -> String {
     } else {
         include_str!("../installer-version.txt").trim().to_owned()
     }
+}
+
+pub(crate) fn preview_diagnostics_json(executable: &Path, description: &str) -> Result<String, String> {
+    let version = installed_version_label(executable);
+    logs::preview_json(&version, description)
+}
+
+pub(crate) fn diagnostic_env_summary() -> String {
+    logs::device_summary()
+}
+
+pub(crate) fn diagnostic_events_json() -> Vec<serde_json::Value> {
+    logs::recent_events_json()
 }
 
 pub(crate) fn upload_diagnostics(executable: &Path, description: &str) -> Result<String, String> {

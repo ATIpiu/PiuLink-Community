@@ -24,10 +24,24 @@ html, body {
   -webkit-user-select: none;
 }
 #piulink-app {
-  --ink: #24323a;
-  --muted: #52646c;
-  --line: #324e581c;
-  --accent: #3d5964;
+  color-scheme: light;
+  --piu-bg: #eef2f0;
+  --piu-bg-cool: #bcd1d7;
+  --piu-bg-warm: #f4f1ea;
+  --ink: #24343a;
+  --muted: #596b72;
+  --line: rgba(84, 113, 123, 0.16);
+  --accent: #28535c;
+  --piu-primary: #28535c;
+  --piu-primary-hover: #1f424a;
+  --piu-on-primary: #ffffff;
+  --piu-glass: rgba(255, 255, 255, 0.56);
+  --piu-glass-soft: rgba(255, 255, 255, 0.44);
+  --piu-glass-edge: rgba(255, 255, 255, 0.84);
+  --piu-surface: rgba(255, 255, 255, 0.90);
+  --piu-input-bg: rgba(255, 255, 255, 0.72);
+  --piu-focus: #427e8e;
+  --piu-shadow: 0 10px 28px rgba(30, 58, 65, 0.09);
   position: relative;
   isolation: isolate;
   width: 100%;
@@ -37,6 +51,48 @@ html, body {
   color: var(--ink);
   font: 14px/1.5 Inter, "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
   outline: none;
+}
+#piulink-app[data-piu-theme="dark"] {
+  color-scheme: dark;
+  --piu-bg: #101b20;
+  --piu-bg-cool: #193138;
+  --piu-bg-warm: #252724;
+  --ink: #eff5f5;
+  --muted: #b2c0c4;
+  --line: rgba(255, 255, 255, 0.12);
+  --accent: #90c3cd;
+  --piu-primary: #90c3cd;
+  --piu-primary-hover: #a5d5df;
+  --piu-on-primary: #102b32;
+  --piu-glass: rgba(34, 52, 60, 0.76);
+  --piu-glass-soft: rgba(28, 44, 52, 0.66);
+  --piu-glass-edge: rgba(255, 255, 255, 0.16);
+  --piu-surface: rgba(24, 39, 46, 0.94);
+  --piu-input-bg: rgba(16, 27, 32, 0.72);
+  --piu-focus: #a5d5df;
+  --piu-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+@media (prefers-color-scheme: dark) {
+  #piulink-app[data-piu-theme="system"] {
+    color-scheme: dark;
+    --piu-bg: #101b20;
+    --piu-bg-cool: #193138;
+    --piu-bg-warm: #252724;
+    --ink: #eff5f5;
+    --muted: #b2c0c4;
+    --line: rgba(255, 255, 255, 0.12);
+    --accent: #90c3cd;
+    --piu-primary: #90c3cd;
+    --piu-primary-hover: #a5d5df;
+    --piu-on-primary: #102b32;
+    --piu-glass: rgba(34, 52, 60, 0.76);
+    --piu-glass-soft: rgba(28, 44, 52, 0.66);
+    --piu-glass-edge: rgba(255, 255, 255, 0.16);
+    --piu-surface: rgba(24, 39, 46, 0.94);
+    --piu-input-bg: rgba(16, 27, 32, 0.72);
+    --piu-focus: #a5d5df;
+    --piu-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  }
 }
 #piulink-app *, #piulink-app *::before, #piulink-app *::after { box-sizing: border-box; }
 #piulink-app button, #piulink-app input, #piulink-app select { font: inherit; }
@@ -70,7 +126,7 @@ html, body {
   inset: -7%;
   overflow: hidden;
   pointer-events: none;
-  background: linear-gradient(130deg, #c5d4d8 0%, #ecebe4 48%, #a7b9bd 100%);
+  background: linear-gradient(130deg, var(--piu-bg-cool) 0%, var(--piu-bg) 48%, var(--piu-bg-warm) 100%);
   transform: translate(0, 0) scale(1.04);
   transition: transform 1.2s cubic-bezier(.22, .65, .25, 1);
 }
@@ -93,8 +149,28 @@ html, body {
   width: 110%; height: 98%; right: -52%; bottom: -72%;
   border-radius: 48% 51% 45% 41%;
   transform: rotate(-16deg);
-  background: linear-gradient(120deg, #c1b5a7 0%, #e4dcd0 48%, #f4eee6 95%);
+  background: linear-gradient(120deg, #d7ddde 0%, #ebeef0 48%, #f6f7f7 95%);
   box-shadow: 0 -15px 40px #69766f10, inset 0 2px 0 #ffffff5c;
+}
+#piulink-app[data-piu-theme="dark"] .p-fold-cool { background: linear-gradient(118deg, #132c34 10%, #1d3c46 52%, #244650 92%); }
+#piulink-app[data-piu-theme="dark"] .p-fold-light { background: linear-gradient(145deg, #1a2d34 20%, #23383f 65%, #16242a 100%); }
+#piulink-app[data-piu-theme="dark"] .p-fold-warm { background: linear-gradient(120deg, #17272d 0%, #242d2c 52%, #1d2528 95%); }
+#piulink-app[data-piu-theme="dark"] #p-window::before {
+  background: linear-gradient(145deg, rgba(16, 27, 32, 0.56) 0%, rgba(19, 34, 41, 0.52) 52%, rgba(21, 32, 36, 0.60) 100%);
+}
+#piulink-app[data-piu-theme="dark"] #p-modal,
+#piulink-app[data-piu-theme="dark"] .p-modal-group,
+#piulink-app[data-piu-theme="dark"] .p-hero-card-mobile { background: var(--piu-surface); border-color: var(--piu-glass-edge); }
+#piulink-app[data-piu-theme="dark"] .p-field,
+#piulink-app[data-piu-theme="dark"] .p-setting-row select { background: var(--piu-input-bg); border-color: var(--piu-glass-edge); color: var(--ink); }
+#piulink-app[data-piu-theme="dark"] .p-brand-btn,
+#piulink-app[data-piu-theme="dark"] .p-top-icon,
+#piulink-app[data-piu-theme="dark"] .p-top-new,
+#piulink-app[data-piu-theme="dark"] .p-secondary { background: var(--piu-glass-soft); border-color: var(--piu-glass-edge); color: var(--ink); }
+#piulink-app[data-piu-theme="dark"] .p-glass-screen {
+  border-color: #7c929a;
+  background: linear-gradient(155deg, #324c57 0%, #1c3039 58%, #253d47 100%);
+  box-shadow: 0 0 0 1px rgba(255,255,255,.14), 0 12px 24px rgba(0,0,0,.35);
 }
 #p-window {
   position: relative;
@@ -180,11 +256,10 @@ html, body {
 }
 .p-topbar-actions { display: flex; align-items: center; gap: 8px; }
 #piulink-app .p-top-new {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 7px 13px; border-radius: 12px;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 38px; height: 38px; padding: 0; border-radius: 50%;
   background: rgba(255, 255, 255, 0.42); border: 1px solid rgba(255, 255, 255, 0.68);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.78);
-  font-weight: 550; font-size: 13.5px;
 }
 #piulink-app .p-top-new:hover { background: rgba(255, 255, 255, 0.68); }
 #piulink-app .p-top-icon {
@@ -194,46 +269,7 @@ html, body {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.78);
 }
 #piulink-app .p-top-icon:hover { background: rgba(255, 255, 255, 0.64); }
-.p-settings-split { position: relative; display: inline-flex; align-items: center; }
-.p-settings-popover {
-  position: absolute; right: 0; top: calc(100% + 6px); z-index: 45;
-  width: 232px; padding: 7px; border-radius: 16px;
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.96), rgba(240, 247, 246, 0.92));
-  border: 1px solid rgba(255, 255, 255, 0.96);
-  -webkit-backdrop-filter: blur(26px); backdrop-filter: blur(26px);
-  box-shadow: 0 16px 38px rgba(18, 36, 44, 0.20);
-  display: none;
-}
-.p-settings-split.is-open .p-settings-popover { display: block; }
-@media (hover: hover) {
-  .p-settings-split:hover .p-settings-popover { display: block; }
-}
-#piulink-app .p-settings-pop-item {
-  display: flex; align-items: center; gap: 10px; width: 100%;
-  padding: 9px 10px; border-radius: 11px; background: transparent; text-align: left; min-height: 0;
-}
-#piulink-app .p-settings-pop-item:hover { background: rgba(61, 89, 100, 0.10); }
-.p-settings-pop-item span { flex: 1; min-width: 0; }
-.p-settings-pop-item strong { display: block; font-size: 13px; font-weight: 600; }
-.p-settings-pop-item small { display: block; font-size: 11px; color: var(--muted); }
-.p-home-split { display: flex; flex-direction: column; gap: 18px; }
-.p-home-left { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-.p-companion-card {
-  display: flex; flex-direction: column; gap: 12px; min-width: 0;
-  padding: 18px; border-radius: 20px;
-  background: linear-gradient(148deg, rgba(255, 255, 255, 0.56), rgba(242, 248, 247, 0.38));
-  border: 1px solid rgba(255, 255, 255, 0.80);
-  -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 10px 26px rgba(24, 46, 56, 0.08);
-}
-.p-companion-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.p-companion-head h2 { font-size: 15.5px; font-weight: 640; }
-.p-badge {
-  display: inline-flex; align-items: center; gap: 4px;
-  padding: 3px 9px; border-radius: 999px;
-  background: rgba(61, 89, 100, 0.12); color: var(--accent);
-  font-size: 11px; font-weight: 600;
-}
+.p-home-single { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .p-port-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
 .p-port-row .p-field { width: 118px; padding: 8px 10px; }
 
@@ -363,8 +399,21 @@ html, body {
   display: inline-flex; align-items: center; justify-content: center; gap: 8px;
   min-height: 38px; border-radius: 12px; padding: 9px 16px; font-weight: 500;
 }
-#piulink-app .p-primary { background: var(--accent); color: #ffffff; }
-#piulink-app .p-primary:hover { background: #304e54; }
+#piulink-app .p-primary { background: var(--piu-primary); color: var(--piu-on-primary); }
+#piulink-app .p-primary:hover { background: var(--piu-primary-hover); }
+.p-mobile-bottom-bar {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 12px;
+  padding-top: 6px;
+}
+.p-hero-card-mobile {
+  padding: 20px 18px 22px;
+  border-radius: 22px;
+  background: var(--piu-glass);
+  border: 1px solid var(--piu-glass-edge);
+  box-shadow: var(--piu-shadow);
+}
 #piulink-app .p-secondary {
   background: rgba(255, 255, 255, 0.64);
   border: 1px solid rgba(255, 255, 255, 0.88);
@@ -506,15 +555,7 @@ html, body {
   .p-glass-foot { left: calc(50% - 41px); bottom: 0; width: 82px; height: 9px; }
 }
 
-/* Large tablets & wide screens */
-@media (min-width: 720px) and (min-height: 540px) {
-  .p-home-split {
-    display: grid;
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
-    gap: 20px;
-    align-items: start;
-  }
-}
+/* Foldables & tablets */
 @media (min-width: 900px) and (min-height: 580px) {
   #p-topbar { padding: 0 54px; }
   #p-home-scroll { padding: 24px 54px 40px; }
@@ -748,25 +789,12 @@ html, body {
             <span>PiuLink</span>
           </button>
           <div class="p-topbar-actions">
-            <button class="p-top-new" type="button" onclick="openModal('new_conn')">
+            <button class="p-top-new" type="button" aria-label="添加连接" onclick="openModal('new_conn')">
               <span id="ico-top-plus"></span>
-              <span>新连接</span>
             </button>
-            <div class="p-settings-split" id="settings-split-wrap">
-              <button class="p-top-icon" type="button" aria-label="设置" onclick="toggleSettingsMenu(event)">
-                <span id="ico-top-settings"></span>
-              </button>
-              <div class="p-settings-popover" onclick="event.stopPropagation()">
-                <button class="p-settings-pop-item" type="button" onclick="closeSettingsMenu(); openSettings()">
-                  <span id="ico-split-client" style="flex:none;display:inline-flex;"></span>
-                  <span><strong>客户端设置</strong><small>画面、输入、高级端口与外观</small></span>
-                </button>
-                <button class="p-settings-pop-item" type="button" onclick="closeSettingsMenu(); openModal('host_guide')">
-                  <span id="ico-split-host" style="flex:none;display:inline-flex;"></span>
-                  <span><strong>被控端连接指引</strong><small>二维码配对、公网直连与端口</small></span>
-                </button>
-              </div>
-            </div>
+            <button class="p-top-icon" type="button" aria-label="设置" onclick="openSettings()">
+              <span id="ico-top-settings"></span>
+            </button>
           </div>
         </div>
       </header>
@@ -992,68 +1020,25 @@ function statusMeta(d) {
   return { cls: 'offline', dot: 'offline', text: '离线' };
 }
 
-function companionCardHtml() {
-  const effectivePort = state.settings.customPort > 0 ? state.settings.customPort : (state.settings.defaultPort || 48989);
-  const portLabel = state.settings.customPort > 0 ? `自定义端口 :${effectivePort}` : `默认端口 :${effectivePort}`;
-  return `
-    <aside class="p-companion-card">
-      <div class="p-companion-head">
-        <div>
-          <div class="p-eyebrow" style="margin-bottom:2px;">邀请连接与被控对接</div>
-          <h2>扫码或接收主机邀请</h2>
-        </div>
-        <span class="p-badge">${esc(portLabel)}</span>
-      </div>
-      <p class="p-note" style="margin:0;">在电脑端打开 PiuLink 生成邀请二维码或 P2P 链接，用本设备直接扫码或粘贴即可加入。</p>
-      <div class="p-modal-group" style="margin:0;">
-        <button class="p-list-item" type="button" onclick="triggerScanQr()">
-          ${ico('qr', 18)}
-          <span><strong>扫描主机二维码</strong><small>识别 PiuLink Host 邀请码或直连信息</small></span>
-          ${ico('chevronRight', 16)}
-        </button>
-        <button class="p-list-item" type="button" onclick="openModal('new_conn')">
-          ${ico('plus', 18)}
-          <span><strong>粘贴邀请链接 / 输入地址</strong><small>支持 P2P 邀请码、局域网 IP 与自定义端口</small></span>
-          ${ico('chevronRight', 16)}
-        </button>
-        <button class="p-list-item" type="button" onclick="openModal('discovering'); if(native()) native().refreshDiscovery();">
-          ${ico('radar', 18)}
-          <span><strong>发现局域网电脑</strong><small>自动探测局域网内的 PiuLink 被控端</small></span>
-          ${ico('chevronRight', 16)}
-        </button>
-      </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-        <button class="p-btn p-secondary" style="min-height:32px;padding:6px 12px;font-size:12.5px;" type="button" onclick="openModal('host_guide')">被控端对接指引</button>
-        <button class="p-btn p-ghost" style="min-height:32px;padding:6px 10px;font-size:12.5px;" type="button" onclick="openSettings()">端口与设置</button>
-      </div>
-    </aside>`;
-}
-
 function renderHome() {
   const root = document.getElementById('home-root');
   const primary = activeDevice();
-  const companion = companionCardHtml();
   if (!primary) {
     root.innerHTML = `
-      <div class="p-home-split">
-        <div class="p-home-left">
-          <div class="p-empty">
-            <div class="p-device-art">
-              <div class="p-display-object">
-                <div class="p-glass-screen"><div class="p-glass-mark">${PIULINK_MARK}</div></div>
-                <div class="p-glass-neck"></div>
-                <div class="p-glass-foot"></div>
-              </div>
-            </div>
-            <h1>连接第一台电脑</h1>
-            <p>在电脑端打开 PiuLink，扫码或输入局域网 IP / P2P 邀请即可开始。</p>
-            <div class="p-empty-actions">
-              <button class="p-btn p-primary" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新建连接</span></button>
-              <button class="p-btn p-secondary" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫描二维码</span></button>
-            </div>
+      <div class="p-empty">
+        <div class="p-device-art">
+          <div class="p-display-object">
+            <div class="p-glass-screen"><div class="p-glass-mark">${PIULINK_MARK}</div></div>
+            <div class="p-glass-neck"></div>
+            <div class="p-glass-foot"></div>
           </div>
         </div>
-        ${companion}
+        <h1>连接第一台电脑</h1>
+        <p>点击右上角 + 或下方按钮，即可扫码、发现或直连电脑。</p>
+        <div class="p-empty-actions">
+          <button class="p-btn p-primary" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新建连接</span></button>
+          <button class="p-btn p-secondary" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫描二维码</span></button>
+        </div>
       </div>`;
     return;
   }
@@ -1094,8 +1079,8 @@ function renderHome() {
   else if (!primary.paired) heroSub = '首次连接需在电脑端确认 4 位配对码或访问授权。';
 
   root.innerHTML = `
-    <div class="p-home-split">
-      <div class="p-home-left">
+    <div class="p-home-single">
+      <div class="p-hero-card-mobile">
         <div class="p-hero">
           <div class="p-hero-text">
             <div class="p-eyebrow">最近使用</div>
@@ -1121,9 +1106,12 @@ function renderHome() {
             </div>
           </div>
         </div>
-        ${othersHtml}
       </div>
-      ${companion}
+      ${othersHtml}
+      <div class="p-mobile-bottom-bar">
+        <button class="p-btn p-primary" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新连接</span></button>
+        <button class="p-btn p-secondary" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫一扫</span></button>
+      </div>
     </div>`;
 }
 
@@ -1160,22 +1148,7 @@ function openDeviceActions(uuid) {
   openModal('device_actions');
 }
 
-function toggleSettingsMenu(e) {
-  if (e) e.stopPropagation();
-  const wrap = document.getElementById('settings-split-wrap');
-  if (!wrap) return;
-  wrap.classList.toggle('is-open');
-}
-
-function closeSettingsMenu() {
-  const wrap = document.getElementById('settings-split-wrap');
-  if (wrap) wrap.classList.remove('is-open');
-}
-
-document.addEventListener('click', closeSettingsMenu);
-
 function openSettings() {
-  closeSettingsMenu();
   loadSettingsFromNative();
   state.customPortDraftEnabled = state.settings.customPort > 0;
   state.customPortDraftValue = String(state.settings.customPort > 0 ? state.settings.customPort : (state.settings.defaultPort || 48989));
@@ -1221,8 +1194,20 @@ function loadSettingsFromNative() {
   } catch (e) {}
 }
 
+function getMobileTheme() {
+  try { return localStorage.getItem('piulink_theme') || 'light'; } catch (e) { return 'light'; }
+}
+
+function setMobileTheme(val) {
+  const next = ['light', 'dark', 'system'].includes(val) ? val : 'light';
+  try { localStorage.setItem('piulink_theme', next); } catch (e) {}
+  applyThemeFlags();
+}
+
 function applyThemeFlags() {
   const app = document.getElementById('piulink-app');
+  if (!app) return;
+  app.dataset.piuTheme = getMobileTheme();
   app.classList.toggle('p-solid', !state.settings.transparent);
   app.classList.toggle('p-reduced', !!state.settings.reducedMotion);
 }
@@ -1562,6 +1547,14 @@ function renderModal() {
         </div>
         <div class="p-modal-group">
           <div class="p-setting-row">
+            <div><div>外观主题</div><small>支持浅色、深色或跟随系统</small></div>
+            <select onchange="setMobileTheme(this.value)">
+              <option value="light" ${getMobileTheme()==='light'?'selected':''}>浅色</option>
+              <option value="dark" ${getMobileTheme()==='dark'?'selected':''}>深色</option>
+              <option value="system" ${getMobileTheme()==='system'?'selected':''}>跟随系统</option>
+            </select>
+          </div>
+          <div class="p-setting-row">
             <div><div>透明效果</div><small>关闭后使用更实的雾面底色</small></div>
             <input class="p-switch" type="checkbox" ${s.transparent ? 'checked' : ''} onchange="setPref('matte_transparent', this.checked)">
           </div>
@@ -1629,36 +1622,6 @@ function renderModal() {
       </div>
       <div class="p-modal-foot">
         <button class="p-btn p-primary" type="button" onclick="closeModal()">完成</button>
-      </div>`;
-    return;
-  }
-
-  if (state.modal === 'host_guide') {
-    const effectivePort = state.settings.customPort > 0 ? state.settings.customPort : (state.settings.defaultPort || 48989);
-    modal.innerHTML = `
-      <div class="p-modal-head">
-        <h2>被控端连接指引</h2>
-        <button class="p-icon-button" type="button" onclick="closeModal()">${ico('x', 19)}</button>
-      </div>
-      <div class="p-modal-body">
-        <div class="p-modal-group">
-          <div style="padding:4px 0 10px;">
-            <strong>1. 在被控电脑首页开启本机邀请</strong>
-            <p class="p-note" style="margin-top:4px;">打开电脑端 PiuLink，右侧卡片可直接生成二维码与 P2P 邀请链接，并可快捷切换「允许公网直连」。</p>
-          </div>
-          <div style="padding:10px 0;border-top:1px solid var(--line);">
-            <strong>2. 授权与本机连接密码</strong>
-            <p class="p-note" style="margin-top:4px;">被控电脑已使用自设连接密码替代 Windows Hello。首次配对可扫描二维码，或核对电脑端 4 位配对码。</p>
-          </div>
-          <div style="padding:10px 0 2px;border-top:1px solid var(--line);">
-            <strong>3. 端口设置（当前 ${effectivePort}）</strong>
-            <p class="p-note" style="margin-top:4px;">默认统一使用 ${state.settings.defaultPort || 48989}。若电脑端开启了高级自定义端口，请在客户端设置同步端口或直接通过二维码连接。</p>
-          </div>
-        </div>
-      </div>
-      <div class="p-modal-foot">
-        <button class="p-btn p-secondary" type="button" onclick="openSettings()">去设置端口</button>
-        <button class="p-btn p-primary" type="button" onclick="triggerScanQr()">扫码连接主机</button>
       </div>`;
     return;
   }
@@ -1869,9 +1832,8 @@ document.addEventListener('click', function (e) {
 document.getElementById('brand-logo').innerHTML = PIULINK_MARK;
 document.getElementById('ico-top-plus').innerHTML = ico('plus', 17);
 document.getElementById('ico-top-settings').innerHTML = ico('sliders', 17);
-document.getElementById('ico-split-client').innerHTML = ico('monitor', 16);
-document.getElementById('ico-split-host').innerHTML = ico('shield', 16);
 loadSettingsFromNative();
+applyThemeFlags();
 renderHome();
 </script>
 </body>

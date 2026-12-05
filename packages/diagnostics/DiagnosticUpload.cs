@@ -239,17 +239,41 @@ internal static class DiagnosticUpload
         return trimmed + "\n" + env;
     }
 
+    internal static string SanitizeDescription(string? input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return string.Empty;
+        var text = input.ReplaceLineEndings("\n");
+        text = Regex.Replace(text, @"(?:piulink|https?)://\S+", "[url]", RegexOptions.IgnoreCase);
+        text = Regex.Replace(text, @"(?:[A-Za-z]:[/\\]Users[/\\][^\s""']+|/(?:Users|home)/[^\s""']+)", "[path]", RegexOptions.IgnoreCase);
+        text = Regex.Replace(text, @"(?:\b(?:password|passwd|secret|token|pin)\b\s*[:=]\s*\S+)", "[redacted]", RegexOptions.IgnoreCase);
+        text = Regex.Replace(text, @"\[[0-9a-fA-F:]+\](?::\d+)?", "[ip]");
+        text = Regex.Replace(text, @"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b", "[ip]");
+        return text.Trim();
+    }
+
+    internal static async Task<string> BuildPreviewJsonAsync(string? description = null)
+    {
+        var cleaned = SanitizeDescription(description);
+        if (cleaned.Length > MaxDescriptionLength ||
+            cleaned.Any(c => char.IsControl(c) && c is not ('\n' or '\t')))
+            throw new ArgumentException("请将问题描述控制在 500 字以内，并删除不可显示的控制字符。");
+        var finalDescription = AttachDeviceSummary(string.IsNullOrEmpty(cleaned) ? null : cleaned);
+        var events = await Task.Run(Collect).ConfigureAwait(false);
+        return JsonSerializer.Serialize(new { schema = 1, platform, version = Version, description = finalDescription, events },
+            new JsonSerializerOptions(Json) { WriteIndented = true });
+    }
+
     public static async Task<string> SendAsync(string? description = null)
     {
-        description = description?.ReplaceLineEndings("\n").Trim();
-        if (description?.Length > MaxDescriptionLength ||
-            description?.Any(c => char.IsControl(c) && c is not ('\n' or '\t')) == true)
+        var cleaned = SanitizeDescription(description);
+        if (cleaned.Length > MaxDescriptionLength ||
+            cleaned.Any(c => char.IsControl(c) && c is not ('\n' or '\t')))
             throw new ArgumentException("请将问题描述控制在 500 字以内，并删除不可显示的控制字符。");
-        description = AttachDeviceSummary(description);
+        var finalDescription = AttachDeviceSummary(string.IsNullOrEmpty(cleaned) ? null : cleaned);
 
         var events = await Task.Run(Collect).ConfigureAwait(false);
         if (events.Count == 0) throw new InvalidOperationException("没有可上传的诊断记录。");
-        var payload = JsonSerializer.SerializeToUtf8Bytes(new { schema = 1, platform, version = Version, description, events }, Json);
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new { schema = 1, platform, version = Version, description = finalDescription, events }, Json);
         if (payload.Length > 16384) throw new IOException("摘要超出上传大小限制。");
         using var body = new ByteArrayContent(payload);
         body.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");

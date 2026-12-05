@@ -15,7 +15,10 @@ const string help = """
     PiuLink Host CLI for Windows
 
     piulink-host doctor [--json]               Check the engine, network, firewall and GPU
-    piulink-host check [--json] [--upload]     Run full connection self-check (ports, listeners, services, device)
+    piulink-host check [--json] [--upload] [--dry-run] [--yes]
+                                               Run full connection self-check (ports, listeners, services, device)
+    piulink-host upload-logs [--json] [--dry-run] [--yes] [--description TEXT]
+                                               Preview and upload anonymized Host app diagnostics with consent
     piulink-host probe <host[:port]>           Test TCP reachability and /serverinfo against a target host
     piulink-host port                          Show active PiuLink base port and derived streaming ports
     piulink-host set-port <1024-65514|default> Configure a custom base port in sunshine.conf
@@ -45,6 +48,9 @@ try
     {
         if (string.Equals(args[i], "--json", StringComparison.OrdinalIgnoreCase)) args[i] = "--json";
         if (string.Equals(args[i], "--upload", StringComparison.OrdinalIgnoreCase)) args[i] = "--upload";
+        if (string.Equals(args[i], "--dry-run", StringComparison.OrdinalIgnoreCase)) args[i] = "--dry-run";
+        if (string.Equals(args[i], "--yes", StringComparison.OrdinalIgnoreCase) || string.Equals(args[i], "-y", StringComparison.OrdinalIgnoreCase)) args[i] = "--yes";
+        if (string.Equals(args[i], "--description", StringComparison.OrdinalIgnoreCase) || string.Equals(args[i], "-d", StringComparison.OrdinalIgnoreCase)) args[i] = "--description";
     }
     switch (args)
     {
@@ -56,8 +62,10 @@ try
             return 0;
         case ["set-port", var portArg]:
             return SetCustomPort(portArg);
-        case ["check", .. var checkFlags] when checkFlags.All(f => f is "--json" or "--upload"):
-            return await RunSelfCheckAsync(checkFlags.Contains("--json"), checkFlags.Contains("--upload"), token);
+        case ["check", .. var checkFlags] when checkFlags.All(f => f is "--json" or "--upload" or "--dry-run" or "--yes"):
+            return await RunSelfCheckAsync(checkFlags.Contains("--json"), checkFlags.Contains("--upload"), checkFlags.Contains("--dry-run"), checkFlags.Contains("--yes"), token);
+        case ["upload-logs", .. var uploadFlags]:
+            return await RunUploadLogsAsync(uploadFlags, token);
         case ["probe", var target] when !string.IsNullOrWhiteSpace(target) && !target.StartsWith('-'):
             return await ProbeRemoteHostAsync(target.Trim(), token);
         case [] or ["doctor"] or ["doctor", "--json"] or ["--json"]:
@@ -245,7 +253,89 @@ static string QueryServiceState(string name)
     catch (Exception ex) { return $"Error({ex.GetType().Name})"; }
 }
 
-static async Task<int> RunSelfCheckAsync(bool asJson, bool upload, CancellationToken token)
+static async Task<(bool Confirmed, bool RequireInteractiveError)> ConfirmHostUploadAsync(string previewJson, bool assumeYes)
+{
+    await Console.Error.WriteLineAsync("Privacy notice: Upload contains ONLY app metadata and sanitized events (no usernames, hostnames, IP addresses, keys, or file paths).");
+    await Console.Error.WriteLineAsync("--- Sanitized Diagnostic Payload Preview ---");
+    await Console.Error.WriteLineAsync(previewJson);
+    await Console.Error.WriteLineAsync("--------------------------------------------");
+    if (assumeYes) return (true, false);
+    if (Console.IsInputRedirected)
+    {
+        await Console.Error.WriteLineAsync("User confirmation required before uploading diagnostic logs. Show the sanitized preview above to the user first, then run interactively or pass --yes after explicit user approval.");
+        return (false, true);
+    }
+    await Console.Error.WriteAsync("Allow uploading this app-only anonymized diagnostic log (no personal privacy data)? [y/N]: ");
+    var reply = Console.ReadLine()?.Trim().ToLowerInvariant();
+    return (reply is "y" or "yes", false);
+}
+
+static async Task<int> RunUploadLogsAsync(string[] flags, CancellationToken token)
+{
+    var asJson = false;
+    var dryRun = false;
+    var assumeYes = false;
+    string? desc = null;
+    for (var i = 0; i < flags.Length; i++)
+    {
+        switch (flags[i])
+        {
+            case "--json": asJson = true; break;
+            case "--dry-run": dryRun = true; break;
+            case "--yes": assumeYes = true; break;
+            case "--description":
+                if (i + 1 >= flags.Length)
+                {
+                    await Console.Error.WriteLineAsync("Option --description requires a value.");
+                    return 64;
+                }
+                desc = flags[++i];
+                break;
+            default:
+                await Console.Error.WriteLineAsync($"Invalid option {flags[i]}. Run piulink-host --help.");
+                return 64;
+        }
+    }
+    var logDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "ATIPiu Labs", "PiuLink Host", "logs");
+    DiagnosticUpload.Initialize(logDir, "windows-host");
+    var preview = await DiagnosticUpload.BuildPreviewJsonAsync(desc);
+    if (dryRun)
+    {
+        if (asJson)
+        {
+            using var doc = JsonDocument.Parse(preview);
+            PrintJson(new
+            {
+                dryRun = true,
+                scope = "app-only",
+                privacyGuarantee = "Contains only app metadata and sanitized events (no usernames, hostnames, IP addresses, keys, or file paths).",
+                payload = doc.RootElement.Clone(),
+            });
+        }
+        else
+        {
+            Console.WriteLine("Privacy notice: Dry run only; nothing uploaded. Contains ONLY app metadata and sanitized events.");
+            Console.WriteLine(preview);
+        }
+        return 0;
+    }
+    var (confirmed, needsTty) = await ConfirmHostUploadAsync(preview, assumeYes);
+    if (needsTty) return 2;
+    if (!confirmed)
+    {
+        await Console.Error.WriteLineAsync("Diagnostic upload cancelled by user.");
+        if (asJson) PrintJson(new { uploaded = false, cancelled = true });
+        return 0;
+    }
+    var receipt = await DiagnosticUpload.SendAsync(desc);
+    if (asJson) PrintJson(new { uploaded = true, receipt });
+    else Console.WriteLine($"Uploaded app-only Host diagnostic report. Receipt ID: {receipt}");
+    return 0;
+}
+
+static async Task<int> RunSelfCheckAsync(bool asJson, bool upload, bool dryRun, bool assumeYes, CancellationToken token)
 {
     var snapshot = await HostDiagnosticsService.CreateDefault().CheckAsync(token);
     var localStream = await LocalStreamingProbe.CheckAsync();
@@ -296,38 +386,91 @@ static async Task<int> RunSelfCheckAsync(bool asJson, bool upload, CancellationT
         Suggestions = suggestions
     };
 
-    if (asJson)
-    {
-        PrintJson(report);
-    }
-    else
-    {
-        Console.WriteLine("=== PiuLink Connection Self-Check ===");
-        Console.WriteLine($"Device: {device}");
-        Console.WriteLine($"Services: PiuLinkRustStream={rustService}, SunshineService={sunshineService}");
-        Console.WriteLine($"CredentialReady: {credentialPresent} | Local /serverinfo: {localStream}");
-        Console.WriteLine("TCP Listeners:");
-        foreach (var kv in ports)
-            Console.WriteLine($"  {kv.Key,-24} {kv.Value}");
-        Console.Write(HostDiagnosticsService.FormatReport(snapshot));
-        if (suggestions.Count > 0)
-        {
-            Console.WriteLine("Suggestions:");
-            foreach (var tip in suggestions) Console.WriteLine($"  - {tip}");
-        }
-    }
-
-    if (upload)
+    if (upload || dryRun)
     {
         var logDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "ATIPiu Labs", "PiuLink Host", "logs");
         DiagnosticUpload.Initialize(logDir, "windows-host");
         var summary = $"CLI self-check: svc={rustService} sun={sunshineService} cred={credentialPresent} http={localStream} port={httpPort} listen={ports[$"TCP/{httpPort}(HTTP)"]}";
-        var receipt = await DiagnosticUpload.SendAsync(summary);
-        Console.WriteLine($"Uploaded self-check report. Receipt ID: {receipt}");
+        var preview = await DiagnosticUpload.BuildPreviewJsonAsync(summary);
+        if (dryRun)
+        {
+            if (asJson)
+            {
+                using var doc = JsonDocument.Parse(preview);
+                PrintJson(new
+                {
+                    report.Device,
+                    report.Ready,
+                    report.BasePort,
+                    report.Services,
+                    report.CredentialReady,
+                    report.LocalServerInfo,
+                    report.Listeners,
+                    report.Diagnostics,
+                    report.Suggestions,
+                    uploadDryRun = new
+                    {
+                        dryRun = true,
+                        scope = "app-only",
+                        privacyGuarantee = "Contains only app metadata and sanitized events (no usernames, hostnames, IP addresses, keys, or file paths).",
+                        payload = doc.RootElement.Clone(),
+                    }
+                });
+            }
+            else
+            {
+                PrintSelfCheckText(device, rustService, sunshineService, credentialPresent, localStream, ports, snapshot, suggestions);
+                Console.WriteLine("Privacy notice: Dry run only; nothing uploaded.");
+                Console.WriteLine(preview);
+            }
+            return report.Ready ? 0 : 2;
+        }
+        if (asJson) PrintJson(report);
+        else PrintSelfCheckText(device, rustService, sunshineService, credentialPresent, localStream, ports, snapshot, suggestions);
+        var (confirmed, needsTty) = await ConfirmHostUploadAsync(preview, assumeYes);
+        if (needsTty) return 2;
+        if (!confirmed)
+        {
+            await Console.Error.WriteLineAsync("Diagnostic upload cancelled by user.");
+        }
+        else
+        {
+            var receipt = await DiagnosticUpload.SendAsync(summary);
+            Console.WriteLine($"Uploaded self-check report. Receipt ID: {receipt}");
+        }
+        return report.Ready ? 0 : 2;
     }
+
+    if (asJson) PrintJson(report);
+    else PrintSelfCheckText(device, rustService, sunshineService, credentialPresent, localStream, ports, snapshot, suggestions);
     return report.Ready ? 0 : 2;
+}
+
+static void PrintSelfCheckText(
+    string device,
+    string rustService,
+    string sunshineService,
+    bool credentialPresent,
+    LocalStreamingResponse localStream,
+    Dictionary<string, string> ports,
+    PiuLink.Host.Core.Models.HostSnapshot snapshot,
+    List<string> suggestions)
+{
+    Console.WriteLine("=== PiuLink Connection Self-Check ===");
+    Console.WriteLine($"Device: {device}");
+    Console.WriteLine($"Services: PiuLinkRustStream={rustService}, SunshineService={sunshineService}");
+    Console.WriteLine($"CredentialReady: {credentialPresent} | Local /serverinfo: {localStream}");
+    Console.WriteLine("TCP Listeners:");
+    foreach (var kv in ports)
+        Console.WriteLine($"  {kv.Key,-24} {kv.Value}");
+    Console.Write(HostDiagnosticsService.FormatReport(snapshot));
+    if (suggestions.Count > 0)
+    {
+        Console.WriteLine("Suggestions:");
+        foreach (var tip in suggestions) Console.WriteLine($"  - {tip}");
+    }
 }
 
 static async Task<int> ProbeRemoteHostAsync(string target, CancellationToken token)

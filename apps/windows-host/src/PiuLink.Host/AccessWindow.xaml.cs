@@ -128,6 +128,29 @@ public partial class MainWindow
         new WindowsCredentialStore().Write(InviteCredential, new(service == HostInvite.Base ? "enabled" : service, owner));
         _ = MaintainInviteAsync(owner, service);
     }
+    internal async Task<bool> EnableInvitationAndWaitAsync(CancellationToken token)
+    {
+        EnableInvitation();
+        return await WaitForPublishedInviteAsync(token);
+    }
+    internal async Task<bool> RotateInvitationAndWaitAsync(CancellationToken token)
+    {
+        DisableInvitation();
+        EnableInvitation();
+        return await WaitForPublishedInviteAsync(token);
+    }
+    private async Task<bool> WaitForPublishedInviteAsync(CancellationToken token)
+    {
+        for (var attempt = 0; attempt < 60; attempt++)
+        {
+            if (_publishedInvite is not null)
+                return true;
+            if (_inviteSession is null || _inviteSession.IsCancellationRequested || token.IsCancellationRequested)
+                return false;
+            await Task.Delay(50, token);
+        }
+        return _publishedInvite is not null;
+    }
     internal void DisableInvitation()
     {
         StopInvite_Click(this, new RoutedEventArgs());

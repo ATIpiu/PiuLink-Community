@@ -129,13 +129,13 @@ public partial class TrayFlyoutWindow : Window
     private async void DisconnectStream_Click(object sender, RoutedEventArgs e)
     {
         Hide();
-        await _host.DisconnectActiveOrRetainedSessionAsync(confirmWhenStreaming: true);
+        try { await _host.DisconnectActiveOrRetainedSessionAsync(confirmWhenStreaming: true); } catch { }
     }
 
     private async void CopyInvite_Click(object sender, RoutedEventArgs e)
     {
         Hide();
-        await _host.CopyOrStartInviteFromTrayAsync();
+        try { await _host.CopyOrStartInviteFromTrayAsync(); } catch { }
     }
 
     private void SendFiles_Click(object sender, RoutedEventArgs e)

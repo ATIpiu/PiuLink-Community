@@ -18,6 +18,7 @@ public sealed partial class MainWindow
     private RadioButton? macHostRoute;
     private Func<object>? readWebHostSummary;
     private Func<bool, Task>? toggleMacHostState;
+    private Func<string, Task>? runMacHostInviteAction;
     private sealed record CaptureDisplayChoice(uint? Id, string Label, bool Available = true)
     {
         public override string ToString() => Label;
@@ -45,6 +46,9 @@ public sealed partial class MainWindow
             CreateHostAccessCard(host, SaveAccessAsync, settings => onAccessSaved(settings));
         bool changing = false;
         bool updatingDevices = false;
+        HostInviteHomeState? webInviteState = null;
+        bool macInviteUserClosed = false;
+        bool macAutoInviteAttempted = false;
         var (inviteCard, inviteQrCard, inviteOptions, syncInvites, refreshInvites, stopInviteAsync, setInviteAccessRoute, showLocalQr, homeInvites) = CreateHostInviteCard(
             host, syncDeviceAccess, hasAccessPassword, () => !closed && !changing && !updatingDevices, inviteChanges);
         var (filesCard, syncFiles, refreshFiles) = CreateHostFilesCard(host);
@@ -179,6 +183,27 @@ public sealed partial class MainWindow
         bool CompactQrIsCurrent() => hostPageVisible && home.View.IsEffectivelyVisible && macHostRoute?.IsChecked == true;
         home.Start.Click += async (_, _) => await ChangeHostStateAsync(true);
         toggleMacHostState = start => ChangeHostStateAsync(start);
+        runMacHostInviteAction = async act =>
+        {
+            switch (act)
+            {
+                case "enable":
+                    macInviteUserClosed = false;
+                    if (homeInvites.EnsureOrRotate is { } ensure) await ensure(false);
+                    break;
+                case "rotate":
+                    macInviteUserClosed = false;
+                    if (homeInvites.EnsureOrRotate is { } rotate) await rotate(true);
+                    break;
+                case "disable":
+                    macInviteUserClosed = true;
+                    if (homeInvites.RevokeDirect is { } revoke) await revoke();
+                    break;
+                case "copy":
+                    if (homeInvites.CopyLink is { } copy) await copy();
+                    break;
+            }
+        };
         readWebHostSummary = () =>
         {
             var (preferred, _) = MacHostRuntime.GetConnectionAddresses();
@@ -192,6 +217,12 @@ public sealed partial class MainWindow
                 Error = actionMessage ?? host.LastError,
                 Port = port,
                 Addresses = preferred.Take(2).Select(ip => MacHostPortConfig.FormatEndpoint(ip, port)).ToArray(),
+                InviteActive = webInviteState?.Active == true,
+                InviteBusy = webInviteState?.Busy == true,
+                InviteLink = webInviteState?.Link,
+                InviteQrSize = webInviteState?.QrSize ?? 0,
+                InviteQrPath = webInviteState?.QrPath,
+                InviteStatus = webInviteState?.Status,
             };
         };
         home.Generate.Click += async (_, _) =>
@@ -223,6 +254,7 @@ public sealed partial class MainWindow
         };
         homeInvites.Observe(invite =>
         {
+            webInviteState = invite;
             bool available = host.IsRunning && !changing && !invite.Busy;
             home.Generate.IsVisible = home.ShowQr.IsVisible = host.IsRunning;
             home.Generate.IsEnabled = home.ShowQr.IsEnabled = available;
@@ -233,6 +265,7 @@ public sealed partial class MainWindow
             AutomationProperties.SetName(home.Generate, label);
             home.Hint.Text = invite.Status;
             home.Hint.IsVisible = !string.IsNullOrEmpty(invite.Status);
+            RefreshWebMatte();
         });
         Avalonia.Automation.AutomationProperties.SetLiveSetting(hostFeedback, Avalonia.Automation.AutomationLiveSetting.Polite);
         void SetHostFeedback(string? message)
@@ -457,6 +490,14 @@ public sealed partial class MainWindow
             home.Disconnect.IsEnabled = disconnectSession.IsEnabled;
             home.PairingPill.IsVisible = running && (optedInToAccess ? host.PendingAccessApproval is not null : request is not null);
             home.PairingText.Text = optedInToAccess ? "收到远程访问请求" : "收到远程配对请求";
+            if (running && !changing && !closed && optedInToAccess && !macInviteUserClosed &&
+                !macAutoInviteAttempted && webInviteState is not { Active: true, Busy: true } &&
+                homeInvites.EnsureOrRotate is { } autoEnsure)
+            {
+                macAutoInviteAttempted = true;
+                Dispatcher.UIThread.Post(async () => await autoEnsure(false));
+            }
+            if (!running) macAutoInviteAttempted = false;
             RefreshWebMatte();
         }
 
@@ -1461,8 +1502,11 @@ public sealed partial class MainWindow
         path.TextChanged += (_, _) => Sync();
         published.SelectionChanged += (_, _) => Sync();
         refresh.Click += async (_, _) => await Refresh();
+        bool pickingBundle = false;
         choose.Click += (_, _) =>
         {
+            if (pickingBundle) return;
+            pickingBundle = true;
             try
             {
                 if (!OperatingSystem.IsMacOS() || MacApplicationPicker.SelectBundle() is not { } bundle || closed) return;
@@ -1472,6 +1516,10 @@ public sealed partial class MainWindow
             catch (Exception error)
             {
                 if (!closed) hint.Text = "无法选择 Mac 应用：" + error.Message;
+            }
+            finally
+            {
+                pickingBundle = false;
             }
         };
         publish.Click += async (_, _) =>

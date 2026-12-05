@@ -259,30 +259,38 @@ public partial class MainWindow : Window
                 UpdateMatteHomeSummary();
                 return;
             }
-            await RefreshAsync();
-            await LoadTailscaleSettingsAsync();
-            await InspectSunshinePayloadAsync();
-            LoadVirtualDisplayStatus();
-            if (_snapshot?.Sunshine.State != ComponentState.Missing)
+            try
             {
-                if (ReadSunshineCredential() is null)
+                await Task.Run(() => EnsureRustStreamStartedIfStopped());
+                await RefreshAsync();
+                await LoadTailscaleSettingsAsync();
+                await InspectSunshinePayloadAsync();
+                LoadVirtualDisplayStatus();
+                if (_snapshot?.Sunshine.State != ComponentState.Missing)
                 {
-                    await ProvisionSunshineControlAsync(automatic: true);
-                }
-                if (ReadSunshineCredential() is not null)
-                {
-                    await LoadSunshineOverviewAsync();
-                    if (_sunshineAuthenticated)
+                    if (ReadSunshineCredential() is null)
                     {
-                        await LoadDisplaySettingsAsync();
-                        await LoadSunshineConfigurationAsync();
+                        await ProvisionSunshineControlAsync(automatic: true);
+                    }
+                    if (ReadSunshineCredential() is not null)
+                    {
+                        await LoadSunshineOverviewAsync();
+                        if (_sunshineAuthenticated)
+                        {
+                            await LoadDisplaySettingsAsync();
+                            await LoadSunshineConfigurationAsync();
+                        }
                     }
                 }
+                _windowRecoveryTimer.Start();
+                _sessionGuardianTimer.Start();
+                _pendingDisplaySettingsTimer.Start();
+                await ConfigureMicrophoneDeviceAsync(automatic: true);
             }
-            _windowRecoveryTimer.Start();
-            _sessionGuardianTimer.Start();
-            _pendingDisplaySettingsTimer.Start();
-            await ConfigureMicrophoneDeviceAsync(automatic: true);
+            catch (Exception error)
+            {
+                try { await _log.WriteAsync("Startup load failed: " + error.Message); } catch { }
+            }
         };
         StateChanged += MainWindow_StateChanged;
         Closing += MainWindow_Closing;
@@ -305,6 +313,27 @@ public partial class MainWindow : Window
             _sunshineApi.Dispose();
             _log.Dispose();
         };
+        SourceInitialized += (_, _) =>
+        {
+            if (PresentationSource.FromVisual(this) is System.Windows.Interop.HwndSource source)
+                source.AddHook(HandleWindowSystemMessages);
+        };
+    }
+
+    private IntPtr HandleWindowSystemMessages(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        const int WmQueryEndSession = 0x0011;
+        const int WmEndSession = 0x0016;
+        if (msg == WmQueryEndSession)
+        {
+            _exitRequested = true;
+            return IntPtr.Zero;
+        }
+        if (msg == WmEndSession && wParam != IntPtr.Zero)
+        {
+            RequestUpgradeExit();
+        }
+        return IntPtr.Zero;
     }
 
     private async Task<bool> AuthorizeSshDeviceAsync(SshAuthorizationRequest request, CancellationToken cancellationToken)
@@ -799,19 +828,22 @@ public partial class MainWindow : Window
         return (icon, networkItem, sunshineItem, autoStartItem, silentItem);
     }
 
+    internal Window? VisibleDialogOwner =>
+        InteractionWindow is { IsVisible: true, WindowState: not WindowState.Minimized } w ? w : null;
+
     internal void SendFilesToPhone(string[]? paths = null, bool pickFolders = false)
     {
         ShowFromTray();
         if (paths is null && pickFolders)
         {
             var picker = new Microsoft.Win32.OpenFolderDialog { Title = "选择要发送的文件夹", Multiselect = true };
-            if (picker.ShowDialog(InteractionWindow) != true) return;
+            if ((VisibleDialogOwner is { } owner ? picker.ShowDialog(owner) : picker.ShowDialog()) != true) return;
             paths = picker.FolderNames;
         }
         else if (paths is null)
         {
             var picker = new Microsoft.Win32.OpenFileDialog { Title = "选择要发送的文件", Multiselect = true };
-            if (picker.ShowDialog(InteractionWindow) != true) return;
+            if ((VisibleDialogOwner is { } owner ? picker.ShowDialog(owner) : picker.ShowDialog()) != true) return;
             paths = picker.FileNames;
         }
         if (paths.Length == 0) return;
@@ -1074,6 +1106,26 @@ public partial class MainWindow : Window
 
     private bool _exitInProgress;
 
+    internal void RequestUpgradeExit()
+    {
+        if (_exitInProgress) return;
+        _exitInProgress = true;
+        _exitRequested = true;
+        try
+        {
+            _trayFlyout?.ForceClose();
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+        }
+        catch { }
+        try { Hide(); } catch { }
+        try { _inviteSession?.Cancel(); } catch { }
+        try { _accessCenter?.Close(); } catch { }
+        try { _desktop?.Close(); } catch { }
+        try { Close(); } catch { }
+        try { System.Windows.Application.Current.Shutdown(0); } catch { }
+    }
+
     internal async void RequestExit()
     {
         if (_exitInProgress) return;
@@ -1093,10 +1145,39 @@ public partial class MainWindow : Window
         try { _accessCenter?.Close(); } catch { }
         try { _desktop?.Close(); } catch { }
 
-        await Task.Run(() => StopBackgroundServicesForExit());
+        try { await Task.Run(() => StopBackgroundServicesForExit()); } catch { }
 
         try { Close(); } catch { }
-        System.Windows.Application.Current.Shutdown(0);
+        try { System.Windows.Application.Current?.Shutdown(0); } catch { }
+    }
+
+    private static void EnsureRustStreamStartedIfStopped()
+    {
+        if (ExecutableLocator.FindBundledRustHost() is null) return;
+        try
+        {
+            using var query = Process.Start(new ProcessStartInfo("sc.exe", "query PiuLinkRustStream")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            if (query is null) return;
+            var output = query.StandardOutput.ReadToEnd();
+            query.WaitForExit(2000);
+            if (!output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase)) return;
+
+            using var start = Process.Start(new ProcessStartInfo("sc.exe", "start PiuLinkRustStream")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            start?.WaitForExit(3500);
+        }
+        catch { }
     }
 
     private static void StopBackgroundServicesForExit()
@@ -1104,18 +1185,26 @@ public partial class MainWindow : Window
         try
         {
             var currentSession = Process.GetCurrentProcess().SessionId;
-            foreach (var proc in Process.GetProcessesByName("piulink-direct"))
+            foreach (var name in new[] { "PiuLink.Client.Rust", "PiuLink.Client", "piulink-direct" })
             {
-                try
+                foreach (var proc in Process.GetProcessesByName(name))
                 {
-                    if (proc.SessionId == currentSession && !proc.HasExited)
+                    try
                     {
-                        proc.Kill(entireProcessTree: true);
-                        proc.WaitForExit(1000);
+                        if (proc.SessionId == currentSession && !proc.HasExited)
+                        {
+                            if (!string.Equals(name, "piulink-direct", StringComparison.OrdinalIgnoreCase))
+                            {
+                                try { proc.CloseMainWindow(); } catch { }
+                                if (proc.WaitForExit(1200)) continue;
+                            }
+                            proc.Kill(entireProcessTree: true);
+                            proc.WaitForExit(1000);
+                        }
                     }
+                    catch { }
+                    finally { proc.Dispose(); }
                 }
-                catch { }
-                finally { proc.Dispose(); }
             }
         }
         catch { }
@@ -1129,7 +1218,7 @@ public partial class MainWindow : Window
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
             });
-            stop?.WaitForExit(3500);
+            stop?.WaitForExit(4500);
         }
         catch { }
     }
@@ -1567,7 +1656,7 @@ public partial class MainWindow : Window
             AddExtension = true
         };
 
-        if (dialog.ShowDialog(InteractionWindow) != true)
+        if ((VisibleDialogOwner is { } owner ? dialog.ShowDialog(owner) : dialog.ShowDialog()) != true)
         {
             return;
         }
@@ -1577,7 +1666,15 @@ public partial class MainWindow : Window
             report += Environment.NewLine + "本机连接诊断" + Environment.NewLine +
                 string.Join(Environment.NewLine, _localChecks.Select(check => $"{check.Name} · {check.Status} — {check.Detail}")) +
                 Environment.NewLine;
-        File.WriteAllText(dialog.FileName, report);
+        try
+        {
+            File.WriteAllText(dialog.FileName, report);
+        }
+        catch (Exception error)
+        {
+            DesktopDialog.Show(InteractionWindow, error.Message, "导出诊断报告失败");
+            return;
+        }
         _exportFeedbackCancellation?.Cancel();
         _exportFeedbackCancellation = new CancellationTokenSource();
         ExportButton.Content = "Report saved";

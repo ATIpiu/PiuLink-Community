@@ -12,6 +12,19 @@ public partial class App : System.Windows.Application
 
     protected override async void OnStartup(StartupEventArgs e)
     {
+        if (e.Args.Contains("--exit", StringComparer.OrdinalIgnoreCase))
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            try
+            {
+                using var existing = new SingleInstanceService();
+                if (!existing.IsPrimary)
+                    await existing.ActivateExistingAsync(command: 6, 0);
+            }
+            catch { }
+            Shutdown(0);
+            return;
+        }
         if (e.Args.Contains("--repair-desktop")) {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
             try { await DisplayRecoveryJournal.RepairDesktopAsync(); Shutdown(0); }
@@ -139,6 +152,11 @@ public partial class App : System.Windows.Application
                 return;
             }
             _instance.Listen((command, appId) => Dispatcher.BeginInvoke(new Action(() => {
+                if (command == 6 && MainWindow is PiuLink.Host.MainWindow upgradeHost)
+                {
+                    upgradeHost.RequestUpgradeExit();
+                    return;
+                }
                 if (command == 5 && MainWindow is PiuLink.Host.MainWindow settings)
                 {
                     if (!settings.OpenIntegrated("Service")) settings.ShowHostWindowFromTray();
@@ -168,6 +186,7 @@ public partial class App : System.Windows.Application
 
         var window = new MainWindow();
         MainWindow = window;
+        SessionEnding += (_, _) => window.RequestUpgradeExit();
         _localAccess = new LocalAccessServer(window);
         ShutdownMode = ShutdownMode.OnMainWindowClose;
         // Run the existing Loaded handlers without exposing the background control window.
@@ -187,7 +206,7 @@ public partial class App : System.Windows.Application
         } else if (!silent) {
             if (launchCommand == 4) window.ShowAccessCenter();
             else if (launchCommand == 5) { if (!window.OpenIntegrated("Service")) window.ShowHostWindowFromTray(); }
-            else if (!window.OpenIntegrated("Home")) window.ShowFromTray();
+            else if (!window.OpenIntegrated("Home")) window.ShowHostWindowFromTray();
         }
     }
 

@@ -341,8 +341,91 @@ fn symbol(text: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"_.$".contains(&byte))
 }
 
+fn clean_redacted_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (idx, word) in text.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let lower = word.to_ascii_lowercase();
+        let redacted = if lower.starts_with("piulink://")
+            || lower.starts_with("http://")
+            || lower.starts_with("https://")
+        {
+            Some("[url]")
+        } else if is_user_path(word, &lower) {
+            Some("[path]")
+        } else if is_secret_kv(&lower) {
+            Some("[redacted]")
+        } else if is_ip_token(word) {
+            Some("[ip]")
+        } else {
+            None
+        };
+        if let Some(tag) = redacted {
+            out.push_str(tag);
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+fn is_user_path(word: &str, lower: &str) -> bool {
+    let win_user = lower.len() > 10
+        && lower.as_bytes()[0].is_ascii_alphabetic()
+        && lower.as_bytes()[1] == b':'
+        && (lower[2..].starts_with(r"\users\") || lower[2..].starts_with("/users/"));
+    let unix_user = lower.starts_with("/users/") || lower.starts_with("/home/");
+    win_user || unix_user || word.starts_with(r"\\")
+}
+
+fn is_secret_kv(lower: &str) -> bool {
+    const KEYS: [&str; 5] = ["password", "passwd", "secret", "token", "pin"];
+    let Some((k, v)) = lower.split_once(['=', ':']) else {
+        return false;
+    };
+    !v.trim().is_empty()
+        && KEYS
+            .iter()
+            .any(|needle| k == *needle || k.ends_with(needle))
+}
+
+fn is_ip_token(word: &str) -> bool {
+    let trimmed = word.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '"' | '\''));
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(inner) = trimmed.strip_prefix('[') {
+        if let Some((addr, _)) = inner.split_once(']') {
+            return addr.contains(':');
+        }
+    }
+    let host = trimmed.split(':').next().unwrap_or(trimmed);
+    let octets: Vec<&str> = host.split('.').collect();
+    if octets.len() == 4
+        && octets
+            .iter()
+            .all(|part| !part.is_empty() && part.len() <= 3 && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
+    trimmed.bytes().filter(|&b| b == b':').count() >= 2
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'%'))
+}
+
+pub(super) fn sanitize_app_only_description(input: &str) -> String {
+    input
+        .lines()
+        .map(clean_redacted_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn description(input: &str) -> Result<Option<String>, String> {
-    let cleaned = input.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned = sanitize_app_only_description(&input.replace("\r\n", "\n").replace('\r', "\n"));
     let trimmed = cleaned.trim();
     if trimmed.encode_utf16().count() > 500
         || trimmed
@@ -354,7 +437,7 @@ fn description(input: &str) -> Result<Option<String>, String> {
     Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
 }
 
-fn device_summary() -> String {
+pub(super) fn device_summary() -> String {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(0);
@@ -397,7 +480,15 @@ fn attach_device_summary(user: Option<String>) -> String {
     format!("{kept}\n{env}")
 }
 
-pub(super) fn upload(version: &str, input: &str) -> Result<String, String> {
+pub(super) fn recent_events_json() -> Vec<serde_json::Value> {
+    collect()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| serde_json::to_value(item).ok())
+        .collect()
+}
+
+pub(super) fn build_report_value(version: &str, input: &str) -> Result<serde_json::Value, String> {
     let described = attach_device_summary(description(input)?);
     if !valid_three_part(version) {
         return Err("无法读取用于诊断的安装版本。".into());
@@ -406,9 +497,18 @@ pub(super) fn upload(version: &str, input: &str) -> Result<String, String> {
     if events.is_empty() {
         return Err("没有可上传的诊断记录。".into());
     }
-    let payload = serde_json::json!({
+    Ok(serde_json::json!({
         "schema": 1, "platform": "windows-client", "version": version, "description": described, "events": events,
-    });
+    }))
+}
+
+pub(super) fn preview_json(version: &str, input: &str) -> Result<String, String> {
+    let payload = build_report_value(version, input)?;
+    serde_json::to_string_pretty(&payload).map_err(|_| "无法生成诊断摘要。".into())
+}
+
+pub(super) fn upload(version: &str, input: &str) -> Result<String, String> {
+    let payload = build_report_value(version, input)?;
     let data = serde_json::to_vec(&payload).map_err(|_| "无法生成诊断摘要。")?;
     if data.len() > 16384 {
         return Err("摘要超出上传大小限制。".into());
@@ -470,5 +570,20 @@ mod tests {
         assert!(description("a\u{7}").is_err());
         assert!(valid_three_part("0.2.236"));
         assert!(!valid_three_part("0.2.236-alpha"));
+    }
+
+    #[test]
+    fn sanitize_app_only_description_redacts_ips_urls_paths_and_secrets() {
+        let raw = r"connect failed 192.168.1.40:48989 via piulink://join#secret and C:\Users\Alice\test.txt token=abc123 [fe80::1]:48989";
+        let sanitized = sanitize_app_only_description(raw);
+        assert!(!sanitized.contains("192.168.1.40"));
+        assert!(!sanitized.contains("piulink://"));
+        assert!(!sanitized.contains("Alice"));
+        assert!(!sanitized.contains("abc123"));
+        assert!(!sanitized.contains("fe80::1"));
+        assert!(sanitized.contains("[ip]"));
+        assert!(sanitized.contains("[url]"));
+        assert!(sanitized.contains("[path]"));
+        assert!(sanitized.contains("[redacted]"));
     }
 }

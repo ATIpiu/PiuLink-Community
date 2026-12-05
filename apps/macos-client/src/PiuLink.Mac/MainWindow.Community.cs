@@ -3,6 +3,7 @@ using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 
 namespace PiuLink.Mac;
 
@@ -53,7 +54,27 @@ public sealed partial class MainWindow
         var about = ClientButton("博客与社媒", ShowCommunityAbout);
         about.Classes.Add("community-pill");
         links.Children.Add(about);
+        var exportSkill = Action("导出诊断 Skill", ExportDiagnoseSkillAsync);
+        exportSkill.Classes.Add("community-pill");
+        ToolTip.SetTip(exportSkill, "导出便携式 AI 诊断 Skill 包 (piulink-diagnose-skill.zip)");
+        links.Children.Add(exportSkill);
         return links;
+    }
+
+    private async Task ExportDiagnoseSkillAsync()
+    {
+        var file = await StorageProvider.SaveFilePickerAsync(new Avalonia.Platform.Storage.FilePickerSaveOptions
+        {
+            Title = "导出 PiuLink AI 诊断 Skill 包",
+            SuggestedFileName = PiuLink.Diagnostics.DiagnosticSkillExporter.DefaultFileName,
+            DefaultExtension = "zip",
+            FileTypeChoices = [new Avalonia.Platform.Storage.FilePickerFileType("ZIP 压缩包") { Patterns = ["*.zip"] }],
+        });
+        if (file?.TryGetLocalPath() is { } destination)
+        {
+            PiuLink.Diagnostics.DiagnosticSkillExporter.ExportZip(destination);
+            status.Text = $"已导出诊断 Skill 包：{Path.GetFileName(destination)}";
+        }
     }
 
     private Button CreateExternalLink(string label, string url)

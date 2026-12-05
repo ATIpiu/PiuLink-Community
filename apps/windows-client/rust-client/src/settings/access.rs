@@ -83,6 +83,7 @@ impl Target {
 pub(super) enum Command {
     Status,
     Enable,
+    Rotate,
     Disable,
     Pair {
         pin: Zeroizing<String>,
@@ -531,6 +532,7 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
         }
         Command::SetLanguage(_) => return Err("请选择本机服务支持的语言。".into()),
         Command::Enable => "enableInvite",
+        Command::Rotate => "rotateInvite",
         Command::Disable => "disableInvite",
         Command::Pair { pin, name } => {
             if pin.len() != 4

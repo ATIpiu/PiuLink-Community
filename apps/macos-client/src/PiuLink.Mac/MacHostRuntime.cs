@@ -1305,13 +1305,27 @@ internal sealed class MacHostRuntime : IDisposable
 
     public void Dispose()
     {
-        lifecycle.Wait();
+        bool acquired = lifecycle.Wait(TimeSpan.FromSeconds(3));
         try
         {
             if (disposed) return;
-            StopProcessAsync().GetAwaiter().GetResult();
             disposed = true;
+            var stopTask = Task.Run(StopProcessAsync);
+            if (!stopTask.Wait(TimeSpan.FromSeconds(4)))
+            {
+                Process? hanging;
+                lock (state)
+                {
+                    hanging = engine;
+                    engine = null;
+                }
+                try { if (hanging is { HasExited: false }) hanging.Kill(entireProcessTree: true); } catch { }
+                try { hanging?.Dispose(); } catch { }
+            }
         }
-        finally { lifecycle.Release(); }
+        finally
+        {
+            if (acquired) lifecycle.Release();
+        }
     }
 }

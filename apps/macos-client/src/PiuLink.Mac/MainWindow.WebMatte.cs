@@ -78,6 +78,7 @@ public sealed partial class MainWindow
                 (currentStatus.StartsWith("已保存", StringComparison.Ordinal) ||
                  currentStatus.StartsWith("已移除", StringComparison.Ordinal) ||
                  currentStatus.StartsWith("已发现", StringComparison.Ordinal) ||
+                 currentStatus.StartsWith("已导出", StringComparison.Ordinal) ||
                  currentStatus.StartsWith("更新", StringComparison.Ordinal))
                 ? currentStatus : "",
             Modal = webModal,
@@ -113,6 +114,7 @@ public sealed partial class MainWindow
                 Favorite = host?.FavoriteApplications?.Contains(app, StringComparer.Ordinal) == true
             }).ToArray(),
             Version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3),
+            Theme = NormalizeMacTheme(appearance.Theme),
             Transparent = !Classes.Contains("matte-solid"),
             ReducedMotion = appearance.ReducedMotion,
             IsMac = OperatingSystem.IsMacOS(),
@@ -210,6 +212,23 @@ public sealed partial class MainWindow
                             summary.GetType().GetProperty("Running")?.GetValue(summary) is true;
                         await toggleMacHostState(!running);
                     }
+                    return;
+                case "host-invite-enable":
+                    OpenWebModal("host-invite");
+                    if (runMacHostInviteAction != null) await runMacHostInviteAction("enable");
+                    return;
+                case "host-invite-view":
+                    OpenWebModal("host-invite");
+                    return;
+                case "host-invite-rotate":
+                    if (runMacHostInviteAction != null) await runMacHostInviteAction("rotate");
+                    return;
+                case "host-invite-disable":
+                    if (runMacHostInviteAction != null) await runMacHostInviteAction("disable");
+                    if (webModal == "host-invite") OpenWebModal("");
+                    return;
+                case "host-invite-copy":
+                    if (runMacHostInviteAction != null) await runMacHostInviteAction("copy");
                     return;
                 case "save-custom-port":
                     bool enabled = command.TryGetProperty("enabled", out var enabledFlag) &&
@@ -330,7 +349,13 @@ public sealed partial class MainWindow
                     }
                     return;
                 case "appearance":
-                    if (command.TryGetProperty("value", out var flag) && flag.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    if (Text("key") == "theme")
+                    {
+                        var nextTheme = NormalizeMacTheme(Text("value"));
+                        var updated = appearance with { Theme = nextTheme };
+                        if (updated != appearance) SaveMacAppearance(updated);
+                    }
+                    else if (command.TryGetProperty("value", out var flag) && flag.ValueKind is JsonValueKind.True or JsonValueKind.False)
                     {
                         var updated = Text("key") switch
                         {
@@ -356,6 +381,9 @@ public sealed partial class MainWindow
                     return;
                 case "diagnostics":
                     await ShowDiagnosticUpload(this);
+                    return;
+                case "export-skill":
+                    await ExportDiagnoseSkillAsync();
                     return;
                 case "updates":
                     macWebUpdateButton?.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));

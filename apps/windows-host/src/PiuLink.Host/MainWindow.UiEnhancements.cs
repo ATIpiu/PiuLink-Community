@@ -36,6 +36,7 @@ public partial class MainWindow
 
     private int _knownAuthorizedDeviceCount = -1;
     private bool _syncingBentoTiles;
+    private bool _syncingInviteToggle;
 
     private void InitializeUiEnhancements()
     {
@@ -104,6 +105,35 @@ public partial class MainWindow
     private void SendFilesToPhone_Click(object sender, RoutedEventArgs e) =>
         SendFilesToPhone();
 
+    private void ExportDiagnoseSkill_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "导出 PiuLink AI 诊断 Skill 包",
+            FileName = PiuLink.Diagnostics.DiagnosticSkillExporter.DefaultFileName,
+            DefaultExt = ".zip",
+            Filter = "Skill 压缩包 (*.zip)|*.zip|所有文件 (*.*)|*.*",
+            AddExtension = true,
+            OverwritePrompt = true
+        };
+        if ((VisibleDialogOwner is { } owner ? dialog.ShowDialog(owner) : dialog.ShowDialog()) != true || string.IsNullOrWhiteSpace(dialog.FileName))
+        {
+            return;
+        }
+        try
+        {
+            PiuLink.Diagnostics.DiagnosticSkillExporter.ExportZip(dialog.FileName);
+            DesktopDialog.Show(
+                InteractionWindow,
+                "已导出 AI 诊断 Skill 包",
+                $"已保存至：\n{dialog.FileName}\n\n解压后的 `piulink-diagnose` 目录可直接放入 Claude Code / Codex / Cursor 的 skills 目录使用（纯无状态只读诊断，不包含个人隐私）。");
+        }
+        catch (Exception error)
+        {
+            DesktopDialog.Show(InteractionWindow, "导出诊断 Skill 失败", error.Message);
+        }
+    }
+
     private void HeaderSettingsSplit_Click(object sender, RoutedEventArgs e)
     {
         if (HeaderSettingsSplitButton?.ContextMenu is { } menu)
@@ -121,28 +151,6 @@ public partial class MainWindow
             return;
         }
         SetConsoleMode(showConsole: true);
-    }
-
-    private async void MatteAllowPublic_Click(object sender, RoutedEventArgs e)
-    {
-        if (_syncingBentoTiles || MatteAllowPublicCheckBox is null) return;
-        bool desired = MatteAllowPublicCheckBox.IsChecked == true;
-        try
-        {
-            if (!await ConfirmSettingsChangeAsync(
-                desired ? "允许公网直连" : "关闭公网直连",
-                desired ? "允许其他网络上的设备发起 P2P 或公网连接请求。" : "停止从公网地址发起直连。"))
-            {
-                MatteAllowPublicCheckBox.IsChecked = _deviceAccess?.PublicEnabled == true;
-                return;
-            }
-            await GetDeviceAccess().SetPublicAsync(desired, CancellationToken.None);
-            RefreshInviteRoute();
-        }
-        catch
-        {
-            MatteAllowPublicCheckBox.IsChecked = _deviceAccess?.PublicEnabled == true;
-        }
     }
 
     private void OpenSecurityAccess_Click(object sender, RoutedEventArgs e)
@@ -180,75 +188,68 @@ public partial class MainWindow
 
         var count = EstimateAuthorizedDeviceCount();
         var streaming = _sunshineOverview is { HasActiveStreams: true, ActiveStreamCount: > 0 };
-        var companionState = _displayCompanion?.IsListening == true ? "开" : (_isUiPreview ? "预览" : "待机");
-        var fileState = _fileTransferServer?.BoundEndpoint is not null ? "开" : (_isUiPreview ? "预览" : "待机");
-
         if (streaming)
         {
             MatteEngineDot.Background = ResourceBrush("SuccessBrush");
-            MatteEngineStatusText.Text = $"正在串流 · {_sunshineOverview!.ActiveStreamCount} 台设备 · Companion:{companionState} · File:{fileState}";
+            MatteEngineStatusText.Text = _sunshineOverview!.ActiveStreamCount > 1
+                ? $"正在远程串流 · {_sunshineOverview.ActiveStreamCount} 台设备"
+                : "正在远程串流";
         }
         else if (_snapshot is null)
         {
-            var hostPort = PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort;
-            var adminPort = PiuLink.Host.Core.Diagnostics.RustHostPortConfig.AdminPort;
             MatteEngineDot.Background = ResourceBrush(_isUiPreview ? "SuccessBrush" : "SubtleBrush");
             MatteEngineStatusText.Text = _isUiPreview
-                ? $"UI 预览模式 · 被控引擎就绪 · 端口 {hostPort}/{adminPort}"
-                : $"正在检查被控引擎… · Companion:{companionState} · File:{fileState}";
+                ? "UI 预览模式 · 可被连接"
+                : "正在准备被控服务…";
         }
         else if (_snapshot.IsReady)
         {
-            var hostPort = PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort;
-            var adminPort = PiuLink.Host.Core.Diagnostics.RustHostPortConfig.AdminPort;
             MatteEngineDot.Background = ResourceBrush("SuccessBrush");
-            MatteEngineStatusText.Text = $"被控引擎已就绪 · 端口 {hostPort}/{adminPort} · Companion:{companionState} · File:{fileState}";
+            MatteEngineStatusText.Text = _publishedInvite is not null ? "二维码已就绪 · 扫码即可连接" : "被控端就绪 · 邀请已关闭";
         }
         else
         {
             MatteEngineDot.Background = ResourceBrush("WarningBrush");
-            MatteEngineStatusText.Text = $"被控服务待就绪 · Companion:{companionState} · File:{fileState}";
-        }
-
-        if (MatteCapabilityText is not null)
-        {
-            var vddText = _virtualDisplayStatus?.Installed == true
-                ? (_virtualDisplayStatus.Enabled ? "虚拟屏(VDD):已开启" : "虚拟屏(VDD):已安装")
-                : "虚拟屏(VDD):未安装";
-            var tsText = _snapshot?.Tailscale.State == Core.Models.ComponentState.Ready
-                ? $"Tailscale:{_snapshot.TailscaleIp ?? "已连接"}"
-                : "局域网/P2P直连";
-            MatteCapabilityText.Text = $"{vddText} · {tsText} · 已授权 {count} 台设备";
-        }
-
-        if (MatteGenerateInviteLabel is not null)
-        {
-            MatteGenerateInviteLabel.Text = _publishedInvite is not null ? "复制 P2P 邀请" : "生成 P2P 邀请";
+            MatteEngineStatusText.Text = "被控服务正在启动…";
         }
 
         if (MatteInviteHintText is not null)
         {
             MatteInviteHintText.Text = _publishedInvite is not null
-                ? (string.IsNullOrWhiteSpace(InviteStatus?.Text) ? "P2P 邀请已开启，扫码或点击复制连接。" : InviteStatus.Text)
-                : "生成 P2P 邀请，在另一台设备上打开。";
+                ? "邀请已开启，可随时查看或刷新。"
+                : "开启邀请，分享二维码或链接。";
         }
 
-        if (MatteInlineQrBorder is not null && MatteInlineQrImage is not null)
+        var hasInvite = _publishedInvite is not null;
+        var inviteActive = hasInvite || (_inviteSession is { IsCancellationRequested: false });
+        if (MatteInviteToggleSwitch is not null)
+        {
+            _syncingInviteToggle = true;
+            try { MatteInviteToggleSwitch.IsChecked = inviteActive; }
+            finally { _syncingInviteToggle = false; }
+        }
+
+        if (MatteViewInviteRowButton is not null)
+        {
+            MatteViewInviteRowButton.Visibility = inviteActive ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        if (MatteInlineQrImage is not null && MatteQrFrame is not null && MatteQrGeneratingBox is not null)
         {
             var qr = CreateInviteQrBitmap(_publishedInvite?.Link);
             MatteInlineQrImage.Source = qr;
-            MatteInlineQrBorder.Visibility = qr is not null ? Visibility.Visible : Visibility.Collapsed;
+            MatteQrFrame.Visibility = qr is not null ? Visibility.Visible : Visibility.Collapsed;
+            MatteQrGeneratingBox.Visibility = qr is null ? Visibility.Visible : Visibility.Collapsed;
+            if (MatteInviteLinkBox is not null)
+            {
+                MatteInviteLinkBox.Text = _publishedInvite?.Link ?? string.Empty;
+            }
         }
 
-        if (MatteAllowPublicCheckBox is not null && DeviceAccessRequested())
+        if (MatteSecuritySubtitleText is not null)
         {
-            try
-            {
-                _syncingBentoTiles = true;
-                MatteAllowPublicCheckBox.IsChecked = GetDeviceAccess().PublicEnabled;
-            }
-            catch { }
-            finally { _syncingBentoTiles = false; }
+            var pwdText = DeviceAccessRequested() && _deviceAccess?.Authority.HasPassword == true ? "已设连接密码" : "未设连接密码";
+            MatteSecuritySubtitleText.Text = $"安全密码（{pwdText}）· 状态信息 · 已授权 {count} 台";
         }
 
         if (MatteLiveSessionBanner is not null && MatteLiveSessionText is not null)

@@ -71,6 +71,8 @@ public partial class MainWindow
             var stored = new WindowsCredentialStore().Read(InviteCredential);
             if (_inviteSession == null && stored != null && (stored.Username == "enabled" || stored.Username.StartsWith("https://", StringComparison.Ordinal)))
                 _ = MaintainInviteAsync(stored.Secret, stored.Username == "enabled" ? HostInvite.Base : HostInvite.NormalizeService(stored.Username));
+            else if (_inviteSession == null && stored == null && DeviceAccessRequested())
+                EnableInvitation();
         }
         catch (Exception error) { InviteStatus.Text = error.Message; }
     }
@@ -151,6 +153,54 @@ public partial class MainWindow
         catch (Exception error)
         {
             InviteStatus.Text = error.Message;
+        }
+    }
+
+    private bool _rotatingInvite;
+
+    private async void EnableInviteFromHome_Click(object sender, RoutedEventArgs e)
+    {
+        if (_rotatingInvite) return;
+        _rotatingInvite = true;
+        try
+        {
+            InviteStatus.Text = "正在生成二维码与邀请链接…";
+            UpdateMatteHomeSummary();
+            var ok = await EnableInvitationAndWaitAsync(CancellationToken.None);
+            if (!ok) InviteStatus.Text = "正在启动本机服务，请稍候片刻再试。";
+            UpdateMatteHomeSummary();
+        }
+        catch (Exception error)
+        {
+            InviteStatus.Text = error.Message;
+            UpdateMatteHomeSummary();
+        }
+        finally
+        {
+            _rotatingInvite = false;
+        }
+    }
+
+    private async void RotateInvite_Click(object sender, RoutedEventArgs e)
+    {
+        if (_rotatingInvite) return;
+        _rotatingInvite = true;
+        try
+        {
+            InviteStatus.Text = "正在更换全新的二维码与邀请链接…";
+            UpdateMatteHomeSummary();
+            var ok = await RotateInvitationAndWaitAsync(CancellationToken.None);
+            if (!ok) InviteStatus.Text = "暂时未能生成新邀请，请稍后重试。";
+            UpdateMatteHomeSummary();
+        }
+        catch (Exception error)
+        {
+            InviteStatus.Text = error.Message;
+            UpdateMatteHomeSummary();
+        }
+        finally
+        {
+            _rotatingInvite = false;
         }
     }
 
@@ -283,6 +333,47 @@ public partial class MainWindow
             if (punch != null) try { await punch; } catch (Exception ex) { await _log.WriteAsync("P2P listener ended: " + ex.GetType().Name); }
             if (ReferenceEquals(_inviteSession, session)) _inviteSession = null;
         }
+    }
+
+    private void MatteInviteToggleSwitch_Click(object sender, RoutedEventArgs e)
+    {
+        if (_syncingInviteToggle) return;
+        if (MatteInviteToggleSwitch?.IsChecked == true)
+        {
+            if (MatteInviteQrOverlay is not null) MatteInviteQrOverlay.Visibility = Visibility.Visible;
+            EnableInviteFromHome_Click(sender, e);
+        }
+        else
+        {
+            StopInviteFromOverlay_Click(sender, e);
+        }
+    }
+
+    private void OpenInviteQrOverlay_Click(object sender, RoutedEventArgs e)
+    {
+        UpdateMatteHomeSummary();
+        if (MatteInviteQrOverlay is not null) MatteInviteQrOverlay.Visibility = Visibility.Visible;
+    }
+
+    private void CloseInviteQrOverlay_Click(object sender, RoutedEventArgs e)
+    {
+        if (MatteInviteQrOverlay is not null) MatteInviteQrOverlay.Visibility = Visibility.Collapsed;
+    }
+
+    private void MatteInviteQrBackdrop_MouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (MatteInviteQrOverlay is not null) MatteInviteQrOverlay.Visibility = Visibility.Collapsed;
+    }
+
+    private void MatteInviteQrCard_MouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        e.Handled = true;
+    }
+
+    private void StopInviteFromOverlay_Click(object sender, RoutedEventArgs e)
+    {
+        if (MatteInviteQrOverlay is not null) MatteInviteQrOverlay.Visibility = Visibility.Collapsed;
+        StopInvite_Click(sender, e);
     }
 
     private void StopInvite_Click(object sender, RoutedEventArgs e)

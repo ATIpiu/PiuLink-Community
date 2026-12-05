@@ -151,6 +151,64 @@ fn probe_uses_a_plain_tcp_port_and_reports_refusals_as_exit_two() {
 }
 
 #[test]
+fn diagnose_returns_app_only_json_and_upload_requires_confirmation() {
+    let local = UserData::new();
+    let _ = json_output(
+        local.run(
+            &["save-host", "MySecretHomePC", "--target-stdin", "--json"],
+            Some(b"192.168.55.99\r\n"),
+        ),
+        0,
+    );
+
+    let log_dir = local.0.join("ATIPiu Labs").join("PiuLink Client").join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(
+        log_dir.join("piulink-client-20261205-rust-00.jsonl"),
+        "{\"ts\":\"2026-12-05T10:00:00Z\",\"level\":\"INFO\",\"event\":\"app.start\",\"module\":\"native-client\"}\r\n",
+    )
+    .unwrap();
+
+    let diag_out = local.run(&["diagnose", "--json"], None);
+    let diag = json_output(diag_out, 0);
+    assert_eq!(diag["scope"], "app-only");
+    assert_eq!(diag["savedHostCount"], 1);
+    let rendered = serde_json::to_string(&diag).unwrap();
+    assert!(!rendered.contains("MySecretHomePC"));
+    assert!(!rendered.contains("192.168.55.99"));
+    assert!(!diag["recentEvents"].as_array().unwrap().is_empty());
+
+    let dry_run = json_output(
+        local.run(
+            &[
+                "upload-logs",
+                "--dry-run",
+                "--json",
+                "--description",
+                "error connecting 192.168.55.99",
+            ],
+            None,
+        ),
+        0,
+    );
+    assert_eq!(dry_run["dryRun"], true);
+    assert_eq!(dry_run["scope"], "app-only");
+    let desc = dry_run["payload"]["description"].as_str().unwrap();
+    assert!(!desc.contains("192.168.55.99"));
+    assert!(desc.contains("[ip]"));
+
+    let upload_refused = local.run(
+        &["upload-logs", "--json", "--description", "error connecting 192.168.55.99"],
+        None,
+    );
+    assert_eq!(upload_refused.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&upload_refused.stderr);
+    assert!(stderr.contains("User confirmation required"));
+    assert!(!stderr.contains("192.168.55.99"));
+    assert!(stderr.contains("[ip]"));
+}
+
+#[test]
 fn invalid_usage_writes_only_to_stderr() {
     let local = UserData::new();
     let cases: &[(&[&str], Option<&[u8]>)] = &[

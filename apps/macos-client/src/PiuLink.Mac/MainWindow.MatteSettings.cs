@@ -6,8 +6,15 @@ namespace PiuLink.Mac;
 
 public sealed partial class MainWindow
 {
-    private sealed record MacAppearance(bool Transparent, bool ReducedMotion);
-    private MacAppearance appearance = new(true, false);
+    private sealed record MacAppearance(bool Transparent, bool ReducedMotion, string Theme = "light");
+    private MacAppearance appearance = new(true, false, "light");
+
+    private static string NormalizeMacTheme(string? raw) => raw?.Trim().ToLowerInvariant() switch
+    {
+        "dark" => "dark",
+        "system" => "system",
+        _ => "light",
+    };
     private MacMatteWallpaper? macWallpaper;
     private string AppearancePath => Path.Combine(Path.GetDirectoryName(repository.FilePath)!, "matte-appearance.json");
 
@@ -16,7 +23,10 @@ public sealed partial class MainWindow
         try
         {
             if (File.Exists(AppearancePath))
-                appearance = JsonSerializer.Deserialize<MacAppearance>(File.ReadAllText(AppearancePath)) ?? appearance;
+            {
+                var loaded = JsonSerializer.Deserialize<MacAppearance>(File.ReadAllText(AppearancePath));
+                if (loaded != null) appearance = loaded with { Theme = NormalizeMacTheme(loaded.Theme) };
+            }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
         {

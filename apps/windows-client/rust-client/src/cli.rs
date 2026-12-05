@@ -1,7 +1,7 @@
 use crate::{
     commands::{Action, Answer, Backend, Prompt, Reply, StreamSettings},
     devices::{self, cli as profiles, Endpoint, Invite},
-    invite, native_session, stream,
+    invite, native_session, settings, stream,
 };
 use rand::{rngs::OsRng, Rng};
 use serde::Serialize;
@@ -9,6 +9,7 @@ use serde_json::json;
 use std::{
     fmt,
     io::{self, BufRead, Write},
+    path::PathBuf,
     process::ExitCode,
     str::FromStr,
     sync::{
@@ -19,7 +20,10 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
-use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
+use windows_sys::Win32::System::Console::{
+    GetConsoleMode, GetStdHandle, SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT,
+    STD_INPUT_HANDLE,
+};
 use zeroize::Zeroizing;
 
 const HELP: &str = "PiuLink Client CLI for Windows
@@ -33,6 +37,10 @@ const HELP: &str = "PiuLink Client CLI for Windows
     piulink stream <host> <app> [options]    Open a stream and wait for the window to close
     piulink quit <host>                      Close the current Host application
     piulink wake <host> [mac]                Send a Wake-on-LAN packet
+    piulink diagnose [--json] [--upload] [--dry-run] [--yes] [--description TEXT]
+                                             Inspect anonymized app-only diagnostics (stateless)
+    piulink upload-logs [--json] [--dry-run] [--yes] [--description TEXT]
+                                             Preview and upload app-only diagnostics with consent
 
     <host> accepts a saved name, profile ID, network address, or quoted Host invitation.
     Stream options override the saved profile for this run.
@@ -208,6 +216,12 @@ fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
         ["wake", target, options @ ..] if !json_output && options.len() <= 1 => {
             profiles::wake(profiles::target(target)?, options.first().copied(), cancel)?;
             outln(format_args!("Wake-on-LAN packet sent."))?;
+        }
+        ["diagnose", options @ ..] => {
+            return diagnose(options, json_output, cancel);
+        }
+        ["upload-logs", options @ ..] => {
+            return upload_logs(options, json_output);
         }
         _ => return Err(Error::Usage(USAGE.into())),
     }
@@ -566,6 +580,212 @@ fn outln(args: fmt::Arguments<'_>) -> Result<(), Error> {
 
 fn output_error(error: io::Error) -> Error {
     Error::Operation(format!("Could not write output ({error})."))
+}
+
+struct DiagFlags<'a> {
+    json: bool,
+    upload: bool,
+    dry_run: bool,
+    yes: bool,
+    description: &'a str,
+}
+
+fn parse_diag_flags<'a>(
+    options: &[&'a str],
+    trailing_json: bool,
+    allow_upload_flag: bool,
+) -> Result<DiagFlags<'a>, Error> {
+    let mut flags = DiagFlags {
+        json: trailing_json,
+        upload: !allow_upload_flag,
+        dry_run: false,
+        yes: false,
+        description: "",
+    };
+    let mut i = 0;
+    while i < options.len() {
+        match options[i] {
+            "--json" => flags.json = true,
+            "--upload" if allow_upload_flag => flags.upload = true,
+            "--dry-run" => flags.dry_run = true,
+            "--yes" | "-y" => flags.yes = true,
+            "--description" | "-d" => {
+                i += 1;
+                let Some(val) = options.get(i) else {
+                    return Err(Error::Usage(
+                        "Option --description requires a value.".into(),
+                    ));
+                };
+                flags.description = val;
+            }
+            other => {
+                return Err(Error::Usage(format!(
+                    "Invalid option {other}. Run piulink --help."
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(flags)
+}
+
+fn is_stdin_tty() -> bool {
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut mode = 0u32;
+    unsafe { GetConsoleMode(handle, &mut mode) != 0 }
+}
+
+fn confirm_log_upload(preview_json: &str, assume_yes: bool) -> Result<bool, Error> {
+    let mut err = io::stderr().lock();
+    writeln!(
+        err,
+        "Privacy notice: The upload contains ONLY app metadata (version, coarse environment, and sanitized event codes). No usernames, hostnames, IP addresses, passwords, keys, invite links, or file paths are included."
+    )
+    .map_err(output_error)?;
+    writeln!(err, "--- Sanitized Diagnostic Payload Preview ---").map_err(output_error)?;
+    writeln!(err, "{preview_json}").map_err(output_error)?;
+    writeln!(err, "--------------------------------------------").map_err(output_error)?;
+    if assume_yes {
+        return Ok(true);
+    }
+    if !is_stdin_tty() {
+        return Err(Error::Operation(
+            "User confirmation required before uploading diagnostic logs. Show the sanitized preview above to the user first, then confirm interactively or pass --yes after explicit user approval.".into(),
+        ));
+    }
+    write!(
+        err,
+        "Allow uploading this app-only anonymized diagnostic log (no personal privacy data)? [y/N]: "
+    )
+    .map_err(output_error)?;
+    err.flush().map_err(output_error)?;
+    drop(err);
+    let mut reply = String::new();
+    io::stdin()
+        .read_line(&mut reply)
+        .map_err(|_| Error::Operation("Could not read confirmation input.".into()))?;
+    Ok(matches!(
+        reply.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn exe_path() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("piulink.exe"))
+}
+
+fn diagnose(options: &[&str], trailing_json: bool, cancel: &AtomicBool) -> Result<u8, Error> {
+    let flags = parse_diag_flags(options, trailing_json, true)?;
+    let exe = exe_path();
+    let version = settings::installed_version_label(&exe);
+    let env = settings::diagnostic_env_summary();
+    let saved_count = profiles::hosts().map(|list| list.len()).unwrap_or(0);
+    let custom_port = crate::devices::custom_port();
+    let events = settings::diagnostic_events_json();
+    let local_host = match settings::query_local_access_summary(&exe, cancel) {
+        settings::LocalHostPoll::Ready(summary) => json!({
+            "installed": summary.installed,
+            "ready": summary.ready,
+            "enabled": summary.enabled,
+        }),
+        settings::LocalHostPoll::Offline(summary) => json!({
+            "installed": summary.installed,
+            "ready": false,
+            "enabled": false,
+        }),
+        settings::LocalHostPoll::TransientBusy => json!({
+            "installed": settings::local_host_installed(&exe),
+            "ready": false,
+            "enabled": false,
+        }),
+    };
+    let report = json!({
+        "schema": 1,
+        "scope": "app-only",
+        "version": version,
+        "env": env,
+        "savedHostCount": saved_count,
+        "customPort": custom_port,
+        "localHost": local_host,
+        "recentEvents": events,
+    });
+    if flags.json {
+        print_json(&report)?;
+    } else {
+        outln(format_args!("=== PiuLink Client App-Only Diagnostics ==="))?;
+        outln(format_args!("Version: {} | {}", report["version"].as_str().unwrap_or(""), env))?;
+        outln(format_args!(
+            "Saved hosts: {saved_count} | Custom port: {}",
+            custom_port.map_or_else(|| "default (48989)".to_string(), |p| p.to_string())
+        ))?;
+        outln(format_args!(
+            "Local Host: installed={} ready={} inviteEnabled={}",
+            report["localHost"]["installed"],
+            report["localHost"]["ready"],
+            report["localHost"]["enabled"]
+        ))?;
+        outln(format_args!("Recent sanitized events: {}", events.len()))?;
+    }
+    if flags.upload || flags.dry_run {
+        return execute_consent_upload(&exe, flags.description, flags.yes, flags.dry_run, flags.json);
+    }
+    Ok(0)
+}
+
+fn upload_logs(options: &[&str], trailing_json: bool) -> Result<u8, Error> {
+    let flags = parse_diag_flags(options, trailing_json, false)?;
+    execute_consent_upload(&exe_path(), flags.description, flags.yes, flags.dry_run, flags.json)
+}
+
+fn execute_consent_upload(
+    exe: &PathBuf,
+    description: &str,
+    assume_yes: bool,
+    dry_run: bool,
+    json_output: bool,
+) -> Result<u8, Error> {
+    let preview = settings::preview_diagnostics_json(exe, description)?;
+    if dry_run {
+        if json_output {
+            let payload: serde_json::Value = serde_json::from_str(&preview)
+                .map_err(|e| Error::Operation(format!("Could not parse diagnostic preview ({e}).")))?;
+            print_json(&json!({
+                "dryRun": true,
+                "scope": "app-only",
+                "privacyGuarantee": "Contains only app metadata (version, coarse environment summary, and allowlisted sanitized event codes). No usernames, hostnames, IP addresses, passwords, keys, invite links, or file paths.",
+                "payload": payload,
+            }))?;
+        } else {
+            outln(format_args!("Privacy notice: Dry run only; nothing uploaded. Contains ONLY app metadata and sanitized events."))?;
+            outln(format_args!("{preview}"))?;
+        }
+        return Ok(0);
+    }
+    let confirmed = match confirm_log_upload(&preview, assume_yes) {
+        Ok(value) => value,
+        Err(Error::Operation(msg)) if !assume_yes && !is_stdin_tty() => {
+            eprintln!("{msg}");
+            return Ok(2);
+        }
+        Err(err) => return Err(err),
+    };
+    if !confirmed {
+        eprintln!("Diagnostic upload cancelled by user.");
+        if json_output {
+            print_json(&json!({ "uploaded": false, "cancelled": true }))?;
+        }
+        return Ok(0);
+    }
+    let receipt = settings::upload_diagnostics(exe, description)?;
+    if json_output {
+        print_json(&json!({ "uploaded": true, "receipt": receipt }))?;
+    } else {
+        outln(format_args!("Uploaded app-only diagnostic report. Receipt ID: {receipt}"))?;
+    }
+    Ok(0)
 }
 
 #[cfg(test)]

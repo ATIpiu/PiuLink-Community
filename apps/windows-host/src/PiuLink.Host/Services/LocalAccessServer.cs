@@ -219,7 +219,10 @@ internal sealed class LocalAccessServer : IDisposable
                 case "status":
                     break;
                 case "enableInvite" when initial.Ready:
-                    _window.EnableInvitation();
+                    await _window.EnableInvitationAndWaitAsync(stop);
+                    break;
+                case "rotateInvite" when initial.Ready:
+                    await _window.RotateInvitationAndWaitAsync(stop);
                     break;
                 case "disableInvite":
                     _window.DisableInvitation();

@@ -168,6 +168,66 @@ pub(crate) enum Theme {
     Night,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MatteTheme {
+    Light,
+    Dark,
+    System,
+}
+
+impl MatteTheme {
+    pub(crate) fn as_attr(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "system",
+        }
+    }
+
+    pub(crate) fn from_attr(raw: &str) -> Self {
+        match raw.trim() {
+            "dark" | "Dark" | "night" | "Night" => Self::Dark,
+            "system" | "System" => Self::System,
+            _ => Self::Light,
+        }
+    }
+}
+
+pub(crate) fn system_prefers_dark() -> bool {
+    Key::open(HKEY_CURRENT_USER, WINDOWS_APPEARANCE, 0)
+        .and_then(|key| key.dword("AppsUseLightTheme"))
+        == Some(0)
+}
+
+pub(crate) fn load_matte_theme() -> MatteTheme {
+    Key::open(HKEY_CURRENT_USER, APPEARANCE, 0)
+        .and_then(|key| key.string("MatteTheme"))
+        .map(|val| MatteTheme::from_attr(&val))
+        .unwrap_or(MatteTheme::Light)
+}
+
+pub(crate) fn save_matte_theme(theme: MatteTheme) -> Result<(), String> {
+    let mut key = null_mut();
+    let result = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            wide(APPEARANCE).as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut key,
+            null_mut(),
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(format!("无法打开本机外观设置（{result}）。"));
+    }
+    let key = Key(key);
+    key.set("MatteTheme", theme.as_attr())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Layout {
     Grouped,

@@ -46,7 +46,7 @@ internal sealed class SingleInstanceService : IDisposable
                 await pipe.WriteAsync(BitConverter.GetBytes(Environment.ProcessId), timeout.Token).ConfigureAwait(false);
                 var command = new byte[1];
                 await pipe.ReadExactlyAsync(command, timeout.Token).ConfigureAwait(false);
-                if (command[0] is >= 1 and <= 5)
+                if (command[0] is >= 1 and <= 6)
                 {
                     int appId = 0;
                     if (command[0] != 1) {

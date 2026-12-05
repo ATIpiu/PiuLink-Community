@@ -22,13 +22,34 @@ public sealed partial class MainWindow
     internal static byte[] EncodeHostInviteQr(HostInvite invite) =>
         PngByteQRCodeHelper.GetQRCode(invite.Link, QRCodeGenerator.ECCLevel.M, 8);
 
+    internal static (int Size, string Path) EncodeHostInviteQrVector(HostInvite invite)
+    {
+        using var generator = new QRCodeGenerator();
+        using var data = generator.CreateQrCode(invite.Link, QRCodeGenerator.ECCLevel.M);
+        var modules = data.ModuleMatrix;
+        const int quiet = 4;
+        int total = modules.Count + quiet * 2;
+        var sb = new System.Text.StringBuilder();
+        for (int y = 0; y < modules.Count; y++)
+        {
+            var row = modules[y];
+            for (int x = 0; x < row.Count; x++)
+            {
+                if (row[x]) sb.Append($"M{x + quiet},{y + quiet}h1v1h-1z");
+            }
+        }
+        return (total, sb.ToString());
+    }
+
     internal static string? ChooseDirectInviteAddress(IReadOnlyList<string> addresses, string? current, IReadOnlyList<string> preferred) =>
         current is not null && addresses.Contains(current, StringComparer.Ordinal) ? current :
         preferred.FirstOrDefault(candidate => addresses.Contains(candidate, StringComparer.Ordinal)) ?? addresses.FirstOrDefault();
 
-    private sealed record HostInviteHomeState(bool Busy, bool Active, bool CanCopyExternal, string? Status);
+    private sealed record HostInviteHomeState(bool Busy, bool Active, bool CanCopyExternal, string? Status,
+        string? Link = null, int QrSize = 0, string? QrPath = null);
     private sealed record HostInviteHomeActions(Func<Task> Generate, Func<Func<bool>, Task> ShowQr, Func<Task> Revoke,
-        Action<Action<HostInviteHomeState>> Observe);
+        Action<Action<HostInviteHomeState>> Observe,
+        Func<bool, Task>? EnsureOrRotate = null, Func<Task>? CopyLink = null, Func<Task>? RevokeDirect = null);
 
     private (Control View, Control QrCard, Control Options, Action<bool> Sync, Func<Task> Refresh, Func<Task> StopExternalAsync,
         Action<Action<bool>> SetAccessRoute, Func<bool, Task> ShowLocalQr, HostInviteHomeActions Home) CreateHostInviteCard(
@@ -211,8 +232,11 @@ public sealed partial class MainWindow
                 : externalSelected ? "用于跨网络连接，接收方还需要连接密码。"
                 : "用于同一局域网或虚拟组网。";
             feedback.IsVisible = !string.IsNullOrEmpty(feedback.Text);
+            var liveLink = authorized && active is not null && copyable is { } liveCopy && (!active.IsExternal || externalReady)
+                ? liveCopy.Link : null;
+            var (qrSize, qrPath) = liveLink is not null ? EncodeHostInviteQrVector(liveLink) : (0, null);
             updateHome?.Invoke(new HostInviteHomeState(busy, active is not null, active?.IsExternal == true && CanCopyInvite(),
-                running ? feedback.Text : null));
+                running ? feedback.Text : null, liveLink?.Link, qrSize, qrPath));
         }
 
         void Sync() => UpdateControls(accessEnabled());
@@ -504,6 +528,71 @@ public sealed partial class MainWindow
                 qr.Source = null;
             }
         }
+        async Task EnsureOrRotateHomeAsync(bool rotate)
+        {
+            if (closed || busy || !host.IsRunning || !accessEnabled()) return;
+            if (!rotate && ActiveInvitation() is not null && copyable is not null) return;
+            if (snapshot is null) await Refresh();
+            if (closed || snapshot is null) return;
+
+            bool useExternal = (external.IsChecked == true || snapshot.Addresses.Length == 0) &&
+                hasAccessPassword() && host.HttpPort == MacHostPortConfig.DefaultHttpPort;
+            var selected = useExternal ? null : ChooseDirectInviteAddress(snapshot.Addresses, address.SelectedItem as string,
+                MacHostRuntime.GetConnectionAddresses().Preferred);
+            if (!useExternal && selected is null)
+            {
+                feedback.Text = "未找到可用于邀请的局域网或虚拟组网地址。";
+                Sync();
+                return;
+            }
+            if (!useExternal && selected is not null) address.SelectedItem = selected;
+            external.IsChecked = useExternal;
+            long revision = host.DeviceAccessRevision;
+            await RunAsync(async () =>
+            {
+                await inviteChanges.WaitAsync(lifetime.Token);
+                try
+                {
+                    if (host.DeviceAccessRevision != revision)
+                    {
+                        feedback.Text = "设备授权设置已更新。请重新创建邀请。";
+                        return;
+                    }
+                    await StopRegistrationAsync();
+                    var next = useExternal ? await host.CreateExternalInviteAsync(lifetime.Token)
+                        : await host.CreateInviteAsync(selected!, lifetime.Token);
+                    if (closed) return;
+                    var invitation = next.Invitation!;
+                    var owner = useExternal ? Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant() : null;
+                    var link = invitation.CreateLink(selected, owner);
+                    SetSnapshot(next with { Invitation = invitation with { Secret = null } });
+                    copyable = (invitation.Id, link);
+                    if (useExternal)
+                    {
+                        feedback.Text = "正在准备 P2P 邀请…";
+                        registrationCompletion = MaintainExternalInviteAsync(invitation, owner!, link, false);
+                    }
+                    else
+                    {
+                        feedback.Text = rotate ? "已更换全新二维码与链接。" : "二维码与邀请链接已生成。";
+                    }
+                }
+                finally { inviteChanges.Release(); }
+            }, rotate ? "正在刷新二维码与邀请…" : "正在生成二维码与邀请…");
+        }
+        async Task RevokeDirectAsync()
+        {
+            if (closed || busy || ActiveInvitation() is not { } invite) return;
+            await RunAsync(async () =>
+            {
+                var next = await host.RevokeInviteAsync(invite.Id, lifetime.Token);
+                if (closed) return;
+                await StopRegistrationAsync();
+                SetSnapshot(next);
+                copyable = null;
+                feedback.Text = "已关闭当前邀请。";
+            }, "正在关闭邀请…");
+        }
         create.Click += async (_, _) => await CreateAsync();
         copyQuick.Click += async (_, _) => await QuickInviteAsync(copyLink: true);
         scanQuick.Click += async (_, _) => await QuickInviteAsync(copyLink: false);
@@ -536,6 +625,7 @@ public sealed partial class MainWindow
         };
         Sync();
         return (view, qrCard, details, UpdateControls, Refresh, StopRegistrationAsync, action => showAccess = action, QuickInviteAsync,
-            new HostInviteHomeActions(StartExternalAsync, OpenQrDialogAsync, RevokeAsync, observer => updateHome = observer));
+            new HostInviteHomeActions(StartExternalAsync, OpenQrDialogAsync, RevokeAsync, observer => updateHome = observer,
+                EnsureOrRotateHomeAsync, CopyAsync, RevokeDirectAsync));
     }
 }

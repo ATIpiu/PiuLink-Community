@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 #include <comdef.h>
 #include <string>
+#include <vector>
 #include <BootstrapperApplicationTypes.h>
 #include <BAFunctions.h>
 #include "InstallFolder.h"
@@ -174,14 +175,14 @@ HRESULT DetectLocalHost() {
     return engine->SetVariableNumeric(L"PiuLinkInstallHost", ours || rustHost ? 1 : 0);
 }
 
-DWORD RunningInThisSession(const Role& role) {
+std::vector<DWORD> CollectSessionPids(const Role& role) {
+    std::vector<DWORD> pids;
     DWORD session = 0;
-    if (role.path.empty() || !ProcessIdToSessionId(GetCurrentProcessId(), &session) || !session) return 0;
+    if (role.path.empty() || !ProcessIdToSessionId(GetCurrentProcessId(), &session) || !session) return pids;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return 0;
+    if (snapshot == INVALID_HANDLE_VALUE) return pids;
     PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
-    DWORD found = 0;
     for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
         DWORD otherSession = 0;
         const bool legacyClient = &role == &roles[1] && _wcsicmp(entry.szExeFile, L"PiuLink.Client.exe") == 0;
@@ -193,12 +194,74 @@ DWORD RunningInThisSession(const Role& role) {
         DWORD length = ARRAYSIZE(path);
         const auto installedPath = legacyClient ? InstalledRoleFolder(role) + L"\\PiuLink.Client.exe" : role.path;
         if (QueryFullProcessImageNameW(process, 0, path, &length) && !_wcsicmp(installedPath.c_str(), path))
-            found = entry.th32ProcessID;
+            pids.push_back(entry.th32ProcessID);
         CloseHandle(process);
-        if (found) break;
     }
     CloseHandle(snapshot);
-    return found;
+    return pids;
+}
+
+DWORD RunningInThisSession(const Role& role) {
+    const auto pids = CollectSessionPids(role);
+    return pids.empty() ? 0 : pids.front();
+}
+
+BOOL CALLBACK PostCloseMatchingWindow(HWND hwnd, LPARAM param) {
+    const auto* pids = reinterpret_cast<const std::vector<DWORD>*>(param);
+    DWORD windowPid = 0;
+    GetWindowThreadProcessId(hwnd, &windowPid);
+    for (DWORD pid : *pids) {
+        if (pid == windowPid) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            break;
+        }
+    }
+    return TRUE;
+}
+
+void WaitForPidsToExit(const std::vector<DWORD>& pids, DWORD timeoutMs) {
+    std::vector<HANDLE> handles;
+    for (DWORD pid : pids) {
+        if (HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid)) handles.push_back(h);
+    }
+    if (!handles.empty()) {
+        const DWORD count = static_cast<DWORD>(handles.size() > MAXIMUM_WAIT_OBJECTS ? MAXIMUM_WAIT_OBJECTS : handles.size());
+        WaitForMultipleObjects(count, handles.data(), TRUE, timeoutMs);
+        for (HANDLE h : handles) CloseHandle(h);
+    }
+}
+
+void CloseRunningRole(const Role& role) {
+    auto pids = CollectSessionPids(role);
+    if (pids.empty()) return;
+
+    if (&role == &roles[0] && GetFileAttributesW(role.path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::wstring cmd = L"\"" + role.path + L"\" --exit";
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(role.path.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 2500);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        WaitForPidsToExit(pids, 2500);
+        pids = CollectSessionPids(role);
+    }
+
+    if (!pids.empty()) {
+        EnumWindows(PostCloseMatchingWindow, reinterpret_cast<LPARAM>(&pids));
+        WaitForPidsToExit(pids, 1500);
+        pids = CollectSessionPids(role);
+    }
+
+    for (DWORD pid : pids) {
+        if (HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid)) {
+            TerminateProcess(h, 0);
+            WaitForSingleObject(h, 2000);
+            CloseHandle(h);
+        }
+    }
 }
 
 // Ask the interactive desktop shell to launch the installed program. This also keeps
@@ -298,7 +361,11 @@ HRESULT WINAPI OnMessage(BA_FUNCTIONS_MESSAGE message, const LPVOID args, LPVOID
             if (wcscmp(pkg.wzPackageId, role.package) != 0) continue;
             const DWORD pid = RunningInThisSession(role);
             role.resume = pid != 0;
-            if (pid) Log(role, L"was running", pid);
+            if (pid) {
+                Log(role, L"was running", pid);
+                CloseRunningRole(role);
+                Log(role, L"closed before upgrade", RunningInThisSession(role));
+            }
         }
     } else if (message == BA_FUNCTIONS_MESSAGE_ONAPPLYCOMPLETE) {
         const auto& apply = *static_cast<const BA_ONAPPLYCOMPLETE_ARGS*>(args);

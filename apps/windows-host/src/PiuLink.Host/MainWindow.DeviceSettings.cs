@@ -410,13 +410,24 @@ public partial class MainWindow
             customPortToggle, portRow, portStatus));
         portSettings.Header = "高级自定义端口";
 
+        var statusSnap = ReadNativeHostSettingsSnapshot();
+        var runtimeSummary = new TextBlock
+        {
+            Text = $"监听端口 :{statusSnap.HostPort} · 局域网 {string.Join(" / ", statusSnap.Addresses.Take(2))} · " +
+                   $"{(statusSnap.VddEnabled ? "超级屏开" : statusSnap.VddInstalled ? "超级屏就绪" : "物理屏")} · " +
+                   $"{(statusSnap.SshRunning ? "OpenSSH开" : "OpenSSH关")} · 已授权 {statusSnap.AuthorizedDeviceCount} 台 · " +
+                   $"串流 {statusSnap.ActiveStreamCount}",
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 2, 0, 8)
+        };
+        runtimeSummary.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
         var passwordFields = Stack(passwordControls, passwordStatus);
         _identityFields = Stack(Heading("本机地址与标识"), Field("本机 IP", address), Field("主机标识", fingerprint), addressOptions, portSettings);
         _identityFields.Focusable = true;
         System.Windows.Input.KeyboardNavigation.SetIsTabStop(_identityFields, false);
         AutomationProperties.SetName(_identityFields, "本机地址与标识");
         var settings = Stack(
-            Heading("连接权限"), allowPublic, publicStatus, recoverySettings,
+            Heading("运行状态与连接权限"), runtimeSummary, allowPublic, publicStatus, recoverySettings,
             Field("连接密码", passwordFields),
             _identityFields, trustSettings);
         AutomationProperties.SetName(password, "连接密码");

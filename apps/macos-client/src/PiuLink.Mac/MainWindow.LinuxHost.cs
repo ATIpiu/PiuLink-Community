@@ -43,6 +43,8 @@ public sealed partial class MainWindow
         internal string UpdateSummary = "";
         internal string StatusSummary = "正在检查本机被控状态…";
         internal string Feedback = "";
+        internal bool InviteClosedByUser;
+        internal bool AutoInviteAttempted;
         internal Action? SyncUi;
     }
 
@@ -206,10 +208,12 @@ public sealed partial class MainWindow
         var rightCard = CreateLinuxHomeHostCard();
         var split = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("1.05*,0.95*"),
+            MaxWidth = 1160,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            ColumnDefinitions = new ColumnDefinitions("1.62*,1*"),
             RowDefinitions = new RowDefinitions("Auto,Auto"),
-            ColumnSpacing = 18,
-            RowSpacing = 16,
+            ColumnSpacing = 22,
+            RowSpacing = 18,
         };
         leftControls.VerticalAlignment = VerticalAlignment.Stretch;
         rightCard.VerticalAlignment = VerticalAlignment.Stretch;
@@ -223,7 +227,7 @@ public sealed partial class MainWindow
             bool stacked = width > 0 && width < 640;
             split.ColumnDefinitions = stacked
                 ? new ColumnDefinitions("*")
-                : new ColumnDefinitions("1.05*,0.95*");
+                : new ColumnDefinitions("1.62*,1*");
             Grid.SetColumn(rightCard, stacked ? 0 : 1);
             Grid.SetRow(rightCard, stacked ? 1 : 0);
         }
@@ -237,90 +241,146 @@ public sealed partial class MainWindow
     private Border CreateLinuxHomeHostCard()
     {
         var state = EnsureLinuxHostState();
-        var statusDot = new Border
+        var subStatusText = new TextBlock
         {
-            Width = 8,
-            Height = 8,
-            CornerRadius = new CornerRadius(4),
+            Classes = { "hint" },
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12.5,
+            Text = "开启邀请，分享二维码或链接。",
+        };
+        var inviteToggle = new ToggleSwitch
+        {
+            OnContent = "",
+            OffContent = "",
             VerticalAlignment = VerticalAlignment.Center,
         };
-        var portSummary = new TextBlock { FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap, FontSize = 12.5 };
-        var serviceSummary = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap, FontSize = 12 };
-        var portBadgeText = new TextBlock
-        {
-            FontSize = 11.5,
-            FontWeight = FontWeight.SemiBold,
-            Foreground = new SolidColorBrush(Color.FromRgb(61, 89, 100)),
-        };
+        AutomationProperties.SetName(inviteToggle, "开启邀请");
 
-        var statusPill = new Border
+        var viewInviteButton = new Button
         {
-            Background = new SolidColorBrush(Color.FromArgb(140, 238, 244, 243)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(40, 61, 89, 100)),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(12, 9),
-            Child = new Grid
-            {
-                ColumnDefinitions = new ColumnDefinitions("Auto,*"),
-                ColumnSpacing = 9,
-                Children =
-                {
-                    statusDot,
-                    new StackPanel
-                    {
-                        Spacing = 2,
-                        [Grid.ColumnProperty] = 1,
-                        Children = { portSummary, serviceSummary },
-                    },
-                },
-            },
-        };
-
-        var qrImage = new Image { Width = 124, Height = 124 };
-        RenderOptions.SetBitmapInterpolationMode(qrImage, BitmapInterpolationMode.None);
-        AutomationProperties.SetName(qrImage, "本机被控邀请二维码");
-        var qrContainer = new Border
-        {
-            Background = Brushes.White,
-            Padding = new Thickness(8),
-            CornerRadius = new CornerRadius(12),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            IsVisible = false,
-            Child = qrImage,
-        };
-        var inviteBox = new TextBox
-        {
-            IsReadOnly = true,
-            IsVisible = false,
-            FontSize = 12,
-            Watermark = "邀请链接",
+            Content = "查看邀请（二维码与链接）  ›",
             HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Left,
+            MinHeight = 36,
+            IsVisible = false,
         };
         var feedbackText = new TextBlock { Classes = { "hint" }, IsVisible = false, TextWrapping = TextWrapping.Wrap };
 
-        var generateButton = new Button
+        var hostSettingsButton = new Button
         {
-            Content = "生成邀请与二维码",
-            Classes = { "connect" },
+            Content = "连接设置（安全密码、状态信息、端口与服务）  ›",
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Center,
+            HorizontalContentAlignment = HorizontalAlignment.Left,
             MinHeight = 38,
         };
-        var copyButton = new Button { Content = "复制邀请", MinHeight = 36 };
-        var closeButton = new Button { Content = "关闭邀请", MinHeight = 36 };
-        var activeInviteBar = LinuxButtonBar(2, copyButton, closeButton);
-        activeInviteBar.IsVisible = false;
 
-        var refreshButton = new Button { Content = "刷新状态" };
-        var fileButton = new Button { Content = "文件传输" };
-        var hostSettingsButton = new Button { Content = "被控端设置" };
+        Window? inviteDialog = null;
+        Action? syncInviteModal = null;
 
-        generateButton.Click += async (_, _) => await GenerateLinuxHostInviteAsync();
-        copyButton.Click += async (_, _) => await CopyLinuxHostInviteAsync();
-        closeButton.Click += async (_, _) => await DisableLinuxHostInviteAsync();
-        refreshButton.Click += async (_, _) => await RefreshLinuxHostStatusAsync(quiet: false);
-        fileButton.Click += (_, _) => OpenLinuxFileSendWindow();
+        void OpenLinuxInviteModal()
+        {
+            if (inviteDialog is { IsVisible: true })
+            {
+                syncInviteModal?.Invoke();
+                inviteDialog.Activate();
+                return;
+            }
+            var modalQr = new Image { Width = 180, Height = 180 };
+            RenderOptions.SetBitmapInterpolationMode(modalQr, BitmapInterpolationMode.None);
+            var modalQrWait = new TextBlock
+            {
+                Text = "正在生成二维码…",
+                Classes = { "hint" },
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var modalQrFrame = new Border
+            {
+                Width = 196,
+                Height = 196,
+                Background = Brushes.White,
+                Padding = new Thickness(8),
+                CornerRadius = new CornerRadius(14),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(34, 40, 83, 92)),
+                BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Child = new Panel { Children = { modalQr, modalQrWait } },
+            };
+            var modalLinkBox = new TextBox { IsReadOnly = true, FontSize = 12 };
+            var rotateButton = new Button { Content = "刷新二维码", MinHeight = 35 };
+            var copyButton = new Button { Content = "复制链接", Classes = { "connect" }, MinHeight = 35 };
+            var closeInviteButton = new Button { Content = "关闭邀请", MinHeight = 34, HorizontalAlignment = HorizontalAlignment.Stretch };
+            var actionBar = LinuxButtonBar(2, rotateButton, copyButton);
+
+            syncInviteModal = () =>
+            {
+                bool hasInvite = !string.IsNullOrEmpty(state.InviteLink) && state.InviteQrBitmap is not null;
+                modalQr.Source = hasInvite ? state.InviteQrBitmap : null;
+                modalQr.IsVisible = hasInvite;
+                modalQrWait.IsVisible = !hasInvite;
+                modalLinkBox.Text = state.InviteLink ?? "";
+                modalLinkBox.IsVisible = hasInvite;
+                actionBar.IsVisible = hasInvite;
+                rotateButton.IsEnabled = copyButton.IsEnabled = !state.Busy;
+                closeInviteButton.IsEnabled = !state.Busy;
+            };
+
+            rotateButton.Click += async (_, _) =>
+            {
+                state.InviteClosedByUser = false;
+                await GenerateLinuxHostInviteAsync();
+            };
+            copyButton.Click += async (_, _) => await CopyLinuxHostInviteAsync();
+            closeInviteButton.Click += async (_, _) =>
+            {
+                inviteDialog?.Close();
+                await DisableLinuxHostInviteAsync();
+            };
+
+            inviteDialog = new Window
+            {
+                Title = "连接邀请",
+                Width = 396,
+                SizeToContent = SizeToContent.Height,
+                CanResize = false,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Content = new Border
+                {
+                    Padding = new Thickness(22),
+                    Child = new StackPanel
+                    {
+                        Spacing = 12,
+                        Children = { modalQrFrame, modalLinkBox, actionBar, closeInviteButton },
+                    },
+                },
+            };
+            inviteDialog.Closed += (_, _) =>
+            {
+                inviteDialog = null;
+                syncInviteModal = null;
+            };
+            syncInviteModal();
+            inviteDialog.ShowDialog(this);
+        }
+
+        bool syncingToggle = false;
+        inviteToggle.IsCheckedChanged += async (_, _) =>
+        {
+            if (syncingToggle || state.Busy) return;
+            bool turnOn = inviteToggle.IsChecked == true;
+            if (turnOn)
+            {
+                state.InviteClosedByUser = false;
+                OpenLinuxInviteModal();
+                await GenerateLinuxHostInviteAsync();
+            }
+            else
+            {
+                inviteDialog?.Close();
+                await DisableLinuxHostInviteAsync();
+            }
+        };
+        viewInviteButton.Click += (_, _) => OpenLinuxInviteModal();
         hostSettingsButton.Click += (_, _) => SelectLinuxRoute(HostRoute);
 
         Action? previousSync = state.SyncUi;
@@ -329,58 +389,54 @@ public sealed partial class MainWindow
             previousSync?.Invoke();
             bool hasTool = state.Available || File.Exists(LinuxFileSendWindow.HostTool);
             bool hasInvite = !string.IsNullOrEmpty(state.InviteLink) && state.InviteQrBitmap is not null;
-            portBadgeText.Text = $":{state.HttpPort}";
-            statusDot.Background = state.EngineReady
-                ? new SolidColorBrush(Color.FromRgb(46, 125, 91))
-                : new SolidColorBrush(Color.FromRgb(140, 152, 156));
-            portSummary.Text = state.CustomPort is { } custom
-                ? $"HTTP 端口 {custom}（自定义）· {(state.Tailscale ? "Tailscale 在线" : "局域网/P2P")}"
-                : $"HTTP 端口 {state.HttpPort}（默认）· {(state.Tailscale ? "Tailscale 在线" : "局域网/P2P")}";
-            serviceSummary.Text = state.StatusSummary;
+            subStatusText.Text = !hasTool ? "未检测到 piulink-host"
+                : hasInvite ? "邀请已开启，可随时查看或刷新。"
+                : state.Busy ? "正在生成二维码与邀请链接…"
+                : "开启邀请，分享二维码或链接。";
 
-            qrImage.Source = hasInvite ? state.InviteQrBitmap : null;
-            qrContainer.IsVisible = hasInvite;
-            inviteBox.Text = state.InviteLink ?? "";
-            inviteBox.IsVisible = hasInvite;
-            activeInviteBar.IsVisible = hasInvite;
+            syncingToggle = true;
+            inviteToggle.IsChecked = hasInvite;
+            syncingToggle = false;
+            inviteToggle.IsEnabled = hasTool && !state.Busy;
 
-            generateButton.IsEnabled = state.Available && !state.Busy;
-            copyButton.IsEnabled = closeButton.IsEnabled = !state.Busy;
-            refreshButton.IsEnabled = !state.Busy;
-            fileButton.IsEnabled = hasTool && !state.Busy;
+            viewInviteButton.IsVisible = hasInvite;
             hostSettingsButton.IsEnabled = true;
 
             feedbackText.Text = state.Feedback;
             feedbackText.IsVisible = !string.IsNullOrEmpty(state.Feedback);
+            syncInviteModal?.Invoke();
         };
         state.SyncUi();
 
-        var body = new StackPanel
+        var switchRow = new Grid
         {
-            Spacing = 12,
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            ColumnSpacing = 8,
+            Margin = new Thickness(0, 6, 0, 4),
             Children =
             {
-                statusPill,
-                qrContainer,
-                inviteBox,
-                generateButton,
-                activeInviteBar,
-                feedbackText,
+                new TextBlock { Text = "开启邀请", FontWeight = FontWeight.SemiBold, FontSize = 14, VerticalAlignment = VerticalAlignment.Center },
+                inviteToggle,
             },
+        };
+        Grid.SetColumn(inviteToggle, 1);
+
+        var body = new StackPanel
+        {
+            Spacing = 8,
+            Children = { subStatusText, switchRow, feedbackText },
         };
         var footer = new StackPanel
         {
-            Spacing = 10,
+            Spacing = 4,
             Children =
             {
-                new Border { Height = 1, Background = new SolidColorBrush(Color.FromArgb(36, 61, 89, 100)) },
-                LinuxButtonBar(3, refreshButton, fileButton, hostSettingsButton),
+                new Border { Height = 1, Background = new SolidColorBrush(Color.FromArgb(36, 40, 83, 92)), Margin = new Thickness(0, 0, 0, 4) },
+                viewInviteButton,
+                hostSettingsButton,
             },
         };
-        var card = LinuxCard("让此电脑被连接", $":{state.HttpPort}", body, footer);
-        if (card.Child is Grid g && g.Children.Count > 0 && g.Children[0] is Grid head && head.Children.Count > 1 && head.Children[1] is Border badge)
-            badge.Child = portBadgeText;
-        return card;
+        return LinuxCard("接收连接", "", body, footer);
     }
 
     private Control CreateLinuxHostPage()
@@ -933,6 +989,12 @@ public sealed partial class MainWindow
             state.Busy = false;
             if (!closed) state.SyncUi?.Invoke();
         }
+        if (!closed && state.EngineReady && !state.InviteClosedByUser && !state.AutoInviteAttempted &&
+            string.IsNullOrEmpty(state.InviteLink))
+        {
+            state.AutoInviteAttempted = true;
+            _ = GenerateLinuxHostInviteAsync();
+        }
     }
 
     private static bool TryApplyDoctorJson(LinuxHostPanelState state, string stdout)
@@ -993,6 +1055,7 @@ public sealed partial class MainWindow
         }
 
         state.Busy = true;
+        state.InviteClosedByUser = false;
         state.Feedback = "正在生成邀请链接…";
         state.SyncUi?.Invoke();
         try
@@ -1029,6 +1092,12 @@ public sealed partial class MainWindow
         {
             state.Busy = false;
             if (!closed) state.SyncUi?.Invoke();
+        }
+        if (!closed && state.EngineReady && !state.InviteClosedByUser && !state.AutoInviteAttempted &&
+            string.IsNullOrEmpty(state.InviteLink))
+        {
+            state.AutoInviteAttempted = true;
+            _ = GenerateLinuxHostInviteAsync();
         }
     }
 
@@ -1103,6 +1172,7 @@ public sealed partial class MainWindow
                 return;
             }
             SetLinuxHostInviteQr(state, null);
+            state.InviteClosedByUser = true;
             state.Feedback = "已关闭邀请（旧邀请约 90 秒内失效）。";
             status.Text = "已关闭本机连接邀请。";
         }
@@ -1119,6 +1189,12 @@ public sealed partial class MainWindow
         {
             state.Busy = false;
             if (!closed) state.SyncUi?.Invoke();
+        }
+        if (!closed && state.EngineReady && !state.InviteClosedByUser && !state.AutoInviteAttempted &&
+            string.IsNullOrEmpty(state.InviteLink))
+        {
+            state.AutoInviteAttempted = true;
+            _ = GenerateLinuxHostInviteAsync();
         }
     }
 

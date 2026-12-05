@@ -16,6 +16,7 @@ use std::{
 use windows::{
     core::GUID,
     Win32::{
+        Foundation::RPC_E_CHANGED_MODE,
         Graphics::Imaging::{
             CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg,
             GUID_ContainerFormatPng, GUID_VendorMicrosoft, GUID_WICPixelFormat8bppGray,
@@ -24,7 +25,7 @@ use windows::{
         },
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-            COINIT_MULTITHREADED,
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED,
         },
     },
 };
@@ -153,7 +154,19 @@ impl Window {
     }
 }
 
+struct PickerApartment;
+
+impl Drop for PickerApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
 pub(crate) unsafe fn pick_image(owner: HWND) -> Result<Option<PathBuf>, &'static str> {
+    let _sta = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        .ok()
+        .ok()
+        .map(|()| PickerApartment);
     let filter = wide("二维码图片 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0");
     let title = wide("选择包含 PiuLink 邀请二维码的图片");
     let mut name = vec![0u16; 32768];
@@ -326,20 +339,30 @@ pub(crate) unsafe fn import_clipboard(
     Err("剪贴板中没有可用的二维码图片或 PiuLink 邀请链接。")
 }
 
-struct Apartment;
+struct Apartment {
+    should_uninit: bool,
+}
 
 impl Apartment {
     fn enter() -> Result<Self, &'static str> {
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-            .ok()
-            .map_err(|_| BAD_IMAGE)?;
-        Ok(Self)
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self { should_uninit: true })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(BAD_IMAGE)
+        }
     }
 }
 
 impl Drop for Apartment {
     fn drop(&mut self) {
-        unsafe { CoUninitialize() };
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
     }
 }
 
@@ -662,6 +685,23 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let result = decode_image(&wrapped, &cancel).unwrap();
         assert!(matches!(result, Import::Invitation(_)));
+        assert!(result.address().is_some_and(|link| link == invite));
+    }
+
+    #[test]
+    fn apartment_tolerates_existing_sta_initialization_on_calling_thread() {
+        let invite = invite("d", true);
+        let png = screenshot(&invite, &GUID_ContainerFormatPng);
+        let handle = thread::spawn(move || {
+            let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+            let cancel = AtomicBool::new(false);
+            let res = decode_image(&png, &cancel);
+            if initialized {
+                unsafe { CoUninitialize() };
+            }
+            res
+        });
+        let result = handle.join().unwrap().unwrap();
         assert!(result.address().is_some_and(|link| link == invite));
     }
 }

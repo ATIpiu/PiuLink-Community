@@ -342,7 +342,8 @@ pub(crate) unsafe fn pick_folders(owner: HWND) -> Result<Vec<PathBuf>, String> {
     let run = || {
         let _apartment = ShellApartment::new()?;
         let dialog = folder_dialog()?;
-        match dialog.Show(Some(ShellWindow(owner))) {
+        let parent = (!owner.is_null()).then_some(ShellWindow(owner));
+        match dialog.Show(parent) {
             Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
                 return Ok(Vec::new());
             }
@@ -375,6 +376,7 @@ pub(crate) fn inbox() -> Result<PathBuf, String> {
 }
 
 pub(crate) unsafe fn pick_files(owner: HWND) -> Result<Vec<PathBuf>, String> {
+    let _apartment = ShellApartment::new().ok();
     let mut names = vec![0u16; 32768];
     let filter = wide("所有文件\0*.*\0");
     let title = wide("选择要发送的文件");

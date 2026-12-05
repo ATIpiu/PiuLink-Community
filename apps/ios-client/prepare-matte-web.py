@@ -23,10 +23,10 @@ def apply_glass_preview(html: str) -> str:
     if apps_start >= 0:
         apps_end = html.index("            ${isConn", apps_start)
         html = html[:apps_start] + html[apps_end:]
-    html = html.replace("        <p>在电脑端打开 PiuLink Host，扫码或输入局域网 IP / P2P 邀请即可开始。</p>\n", "")
+    html = html.replace("        <p>点击右上角 + 或下方按钮，即可扫码、发现或直连电脑。</p>\n", "")
     html = html.replace("\n      ${communityStripHtml()}", "").replace("\n    ${othersHtml}\n    ${communityStripHtml()}", "")
     html = html.replace('              <span>新连接</span>\n', "")
-    html = html.replace("<div class=\"p-device-art\" onclick=\"primaryAction('${esc(primary.uuid)}')\">",
+    html = html.replace("<div class=\"p-device-art\" data-act=\"primary-action\" data-uuid=\"${esc(primary.uuid)}\">",
                         '<div class="p-device-art" aria-hidden="true">')
     topbar = '          <div class="p-topbar-actions">\n'
     html = html.replace(topbar, topbar + '''            <button class="p-top-new p-lan-discover" type="button" aria-label="局域网发现" onclick="startIOSDiscovery()">
@@ -252,12 +252,14 @@ def add_matte_resource(repo: Path, checkout: Path) -> None:
     if html.count(anchor) != 1:
         raise ValueError("Could not identify the Matte bridge anchor")
     html = html.replace(anchor, helper + "\n" + anchor)
+    html = html.replace('          <button class="p-list-item" type="button" onclick="modalAction(${iosMatteArg(d.uuid)}, \'apps\')">', '          <button class="p-list-item" type="button" data-act="open-apps"')
+    # Android now uses data-act delegation cleanly without inline handler interpolation;
+    # keep helper guard for any inline string interpolation if reintroduced later.
     pattern = r"'\${esc\((.*?)\)}'"
-    html, count = re.subn(pattern, rf"${{iosMatteArg(\1)}}", html)
-    if count < 10:
-        raise ValueError("Could not protect Matte inline event arguments")
+    html, _ = re.subn(pattern, rf"${{iosMatteArg(\1)}}", html)
     # Compact icon buttons need their own labels for VoiceOver and keyboard navigation.
-    html = html.replace('class="p-top-new" type="button"', 'class="p-top-new" aria-label="新连接" type="button"')
+    if 'class="p-top-new" type="button"' in html:
+        html = html.replace('class="p-top-new" type="button"', 'class="p-top-new" aria-label="新连接" type="button"')
     html = html.replace('class="p-icon-button" type="button" onclick="closeModal()"',
                         'class="p-icon-button" aria-label="关闭" type="button" onclick="closeModal()"')
     (checkout / "Limelight" / RESOURCE).write_text(html, encoding="utf-8")
