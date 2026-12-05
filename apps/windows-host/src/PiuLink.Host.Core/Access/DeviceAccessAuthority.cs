@@ -291,18 +291,26 @@ public sealed class DeviceAccessAuthority
 
             var keyFingerprint = DeviceProof.Fingerprint(key);
             var device = FindDevice(keyFingerprint);
-            if (device is not null && device.StreamCertificate != channel.StreamCertificate)
+            var ownerByCert = _state.Devices.FirstOrDefault(item => item.StreamCertificate == channel.StreamCertificate);
+            var keyCertMismatch = device is not null && device.StreamCertificate != channel.StreamCertificate;
+            var certTakenByOtherKey = device is null && ownerByCert is not null;
+
+            // Same key with a rotated TLS certificate stays blocked on silent passwordless connects,
+            // and rebinds only after password verification or explicit owner approval.
+            // A different key claiming an enrolled TLS certificate always requires explicit owner approval.
+            if (keyCertMismatch && password is null && !awaitingOwner && decision == OwnerDecision.Decline)
                 return new(DeviceAccessStatus.ProofRejected);
-            if (device is null && _state.Devices.Any(item => item.StreamCertificate == channel.StreamCertificate))
+            if (certTakenByOtherKey && !awaitingOwner && decision == OwnerDecision.Decline)
                 return new(DeviceAccessStatus.ProofRejected);
 
-            if (device is null && !(!channel.IsPublic && directAddress && invitation is null) && !ValidInvitation(invitation)) return new(DeviceAccessStatus.InviteRequired);
+            if (device is null && ownerByCert is null && !(!channel.IsPublic && directAddress && invitation is null) && !ValidInvitation(invitation)) return new(DeviceAccessStatus.InviteRequired);
             var pending = _permits.Values.Where(permit => permit.PendingDevice is not null).ToArray();
             if (pending.Any(permit => permit.KeyFingerprint == keyFingerprint || permit.StreamCertificate == channel.StreamCertificate))
                 return new(DeviceAccessStatus.Unavailable);
-            if (device is null && _state.Devices.Length + pending.Count(permit => permit.IsNewDevice) >= MaxDevices)
+            if (device is null && ownerByCert is null && _state.Devices.Length + pending.Count(permit => permit.IsNewDevice) >= MaxDevices)
                 return new(DeviceAccessStatus.DeviceLimit);
-            if (device?.Trusted != true && decision == OwnerDecision.Decline)
+            var effectiveTrusted = device is not null && !keyCertMismatch && !certTakenByOtherKey && device.Trusted;
+            if (!effectiveTrusted && decision == OwnerDecision.Decline)
             {
                 if (password is null)
                 {
@@ -319,13 +327,14 @@ public sealed class DeviceAccessAuthority
             }
 
             if (_permits.Count >= MaxPending) return new(DeviceAccessStatus.RateLimited);
-            var connected = device ?? new(keyFingerprint, channel.StreamCertificate, DeviceName(name), default, false);
+            var connected = new ConnectedDevice(keyFingerprint, channel.StreamCertificate,
+                device?.Name ?? ownerByCert?.Name ?? DeviceName(name), default, effectiveTrusted);
             var trusted = connected.Trusted || decision == OwnerDecision.TrustDevice;
             var updated = connected with { LastConnected = _clock.GetUtcNow(), Trusted = trusted };
             if (!deferEnrollment) SaveDevice(updated);
             var permit = RandomToken();
             _permits.Add(permit, new(keyFingerprint, channel.StreamCertificate, channel.RouteId, channel.IsPublic, now,
-                PendingDevice: deferEnrollment ? updated : null, IsNewDevice: deferEnrollment && device is null));
+                PendingDevice: deferEnrollment ? updated : null, IsNewDevice: deferEnrollment && device is null && ownerByCert is null));
             return new(DeviceAccessStatus.Authorized, permit, trusted ? "trusted" : decision == OwnerDecision.AllowOnce ? "once" : "password");
         }
     }
@@ -417,8 +426,21 @@ public sealed class DeviceAccessAuthority
 
     private ConnectedDevice? FindDevice(string key) => _state.Devices.FirstOrDefault(device => device.KeyFingerprint == key);
 
-    private void SaveDevice(ConnectedDevice replacement) =>
-        Commit(_state with { Devices = [.. _state.Devices.Where(device => device.KeyFingerprint != replacement.KeyFingerprint), replacement] });
+    private void SaveDevice(ConnectedDevice replacement)
+    {
+        foreach (var pair in _permits.Where(item =>
+            (item.Value.KeyFingerprint == replacement.KeyFingerprint || item.Value.StreamCertificate == replacement.StreamCertificate) &&
+            item.Value.PendingDevice is null).ToArray())
+        {
+            _permits.Remove(pair.Key);
+        }
+        Commit(_state with
+        {
+            Devices = [.. _state.Devices.Where(device =>
+                device.KeyFingerprint != replacement.KeyFingerprint &&
+                device.StreamCertificate != replacement.StreamCertificate), replacement]
+        });
+    }
 
     private void Commit(DeviceAccessState state)
     {

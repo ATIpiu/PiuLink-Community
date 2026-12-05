@@ -29,7 +29,7 @@ internal sealed record MacHostTrustedDevice(string Fingerprint, string Name)
 }
 
 internal sealed record MacHostAccessSettings(bool Enabled, bool HasPassword, string HostFingerprint,
-    MacHostTrustedDevice[]? TrustedDevices = null);
+    MacHostTrustedDevice[]? TrustedDevices = null, string? CurrentPassword = null);
 internal sealed record MacHostAccessApproval(Guid Id, string Name, string Address, string? Fingerprint, bool CanTrust);
 internal sealed record MacHostInvitation(Guid Id, Guid HostId, string HostFingerprint, string[] Addresses,
     long ExpiresAtUnixSeconds, string? Secret, string? Mode, int? HttpPort = null)
@@ -86,6 +86,7 @@ internal sealed class MacHostRuntime : IDisposable
     private sealed record DeviceReply(bool Ok, MacHostDevice[]? Devices, string? Error);
     private sealed record AppReply(bool Ok, MacHostApp[]? Apps, string? Error);
     private sealed record AccessReply(bool Ok, MacHostAccessSettings? Settings, string? Error);
+    private sealed record PasswordVerifyReply(bool Ok, string? Error);
     private sealed record InputAccessReply(bool Ok, bool? Allowed, string? Error);
     private sealed record GamepadStatusReply(bool Ok, bool? Authorized);
     private sealed record MicrophoneStatusReply(bool Ok, bool Enabled, string? DeviceId, string? DeviceName, bool Active);
@@ -562,6 +563,23 @@ internal sealed class MacHostRuntime : IDisposable
             JsonSerializer.Serialize(new { enabled, password }, ReplyJsonOptions), cancellationToken).ConfigureAwait(false);
         lock (state) ++deviceAccessRevision;
         return settings;
+    }
+
+    internal async Task VerifyDeviceAccessPasswordAsync(string password, CancellationToken cancellationToken)
+    {
+        PasswordVerifyReply reply;
+        try
+        {
+            reply = await RequestAdminAsync<PasswordVerifyReply>(AccessReplyPrefix,
+                request => $"device-access-verify-password {request:D} " +
+                    JsonSerializer.Serialize(new { password }, ReplyJsonOptions),
+                TimeSpan.FromSeconds(8), cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException error)
+        {
+            throw new IOException("主机没有及时验证连接密码。", error);
+        }
+        if (!reply.Ok) throw new IOException(reply.Error ?? "连接密码不正确，请重试。");
     }
 
     internal Task<MacHostAccessSettings> DecideDeviceAccessAsync(Guid approval, string decision, CancellationToken cancellationToken)

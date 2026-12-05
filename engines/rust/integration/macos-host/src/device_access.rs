@@ -382,9 +382,11 @@ impl InvitationRoute {
 
 struct State {
     settings: Settings,
+    current_password: Option<Zeroizing<String>>,
     entries: HashMap<Uuid, Entry>,
     permits: HashMap<String, Permit>,
     failed_passwords: VecDeque<Instant>,
+    failed_local_passwords: VecDeque<Instant>,
     verifying_passwords: usize,
     invitation: Option<Invitation>,
 }
@@ -399,6 +401,13 @@ impl State {
             .is_some_and(|attempt| now.duration_since(*attempt) >= PASSWORD_WINDOW)
         {
             self.failed_passwords.pop_front();
+        }
+        while self
+            .failed_local_passwords
+            .front()
+            .is_some_and(|attempt| now.duration_since(*attempt) >= PASSWORD_WINDOW)
+        {
+            self.failed_local_passwords.pop_front();
         }
         if self
             .invitation
@@ -480,13 +489,18 @@ impl State {
             .retain(|_, permit| permit.channel.owner != owner);
     }
 
-    fn binding_status(&self, device: &Device) -> Option<&'static str> {
-        if self
+    fn binding_status(&self, device: &Device, allow_rebind: bool) -> Option<&'static str> {
+        let key_mismatch = self
             .settings
             .devices
             .iter()
-            .any(|item| (item.key == device.key) != (item.certificate == device.certificate))
-        {
+            .any(|item| item.key == device.key && item.certificate != device.certificate);
+        let cert_mismatch = self
+            .settings
+            .devices
+            .iter()
+            .any(|item| item.certificate == device.certificate && item.key != device.key);
+        if (key_mismatch || cert_mismatch) && !allow_rebind {
             return Some("ProofRejected");
         }
         if self.entries.values().any(|entry| {
@@ -500,7 +514,7 @@ impl State {
             .settings
             .devices
             .iter()
-            .any(|item| item.key == device.key)
+            .any(|item| item.key == device.key || item.certificate == device.certificate)
         {
             let new_pending = self
                 .entries
@@ -511,7 +525,9 @@ impl State {
                             .settings
                             .devices
                             .iter()
-                            .any(|existing| existing.key == item.key)
+                            .any(|existing| {
+                                existing.key == item.key || existing.certificate == item.certificate
+                            })
                     })
                 })
                 .count();
@@ -525,6 +541,7 @@ impl State {
 
 pub(crate) struct Authority {
     path: PathBuf,
+    secret_path: PathBuf,
     host_pin: String,
     state: Mutex<State>,
 }
@@ -534,15 +551,20 @@ impl Authority {
         ensure!(!host_spki.is_empty(), "missing Host public key");
         let host_pin = fingerprint(host_spki);
         let path = profile.join("device-access.json");
+        let secret_path = profile.join("device-access.secret");
         let settings = Settings::load(&path, &host_pin)?;
+        let current_password = load_saved_password(&secret_path, &host_pin, settings.password.as_ref());
         Ok(Self {
             path,
+            secret_path,
             host_pin,
             state: Mutex::new(State {
                 settings,
+                current_password,
                 entries: HashMap::new(),
                 permits: HashMap::new(),
                 failed_passwords: VecDeque::new(),
+                failed_local_passwords: VecDeque::new(),
                 verifying_passwords: 0,
                 invitation: None,
             }),
@@ -561,22 +583,60 @@ impl Authority {
         self.state.lock().unwrap().settings.password.is_some()
     }
 
+    pub fn current_password(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .current_password
+            .as_ref()
+            .map(|value| value.as_str().to_owned())
+    }
+
+    pub fn verify_local_password(&self, candidate: &str) -> std::result::Result<(), &'static str> {
+        let (verifier, now) = {
+            let mut state = self.state.lock().unwrap();
+            let now = Instant::now();
+            state.purge(now);
+            let Some(verifier) = state.settings.password.clone() else {
+                return Ok(());
+            };
+            if state.failed_local_passwords.len() >= ATTEMPTS_PER_WINDOW {
+                return Err("密码尝试次数过多，请一分钟后重试。");
+            }
+            (verifier, now)
+        };
+        if verifier.matches(candidate) {
+            let mut state = self.state.lock().unwrap();
+            state.failed_local_passwords.clear();
+            return Ok(());
+        }
+        let mut state = self.state.lock().unwrap();
+        state.purge(now);
+        state.failed_local_passwords.push_back(now);
+        Err("连接密码不正确，请重试。")
+    }
+
     pub fn configure(&self, enabled: bool, password: Option<&str>) -> Result<()> {
         ensure!(enabled, "device access is always enabled");
-        let password = password.map(Password::derive).transpose()?;
+        let derived = password.map(Password::derive).transpose()?;
         let mut state = self.state.lock().unwrap();
-        if state.settings.enabled && password.is_none() {
+        if state.settings.enabled && derived.is_none() && self.path.exists() {
             return Ok(());
         }
         let mut settings = state.settings.clone();
         settings.enabled = true;
-        if let Some(password) = password {
-            settings.password = Some(password);
+        if let Some(derived) = derived {
+            settings.password = Some(derived);
         }
         self.save_settings(&settings)?;
+        if let Some(raw) = password {
+            save_saved_password(&self.secret_path, &self.host_pin, raw)?;
+            state.current_password = Some(Zeroizing::new(raw.to_owned()));
+        }
         state.settings = settings;
         state.clear_pending();
         state.failed_passwords.clear();
+        state.failed_local_passwords.clear();
         state.close_invitation();
         Ok(())
     }
@@ -777,18 +837,29 @@ impl Authority {
         else {
             return Ok(Outcome::reject("ProofRejected"));
         };
-        let existing = state.settings.devices.iter().find(|item| item.key == key);
-        let is_new = existing.is_none();
-        let device = existing.cloned().unwrap_or_else(|| Device {
+        let by_key = state.settings.devices.iter().find(|item| item.key == key);
+        let by_cert = state
+            .settings
+            .devices
+            .iter()
+            .find(|item| item.certificate == entry.channel.owner);
+        let key_cert_mismatch = by_key.is_some_and(|item| item.certificate != entry.channel.owner);
+        let cert_taken_by_other_key = by_key.is_none() && by_cert.is_some();
+        let is_new = by_key.is_none() && by_cert.is_none();
+        let device = Device {
             key,
             certificate: entry.channel.owner,
-            name: device_name(proof.name.as_deref()),
-            trusted: false,
-        });
-        if device.certificate != entry.channel.owner {
-            return Ok(Outcome::reject("ProofRejected"));
-        }
-        if let Some(status) = state.binding_status(&device) {
+            name: by_key
+                .or(by_cert)
+                .map(|item| item.name.clone())
+                .unwrap_or_else(|| device_name(proof.name.as_deref())),
+            trusted: by_key
+                .is_some_and(|item| !key_cert_mismatch && !cert_taken_by_other_key && item.trusted),
+        };
+        let allow_rebind = (key_cert_mismatch
+            && (proof.password.is_some() || (proof.request_approval && entry.allow_approval)))
+            || (cert_taken_by_other_key && proof.request_approval && entry.allow_approval);
+        if let Some(status) = state.binding_status(&device, allow_rebind) {
             return Ok(Outcome::reject(status));
         }
         if is_new
@@ -917,11 +988,25 @@ impl Authority {
         if !state.entry_invitation_valid(&entry, now) {
             return Ok(Reply::new("InviteRequired"));
         }
+        let replaced_owners: Vec<[u8; 32]> = state
+            .settings
+            .devices
+            .iter()
+            .filter(|item| item.key == device.key || item.certificate == device.certificate)
+            .map(|item| item.certificate)
+            .collect();
         let mut settings = state.settings.clone();
-        settings.devices.retain(|item| item.key != device.key);
+        settings
+            .devices
+            .retain(|item| item.key != device.key && item.certificate != device.certificate);
         settings.devices.push(device);
         self.save_settings(&settings)?;
         state.settings = settings;
+        for owner in replaced_owners {
+            state
+                .permits
+                .retain(|_, permit| permit.channel.owner != owner);
+        }
         let token = random_token();
         state.permits.insert(
             token.clone(),
@@ -981,6 +1066,42 @@ impl Authority {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedPassword {
+    version: u32,
+    host_pin: String,
+    password: String,
+}
+
+fn load_saved_password(
+    path: &Path,
+    host_pin: &str,
+    verifier: Option<&Password>,
+) -> Option<Zeroizing<String>> {
+    let verifier = verifier?;
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 || metadata.len() > 2048 {
+        return None;
+    }
+    let bytes = Zeroizing::new(fs::read(path).ok()?);
+    let parsed: SavedPassword = serde_json::from_slice(&bytes).ok()?;
+    let candidate = Zeroizing::new(parsed.password);
+    if parsed.version != 1 || parsed.host_pin != host_pin || !verifier.matches(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn save_saved_password(path: &Path, host_pin: &str, password: &str) -> Result<()> {
+    let payload = serde_json::json!({
+        "version": 1,
+        "hostPin": host_pin,
+        "password": password,
+    });
+    crate::identity::save(path, &payload).context("save local connection password")
+}
+
 fn ready(
     state: &mut State,
     id: Uuid,
@@ -991,7 +1112,7 @@ fn ready(
     if !state.entry_invitation_valid(&entry, Instant::now()) {
         return Outcome::reject("InviteRequired");
     }
-    if let Some(status) = state.binding_status(&device) {
+    if let Some(status) = state.binding_status(&device, true) {
         return Outcome::reject(status);
     }
     if state.permits.len() >= MAX_PENDING {
@@ -1766,5 +1887,100 @@ mod tests {
             .expires = now;
         assert!(host.begin(tunnel, true).is_none());
         assert!(!host.renew_tunnel_invitation());
+    }
+
+    #[test]
+    fn current_password_local_verification_and_identity_rebind() {
+        let profile = tempfile::tempdir().unwrap();
+        let host = Authority::open(profile.path(), b"rebind host").unwrap();
+        assert_eq!(host.current_password(), None);
+        host.configure(true, None).unwrap();
+        assert!(profile.path().join("device-access.json").is_file());
+
+        host.configure(true, Some("UnifiedPass-1")).unwrap();
+        assert_eq!(host.current_password().as_deref(), Some("UnifiedPass-1"));
+        assert!(host.verify_local_password("UnifiedPass-1").is_ok());
+        assert!(host.verify_local_password("wrong-pass").is_err());
+
+        let reopened = Authority::open(profile.path(), b"rebind host").unwrap();
+        assert_eq!(reopened.current_password().as_deref(), Some("UnifiedPass-1"));
+        reopened.configure(true, Some("ResetWithoutOld-2")).unwrap();
+        assert_eq!(
+            reopened.current_password().as_deref(),
+            Some("ResetWithoutOld-2")
+        );
+
+        let first = channel(11, "127.0.0.1");
+        let second = channel(12, "127.0.0.1");
+        let signer = Signer::new();
+        let challenge = reopened.begin(first, true).unwrap();
+        let allow = approval(
+            reopened
+                .evaluate(
+                    &challenge,
+                    signer.proof(&reopened, &challenge, first, None, true),
+                )
+                .unwrap(),
+        );
+        let grant = enrollment(reopened.decide(allow, Decision::Trust).unwrap());
+        assert_eq!(reopened.enroll(grant, |_| Ok(())).unwrap().method, Some("trusted"));
+
+        // Same key with rotated TLS cert must reject passwordless connect, then rebind with password.
+        let drift = reopened.begin(second, true).unwrap();
+        rejected(
+            reopened
+                .evaluate(&drift, signer.proof(&reopened, &drift, second, None, false))
+                .unwrap(),
+            "ProofRejected",
+        );
+        let drift_pwd = reopened.begin(second, true).unwrap();
+        let grant = enrollment(
+            reopened
+                .evaluate(
+                    &drift_pwd,
+                    signer.proof(
+                        &reopened,
+                        &drift_pwd,
+                        second,
+                        Some("ResetWithoutOld-2"),
+                        false,
+                    ),
+                )
+                .unwrap(),
+        );
+        assert_eq!(
+            reopened.enroll(grant, |_| Ok(())).unwrap().method,
+            Some("password")
+        );
+
+        // New key claiming the bound certificate rejects password-only, then rebinds on owner approval.
+        let replacement = Signer::new();
+        let take_pwd = reopened.begin(second, true).unwrap();
+        rejected(
+            reopened
+                .evaluate(
+                    &take_pwd,
+                    replacement.proof(
+                        &reopened,
+                        &take_pwd,
+                        second,
+                        Some("ResetWithoutOld-2"),
+                        false,
+                    ),
+                )
+                .unwrap(),
+            "ProofRejected",
+        );
+        let take_owner = reopened.begin(second, true).unwrap();
+        let allow = approval(
+            reopened
+                .evaluate(
+                    &take_owner,
+                    replacement.proof(&reopened, &take_owner, second, None, true),
+                )
+                .unwrap(),
+        );
+        let grant = enrollment(reopened.decide(allow, Decision::Once).unwrap());
+        assert_eq!(reopened.enroll(grant, |_| Ok(())).unwrap().method, Some("once"));
     }
 }

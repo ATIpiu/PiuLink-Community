@@ -197,6 +197,7 @@ pub(super) struct State {
     pub devices: Option<Vec<AuthorizedDevice>>,
     pub device_outcome: Option<DeviceOutcome>,
     pub has_password: bool,
+    pub current_password: Option<Zeroizing<String>>,
     pub public_enabled: bool,
     pub host_port: u16,
     pub addresses: Vec<String>,
@@ -270,6 +271,8 @@ struct WireState {
     device_outcome: Option<DeviceOutcome>,
     #[serde(default, rename = "hasPassword")]
     has_password: bool,
+    #[serde(default, rename = "currentPassword")]
+    current_password: Option<String>,
     #[serde(default, rename = "publicEnabled")]
     public_enabled: bool,
     #[serde(default, rename = "hostPort")]
@@ -390,6 +393,10 @@ fn decode(response: &[u8]) -> Result<State, String> {
         devices: state.devices,
         device_outcome: state.device_outcome,
         has_password: state.has_password,
+        current_password: state
+            .current_password
+            .filter(|pwd| !pwd.is_empty())
+            .map(Zeroizing::new),
         public_enabled: state.public_enabled,
         host_port: state.host_port,
         addresses: state.addresses,

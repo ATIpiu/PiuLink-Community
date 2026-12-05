@@ -74,17 +74,13 @@ class ProtectedAccess:
         self.https_port = port - 5
         self.companion_port = port + 22
         self.display_id = display_id
+        self.home = home
 
         settings = configparser.RawConfigParser()
         with (home / "moonlight-stream.com/Moonlight.ini").open(encoding="utf-8") as ini:
             settings.read_file(ini)
         host_pem = (home / "host/host.pem").read_bytes()
         self.host_der = ssl.PEM_cert_to_DER_cert(host_pem.decode("ascii"))
-        pins = [_qt_pem(value) for section in ("hosts", "hostsbackup")
-                if settings.has_section(section) for name, value in settings.items(section)
-                if name.endswith(r"\srvcert")]
-        if self.host_der not in [ssl.PEM_cert_to_DER_cert(pin) for pin in pins if pin]:
-            raise RuntimeError("The isolated Qt identity did not pin the fixture Host.")
         public_pem = _openssl("x509", "-noout", "-pubkey", data=host_pem)
         self.host_pin = _fingerprint(_openssl("pkey", "-pubin", "-outform", "der", data=public_pem))
 
@@ -105,14 +101,38 @@ class ProtectedAccess:
         _write_private(self.signing_key, _openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout"))
         self.public_key = _openssl("pkey", "-pubout", "-outform", "der", "-in", str(self.signing_key))
 
-    def verify_and_prepare(self):
-        """Check protected admission, then return a fresh prepared lease for Qt."""
-        devices = self._local("Device", "devices")["devices"]
-        if len(devices) != 1 or devices[0].get("enabled") is not True:
-            raise RuntimeError("Expected one temporary Qt PIN pairing.")
-        bootstrap_id = str(uuid.UUID(devices[0]["id"]))
-        if self._local("Device", "unpair", bootstrap_id)["devices"]:
-            raise RuntimeError("The fixture Host retained the temporary Qt pairing.")
+    def enroll_qt(self, launch_fn, client, host_id, port):
+        """Record the verified Host TLS pin in the isolated Qt settings."""
+        enroll = launch_fn(
+            client,
+            "--piulink-access-enroll",
+            str(uuid.UUID(host_id)),
+            self.address,
+            str(port),
+            base64.b64encode(self.host_der).decode("ascii"),
+            self.owner,
+            qt_command=True,
+        )
+        enroll.success(15)
+        settings = configparser.RawConfigParser()
+        with (self.home / "moonlight-stream.com/Moonlight.ini").open(encoding="utf-8") as ini:
+            settings.read_file(ini)
+        pins = [_qt_pem(value) for section in ("hosts", "hostsbackup")
+                if settings.has_section(section) for name, value in settings.items(section)
+                if name.endswith(r"\srvcert")]
+        if self.host_der not in [ssl.PEM_cert_to_DER_cert(pin) for pin in pins if pin]:
+            raise RuntimeError("The isolated Qt identity did not pin the fixture Host.")
+
+    def authorize_and_enroll(self, launch_fn, client, host_id, port):
+        """Approve the Qt client identity via DeviceAccess and enroll its pinned host cert."""
+        lease = self.prepare()
+        self.enroll_qt(launch_fn, client, host_id, port)
+        return lease
+
+    def verify_and_prepare(self, launch_fn, client, host_id, port):
+        """Check protected admission, enroll Qt, and return a fresh prepared lease."""
+        if self._local("Device", "devices")["devices"]:
+            raise RuntimeError("Expected an empty device list before protected device access.")
 
         settings = self._owner_command("device-access-set", '{"enabled":true}')
         if not settings["enabled"] or settings["hostFingerprint"] != self.host_pin:
@@ -132,6 +152,7 @@ class ProtectedAccess:
                 200, {"status": "accepted"}):
             raise RuntimeError("The fixture Host did not release the prepared display.")
         self._require_permit(permit)
+        self.enroll_qt(launch_fn, client, host_id, port)
         return self.prepare()
 
     def prepare(self):

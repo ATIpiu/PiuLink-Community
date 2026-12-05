@@ -752,10 +752,10 @@ public sealed partial class MainWindow : Window
         status.Text = "正在验证连接身份…";
         if (OperatingSystem.IsMacOS()) await LocalLog.WriteAsync($"Starting device authorization for {endpoint.MoonlightTarget}");
         var result = await target.AuthorizeAsync(null, false, allowLocalApproval: !OperatingSystem.IsMacOS(), token);
-        bool initialDecline = OperatingSystem.IsMacOS() && result.Status == "Declined";
-        while (initialDecline || result.CanEnterPassword)
+        bool initialRecovery = (OperatingSystem.IsMacOS() && result.Status == "Declined") || result.Status == "ProofRejected";
+        while (initialRecovery || result.CanEnterPassword)
         {
-            initialDecline = false;
+            initialRecovery = false;
             var decision = await ChooseAccess(target, result.Status, canRequestOwner);
             if (decision == null) throw new OperationCanceledException();
             token.ThrowIfCancellationRequested();

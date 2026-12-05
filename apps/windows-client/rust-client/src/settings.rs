@@ -70,6 +70,7 @@ pub(crate) struct LocalHostSummary {
     pub approval_id: Option<uuid::Uuid>,
     pub approval_label: Option<String>,
     pub has_password: bool,
+    pub current_password: Option<zeroize::Zeroizing<String>>,
     pub public_enabled: bool,
     pub host_port: u16,
     pub addresses: Vec<String>,
@@ -111,6 +112,7 @@ impl LocalHostSummary {
             approval_id,
             approval_label,
             has_password: state.has_password,
+            current_password: state.current_password,
             public_enabled: state.public_enabled,
             host_port: if state.host_port == 0 {
                 crate::devices::DEFAULT_PORT

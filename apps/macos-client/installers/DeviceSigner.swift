@@ -2,7 +2,6 @@ import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
-import LocalAuthentication
 import Security
 import Vision
 
@@ -71,22 +70,13 @@ struct DeviceSigner {
         return message
     }
 
-    static func main() async {
+    static func main() {
         let values = CommandLine.arguments.dropFirst()
         if values.count == 2, values.first == "--read-invite-qr", let path = values.last {
             guard let message = try? readQr(path), let encoded = try? JSONEncoder().encode(message) else {
                 exit(EX_DATAERR)
             }
             FileHandle.standardOutput.write(encoded)
-            return
-        }
-        if values.elementsEqual(["--verify-owner"]) || values.elementsEqual(["--check-owner-verification"]) {
-            let context = LAContext()
-            guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { exit(EX_UNAVAILABLE) }
-            if values.elementsEqual(["--check-owner-verification"]) { return }
-            let verified = try? await context.evaluatePolicy(.deviceOwnerAuthentication,
-                localizedReason: "授权 PiuLink 在这台 Mac 上长期信任该设备")
-            if verified != true { exit(EX_NOPERM) }
             return
         }
         guard values.count == 3, values.allSatisfy({ value in

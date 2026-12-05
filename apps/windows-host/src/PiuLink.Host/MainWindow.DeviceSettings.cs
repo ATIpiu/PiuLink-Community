@@ -211,7 +211,7 @@ public partial class MainWindow
             password.IsEnabled = reveal.IsEnabled = save.IsEnabled = false;
             try
             {
-                if (!await ConfirmSettingsChangeAsync("保存连接密码", "更改其他设备连接这台电脑时使用的密码。")) { passwordStatus.Text = "未更改连接密码。"; return; }
+                // Setting or resetting the connection password locally must never lock out the local host user.
                 var access = GetDeviceAccess();
                 await access.SetPasswordAsync(candidate, CancellationToken.None);
                 applied = true;
@@ -449,6 +449,7 @@ public partial class MainWindow
 
     internal sealed record NativeHostSettingsSnapshot(
         bool HasPassword,
+        string? CurrentPassword,
         bool PublicEnabled,
         int HostPort,
         string[] Addresses,
@@ -500,12 +501,19 @@ public partial class MainWindow
         catch { }
 
         bool hasPassword = false;
+        string? currentPassword = null;
         bool publicEnabled = false;
         string? hostFingerprint = null;
         try
         {
             var access = GetDeviceAccess();
             hasPassword = access.Authority.HasPassword;
+            if (hasPassword)
+            {
+                var saved = new WindowsCredentialStore().Read("PiuLink/ConnectionPassword/" + access.HostKey);
+                if (saved is not null && access.Authority.MatchesConfiguredPassword(saved.Secret))
+                    currentPassword = saved.Secret;
+            }
             publicEnabled = access.PublicEnabled;
             hostFingerprint = access.HostKey.Length >= 16 ? access.HostKey[..16] : access.HostKey;
         }
@@ -555,6 +563,7 @@ public partial class MainWindow
 
         return new(
             hasPassword,
+            currentPassword,
             publicEnabled,
             port,
             addresses,
@@ -741,7 +750,6 @@ public partial class MainWindow
         if (!DeviceAccessAuthority.ValidPassword(newPassword))
             throw new InvalidOperationException("请输入 8 到 128 个字符的连接密码，不能全为空白或包含控制字符。");
         var access = GetDeviceAccess();
-        await VerifyControllerPasswordIfRequiredAsync(access, currentPassword, "修改本机连接密码", token);
         await access.SetPasswordAsync(newPassword, token);
         try { new WindowsCredentialStore().Write("PiuLink/ConnectionPassword/" + access.HostKey, new("local", newPassword)); }
         catch (System.ComponentModel.Win32Exception) { }

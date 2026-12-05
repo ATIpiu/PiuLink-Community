@@ -1258,6 +1258,7 @@ impl Host {
                 Some(
                     command @ ("device-access"
                     | "device-access-set"
+                    | "device-access-verify-password"
                     | "device-access-decide"
                     | "device-access-revoke-trust"),
                 ) => {
@@ -1791,6 +1792,19 @@ impl Host {
                     }
                 }
             }
+            "device-access-verify-password" => {
+                ensure!(payload.len() <= 1024, "Invalid password request");
+                #[derive(Deserialize)]
+                struct PasswordCheck {
+                    password: String,
+                }
+                let check: PasswordCheck = serde_json::from_str(payload)
+                    .map_err(|_| anyhow::anyhow!("请输入本机连接密码"))?;
+                let candidate = Zeroizing::new(check.password);
+                self.authority
+                    .verify_local_password(&candidate)
+                    .map_err(|message| anyhow::anyhow!(message))?;
+            }
             "device-access-revoke-trust" => {
                 let owner = self.authority.revoke_trust(payload)?;
                 access.pending_display.take_if(|lease| lease.owner == owner);
@@ -1836,6 +1850,7 @@ impl Host {
         Ok(json!({
             "enabled": true,
             "hasPassword": self.authority.has_password(),
+            "currentPassword": self.authority.current_password(),
             "hostFingerprint": self.authority.host_pin(),
             "trustedDevices": self.authority.trusted_devices(),
         }))

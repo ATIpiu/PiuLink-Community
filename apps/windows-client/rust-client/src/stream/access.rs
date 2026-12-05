@@ -100,7 +100,7 @@ pub(super) fn authorize(
         cancel,
         progress,
     )?;
-    let mut initial_decline = reply.status == "Declined";
+    let mut initial_decline = matches!(reply.status.as_str(), "Declined" | "ProofRejected");
     while initial_decline
         || matches!(
             reply.status.as_str(),

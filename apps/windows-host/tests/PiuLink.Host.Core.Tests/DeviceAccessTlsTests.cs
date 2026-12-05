@@ -29,6 +29,7 @@ internal static class DeviceAccessTlsTests
             using var copiedDevice = new TestDeviceKey($"{name} copy");
             var streamCertificate = clientCertificate.GetCertHashString(HashAlgorithmName.SHA256);
             var fingerprint = Convert.ToHexString(SHA256.HashData(deviceKey.GetPublicKey()));
+            var expectedApprovalKey = fingerprint;
             var clock = new ApprovalClock();
             var authority = new DeviceAccessAuthority(hostKey, Path.Combine(folder, "devices.json"), clock);
 
@@ -53,7 +54,7 @@ internal static class DeviceAccessTlsTests
                     try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
                     finally { canceledOnHost?.TrySetResult(); }
                 }
-                return allow && name == "Tablet" && key == fingerprint && !token.IsCancellationRequested ? approved : OwnerDecision.Decline;
+                return allow && name == "Tablet" && key == expectedApprovalKey && !token.IsCancellationRequested ? approved : OwnerDecision.Decline;
             }, invitationPresented: tag => notifiedInvite = tag);
             listener.Start();
             allow = true;
@@ -164,10 +165,47 @@ internal static class DeviceAccessTlsTests
             clock.Advance(TimeSpan.FromMinutes(1));
             Require(authority.CheckConfiguredPasswordRateLimited(password) == LocalPasswordCheckStatus.Matched,
                 "Rate-limited local password did not recover after window expiry.");
+
+            // Rebinding after stream certificate rotation or device key rotation.
+            Require(authority.SetTrustFromLocalOwner(fingerprint, true), "Could not re-enable trust for rebind check.");
+            using var rotatedCertificate = Certificate("Tablet Rotated");
+            var rotatedCertThumb = rotatedCertificate.GetCertHashString(HashAlgorithmName.SHA256);
+            Require((await ConnectWithCert(deviceKey, rotatedCertificate, hostKey, null, null)).Status == "ProofRejected",
+                "Silent passwordless connect with a rotated certificate was not rejected.");
+            var reboundByPassword = await ConnectWithCert(deviceKey, rotatedCertificate, hostKey, password, null);
+            Require(reboundByPassword.Status == "Authorized" &&
+                authority.ConsumeLaunchPermit(reboundByPassword.LaunchPermit, rotatedCertThumb, route),
+                "Valid password could not rebind the same device key to a new certificate.");
+            Require(authority.GetDevices().Single(d => d.KeyFingerprint == fingerprint).StreamCertificate == rotatedCertThumb,
+                "Stored certificate was not updated after password rebind.");
+            Require(!authority.GetDevices().Single(d => d.KeyFingerprint == fingerprint).Trusted,
+                "Trust survived unexpected certificate rotation.");
+
+            // Different device key claiming an existing stream certificate still rejects password-only,
+            // and rebinds only after explicit host owner approval.
+            using var replacementKey = new TestDeviceKey($"{name} replacement");
+            var replacementFp = Convert.ToHexString(SHA256.HashData(replacementKey.GetPublicKey()));
+            Require((await ConnectWithCert(replacementKey, rotatedCertificate, hostKey, password, null)).Status == "ProofRejected",
+                "Different key with existing certificate was allowed without owner approval.");
+            expectedApprovalKey = replacementFp;
+            allow = true;
+            approved = OwnerDecision.AllowOnce;
+            var reboundByOwner = await ConnectWithCert(replacementKey, rotatedCertificate, hostKey, null, null, true, true, "Tablet");
+            allow = false;
+            Require(reboundByOwner.Status == "Authorized" &&
+                authority.ConsumeLaunchPermit(reboundByOwner.LaunchPermit, rotatedCertThumb, route),
+                "Owner approval could not rebind a new device key to an existing certificate.");
+            Require(authority.GetDevices().All(d => d.KeyFingerprint != fingerprint) &&
+                authority.GetDevices().Single(d => d.KeyFingerprint == replacementFp).StreamCertificate == rotatedCertThumb,
+                "Old device binding was not replaced on owner-approved key rotation.");
             return;
 
-            async Task<DeviceAccessClientResult> Connect(TestDeviceKey key, string expectedHost, string? suppliedPassword, byte[]? suppliedInvite, bool ask = false, bool direct = false,
-                CancellationToken cancellation = default)
+            Task<DeviceAccessClientResult> Connect(TestDeviceKey key, string expectedHost, string? suppliedPassword, byte[]? suppliedInvite, bool ask = false, bool direct = false,
+                CancellationToken cancellation = default) =>
+                ConnectWithCert(key, clientCertificate, expectedHost, suppliedPassword, suppliedInvite, ask, direct, "Tablet", cancellation);
+
+            async Task<DeviceAccessClientResult> ConnectWithCert(TestDeviceKey key, X509Certificate2 cert, string expectedHost, string? suppliedPassword, byte[]? suppliedInvite, bool ask = false, bool direct = false,
+                string deviceLabel = "Tablet", CancellationToken cancellation = default)
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 using var clientTimeout = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, cancellation);
@@ -177,8 +215,8 @@ internal static class DeviceAccessTlsTests
                 {
                     await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, timeout.Token);
                     return await DeviceAccessClient.AuthorizeAsync(client.GetStream(), expectedHost,
-                        clientCertificate, (nonce, pin, _) => Task.FromResult((key.GetPublicKey(), key.Sign(expectedHost, nonce, pin))),
-                        "Tablet", suppliedPassword, suppliedInvite, clientTimeout.Token, ask, direct);
+                        cert, (nonce, pin, _) => Task.FromResult((key.GetPublicKey(), key.Sign(expectedHost, nonce, pin))),
+                        deviceLabel, suppliedPassword, suppliedInvite, clientTimeout.Token, ask, direct);
                 }
                 finally
                 {
@@ -201,6 +239,7 @@ internal static class DeviceAccessTlsTests
             {
                 RemoveTestKey(name);
                 RemoveTestKey($"{name} copy");
+                RemoveTestKey($"{name} replacement");
             }
             if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
         }

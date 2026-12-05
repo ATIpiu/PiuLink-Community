@@ -226,6 +226,7 @@ export class DeviceAccess {
     const streamPin = await digest(CryptoUtil.pemToDer(cert));
     let password: string = '';
     let once: boolean = false;
+    let proofRetried: boolean = false;
     while (true) {
       const tcp = await connectTcp(host);
       let tls: socket.TLSSocket | undefined = undefined;
@@ -270,10 +271,15 @@ export class DeviceAccess {
         if (tls) await tls.close().catch(() => {}); else await tcp.close().catch(() => {});
       }
       const unanswered = reply.status === 'ApprovalTimedOut' || reply.status === 'ApprovalInterrupted';
-      if (!unanswered && reply.status !== 'PasswordRequired' && reply.status !== 'PasswordRejected') {
+      const proofDrift = reply.status === 'ProofRejected' && !proofRetried;
+      if (proofDrift) {
+        proofRetried = true;
+      } else if (!unanswered && reply.status !== 'PasswordRequired' && reply.status !== 'PasswordRejected') {
         throw new Error('主机未允许本次连接。');
       }
-      const prompt = unanswered ? '未收到主机授权 · ' : reply.status === 'PasswordRejected' ? '密码不正确 · ' : '';
+      const prompt = unanswered ? '未收到主机授权 · '
+        : reply.status === 'PasswordRejected' ? '密码不正确 · '
+        : proofDrift ? '设备凭据已更新，请验证连接密码或请求电脑主人确认 · ' : '';
       const choice = await chooseAccess(prompt + host + ' · ' + pin.substring(0,16));
       if (!choice) throw new Error('已取消连接。');
       once = choice.once; password = choice.password;

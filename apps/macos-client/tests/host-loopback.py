@@ -294,13 +294,16 @@ def main():
                         "--name", f"PiuLink Loopback {secrets.token_hex(4)}", *display, *test_mode)
         try:
             server.expect(r"^Host ready: ", 30)
+            info = read_server_info(address, port)
+            host_id = info.findtext("uniqueid") or ""
+            if not host_id:
+                raise RuntimeError("Host did not advertise its uniqueid.")
             if args.verify_yuv444 or av1:
                 bit_depth, required_codec = (10, 0x100000) if args.verify_hdr else (8, 0x80000)
                 capability = f"{bit_depth}-bit HEVC RExt 4:4:4"
                 if av1:
                     required_codec = 0x10000
                     capability = "AV1 Main8"
-                info = read_server_info(address, port)
                 try:
                     codecs = int(info.findtext("ServerCodecModeSupport") or "0", 10)
                 except ValueError as error:
@@ -314,46 +317,32 @@ def main():
                 owner_files = set(virtual_root.glob("virtual-*.json"))
                 if created.get("ok") is not True or len(owner_files) != 1:
                     raise RuntimeError(f"The local owner could not create a synthetic display: {created}")
-            pin = f"{secrets.randbelow(10000):04d}"
-            pairing = launch(client, "pair", "--pin", "stdin", endpoint, qt_command=True)
-            pairing.send(pin)
-            pairing.process.stdin.close()
-            nonce = server.expect(r"Pairing request ([0-9A-Fa-f-]{36})\.", 35)[1]
-            server.send(f"{nonce} {pin}")
-            server.expect(rf"^Client pairing verified: {re.escape(address)}(?:\s|$)", 20)
-            if args.headless:
-                pairing.success(15)
+            init = launch(client, "--piulink-access-init", qt_command=True)
+            init.success(15)
+            from host_loopback_access import ProtectedAccess
+            display_id = displays[0]["id"]
+            protected_access = ProtectedAccess(server, home, port, display_id, address)
+            if args.verify_protected_access:
+                first_lease = protected_access.verify_and_prepare(launch, client, host_id, port)
+                print("Protected Host rejected denied or reused approval and accepted a one-time permit", flush=True)
             else:
-                # The normal Qt success dialog waits for dismissal.
-                time.sleep(2)
-                if pairing.process.poll() is not None:
-                    pairing.success(1)
-                pairing.close_mac_window()
+                first_lease = protected_access.authorize_and_enroll(launch, client, host_id, port)
             browser = launch(client, "list", endpoint, qt_command=True)
             browser.success(25)
             if any(line.strip() == "Desktop" for line in browser.tail):
-                print("PIN pairing and authenticated Desktop listing passed", flush=True)
+                print("Device access enrollment and authenticated Desktop listing passed", flush=True)
             elif args.headless:
                 raise RuntimeError("The paired Client did not list the Host's Desktop app.")
             else:
-                print("PIN pairing passed. The Qt list command returned early; testing Desktop launch directly.",
+                print("Device access enrollment passed. The Qt list command returned early; testing Desktop launch directly.",
                       flush=True)
-
-            protected_access = None
-            first_lease = None
-            if args.verify_protected_access:
-                from host_loopback_access import ProtectedAccess
-                display_id = displays[0]["id"]
-                protected_access = ProtectedAccess(server, home, port, display_id, address)
-                first_lease = protected_access.verify_and_prepare()
-                print("Protected Host rejected denied or reused approval and accepted a one-time permit", flush=True)
 
             codec, expected_slice = {"h264": ("H.264", "AVC"), "hevc": ("HEVC", "HEVC"), "av1": ("AV1", None)}[args.codec]
             def start_desktop():
                 nonlocal first_lease
                 lease = first_lease
                 first_lease = None
-                if protected_access is not None and lease is None:
+                if lease is None:
                     lease = protected_access.prepare()
                 decoder = ["--video-decoder", "software", "--no-vsync", "--no-frame-pacing",
                            "--audio-config", args.audio_config] if args.headless else []
@@ -454,7 +443,7 @@ def main():
                     raise RuntimeError(f"Host did not create a new independent session: {new_session}")
                 print("Disabling the guardian and reconnecting after cleanup passed", flush=True)
 
-            if args.verify_session_management or protected_access is not None:
+            if args.verify_session_management or args.verify_protected_access:
                 overview = session_reply("session")
                 active = overview.get("session")
                 if not overview.get("ok") or active is None or active["phase"] != "streaming":
@@ -493,7 +482,7 @@ def main():
                     print("Authenticated virtual display creation, capture, removal and disconnect cleanup passed", flush=True)
                     if args.verify_virtual_display_mode:
                         print("Virtual desktop and encoder resized together, with rollback and single-mode fallback", flush=True)
-                if protected_access is not None:
+                if args.verify_protected_access:
                     protected_access.verify_consumed(lease)
                     print("Host rejected replay of the lease consumed by the protected stream", flush=True)
                 if args.verify_session_management or args.verify_device_management:
@@ -519,7 +508,7 @@ def main():
 
                 paired = devices("devices")
                 if len(paired) != 1 or paired[0].get("enabled") is not True:
-                    raise RuntimeError("Expected one enabled device after PIN pairing")
+                    raise RuntimeError("Expected one enabled device after device access enrollment")
                 device = paired[0]["id"]
                 disabled = devices("device-enabled", f"{device} false")
                 if disabled != [dict(paired[0], enabled=False)]:

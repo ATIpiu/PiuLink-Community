@@ -32,7 +32,7 @@ internal sealed class LocalAccessServer : IDisposable
     private sealed record Device(string Fingerprint, string Name, bool Trusted, DateTimeOffset LastConnected);
     private sealed record State(bool Ready, bool Enabled, string? Link, Approval? Approval, ulong InvitationPresentations,
         Languages? Languages = null, Device[]? Devices = null, string? DeviceOutcome = null,
-        bool? HasPassword = null, bool? PublicEnabled = null, int? HostPort = null,
+        bool? HasPassword = null, string? CurrentPassword = null, bool? PublicEnabled = null, int? HostPort = null,
         string[]? Addresses = null, string? HostFingerprint = null, int? AuthorizedDeviceCount = null,
         bool? AutoStart = null, bool? SilentStart = null, bool? RecoverWindows = null, bool? SessionGuardian = null,
         bool? VddInstalled = null, bool? VddEnabled = null, string? VddStatus = null,
@@ -208,7 +208,7 @@ internal sealed class LocalAccessServer : IDisposable
                     new Device(device.KeyFingerprint, device.Name, device.Trusted, device.LastConnected)).ToArray();
                 var snap = _window.ReadNativeHostSettingsSnapshot();
                 return new(1, new(false, false, null, null, 0, Devices: devices, DeviceOutcome: outcome,
-                    HasPassword: snap.HasPassword, PublicEnabled: snap.PublicEnabled, HostPort: snap.HostPort,
+                    HasPassword: snap.HasPassword, CurrentPassword: snap.CurrentPassword, PublicEnabled: snap.PublicEnabled, HostPort: snap.HostPort,
                     Addresses: snap.Addresses, HostFingerprint: snap.HostFingerprint,
                     AuthorizedDeviceCount: snap.AuthorizedDeviceCount), null);
             }
@@ -253,7 +253,7 @@ internal sealed class LocalAccessServer : IDisposable
             var settingsSnapshot = _window.ReadNativeHostSettingsSnapshot();
             return new(1, new(ready, enabled, link, id is { } pending && label is { Length: > 0 }
                 ? new(pending, label.Length <= 140 ? label : label[..140]) : null, presentations,
-                HasPassword: settingsSnapshot.HasPassword, PublicEnabled: settingsSnapshot.PublicEnabled,
+                HasPassword: settingsSnapshot.HasPassword, CurrentPassword: settingsSnapshot.CurrentPassword, PublicEnabled: settingsSnapshot.PublicEnabled,
                 HostPort: settingsSnapshot.HostPort, Addresses: settingsSnapshot.Addresses,
                 HostFingerprint: settingsSnapshot.HostFingerprint,
                 AuthorizedDeviceCount: settingsSnapshot.AuthorizedDeviceCount,
