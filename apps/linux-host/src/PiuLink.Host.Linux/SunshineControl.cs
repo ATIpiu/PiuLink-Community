@@ -36,7 +36,10 @@ internal sealed class SunshineControl : IDisposable
             ? await _http.GetAsync(path, token)
             : await _http.PostAsJsonAsync(path, body, token);
         response.EnsureSuccessStatusCode();
-        using var json = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(token), cancellationToken: token);
+        var bodyText = await response.Content.ReadAsStringAsync(token);
+        if (string.IsNullOrWhiteSpace(bodyText))
+            return default;
+        using var json = JsonDocument.Parse(bodyText);
         var root = json.RootElement;
         if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("status", out var status) &&
             (status.ValueKind == JsonValueKind.False || status.ToString().Equals("false", StringComparison.OrdinalIgnoreCase)))

@@ -83,17 +83,22 @@ pub(crate) fn resolve_for_stream(
     let known_host = original_host(&history, &metadata)?;
 
     let paired = match known_host {
-        Some(id) => match original_pin(id) {
-            Ok(pin) => Some((id, pin)),
-            Err(error) if history.expected_host().is_some() => return Err(error),
-            Err(_) => None,
-        },
+        Some(id) => original_pin(id).ok().map(|pin| (id, pin)),
         None => None,
     };
     let Some((host_id, fingerprint)) = paired else {
-        // A first connection can still use the existing authorization workflow
-        // on the selected destination. It cannot authorize an alternate route.
-        return resolve_current(metadata, Some(id), cancelled);
+        // A first connection (or a profile whose local pairing record is missing)
+        // can still use the existing authorization workflow on the selected
+        // destination. It cannot authorize an alternate route.
+        let mut current = metadata;
+        let expected_host = history.expected_host();
+        current.expected_host = None;
+        if let (Some(expected), Some(link)) = (expected_host, current.invite_link.as_deref()) {
+            if crate::devices::Invite::parse(link)?.host_id != expected {
+                return Err(WRONG_HOST.into());
+            }
+        }
+        return resolve_current(current, Some(id), cancelled);
     };
 
     let primary = Candidate { id, metadata };
@@ -357,7 +362,12 @@ fn verify(
     candidate.metadata.expected_host = None;
     let (address, tunnel) = resolve_metadata(candidate.metadata, cancelled)?;
     check_cancelled(cancelled)?;
-    let host = PairedHost::discover_cancellable(&address, Some(cancelled))?;
+    let host = PairedHost::discover_expected_cancellable(
+        &address,
+        Some(host_id),
+        Some(cancelled),
+        WRONG_HOST,
+    )?;
     if host.host_id().parse::<Uuid>().ok() != Some(host_id)
         || host.pinned_host_fingerprint() != fingerprint
     {

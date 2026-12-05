@@ -190,7 +190,7 @@ mod registry {
 
     const MAX_VALUE_BYTES: u32 = 128 * 1024;
     const UNPAIRED: RegistryError =
-        RegistryError::Data("该主机尚未完成设备授权，请确认对方已开启 PiuLink 设备授权后重新连接。");
+        RegistryError::Data("本机尚未完成该主机的设备授权，请先连接并完成设备授权后重试。");
 
     pub(super) fn remembered_paired_host(
         address: &crate::devices::Endpoint,

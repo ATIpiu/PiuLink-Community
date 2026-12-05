@@ -102,7 +102,19 @@ impl PairedHost {
         address: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<Self, String> {
+        Self::discover_expected_cancellable(address, None, cancel, "")
+    }
+
+    pub(crate) fn discover_expected_cancellable(
+        address: &str,
+        expected: Option<uuid::Uuid>,
+        cancel: Option<&AtomicBool>,
+        wrong_host: &str,
+    ) -> Result<Self, String> {
         let (endpoint, peer, status) = discover_endpoint(address, cancel)?;
+        if expected.is_some_and(|id| status.id.parse::<uuid::Uuid>().ok() != Some(id)) {
+            return Err(wrong_host.to_owned());
+        }
         let identity = Identity::read(&status.id)?;
         let config = identity.client_config();
         Ok(Self {

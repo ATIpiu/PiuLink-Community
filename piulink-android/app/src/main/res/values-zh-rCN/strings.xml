@@ -326,6 +326,9 @@
     <string name="shortcut_action_undo">撤销（Ctrl+Z）</string>
     <string name="shortcut_action_escape">Esc</string>
     <string name="shortcut_action_keyboard">屏幕键盘</string>
+    <string name="stream_send_clipboard">发送剪贴板文本</string>
+    <string name="stream_clipboard_empty">剪贴板中没有可发送的文本</string>
+    <string name="stream_clipboard_sent">已将剪贴板文本发送到电脑</string>
     <string name="shortcut_action_voice_input">语音转文字</string>
     <string name="menu_auto_pip">切换应用时用小窗</string>
     <string name="menu_enter_pip">进入小窗</string>

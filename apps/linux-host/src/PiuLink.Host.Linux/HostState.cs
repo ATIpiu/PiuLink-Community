@@ -32,11 +32,13 @@ internal sealed class HostState(string directory, string sunshineDirectory)
         && port is > 0 and <= 65535 ? port : 22;
     private string CustomPortPath => Path.Combine(DirectoryPath, "config", "custom-port");
     private string ActivePortPath => Path.Combine(DirectoryPath, "config", "active-port");
+    private string PublicDirectPath => Path.Combine(DirectoryPath, "config", "public-direct");
     internal int? CustomPort => ReadCustomPort();
     internal int HttpPort => CustomPort ?? DefaultHttpPort;
     internal int AdminPort => HttpPort + 1;
     internal int ActiveHttpPort => ReadPortFile(ActivePortPath) ?? HttpPort;
     internal int ActiveAdminPort => ActiveHttpPort + 1;
+    internal bool AllowPublicDirect => ReadAllowPublicDirect();
     private string PeerPath => Path.Combine(DirectoryPath, "transfer-peers.json");
     private readonly object _peerLock = new();
     internal sealed record Peer(string DeviceId, string Name, string Fingerprint, string[] Addresses, string Token);
@@ -70,6 +72,25 @@ internal sealed class HostState(string directory, string sunshineDirectory)
                 $"Port must be between {MinCustomPort} and {MaxCustomPort} and must not overlap PiuLink service ports ({CompanionPort}/{FileTransferPort}).");
         Directory.CreateDirectory(Path.GetDirectoryName(CustomPortPath)!);
         WritePrivate(CustomPortPath, Encoding.ASCII.GetBytes($"{value.ToString(CultureInfo.InvariantCulture)}\n"));
+    }
+
+    private bool ReadAllowPublicDirect()
+    {
+        try
+        {
+            if (!File.Exists(PublicDirectPath)) return true;
+            var raw = File.ReadAllText(PublicDirectPath).Trim();
+            return !string.Equals(raw, "0", StringComparison.Ordinal) &&
+                   !string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase) &&
+                   !string.Equals(raw, "off", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return true; }
+    }
+
+    internal void SaveAllowPublicDirect(bool enabled)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(PublicDirectPath)!);
+        WritePrivate(PublicDirectPath, Encoding.ASCII.GetBytes(enabled ? "1\n" : "0\n"));
     }
 
     internal X509Certificate2 LoadCertificate() => X509Certificate2.CreateFromPemFile(

@@ -1,7 +1,10 @@
 use std::{
     collections::VecDeque,
     io,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc, Condvar, Mutex,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -16,6 +19,7 @@ pub struct FramePacer<T> {
 struct Shared<T> {
     state: Mutex<Pending<T>>,
     wake: Condvar,
+    fps: AtomicU16,
 }
 
 struct Pending<T> {
@@ -31,16 +35,23 @@ impl<T: Send + 'static> FramePacer<T> {
                 stopped: false,
             }),
             wake: Condvar::new(),
+            fps: AtomicU16::new(fps),
         });
         let inbox = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("PiuLink frame pacing".into())
             .spawn(move || {
-                let mut schedule = Schedule::new(fps);
+                let mut current_fps = fps;
+                let mut schedule = Schedule::new(current_fps);
                 let mut state = inbox.state.lock().unwrap();
                 loop {
                     if state.stopped {
                         break;
+                    }
+                    let target_fps = inbox.fps.load(Ordering::Relaxed);
+                    if target_fps != current_fps {
+                        current_fps = target_fps;
+                        schedule.set_fps(current_fps);
                     }
                     let Some((timestamp, _)) = state.frames.front() else {
                         state = inbox.wake.wait(state).unwrap();
@@ -70,6 +81,11 @@ impl<T: Send + 'static> FramePacer<T> {
             shared,
             worker: Some(worker),
         })
+    }
+
+    pub fn set_fps(&self, fps: u16) {
+        self.shared.fps.store(fps.clamp(15, 240), Ordering::Relaxed);
+        self.shared.wake.notify_one();
     }
 
     pub fn submit(&self, timestamp: Option<i64>, frame: T) {
@@ -106,6 +122,11 @@ impl Schedule {
             reference: None,
             tolerance: Duration::from_secs_f64(2.0 / f64::from(fps.clamp(15, 240))),
         }
+    }
+
+    fn set_fps(&mut self, fps: u16) {
+        self.tolerance = Duration::from_secs_f64(2.0 / f64::from(fps.clamp(15, 240)));
+        self.reference = None;
     }
 
     fn reset(&mut self, timestamp: Option<i64>, now: Instant) {

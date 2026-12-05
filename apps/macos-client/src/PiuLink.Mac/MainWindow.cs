@@ -215,10 +215,10 @@ public sealed partial class MainWindow : Window
         saveSettings = Action("保存到所选电脑", SaveStreamSettings, primary: true);
         refreshDisplays = Action("读取主机屏幕", RefreshDisplays, "host");
         var displays = Card("主机屏幕", Label("连接时使用的屏幕", hostDisplay), displayHint, Flow(refreshDisplays));
+        ToolTip.SetTip(yuv444, "在主机和解码器支持时，保留彩色文字和图形的边缘细节。");
+        ToolTip.SetTip(macClipboard, "仅与支持此功能的主机同步串流期间新复制的文字。");
         if (mac)
         {
-            ToolTip.SetTip(yuv444, "在主机和解码器支持时，保留彩色文字和图形的边缘细节。");
-            ToolTip.SetTip(macClipboard, "仅与支持此功能的主机同步串流期间新复制的文字。");
             SetClientPageHeader(settings, CreateBackToMatteHomeButton(), saveSettings);
             options.Children.Add(CreateMacClientSettings(keyMappingsButton, displays));
             settings.Children.Add(options);
@@ -226,12 +226,15 @@ public sealed partial class MainWindow : Window
         else
         {
             options.Children.Add(Flow(Label("分辨率", resolution), Label("帧率", fps), Label("码率 kbps", bitrate)));
-            options.Children.Add(Flow(Label("窗口模式", displayMode), Label("视频编解码器", codec)));
-            options.Children.Add(Flow(hdr, vsync, framePacing));
+            options.Children.Add(Flow(Label("窗口模式", displayMode), Label("视频编解码器", codec), Label("码率模式", bitrateMode)));
+            options.Children.Add(Flow(hdr, yuv444, vsync, framePacing));
             options.Children.Add(Label("声道", audioMode));
             options.Children.Add(Flow(audioOnHost, muteOnBlur));
-            options.Children.Add(Flow(desktopMouse, multipleGamepads));
+            options.Children.Add(Flow(desktopMouse, multipleGamepads, macClipboard));
             options.Children.Add(Flow(keyMappingsButton));
+            options.Children.Add(sharedRustReceiver);
+            options.Children.Add(new TextBlock { Classes = { "hint" },
+                Text = "已验证的 PiuLink 局域网连接优先使用共享 Rust，支持 H.264 或 HEVC SDR 和立体声。" });
             options.Children.Add(new TextBlock { Text = $"{EngineName}路径", FontWeight = FontWeight.SemiBold });
             options.Children.Add(new TextBlock { Classes = { "hint" },
                 Text = "整合版默认使用随包安装的接收引擎，也可填写其他兼容引擎的绝对路径。" });
@@ -335,7 +338,15 @@ public sealed partial class MainWindow : Window
         var footer = new Border
         {
             Classes = { "status" },
-            Child = new ScrollViewer { MaxHeight = 96, Content = status }
+            Child = new StackPanel
+            {
+                Spacing = 6,
+                Children =
+                {
+                    new ScrollViewer { MaxHeight = 72, Content = status },
+                    CreateCommunityStrip(),
+                },
+            }
         };
         Grid.SetRowSpan(sidebar, 2);
         panel.Children.Add(sidebar);
@@ -1104,7 +1115,8 @@ public sealed partial class MainWindow : Window
     private StreamProfile ReadStreamSettings(HostProfile host)
     {
         var previous = host.StreamSettings ?? StreamProfile.Default;
-        string? rate = OperatingSystem.IsMacOS() ? OptionValue(bitrateMode.SelectedItem) : null;
+        bool desktopParity = OperatingSystem.IsMacOS() || OperatingSystem.IsLinux();
+        string? rate = desktopParity ? OptionValue(bitrateMode.SelectedItem) : null;
         var profile = previous with
         {
             Resolution = (string)resolution.SelectedItem!,
@@ -1116,15 +1128,15 @@ public sealed partial class MainWindow : Window
             VideoCodec = OptionValue(codec.SelectedItem)!,
             AudioConfiguration = OptionValue(audioMode.SelectedItem)!,
             EnableHdr = hdr.IsChecked == true,
-            EnableYuv444 = OperatingSystem.IsMacOS() ? yuv444.IsChecked == true : host.StreamSettings?.EnableYuv444 ?? false,
+            EnableYuv444 = desktopParity ? yuv444.IsChecked == true : host.StreamSettings?.EnableYuv444 ?? false,
             EnableVsync = vsync.IsChecked == true,
             FramePacing = framePacing.IsChecked == true,
             DesktopMouseMode = desktopMouse.IsChecked == true,
             PlayAudioOnHost = audioOnHost.IsChecked == true,
             MuteOnFocusLoss = muteOnBlur.IsChecked == true,
             MultiController = multipleGamepads.IsChecked == true,
-            MacClipboardOptIn = OperatingSystem.IsMacOS() ? macClipboard.IsChecked == true : host.StreamSettings?.MacClipboardOptIn ?? false,
-            MacSharedRustReceiver = OperatingSystem.IsMacOS() ? sharedRustReceiver.IsChecked == true : host.StreamSettings?.MacSharedRustReceiver
+            MacClipboardOptIn = desktopParity ? macClipboard.IsChecked == true : host.StreamSettings?.MacClipboardOptIn ?? false,
+            MacSharedRustReceiver = desktopParity ? sharedRustReceiver.IsChecked == true : host.StreamSettings?.MacSharedRustReceiver
         };
         profile.Validate();
         return profile;

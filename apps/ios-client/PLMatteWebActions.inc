@@ -25,10 +25,13 @@
     };
 }
 
-- (void)plApplyWebPref:(NSString *)key value:(NSString *)value {
-    if (![key isKindOfClass:NSString.class] || ![value isKindOfClass:NSString.class]) return;
+- (void)plApplyWebPref:(NSString *)key value:(id)value {
+    if (![key isKindOfClass:NSString.class]) return;
+    NSString *stringValue = [value isKindOfClass:NSString.class] ? (NSString *)value :
+        ([value isKindOfClass:NSNumber.class] ? [(NSNumber *)value stringValue] : nil);
+    if (!stringValue) return;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    BOOL flag = [value isEqualToString:@"true"];
+    BOOL flag = [value isKindOfClass:NSNumber.class] ? [(NSNumber *)value boolValue] : [stringValue isEqualToString:@"true"];
     NSDictionary *booleans = @{
         @"matte_transparent": PLMatteSolidPreference,
         @"matte_reduced_motion": PLMatteReducedMotionPreference,
@@ -51,18 +54,18 @@
     DataManager *data = [DataManager new];
     TemporarySettings *prefs = [data getSettings];
     if ([key isEqualToString:@"list_resolution"]) {
-        if (![@[@"1280x720", @"1920x1080", @"2560x1440", @"3840x2160"] containsObject:value]) return;
-        NSArray *parts = [value componentsSeparatedByString:@"x"];
+        if (![@[@"1280x720", @"1920x1080", @"2560x1440", @"3840x2160"] containsObject:stringValue]) return;
+        NSArray *parts = [stringValue componentsSeparatedByString:@"x"];
         prefs.width = @([parts[0] integerValue]);
         prefs.height = @([parts[1] integerValue]);
     } else if ([key isEqualToString:@"list_fps"]) {
-        if (![@[@"30", @"60", @"90", @"120"] containsObject:value]) return;
-        prefs.framerate = @(MIN(value.integerValue, UIScreen.mainScreen.maximumFramesPerSecond));
+        if (![@[@"30", @"60", @"90", @"120"] containsObject:stringValue]) return;
+        prefs.framerate = @(MIN(stringValue.integerValue, UIScreen.mainScreen.maximumFramesPerSecond));
     } else if ([key isEqualToString:@"seekbar_bitrate_kbps"]) {
-        prefs.bitrate = @(MAX(2000, MIN(150000, value.integerValue)));
+        prefs.bitrate = @(MAX(2000, MIN(150000, stringValue.integerValue)));
     } else if ([key isEqualToString:@"video_format"]) {
         NSArray *codecs = @[@"auto", @"neverh265", @"forceh265", @"forceav1"];
-        NSUInteger index = [codecs indexOfObject:value];
+        NSUInteger index = [codecs indexOfObject:stringValue];
         if (index == NSNotFound) return;
         prefs.preferredCodec = (int)index;
     } else if ([key isEqualToString:@"checkbox_touchscreen_trackpad"]) prefs.absoluteTouchMode = !flag;

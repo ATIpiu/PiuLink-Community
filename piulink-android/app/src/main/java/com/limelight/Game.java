@@ -1885,6 +1885,34 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         return !streamMenuOpen && streamInputAvailable();
     }
 
+    private void sendClipboardTextToHost() {
+        android.content.ClipboardManager clipboard =
+                (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboard == null || !clipboard.hasPrimaryClip()) {
+            Toast.makeText(this, R.string.stream_clipboard_empty, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        android.content.ClipData clip = clipboard.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) {
+            Toast.makeText(this, R.string.stream_clipboard_empty, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        CharSequence raw = clip.getItemAt(0).coerceToText(this);
+        String text = raw == null ? "" : raw.toString();
+        if (text.isEmpty()) {
+            Toast.makeText(this, R.string.stream_clipboard_empty, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (conn == null || !connected) {
+            return;
+        }
+        final int chunkSize = 256;
+        for (int i = 0; i < text.length(); i += chunkSize) {
+            conn.sendUtf8Text(text.substring(i, Math.min(text.length(), i + chunkSize)));
+        }
+        Toast.makeText(this, R.string.stream_clipboard_sent, Toast.LENGTH_SHORT).show();
+    }
+
     private boolean streamInputAvailable() {
         return conn != null && connected && activityResumed && hasWindowFocus()
                 && !shortcutRailOpen && !leavingStream
@@ -3208,6 +3236,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         addStreamMenuButton(input, R.drawable.ic_stream_keyboard, R.string.shortcut_action_keyboard, view -> {
             setStreamMenuOpen(false, false);
             toggleKeyboard();
+        });
+        addStreamMenuButton(input, R.drawable.ic_stream_keyboard, R.string.stream_send_clipboard, view -> {
+            setStreamMenuOpen(false, false);
+            sendClipboardTextToHost();
         });
         if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
             touchModeMenuButton = addStreamMenuButton(input, R.drawable.ic_settings_touch, R.string.stream_touch_mode,

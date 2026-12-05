@@ -740,6 +740,16 @@ fn clear_host_passwords(s: &mut MatteUiState) {
     }
 }
 
+fn effective_host_action_password(s: &MatteUiState) -> Zeroizing<String> {
+    if !s.host_action_pwd_input.is_empty() {
+        Zeroizing::new(s.host_action_pwd_input.clone())
+    } else if let Some(ref cur) = s.local_host.current_password {
+        cur.clone()
+    } else {
+        Zeroizing::new(String::new())
+    }
+}
+
 fn announce(mut state: Signal<MatteUiState>, msg: impl Into<String>) {
     let msg = msg.into();
     let serial = {
@@ -1697,49 +1707,10 @@ fn App() -> Element {
                             }
                         }
                         div {
-                            class: "p-window-controls",
+                            class: "p-topbar-right",
                             onmousedown: move |e| e.stop_propagation(),
-                            onclick: move |e| e.stop_propagation(),
                             ondoubleclick: move |e| e.stop_propagation(),
-                            button {
-                                r#type: "button",
-                                class: "p-icon-button",
-                                "aria-label": "最小化",
-                                onclick: move |_| {
-                                    window().set_minimized(true);
-                                },
-                                Icon { kind: IconKind::Minus, size: 16 }
-                            }
-                            button {
-                                r#type: "button",
-                                class: "p-icon-button",
-                                "aria-label": "最大化或还原",
-                                onclick: move |_| {
-                                    let win = window();
-                                    win.set_maximized(!win.is_maximized());
-                                },
-                                Icon { kind: IconKind::Square, size: 14 }
-                            }
-                            button {
-                                r#type: "button",
-                                class: "p-icon-button",
-                                "aria-label": "关闭",
-                                onclick: move |_| {
-                                    state.write().cancel_active_work();
-                                    if let Ok(mut guard) = state.read().receiver.lock() {
-                                        *guard = None;
-                                    }
-                                    window().close();
-                                },
-                                Icon { kind: IconKind::X, size: 16 }
-                            }
-                        }
-                    }
-
-                    main { id: "p-home",
-                        header { class: "p-homebar",
-                            span { class: "p-home-label", "设备" }
-                            div {
+                            div { class: "p-topbar-actions has-window-controls",
                                 button {
                                     r#type: "button",
                                     class: "p-btn p-ghost",
@@ -1750,7 +1721,7 @@ fn App() -> Element {
                                         st.menu_open = false;
                                         st.modal = ModalKind::NewConnection;
                                     },
-                                    Icon { kind: IconKind::Plus, size: 16 }
+                                    Icon { kind: IconKind::Plus, size: 15 }
                                     span { "新连接" }
                                 }
                                 div { class: "p-settings-split",
@@ -1813,7 +1784,46 @@ fn App() -> Element {
                                     }
                                 }
                             }
+                            div {
+                                class: "p-window-controls",
+                                onclick: move |e| e.stop_propagation(),
+                                button {
+                                    r#type: "button",
+                                    class: "p-icon-button",
+                                    "aria-label": "最小化",
+                                    onclick: move |_| {
+                                        window().set_minimized(true);
+                                    },
+                                    Icon { kind: IconKind::Minus, size: 16 }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "p-icon-button",
+                                    "aria-label": "最大化或还原",
+                                    onclick: move |_| {
+                                        let win = window();
+                                        win.set_maximized(!win.is_maximized());
+                                    },
+                                    Icon { kind: IconKind::Square, size: 14 }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "p-icon-button",
+                                    "aria-label": "关闭",
+                                    onclick: move |_| {
+                                        state.write().cancel_active_work();
+                                        if let Ok(mut guard) = state.read().receiver.lock() {
+                                            *guard = None;
+                                        }
+                                        window().close();
+                                    },
+                                    Icon { kind: IconKind::X, size: 16 }
+                                }
+                            }
                         }
+                    }
+
+                    main { id: "p-home",
                         HomeContent { state }
                         HomeFooterBar { state }
                     }
@@ -1876,6 +1886,12 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
 
     let progress_pct = active.as_ref().map(|_| (progress * 100.0).round() as i32).unwrap_or(0);
     let progress_style = format!("transform: scaleX({progress});");
+    let total_devices = usize::from(active.is_some()) + others.len();
+    let shell_class = if total_devices <= 3 {
+        "p-home-shell is-few-devices"
+    } else {
+        "p-home-shell is-many-devices"
+    };
     let others_grid_class = if others.len() > 6 {
         "p-device-grid is-compact"
     } else {
@@ -1884,7 +1900,8 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
 
     rsx! {
         div { id: "p-home-content",
-            div { class: "p-home-shell",
+            div { class: "{shell_class}",
+                h2 { class: "p-home-label", "设备" }
                 div { class: "p-home-top",
                     if let Some(d) = active {
                         {
@@ -2063,11 +2080,15 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
     let host = s.local_host.clone();
     let busy = s.local_host_busy;
     let err = s.local_host_error.clone();
+    let copied = s.invite_copied;
     drop(s);
 
     let exe_toggle = exe_path.clone();
+    let exe_rotate = exe_path.clone();
     let exe_approve = exe_path;
     let invite_on = host.enabled || host.link.is_some();
+    let link_text = host.link.as_ref().map(|l| (**l).clone());
+    let inline_qr_svg = link_text.as_deref().and_then(|l| qr_svg_markup_sized(l, 128));
     let header_sub = if !host.installed {
         "未检测到本机被控组件。"
     } else if host.link.is_some() {
@@ -2144,9 +2165,6 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                             let mut st = state.write();
                                             st.local_host_busy = true;
                                             st.invite_copied = false;
-                                            if turn_on {
-                                                st.modal = ModalKind::HostInviteQr;
-                                            }
                                         }
                                         let exe = exe_t.clone();
                                         let tx = state.read().tx.clone();
@@ -2166,6 +2184,54 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                     }
                 }
                 if invite_on {
+                    div { class: "p-invite-inline",
+                        if let Some(svg) = inline_qr_svg.as_ref() {
+                            div { class: "p-qr-inline-frame", dangerous_inner_html: "{svg}" }
+                        } else {
+                            div { class: "p-qr-inline-wait",
+                                Icon { kind: IconKind::LoaderCircle, size: 22, class: "p-spinner" }
+                                span { "正在生成二维码…" }
+                            }
+                        }
+                        if let Some(link) = link_text.clone() {
+                            div { class: "p-invite-inline-actions",
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-primary p-compact-pill",
+                                    onclick: move |_| {
+                                        if copy_text(&link) {
+                                            state.write().invite_copied = true;
+                                            announce(state, "已复制本机邀请链接");
+                                        }
+                                    },
+                                    Icon { kind: if copied { IconKind::CircleCheck } else { IconKind::Copy }, size: 14 }
+                                    span { if copied { "已复制" } else { "复制邀请链接" } }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "p-icon-button",
+                                    title: "刷新二维码",
+                                    "aria-label": "刷新二维码",
+                                    disabled: busy || !host.ready,
+                                    onclick: move |_| {
+                                        state.write().local_host_busy = true;
+                                        state.write().invite_copied = false;
+                                        let exe = exe_rotate.clone();
+                                        let tx = state.read().tx.clone();
+                                        std::thread::spawn(move || {
+                                            let stop = AtomicBool::new(false);
+                                            let result = settings::rotate_local_invite(&exe, &stop);
+                                            let _ = tx.send(UiEvent::LocalInviteUpdated {
+                                                result,
+                                                notice: "已更换全新二维码与邀请链接",
+                                            });
+                                        });
+                                    },
+                                    Icon { kind: IconKind::RefreshCw, size: 14 }
+                                }
+                            }
+                        }
+                    }
                     div { class: "p-invite-view-wrap",
                         button {
                             r#type: "button",
@@ -2210,9 +2276,26 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
 
 #[component]
 fn HomeFooterBar(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let status_text = if s.connecting && !s.connection_text.is_empty() {
+        s.connection_text.clone()
+    } else if !s.error.is_empty() {
+        format!("连接异常：{}", s.error)
+    } else if s.local_host.ready {
+        format!(
+            "客户端与被控端已就绪 · 默认端口 {}",
+            crate::devices::DEFAULT_PORT
+        )
+    } else {
+        format!(
+            "客户端与被控端一体化工作台 · 默认端口 {}",
+            crate::devices::DEFAULT_PORT
+        )
+    };
+    drop(s);
     rsx! {
         footer { class: "p-footer-bar",
-            span { class: "p-note", style: "margin-top: 0;", "客户端与被控端一体化工作台 · 默认端口 {crate::devices::DEFAULT_PORT}" }
+            span { class: "p-note", style: "margin-top: 0;", "{status_text}" }
             div { class: "p-community-strip",
                 button {
                     r#type: "button",
@@ -3061,10 +3144,18 @@ fn render_discovered_modal(mut state: Signal<MatteUiState>) -> Element {
 
 fn render_history_routes_modal(
     mut state: Signal<MatteUiState>,
-    _profile_filter: Option<Uuid>,
+    profile_filter: Option<Uuid>,
     retry_reason: Option<String>,
 ) -> Element {
     let entries = state.read().history_entries.clone();
+    let can_clear_auth = profile_filter.is_some()
+        && retry_reason.as_deref().is_some_and(|reason| {
+            reason.contains("另一台电脑")
+                || reason.contains("设备授权")
+                || reason.contains("配对证书")
+                || reason.contains("主机身份")
+                || reason.contains("原配对")
+        });
     rsx! {
         div { class: "p-modal-body",
             if let Some(reason) = retry_reason {
@@ -3121,6 +3212,30 @@ fn render_history_routes_modal(
             }
         }
         div { class: "p-modal-foot",
+            if let (true, Some(pid)) = (can_clear_auth, profile_filter) {
+                button {
+                    r#type: "button",
+                    class: "p-btn p-primary",
+                    onclick: move |_| {
+                        let cancel = AtomicBool::new(false);
+                        match routes::clear_host_authorization(pid, &cancel) {
+                            Ok(()) => {
+                                {
+                                    let mut st = state.write();
+                                    clear_host_passwords(&mut st);
+                                    st.modal = ModalKind::None;
+                                    st.selected_id = pid.to_string();
+                                }
+                                start_stream(state, pid.to_string(), "Desktop".to_string(), None, None);
+                            }
+                            Err(err) => {
+                                state.write().error = err;
+                            }
+                        }
+                    },
+                    "清除旧授权并重连"
+                }
+            }
             button {
                 r#type: "button",
                 class: "p-btn p-ghost",
@@ -4654,9 +4769,33 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 }
                             }
                         }
+                        label { class: "p-setting-row",
+                            span { "高动态范围画面（HDR）" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.enable_hdr,
+                                onchange: move |e| {
+                                    state.write().draft_settings.enable_hdr = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "4:4:4 色度采样" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.enable_yuv444,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.enable_yuv444 = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
                     }
                     section { class: "p-modal-group",
-                        div { class: "p-modal-group-title", "窗口与交互" }
+                        div { class: "p-modal-group-title", "音频与输入" }
                         label { class: "p-setting-row",
                             span { "窗口模式" }
                             select {
@@ -4672,6 +4811,68 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                         label { class: "p-setting-row",
+                            span { "声道" }
+                            select {
+                                class: "p-field",
+                                value: "{stgs.audio_configuration}",
+                                onchange: move |e| {
+                                    state.write().draft_settings.audio_configuration = e.value();
+                                    persist_draft_settings(state);
+                                },
+                                option { value: "stereo", selected: stgs.audio_configuration == "stereo", "立体声" }
+                                option { value: "5.1-surround", selected: stgs.audio_configuration == "5.1-surround", "5.1 环绕声" }
+                                option { value: "7.1-surround", selected: stgs.audio_configuration == "7.1-surround", "7.1 环绕声" }
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "垂直同步 (VSync)" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.enable_vsync,
+                                onchange: move |e| {
+                                    state.write().draft_settings.enable_vsync = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "减少画面抖动" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.frame_pacing,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.frame_pacing = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "两端同时播放声音" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.play_audio_on_host,
+                                onchange: move |e| {
+                                    state.write().draft_settings.play_audio_on_host = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "切到其他窗口时静音" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.mute_on_focus_loss,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.mute_on_focus_loss = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
                             span { "桌面绝对鼠标" }
                             input {
                                 class: "p-switch",
@@ -4684,13 +4885,25 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                         label { class: "p-setting-row",
-                            span { "启用 HDR" }
+                            span { "允许多个手柄" }
                             input {
                                 class: "p-switch",
                                 r#type: "checkbox",
-                                checked: stgs.enable_hdr,
+                                checked: stgs.extras.multi_controller,
                                 onchange: move |e| {
-                                    state.write().draft_settings.enable_hdr = e.checked();
+                                    state.write().draft_settings.extras.multi_controller = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "显示虚拟手柄" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.show_virtual_gamepad,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.show_virtual_gamepad = e.checked();
                                     persist_draft_settings(state);
                                 },
                             }
@@ -4715,18 +4928,6 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 checked: stgs.extras.show_performance_overlay,
                                 onchange: move |e| {
                                     state.write().draft_settings.extras.show_performance_overlay = e.checked();
-                                    persist_draft_settings(state);
-                                },
-                            }
-                        }
-                        label { class: "p-setting-row",
-                            span { "垂直同步 (VSync)" }
-                            input {
-                                class: "p-switch",
-                                r#type: "checkbox",
-                                checked: stgs.enable_vsync,
-                                onchange: move |e| {
-                                    state.write().draft_settings.enable_vsync = e.checked();
                                     persist_draft_settings(state);
                                 },
                             }
@@ -5265,7 +5466,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
             }
         }
 
-        if host.has_password {
+        if host.has_password && host.current_password.is_none() {
             div { class: "p-modal-group", style: "padding-top: 10px; padding-bottom: 10px;",
                 label { class: "p-form-field", style: "margin-top: 0;",
                     "连接密码确认（修改设备信任、公网直连、端口或系统服务前填写，与连接密码相同）"
@@ -5426,7 +5627,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                                 class: if trusted { "p-btn p-secondary" } else { "p-btn p-ghost" },
                                                 disabled: loading,
                                                 onclick: move |_| {
-                                                    let pwd = Zeroizing::new(state.read().host_action_pwd_input.clone());
+                                                    let pwd = effective_host_action_password(&state.read());
                                                     if has_pwd && pwd.is_empty() {
                                                         state.write().auth_devices_error = "请先在上方输入本机连接密码。".to_string();
                                                         return;
@@ -5451,7 +5652,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                                 class: "p-btn p-danger",
                                                 disabled: loading,
                                                 onclick: move |_| {
-                                                    let pwd = Zeroizing::new(state.read().host_action_pwd_input.clone());
+                                                    let pwd = effective_host_action_password(&state.read());
                                                     if has_pwd && pwd.is_empty() {
                                                         state.write().auth_devices_error = "请先在上方输入本机连接密码。".to_string();
                                                         return;
@@ -5651,7 +5852,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                         checked: host.public_enabled,
                                         onchange: move |e| {
                                             let desired = e.checked();
-                                            let pwd = Zeroizing::new(state.read().host_action_pwd_input.clone());
+                                            let pwd = effective_host_action_password(&state.read());
                                             if host.has_password && pwd.is_empty() {
                                                 let mut st = state.write();
                                                 st.host_port_error = "请先在上方输入本机连接密码。".to_string();
@@ -5700,7 +5901,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                         onchange: move |e| {
                                             let on = e.checked();
                                             if !on {
-                                                let pwd = Zeroizing::new(state.read().host_action_pwd_input.clone());
+                                                let pwd = effective_host_action_password(&state.read());
                                                 if host.has_password && pwd.is_empty() {
                                                     let mut st = state.write();
                                                     st.host_port_error = "恢复默认端口需在上方输入本机连接密码。".to_string();
@@ -5764,7 +5965,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                         let st = state.read();
                                         (
                                             st.host_port_input.trim().to_string(),
-                                            Zeroizing::new(st.host_action_pwd_input.clone()),
+                                            effective_host_action_password(&st),
                                         )
                                     };
                                     let Ok(port) = raw.parse::<u16>() else {
@@ -5941,7 +6142,7 @@ fn spawn_host_action(
         (
             s.exe_path.clone(),
             s.tx.clone(),
-            Zeroizing::new(s.host_action_pwd_input.clone()),
+            effective_host_action_password(&s),
             s.local_host.has_password,
         )
     };

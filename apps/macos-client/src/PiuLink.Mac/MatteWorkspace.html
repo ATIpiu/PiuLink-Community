@@ -45,7 +45,7 @@
 </div>
 <section id="p-window" class="p-windows" aria-label="PiuLink">
 <header id="p-titlebar"></header>
-<main id="p-home"><header class="p-homebar"></header><div id="p-home-content"></div><footer id="p-footer" class="p-footer-bar"></footer></main>
+<main id="p-home"><div id="p-home-content"></div><footer id="p-footer" class="p-footer-bar"></footer></main>
 <div id="p-overlay" hidden><section id="p-modal" role="dialog" aria-modal="true"><div id="p-modal-content"></div></section></div>
 <div id="p-context" hidden role="menu"></div>
 <div id="p-toast" role="status" aria-live="polite" hidden></div>
@@ -156,10 +156,25 @@ function hostHomeCard() {
       withAction('host-approval-ignore', '忽略', null, 'p-btn p-ghost p-compact-pill', disabled(state.busy)) +
       '</div></div>'
     : '';
-  const footerRows = (running && (inviteActive || inviteLink)
-      ? '<button type="button" class="p-host-row-btn" data-action="host-invite-view">' + glyph('QrCode', 16) + '<span>查看邀请（二维码与链接）</span>' + glyph('ChevronRight', 15) + '</button>'
-      : '') +
-    '<button type="button" class="p-host-row-btn" id="p-host-settings-btn" data-action="host-settings">' + glyph('Shield', 16) +
+  const qrSize = Number(hs.inviteQrSize || 0);
+  const qrPath = typeof hs.inviteQrPath === 'string' && /^[MmHhVvZz0-9.,\s-]+$/.test(hs.inviteQrPath) ? hs.inviteQrPath : '';
+  const inlineInviteHtml = (running && (inviteActive || inviteLink))
+    ? '<div class="p-invite-inline">' +
+        ((inviteLink && qrSize > 0 && qrPath)
+          ? '<div class="p-qr-inline-frame"><svg width="128" height="128" viewBox="0 0 ' + qrSize + ' ' + qrSize + '" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path fill="#24343a" d="' + qrPath + '"/></svg></div>'
+          : '<div class="p-qr-inline-wait">' + glyph('LoaderCircle', 22, 'p-spinner') + '<span>正在生成二维码…</span></div>') +
+        (inviteLink
+          ? '<div class="p-invite-inline-actions">' +
+            withAction('host-invite-copy', '复制邀请链接', 'Copy', 'p-btn p-primary p-compact-pill', disabled(inviteBusy)) +
+            withAction('host-invite-rotate', '', 'RotateCw', 'p-icon-button', 'title="刷新二维码" aria-label="刷新二维码" ' + disabled(inviteBusy)) +
+            '</div>'
+          : '') +
+      '</div>' +
+      '<div class="p-invite-view-wrap">' +
+        withAction('host-invite-view', '查看邀请', 'QrCode', 'p-invite-view-pill') +
+      '</div>'
+    : '';
+  const footerRows = '<button type="button" class="p-host-row-btn" id="p-host-settings-btn" data-action="host-settings">' + glyph('Shield', 16) +
     '<span style="display:flex;flex-direction:column;align-items:flex-start;line-height:1.25"><span>连接设置</span><small style="font-size:11px;color:var(--subtle)">安全密码、授权设备、网络与端口</small></span>' +
     glyph('ChevronRight', 15) + '</button>';
 
@@ -170,7 +185,7 @@ function hostHomeCard() {
     '</div>' +
     serviceSwitchHtml +
     '<small class="p-host-sub" style="display:block;margin-top:4px">' + esc(subText) + '</small>' +
-    hostErrHtml + switchRowHtml + activeSessionHtml + approvalHtml + '</div>' +
+    hostErrHtml + switchRowHtml + inlineInviteHtml + activeSessionHtml + approvalHtml + '</div>' +
     '<div class="p-host-footer-rows">' + footerRows + '</div></aside>';
 }
 function hostInviteModal() {
@@ -243,7 +258,9 @@ function home() {
         '</div></section>';
     }
   }
-  return '<div class="p-home-shell"><div class="p-home-top">'+left+hostHomeCard()+'</div>'+othersSection+'</div>';
+  const totalDevices = (state.devices || []).length;
+  const shellClass = totalDevices <= 3 ? 'p-home-shell is-few-devices' : 'p-home-shell is-many-devices';
+  return '<div class="' + shellClass + '"><h2 class="p-home-label">设备</h2><div class="p-home-top">'+left+hostHomeCard()+'</div>'+othersSection+'</div>';
 }
 function inputNew() {
   const isInvite = newMode === 'invite';
@@ -332,7 +349,9 @@ function renderHostSettingsBody() {
       group('虚拟屏幕与会话控制',
         '<div class="p-inline-actions" style="flex-wrap:wrap;margin-top:0">' +
         '<button type="button" class="p-btn p-secondary" data-action="host-settings-cmd" data-cmd="create-vdd">创建虚拟屏幕</button>' +
-        '<button type="button" class="p-btn p-secondary" data-action="host-settings-cmd" data-cmd="remove-vdd">移除虚拟屏幕</button>' +
+        (hs.virtualDisplays || []).map(v =>
+          '<button type="button" class="p-btn p-secondary" data-action="host-settings-cmd" data-cmd="remove-vdd" data-val="' + esc(v.id) + '">移除虚拟屏幕 #' + esc(v.id) + ' (' + esc(v.width) + '×' + esc(v.height) + ')</button>'
+        ).join('') +
         (streamCount > 0 ? '<button type="button" class="p-btn p-danger" data-action="host-settings-cmd" data-cmd="disconnect-stream">断开当前串流</button>' : '') +
         '</div>') +
       group('远端麦克风',
@@ -370,8 +389,11 @@ function renderHostSettingsBody() {
         '</div>');
   } else {
     tabBody = group('统一连接密码',
-      '<p class="p-note" style="margin-top:0">' + (hs.hasPassword ? '已配置统一连接密码。输入新密码（8–128 位）可直接更新。' : '尚未设置连接密码。P2P 邀请和受控端设备授权需要 8–128 位连接密码。') +
-      (hostPwdRevealed && hs.currentPassword ? '<br>当前密码：<strong>' + esc(hs.currentPassword) + '</strong>' : '') + '</p>' +
+      '<p class="p-note" style="margin-top:0">' + (hs.hasPassword ? '已配置统一连接密码。输入新密码（8–128 位）可直接更新。' : '尚未设置连接密码。P2P 邀请和受控端设备授权需要 8–128 位连接密码。') + '</p>' +
+      (hostPwdRevealed && hs.currentPassword
+        ? '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 8px"><span class="p-note" style="margin:0">当前密码：<strong>' + esc(hs.currentPassword) + '</strong></span>' +
+          withAction('host-copy-pwd', '复制密码', 'Copy', 'p-btn p-secondary p-compact-pill') + '</div>'
+        : '') +
       '<div class="p-engine-row">' +
       '<input class="p-field" id="p-host-pwd-input" type="' + (hostPwdRevealed ? 'text' : 'password') + '" placeholder="输入 8–128 位连接密码" value="' + esc(hostPwdDraft) + '" maxlength="128" autocomplete="off">' +
       '<button type="button" class="p-btn p-ghost" data-action="host-toggle-pwd">' + (hostPwdRevealed ? '隐藏' : '显示') + '</button>' +
@@ -383,8 +405,8 @@ function renderHostSettingsBody() {
               '<small>' + (d.kind === 'trusted' ? '已记住信任' : d.enabled ? '已配对 · 允许连接' : '已配对 · 已禁用') +
               (d.fingerprint ? ' · ' + esc(d.fingerprint.slice(0, 12)) : '') + '</small></span>' +
               '<div class="p-inline-actions">' +
-              (d.kind === 'paired' ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-device-cmd" data-cmd="toggle-device" data-val="' + esc(d.key) + '">' + (d.enabled ? '禁用' : '启用') + '</button>' : '') +
-              '<button type="button" class="p-btn p-danger p-compact-pill" data-action="host-device-cmd" data-cmd="remove-device" data-val="' + esc(d.key) + '">移除</button>' +
+              (d.kind === 'paired' ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-device-cmd" data-cmd="toggle-device" data-val="' + esc(d.pairedId || d.key) + '" data-flag="' + (d.enabled ? '0' : '1') + '">' + (d.enabled ? '禁用' : '启用') + '</button>' : '') +
+              '<button type="button" class="p-btn p-danger p-compact-pill" data-action="host-device-cmd" data-cmd="remove-device" data-val="' + esc(d.kind === 'paired' ? (d.pairedId || d.key) : (d.fingerprint || d.key)) + '">移除</button>' +
               '</div></div>').join('')
           : '<p class="p-note" style="margin-top:0">暂无已授权或已配对设备。</p>');
   }
@@ -728,17 +750,25 @@ window.PiuLinkRender = next => {
   const demo = $('#piulink-demo');
   demo.dataset.piuTheme = state.theme || 'light';
   demo.className=(state.transparent===false?'p-solid ':'')+(state.reducedMotion?'p-reduced-motion':'');
-  paint('#p-titlebar','<div class="p-brand"><span>PiuLink</span></div>');
-  paint('.p-homebar','<span class="p-home-label">设备</span><div>'+
-    withAction('new','新连接','Plus','p-btn p-ghost','data-act="new" '+disabled(state.busy))+
-    '<div class="p-settings-split">'+
-      withAction('settings','','Settings2','p-icon-button p-settings-trigger','data-act="settings" aria-label="设置"')+
-      '<div class="p-settings-popover" role="menu" aria-label="设置分类">'+
-        '<button type="button" class="p-settings-pop-item" data-action="settings" role="menuitem">'+glyph('Settings2',16)+'<span><strong>客户端设置</strong><small>画面、高级连接端口与外观</small></span></button>'+
-        '<button type="button" class="p-settings-pop-item" data-action="host-settings" role="menuitem">'+glyph('Shield',16)+'<span><strong>被控端设置</strong><small>连接密码、公网直连与授权设备</small></span></button>'+
-      '</div></div></div>');
+  paint('#p-titlebar',
+    '<div class="p-brand-wrap"><button type="button" class="p-brand-btn" data-action="about" aria-label="关于 PiuLink · 开源与交流">' +
+      '<span class="p-brand-icon">' + mark(17) + '</span><span>PiuLink</span><span class="p-brand-tag">开源 · 关于</span>' +
+    '</button></div>' +
+    '<div class="p-topbar-right"><div class="p-topbar-actions">' +
+      withAction('new','新连接','Plus','p-btn p-ghost','data-act="new" '+disabled(state.busy)) +
+      '<div class="p-settings-split">' +
+        '<button type="button" class="p-settings-trigger" data-action="settings" data-act="settings" aria-label="设置">' +
+          glyph('Settings2',15) + '<span>设置</span>' + glyph('ChevronDown',13) +
+        '</button>' +
+        '<div class="p-settings-popover" role="menu" aria-label="设置分类">' +
+          '<button type="button" class="p-settings-pop-item" data-action="settings" role="menuitem">' + glyph('Monitor',16) + '<span><strong>客户端设置</strong><small>画面、高级连接端口与外观</small></span></button>' +
+          '<button type="button" class="p-settings-pop-item" data-action="host-settings" role="menuitem">' + glyph('Shield',16) + '<span><strong>被控端设置</strong><small>连接密码、公网直连与授权设备</small></span></button>' +
+        '</div>' +
+      '</div>' +
+    '</div></div>');
   paint('#p-home-content',home());
-  paint('#p-footer', '<span class="p-note" style="margin-top:0">客户端与被控端一体化工作台 · 默认端口 ' + esc(state.defaultPort || 48989) + '</span>' +
+  const footerStatus = state.status || ('客户端与被控端一体化工作台 · 默认端口 ' + (state.defaultPort || 48989));
+  paint('#p-footer', '<span class="p-note" style="margin-top:0">' + esc(footerStatus) + '</span>' +
     '<div class="p-community-strip">' +
       withAction('link', 'GitHub 开源', 'Github', 'p-community-pill', 'data-index="0"') +
       withAction('link', 'BUG 反馈群', 'MessageCircle', 'p-community-pill', 'data-index="1"') +
@@ -782,7 +812,7 @@ document.addEventListener('click', event => {
   if(action==='host-toggle-pwd') { hostPwdRevealed=!hostPwdRevealed; modal(); return; }
   if(action==='host-save-pwd') { msg('host-settings-action',{cmd:'set-password',value:hostPwdDraft}); return; }
   if(action==='host-save-port') { msg('host-settings-action',{cmd:'save-host-port',value:hostPortDraft,flag:hostPortCustom}); return; }
-  if(action==='host-settings-cmd' || action==='host-device-cmd') { msg('host-settings-action',{cmd:button.dataset.cmd,value:button.dataset.val}); return; }
+  if(action==='host-settings-cmd' || action==='host-device-cmd') { msg('host-settings-action',{cmd:button.dataset.cmd,value:button.dataset.val,...(button.dataset.flag!=null?{flag:button.dataset.flag==='1'}:{})}); return; }
   if(action==='new-mode') { newMode=button.dataset.tab==='manual'?'manual':'invite';modal();return; }
   if(action==='set-theme') { msg('appearance',{key:'theme',value:button.dataset.tab||'light'});return; }
   if(action==='set-language') { msg('appearance',{key:'language',value:button.dataset.lang||'system'});return; }

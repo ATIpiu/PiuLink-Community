@@ -249,13 +249,43 @@ html, body, #main {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   flex: none;
-  height: 48px;
-  padding-left: clamp(16px, 2.4vw, 24px);
+  height: 50px;
+  padding-left: clamp(24px, 2.5vw, 32px);
   background: linear-gradient(90deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.03));
   border-bottom: 1px solid var(--line);
   cursor: default;
 }
+.p-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 100%;
+  flex: none;
+}
+.p-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: clamp(24px, 2.5vw, 32px);
+}
+.p-topbar-actions.has-window-controls {
+  padding-right: 4px;
+}
+#piulink-demo .p-topbar-actions [data-act="new"],
+#piulink-demo .p-homebar [data-act="new"] {
+  min-height: 32px;
+  padding: 5px 13px;
+  border-radius: 999px;
+  background: var(--piu-glass);
+  border: 1px solid var(--piu-glass-edge);
+  box-shadow: var(--piu-shadow-soft);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+#piulink-demo .p-topbar-actions [data-act="new"]:hover,
+#piulink-demo .p-homebar [data-act="new"]:hover { background: var(--piu-glass-hover); }
 .p-brand-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .p-brand { display: flex; align-items: center; gap: 9px; font-weight: 600; }
 #piulink-demo .p-brand-btn {
@@ -301,7 +331,7 @@ html, body, #main {
   flex-direction: column;
   flex: 1;
   min-height: 0;
-  padding: clamp(14px, 2.2vh, 24px) clamp(18px, 4vw, 48px) 0;
+  padding: clamp(10px, 1.8vh, 20px) clamp(24px, 4vw, 48px) 0;
   transition: filter .22s ease, opacity .22s ease, transform .24s cubic-bezier(.22, 1, .36, 1);
 }
 #piulink-demo:not(.p-solid) #p-window.is-modal-open #p-home {
@@ -322,7 +352,7 @@ html, body, #main {
   gap: 12px;
   flex: none;
   width: 100%;
-  max-width: min(1160px, 100%);
+  max-width: min(1280px, 100%);
   margin-inline: auto;
 }
 .p-home-label {
@@ -351,10 +381,10 @@ html, body, #main {
 .p-settings-split { position: relative; display: inline-flex; align-items: center; padding-bottom: 6px; margin-bottom: -6px; }
 #piulink-demo .p-settings-trigger {
   display: inline-flex; align-items: center; gap: 6px;
-  min-height: 36px; padding: 6px 12px; border-radius: 999px;
+  min-height: 32px; padding: 5px 11px; border-radius: 999px;
   background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge);
   box-shadow: var(--piu-shadow-soft);
-  font-size: 13px; font-weight: 500;
+  font-size: 12.5px; font-weight: 500;
 }
 #piulink-demo .p-settings-trigger:hover { background: var(--piu-glass-hover); }
 .p-settings-popover {
@@ -386,21 +416,69 @@ html, body, #main {
 /* Responsive Fluid Home Grid */
 .p-home-shell {
   width: 100%;
-  max-width: min(1160px, 100%);
-  margin: clamp(12px, 2vh, 22px) auto auto;
+  max-width: min(1280px, 100%);
+  margin: clamp(8px, 1.5vh, 18px) auto 0;
   display: flex;
   flex-direction: column;
-  gap: clamp(18px, 2.4vh, 26px);
+  gap: clamp(14px, 2vh, 22px);
+}
+.p-home-shell.is-few-devices {
+  margin: auto;
+  padding-bottom: clamp(18px, 4.5vh, 46px);
 }
 .p-home-top {
   display: grid;
-  grid-template-columns: minmax(0, 1.62fr) minmax(260px, 1fr);
+  grid-template-columns: minmax(0, 1.62fr) minmax(280px, 1fr);
   gap: clamp(16px, 2.2vw, 26px);
   align-items: stretch;
 }
+.p-home-shell.is-few-devices .p-home-top > .p-hero-card,
+.p-home-shell.is-few-devices .p-home-top > .p-empty,
+.p-home-shell.is-few-devices .p-home-top > .p-host-home-card {
+  min-height: clamp(320px, 38vh, 344px);
+}
+.p-home-shell.is-few-devices .p-hero {
+  min-height: 236px;
+}
+.p-home-shell.is-few-devices .p-device-art,
+.p-home-shell.is-few-devices .p-display-object {
+  width: clamp(168px, 18vw, 224px);
+  height: clamp(128px, 13.6vw, 170px);
+}
 .p-home-top > .p-empty { min-height: 236px; padding: clamp(20px, 2.4vw, 28px); gap: 12px; }
-@media (max-width: 780px) {
+@media (max-width: 900px) {
   .p-home-top { grid-template-columns: 1fr; }
+  .p-home-shell.is-few-devices {
+    margin: 8px auto 0;
+    padding-bottom: 0;
+  }
+  .p-home-shell.is-few-devices .p-home-top > .p-hero-card,
+  .p-home-shell.is-few-devices .p-home-top > .p-empty,
+  .p-home-shell.is-few-devices .p-home-top > .p-host-home-card {
+    min-height: 0;
+  }
+  .p-home-shell.is-few-devices .p-hero { min-height: 170px; }
+  .p-home-shell.is-few-devices .p-device-art,
+  .p-home-shell.is-few-devices .p-display-object {
+    width: clamp(132px, 16vw, 184px);
+    height: clamp(100px, 12vw, 140px);
+  }
+}
+@media (max-height: 679px) {
+  #p-home { padding-top: 8px; }
+  .p-home-shell { gap: 12px; }
+  .p-home-shell.is-few-devices {
+    margin: 4px auto 0;
+    padding-bottom: 0;
+  }
+  .p-home-shell.is-few-devices .p-home-top > .p-hero-card,
+  .p-home-shell.is-few-devices .p-home-top > .p-empty,
+  .p-home-shell.is-few-devices .p-home-top > .p-host-home-card {
+    min-height: 0;
+  }
+  .p-hero-card, .p-host-home-card { padding: 16px 20px; }
+  .p-home-shell.is-few-devices .p-hero, .p-hero { min-height: 150px; }
+  .p-footer-bar { padding: 8px 0 10px; }
 }
 #p-home-content {
   flex: 1;
@@ -510,10 +588,55 @@ html, body, #main {
   padding: 10px 0 12px;
 }
 .p-host-toggle-row strong { font-size: 14px; font-weight: 600; color: var(--ink); }
-.p-invite-view-wrap {
+.p-invite-inline {
   display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0 12px;
+}
+.p-qr-inline-frame {
+  width: 140px;
+  height: 140px;
+  padding: 6px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  background: #ffffff;
+  border: 1px solid rgba(40, 83, 92, 0.14);
+  box-shadow: 0 6px 16px rgba(24, 46, 56, 0.08);
+}
+.p-qr-inline-wait {
+  width: 140px;
+  height: 140px;
+  padding: 12px;
+  border-radius: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 11.5px;
+  background: var(--piu-input-bg);
+  border: 1px dashed var(--line);
+}
+.p-invite-inline-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+}
+.p-invite-view-wrap {
+  display: none;
   justify-content: center;
   padding: 2px 0 14px;
+}
+@media (max-width: 900px), (max-height: 659px) {
+  .p-invite-inline { display: none; }
+  .p-invite-view-wrap { display: flex; }
 }
 #piulink-demo .p-invite-view-pill {
   min-height: 36px;
@@ -780,7 +903,7 @@ html, body, #main {
   flex-wrap: wrap;
   gap: 10px 16px;
   width: 100%;
-  max-width: min(1160px, 100%);
+  max-width: min(1280px, 100%);
   margin-inline: auto;
   margin-top: 0;
   padding: 12px 0 16px;

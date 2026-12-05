@@ -630,13 +630,47 @@ pub(super) fn record_used(
     profile.save_history(&history)
 }
 
+pub(crate) fn clear_host_authorization(
+    profile_id: Uuid,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    let mut cleared: Option<(Option<Uuid>, Option<String>)> = None;
+    Repository::local()?.mutate(cancelled, |profiles| {
+        let profile = profiles
+            .iter_mut()
+            .find(|profile| profile.id() == Some(profile_id))
+            .ok_or(MISSING)?;
+        let mut history = History::load(profile)?;
+        let expected_host = history.expected_host();
+        let active_addr = history
+            .row(&history.active)
+            .ok()
+            .and_then(|row| match &row.destination {
+                Destination::Direct { address } => Some(address.clone()),
+                Destination::Invite { cached_address, .. } if !cached_address.is_empty() => {
+                    Some(cached_address.clone())
+                }
+                Destination::Invite { .. } => None,
+            });
+        history.host_id = None;
+        profile.save_history(&history)?;
+        cleared = Some((expected_host, active_addr));
+        Ok(())
+    })?;
+    if let Some((host_id, address)) = cleared {
+        crate::stream::access::forget_host(host_id, address.as_deref())?;
+    }
+    Ok(())
+}
+
 pub(super) fn verify_paired_host(
     address: &str,
     expected: Option<Uuid>,
     cancelled: &AtomicBool,
 ) -> Result<Uuid, String> {
     check_cancelled(cancelled)?;
-    let host = PairedHost::discover_cancellable(address, Some(cancelled))?;
+    let host =
+        PairedHost::discover_expected_cancellable(address, expected, Some(cancelled), WRONG_HOST)?;
     confirm_paired_host(&host, expected, cancelled)
 }
 

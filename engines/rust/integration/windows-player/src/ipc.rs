@@ -117,6 +117,7 @@ impl Bridge {
         live: bool,
         ceiling: i32,
         mut microphone: impl FnMut(MicrophoneStatus),
+        mut on_display_fps: impl FnMut(u16),
     ) -> io::Result<Option<Input>> {
         self.flush()?;
         if live {
@@ -193,6 +194,9 @@ impl Bridge {
                 }),
                 3 => {
                     stream_bar::pl_client_stream_display_finish(value != 0);
+                    if (15..=240).contains(&value) {
+                        on_display_fps(value as u16);
+                    }
                     None
                 }
                 _ => None,

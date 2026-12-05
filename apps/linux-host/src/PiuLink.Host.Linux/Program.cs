@@ -42,9 +42,9 @@ if (args.Length == 0 || args[0] is "-h" or "--help")
     Console.WriteLine($"""
         PiuLink Host Linux {version}
         update check | update download [previous-installer]
-        doctor | apps | clients | config | port [default|<1024-65514>] | peers | send <device-name-or-fingerprint> <file> [file ...]
+        doctor | apps | clients | config | disconnect | port [default|<1024-65514>] | peers | send <device-name-or-fingerprint> <file> [file ...]
         ssh-pending | ssh-approve <request-id> <ssh-key-fingerprint>
-        invite-service [official|https://service.example/]
+        public-direct [on|off] | invite-service [official|https://service.example/]
         invite | invite-off | capture-output | capture-index | serve
         """);
     return 0;
@@ -132,6 +132,7 @@ try
                 ssh = new { username = Environment.UserName, port = state.SshPort },
                 network = state.NetworkStatus(), inbox = state.Inbox,
                 tailscale = File.Exists("/sys/class/net/tailscale0/operstate"),
+                allowPublicDirect = state.AllowPublicDirect,
                 dataDirectory = state.DirectoryPath
             });
             return webReady && display is not null && inputBackend != "unavailable" ? 0 : 1;
@@ -157,6 +158,24 @@ try
                 Print(await control.RequestAsync(path, token: token));
             }
             break;
+        case ["disconnect"]:
+            using (var control = new SunshineControl(state))
+            {
+                await control.RequestAsync("api/apps/close", new { }, token: token);
+                Print(new { status = "disconnected" });
+            }
+            break;
+        case ["public-direct"]:
+            Print(new { allowPublicDirect = state.AllowPublicDirect });
+            break;
+        case ["public-direct", var flag] when flag is "on" or "off" or "true" or "false":
+        {
+            var enabled = flag is "on" or "true";
+            state.SaveAllowPublicDirect(enabled);
+            if (!enabled) invitations.Disable();
+            Print(new { allowPublicDirect = state.AllowPublicDirect });
+            break;
+        }
         case ["peers"]:
             Print(state.Recipients());
             break;

@@ -29,6 +29,46 @@ pub(super) fn read(id: &Uuid) -> Result<Option<String>, String> {
     }
 }
 
+pub(super) fn forget(host_id: Option<Uuid>, host_address: Option<&str>) -> Result<(), String> {
+    let endpoint = host_address.and_then(|raw| crate::devices::Endpoint::parse_persisted(raw).ok());
+    let _guard = EnrollmentLock::new()?;
+    let known = Key::open(HKEY_CURRENT_USER, KNOWN, KEY_READ | KEY_WRITE)?;
+    if let (Some(known), Some(id)) = (known.as_ref(), host_id) {
+        known.delete_value(&id.to_string());
+    }
+    let Some(settings) = Key::open(HKEY_CURRENT_USER, QT, KEY_READ | KEY_WRITE)? else {
+        return Ok(());
+    };
+    for subkey in ["hostsbackup", "hosts"] {
+        let Some(hosts) = Key::open(settings.0, subkey, KEY_READ | KEY_WRITE)? else {
+            continue;
+        };
+        for name in hosts.child_names()? {
+            let Some(row) = Key::open_wide(hosts.0, &name, KEY_READ | KEY_WRITE)? else {
+                continue;
+            };
+            let row_uuid = row
+                .string("uuid")?
+                .and_then(|value| value.parse::<Uuid>().ok());
+            let matches_uuid = host_id.is_some_and(|expected| row_uuid == Some(expected));
+            let matches_endpoint = endpoint.as_ref().is_some_and(|ep| {
+                row.string("manualaddress")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|addr| addr.eq_ignore_ascii_case(&ep.host))
+            });
+            if matches_uuid || (host_id.is_none() && matches_endpoint) {
+                if let (Some(known), Some(id)) = (known.as_ref(), row_uuid) {
+                    known.delete_value(&id.to_string());
+                }
+                row.delete_value("srvcert");
+                row.delete_value("uuid");
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn remember(
     host: &StreamAdvertisement,
     title: Option<&str>,
@@ -201,6 +241,12 @@ impl Key {
     fn write_string(&self, name: &str, value: &str) -> Result<(), String> {
         let bytes: Vec<_> = wide(value).into_iter().flat_map(u16::to_le_bytes).collect();
         self.write(name, REG_SZ, &bytes)
+    }
+
+    fn delete_value(&self, name: &str) {
+        unsafe {
+            RegDeleteValueW(self.0, wide(name).as_ptr());
+        }
     }
 
     fn write(&self, name: &str, kind: REG_VALUE_TYPE, value: &[u8]) -> Result<(), String> {

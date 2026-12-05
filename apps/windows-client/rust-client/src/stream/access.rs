@@ -34,6 +34,10 @@ const FRAME_LIMIT: usize = 4096;
 const OWNER_APPROVAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(70);
 const LEGACY_APPROVAL_CLOSE_THRESHOLD: Duration = Duration::from_secs(24);
 
+pub(crate) fn forget_host(host_id: Option<Uuid>, host_address: Option<&str>) -> Result<(), String> {
+    registry::forget(host_id, host_address)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn authorize(
     host: &StreamAdvertisement,

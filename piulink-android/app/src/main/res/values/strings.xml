@@ -310,6 +310,9 @@
     <string name="shortcut_action_undo">Undo (Ctrl+Z)</string>
     <string name="shortcut_action_escape">Escape</string>
     <string name="shortcut_action_keyboard">On-screen keyboard</string>
+    <string name="stream_send_clipboard">Send clipboard text</string>
+    <string name="stream_clipboard_empty">Clipboard has no text to send</string>
+    <string name="stream_clipboard_sent">Sent clipboard text to host</string>
     <string name="shortcut_action_voice_input">Dictate text</string>
     <string name="menu_auto_pip">Auto picture-in-picture</string>
     <string name="menu_enter_pip">Enter picture-in-picture</string>

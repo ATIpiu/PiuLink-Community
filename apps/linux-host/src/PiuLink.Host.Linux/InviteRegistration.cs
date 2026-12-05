@@ -91,7 +91,7 @@ internal sealed class InviteRegistration(string directory, HostState? state = nu
     {
         while (!token.IsCancellationRequested)
         {
-            if (File.Exists(SecretPath))
+            if (File.Exists(SecretPath) && state?.AllowPublicDirect != false)
             {
                 try
                 {

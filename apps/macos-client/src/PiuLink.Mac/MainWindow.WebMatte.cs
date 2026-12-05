@@ -275,8 +275,15 @@ public sealed partial class MainWindow
                         if (nextState != running) await toggleMacHostState(nextState);
                     }
                     return;
+                case "host-copy-pwd":
+                    if (webHostSettings?.GetType().GetProperty("CurrentPassword")?.GetValue(webHostSettings) is string pwd &&
+                        !string.IsNullOrEmpty(pwd) && Clipboard != null)
+                    {
+                        await Clipboard.SetTextAsync(pwd);
+                        status.Text = "已复制本机连接密码。";
+                    }
+                    return;
                 case "host-invite-enable":
-                    OpenWebModal("host-invite");
                     if (runMacHostInviteAction != null) await runMacHostInviteAction("enable");
                     return;
                 case "host-invite-view":

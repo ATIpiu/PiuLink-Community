@@ -332,14 +332,35 @@ fn handle_device_action(action: Action, cancelled: &AtomicBool) -> Result<Reply,
             let id = id
                 .parse::<Uuid>()
                 .map_err(|_| repository::MISSING.to_owned())?;
-            Repository::local()?.mutate(cancelled, |profiles| {
+            let mut removed_host: Option<(Option<Uuid>, Option<String>)> = None;
+            let mut still_referenced = false;
+            let reply = Repository::local()?.mutate(cancelled, |profiles| {
                 let index = profiles
                     .iter()
                     .position(|profile| profile.id() == Some(id))
                     .ok_or(repository::MISSING)?;
-                profiles.remove(index);
+                let removed = profiles.remove(index);
+                let meta = removed.target_metadata().ok();
+                let host_id = meta.as_ref().and_then(|m| m.expected_host);
+                let address = meta.map(|m| m.raw_address);
+                still_referenced = host_id.is_some_and(|expected| {
+                    profiles.iter().any(|other| {
+                        other
+                            .target_metadata()
+                            .ok()
+                            .and_then(|m| m.expected_host)
+                            == Some(expected)
+                    })
+                });
+                removed_host = Some((host_id, address));
                 Ok(Reply::Removed)
-            })
+            })?;
+            if !still_referenced {
+                if let Some((host_id, address)) = removed_host {
+                    let _ = crate::stream::access::forget_host(host_id, address.as_deref());
+                }
+            }
+            Ok(reply)
         }
         Action::Wake(target) => {
             let profiles = Repository::local()?.load()?;

@@ -528,6 +528,7 @@ impl PlaybackHooks for Hooks {
 
     fn input(&mut self) -> Option<Input> {
         let fps = f64::from(self.controls.fps_milli.load(Ordering::Relaxed)) / 1000.0;
+        let mut applied_fps = None;
         let bridge_input = if let Some(pipe) =
             self.telemetry.as_mut().filter(|_| self.first_reported)
         {
@@ -553,6 +554,7 @@ impl PlaybackHooks for Hooks {
                             }
                         }
                     },
+                    |new_fps| applied_fps = Some(new_fps),
                 )
             }) {
                 Ok(input) => input,
@@ -569,6 +571,12 @@ impl PlaybackHooks for Hooks {
         } else {
             None
         };
+        if let Some(new_fps) = applied_fps {
+            self.rate.set_fps(u32::from(new_fps));
+            if let Some(pacer) = &self.pacer {
+                pacer.set_fps(new_fps);
+            }
+        }
         if let Some(input) = bridge_input.or_else(|| self.input.try_recv().ok()) {
             match input {
                 Input::Extension {

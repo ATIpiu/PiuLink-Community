@@ -9,102 +9,23 @@ RESOURCE = "PiuLinkMatte.html"
 
 
 def apply_glass_preview(html: str) -> str:
-    # Preserve the upstream home actions while showing one device on the home page.
-    start = html.index("  const others = state.devices.filter")
-    end = html.index("  root.innerHTML =", start)
-    html = html[:start] + html[end:]
-    html = html.replace('            <span class="p-route-tag">${esc(routeText)}</span>\n', "")
-    connecting_status = "${isConn && state.connectingText ? " \
-        "`<p class=\"p-hero-sub\" role=\"status\">${esc(state.connectingText)}</p>` : ''}"
-    for subtitle in ('${heroSub ? `<p class="p-hero-sub">${esc(heroSub)}</p>` : \'\'}',
-                     '<p class="p-hero-sub">${esc(heroSub)}</p>'):
-        html = html.replace(subtitle, connecting_status)
-    apps_start = html.find("            ${primary.online && primary.paired && !isConn")
-    if apps_start >= 0:
-        apps_end = html.index("            ${isConn", apps_start)
-        html = html[:apps_start] + html[apps_end:]
-    html = html.replace("        <p>点击右上角 + 或下方按钮，即可扫码、发现或直连电脑。</p>\n", "")
-    html = html.replace("\n      ${communityStripHtml()}", "").replace("\n    ${othersHtml}\n    ${communityStripHtml()}", "")
-    html = html.replace('              <span>新连接</span>\n', "")
-    html = html.replace("<div class=\"p-device-art\" data-act=\"primary-action\" data-uuid=\"${esc(primary.uuid)}\">",
-                        '<div class="p-device-art" aria-hidden="true">')
+    # Keep Android's multi-device home cards, route tags, and pairing/action subtitles
+    # intact; only adapt discovery, settings, input guards, and app-search focus for iOS.
     topbar = '          <div class="p-topbar-actions">\n'
     html = html.replace(topbar, topbar + '''            <button class="p-top-new p-lan-discover" type="button" aria-label="局域网发现" onclick="startIOSDiscovery()">
               局域网
             </button>
 ''', 1)
-    home_end = html.index("\n}\n\nfunction selectAndConnect")
-    home_tail = html.rindex("    </div>`;", 0, home_end)
-    html = html[:home_tail] + '''    </div>
-    ${state.devices.length > 1 ? `
-      <button class="p-list-item p-glass-other-devices" type="button" aria-label="设备列表" onclick="openModal('devices')">
-        ${ico('monitor', 19)}<span><strong>其他设备</strong></span><span class="p-other-count">${state.devices.length - 1}</span>${ico('chevronRight', 17)}
-      </button>` : ''}`;''' + html[home_tail + len("    </div>`;"):]
 
-    devices_modal = """  if (state.modal === 'devices') {
-    modal.innerHTML = `
-      <div class="p-modal-head">
-        <h2>其他设备</h2>
-        <button class="p-icon-button" aria-label="关闭" type="button" onclick="closeModal()">${ico('x', 19)}</button>
-      </div>
-      <div class="p-modal-body">
-        <div class="p-device-group">
-          ${state.devices.filter(device => device.uuid !== state.selectedUuid).map(device => {
-            const status = statusMeta(device);
-            const name = device.remark || device.name || '未命名电脑';
-            return `<div class="p-device-row">
-              <button class="p-device-main" type="button" onclick="choosePreviewDevice(${iosMatteArg(device.uuid)})">
-                ${ico('monitor', 18)}<span class="p-device-name">${esc(name)}</span>
-                <span class="p-device-meta"><span class="p-dot ${status.dot}"></span>${esc(status.text)}</span>
-              </button>
-              <button class="p-icon-button" aria-label="设备操作" type="button" onclick="openDeviceActions(${iosMatteArg(device.uuid)})">
-                ${ico('ellipsis', 18)}
-              </button>
-            </div>`;
-          }).join('')}
-        </div>
-      </div>`;
-    return;
-  }
-
-"""
-    html = html.replace("  if (state.modal === 'new_conn') {", devices_modal + "  if (state.modal === 'new_conn') {", 1)
-    html = html.replace("function selectAndConnect(uuid) {", """function choosePreviewDevice(uuid) {
-  state.selectedUuid = uuid;
-  if (native()) native().selectHost(uuid);
-  closeModal();
-  renderHome();
-}
-
-function selectAndConnect(uuid) {""")
-    html = html.replace("if (state.modal === 'discovering') renderModal();",
-                        "if (state.modal === 'discovering' || state.modal === 'devices') renderModal();")
-    other_devices = """          ${state.devices.length > 1 ? `
-          <button class="p-list-item" type="button" onclick="openModal('devices')">
-            ${ico('monitor', 19)}<span><strong>其他设备</strong></span>${ico('chevronRight', 17)}
-          </button>` : ''}
-"""
-    modal = html.index("  if (state.modal === 'device_actions'")
-    first_group = html.index('        <div class="p-modal-group">\n', modal) + len('        <div class="p-modal-group">\n')
-    html = html[:first_group] + other_devices + html[first_group:]
-    for text in ("自动探测最优路线", "查看已发布应用或恢复正在运行的会话", "手动切换直连地址、Tailscale 或历史路线",
-                 "发送局域网魔术包唤醒睡眠主机", "打开交互式远程命令终端", "通过加密通道高速发送本地文件",
-                 "排查端口、配对状态或网络连通性", "结束当前远端挂起会话"):
-        html = html.replace(f"<small>{text}</small>", "")
-    html = html.replace("<small>${esc(cleanRoute(d.activeAddress) || '自动探测最优路线')}</small>", "")
     new_connection_start = html.index("  if (state.modal === 'new_conn') {")
     new_connection_end = html.index("  if (state.modal === 'discovering') {", new_connection_start)
     new_connection = html[new_connection_start:new_connection_end]
-    new_connection = new_connection.replace('        <div class="p-divider-label">或</div>\n', "")
-    new_connection = new_connection.replace("openModal('discovering'); if(native()) native().refreshDiscovery();", "startIOSDiscovery()")
-    new_connection, count = re.subn(r"<small>[^<]*</small>", "", new_connection)
-    if count != 5:
-        raise ValueError("Unexpected New Connection action descriptions")
-    for source, label in (("扫描二维码", "扫码"), ("发现附近的电脑", "发现附近电脑"),
-                          ("连接历史与路线", "连接历史"), ("打开 Tailscale", "Tailscale"),
-                          ("三步连接向导", "连接指南")):
-        new_connection = new_connection.replace(f"<strong>{source}</strong>", f"<strong>{label}</strong>")
+    new_connection = new_connection.replace(
+        "openModal('discovering'); if(native()) native().refreshDiscovery();",
+        "startIOSDiscovery()"
+    )
     html = html[:new_connection_start] + new_connection + html[new_connection_end:]
+
     discovery_end = html.index("  if (state.modal === 'pairing') {", new_connection_start)
     discovery_start = html.index("  if (state.modal === 'discovering') {", new_connection_start)
     html = html[:discovery_start] + '''  if (state.modal === 'discovering') {
@@ -120,8 +41,10 @@ function selectAndConnect(uuid) {""")
         <div class="p-banner" role="status" aria-live="polite">${ico(iosDiscovery.scanning ? 'loader' : online.length ? 'check' : 'alert', 17, iosDiscovery.scanning ? 'p-spinner' : '')}<span>${summary}</span></div>
         ${online.length ? `<div class="p-modal-group">${online.map(device => {
           const status = statusMeta(device);
+          const route = cleanRoute(device.activeAddress);
+          const sub = route ? `${status.text} · ${route}` : status.text;
           return `<button class="p-list-item" type="button" onclick="choosePreviewDevice(${iosMatteArg(device.uuid)})">
-            ${ico('monitor', 19)}<span><strong>${esc(device.remark || device.name || '未命名电脑')}</strong><small>${esc(status.text)}</small></span>${ico('chevronRight', 17)}
+            ${ico('monitor', 19)}<span><strong>${esc(device.remark || device.name || '未命名电脑')}</strong><small>${esc(sub)}</small></span>${ico('chevronRight', 17)}
           </button>`;
         }).join('')}</div>` : iosDiscovery.scanning ? '' : '<p class="p-note">请确认已允许本地网络访问，且手机和电脑连接到同一局域网。</p>'}
       </div>
@@ -133,6 +56,14 @@ function selectAndConnect(uuid) {""")
   }
 
 ''' + html[discovery_end:]
+    html = html.replace("function selectAndConnect(uuid) {", """function choosePreviewDevice(uuid) {
+  state.selectedUuid = uuid;
+  if (native()) native().selectHost(uuid);
+  closeModal();
+  renderHome();
+}
+
+function selectAndConnect(uuid) {""")
     html = html.replace("function openModal(kind) {", '''const iosDiscovery = {scanning: false, fromNew: false, timer: null};
 
 function startIOSDiscovery() {
@@ -150,8 +81,11 @@ function startIOSDiscovery() {
 }
 
 function openModal(kind) {''', 1)
-    for detail in ("关闭后使用更实的雾面底色", "减弱位移与缩放过渡"):
-        html = html.replace(f"<small>{detail}</small>", "")
+    # iOS does not expose a global custom default HTTP port preference; omit the Android-only port block.
+    port_start = html.find('        <div class="p-divider-label">高级网络端口')
+    port_end = html.find('        <div class="p-divider-label">更多原生工具与设置</div>')
+    if port_start >= 0 and port_end > port_start:
+        html = html[:port_start] + html[port_end:]
     password_start = html.index("function submitAccessPassword()")
     password_end = html.index("function requestOwnerApproval()", password_start)
     password = html[password_start:password_end]

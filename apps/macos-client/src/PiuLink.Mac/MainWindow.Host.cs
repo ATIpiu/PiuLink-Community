@@ -1632,17 +1632,22 @@ public sealed partial class MainWindow
                     }
                     break;
                 case "remove-device":
-                    if (host.IsRunning && Guid.TryParse(value, out var removeId) && removeId != Guid.Empty)
+                    var rawRemoveVal = value?.Trim() ?? "";
+                    var cleanPaired = rawRemoveVal.StartsWith("paired:", StringComparison.Ordinal) ? rawRemoveVal["paired:".Length..] : rawRemoveVal;
+                    var cleanTrusted = rawRemoveVal.StartsWith("trusted:", StringComparison.Ordinal) ? rawRemoveVal["trusted:".Length..] : rawRemoveVal;
+                    if (host.IsRunning && Guid.TryParse(cleanPaired, out var removeId) && removeId != Guid.Empty)
                         pairedDevices.ItemsSource = await host.UpdateDevicesAsync(removeId, lifetime.Token);
-                    else if (host.IsRunning && !string.IsNullOrWhiteSpace(value))
+                    else if (host.IsRunning && !string.IsNullOrWhiteSpace(cleanTrusted))
                     {
-                        var updated = await host.RevokeDeviceTrustAsync(value.Trim(), lifetime.Token);
+                        var updated = await host.RevokeDeviceTrustAsync(cleanTrusted, lifetime.Token);
                         cachedTrustedCount = updated.TrustedDevices?.Length ?? 0;
                         await refreshDeviceAccess();
                     }
                     break;
                 case "toggle-device":
-                    if (host.IsRunning && Guid.TryParse(value, out var toggleId) && toggleId != Guid.Empty && flag is bool en)
+                    var rawToggleVal = value?.Trim() ?? "";
+                    var cleanToggleId = rawToggleVal.StartsWith("paired:", StringComparison.Ordinal) ? rawToggleVal["paired:".Length..] : rawToggleVal;
+                    if (host.IsRunning && Guid.TryParse(cleanToggleId, out var toggleId) && toggleId != Guid.Empty && flag is bool en)
                         pairedDevices.ItemsSource = await host.UpdateDevicesAsync(toggleId, lifetime.Token, en);
                     break;
                 case "toggle-autostart":

@@ -23,6 +23,7 @@ public sealed partial class MainWindow
         internal bool Available;
         internal bool Busy;
         internal bool EngineReady;
+        internal string ServiceState = "unknown";
         internal int HttpPort = HostEndpoint.DefaultSunshineHttpPort;
         internal int? CustomPort;
         internal string? HostName;
@@ -31,6 +32,8 @@ public sealed partial class MainWindow
         internal string? Encoder;
         internal string? Inbox;
         internal bool Tailscale;
+        internal bool AllowPublicDirect = true;
+        internal string DoctorRawOutput = "";
         internal string? InviteLink;
         internal Bitmap? InviteQrBitmap;
         internal string InviteService = "";
@@ -178,19 +181,41 @@ public sealed partial class MainWindow
         var title = home.Children[0];
         home.Children.RemoveAt(0);
 
+        var addConnectionButton = new Button
+        {
+            Content = "+ 新连接",
+            Classes = { "window-header-action" },
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        addConnectionButton.Click += (_, _) => SelectLinuxRoute("我的设备");
+        AutomationProperties.SetName(addConnectionButton, "新连接");
+
         var clientSettings = new MenuItem { Header = "客户端设置" };
         clientSettings.Click += (_, _) => SelectLinuxRoute("串流设置");
         var hostSettings = new MenuItem { Header = "被控端设置" };
         hostSettings.Click += (_, _) => SelectLinuxRoute(HostRoute);
+        var aboutItem = new MenuItem { Header = "关于 PiuLink" };
+        aboutItem.Click += (_, _) => ShowCommunityAbout();
 
         var settingsButton = new Button
         {
             Content = "设置 ▾",
             Classes = { "window-header-action" },
             VerticalAlignment = VerticalAlignment.Center,
-            Flyout = new MenuFlyout { Items = { clientSettings, hostSettings } },
+            Flyout = new MenuFlyout { Items = { clientSettings, hostSettings, new Separator(), aboutItem } },
         };
         AutomationProperties.SetName(settingsButton, "设置菜单");
+
+        var aboutButton = CreateAboutButton();
+        aboutButton.VerticalAlignment = VerticalAlignment.Center;
+
+        var rightActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { aboutButton, addConnectionButton, settingsButton },
+        };
 
         var header = new Grid
         {
@@ -198,8 +223,8 @@ public sealed partial class MainWindow
             ColumnSpacing = 12,
         };
         header.Children.Add(title);
-        Grid.SetColumn(settingsButton, 1);
-        header.Children.Add(settingsButton);
+        Grid.SetColumn(rightActions, 1);
+        header.Children.Add(rightActions);
         home.Children.Insert(0, header);
     }
 
@@ -449,10 +474,20 @@ public sealed partial class MainWindow
         var detailText = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
         var updateInfoText = new TextBlock { Classes = { "hint" }, IsVisible = false, TextWrapping = TextWrapping.Wrap };
         var refreshStatusButton = new Button { Content = "刷新本机状态", Classes = { "connect" } };
+        var startServiceButton = new Button { Content = "启动服务" };
+        var stopServiceButton = new Button { Content = "停止服务" };
+        var restartServiceButton = new Button { Content = "重启服务" };
+        var viewDiagnosticsButton = new Button { Content = "日志与 Doctor" };
+        var disconnectStreamButton = new Button { Content = "断开当前串流" };
         var transferButton = new Button { Content = "文件传输" };
         var inboxButton = new Button { Content = "打开收件目录" };
         var checkHostUpdateButton = new Button { Content = "检查 Host 更新" };
         refreshStatusButton.Click += async (_, _) => await RefreshLinuxHostStatusAsync(quiet: false);
+        startServiceButton.Click += async (_, _) => await ControlLinuxHostServiceAsync("start");
+        stopServiceButton.Click += async (_, _) => await ControlLinuxHostServiceAsync("stop");
+        restartServiceButton.Click += async (_, _) => await ControlLinuxHostServiceAsync("restart");
+        viewDiagnosticsButton.Click += async (_, _) => await ShowLinuxHostDiagnosticsWindowAsync();
+        disconnectStreamButton.Click += async (_, _) => await DisconnectLinuxHostStreamAsync();
         transferButton.Click += (_, _) => OpenLinuxFileSendWindow();
         inboxButton.Click += (_, _) =>
         {
@@ -502,6 +537,18 @@ public sealed partial class MainWindow
         var inviteServiceInput = new TextBox { Watermark = "official 或 https://your-relay.example/", HorizontalAlignment = HorizontalAlignment.Stretch };
         var saveServiceButton = new Button { Content = "保存中继" };
         var resetServiceButton = new Button { Content = "官方中继" };
+        var allowPublicDirectToggle = new CheckBox
+        {
+            Content = "允许公网直连（邀请注册）",
+            IsChecked = state.AllowPublicDirect,
+        };
+        ToolTip.SetTip(allowPublicDirectToggle, "允许其他网络上的设备通过邀请与直连地址接入。关闭后将停止对外邀请注册，仅保留局域网连接。");
+        bool syncingPublicDirect = false;
+        allowPublicDirectToggle.IsCheckedChanged += async (_, _) =>
+        {
+            if (syncingPublicDirect || state.Busy) return;
+            await SetLinuxAllowPublicDirectAsync(allowPublicDirectToggle.IsChecked == true);
+        };
         generateInviteButton.Click += async (_, _) => await GenerateLinuxHostInviteAsync();
         copyInviteButton.Click += async (_, _) => await CopyLinuxHostInviteAsync();
         closeInviteButton.Click += async (_, _) => await DisableLinuxHostInviteAsync();
@@ -576,7 +623,8 @@ public sealed partial class MainWindow
             statusSummary.Text = state.StatusSummary;
             var details = new List<string>
             {
-                $"HTTP 端口：{state.HttpPort}" + (state.CustomPort.HasValue ? "（自定义）" : "（默认）")
+                $"HTTP 端口：{state.HttpPort}" + (state.CustomPort.HasValue ? "（自定义）" : "（默认）"),
+                $"systemd 服务：{FormatLinuxServiceState(state.ServiceState)}"
             };
             if (!string.IsNullOrWhiteSpace(state.HostName)) details.Add($"主机名：{state.HostName}");
             if (!string.IsNullOrWhiteSpace(state.CaptureBackend)) details.Add($"采集：{state.CaptureBackend}");
@@ -588,7 +636,13 @@ public sealed partial class MainWindow
             updateInfoText.Text = state.UpdateSummary;
             updateInfoText.IsVisible = !string.IsNullOrEmpty(state.UpdateSummary);
 
+            bool isLinux = OperatingSystem.IsLinux();
             refreshStatusButton.IsEnabled = !state.Busy;
+            startServiceButton.IsEnabled = isLinux && !state.Busy && state.ServiceState != "active";
+            stopServiceButton.IsEnabled = isLinux && !state.Busy && state.ServiceState == "active";
+            restartServiceButton.IsEnabled = isLinux && !state.Busy;
+            viewDiagnosticsButton.IsEnabled = !state.Busy;
+            disconnectStreamButton.IsEnabled = state.Available && state.EngineReady && !state.Busy;
             transferButton.IsEnabled = hasTool && !state.Busy;
             inboxButton.IsEnabled = !string.IsNullOrWhiteSpace(state.Inbox);
             checkHostUpdateButton.IsEnabled = state.Available && !state.Busy;
@@ -600,7 +654,11 @@ public sealed partial class MainWindow
             qrContainer.IsVisible = hasInvite;
             inviteBox.Text = state.InviteLink ?? "";
             inviteBox.IsVisible = hasInvite;
-            generateInviteButton.IsEnabled = state.Available && !state.Busy;
+            syncingPublicDirect = true;
+            allowPublicDirectToggle.IsChecked = state.AllowPublicDirect;
+            syncingPublicDirect = false;
+            allowPublicDirectToggle.IsEnabled = state.Available && !state.Busy;
+            generateInviteButton.IsEnabled = state.Available && state.AllowPublicDirect && !state.Busy;
             copyInviteButton.IsVisible = closeInviteButton.IsVisible = hasInvite;
             copyInviteButton.IsEnabled = closeInviteButton.IsEnabled = !state.Busy;
             inviteFeedback.Text = state.Feedback;
@@ -640,7 +698,15 @@ public sealed partial class MainWindow
 
         var statusCard = LinuxCard("服务与采集诊断", "Doctor",
             new StackPanel { Spacing = 10, Children = { statusSummary, detailText, updateInfoText } },
-            LinuxButtonBar(2, refreshStatusButton, transferButton, inboxButton, checkHostUpdateButton));
+            new StackPanel
+            {
+                Spacing = 8,
+                Children =
+                {
+                    LinuxButtonBar(3, startServiceButton, stopServiceButton, restartServiceButton),
+                    LinuxButtonBar(2, refreshStatusButton, viewDiagnosticsButton, disconnectStreamButton, transferButton, inboxButton, checkHostUpdateButton),
+                }
+            });
 
         var clientsCard = LinuxCard("已授权客户端", "设备授权",
             new StackPanel
@@ -661,6 +727,7 @@ public sealed partial class MainWindow
                 Children =
                 {
                     new TextBlock { Classes = { "hint" }, Text = "生成直连或 P2P 邀请链接，并可指定官方或自建邀请中继服务。" },
+                    allowPublicDirectToggle,
                     qrContainer,
                     inviteBox,
                     Flow(generateInviteButton, copyInviteButton, closeInviteButton),
@@ -892,6 +959,8 @@ public sealed partial class MainWindow
             state.Encoder = null;
             state.Inbox = null;
             state.Tailscale = false;
+            state.DoctorRawOutput = "";
+            await RefreshLinuxServiceStateAsync(state);
             state.StatusSummary = "未安装 piulink-host（当前仅可使用客户端远程控制）。";
             if (!quiet) state.Feedback = "未在本机检测到 piulink-host。";
             state.SyncUi?.Invoke();
@@ -906,6 +975,8 @@ public sealed partial class MainWindow
         {
             var result = await RunLinuxHostCliAsync(["doctor"], lifetime.Token);
             if (closed) return;
+            state.DoctorRawOutput = string.IsNullOrWhiteSpace(result.Stdout) ? result.Stderr : result.Stdout;
+            await RefreshLinuxServiceStateAsync(state);
             if (!TryApplyDoctorJson(state, result.Stdout))
             {
                 state.EngineReady = false;
@@ -952,7 +1023,7 @@ public sealed partial class MainWindow
             state.Busy = false;
             if (!closed) state.SyncUi?.Invoke();
         }
-        if (!closed && state.EngineReady && !state.InviteClosedByUser && !state.AutoInviteAttempted &&
+        if (!closed && state.EngineReady && state.AllowPublicDirect && !state.InviteClosedByUser && !state.AutoInviteAttempted &&
             string.IsNullOrEmpty(state.InviteLink))
         {
             state.AutoInviteAttempted = true;
@@ -994,6 +1065,9 @@ public sealed partial class MainWindow
                     state.SshPort = sp.GetInt32();
             }
             state.Tailscale = root.TryGetProperty("tailscale", out var ts) && ts.ValueKind == JsonValueKind.True;
+            if (root.TryGetProperty("allowPublicDirect", out var apd) &&
+                apd.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                state.AllowPublicDirect = apd.GetBoolean();
             state.StatusSummary = state.EngineReady
                 ? "被控服务运行中 · 可生成邀请或直接连接。"
                 : "被控服务未运行（请启动 piulink-host.service）。";
@@ -1056,7 +1130,7 @@ public sealed partial class MainWindow
             state.Busy = false;
             if (!closed) state.SyncUi?.Invoke();
         }
-        if (!closed && state.EngineReady && !state.InviteClosedByUser && !state.AutoInviteAttempted &&
+        if (!closed && state.EngineReady && state.AllowPublicDirect && !state.InviteClosedByUser && !state.AutoInviteAttempted &&
             string.IsNullOrEmpty(state.InviteLink))
         {
             state.AutoInviteAttempted = true;
@@ -1153,7 +1227,7 @@ public sealed partial class MainWindow
             state.Busy = false;
             if (!closed) state.SyncUi?.Invoke();
         }
-        if (!closed && state.EngineReady && !state.InviteClosedByUser && !state.AutoInviteAttempted &&
+        if (!closed && state.EngineReady && state.AllowPublicDirect && !state.InviteClosedByUser && !state.AutoInviteAttempted &&
             string.IsNullOrEmpty(state.InviteLink))
         {
             state.AutoInviteAttempted = true;
@@ -1423,6 +1497,288 @@ public sealed partial class MainWindow
             if (!closed) state.PendingSshSummary = "SSH 审批失败：" + error.Message;
         }
         finally { state.Busy = false; if (!closed) state.SyncUi?.Invoke(); }
+    }
+
+    private static string FormatLinuxServiceState(string serviceState) => serviceState switch
+    {
+        "active" => "运行中",
+        "activating" => "启动中",
+        "deactivating" => "停止中",
+        "inactive" => "已停止",
+        "failed" => "异常退出",
+        "unavailable" => "不可用",
+        _ => "未知",
+    };
+
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunLinuxSystemCommandAsync(
+        string command, string[] args, CancellationToken token)
+    {
+        using var callTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        callTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var ct = callTimeout.Token;
+        var start = new ProcessStartInfo(command)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var arg in args) start.ArgumentList.Add(arg);
+
+        using var process = Process.Start(start)
+            ?? throw new IOException($"无法启动 {command}。");
+        using var killRegistration = ct.Register(() =>
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            catch (Exception error) when (error is InvalidOperationException or Win32Exception) { }
+        });
+        var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
+        var stderrTask = process.StandardError.ReadToEndAsync(ct);
+        await Task.WhenAll(stdoutTask, stderrTask, process.WaitForExitAsync(ct));
+        return (process.ExitCode, await stdoutTask, await stderrTask);
+    }
+
+    private async Task RefreshLinuxServiceStateAsync(LinuxHostPanelState state)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            state.ServiceState = "unavailable";
+            return;
+        }
+        try
+        {
+            var res = await RunLinuxSystemCommandAsync("systemctl", ["--user", "is-active", "piulink-host.service"], lifetime.Token);
+            var raw = FirstMeaningfulLine(res.Stdout) ?? FirstMeaningfulLine(res.Stderr) ?? "";
+            state.ServiceState = raw switch
+            {
+                "active" or "activating" or "deactivating" or "inactive" or "failed" => raw,
+                _ => res.ExitCode == 0 ? "active" : "inactive",
+            };
+        }
+        catch (Exception error) when (error is IOException or Win32Exception or OperationCanceledException)
+        {
+            state.ServiceState = "unavailable";
+        }
+    }
+
+    private async Task ControlLinuxHostServiceAsync(string action)
+    {
+        var state = EnsureLinuxHostState();
+        if (closed || state.Busy || !OperatingSystem.IsLinux()) return;
+        state.Busy = true;
+        state.Feedback = action switch
+        {
+            "start" => "正在启动 piulink-host.service…",
+            "stop" => "正在停止 piulink-host.service…",
+            _ => "正在重启 piulink-host.service…",
+        };
+        state.SyncUi?.Invoke();
+        try
+        {
+            var res = await RunLinuxSystemCommandAsync("systemctl", ["--user", action, "piulink-host.service"], lifetime.Token);
+            if (closed) return;
+            if (res.ExitCode != 0)
+            {
+                state.Feedback = FirstMeaningfulLine(res.Stderr) ?? FirstMeaningfulLine(res.Stdout) ?? $"systemctl --user {action} 失败。";
+            }
+            else
+            {
+                state.Feedback = action switch
+                {
+                    "start" => "已启动 piulink-host.service。",
+                    "stop" => "已停止 piulink-host.service。",
+                    _ => "已重启 piulink-host.service。",
+                };
+                status.Text = state.Feedback;
+            }
+        }
+        catch (Exception error) when (error is IOException or Win32Exception or OperationCanceledException)
+        {
+            if (!closed) state.Feedback = $"服务操作失败：{error.Message}";
+        }
+        finally
+        {
+            state.Busy = false;
+            if (!closed) state.SyncUi?.Invoke();
+        }
+        if (!closed) await RefreshLinuxHostStatusAsync(quiet: true);
+    }
+
+    private async Task SetLinuxAllowPublicDirectAsync(bool enabled)
+    {
+        var state = EnsureLinuxHostState();
+        if (closed || state.Busy) return;
+        if (ResolveLinuxHostTool() is null)
+        {
+            state.AllowPublicDirect = enabled;
+            state.Feedback = "未检测到 piulink-host。";
+            state.SyncUi?.Invoke();
+            return;
+        }
+        state.Busy = true;
+        state.Feedback = enabled ? "正在启用公网直连与邀请注册…" : "正在关闭公网直连与邀请注册…";
+        state.SyncUi?.Invoke();
+        try
+        {
+            var res = await RunLinuxHostCliAsync(["public-direct", enabled ? "on" : "off"], lifetime.Token);
+            if (closed) return;
+            if (res.ExitCode == 0)
+            {
+                state.AllowPublicDirect = enabled;
+                if (!enabled) SetLinuxHostInviteQr(state, null);
+                state.Feedback = enabled ? "已允许公网直连（可生成邀请链接）。" : "已关闭公网直连（已停止对外邀请，仅保留局域网连接）。";
+                status.Text = state.Feedback;
+            }
+            else
+            {
+                state.Feedback = FirstMeaningfulLine(res.Stderr) ?? "更新公网直连设置失败。";
+            }
+        }
+        catch (Exception error) when (error is IOException or Win32Exception or OperationCanceledException)
+        {
+            if (!closed) state.Feedback = "更新公网直连设置失败：" + error.Message;
+        }
+        finally
+        {
+            state.Busy = false;
+            if (!closed) state.SyncUi?.Invoke();
+        }
+    }
+
+    private async Task DisconnectLinuxHostStreamAsync()
+    {
+        var state = EnsureLinuxHostState();
+        if (closed || state.Busy || ResolveLinuxHostTool() is null) return;
+        state.Busy = true;
+        state.Feedback = "正在断开当前串流会话…";
+        state.SyncUi?.Invoke();
+        try
+        {
+            var res = await RunLinuxHostCliAsync(["disconnect"], lifetime.Token);
+            if (closed) return;
+            if (res.ExitCode == 0)
+            {
+                state.Feedback = "已断开当前活跃串流会话。";
+                status.Text = state.Feedback;
+            }
+            else
+            {
+                state.Feedback = FirstMeaningfulLine(res.Stderr) ?? "断开串流失败（当前可能没有活跃会话）。";
+            }
+        }
+        catch (Exception error) when (error is IOException or Win32Exception or OperationCanceledException)
+        {
+            if (!closed) state.Feedback = "断开串流失败：" + error.Message;
+        }
+        finally
+        {
+            state.Busy = false;
+            if (!closed) state.SyncUi?.Invoke();
+        }
+    }
+
+    private async Task<string> ReadLinuxHostLogsTextAsync()
+    {
+        var sections = new List<string>();
+        var state = EnsureLinuxHostState();
+        if (!string.IsNullOrWhiteSpace(state.DoctorRawOutput))
+            sections.Add("=== piulink-host doctor ===\n" + state.DoctorRawOutput.Trim());
+
+        if (OperatingSystem.IsLinux())
+        {
+            try
+            {
+                var journal = await RunLinuxSystemCommandAsync(
+                    "journalctl", ["--user", "-u", "piulink-host.service", "-n", "80", "--no-pager"], lifetime.Token);
+                if (!string.IsNullOrWhiteSpace(journal.Stdout))
+                    sections.Add("=== journalctl (piulink-host.service) ===\n" + journal.Stdout.Trim());
+            }
+            catch (Exception error) when (error is IOException or Win32Exception or OperationCanceledException) { }
+        }
+
+        try
+        {
+            var dataDir = Environment.GetEnvironmentVariable("PIULINK_DATA")
+                ?? Path.Combine(
+                    Environment.GetEnvironmentVariable("XDG_DATA_HOME")
+                    ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share"),
+                    "piulink-linux");
+            var logsDir = Path.Combine(dataDir, "logs");
+            if (Directory.Exists(logsDir))
+            {
+                var latest = new DirectoryInfo(logsDir).GetFiles("*.log")
+                    .OrderByDescending(f => f.LastWriteTimeUtc)
+                    .FirstOrDefault();
+                if (latest is not null)
+                {
+                    var lines = File.ReadAllLines(latest.FullName);
+                    var tail = string.Join(Environment.NewLine, lines.TakeLast(120));
+                    if (!string.IsNullOrWhiteSpace(tail))
+                        sections.Add($"=== {latest.Name} ===\n{tail}");
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+
+        return sections.Count > 0 ? string.Join("\n\n", sections) : "暂无可用的 Doctor 输出或 Host 日志。";
+    }
+
+    private async Task ShowLinuxHostDiagnosticsWindowAsync()
+    {
+        var contentBox = new TextBox
+        {
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            FontFamily = new FontFamily("monospace"),
+            FontSize = 12,
+            MinHeight = 360,
+            Text = await ReadLinuxHostLogsTextAsync(),
+        };
+        var refreshBtn = new Button { Content = "刷新", MinHeight = 34 };
+        var copyBtn = new Button { Content = "复制全部", Classes = { "connect" }, MinHeight = 34 };
+        refreshBtn.Click += async (_, _) =>
+        {
+            refreshBtn.IsEnabled = false;
+            try
+            {
+                await RefreshLinuxHostStatusAsync(quiet: true);
+                contentBox.Text = await ReadLinuxHostLogsTextAsync();
+            }
+            finally { refreshBtn.IsEnabled = true; }
+        };
+        copyBtn.Click += async (_, _) =>
+        {
+            if (Clipboard is { } clipboard && !string.IsNullOrEmpty(contentBox.Text))
+            {
+                await clipboard.SetTextAsync(contentBox.Text);
+                status.Text = "已复制 Host 日志与 Doctor 输出。";
+            }
+        };
+        var buttons = Flow(refreshBtn, copyBtn);
+        Grid.SetRow(buttons, 1);
+        var layoutGrid = new Grid
+        {
+            RowDefinitions = new RowDefinitions("*,Auto"),
+            RowSpacing = 12,
+            Children =
+            {
+                new ScrollViewer { Content = contentBox },
+                buttons,
+            },
+        };
+        var dialog = new Window
+        {
+            Title = "Linux 被控端日志与 Doctor 诊断",
+            Width = 720,
+            Height = 520,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new Border
+            {
+                Padding = new Thickness(18),
+                Child = layoutGrid,
+            },
+        };
+        await dialog.ShowDialog(this);
     }
 
     private static string? FirstMeaningfulLine(string? text)
