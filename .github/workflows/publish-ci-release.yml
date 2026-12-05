@@ -1,0 +1,73 @@
+name: Publish CI artifacts to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Workflow run ID containing build artifacts
+        required: true
+      tag:
+        description: Release tag (e.g. macos-0.1.22)
+        required: true
+      title:
+        description: Release title (e.g. PiuLink macOS 0.1.22)
+        required: true
+      asset_glob:
+        description: Glob matching files inside downloaded artifacts
+        required: false
+        default: '*'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+      - name: Transfer artifacts to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+          ASSET_GLOB: ${{ inputs.asset_glob }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/ci-release"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          gh run download "$RUN_ID" -D "$stage"
+          mapfile -d '' -t files < <(find "$stage" -type f -name "$ASSET_GLOB" -print0 | sort -z)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No files matched $ASSET_GLOB in run $RUN_ID:"
+            find "$stage" -type f
+            exit 1
+          fi
+          if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            gh release create "$TAG" "${files[@]}" --target main --title "$TITLE" --generate-notes
+          fi
+      - name: Index verified release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3 4; do
+            git fetch origin main
+            git reset --hard origin/main
+            python3 tools/update-release-catalog.py "$TAG"
+            git add -- updates
+            if git diff --cached --quiet; then exit 0; fi
+            git commit -m "Index verified release assets for $TAG"
+            if git push origin HEAD:main; then exit 0; fi
+          done
+          exit 1
