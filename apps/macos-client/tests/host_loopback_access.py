@@ -107,17 +107,25 @@ class ProtectedAccess:
         self.display_id = display_id
         self.home = home
 
+        tmp_cnf = home / "protected-loopback-init-client.cnf"
         tmp_key = home / "protected-loopback-init-key.pem"
         tmp_cert = home / "protected-loopback-init-cert.pem"
-        _openssl(
-            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-            "-subj", "/CN=Moonlight", "-days", "1",
-            "-keyout", str(tmp_key), "-out", str(tmp_cert),
-        )
         try:
+            tmp_cnf.write_text(
+                "[req]\ndistinguished_name=subject\nx509_extensions=extensions\n"
+                "[subject]\n[extensions]\nbasicConstraints=critical,CA:FALSE\n"
+                "keyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n",
+                encoding="ascii",
+            )
+            _openssl(
+                "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-subj", "/CN=Moonlight", "-days", "1",
+                "-config", str(tmp_cnf), "-keyout", str(tmp_key), "-out", str(tmp_cert),
+            )
             self.client_cert_pem = tmp_cert.read_text(encoding="ascii")
             self.client_key_pem = tmp_key.read_text(encoding="ascii")
         finally:
+            tmp_cnf.unlink(missing_ok=True)
             tmp_cert.unlink(missing_ok=True)
             tmp_key.unlink(missing_ok=True)
         self.unique_id = uuid.uuid4().hex[:16]
