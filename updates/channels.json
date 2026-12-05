@@ -88,20 +88,20 @@
     "mapSha256": "d6b8beb59e5a842befec91c08b660adc1e343d8a2cc211d59db4418a12688922"
   },
   "linux-arm64": {
-    "version": "0.1.22",
-    "tag": "linux-client-0.1.22",
-    "name": "piulink-client_0.1.22-1_arm64.deb",
-    "bytes": 35659908,
-    "sha256": "d595efae2fa655c90435dc9d9b22432fb485e534da0a3a908d2d99fc8a346118",
-    "mapSha256": "7ffeccc6b620c833c500d348c909593e88c546e9ad56af89cc3d5f944a0cc1c8"
+    "version": "0.1.23",
+    "tag": "linux-client-0.1.23",
+    "name": "piulink-client_0.1.23-1_arm64.deb",
+    "bytes": 32305876,
+    "sha256": "c7090adc1e54967c7628a4b10d85d74f80a432f5ba1a0fbc64b495d9ae8597bc",
+    "mapSha256": "dc586b6564a79596b3d45382fd3c5478a021bfd33ea78b1b32f257e32d183d5f"
   },
   "linux-arm64-portable": {
-    "version": "0.1.22",
-    "tag": "linux-client-0.1.22",
-    "name": "PiuLink-Client-0.1.22-linux-arm64.tar.gz",
-    "bytes": 45044933,
-    "sha256": "793d810e383f70b9a3a262bab61028a1549a0574277bb996cceab38da21e898e",
-    "mapSha256": "6170bb6b31d92f672f50c55b866ece497d2c02b0a0819dbe26f7e9827e94b322"
+    "version": "0.1.23",
+    "tag": "linux-client-0.1.23",
+    "name": "PiuLink-Client-0.1.23-linux-arm64.tar.gz",
+    "bytes": 43262635,
+    "sha256": "829a12a3460c6ebaf49cc56953b872d8318f0f0c1d7405187333192e0178efcc",
+    "mapSha256": "3680c1b764d160870d6c92b0b2534ac2c1e370501fc368ce6b841cfa2863180d"
   },
   "linux-host": {
     "version": "0.1.12",
