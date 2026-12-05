@@ -366,6 +366,16 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "全端同步更新（Windows 0.2.264 / Android 0.3.373 / macOS & Linux ARM64 0.1.22 / iOS 0.1.14 / 鸿蒙 0.1.18）：移除 PIN 配对、统一连接密码与低延迟高刷优化",
+    tag: "windows-0.2.264",
+    date: "2026-12-05",
+    changes: [
+      "全端彻底移除四位 PIN 码配对逻辑，并修复 macOS 与鸿蒙控制端在设备密钥或证书变化后出现的身份校验拒绝问题（ProofRejected 支持安全身份重绑）。",
+      "macOS 移除系统开机密码与 Touch ID 弹窗校验（无系统登录密码亦可正常使用），并统一连接密码与授权密码为单一「连接密码」，本机始终可切换查看与复制，重设不再要求输入旧密码。",
+      "全链路串流新增远端光标自动隐藏、双端分辨率统一与局域网高刷低延迟（最高 240 Hz）及浮层闪烁修复。",
+    ],
+  },
+  {
     title: "Windows 0.2.252 与 Android 0.3.367：雾面玻璃景深升级、安卓首页重构与社区入口",
     tag: "windows-0.2.252",
     date: "2026-12-04",

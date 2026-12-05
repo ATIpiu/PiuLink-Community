@@ -53,7 +53,7 @@ jobs:
             lipo "$matte" -verify_arch "$arch"
             codesign --verify --strict "$matte"
             engine="$app/Contents/Helpers/PiuLinkStream.app/Contents/MacOS/PiuLinkStream"
-            lipo "$engine" -verify_arch arm64 x86_64
+            lipo "$engine" -verify_arch "$arch"
             "$engine" --help > "$root/help.txt"
             test -s "$root/help.txt"
             host="$app/Contents/Helpers/PiuLinkHost.app"

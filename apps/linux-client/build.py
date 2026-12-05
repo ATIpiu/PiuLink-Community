@@ -40,8 +40,13 @@ def main():
             engine.mkdir(exist_ok=True)
             for name in engine_files:
                 shutil.copyfile(args.engine_payload / name, engine / name)
+        strip_bin = shutil.which("strip")
+        if strip_bin:
+            for candidate in (payload / "piulink-direct", payload / "engine/PiuLink-Stream"):
+                if candidate.is_file():
+                    subprocess.run([strip_bin, "--strip-unneeded", str(candidate)], check=True)
         staging_archive = Path(stage) / archive.name
-        with tarfile.open(staging_archive, "w:gz", compresslevel=5) as bundle:
+        with tarfile.open(staging_archive, "w:gz", compresslevel=9) as bundle:
             for item in sorted(payload.rglob("*")):
                 if item.is_file():
                     info = bundle.gettarinfo(str(item), str(item.relative_to(payload.parent)).replace("\\", "/"))

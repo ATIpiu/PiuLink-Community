@@ -30,12 +30,52 @@ CLIENT_SYMBOLS = {
 }
 
 
+MACHO_MAGIC = {
+    b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
+}
+
+
 def run(*args):
     subprocess.run(args, check=True)
 
 
 def sign(path, identity, *options):
     run("codesign", "--force", "--timestamp=none", "--sign", identity, *options, path)
+
+
+def is_macho(path):
+    try:
+        with path.open("rb") as binary:
+            return binary.read(4) in MACHO_MAGIC
+    except OSError:
+        return False
+
+
+def strip_macho_debug(path):
+    if is_macho(path):
+        subprocess.run(["xcrun", "strip", "-S", str(path)], capture_output=True)
+
+
+def thin_and_strip_macho(root, arch):
+    """Keep only the target slice and strip debug symbols before codesigning."""
+    for path in root.rglob("*"):
+        if not path.is_file() or path.is_symlink() or not is_macho(path):
+            continue
+        info = subprocess.run(["xcrun", "lipo", "-info", str(path)], capture_output=True, text=True)
+        if info.returncode == 0 and "Architectures in the fat file:" in info.stdout:
+            arches = info.stdout.rsplit(":", 1)[-1].split()
+            if arch in arches and len(arches) > 1:
+                thinned = path.with_name(f".{path.name}.thin.{arch}")
+                try:
+                    run("xcrun", "lipo", "-thin", arch, str(path), "-output", str(thinned))
+                    shutil.copymode(path, thinned)
+                    thinned.replace(path)
+                finally:
+                    thinned.unlink(missing_ok=True)
+        strip_macho_debug(path)
 
 
 def gamepad_profile_entitlements(profile):
@@ -147,6 +187,8 @@ def build_capture(bundle, capture, arch, identity):
             "-L", library.parent, "-lSvtAv1Enc", "-o", capture)
     if svt_av1.INSTALL_NAME not in svt_av1.load_commands(capture):
         raise RuntimeError("PiuLinkCapture is missing its local SVT-AV1 library reference.")
+    strip_macho_debug(library)
+    strip_macho_debug(capture)
     sign(library, identity)
     sign(capture, identity, "--identifier", "labs.atipiu.piulink.mac.capture")
     run("codesign", "--verify", "--strict", library)
@@ -183,6 +225,8 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
              NSLocalNetworkUsageDescription="Stream this Mac to a paired device on your network.")
     for executable in (host, directory_transfer, capture, audio, clipboard, microphone):
         run("xcrun", "lipo", executable, "-verify_arch", arch)
+    for binary_item in (host, directory_transfer, audio, clipboard, microphone):
+        strip_macho_debug(binary_item)
     sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture")
     if opus_archive is not None:
         opus = binaries / "libPiuLinkOpus.dylib"
@@ -191,6 +235,7 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
         run("xcrun", "clang", "-target", f"{arch}-apple-macos13.0", "-dynamiclib", "-Xlinker", "-force_load",
             "-Xlinker", opus_archive, "-install_name", "@loader_path/libPiuLinkOpus.dylib", *export_flags, "-o", opus)
         run("xcrun", "lipo", opus, "-verify_arch", arch)
+        strip_macho_debug(opus)
         sign(opus, identity)
     sign(clipboard, identity, "--identifier", "labs.atipiu.piulink.mac.clipboard")
     sign(microphone, identity, "--identifier", "labs.atipiu.piulink.mac.microphone")
@@ -200,6 +245,7 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
         run("xcrun", "clang", "-target", f"{arch}-apple-macos13.0", "-fobjc-arc", "-fblocks", "-O2",
             "-framework", "CoreGraphics", "-framework", "Foundation", HOST / "VirtualDisplay.m", "-o", virtual_display)
         run("xcrun", "lipo", virtual_display, "-verify_arch", arch)
+        strip_macho_debug(virtual_display)
         sign(virtual_display, identity, "--identifier", "labs.atipiu.piulink.mac.virtual-display")
     # Give macOS a stable bundle identifier for the Host's privacy permissions.
     sign_host(bundle, identity, gamepad_profile)
@@ -285,6 +331,7 @@ def main():
             matte_webview = helpers / "PiuLinkMatteWebView.dylib"
             (binaries / matte_webview.name).rename(matte_webview)
             run("xcrun", "lipo", matte_webview, "-verify_arch", arch)
+            strip_macho_debug(matte_webview)
             sign(matte_webview, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.matte-webview")
             # Keep managed assemblies out of the signed code directory. The
             # apphost resolves the assembly link and finds the runtime beside it.
@@ -295,6 +342,7 @@ def main():
                     entry.rename(managed / entry.name)
             tunnel = managed / "piulink-direct"
             run("xcrun", "lipo", tunnel, "-verify_arch", arch)
+            strip_macho_debug(tunnel)
             sign(tunnel, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.direct-tunnel")
             (binaries / "PiuLink.Mac.dll").symlink_to("../Resources/managed/PiuLink.Mac.dll")
             build_app_icon(resources / ICON_NAME)
@@ -306,10 +354,12 @@ def main():
             shutil.copy2(INSTALLERS.parent / "README.md", resources)
             receiver_copy = helpers / "PiuLinkStream.app"
             run("ditto", receiver, receiver_copy)
+            thin_and_strip_macho(receiver_copy, arch)
             sign(receiver_copy, args.sign_identity, "--deep")
             signer = helpers / "PiuLinkDeviceSigner"
             run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx12.0",
                 "-parse-as-library", "-O", INSTALLERS / "DeviceSigner.swift", "-o", signer)
+            strip_macho_debug(signer)
             sign(signer, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.device-signer")
             build_host(helpers / "PiuLinkHost.app", version, arch, output / "rust-target", args.sign_identity,
                        gamepad_profile, args.preview_virtual_displays, opus_archive)

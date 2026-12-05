@@ -18,14 +18,14 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.258](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.258) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.371](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.371) |
-| iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.6](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.6) |
-| 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.11](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.11) |
-| macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.14](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.14) |
-| Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [整合版 0.1.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) |
+| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.264](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.264) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.373](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.373) |
+| iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.14](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.14) |
+| 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.18](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.18) |
+| macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.22](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.22) |
+| Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [ARM64 客户端 0.1.22](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-client-0.1.22) / [整合版 0.1.1](https://github.com/ATIpiu/PiuLink-Community/releases/tag/rust-2026.11.28) |
 
-Android 0.3.371 与 Windows 0.2.258 全面升级一体式控制/被控分栏首页、被控端全量内嵌控制与高级自定义端口：全端（Windows、Android、macOS、iOS、Linux 整合版及鸿蒙控制端）统一默认 PiuLink 端口为 48989（客户端与被控端均支持高级自定义端口，扫描与裸 IP 连接优先采用本机设置，未开启时保持默认 48989）；Windows 客户端、Windows Host 与 Linux 整合版均重构为双栏等高磨砂布局，Windows 客户端新增内嵌被控端 4 分页设置直达虚拟屏/虚拟麦克风/OpenSSH/窗体修复与文件收发；各端同时移除 Windows Hello 弹窗改用本机连接密码并已全面统一至纯 Rust 直连隧道与增量更新引擎。
+Android 0.3.373 与 Windows 0.2.264 及苹果/鸿蒙/Linux ARM64 同步发布：全端已移除四位 PIN 码配对并统一默认 PiuLink 端口为 48989，修复 macOS 与鸿蒙身份重绑（ProofRejected），macOS 与 Windows 统一使用本机可见、可随时重设的单一连接密码（移除 OS 开机密码 / Windows Hello 弹窗），并支持远端光标自动隐藏、双端分辨率统一与高刷低延迟串流。
 
 1. Windows 安装整合版后打开 PiuLink。要连接别人，在首页输入邀请链接或电脑地址。要让别人连接自己，在首页分享邀请，再核对连接请求中的设备标识。Android 手机、平板和电视可选通用版。
 2. 第一次连接建议让两台设备使用同一局域网。在客户端发现或手动添加电脑，按提示在 Host 确认配对。
@@ -44,9 +44,9 @@ Android 0.3.371 与 Windows 0.2.258 全面升级一体式控制/被控分栏首�
 | Windows Client | 管理主机、启动桌面与游戏、设置串流画质，提供图形界面和命令行。 |
 | Android 手机、平板、电视 | 桌面和游戏串流、键鼠、触控、手柄。手机和平板另有桌面快捷栏、文件互传、麦克风回传和 SSH 终端。 |
 | Linux Host / Client | 控制端提供 amd64 和 arm64 的 DEB 及便携压缩包，需另装 Moonlight Qt。Ubuntu 26.04 amd64 被控端也提供 DEB 及压缩包。 |
-| macOS | 0.1.14 内置串流接收引擎和直连工具。应用未签名、未公证。macOS 构建机已验证解压后的接收器能启动，个人 Mac 的影音串流尚待实测。 |
-| iOS / iPadOS | 0.1.6 提供 ARM64 未签名 IPA，支持 iOS / iPadOS 15 及以上。iPhone 模拟器完成桌面影音和输入验证；真机安装前需自行签名。 |
-| HarmonyOS NEXT | 原生客户端 0.1.11 提供 ARM64 / x86_64 未签名 HAP。API 24 模拟器已安装并发现局域网主机。 |
+| macOS | 0.1.22 内置串流接收引擎和直连工具。应用未签名、未公证。macOS 构建机已验证解压后的接收器能启动，个人 Mac 的影音串流尚待实测。 |
+| iOS / iPadOS | 0.1.14 提供 ARM64 未签名 IPA，支持 iOS / iPadOS 15 及以上。iPhone 模拟器完成桌面影音和输入验证；真机安装前需自行签名。 |
+| HarmonyOS NEXT | 原生客户端 0.1.18 提供 ARM64 / x86_64 未签名 HAP。API 24 模拟器已安装并发现局域网主机。 |
 
 主播目前预算有限，手头没有用于实测的苹果设备。
 
