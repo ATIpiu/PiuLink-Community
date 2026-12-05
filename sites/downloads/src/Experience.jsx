@@ -3,6 +3,7 @@ import "@fontsource-variable/geist";
 import "@fontsource/instrument-serif/latin-400-italic.css";
 import { edition, platformFor, platforms, repository } from "./catalog.js";
 import { MirrorLink } from "./MirrorLink.jsx";
+import { MIRRORS, MirrorProvider, useMirrors } from "./mirrors.jsx";
 import { Icon } from "./Icons.jsx";
 import { LunarStage } from "./LunarStage.jsx";
 import { Announcements } from "./Announcements.jsx";
@@ -22,6 +23,143 @@ function Brand() {
       <img src={base + "piulink.svg"} alt="" />
       PiuLink
     </span>
+  );
+}
+
+function HeroRouteHint() {
+  const { mode, results, probing, activeMirror } = useMirrors();
+  const entry = results[activeMirror.id];
+  let summary;
+  if (activeMirror.direct) {
+    summary = "GitHub 官方直连";
+  } else if (entry?.status === "ok" && typeof entry.ms === "number") {
+    summary = `${activeMirror.name}（${entry.ms} ms）`;
+  } else if (mode === "auto" && probing) {
+    summary = `${activeMirror.name}（测速中…）`;
+  } else {
+    summary = activeMirror.name;
+  }
+  return (
+    <p className="hero-route" aria-live="polite">
+      <span>下载线路：{summary}</span>
+      <a href="#mirror-selector">切换镜像 / 测速</a>
+    </p>
+  );
+}
+
+function MirrorSelector() {
+  const {
+    mode,
+    setMode,
+    results,
+    probing,
+    fastestMirror,
+    activeMirror,
+    runSpeedTest,
+  } = useMirrors();
+
+  function summaryText() {
+    if (probing && mode === "auto") {
+      if (fastestMirror) {
+        return `测速中 · 暂选最快：${fastestMirror.name}（${results[fastestMirror.id]?.ms} ms）`;
+      }
+      return "正在测速并自动选择最快镜像…";
+    }
+    if (activeMirror.direct) {
+      return mode === "direct"
+        ? "当前已手动选择：GitHub 官方直连"
+        : "镜像暂不可达，已自动回退：GitHub 官方直连";
+    }
+    const ms = results[activeMirror.id]?.ms;
+    const msPart = typeof ms === "number" ? ` · ${ms} ms` : "";
+    return mode === "auto"
+      ? `自动最快 · ${activeMirror.name}${msPart}`
+      : `手动选择 · ${activeMirror.name}${msPart}`;
+  }
+
+  function badgeFor(mirror) {
+    if (mirror.direct) {
+      return { text: "官方", cls: "mirror-ms official" };
+    }
+    const entry = results[mirror.id];
+    if (!entry || entry.status === "idle" || entry.status === "probing") {
+      return { text: "测速中", cls: "mirror-ms" };
+    }
+    if (entry.status === "error" || typeof entry.ms !== "number") {
+      return { text: "不可用", cls: "mirror-ms fail" };
+    }
+    const cls =
+      entry.ms < 900
+        ? "mirror-ms fast"
+        : entry.ms < 2000
+          ? "mirror-ms mid"
+          : "mirror-ms slow";
+    return { text: `${entry.ms} ms`, cls };
+  }
+
+  return (
+    <div id="mirror-selector" className="mirror-bar">
+      <div className="mirror-bar-head">
+        <div className="mirror-bar-title">
+          <strong>下载加速镜像</strong>
+          <span className="mirror-summary" aria-live="polite">
+            {summaryText()}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="mirror-retest"
+          disabled={probing}
+          onClick={runSpeedTest}
+        >
+          {probing ? "测速中…" : "重新测速"}
+        </button>
+      </div>
+      <div
+        className="mirror-list"
+        role="radiogroup"
+        aria-label="选择下载镜像"
+      >
+        <button
+          type="button"
+          role="radio"
+          aria-checked={mode === "auto"}
+          className="mirror-chip"
+          onClick={() => setMode("auto")}
+        >
+          <span>自动最快</span>
+          {fastestMirror && typeof results[fastestMirror.id]?.ms === "number" && (
+            <span className="mirror-ms fast">
+              {results[fastestMirror.id].ms} ms
+            </span>
+          )}
+        </button>
+        {MIRRORS.map((m) => {
+          const badge = badgeFor(m);
+          const isAutoActive =
+            mode === "auto" && activeMirror.id === m.id;
+          return (
+            <button
+              key={m.id}
+              type="button"
+              role="radio"
+              aria-checked={mode === m.id}
+              className={
+                "mirror-chip" + (isAutoActive ? " is-active-auto" : "")
+              }
+              title={m.host}
+              onClick={() => setMode(m.id)}
+            >
+              <span>{m.name}</span>
+              <span className={badge.cls}>{badge.text}</span>
+            </button>
+          );
+        })}
+      </div>
+      <p className="mirror-note">
+        所有加速镜像均在浏览器内完成 SHA-256 校验，确保与 GitHub 官方发布包完全一致；点击任意线路可手动切换。
+      </p>
+    </div>
   );
 }
 
@@ -150,6 +288,7 @@ function Hero({ selected, setSystem, playFilm }) {
               <small>{device.detail}{device.file?.bytes && ` · ${(device.file.bytes / 1048576).toFixed(1)} MiB`}</small>
             </span>
           </div>
+          {device.file && <HeroRouteHint />}
           <div className="quark-alternative">
             <a href="https://pan.quark.cn/s/90799fc7723a">网速慢？前往夸克网盘下载</a>
             <span>网盘提供安装包归档，请优先选择适合设备的最新版本。</span>
@@ -296,6 +435,7 @@ function Downloads({ selected, setSystem }) {
         </a>
       </div>
       <div className="platform-picker">
+        <MirrorSelector />
         <div
           className="platform-rail"
           role="tablist"
@@ -1100,7 +1240,8 @@ export function Experience() {
     history.replaceState(null, "", url);
   }
   return (
-    <div ref={page} className="site">
+    <MirrorProvider>
+      <div ref={page} className="site">
       <a className="skip" href="#downloads">
         跳到安装包
       </a>
@@ -1141,6 +1282,7 @@ export function Experience() {
           <a href="https://svs.gsfc.nasa.gov/4720/">月面数据 · NASA SVS</a>
         </nav>
       </footer>
-    </div>
+      </div>
+    </MirrorProvider>
   );
 }
