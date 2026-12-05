@@ -47,6 +47,37 @@ def _qt_pem(value):
     return value.replace("\\r", "\r").replace("\\n", "\n")
 
 
+def _qt_encode_pem(pem_text):
+    escaped = pem_text.replace("\r", "\\r").replace("\n", "\\n")
+    return f'"@ByteArray({escaped})"'
+
+
+def _write_portable_qt_ini(home, cert_pem, key_pem, unique_id, host_entry=None):
+    ini_dir = home / "moonlight-stream.com"
+    ini_dir.mkdir(parents=True, exist_ok=True)
+    ini_path = ini_dir / "Moonlight.ini"
+    lines = [
+        "[General]",
+        f"certificate={_qt_encode_pem(cert_pem)}",
+        f"key={_qt_encode_pem(key_pem)}",
+        f"uniqueid={unique_id}",
+    ]
+    if host_entry is not None:
+        lines.extend([
+            "",
+            "[hosts]",
+            f"1\\hostname={host_entry['address']}",
+            f"1\\manualaddress={host_entry['address']}",
+            f"1\\manualport={host_entry['port']}",
+            f"1\\srvcert={_qt_encode_pem(host_entry['srvcert_pem'])}",
+            f"1\\uuid={host_entry['uuid']}",
+            "size=1",
+        ])
+    if ini_path.exists():
+        ini_path.unlink()
+    _write_private(ini_path, ("\n".join(lines) + "\n").encode("utf-8"))
+
+
 def _read_frame(stream):
     header = stream.read(4)
     if len(header) != 4:
@@ -76,19 +107,30 @@ class ProtectedAccess:
         self.display_id = display_id
         self.home = home
 
-        settings = configparser.RawConfigParser()
-        with (home / "moonlight-stream.com/Moonlight.ini").open(encoding="utf-8") as ini:
-            settings.read_file(ini)
-        host_pem = (home / "host/host.pem").read_bytes()
-        self.host_der = ssl.PEM_cert_to_DER_cert(host_pem.decode("ascii"))
-        public_pem = _openssl("x509", "-noout", "-pubkey", data=host_pem)
+        tmp_key = home / "protected-loopback-init-key.pem"
+        tmp_cert = home / "protected-loopback-init-cert.pem"
+        _openssl(
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-subj", "/CN=Moonlight", "-days", "1",
+            "-keyout", str(tmp_key), "-out", str(tmp_cert),
+        )
+        try:
+            self.client_cert_pem = tmp_cert.read_text(encoding="ascii")
+            self.client_key_pem = tmp_key.read_text(encoding="ascii")
+        finally:
+            tmp_cert.unlink(missing_ok=True)
+            tmp_key.unlink(missing_ok=True)
+        self.unique_id = uuid.uuid4().hex[:16]
+        _write_portable_qt_ini(home, self.client_cert_pem, self.client_key_pem, self.unique_id)
+
+        self.host_pem_text = (home / "host/host.pem").read_text(encoding="ascii")
+        self.host_der = ssl.PEM_cert_to_DER_cert(self.host_pem_text)
+        public_pem = _openssl("x509", "-noout", "-pubkey", data=self.host_pem_text.encode("ascii"))
         self.host_pin = _fingerprint(_openssl("pkey", "-pubin", "-outform", "der", data=public_pem))
 
-        certificate = _qt_pem(settings["General"]["certificate"])
-        key = _qt_pem(settings["General"]["key"])
-        self.owner = _fingerprint(ssl.PEM_cert_to_DER_cert(certificate))
+        self.owner = _fingerprint(ssl.PEM_cert_to_DER_cert(self.client_cert_pem))
         identity = home / "protected-loopback-client.pem"
-        _write_private(identity, (certificate + "\n" + key).encode("ascii"))
+        _write_private(identity, (self.client_cert_pem + "\n" + self.client_key_pem).encode("ascii"))
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self.tls.check_hostname = False
         self.tls.verify_mode = ssl.CERT_NONE
@@ -101,19 +143,20 @@ class ProtectedAccess:
         _write_private(self.signing_key, _openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout"))
         self.public_key = _openssl("pkey", "-pubout", "-outform", "der", "-in", str(self.signing_key))
 
-    def enroll_qt(self, launch_fn, client, host_id, port):
+    def enroll_qt(self, host_id, port):
         """Record the verified Host TLS pin in the isolated Qt settings."""
-        enroll = launch_fn(
-            client,
-            "--piulink-access-enroll",
-            str(uuid.UUID(host_id)),
-            self.address,
-            str(port),
-            base64.b64encode(self.host_der).decode("ascii"),
-            self.owner,
-            qt_command=True,
+        _write_portable_qt_ini(
+            self.home,
+            self.client_cert_pem,
+            self.client_key_pem,
+            self.unique_id,
+            host_entry={
+                "uuid": str(uuid.UUID(host_id)),
+                "address": self.address,
+                "port": port,
+                "srvcert_pem": self.host_pem_text,
+            },
         )
-        enroll.success(15)
         settings = configparser.RawConfigParser()
         with (self.home / "moonlight-stream.com/Moonlight.ini").open(encoding="utf-8") as ini:
             settings.read_file(ini)
@@ -123,13 +166,13 @@ class ProtectedAccess:
         if self.host_der not in [ssl.PEM_cert_to_DER_cert(pin) for pin in pins if pin]:
             raise RuntimeError("The isolated Qt identity did not pin the fixture Host.")
 
-    def authorize_and_enroll(self, launch_fn, client, host_id, port):
+    def authorize_and_enroll(self, host_id, port):
         """Approve the Qt client identity via DeviceAccess and enroll its pinned host cert."""
         lease = self.prepare()
-        self.enroll_qt(launch_fn, client, host_id, port)
+        self.enroll_qt(host_id, port)
         return lease
 
-    def verify_and_prepare(self, launch_fn, client, host_id, port):
+    def verify_and_prepare(self, host_id, port):
         """Check protected admission, enroll Qt, and return a fresh prepared lease."""
         if self._local("Device", "devices")["devices"]:
             raise RuntimeError("Expected an empty device list before protected device access.")
@@ -152,7 +195,7 @@ class ProtectedAccess:
                 200, {"status": "accepted"}):
             raise RuntimeError("The fixture Host did not release the prepared display.")
         self._require_permit(permit)
-        self.enroll_qt(launch_fn, client, host_id, port)
+        self.enroll_qt(host_id, port)
         return self.prepare()
 
     def prepare(self):

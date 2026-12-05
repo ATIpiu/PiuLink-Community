@@ -317,16 +317,14 @@ def main():
                 owner_files = set(virtual_root.glob("virtual-*.json"))
                 if created.get("ok") is not True or len(owner_files) != 1:
                     raise RuntimeError(f"The local owner could not create a synthetic display: {created}")
-            init = launch(client, "--piulink-access-init", qt_command=True)
-            init.success(15)
             from host_loopback_access import ProtectedAccess
             display_id = displays[0]["id"]
             protected_access = ProtectedAccess(server, home, port, display_id, address)
             if args.verify_protected_access:
-                first_lease = protected_access.verify_and_prepare(launch, client, host_id, port)
+                first_lease = protected_access.verify_and_prepare(host_id, port)
                 print("Protected Host rejected denied or reused approval and accepted a one-time permit", flush=True)
             else:
-                first_lease = protected_access.authorize_and_enroll(launch, client, host_id, port)
+                first_lease = protected_access.authorize_and_enroll(host_id, port)
             browser = launch(client, "list", endpoint, qt_command=True)
             browser.success(25)
             if any(line.strip() == "Desktop" for line in browser.tail):
