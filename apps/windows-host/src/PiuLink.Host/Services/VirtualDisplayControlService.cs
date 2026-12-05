@@ -93,10 +93,76 @@ internal sealed partial class VirtualDisplayControlService
                 problemCode == 0 ? null : problemCode));
         }
 
+        return SelectCandidate(candidates);
+    }
+
+    internal static VirtualDisplayDeviceStatus SelectCandidate(IReadOnlyList<VirtualDisplayDeviceStatus> candidates)
+    {
         var present = candidates.Where(candidate => candidate.StateKnown).ToArray();
-        if (present.Length > 1) return new(true, present.Any(candidate => candidate.Enabled), null,
-            "Multiple virtual display instances; choose an instance before changing driver state.", null) { StateKnown = false };
+        if (present.Length > 1)
+        {
+            var bundled = present.FirstOrDefault(candidate =>
+                string.Equals(candidate.InstanceId, VirtualDisplaySetup.InstanceId, StringComparison.OrdinalIgnoreCase));
+            if (bundled is not null)
+            {
+                return bundled;
+            }
+            var enabledOnly = present.Where(candidate => candidate.Enabled).ToArray();
+            if (enabledOnly.Length == 1)
+            {
+                return enabledOnly[0];
+            }
+            if (enabledOnly.Length == 0)
+            {
+                return present.FirstOrDefault(candidate => candidate.ProblemCode is null or CmProbDisabled)
+                    ?? present[^1];
+            }
+            return new(true, true, null,
+                "Multiple virtual display instances; choose an instance before changing driver state.", null) { StateKnown = false };
+        }
         return present.FirstOrDefault() ?? candidates.FirstOrDefault() ?? MissingStatus();
+    }
+
+    internal static string[] GetConflictingVirtualDisplayAdapters()
+    {
+        using var displayRoot = Registry.LocalMachine.OpenSubKey(EnumRoot);
+        if (displayRoot is null) return [];
+
+        var activeConflicts = new List<string>();
+        foreach (var deviceKeyName in displayRoot.GetSubKeyNames())
+        {
+            var instanceId = $@"ROOT\DISPLAY\{deviceKeyName}";
+            using var deviceKey = displayRoot.OpenSubKey(deviceKeyName);
+            if (deviceKey is null || HasAllowedHardwareId(deviceKey))
+            {
+                continue;
+            }
+
+            if (CM_Locate_DevNode(out var deviceNode, instanceId, 0) != CrSuccess ||
+                CM_Get_DevNode_Status(out var nodeStatus, out var problemCode, deviceNode, 0) != CrSuccess)
+            {
+                continue;
+            }
+
+            if (problemCode == CmProbDisabled || (nodeStatus & DnStarted) == 0)
+            {
+                continue;
+            }
+
+            var name = deviceKey.GetValue("FriendlyName") as string
+                ?? deviceKey.GetValue("DeviceDesc") as string
+                ?? instanceId;
+            var semi = name.LastIndexOf(';');
+            if (semi >= 0 && semi + 1 < name.Length)
+            {
+                name = name[(semi + 1)..];
+            }
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                activeConflicts.Add(name.Trim());
+            }
+        }
+        return activeConflicts.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     public async Task<VirtualDisplayActionResult> SetEnabledAsync(
@@ -181,6 +247,25 @@ internal sealed partial class VirtualDisplayControlService
         }
 
         var succeeded = after.StateKnown && after.Installed && after.InstanceId == before.InstanceId && after.Enabled == enabled;
+        if (succeeded && enabled)
+        {
+            var monitorAvailable = DisplayTopologyService.HasAvailableVirtualTarget();
+            for (var attempt = 0; attempt < 10 && !monitorAvailable; attempt++)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(300), cancellationToken);
+                monitorAvailable = DisplayTopologyService.HasAvailableVirtualTarget();
+            }
+
+            if (!monitorAvailable)
+            {
+                var conflicts = GetConflictingVirtualDisplayAdapters();
+                var message = conflicts.Length > 0
+                    ? $"Virtual display driver started, but Windows did not attach a monitor (conflicting virtual adapter active: {string.Join(", ", conflicts)}). Disable conflicting adapters in Device Manager and retry."
+                    : "Virtual display driver started, but Windows did not attach a virtual monitor. Check vdd_settings.xml or restart the driver.";
+                return new VirtualDisplayActionResult(false, false, message, after);
+            }
+        }
+
         return new VirtualDisplayActionResult(
             succeeded,
             false,

@@ -36,6 +36,9 @@ internal static partial class DisplayTopologyService
     public static string[] GetActiveVirtualTargets() => GetActiveVirtualDisplays()
         .Select(display => display.DevicePath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
+    internal static bool HasAvailableVirtualTarget() =>
+        ReadTopology(AllPaths).Paths.Any(path => path.Target.Available != 0 && IsVirtual(path));
+
     internal static ActiveVirtualDisplay[] GetActiveVirtualDisplays() => ReadActive().Paths
         .Select(path =>
         {

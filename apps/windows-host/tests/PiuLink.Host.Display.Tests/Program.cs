@@ -39,6 +39,24 @@ Require(Marshal.SizeOf<Mode>() == 64, "DISPLAYCONFIG_MODE_INFO layout mismatch")
 Require(DisplayTopologyService.IsVirtualIdentity(
         "S2719DGF", "GameViewer Virtual Display Adapter", @"Root\GameViewerIddDriver"),
     "A virtual adapter with a spoofed physical monitor EDID was misclassified");
+
+// VirtualDisplayControlService multi-instance selection
+var vddDisabled0 = new VirtualDisplayDeviceStatus(true, false, @"ROOT\DISPLAY\0000", "Virtual Display Driver", 22);
+var vddDisabled2 = new VirtualDisplayDeviceStatus(true, false, @"ROOT\DISPLAY\0002", "Virtual Display Driver", 22);
+var vddBroken = new VirtualDisplayDeviceStatus(true, false, @"ROOT\DISPLAY\0004", "Virtual Display Driver", 43);
+var vddEnabled2 = new VirtualDisplayDeviceStatus(true, true, @"ROOT\DISPLAY\0002", "Virtual Display Driver", null);
+var vddPiulink = new VirtualDisplayDeviceStatus(true, false, VirtualDisplaySetup.InstanceId, VirtualDisplaySetup.Name, 22);
+
+Require(VirtualDisplayControlService.SelectCandidate([vddDisabled0, vddPiulink, vddEnabled2]).InstanceId == VirtualDisplaySetup.InstanceId,
+    "Bundled ROOT\\DISPLAY\\PIULINK instance must take precedence");
+Require(VirtualDisplayControlService.SelectCandidate([vddDisabled0, vddEnabled2]).InstanceId == @"ROOT\DISPLAY\0002",
+    "Single enabled virtual display instance must be selected");
+Require(VirtualDisplayControlService.SelectCandidate([vddDisabled0, vddDisabled2]) is { StateKnown: true, InstanceId: @"ROOT\DISPLAY\0000" or @"ROOT\DISPLAY\0002" },
+    "Multiple disabled virtual display instances must still resolve to a controllable instance");
+Require(VirtualDisplayControlService.SelectCandidate([vddBroken, vddDisabled2]).InstanceId == @"ROOT\DISPLAY\0002",
+    "Disabled problem-free instance must be preferred over a broken instance");
+Require(!VirtualDisplayControlService.SelectCandidate([vddEnabled2, new VirtualDisplayDeviceStatus(true, true, @"ROOT\DISPLAY\0005", "Virtual Display Driver", null)]).StateKnown,
+    "Multiple simultaneously enabled virtual display instances must require disambiguation");
 Require(DisplayTopologyService.IsVirtualIdentity(
         "VDD by MTT", "Virtual Display Driver", @"Root\MttVDD"),
     "The supported MTT virtual display was misclassified");

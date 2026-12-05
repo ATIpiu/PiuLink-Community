@@ -14,6 +14,8 @@
     <ProjectReference Include="../../src/PiuLink.Host.Core/PiuLink.Host.Core.csproj" />
     <Compile Include="../../src/PiuLink.Host/Services/PhysicalDisplayRecoveryPolicy.cs" Link="PhysicalDisplayRecoveryPolicy.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/DesktopRecoveryTracker.cs" Link="DesktopRecoveryTracker.cs" />
+    <Compile Include="../../src/PiuLink.Host/Services/VirtualDisplayControlService.cs" Link="VirtualDisplayControlService.cs" />
+    <Compile Include="../../src/PiuLink.Host/Services/VirtualDisplaySetup.cs" Link="VirtualDisplaySetup.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/DisplayTopologyService.cs" Link="DisplayTopologyService.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/DisplayTopologyService.Session.cs" Link="DisplayTopologyService.Session.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/DisplayTopologyService.WindowPlacement.cs" Link="DisplayTopologyService.WindowPlacement.cs" />

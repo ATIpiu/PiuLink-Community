@@ -3605,6 +3605,20 @@ public partial class MainWindow : Window
 
         if (status.Enabled)
         {
+            if (!DisplayTopologyService.HasAvailableVirtualTarget())
+            {
+                var conflicts = VirtualDisplayControlService.GetConflictingVirtualDisplayAdapters();
+                VirtualDisplayManagerStatusText.Text = UiText("Virtual display driver started · no monitor attached");
+                VirtualDisplayManagerStatusDetail.Text = conflicts.Length > 0
+                    ? string.Format(UiText("Conflicting virtual adapter(s) active: {0}. Disable them in Device Manager, then disable and re-enable the virtual display."), string.Join(", ", conflicts))
+                    : UiText("The driver is running, but Windows did not attach a virtual monitor. Disable and re-enable it or check vdd_settings.xml.");
+                VirtualDisplayManagerStateLabel.Text = UiText("No monitor");
+                VirtualDisplayManagerStatusDot.Background = ResourceBrush("WarningBrush");
+                CreateVirtualDisplayButton.IsEnabled = false;
+                DisableVirtualDisplayButton.IsEnabled = !_virtualDisplayBusy;
+                return;
+            }
+
             var idle = UsesExclusiveVirtualDesktop && DisplayTopologyService.IsPhysicalDesktopOnly();
             VirtualDisplayManagerStatusText.Text = UiText(idle ? "Virtual display is ready for streaming" : "Virtual display is active");
             VirtualDisplayManagerStatusDetail.Text = UiText(idle
