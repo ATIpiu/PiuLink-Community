@@ -444,7 +444,7 @@ pub(crate) mod tests {
         for (w, h, fps) in [
             (1281, 720, 60),
             (1280, 721, 60),
-            (1280, 720, 121),
+            (1280, 720, 241),
             (1280, 720, 10),
         ] {
             assert_eq!(displays.create(w, h, fps), Err("invalid_display_mode"));

@@ -4991,10 +4991,10 @@ mod tests {
                 "display_mode_unavailable",
             ),
             (
-                mode(session, key, 1920, 144),
+                mode(session, key, 1920, 241),
                 channel,
-                409,
-                "display_mode_unavailable",
+                400,
+                "invalid_request",
             ),
         ] {
             assert_eq!(post(command, route), (status, json!({"error":error})));

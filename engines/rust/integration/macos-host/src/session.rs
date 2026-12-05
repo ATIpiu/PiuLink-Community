@@ -2483,10 +2483,11 @@ pub(crate) mod tests {
         );
         assert!(Mode::parse("64x64x1").is_ok());
         assert!(Mode::parse("3840x2160x120").is_ok());
+        assert!(Mode::parse("3840x2160x240").is_ok());
         assert!(Mode::parse("62x720x30").is_err());
         assert!(Mode::parse("1280x62x30").is_err());
         assert!(Mode::parse("3840x2162x120").is_err());
-        assert!(Mode::parse("3840x2160x121").is_err());
+        assert!(Mode::parse("3840x2160x241").is_err());
         assert!(Mode::parse("4096x720x60").is_err());
         assert!(Mode::parse("1281x720x60").is_err());
         assert!(Mode::parse("1280x720x60x1").is_err());
