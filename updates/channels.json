@@ -40,20 +40,20 @@
     "mapSha256": "f68b78e33b75b933d15e0fb53b6419425194fad4771c3cd260f7241afc1e359a"
   },
   "mac-arm64": {
-    "version": "0.1.23",
-    "tag": "macos-0.1.23",
-    "name": "PiuLink-Mac-0.1.23-osx-arm64-unsigned.zip",
-    "bytes": 75232151,
-    "sha256": "a205b7746daf3237fd256b1023c32c711375996195eb53958e5f1b00bc86efc5",
-    "mapSha256": "dd98228e03954c7193888fd07230c495bf9b3666de5ea906513b386aedeed383"
+    "version": "0.1.24",
+    "tag": "macos-0.1.24",
+    "name": "PiuLink-Mac-0.1.24-osx-arm64-unsigned.zip",
+    "bytes": 75371607,
+    "sha256": "d12b173bfe1842c524770216c08e6c531b6dc19044226df558df5c046225d1d0",
+    "mapSha256": "094f703829787be0d7e35bdb88d05d0b766ee22102115ec9c4a56a8463803ae8"
   },
   "mac-x64": {
-    "version": "0.1.23",
-    "tag": "macos-0.1.23",
-    "name": "PiuLink-Mac-0.1.23-osx-x64-unsigned.zip",
-    "bytes": 82272615,
-    "sha256": "aba6b6c412d4c1ec2e50493a78cd15c06d75aa35073a8efa6426856444cfb01c",
-    "mapSha256": "c92644668237a76e7468531a972d7ce810c19ab8c3b91e3e714b377196b000e3"
+    "version": "0.1.24",
+    "tag": "macos-0.1.24",
+    "name": "PiuLink-Mac-0.1.24-osx-x64-unsigned.zip",
+    "bytes": 82421416,
+    "sha256": "d973a51f3e4106e83503d7e635a3be2481d9a95ec0c6ba8c302f94d360cda808",
+    "mapSha256": "40193f296e95c743badc615ab271b49867f86afd9b4d5c385af2086608180467"
   },
   "mac-universal": {
     "version": "0.1.19",
