@@ -124,15 +124,25 @@ internal sealed partial class VirtualDisplayControlService
         return present.FirstOrDefault() ?? candidates.FirstOrDefault() ?? MissingStatus();
     }
 
-    internal static string[] GetConflictingVirtualDisplayAdapters()
+    internal static string[] GetConflictingVirtualDisplayAdapters() =>
+        EnumerateConflictingVirtualDisplayAdapters()
+            .Select(item => item.DisplayName)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+    private static (string InstanceId, string DisplayName)[] EnumerateConflictingVirtualDisplayAdapters()
     {
         using var displayRoot = Registry.LocalMachine.OpenSubKey(EnumRoot);
         if (displayRoot is null) return [];
 
-        var activeConflicts = new List<string>();
+        var activeConflicts = new List<(string InstanceId, string DisplayName)>();
         foreach (var deviceKeyName in displayRoot.GetSubKeyNames())
         {
             var instanceId = $@"ROOT\DISPLAY\{deviceKeyName}";
+            if (!AllowedInstanceId().IsMatch(instanceId))
+            {
+                continue;
+            }
             using var deviceKey = displayRoot.OpenSubKey(deviceKeyName);
             if (deviceKey is null || HasAllowedHardwareId(deviceKey))
             {
@@ -158,12 +168,9 @@ internal sealed partial class VirtualDisplayControlService
             {
                 name = name[(semi + 1)..];
             }
-            if (!string.IsNullOrWhiteSpace(name))
-            {
-                activeConflicts.Add(name.Trim());
-            }
+            activeConflicts.Add((instanceId, string.IsNullOrWhiteSpace(name) ? instanceId : name.Trim()));
         }
-        return activeConflicts.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        return activeConflicts.ToArray();
     }
 
     public async Task<VirtualDisplayActionResult> SetEnabledAsync(
@@ -180,7 +187,8 @@ internal sealed partial class VirtualDisplayControlService
                 before);
         }
 
-        if (before.Enabled == enabled)
+        if (before.Enabled == enabled &&
+            (!enabled || DisplayTopologyService.HasAvailableVirtualTarget()))
         {
             return new VirtualDisplayActionResult(
                 true,
@@ -199,15 +207,34 @@ internal sealed partial class VirtualDisplayControlService
                 before);
         }
 
-        var verb = enabled ? "/enable-device" : "/disable-device";
-        var startInfo = new ProcessStartInfo
+        var conflicts = enabled ? EnumerateConflictingVirtualDisplayAdapters() : [];
+        var needsRestartWithoutMonitor = enabled && before.Enabled;
+        ProcessStartInfo startInfo;
+        if (enabled && (conflicts.Length > 0 || needsRestartWithoutMonitor))
         {
-            FileName = Path.Combine(Environment.SystemDirectory, "pnputil.exe"),
-            Arguments = $"{verb} \"{before.InstanceId}\"",
-            UseShellExecute = true,
-            Verb = "runas",
-            WindowStyle = ProcessWindowStyle.Hidden
-        };
+            var script = BuildIsolatedEnableScript(before.InstanceId, conflicts.Select(c => c.InstanceId).ToArray());
+            var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
+            startInfo = new ProcessStartInfo
+            {
+                FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+                Arguments = $"-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}",
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+        }
+        else
+        {
+            var verb = enabled ? "/enable-device" : "/disable-device";
+            startInfo = new ProcessStartInfo
+            {
+                FileName = Path.Combine(Environment.SystemDirectory, "pnputil.exe"),
+                Arguments = $"{verb} \"{before.InstanceId}\"",
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+        }
 
         try
         {
@@ -259,9 +286,9 @@ internal sealed partial class VirtualDisplayControlService
 
             if (!monitorAvailable)
             {
-                var conflicts = GetConflictingVirtualDisplayAdapters();
-                var message = conflicts.Length > 0
-                    ? $"Virtual display driver started, but Windows did not attach a monitor (conflicting virtual adapter active: {string.Join(", ", conflicts)}). Disable conflicting adapters in Device Manager and retry."
+                var remainingConflicts = GetConflictingVirtualDisplayAdapters();
+                var message = remainingConflicts.Length > 0
+                    ? $"Virtual display driver started, but Windows did not attach a monitor (conflicting virtual adapter active: {string.Join(", ", remainingConflicts)}). Disable conflicting adapters in Device Manager and retry."
                     : "Virtual display driver started, but Windows did not attach a virtual monitor. Check vdd_settings.xml or restart the driver.";
                 return new VirtualDisplayActionResult(false, false, message, after);
             }
@@ -276,6 +303,43 @@ internal sealed partial class VirtualDisplayControlService
                     : "Virtual display closed safely."
                 : "Windows accepted the request, but the display state did not change.",
             after);
+    }
+
+    internal static string BuildIsolatedEnableScript(string targetInstanceId, IReadOnlyList<string> conflictInstanceIds)
+    {
+        if (!AllowedInstanceId().IsMatch(targetInstanceId))
+            throw new ArgumentException("Invalid virtual display instance id.", nameof(targetInstanceId));
+
+        var validConflicts = conflictInstanceIds
+            .Where(id => AllowedInstanceId().IsMatch(id) &&
+                         !string.Equals(id, targetInstanceId, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        var conflictList = validConflicts.Length == 0
+            ? "@()"
+            : $"@({string.Join(",", validConflicts.Select(id => $"'{id}'"))})";
+
+        return string.Join('\n',
+            $"$target = '{targetInstanceId}'",
+            $"$conflicts = {conflictList}",
+            "$disabled = @()",
+            "try {",
+            "  foreach ($id in $conflicts) {",
+            "    & pnputil.exe /disable-device $id | Out-Null",
+            "    if ($LASTEXITCODE -eq 0) { $disabled += $id }",
+            "  }",
+            "  & pnputil.exe /disable-device $target | Out-Null",
+            "  Start-Sleep -Milliseconds 300",
+            "  & pnputil.exe /enable-device $target | Out-Null",
+            "  $ec = $LASTEXITCODE",
+            "  if ($ec -eq 0) { Start-Sleep -Milliseconds 1500 }",
+            "  exit $ec",
+            "} finally {",
+            "  foreach ($id in $disabled) {",
+            "    & pnputil.exe /enable-device $id | Out-Null",
+            "  }",
+            "}");
     }
 
     public async Task InstallFromWinGetAsync(CancellationToken cancellationToken = default)

@@ -3614,7 +3614,7 @@ public partial class MainWindow : Window
                     : UiText("The driver is running, but Windows did not attach a virtual monitor. Disable and re-enable it or check vdd_settings.xml.");
                 VirtualDisplayManagerStateLabel.Text = UiText("No monitor");
                 VirtualDisplayManagerStatusDot.Background = ResourceBrush("WarningBrush");
-                CreateVirtualDisplayButton.IsEnabled = false;
+                CreateVirtualDisplayButton.IsEnabled = !_virtualDisplayBusy;
                 DisableVirtualDisplayButton.IsEnabled = !_virtualDisplayBusy;
                 return;
             }

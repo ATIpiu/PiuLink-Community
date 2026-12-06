@@ -57,6 +57,11 @@ Require(VirtualDisplayControlService.SelectCandidate([vddBroken, vddDisabled2]).
     "Disabled problem-free instance must be preferred over a broken instance");
 Require(!VirtualDisplayControlService.SelectCandidate([vddEnabled2, new VirtualDisplayDeviceStatus(true, true, @"ROOT\DISPLAY\0005", "Virtual Display Driver", null)]).StateKnown,
     "Multiple simultaneously enabled virtual display instances must require disambiguation");
+var isolatedScript = VirtualDisplayControlService.BuildIsolatedEnableScript(
+    @"ROOT\DISPLAY\0000", [@"ROOT\DISPLAY\0001", @"ROOT\DISPLAY\0003", @"ROOT\DISPLAY\0000"]);
+Require(isolatedScript.Contains("'ROOT\\DISPLAY\\0001','ROOT\\DISPLAY\\0003'") &&
+        isolatedScript.Contains("finally {"),
+    "Isolated enable script must temporarily disable conflicting adapters and restore them in finally");
 Require(DisplayTopologyService.IsVirtualIdentity(
         "VDD by MTT", "Virtual Display Driver", @"Root\MttVDD"),
     "The supported MTT virtual display was misclassified");
