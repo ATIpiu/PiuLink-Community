@@ -26,7 +26,14 @@ use windows_sys::Win32::{
         Authorization::*, DuplicateTokenEx, SecurityImpersonation, SetTokenInformation,
         TokenPrimary, TokenUIAccess, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
     },
-    System::{Environment::*, JobObjects::*, RemoteDesktop::*, Services::*, Threading::*},
+    System::{
+        Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS},
+        Environment::*,
+        JobObjects::*,
+        RemoteDesktop::*,
+        Services::*,
+        Threading::*,
+    },
 };
 
 #[cfg(windows)]
@@ -107,6 +114,74 @@ impl Drop for Environment {
 }
 
 #[cfg(windows)]
+unsafe extern "system" fn unhandled_exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+    if let Some(info) = unsafe { info.as_ref() } {
+        if let Some(record) = unsafe { info.ExceptionRecord.as_ref() } {
+            let program_data = std::env::var_os("ProgramData")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+            let dir = program_data.join("PiuLink");
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(
+                dir.join("service-crash.log"),
+                format!(
+                    "code=0x{:08X} addr={:p} flags=0x{:X}\n",
+                    record.ExceptionCode, record.ExceptionAddress, record.ExceptionFlags
+                ),
+            );
+        }
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+#[cfg(windows)]
+struct ProcThreadAttrList(Vec<u8>);
+
+#[cfg(windows)]
+impl ProcThreadAttrList {
+    fn desktop_app_breakaway() -> Option<Self> {
+        let mut size = 0usize;
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        let list = buf.as_mut_ptr().cast();
+        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+            return None;
+        }
+        let mut policy: u32 = 0x01 | 0x04; // DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE | OVERRIDE
+        if unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY as usize,
+                (&mut policy as *mut u32).cast(),
+                size_of::<u32>(),
+                null_mut(),
+                null_mut(),
+            )
+        } == 0
+        {
+            unsafe { DeleteProcThreadAttributeList(list) };
+            return None;
+        }
+        Some(Self(buf))
+    }
+
+    fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.0.as_mut_ptr().cast()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcThreadAttrList {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) };
+    }
+}
+
+#[cfg(windows)]
 fn launch_in_session(
     token: &OwnedHandle,
     executable: &Path,
@@ -125,12 +200,42 @@ fn launch_in_session(
         let mut env = null_mut();
         checked(CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0))?;
         let environment = Environment(env);
+        let mut info = PROCESS_INFORMATION::default();
+        if let Some(mut attrs) = ProcThreadAttrList::desktop_app_breakaway() {
+            let startup_ex = STARTUPINFOEXW {
+                StartupInfo: STARTUPINFOW {
+                    cb: size_of::<STARTUPINFOEXW>() as u32,
+                    lpDesktop: desktop.as_mut_ptr(),
+                    ..Default::default()
+                },
+                lpAttributeList: attrs.as_mut_ptr(),
+            };
+            let result = CreateProcessAsUserW(
+                token.as_raw_handle(),
+                app.as_ptr(),
+                args.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                flags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                environment.0,
+                cwd.as_ptr(),
+                (&startup_ex as *const STARTUPINFOEXW).cast(),
+                &mut info,
+            );
+            if result != 0 {
+                return Ok((
+                    OwnedHandle::from_raw_handle(info.hProcess),
+                    OwnedHandle::from_raw_handle(info.hThread),
+                ));
+            }
+        }
+
         let startup = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
             lpDesktop: desktop.as_mut_ptr(),
             ..Default::default()
         };
-        let mut info = PROCESS_INFORMATION::default();
         checked(CreateProcessAsUserW(
             token.as_raw_handle(),
             app.as_ptr(),
@@ -290,10 +395,11 @@ impl Worker {
                 None
             }
         };
-        let child = Child::start(
-            ui_token.as_ref().unwrap_or(&token),
-            &format!("--installed --service-stop {id}"),
-        )?;
+        let child = match ui_token.as_ref() {
+            Some(elevated_ui) => Child::start(elevated_ui, &format!("--installed --service-stop {id}"))
+                .or_else(|_| Child::start(&token, &format!("--installed --service-stop {id}")))?,
+            None => Child::start(&token, &format!("--installed --service-stop {id}"))?,
+        };
         // A broker bind error disables device operations for this generation.
         let display_broker = display_pipe
             .and_then(|pipe| pipe.serve(&child.process))
@@ -420,6 +526,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
 }
 #[cfg(windows)]
 fn main() -> io::Result<()> {
+    unsafe { SetUnhandledExceptionFilter(Some(unhandled_exception_filter)) };
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--check-sunshine-conflict")
