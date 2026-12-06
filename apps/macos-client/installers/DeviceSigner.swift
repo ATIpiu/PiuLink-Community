@@ -11,14 +11,30 @@ struct DeviceSigner {
     private static var keyFileURL: URL {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+        return support.appendingPathComponent("PiuLink/device-access-x963.bin", isDirectory: false)
+    }
+
+    private static var legacyRawKeyURL: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
         return support.appendingPathComponent("PiuLink/device-proof-key.bin", isDirectory: false)
     }
 
     private static func readKey() throws -> SigningKey? {
         let url = keyFileURL
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let raw = try Data(contentsOf: url)
-        return try SigningKey(rawRepresentation: raw)
+        if FileManager.default.fileExists(atPath: url.path) {
+            let x963 = try Data(contentsOf: url)
+            return try SigningKey(x963Representation: x963)
+        }
+        let legacy = legacyRawKeyURL
+        if FileManager.default.fileExists(atPath: legacy.path) {
+            let raw = try Data(contentsOf: legacy)
+            let migrated = try SigningKey(rawRepresentation: raw)
+            try? migrated.x963Representation.write(to: url, options: .atomic)
+            chmod(url.path, 0o600)
+            return migrated
+        }
+        return nil
     }
 
     private static func signingKey() throws -> SigningKey {
@@ -26,7 +42,7 @@ struct DeviceSigner {
         let key = SigningKey()
         let url = keyFileURL
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try key.rawRepresentation.write(to: url, options: .atomic)
+        try key.x963Representation.write(to: url, options: .atomic)
         chmod(url.path, 0o600)
         return key
     }

@@ -1,7 +1,13 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 
 #include "receiver-client-engine.h"
+
+#include "backend/computermanager.h"
+#include "cli/startstream.h"
+#include "settings/streamingpreferences.h"
+#include "streaming/session.h"
 
 extern "C" {
 #include "piulink_client_stream_bar.h"
@@ -9,8 +15,13 @@ extern "C" {
 }
 
 #include <SDL.h>
+#include <SDL_syswm.h>
+
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,7 +34,29 @@ extern "C" {
 #include <unistd.h>
 #include <vector>
 
+#include <QGuiApplication>
+#include <QThreadPool>
+#include <QTimer>
+
 namespace {
+
+constexpr int kHeaderHeightPt = 44;
+
+// PiuLink Matte Dark palette (aligned 1:1 with windows-player/src/chrome.rs & loading.rs)
+NSColor* plColorTitle()       { return [NSColor colorWithSRGBRed:16 / 255.0 green:17 / 255.0 blue:19 / 255.0 alpha:1.0]; }
+NSColor* plColorVideoMatte()  { return [NSColor colorWithSRGBRed:11 / 255.0 green:12 / 255.0 blue:14 / 255.0 alpha:1.0]; }
+NSColor* plColorCard(CGFloat a = 1.0) { return [NSColor colorWithSRGBRed:28 / 255.0 green:30 / 255.0 blue:34 / 255.0 alpha:a]; }
+NSColor* plColorPillIdle()    { return [NSColor colorWithSRGBRed:42 / 255.0 green:44 / 255.0 blue:50 / 255.0 alpha:1.0]; }
+NSColor* plColorPillHover()   { return [NSColor colorWithSRGBRed:56 / 255.0 green:59 / 255.0 blue:67 / 255.0 alpha:1.0]; }
+NSColor* plColorBorder(CGFloat a = 1.0) { return [NSColor colorWithSRGBRed:52 / 255.0 green:54 / 255.0 blue:60 / 255.0 alpha:a]; }
+NSColor* plColorAccent()      { return [NSColor colorWithSRGBRed:242 / 255.0 green:242 / 255.0 blue:245 / 255.0 alpha:1.0]; }
+NSColor* plColorOnAccent()    { return [NSColor colorWithSRGBRed:20 / 255.0 green:21 / 255.0 blue:23 / 255.0 alpha:1.0]; }
+NSColor* plColorEmerald()     { return [NSColor colorWithSRGBRed:48 / 255.0 green:209 / 255.0 blue:88 / 255.0 alpha:1.0]; }
+NSColor* plColorEmeraldPill() { return [NSColor colorWithSRGBRed:27 / 255.0 green:45 / 255.0 blue:34 / 255.0 alpha:0.96]; }
+NSColor* plColorDanger()      { return [NSColor colorWithSRGBRed:255 / 255.0 green:105 / 255.0 blue:97 / 255.0 alpha:1.0]; }
+NSColor* plColorDangerPill()  { return [NSColor colorWithSRGBRed:54 / 255.0 green:32 / 255.0 blue:32 / 255.0 alpha:0.96]; }
+NSColor* plColorFg()          { return [NSColor colorWithSRGBRed:244 / 255.0 green:244 / 255.0 blue:246 / 255.0 alpha:1.0]; }
+NSColor* plColorMuted()       { return [NSColor colorWithSRGBRed:158 / 255.0 green:159 / 255.0 blue:167 / 255.0 alpha:1.0]; }
 
 struct MacDisplayItem {
     std::string key;
@@ -34,6 +67,13 @@ struct MacDisplayItem {
 };
 
 struct MacStreamUiState {
+    std::string hostLabel = "远程桌面";
+    std::string appLabel = "Desktop";
+    std::string codecName = "HEVC";
+    bool hasFirstFrame = false;
+    std::string waitHeading = "正在连接";
+    std::string waitDetail = "正在准备远程桌面…";
+    std::string failureDetail;
     bool muted = false;
     std::string mic = "off";
     std::string micDetail;
@@ -42,8 +82,8 @@ struct MacStreamUiState {
     bool compact = false;
     bool fullscreen = false;
     bool autoBitrate = true;
-    int bitrateKbps = 0;
-    int ceilingKbps = 0;
+    int bitrateKbps = 20000;
+    int ceilingKbps = 20000;
     bool canRestoreAuto = true;
     std::string bitrateStatus;
     std::string displayStatus;
@@ -53,6 +93,7 @@ struct MacStreamUiState {
     int currentW = 0;
     int currentH = 0;
     int currentFps = 0;
+    bool canCreateVirtual = false;
 };
 
 struct MacTelemetryState {
@@ -73,17 +114,49 @@ std::mutex gStateMutex;
 MacStreamUiState gUiState;
 MacTelemetryState gTelemetry;
 std::atomic<bool> gRunning{false};
+std::atomic<bool> gUiDirty{true};
+std::atomic<bool> gCompactActive{false};
+std::atomic<bool> gFullscreenActive{false};
 std::atomic<int> gSocketFd{-1};
 std::mutex gWriteMutex;
 std::thread gIpcThread;
-SDL_TimerID gSdlTimerId = 0;
-Uint32 gWakeEventType = 0;
+SDL_Window* gAttachedSdlWindow = nullptr;
 
-bool isHeadlessMode() {
-    const char* qtHeadless = std::getenv("PIULINK_QT_HEADLESS");
+// Only headless loopback tests are headless. Never treat PIULINK_QT_HEADLESS as headless!
+bool isHeadlessLoopbackMode() {
     const char* loopback = std::getenv("PIULINK_TEST_HEADLESS_LOOPBACK");
-    return (qtHeadless && std::strcmp(qtHeadless, "1") == 0) ||
-           (loopback && std::strcmp(loopback, "1") == 0);
+    return loopback && std::strcmp(loopback, "1") == 0;
+}
+
+NSWindow* cocoaWindowFromSdl(SDL_Window* sdlWindow) {
+    if (!sdlWindow) return nil;
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (SDL_GetWindowWMInfo(sdlWindow, &info) && info.subsystem == SDL_SYSWM_COCOA) {
+        return info.info.cocoa.window;
+    }
+    return nil;
+}
+
+void wakeCocoaEventLoop() {
+    gUiDirty.store(true, std::memory_order_release);
+    if (isHeadlessLoopbackMode()) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            NSEvent* wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                               location:NSZeroPoint
+                                          modifierFlags:0
+                                              timestamp:0
+                                           windowNumber:0
+                                                context:nil
+                                                subtype:0x504C
+                                                  data1:0
+                                                  data2:0];
+            if (wake) {
+                [NSApp postEvent:wake atStart:NO];
+            }
+        }
+    });
 }
 
 std::string resolveIpcPath() {
@@ -112,9 +185,7 @@ void writeJsonLine(NSDictionary* dict) {
         [line appendBytes:&newline length:1];
 
         int fd = gSocketFd.load();
-        if (fd < 0) {
-            return;
-        }
+        if (fd < 0) return;
         std::lock_guard<std::mutex> lock(gWriteMutex);
         const uint8_t* bytes = static_cast<const uint8_t*>(line.bytes);
         size_t remaining = line.length;
@@ -176,35 +247,573 @@ void syncRustStateLocked() {
     }
 }
 
+void applyEngineAudioMute(bool muted) {
+    if (Session* s = Session::get()) {
+        s->setAudioMuted(muted);
+    }
+}
+
+void applyEngineLocalCursor(bool showLocal) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (Session* s = Session::get()) {
+            s->setLocalCursorVisible(showLocal);
+        } else {
+            SDL_ShowCursor(showLocal ? SDL_ENABLE : SDL_DISABLE);
+        }
+    });
+}
+
 } // namespace
 
-@interface PiuLinkMacStreamBarController : NSObject
-@property(nonatomic, strong) NSPanel* panel;
-@property(nonatomic, strong) NSPanel* hudPanel;
-@property(nonatomic, strong) NSPanel* micPanel;
-@property(nonatomic, strong) NSButton* menuButton;
-@property(nonatomic, strong) NSButton* disconnectButton;
-@property(nonatomic, strong) NSTextField* hudLine1;
-@property(nonatomic, strong) NSTextField* hudLine2;
-@property(nonatomic, strong) NSTextField* hudLine3;
-@property(nonatomic, strong) NSTextField* hudLine4;
-@property(nonatomic, strong) NSTextField* micLabel;
-@property(nonatomic, strong) NSTimer* followTimer;
-@property(nonatomic, assign) NSWindow* lastTargetWindow;
-@property(nonatomic, assign) BOOL hasSavedWindowFrame;
-@property(nonatomic, assign) NSRect savedWindowFrame;
-@property(nonatomic, assign) NSWindowLevel savedWindowLevel;
+// ============================================================================
+// Custom Drawn PiuLink Monitor Icon Badge (matches chrome.rs::monitor_colored)
+// ============================================================================
+@interface PiuLinkMonitorBadgeView : NSView
+@property(nonatomic, assign) CGFloat cornerRadius;
+@property(nonatomic, assign) BOOL showStatusDot;
+@property(nonatomic, assign) BOOL isDangerDot;
+@end
+
+@implementation PiuLinkMonitorBadgeView
+- (instancetype)initWithFrame:(NSRect)frameRect radius:(CGFloat)radius {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        _cornerRadius = radius;
+        _showStatusDot = NO;
+        _isDangerDot = NO;
+        self.wantsLayer = YES;
+    }
+    return self;
+}
+
+- (NSView*)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect b = self.bounds;
+    NSBezierPath* outer = [NSBezierPath bezierPathWithRoundedRect:b xRadius:_cornerRadius yRadius:_cornerRadius];
+    [plColorAccent() setFill];
+    [outer fill];
+
+    CGFloat w = NSWidth(b);
+    CGFloat h = NSHeight(b);
+    NSRect screen = NSMakeRect(w * 0.20, h * 0.34, w * 0.60, h * 0.42);
+    NSBezierPath* screenPath = [NSBezierPath bezierPathWithRoundedRect:screen xRadius:w * 0.08 yRadius:w * 0.08];
+    screenPath.lineWidth = std::max(1.4, w * 0.075);
+    [plColorOnAccent() setStroke];
+    [screenPath stroke];
+
+    NSBezierPath* stand = [NSBezierPath bezierPath];
+    stand.lineWidth = std::max(1.4, w * 0.075);
+    stand.lineCapStyle = NSLineCapStyleRound;
+    [stand moveToPoint:NSMakePoint(w * 0.50, h * 0.33)];
+    [stand lineToPoint:NSMakePoint(w * 0.50, h * 0.20)];
+    [stand moveToPoint:NSMakePoint(w * 0.34, h * 0.20)];
+    [stand lineToPoint:NSMakePoint(w * 0.66, h * 0.20)];
+    [stand stroke];
+
+    if (_showStatusDot) {
+        CGFloat dotR = std::max(3.5, w * 0.12);
+        NSRect dotRect = NSMakeRect(NSMaxX(b) - dotR * 2.0 - 1.5, 1.5, dotR * 2.0, dotR * 2.0);
+        [[NSColor colorWithSRGBRed:28 / 255.0 green:30 / 255.0 blue:34 / 255.0 alpha:1.0] setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(dotRect, -1.5, -1.5)] fill];
+        [(_isDangerDot ? plColorDanger() : plColorEmerald()) setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:dotRect] fill];
+    }
+}
+@end
+
+// ============================================================================
+// Custom Matte Capsule Pill Button (crisp hover, active emerald, danger, menu)
+// ============================================================================
+typedef NS_ENUM(NSInteger, PiuLinkPillStyle) {
+    PiuLinkPillStyleStandard = 0,
+    PiuLinkPillStyleActiveEmerald = 1,
+    PiuLinkPillStyleDanger = 2,
+    PiuLinkPillStylePrimary = 3,
+};
+
+@interface PiuLinkCapsuleButton : NSView
+@property(nonatomic, copy) NSString* titleText;
+@property(nonatomic, assign) PiuLinkPillStyle pillStyle;
+@property(nonatomic, assign) BOOL showsMenuArrow;
+@property(nonatomic, assign) id target;
+@property(nonatomic, assign) SEL action;
+@property(nonatomic, assign) BOOL hovered;
+@property(nonatomic, assign) BOOL pressed;
+@property(nonatomic, retain) NSTrackingArea* trackingArea;
+@end
+
+@implementation PiuLinkCapsuleButton
+
+- (instancetype)initWithFrame:(NSRect)frame title:(NSString*)title style:(PiuLinkPillStyle)style menuArrow:(BOOL)arrow {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _titleText = [title copy];
+        _pillStyle = style;
+        _showsMenuArrow = arrow;
+        self.wantsLayer = YES;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_titleText release];
+    [_trackingArea release];
+    [super dealloc];
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+    (void)event;
+    return YES;
+}
+
+- (BOOL)mouseDownCanMoveWindow {
+    return NO;
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+        [_trackingArea release];
+        _trackingArea = nil;
+    }
+    _trackingArea = [[NSTrackingArea alloc]
+        initWithRect:self.bounds
+             options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+               owner:self
+            userInfo:nil];
+    [self addTrackingArea:_trackingArea];
+}
+
+- (void)setTitleText:(NSString*)titleText {
+    if (_titleText == titleText || [_titleText isEqualToString:titleText]) return;
+    [_titleText release];
+    _titleText = [titleText copy];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setPillStyle:(PiuLinkPillStyle)pillStyle {
+    if (_pillStyle == pillStyle) return;
+    _pillStyle = pillStyle;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseEntered:(NSEvent*)event {
+    (void)event;
+    _hovered = YES;
+    SDL_ShowCursor(SDL_ENABLE);
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseExited:(NSEvent*)event {
+    (void)event;
+    _hovered = NO;
+    _pressed = NO;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseDown:(NSEvent*)event {
+    (void)event;
+    _pressed = YES;
+    [self setNeedsDisplay:YES];
+    // For pop-up menu buttons, trigger immediately on mouseDown for native macOS feel
+    if (_showsMenuArrow && _target && _action) {
+        _pressed = NO;
+        [self setNeedsDisplay:YES];
+        [_target performSelector:_action withObject:self];
+    }
+}
+
+- (void)mouseUp:(NSEvent*)event {
+    if (!_pressed) return;
+    _pressed = NO;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    [self setNeedsDisplay:YES];
+    if (!_showsMenuArrow && NSPointInRect(pt, self.bounds) && _target && _action) {
+        [_target performSelector:_action withObject:self];
+    }
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect r = NSInsetRect(self.bounds, 0.5, 0.5);
+    CGFloat radius = NSHeight(r) * 0.5;
+
+    NSColor* fill = plColorPillIdle();
+    NSColor* ink = plColorFg();
+    NSColor* border = plColorBorder();
+
+    switch (_pillStyle) {
+    case PiuLinkPillStyleDanger:
+        if (_hovered || _pressed) {
+            fill = plColorDanger();
+            ink = plColorOnAccent();
+            border = plColorDanger();
+        } else {
+            fill = plColorDangerPill();
+            ink = plColorDanger();
+            border = [plColorDanger() colorWithAlphaComponent:0.65];
+        }
+        break;
+    case PiuLinkPillStyleActiveEmerald:
+        fill = _hovered ? [plColorEmerald() colorWithAlphaComponent:0.26] : plColorEmeraldPill();
+        ink = plColorEmerald();
+        border = [plColorEmerald() colorWithAlphaComponent:0.75];
+        break;
+    case PiuLinkPillStylePrimary:
+        fill = _hovered ? [plColorAccent() colorWithAlphaComponent:0.90] : plColorAccent();
+        ink = plColorOnAccent();
+        border = plColorAccent();
+        break;
+    case PiuLinkPillStyleStandard:
+    default:
+        if (_pressed) {
+            fill = plColorAccent();
+            ink = plColorOnAccent();
+            border = plColorAccent();
+        } else if (_hovered) {
+            fill = plColorPillHover();
+            ink = plColorFg();
+            border = [NSColor colorWithWhite:1.0 alpha:0.22];
+        }
+        break;
+    }
+
+    NSBezierPath* path = [NSBezierPath bezierPathWithRoundedRect:r xRadius:radius yRadius:radius];
+    [fill setFill];
+    [path fill];
+    if (border) {
+        path.lineWidth = 1.0;
+        [border setStroke];
+        [path stroke];
+    }
+
+    NSDictionary* attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: ink,
+    };
+    NSSize textSize = [_titleText sizeWithAttributes:attrs];
+    CGFloat arrowReserve = _showsMenuArrow ? 13.0 : 0.0;
+    CGFloat textX = std::floor((NSWidth(self.bounds) - arrowReserve - textSize.width) * 0.5);
+    CGFloat textY = std::floor((NSHeight(self.bounds) - textSize.height) * 0.5);
+    [_titleText drawAtPoint:NSMakePoint(textX, textY) withAttributes:attrs];
+
+    if (_showsMenuArrow) {
+        CGFloat cx = NSWidth(self.bounds) - 13.0;
+        CGFloat cy = NSHeight(self.bounds) * 0.5;
+        NSBezierPath* arrow = [NSBezierPath bezierPath];
+        arrow.lineWidth = 1.5;
+        arrow.lineCapStyle = NSLineCapStyleRound;
+        arrow.lineJoinStyle = NSLineJoinStyleRound;
+        [arrow moveToPoint:NSMakePoint(cx - 3.5, cy + 1.5)];
+        [arrow lineToPoint:NSMakePoint(cx, cy - 2.0)];
+        [arrow lineToPoint:NSMakePoint(cx + 3.5, cy + 1.5)];
+        [ink setStroke];
+        [arrow stroke];
+    }
+}
+
+@end
+
+// ============================================================================
+// Draggable Matte Header Bar Container
+// ============================================================================
+@interface PiuLinkHeaderBarView : NSView
+@end
+
+@implementation PiuLinkHeaderBarView
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+    (void)event;
+    return YES;
+}
+
+- (void)mouseEntered:(NSEvent*)event {
+    (void)event;
+    SDL_ShowCursor(SDL_ENABLE);
+}
+
+- (void)mouseDown:(NSEvent*)event {
+    SDL_ShowCursor(SDL_ENABLE);
+    if (event.clickCount == 2) {
+        [self.window zoom:nil];
+        return;
+    }
+    [self.window performWindowDragWithEvent:event];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    [plColorTitle() setFill];
+    NSRectFill(self.bounds);
+    [plColorBorder() setFill];
+    NSRectFill(NSMakeRect(0, 0, NSWidth(self.bounds), 1.0));
+}
+@end
+
+// ============================================================================
+// Centered Matte Loading / Waiting Card (matches windows-player/src/loading.rs)
+// ============================================================================
+@interface PiuLinkLoadingCardView : NSView
+@property(nonatomic, retain) PiuLinkMonitorBadgeView* badgeView;
+@property(nonatomic, retain) NSTextField* headingField;
+@property(nonatomic, retain) NSTextField* detailField;
+@property(nonatomic, retain) PiuLinkCapsuleButton* leaveButton;
+@property(nonatomic, assign) CGFloat progressPhase;
+@property(nonatomic, assign) BOOL hasFailure;
+@end
+
+@implementation PiuLinkLoadingCardView
+
+- (instancetype)initWithFrame:(NSRect)frame target:(id)target cancelAction:(SEL)action {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        _badgeView = [[PiuLinkMonitorBadgeView alloc] initWithFrame:NSMakeRect(0, 0, 40, 40) radius:12.0];
+        _badgeView.showStatusDot = YES;
+        [self addSubview:_badgeView];
+
+        _headingField = [[NSTextField labelWithString:@"正在连接"] retain];
+        _headingField.font = [NSFont systemFontOfSize:22.0 weight:NSFontWeightBold];
+        _headingField.textColor = plColorFg();
+        _headingField.lineBreakMode = NSLineBreakByTruncatingTail;
+        [self addSubview:_headingField];
+
+        _detailField = [[NSTextField wrappingLabelWithString:@"正在准备远程桌面…"] retain];
+        _detailField.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightRegular];
+        _detailField.textColor = plColorMuted();
+        _detailField.maximumNumberOfLines = 3;
+        [self addSubview:_detailField];
+
+        _leaveButton = [[PiuLinkCapsuleButton alloc] initWithFrame:NSMakeRect(0, 0, 108, 34)
+                                                             title:@"取消连接"
+                                                             style:PiuLinkPillStyleStandard
+                                                         menuArrow:NO];
+        _leaveButton.target = target;
+        _leaveButton.action = action;
+        [self addSubview:_leaveButton];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_badgeView release];
+    [_headingField release];
+    [_detailField release];
+    [_leaveButton release];
+    [super dealloc];
+}
+
+- (NSRect)cardRect {
+    CGFloat w = std::min<CGFloat>(440.0, std::max<CGFloat>(280.0, NSWidth(self.bounds) - 32.0));
+    CGFloat h = std::min<CGFloat>(226.0, std::max<CGFloat>(196.0, NSHeight(self.bounds) - 24.0));
+    CGFloat x = std::floor((NSWidth(self.bounds) - w) * 0.5);
+    CGFloat y = std::floor((NSHeight(self.bounds) - h) * 0.5);
+    return NSMakeRect(x, y, w, h);
+}
+
+- (void)resizeSubviewsWithOldSize:(NSSize)oldSize {
+    (void)oldSize;
+    [self layoutCardSubviews];
+}
+
+- (void)layoutCardSubviews {
+    NSRect card = [self cardRect];
+    CGFloat pad = 26.0;
+    CGFloat contentW = NSWidth(card) - pad * 2.0;
+
+    // AppKit y=0 at bottom
+    CGFloat badgeTopY = NSMaxY(card) - 24.0 - 40.0;
+    _badgeView.frame = NSMakeRect(NSMinX(card) + pad, badgeTopY, 40.0, 40.0);
+    _headingField.frame = NSMakeRect(NSMinX(card) + pad + 54.0, badgeTopY + 6.0, contentW - 54.0, 30.0);
+    _detailField.frame = NSMakeRect(NSMinX(card) + pad, NSMinY(card) + 86.0, contentW, badgeTopY - (NSMinY(card) + 94.0));
+    _leaveButton.frame = NSMakeRect(NSMaxX(card) - pad - 108.0, NSMinY(card) + 22.0, 108.0, 34.0);
+}
+
+- (NSView*)hitTest:(NSPoint)point {
+    NSPoint local = [self convertPoint:point fromView:self.superview];
+    if (NSPointInRect(local, _leaveButton.frame)) {
+        return _leaveButton;
+    }
+    return self;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    [plColorTitle() setFill];
+    NSRectFill(self.bounds);
+
+    NSRect card = [self cardRect];
+    NSBezierPath* cardPath = [NSBezierPath bezierPathWithRoundedRect:card xRadius:24.0 yRadius:24.0];
+    [plColorCard(1.0) setFill];
+    [cardPath fill];
+    cardPath.lineWidth = 1.0;
+    [plColorBorder() setStroke];
+    [cardPath stroke];
+
+    if (!_hasFailure) {
+        CGFloat pad = 26.0;
+        NSRect track = NSMakeRect(NSMinX(card) + pad, NSMinY(card) + 70.0, NSWidth(card) - pad * 2.0, 4.0);
+        NSBezierPath* trackPath = [NSBezierPath bezierPathWithRoundedRect:track xRadius:2.0 yRadius:2.0];
+        [plColorPillHover() setFill];
+        [trackPath fill];
+
+        CGFloat indW = std::max<CGFloat>(48.0, NSWidth(track) * 0.28);
+        CGFloat wave = 0.5 - 0.5 * std::cos(_progressPhase * 2.0 * M_PI);
+        CGFloat indX = NSMinX(track) + (NSWidth(track) - indW) * wave;
+        NSRect ind = NSMakeRect(indX, NSMinY(track), indW, 4.0);
+        NSBezierPath* indPath = [NSBezierPath bezierPathWithRoundedRect:ind xRadius:2.0 yRadius:2.0];
+        [plColorEmerald() setFill];
+        [indPath fill];
+    }
+}
+
+@end
+
+// ============================================================================
+// Pass-Through Root Chrome Overlay View (sits inside SDL NSWindow.contentView)
+// ============================================================================
+@interface PiuLinkChromeRootView : NSView
+@property(nonatomic, retain) PiuLinkHeaderBarView* headerBar;
+@property(nonatomic, retain) NSView* floatingCapsule;
+@property(nonatomic, retain) PiuLinkLoadingCardView* loadingCard;
+@end
+
+@implementation PiuLinkChromeRootView
+- (void)dealloc {
+    [_headerBar release];
+    [_floatingCapsule release];
+    [_loadingCard release];
+    [super dealloc];
+}
+
+- (NSView*)hitTest:(NSPoint)point {
+    NSPoint local = [self convertPoint:point fromView:self.superview];
+    if (_headerBar && !_headerBar.isHidden && NSPointInRect(local, _headerBar.frame)) {
+        NSPoint inHeader = [_headerBar convertPoint:local fromView:self];
+        for (NSView* sub in _headerBar.subviews) {
+            if (!sub.isHidden && NSPointInRect(inHeader, sub.frame)) {
+                NSView* hit = [sub hitTest:local];
+                if (hit) return hit;
+            }
+        }
+        return _headerBar;
+    }
+    if (_floatingCapsule && !_floatingCapsule.isHidden && _floatingCapsule.alphaValue > 0.15 &&
+        NSPointInRect(local, _floatingCapsule.frame)) {
+        NSPoint inCap = [_floatingCapsule convertPoint:local fromView:self];
+        for (NSView* sub in _floatingCapsule.subviews) {
+            if (!sub.isHidden && NSPointInRect(inCap, sub.frame)) {
+                NSView* hit = [sub hitTest:local];
+                if (hit) return hit;
+            }
+        }
+        return _floatingCapsule;
+    }
+    if (_loadingCard && !_loadingCard.isHidden && NSPointInRect(local, _loadingCard.frame)) {
+        return [_loadingCard hitTest:point];
+    }
+    // Pass 100% of clicks & motion in the video area straight through to SDL!
+    return nil;
+}
+@end
+
+// ============================================================================
+// Main Unified Native Stream Controller
+// ============================================================================
+@interface PiuLinkMacStreamBarController : NSObject <NSMenuDelegate>
+@property(nonatomic, retain) NSWindow* preConnectWindow;
+@property(nonatomic, retain) PiuLinkHeaderBarView* preHeaderBar;
+@property(nonatomic, retain) NSTextField* preHostLabel;
+@property(nonatomic, retain) PiuLinkLoadingCardView* preLoadingCard;
+@property(nonatomic, retain) NSTimer* preAnimTimer;
+@property(nonatomic, assign) BOOL hasSavedPreFrame;
+@property(nonatomic, assign) NSRect savedPreFrame;
+
+@property(nonatomic, assign) NSWindow* attachedWindow;
+@property(nonatomic, retain) PiuLinkChromeRootView* chromeRoot;
+@property(nonatomic, retain) NSTextField* headerHostField;
+@property(nonatomic, retain) NSTextField* headerSpecBadge;
+@property(nonatomic, retain) PiuLinkCapsuleButton* headerHudBtn;
+@property(nonatomic, retain) PiuLinkCapsuleButton* headerCompactBtn;
+@property(nonatomic, retain) PiuLinkCapsuleButton* headerFullscreenBtn;
+@property(nonatomic, retain) PiuLinkCapsuleButton* headerMenuBtn;
+@property(nonatomic, retain) PiuLinkCapsuleButton* headerDiscBtn;
+
+@property(nonatomic, retain) PiuLinkCapsuleButton* floatHudBtn;
+@property(nonatomic, retain) PiuLinkCapsuleButton* floatExitModeBtn;
+@property(nonatomic, retain) PiuLinkCapsuleButton* floatMenuBtn;
+@property(nonatomic, retain) PiuLinkCapsuleButton* floatDiscBtn;
+
+@property(nonatomic, retain) NSView* hudCard;
+@property(nonatomic, retain) NSTextField* hudLine1;
+@property(nonatomic, retain) NSTextField* hudLine2;
+@property(nonatomic, retain) NSTextField* hudLine3;
+@property(nonatomic, retain) NSTextField* hudLine4;
+
+@property(nonatomic, retain) NSView* micPill;
+@property(nonatomic, retain) NSTextField* micLabel;
+
+@property(nonatomic, assign) BOOL hasSavedStreamFrame;
+@property(nonatomic, assign) NSRect savedStreamFrame;
+@property(nonatomic, assign) NSWindowLevel savedStreamLevel;
 @property(nonatomic, assign) BOOL appliedCompactState;
+@property(nonatomic, assign) BOOL menuCurrentlyOpen;
+@property(nonatomic, assign) CFAbsoluteTime capsuleRevealUntil;
+
 + (instancetype)shared;
-- (void)show;
-- (void)hide;
-- (void)refreshOverlay;
+- (void)openPreConnectWindowForHost:(NSString*)host app:(NSString*)app prefs:(StreamingPreferences*)prefs;
+- (void)updateConnectStageHeading:(NSString*)heading detail:(NSString*)detail isFailure:(BOOL)failure;
+- (void)attachToSdlWindow:(SDL_Window*)sdlWindow;
+- (void)detachFromSdlWindow;
+- (void)pumpMainThreadForSdlWindow:(SDL_Window*)sdlWindow;
+- (void)noteMouseActivityAtX:(int)mx y:(int)my inSdlWindow:(SDL_Window*)sdlWindow;
 - (void)applyCompactMode:(BOOL)compact;
 - (void)applyFullscreenMode:(BOOL)fullscreen toggle:(BOOL)toggle;
-- (void)minimizeTarget;
 @end
 
 namespace {
+
+NSTextField* makeMonoLabel(NSRect frame, CGFloat size, NSFontWeight weight, NSColor* color) {
+    NSTextField* label = [NSTextField labelWithString:@""];
+    label.frame = frame;
+    label.textColor = color;
+    label.font = [NSFont monospacedDigitSystemFontOfSize:size weight:weight];
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    return label;
+}
+
+void positionTrafficLightsInHeader(NSWindow* win) {
+    if (!win) return;
+    if ((win.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
+    NSButton* closeBtn = [win standardWindowButton:NSWindowCloseButton];
+    NSButton* minBtn = [win standardWindowButton:NSWindowMiniaturizeButton];
+    NSButton* zoomBtn = [win standardWindowButton:NSWindowZoomButton];
+    NSArray<NSButton*>* buttons = @[
+        closeBtn ?: (NSButton*)[NSNull null],
+        minBtn ?: (NSButton*)[NSNull null],
+        zoomBtn ?: (NSButton*)[NSNull null],
+    ];
+    CGFloat x = 16.0;
+    for (id item in buttons) {
+        if (![item isKindOfClass:[NSButton class]]) continue;
+        NSButton* b = (NSButton*)item;
+        b.hidden = gCompactActive.load();
+        if (b.superview) {
+            CGFloat superH = NSHeight(b.superview.bounds);
+            CGFloat btnH = NSHeight(b.frame);
+            CGFloat y = b.superview.isFlipped
+                ? std::floor((kHeaderHeightPt - btnH) * 0.5)
+                : std::floor(superH - (kHeaderHeightPt + btnH) * 0.5);
+            [b setFrameOrigin:NSMakePoint(x, y)];
+        }
+        x += 20.0;
+    }
+}
 
 void applyCommandFromParent(NSString* cmd, id value) {
     if (!cmd) return;
@@ -214,35 +823,70 @@ void applyCommandFromParent(NSString* cmd, id value) {
         SDL_Event ev = {};
         ev.type = SDL_QUIT;
         SDL_PushEvent(&ev);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            QCoreApplication::quit();
+        });
         return;
     }
     if (c == "set-bitrate" && [value isKindOfClass:[NSNumber class]]) {
         int kbps = [value intValue];
         if (kbps > 0) {
+            {
+                std::lock_guard<std::mutex> lock(gStateMutex);
+                gUiState.autoBitrate = false;
+                gUiState.bitrateKbps = kbps;
+                syncRustStateLocked();
+            }
             pl_client_stream_bitrate_request(kbps);
             piulinkSendPiuLinkControl(1, kbps);
+            wakeCocoaEventLoop();
         }
     } else if (c == "set-auto-bitrate") {
         bool enable = [value isKindOfClass:[NSNumber class]] ? [value boolValue] : true;
         if (enable) {
+            {
+                std::lock_guard<std::mutex> lock(gStateMutex);
+                gUiState.autoBitrate = true;
+                syncRustStateLocked();
+            }
             pl_client_stream_bitrate_request(0);
             piulinkSendPiuLinkControl(2, 2);
+            wakeCocoaEventLoop();
         }
     } else if (c == "set-mute" && [value isKindOfClass:[NSNumber class]]) {
-        std::lock_guard<std::mutex> lock(gStateMutex);
-        gUiState.muted = [value boolValue];
-        syncRustStateLocked();
+        bool muted = [value boolValue];
+        {
+            std::lock_guard<std::mutex> lock(gStateMutex);
+            gUiState.muted = muted;
+            syncRustStateLocked();
+        }
+        applyEngineAudioMute(muted);
+        wakeCocoaEventLoop();
+    } else if (c == "set-mic" && [value isKindOfClass:[NSNumber class]]) {
+        bool on = [value boolValue];
+        {
+            std::lock_guard<std::mutex> lock(gStateMutex);
+            gUiState.mic = on ? "on" : "off";
+            gUiState.micDetail = on ? "麦克风正在共享" : "";
+            syncRustStateLocked();
+        }
+        wakeCocoaEventLoop();
     } else if (c == "set-hud" && [value isKindOfClass:[NSNumber class]]) {
         {
             std::lock_guard<std::mutex> lock(gStateMutex);
             gUiState.hud = [value boolValue];
             syncRustStateLocked();
         }
-        [[PiuLinkMacStreamBarController shared] refreshOverlay];
+        wakeCocoaEventLoop();
     } else if (c == "set-cursor" && [value isKindOfClass:[NSNumber class]]) {
-        std::lock_guard<std::mutex> lock(gStateMutex);
-        gUiState.localCursor = [value boolValue];
-        syncRustStateLocked();
+        bool showLocal = [value boolValue];
+        {
+            std::lock_guard<std::mutex> lock(gStateMutex);
+            gUiState.localCursor = showLocal;
+            syncRustStateLocked();
+        }
+        applyEngineLocalCursor(showLocal);
+        wakeCocoaEventLoop();
     } else if (c == "set-compact" && [value isKindOfClass:[NSNumber class]]) {
         bool compact = [value boolValue];
         {
@@ -251,6 +895,7 @@ void applyCommandFromParent(NSString* cmd, id value) {
             syncRustStateLocked();
         }
         [[PiuLinkMacStreamBarController shared] applyCompactMode:compact];
+        wakeCocoaEventLoop();
     } else if (c == "set-fullscreen" && [value isKindOfClass:[NSNumber class]]) {
         bool fs = [value boolValue];
         {
@@ -259,6 +904,7 @@ void applyCommandFromParent(NSString* cmd, id value) {
             syncRustStateLocked();
         }
         [[PiuLinkMacStreamBarController shared] applyFullscreenMode:fs toggle:NO];
+        wakeCocoaEventLoop();
     }
 }
 
@@ -275,10 +921,15 @@ void handleIncomingJsonLine(NSData* lineData) {
         if ([type isEqualToString:@"state"]) {
             bool compactChanged = false;
             bool compactValue = false;
+            bool mutedValue = false;
+            bool hasMuted = false;
             {
                 std::lock_guard<std::mutex> lock(gStateMutex);
-                if ([dict[@"muted"] isKindOfClass:[NSNumber class]])
-                    gUiState.muted = [dict[@"muted"] boolValue];
+                if ([dict[@"muted"] isKindOfClass:[NSNumber class]]) {
+                    mutedValue = [dict[@"muted"] boolValue];
+                    hasMuted = true;
+                    gUiState.muted = mutedValue;
+                }
                 if ([dict[@"mic"] isKindOfClass:[NSString class]])
                     gUiState.mic = [dict[@"mic"] UTF8String];
                 if ([dict[@"micDetail"] isKindOfClass:[NSString class]])
@@ -306,52 +957,56 @@ void handleIncomingJsonLine(NSData* lineData) {
                     gUiState.displayStatus = [dict[@"displayStatus"] UTF8String];
                 syncRustStateLocked();
             }
+            if (hasMuted) applyEngineAudioMute(mutedValue);
             if (compactChanged) {
                 [[PiuLinkMacStreamBarController shared] applyCompactMode:compactValue];
             }
-            [[PiuLinkMacStreamBarController shared] refreshOverlay];
+            wakeCocoaEventLoop();
         } else if ([type isEqualToString:@"displays"]) {
-            std::lock_guard<std::mutex> lock(gStateMutex);
-            gUiState.displays.clear();
-            NSArray* items = dict[@"items"];
-            if ([items isKindOfClass:[NSArray class]]) {
-                for (id entry in items) {
-                    if (![entry isKindOfClass:[NSDictionary class]]) continue;
-                    NSDictionary* d = static_cast<NSDictionary*>(entry);
-                    MacDisplayItem item;
-                    if ([d[@"key"] isKindOfClass:[NSString class]]) item.key = [d[@"key"] UTF8String];
-                    if ([d[@"name"] isKindOfClass:[NSString class]]) item.name = [d[@"name"] UTF8String];
-                    if ([d[@"virtual"] isKindOfClass:[NSNumber class]]) item.isVirtual = [d[@"virtual"] boolValue];
-                    if ([d[@"capture"] isKindOfClass:[NSNumber class]]) item.isCapture = [d[@"capture"] boolValue];
-                    if ([d[@"active"] isKindOfClass:[NSNumber class]]) item.isActive = [d[@"active"] boolValue];
-                    gUiState.displays.push_back(std::move(item));
-                }
-            }
-            gUiState.resolutions.clear();
-            NSArray* res = dict[@"resolutions"];
-            if ([res isKindOfClass:[NSArray class]]) {
-                for (id r in res) {
-                    if ([r isKindOfClass:[NSString class]]) {
-                        gUiState.resolutions.emplace_back([r UTF8String]);
+            {
+                std::lock_guard<std::mutex> lock(gStateMutex);
+                gUiState.displays.clear();
+                NSArray* items = dict[@"items"];
+                if ([items isKindOfClass:[NSArray class]]) {
+                    for (id entry in items) {
+                        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+                        NSDictionary* d = static_cast<NSDictionary*>(entry);
+                        MacDisplayItem item;
+                        if ([d[@"key"] isKindOfClass:[NSString class]]) item.key = [d[@"key"] UTF8String];
+                        if ([d[@"name"] isKindOfClass:[NSString class]]) item.name = [d[@"name"] UTF8String];
+                        if ([d[@"virtual"] isKindOfClass:[NSNumber class]]) item.isVirtual = [d[@"virtual"] boolValue];
+                        if ([d[@"capture"] isKindOfClass:[NSNumber class]]) item.isCapture = [d[@"capture"] boolValue];
+                        if ([d[@"active"] isKindOfClass:[NSNumber class]]) item.isActive = [d[@"active"] boolValue];
+                        gUiState.displays.push_back(std::move(item));
                     }
                 }
-            }
-            gUiState.fpsList.clear();
-            NSArray* fps = dict[@"fps"];
-            if ([fps isKindOfClass:[NSArray class]]) {
-                for (id f in fps) {
-                    if ([f isKindOfClass:[NSNumber class]]) {
-                        gUiState.fpsList.push_back([f intValue]);
+                gUiState.resolutions.clear();
+                NSArray* res = dict[@"resolutions"];
+                if ([res isKindOfClass:[NSArray class]]) {
+                    for (id r in res) {
+                        if ([r isKindOfClass:[NSString class]]) {
+                            gUiState.resolutions.emplace_back([r UTF8String]);
+                        }
                     }
                 }
+                gUiState.fpsList.clear();
+                NSArray* fps = dict[@"fps"];
+                if ([fps isKindOfClass:[NSArray class]]) {
+                    for (id f in fps) {
+                        if ([f isKindOfClass:[NSNumber class]]) {
+                            gUiState.fpsList.push_back([f intValue]);
+                        }
+                    }
+                }
+                if ([dict[@"currentW"] isKindOfClass:[NSNumber class]] && [dict[@"currentW"] intValue] > 0)
+                    gUiState.currentW = [dict[@"currentW"] intValue];
+                if ([dict[@"currentH"] isKindOfClass:[NSNumber class]] && [dict[@"currentH"] intValue] > 0)
+                    gUiState.currentH = [dict[@"currentH"] intValue];
+                if ([dict[@"currentFps"] isKindOfClass:[NSNumber class]] && [dict[@"currentFps"] intValue] > 0)
+                    gUiState.currentFps = [dict[@"currentFps"] intValue];
+                syncRustStateLocked();
             }
-            if ([dict[@"currentW"] isKindOfClass:[NSNumber class]])
-                gUiState.currentW = [dict[@"currentW"] intValue];
-            if ([dict[@"currentH"] isKindOfClass:[NSNumber class]])
-                gUiState.currentH = [dict[@"currentH"] intValue];
-            if ([dict[@"currentFps"] isKindOfClass:[NSNumber class]])
-                gUiState.currentFps = [dict[@"currentFps"] intValue];
-            syncRustStateLocked();
+            wakeCocoaEventLoop();
         } else if ([type isEqualToString:@"command"]) {
             applyCommandFromParent(dict[@"cmd"], dict[@"value"]);
         }
@@ -360,9 +1015,7 @@ void handleIncomingJsonLine(NSData* lineData) {
 
 void ipcLoop() {
     std::string path = resolveIpcPath();
-    if (path.empty() || path.size() >= sizeof(sockaddr_un::sun_path)) {
-        return;
-    }
+    if (path.empty() || path.size() >= sizeof(sockaddr_un::sun_path)) return;
 
     while (gRunning.load()) {
         int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
@@ -375,7 +1028,7 @@ void ipcLoop() {
         std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
         if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
             ::close(fd);
-            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            std::this_thread::sleep_for(std::chrono::milliseconds(350));
             continue;
         }
 
@@ -404,32 +1057,6 @@ void ipcLoop() {
     }
 }
 
-NSPanel* makeOverlayPanel(CGFloat width, CGFloat height, BOOL interactive) {
-    NSRect frame = NSMakeRect(0, 0, width, height);
-    NSPanel* panel = [[NSPanel alloc]
-        initWithContentRect:frame
-                  styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                    backing:NSBackingStoreBuffered
-                      defer:NO];
-    panel.level = NSPopUpMenuWindowLevel;
-    panel.opaque = NO;
-    panel.backgroundColor = [NSColor clearColor];
-    panel.hasShadow = YES;
-    panel.hidesOnDeactivate = NO;
-    panel.ignoresMouseEvents = !interactive;
-    panel.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary;
-    return panel;
-}
-
-NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeight weight, NSColor* color) {
-    NSTextField* label = [NSTextField labelWithString:@""];
-    label.frame = NSMakeRect(12, y, width - 24, 18);
-    label.textColor = color;
-    label.font = [NSFont monospacedDigitSystemFontOfSize:fontSize weight:weight];
-    label.lineBreakMode = NSLineBreakByTruncatingTail;
-    return label;
-}
-
 } // namespace
 
 @implementation PiuLinkMacStreamBarController
@@ -443,189 +1070,476 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
     return instance;
 }
 
-- (BOOL)isOwnOverlay:(NSWindow*)win {
-    return win == self.panel || win == self.hudPanel || win == self.micPanel;
+// ============================================================================
+// Pre-Connect Native Matte Window (Replaces Qt QML CliStartStreamSegue!)
+// ============================================================================
+- (void)openPreConnectWindowForHost:(NSString*)host app:(NSString*)app prefs:(StreamingPreferences*)prefs {
+    if (isHeadlessLoopbackMode()) return;
+
+    NSScreen* screen = [NSScreen mainScreen];
+    NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+    CGFloat reqW = prefs && prefs->width > 0 ? prefs->width : 1280.0;
+    CGFloat reqH = prefs && prefs->height > 0 ? prefs->height : 720.0;
+    CGFloat maxW = std::max<CGFloat>(760.0, NSWidth(vis) * 0.84);
+    CGFloat maxH = std::max<CGFloat>(520.0, NSHeight(vis) * 0.82 - kHeaderHeightPt);
+    CGFloat scale = std::min<CGFloat>(1.0, std::min(maxW / reqW, maxH / reqH));
+    CGFloat winW = std::max<CGFloat>(760.0, std::round(reqW * scale));
+    CGFloat winH = std::max<CGFloat>(500.0, std::round(reqH * scale) + kHeaderHeightPt);
+    CGFloat winX = std::floor(NSMinX(vis) + (NSWidth(vis) - winW) * 0.5);
+    CGFloat winY = std::floor(NSMinY(vis) + (NSHeight(vis) - winH) * 0.5);
+    NSRect frame = NSMakeRect(winX, winY, winW, winH);
+    self.savedPreFrame = frame;
+    self.hasSavedPreFrame = YES;
+
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        gUiState.hostLabel = host.UTF8String ? host.UTF8String : "远程桌面";
+        gUiState.appLabel = app.UTF8String ? app.UTF8String : "Desktop";
+        gUiState.hasFirstFrame = false;
+        gUiState.failureDetail.clear();
+        gUiState.waitHeading = "正在连接";
+        gUiState.waitDetail = "正在查找远程主机并验证授权…";
+        gUiState.currentW = prefs ? prefs->width : 1920;
+        gUiState.currentH = prefs ? prefs->height : 1080;
+        gUiState.currentFps = prefs ? prefs->fps : 60;
+        gUiState.bitrateKbps = prefs ? prefs->bitrateKbps : 20000;
+        gUiState.ceilingKbps = std::max(gUiState.bitrateKbps, 20000);
+    }
+
+    NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                             NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
+                             NSWindowStyleMaskFullSizeContentView;
+    NSWindow* win = [[[NSWindow alloc] initWithContentRect:frame
+                                                 styleMask:mask
+                                                   backing:NSBackingStoreBuffered
+                                                     defer:NO] autorelease];
+    win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    win.titlebarAppearsTransparent = YES;
+    win.titleVisibility = NSWindowTitleHidden;
+    win.backgroundColor = plColorTitle();
+    win.minSize = NSMakeSize(640, 420);
+    win.releasedWhenClosed = NO;
+
+    NSView* root = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, winW, winH)] autorelease];
+    root.wantsLayer = YES;
+    root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+    PiuLinkLoadingCardView* card = [[[PiuLinkLoadingCardView alloc]
+        initWithFrame:NSMakeRect(0, 0, winW, winH - kHeaderHeightPt)
+               target:self
+         cancelAction:@selector(onCancelPreConnect:)] autorelease];
+    card.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [card layoutCardSubviews];
+    [root addSubview:card];
+
+    PiuLinkHeaderBarView* header = [[[PiuLinkHeaderBarView alloc]
+        initWithFrame:NSMakeRect(0, winH - kHeaderHeightPt, winW, kHeaderHeightPt)] autorelease];
+    header.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+
+    PiuLinkMonitorBadgeView* badge = [[[PiuLinkMonitorBadgeView alloc]
+        initWithFrame:NSMakeRect(82, 12, 20, 20) radius:6.0] autorelease];
+    [header addSubview:badge];
+
+    NSTextField* brand = [NSTextField labelWithString:@"PiuLink"];
+    brand.frame = NSMakeRect(108, 12, 60, 20);
+    brand.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
+    brand.textColor = plColorFg();
+    [header addSubview:brand];
+
+    NSString* subtitleStr = [NSString stringWithFormat:@"远程桌面 · %@", host ?: @""];
+    NSTextField* sub = [NSTextField labelWithString:subtitleStr];
+    sub.frame = NSMakeRect(172, 12, std::max<CGFloat>(160.0, winW - 310.0), 20);
+    sub.autoresizingMask = NSViewWidthSizable;
+    sub.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
+    sub.textColor = plColorMuted();
+    sub.lineBreakMode = NSLineBreakByTruncatingTail;
+    [header addSubview:sub];
+
+    PiuLinkCapsuleButton* cancelHeaderBtn = [[[PiuLinkCapsuleButton alloc]
+        initWithFrame:NSMakeRect(winW - 96, 8, 82, 28)
+                title:@"取消连接"
+                style:PiuLinkPillStyleDanger
+            menuArrow:NO] autorelease];
+    cancelHeaderBtn.autoresizingMask = NSViewMinXMargin;
+    cancelHeaderBtn.target = self;
+    cancelHeaderBtn.action = @selector(onCancelPreConnect:);
+    [header addSubview:cancelHeaderBtn];
+
+    [root addSubview:header];
+    win.contentView = root;
+
+    self.preConnectWindow = win;
+    self.preHeaderBar = header;
+    self.preHostLabel = sub;
+    self.preLoadingCard = card;
+
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeKeyAndOrderFront:nil];
+    positionTrafficLightsInHeader(win);
+
+    [self.preAnimTimer invalidate];
+    NSTimer* timer = [NSTimer timerWithTimeInterval:0.04
+                                             target:self
+                                           selector:@selector(onPreAnimTick:)
+                                           userInfo:nil
+                                            repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    self.preAnimTimer = timer;
 }
 
-- (NSWindow*)findStreamTargetWindow {
-    NSWindow* keyWin = [NSApp keyWindow];
-    if (keyWin && ![self isOwnOverlay:keyWin] && keyWin.isVisible && keyWin.frame.size.width >= 320) {
-        return keyWin;
+- (void)onPreAnimTick:(NSTimer*)timer {
+    (void)timer;
+    CGFloat nextPhase = std::fmod((self.preLoadingCard ? self.preLoadingCard.progressPhase : 0.0) + 0.022, 1.0);
+    if (self.preLoadingCard) {
+        self.preLoadingCard.progressPhase = nextPhase;
+        [self.preLoadingCard setNeedsDisplay:YES];
     }
-    NSWindow* mainWin = [NSApp mainWindow];
-    if (mainWin && ![self isOwnOverlay:mainWin] && mainWin.isVisible && mainWin.frame.size.width >= 320) {
-        return mainWin;
+    if (self.preConnectWindow) {
+        positionTrafficLightsInHeader(self.preConnectWindow);
     }
-    for (NSWindow* win in [NSApp windows]) {
-        if (![self isOwnOverlay:win] && win.isVisible && win.frame.size.width >= 320) {
-            return win;
+    if (self.chromeRoot && self.chromeRoot.loadingCard && !self.chromeRoot.loadingCard.isHidden) {
+        self.chromeRoot.loadingCard.progressPhase = nextPhase;
+        [self.chromeRoot.loadingCard setNeedsDisplay:YES];
+    }
+}
+
+- (void)closePreConnectWindow {
+    if (self.preConnectWindow) {
+        self.savedPreFrame = self.preConnectWindow.frame;
+        self.hasSavedPreFrame = YES;
+        [self.preConnectWindow orderOut:nil];
+        [self.preConnectWindow close];
+        self.preConnectWindow = nil;
+        self.preHeaderBar = nil;
+        self.preHostLabel = nil;
+        self.preLoadingCard = nil;
+    }
+}
+
+- (void)updateConnectStageHeading:(NSString*)heading detail:(NSString*)detail isFailure:(BOOL)failure {
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        if (heading) gUiState.waitHeading = heading.UTF8String ?: "";
+        if (detail) gUiState.waitDetail = detail.UTF8String ?: "";
+        if (failure && detail) gUiState.failureDetail = detail.UTF8String ?: "连接中断";
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSArray<PiuLinkLoadingCardView*>* cards = @[
+            self.preLoadingCard ?: (id)[NSNull null],
+            (self.chromeRoot && self.chromeRoot.loadingCard) ? self.chromeRoot.loadingCard : (id)[NSNull null],
+        ];
+        for (id obj in cards) {
+            if (![obj isKindOfClass:[PiuLinkLoadingCardView class]]) continue;
+            PiuLinkLoadingCardView* card = (PiuLinkLoadingCardView*)obj;
+            if (heading) card.headingField.stringValue = heading;
+            if (detail) card.detailField.stringValue = detail;
+            card.hasFailure = failure;
+            card.badgeView.isDangerDot = failure;
+            [card.badgeView setNeedsDisplay:YES];
+            card.leaveButton.titleText = failure ? @"关闭窗口" : @"取消连接";
+            card.leaveButton.pillStyle = failure ? PiuLinkPillStylePrimary : PiuLinkPillStyleStandard;
+            [card setNeedsDisplay:YES];
         }
+    });
+    wakeCocoaEventLoop();
+}
+
+- (void)onCancelPreConnect:(id)sender {
+    (void)sender;
+    pl_client_stream_controls_request_disconnect();
+    sendActionJson("disconnect", nil);
+    SDL_Event ev = {};
+    ev.type = SDL_QUIT;
+    SDL_PushEvent(&ev);
+    [self closePreConnectWindow];
+    QCoreApplication::exit(0);
+}
+
+// ============================================================================
+// Attach Unified Native Chrome Directly Inside SDL_Window
+// ============================================================================
+- (void)buildChromeViewsWithSize:(NSSize)size {
+    PiuLinkChromeRootView* root = [[[PiuLinkChromeRootView alloc]
+        initWithFrame:NSMakeRect(0, 0, size.width, size.height)] autorelease];
+    root.wantsLayer = YES;
+    root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+    // 1. Waiting / First-Frame Loading Card inside stream window (prevents black flash)
+    PiuLinkLoadingCardView* waitCard = [[[PiuLinkLoadingCardView alloc]
+        initWithFrame:NSMakeRect(0, 0, size.width, std::max<CGFloat>(100.0, size.height - kHeaderHeightPt))
+               target:self
+         cancelAction:@selector(onDisconnect:)] autorelease];
+    waitCard.headingField.stringValue = @"等待远端画面";
+    waitCard.detailField.stringValue = @"已建立加密通道，正在接收首帧视频…";
+    [waitCard layoutCardSubviews];
+    root.loadingCard = waitCard;
+    [root addSubview:waitCard];
+
+    // 2. Matte Performance HUD Card (top-left of video viewport)
+    NSView* hud = [[[NSView alloc] initWithFrame:NSMakeRect(12, 0, 326, 100)] autorelease];
+    hud.wantsLayer = YES;
+    hud.layer.backgroundColor = plColorCard(0.92).CGColor;
+    hud.layer.cornerRadius = 14.0;
+    hud.layer.borderWidth = 1.0;
+    hud.layer.borderColor = plColorBorder().CGColor;
+    hud.hidden = YES;
+
+    self.hudLine1 = makeMonoLabel(NSMakeRect(14, 72, 298, 19), 12.5, NSFontWeightSemibold, plColorEmerald());
+    self.hudLine2 = makeMonoLabel(NSMakeRect(14, 51, 298, 18), 11.5, NSFontWeightMedium, plColorFg());
+    self.hudLine3 = makeMonoLabel(NSMakeRect(14, 30, 298, 18), 11.5, NSFontWeightRegular, plColorFg());
+    self.hudLine4 = makeMonoLabel(NSMakeRect(14, 9, 298, 18), 11.0, NSFontWeightRegular, plColorMuted());
+    [hud addSubview:self.hudLine1];
+    [hud addSubview:self.hudLine2];
+    [hud addSubview:self.hudLine3];
+    [hud addSubview:self.hudLine4];
+    self.hudCard = hud;
+    [root addSubview:hud];
+
+    // 3. Microphone Sharing Pill (bottom-right of video viewport)
+    NSView* mic = [[[NSView alloc] initWithFrame:NSMakeRect(0, 14, 152, 28)] autorelease];
+    mic.wantsLayer = YES;
+    mic.layer.backgroundColor = plColorEmeraldPill().CGColor;
+    mic.layer.cornerRadius = 14.0;
+    mic.layer.borderWidth = 1.0;
+    mic.layer.borderColor = plColorEmerald().CGColor;
+    mic.hidden = YES;
+
+    NSTextField* micText = [NSTextField labelWithString:@"● 麦克风正在共享"];
+    micText.frame = NSMakeRect(8, 5, 136, 18);
+    micText.alignment = NSTextAlignmentCenter;
+    micText.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+    micText.textColor = plColorEmerald();
+    [mic addSubview:micText];
+    self.micPill = mic;
+    self.micLabel = micText;
+    [root addSubview:mic];
+
+    // 4. Windowed 44pt Matte Header Bar (top of window)
+    PiuLinkHeaderBarView* header = [[[PiuLinkHeaderBarView alloc]
+        initWithFrame:NSMakeRect(0, size.height - kHeaderHeightPt, size.width, kHeaderHeightPt)] autorelease];
+
+    PiuLinkMonitorBadgeView* badge = [[[PiuLinkMonitorBadgeView alloc]
+        initWithFrame:NSMakeRect(82, 12, 20, 20) radius:6.0] autorelease];
+    [header addSubview:badge];
+
+    NSTextField* brand = [NSTextField labelWithString:@"PiuLink"];
+    brand.frame = NSMakeRect(108, 12, 58, 20);
+    brand.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
+    brand.textColor = plColorFg();
+    [header addSubview:brand];
+
+    NSView* liveDot = [[[NSView alloc] initWithFrame:NSMakeRect(170, 19, 6, 6)] autorelease];
+    liveDot.wantsLayer = YES;
+    liveDot.layer.backgroundColor = plColorEmerald().CGColor;
+    liveDot.layer.cornerRadius = 3.0;
+    [header addSubview:liveDot];
+
+    NSTextField* hostLabel = [NSTextField labelWithString:@"远程桌面"];
+    hostLabel.frame = NSMakeRect(182, 12, 200, 20);
+    hostLabel.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
+    hostLabel.textColor = plColorMuted();
+    hostLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.headerHostField = hostLabel;
+    [header addSubview:hostLabel];
+
+    NSTextField* specBadge = [NSTextField labelWithString:@""];
+    specBadge.frame = NSMakeRect(360, 13, 150, 18);
+    specBadge.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+    specBadge.textColor = plColorMuted();
+    self.headerSpecBadge = specBadge;
+    [header addSubview:specBadge];
+
+    self.headerHudBtn = [[[PiuLinkCapsuleButton alloc] initWithFrame:NSMakeRect(0, 8, 54, 28)
+                                                               title:@"性能"
+                                                               style:PiuLinkPillStyleStandard
+                                                           menuArrow:NO] autorelease];
+    self.headerHudBtn.target = self;
+    self.headerHudBtn.action = @selector(onToggleHud:);
+    [header addSubview:self.headerHudBtn];
+
+    self.headerCompactBtn = [[[PiuLinkCapsuleButton alloc] initWithFrame:NSMakeRect(0, 8, 54, 28)
+                                                                   title:@"小窗"
+                                                                   style:PiuLinkPillStyleStandard
+                                                               menuArrow:NO] autorelease];
+    self.headerCompactBtn.target = self;
+    self.headerCompactBtn.action = @selector(onToggleCompact:);
+    [header addSubview:self.headerCompactBtn];
+
+    self.headerFullscreenBtn = [[[PiuLinkCapsuleButton alloc] initWithFrame:NSMakeRect(0, 8, 54, 28)
+                                                                      title:@"全屏"
+                                                                      style:PiuLinkPillStyleStandard
+                                                                  menuArrow:NO] autorelease];
+    self.headerFullscreenBtn.target = self;
+    self.headerFullscreenBtn.action = @selector(onToggleFullscreen:);
+    [header addSubview:self.headerFullscreenBtn];
+
+    self.headerMenuBtn = [[[PiuLinkCapsuleButton alloc] initWithFrame:NSMakeRect(0, 8, 98, 28)
+                                                                title:@"串流控制"
+                                                                style:PiuLinkPillStyleStandard
+                                                            menuArrow:YES] autorelease];
+    self.headerMenuBtn.target = self;
+    self.headerMenuBtn.action = @selector(onOpenMenu:);
+    [header addSubview:self.headerMenuBtn];
+
+    self.headerDiscBtn = [[[PiuLinkCapsuleButton alloc] initWithFrame:NSMakeRect(0, 8, 78, 28)
+                                                                title:@"断开连接"
+                                                                style:PiuLinkPillStyleDanger
+                                                            menuArrow:NO] autorelease];
+    self.headerDiscBtn.target = self;
+    self.headerDiscBtn.action = @selector(onDisconnect:);
+    [header addSubview:self.headerDiscBtn];
+
+    root.headerBar = header;
+    [root addSubview:header];
+
+    // 5. Fullscreen & Compact PiP Floating Capsule (top-center pill)
+    NSView* cap = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, 386, 40)] autorelease];
+    cap.wantsLayer = YES;
+    cap.layer.backgroundColor = plColorCard(0.94).CGColor;
+    cap.layer.cornerRadius = 20.0;
+    cap.layer.borderWidth = 1.0;
+    cap.layer.borderColor = plColorBorder().CGColor;
+    cap.hidden = YES;
+
+    NSView* capDot = [[[NSView alloc] initWithFrame:NSMakeRect(14, 17, 6, 6)] autorelease];
+    capDot.wantsLayer = YES;
+    capDot.layer.backgroundColor = plColorEmerald().CGColor;
+    capDot.layer.cornerRadius = 3.0;
+    [cap addSubview:capDot];
+
+    NSTextField* capBrand = [NSTextField labelWithString:@"PiuLink"];
+    capBrand.frame = NSMakeRect(25, 10, 54, 20);
+    capBrand.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
+    capBrand.textColor = plColorFg();
+    [cap addSubview:capBrand];
+
+    self.floatHudBtn = [[[PiuLinkCapsuleButton alloc] initWithFrame:NSMakeRect(82, 6, 50, 28)
+                                                              title:@"性能"
+                                                              style:PiuLinkPillStyleStandard
+                                                          menuArrow:NO] autorelease];
+    self.floatHudBtn.target = self;
+    self.floatHudBtn.action = @selector(onToggleHud:);
+    [cap addSubview:self.floatHudBtn];
+
+    self.floatExitModeBtn = [[[PiuLinkCapsuleButton alloc] initWithFrame:NSMakeRect(138, 6, 72, 28)
+                                                                   title:@"退出全屏"
+                                                                   style:PiuLinkPillStyleStandard
+                                                               menuArrow:NO] autorelease];
+    self.floatExitModeBtn.target = self;
+    self.floatExitModeBtn.action = @selector(onExitSpecialMode:);
+    [cap addSubview:self.floatExitModeBtn];
+
+    self.floatMenuBtn = [[[PiuLinkCapsuleButton alloc] initWithFrame:NSMakeRect(216, 6, 92, 28)
+                                                               title:@"串流控制"
+                                                               style:PiuLinkPillStyleStandard
+                                                           menuArrow:YES] autorelease];
+    self.floatMenuBtn.target = self;
+    self.floatMenuBtn.action = @selector(onOpenMenu:);
+    [cap addSubview:self.floatMenuBtn];
+
+    self.floatDiscBtn = [[[PiuLinkCapsuleButton alloc] initWithFrame:NSMakeRect(314, 6, 64, 28)
+                                                               title:@"断开"
+                                                               style:PiuLinkPillStyleDanger
+                                                           menuArrow:NO] autorelease];
+    self.floatDiscBtn.target = self;
+    self.floatDiscBtn.action = @selector(onDisconnect:);
+    [cap addSubview:self.floatDiscBtn];
+
+    root.floatingCapsule = cap;
+    [root addSubview:cap];
+
+    self.chromeRoot = root;
+}
+
+- (void)attachToSdlWindow:(SDL_Window*)sdlWindow {
+    if (isHeadlessLoopbackMode() || !sdlWindow) return;
+    gAttachedSdlWindow = sdlWindow;
+    NSWindow* nsWin = cocoaWindowFromSdl(sdlWindow);
+    if (!nsWin) return;
+
+    self.attachedWindow = nsWin;
+    self.appliedCompactState = NO;
+    gCompactActive.store(false, std::memory_order_release);
+
+    BOOL isFs = ((nsWin.styleMask & NSWindowStyleMaskFullScreen) != 0) ||
+                ((SDL_GetWindowFlags(sdlWindow) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0);
+    gFullscreenActive.store(isFs, std::memory_order_release);
+
+    nsWin.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    if (!isFs) {
+        nsWin.styleMask |= NSWindowStyleMaskFullSizeContentView;
     }
-    static bool loggedEmpty = false;
-    if (!loggedEmpty) {
-        loggedEmpty = true;
-        NSArray<NSWindow*>* wins = [NSApp windows];
-        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "MacStreamBar findTarget nil (windows=%lu, key=%p, main=%p)",
-                    (unsigned long)wins.count, (__bridge void*)keyWin, (__bridge void*)mainWin);
-        for (NSWindow* win in wins) {
-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "  win=%p visible=%d frame=%.0fx%.0f level=%ld title=%s",
-                        (__bridge void*)win, (int)win.isVisible, win.frame.size.width, win.frame.size.height,
-                        (long)win.level, win.title ? [win.title UTF8String] : "");
-        }
+    nsWin.titlebarAppearsTransparent = YES;
+    nsWin.titleVisibility = NSWindowTitleHidden;
+    nsWin.backgroundColor = plColorVideoMatte();
+    nsWin.minSize = NSMakeSize(400, 225);
+
+    if (self.hasSavedPreFrame && !isFs) {
+        [nsWin setFrameOrigin:self.savedPreFrame.origin];
     }
-    return nil;
+
+    NSView* contentView = nsWin.contentView;
+    contentView.wantsLayer = YES;
+    [self buildChromeViewsWithSize:contentView.bounds.size];
+    [contentView addSubview:self.chromeRoot positioned:NSWindowAbove relativeTo:nil];
+
+    self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 5.0;
+    [self layoutAndRefreshChrome];
+    positionTrafficLightsInHeader(nsWin);
+
+    [NSApp activateIgnoringOtherApps:YES];
+    [nsWin makeKeyAndOrderFront:nil];
+
+    // Seamless single-window transition: close pre-connect window now that stream window is live
+    [self closePreConnectWindow];
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PiuLink native AppKit chrome attached to stream window");
 }
 
-- (void)attachOverlay:(NSPanel*)overlay toTarget:(NSWindow*)target {
-    if (!overlay || !target) return;
-    @try {
-        if (overlay.parentWindow && overlay.parentWindow != target) {
-            [overlay.parentWindow removeChildWindow:overlay];
-        }
-        if (overlay.parentWindow != target) {
-            [target addChildWindow:overlay ordered:NSWindowAbove];
-        }
-    } @catch (NSException* ex) {
-        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "MacStreamBar addChildWindow skipped: %s",
-                    ex.reason ? [ex.reason UTF8String] : "unknown");
+- (void)detachFromSdlWindow {
+    gAttachedSdlWindow = nullptr;
+    gCompactActive.store(false, std::memory_order_release);
+    gFullscreenActive.store(false, std::memory_order_release);
+    [self.preAnimTimer invalidate];
+    self.preAnimTimer = nil;
+    [self closePreConnectWindow];
+    if (self.chromeRoot) {
+        [self.chromeRoot removeFromSuperview];
+        self.chromeRoot = nil;
     }
-    overlay.level = NSScreenSaverWindowLevel;
+    self.attachedWindow = nil;
+    self.hasSavedStreamFrame = NO;
+    self.appliedCompactState = NO;
 }
 
-- (void)detachOverlay:(NSPanel*)overlay {
-    if (!overlay) return;
-    if (overlay.parentWindow) {
-        [overlay.parentWindow removeChildWindow:overlay];
+- (void)layoutAndRefreshChrome {
+    NSWindow* nsWin = self.attachedWindow;
+    PiuLinkChromeRootView* root = self.chromeRoot;
+    if (!nsWin || !root || !nsWin.contentView) return;
+
+    NSView* contentView = nsWin.contentView;
+    // Always keep chromeRoot above any recreated SDL_cocoametalview!
+    if (contentView.subviews.lastObject != root) {
+        [contentView addSubview:root positioned:NSWindowAbove relativeTo:nil];
     }
-    [overlay orderOut:nil];
-}
+    root.frame = contentView.bounds;
 
-- (void)applyDarkChrome:(NSWindow*)target {
-    if (!target || target == self.lastTargetWindow) return;
-    self.lastTargetWindow = target;
-    target.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    target.titlebarAppearsTransparent = YES;
-    target.backgroundColor = [NSColor colorWithSRGBRed:0x10 / 255.0 green:0x11 / 255.0 blue:0x13 / 255.0 alpha:1.0];
-}
+    BOOL isFs = ((nsWin.styleMask & NSWindowStyleMaskFullScreen) != 0) ||
+                (gAttachedSdlWindow && (SDL_GetWindowFlags(gAttachedSdlWindow) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0);
+    BOOL isCompact = self.appliedCompactState;
+    gFullscreenActive.store(isFs, std::memory_order_release);
+    gCompactActive.store(isCompact, std::memory_order_release);
 
-- (void)ensurePanel {
-    if (self.panel) return;
-    const CGFloat width = pl_client_stream_bar_width();
-    const CGFloat height = pl_client_stream_bar_height();
-    NSPanel* panel = makeOverlayPanel(width, height, YES);
-
-    NSView* content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
-    content.wantsLayer = YES;
-    content.layer.backgroundColor = [NSColor colorWithSRGBRed:0x10 / 255.0 green:0x11 / 255.0 blue:0x13 / 255.0 alpha:0.94].CGColor;
-    content.layer.cornerRadius = 11.0;
-    content.layer.borderWidth = 1.0;
-    content.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.14].CGColor;
-
-    NSView* dot = [[NSView alloc] initWithFrame:NSMakeRect(12, (height - 8) * 0.5, 8, 8)];
-    dot.wantsLayer = YES;
-    dot.layer.backgroundColor = [NSColor colorWithSRGBRed:0x10 / 255.0 green:0xb9 / 255.0 blue:0x81 / 255.0 alpha:1.0].CGColor;
-    dot.layer.cornerRadius = 4.0;
-    [content addSubview:dot];
-
-    NSTextField* title = [NSTextField labelWithString:@"PiuLink"];
-    title.frame = NSMakeRect(24, 10, 58, 22);
-    title.textColor = [NSColor colorWithSRGBRed:0xf3 / 255.0 green:0xfb / 255.0 blue:0xf8 / 255.0 alpha:1.0];
-    title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-    [content addSubview:title];
-
-    NSButton* menuBtn = [[NSButton alloc] initWithFrame:NSMakeRect(85, 5, 121, height - 10)];
-    menuBtn.title = @"串流控制";
-    menuBtn.bordered = NO;
-    menuBtn.wantsLayer = YES;
-    menuBtn.layer.backgroundColor = [NSColor colorWithSRGBRed:0x2a / 255.0 green:0x45 / 255.0 blue:0x3f / 255.0 alpha:1.0].CGColor;
-    menuBtn.layer.cornerRadius = 7.0;
-    menuBtn.contentTintColor = [NSColor colorWithSRGBRed:0xf3 / 255.0 green:0xfb / 255.0 blue:0xf8 / 255.0 alpha:1.0];
-    menuBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-    menuBtn.target = self;
-    menuBtn.action = @selector(onOpenMenu:);
-    [content addSubview:menuBtn];
-
-    NSButton* discBtn = [[NSButton alloc] initWithFrame:NSMakeRect(212, 5, 96, height - 10)];
-    discBtn.title = @"断开串流";
-    discBtn.bordered = NO;
-    discBtn.wantsLayer = YES;
-    discBtn.layer.backgroundColor = [NSColor colorWithSRGBRed:0x62 / 255.0 green:0x36 / 255.0 blue:0x35 / 255.0 alpha:1.0].CGColor;
-    discBtn.layer.cornerRadius = 7.0;
-    discBtn.contentTintColor = [NSColor colorWithSRGBRed:0xf3 / 255.0 green:0xfb / 255.0 blue:0xf8 / 255.0 alpha:1.0];
-    discBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-    discBtn.target = self;
-    discBtn.action = @selector(onDisconnect:);
-    [content addSubview:discBtn];
-
-    panel.contentView = content;
-    self.panel = panel;
-    self.menuButton = menuBtn;
-    self.disconnectButton = discBtn;
-}
-
-- (void)ensureHudPanel {
-    if (self.hudPanel) return;
-    const CGFloat width = 318.0;
-    const CGFloat height = 96.0;
-    NSPanel* panel = makeOverlayPanel(width, height, NO);
-
-    NSView* content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
-    content.wantsLayer = YES;
-    content.layer.backgroundColor = [NSColor colorWithSRGBRed:0x10 / 255.0 green:0x11 / 255.0 blue:0x13 / 255.0 alpha:0.88].CGColor;
-    content.layer.cornerRadius = 12.0;
-    content.layer.borderWidth = 1.0;
-    content.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.12].CGColor;
-
-    NSColor* primary = [NSColor colorWithSRGBRed:0xf3 / 255.0 green:0xfb / 255.0 blue:0xf8 / 255.0 alpha:1.0];
-    NSColor* secondary = [NSColor colorWithSRGBRed:0x94 / 255.0 green:0xa3 / 255.0 blue:0xb8 / 255.0 alpha:1.0];
-    self.hudLine1 = makeHudLabel(68, width, 12, NSFontWeightSemibold, primary);
-    self.hudLine2 = makeHudLabel(48, width, 11, NSFontWeightMedium, primary);
-    self.hudLine3 = makeHudLabel(28, width, 11, NSFontWeightRegular, secondary);
-    self.hudLine4 = makeHudLabel(8, width, 11, NSFontWeightRegular, secondary);
-    [content addSubview:self.hudLine1];
-    [content addSubview:self.hudLine2];
-    [content addSubview:self.hudLine3];
-    [content addSubview:self.hudLine4];
-
-    panel.contentView = content;
-    self.hudPanel = panel;
-}
-
-- (void)ensureMicPanel {
-    if (self.micPanel) return;
-    const CGFloat width = 146.0;
-    const CGFloat height = 28.0;
-    NSPanel* panel = makeOverlayPanel(width, height, NO);
-
-    NSView* content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
-    content.wantsLayer = YES;
-    content.layer.backgroundColor = [NSColor colorWithSRGBRed:0x06 / 255.0 green:0x4e / 255.0 blue:0x3b / 255.0 alpha:0.92].CGColor;
-    content.layer.cornerRadius = 14.0;
-    content.layer.borderWidth = 1.0;
-    content.layer.borderColor = [NSColor colorWithSRGBRed:0x10 / 255.0 green:0xb9 / 255.0 blue:0x81 / 255.0 alpha:0.55].CGColor;
-
-    NSTextField* label = [NSTextField labelWithString:@"麦克风正在共享"];
-    label.frame = NSMakeRect(8, 5, width - 16, 18);
-    label.alignment = NSTextAlignmentCenter;
-    label.textColor = [NSColor colorWithSRGBRed:0xec / 255.0 green:0xfd / 255.0 blue:0xf5 / 255.0 alpha:1.0];
-    label.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
-    [content addSubview:label];
-
-    panel.contentView = content;
-    self.micPanel = panel;
-    self.micLabel = label;
-}
-
-- (void)reposition {
-    if (!self.panel) return;
-    NSWindow* target = [self findStreamTargetWindow];
-    if (!target) {
-        [self detachOverlay:self.panel];
-        [self detachOverlay:self.hudPanel];
-        [self detachOverlay:self.micPanel];
-        return;
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        gUiState.fullscreen = isFs;
     }
-    [self applyDarkChrome:target];
+
+    if (!isFs && (nsWin.styleMask & NSWindowStyleMaskFullSizeContentView) == 0) {
+        nsWin.styleMask |= NSWindowStyleMaskFullSizeContentView;
+        nsWin.titlebarAppearsTransparent = YES;
+        nsWin.titleVisibility = NSWindowTitleHidden;
+    }
+    positionTrafficLightsInHeader(nsWin);
 
     MacStreamUiState ui;
     MacTelemetryState tel;
@@ -635,154 +1549,268 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
         tel = gTelemetry;
     }
 
-    NSRect winFrame = target.frame;
-    NSScreen* screen = target.screen ?: [NSScreen mainScreen];
-    CGFloat notchOrMenuInset = 8.0;
-    if (screen && NSMaxY(winFrame) > NSMaxY(screen.visibleFrame) - 4.0) {
-        CGFloat topChrome = NSMaxY(screen.frame) - NSMaxY(screen.visibleFrame);
-        notchOrMenuInset = std::max(8.0, topChrome + 6.0);
-    }
-    CGFloat barW = self.panel.frame.size.width;
-    CGFloat barH = self.panel.frame.size.height;
-    CGFloat barX = NSMinX(winFrame) + (NSWidth(winFrame) - barW) * 0.5;
-    CGFloat barY = NSMaxY(winFrame) - barH - notchOrMenuInset;
-    [self.panel setFrameOrigin:NSMakePoint(barX, barY)];
-    [self attachOverlay:self.panel toTarget:target];
-    if (!self.panel.isVisible) {
-        [self.panel orderFrontRegardless];
-        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                    "MacStreamBar attached panel at (%.0f, %.0f) for target %.0fx%.0f",
-                    barX, barY, NSWidth(winFrame), NSHeight(winFrame));
+    CGFloat W = NSWidth(root.bounds);
+    CGFloat H = NSHeight(root.bounds);
+    BOOL showWindowedHeader = !isFs && !isCompact;
+
+    // 1. Windowed 44pt Header Bar
+    root.headerBar.hidden = !showWindowedHeader;
+    if (showWindowedHeader) {
+        root.headerBar.frame = NSMakeRect(0, H - kHeaderHeightPt, W, kHeaderHeightPt);
+
+        CGFloat rightX = W - 12.0;
+        auto placeRight = [&](PiuLinkCapsuleButton* btn, CGFloat bw, BOOL visible) {
+            btn.hidden = !visible;
+            if (visible) {
+                rightX -= bw;
+                btn.frame = NSMakeRect(rightX, 8.0, bw, 28.0);
+                rightX -= 6.0;
+            }
+        };
+        placeRight(self.headerDiscBtn, 78.0, YES);
+        placeRight(self.headerMenuBtn, 98.0, YES);
+        placeRight(self.headerFullscreenBtn, 54.0, W >= 560.0);
+        placeRight(self.headerCompactBtn, 54.0, W >= 620.0);
+        placeRight(self.headerHudBtn, 54.0, W >= 500.0);
+
+        self.headerHudBtn.pillStyle = ui.hud ? PiuLinkPillStyleActiveEmerald : PiuLinkPillStyleStandard;
+        self.headerCompactBtn.pillStyle = ui.compact ? PiuLinkPillStyleActiveEmerald : PiuLinkPillStyleStandard;
+
+        NSString* hostTitle = [NSString stringWithFormat:@"远程桌面 · %@",
+                               [NSString stringWithUTF8String:ui.hostLabel.c_str()] ?: @""];
+        self.headerHostField.stringValue = hostTitle;
+
+        NSString* specStr = (ui.currentW > 0 && ui.currentH > 0)
+            ? [NSString stringWithFormat:@"%d×%d · %d FPS · %s",
+               ui.currentW, ui.currentH, ui.currentFps > 0 ? ui.currentFps : 60, ui.codecName.c_str()]
+            : @"";
+        self.headerSpecBadge.stringValue = specStr;
+
+        CGFloat maxLeftEnd = rightX - 10.0;
+        CGFloat hostMaxW = std::max<CGFloat>(60.0, std::min<CGFloat>(210.0, maxLeftEnd - 182.0));
+        self.headerHostField.hidden = (maxLeftEnd < 230.0);
+        self.headerHostField.frame = NSMakeRect(182.0, 12.0, hostMaxW, 20.0);
+
+        CGFloat specX = 182.0 + std::min<CGFloat>(hostMaxW, [hostTitle sizeWithAttributes:@{
+            NSFontAttributeName: self.headerHostField.font
+        }].width + 14.0);
+        BOOL showSpec = (specStr.length > 0 && specX + 165.0 < maxLeftEnd);
+        self.headerSpecBadge.hidden = !showSpec;
+        if (showSpec) {
+            self.headerSpecBadge.frame = NSMakeRect(specX, 13.0, maxLeftEnd - specX, 18.0);
+        }
     }
 
-    if (ui.hud) {
-        [self ensureHudPanel];
-        NSString* resText = (ui.currentW > 0 && ui.currentH > 0)
-            ? [NSString stringWithFormat:@"%d×%d · %d FPS", ui.currentW, ui.currentH, ui.currentFps > 0 ? ui.currentFps : 60]
-            : @"PiuLink 性能统计";
-        self.hudLine1.stringValue = resText;
-        self.hudLine2.stringValue = [NSString stringWithFormat:@"接收 %.1f · 显示 %.1f FPS", tel.fps, tel.renderedFps];
-        self.hudLine3.stringValue = [NSString stringWithFormat:@"%.1f Mb/s · 丢帧 %.1f%% · RTT %.1f ms",
+    // 2. Fullscreen / Compact PiP Floating Capsule
+    BOOL useFloatingCapsule = isFs || isCompact;
+    root.floatingCapsule.hidden = !useFloatingCapsule;
+    CGFloat topViewportObstacle = showWindowedHeader ? kHeaderHeightPt : 0.0;
+    if (useFloatingCapsule) {
+        NSScreen* scr = nsWin.screen ?: [NSScreen mainScreen];
+        CGFloat notchInset = 10.0;
+        if (isFs && scr) {
+            CGFloat menuH = NSMaxY(scr.frame) - NSMaxY(scr.visibleFrame);
+            if (menuH > 4.0) notchInset = std::max<CGFloat>(10.0, menuH + 6.0);
+        }
+        self.floatHudBtn.pillStyle = ui.hud ? PiuLinkPillStyleActiveEmerald : PiuLinkPillStyleStandard;
+        self.floatExitModeBtn.titleText = isCompact ? @"还原窗口" : @"退出全屏";
+
+        CGFloat capW = 386.0;
+        if (isCompact) {
+            self.floatHudBtn.hidden = YES;
+            self.floatExitModeBtn.frame = NSMakeRect(84, 6, 72, 28);
+            self.floatMenuBtn.frame = NSMakeRect(162, 6, 90, 28);
+            self.floatDiscBtn.frame = NSMakeRect(258, 6, 56, 28);
+            capW = 322.0;
+        } else {
+            self.floatHudBtn.hidden = NO;
+            self.floatHudBtn.frame = NSMakeRect(82, 6, 50, 28);
+            self.floatExitModeBtn.frame = NSMakeRect(138, 6, 72, 28);
+            self.floatMenuBtn.frame = NSMakeRect(216, 6, 92, 28);
+            self.floatDiscBtn.frame = NSMakeRect(314, 6, 64, 28);
+            capW = 386.0;
+        }
+        CGFloat capX = std::floor((W - capW) * 0.5);
+        CGFloat capY = H - 40.0 - notchInset;
+        root.floatingCapsule.frame = NSMakeRect(capX, capY, capW, 40.0);
+
+        BOOL hoveredInside = NO;
+        NSPoint mouseInWin = [nsWin mouseLocationOutsideOfEventStream];
+        NSPoint mouseInRoot = [root convertPoint:mouseInWin fromView:nil];
+        if (NSPointInRect(mouseInRoot, NSInsetRect(root.floatingCapsule.frame, -8.0, -8.0)) ||
+            (mouseInRoot.y >= H - notchInset - 56.0 && mouseInRoot.y <= H)) {
+            hoveredInside = YES;
+            self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 3.2;
+        }
+        BOOL visibleNow = hoveredInside || self.menuCurrentlyOpen ||
+                          (CFAbsoluteTimeGetCurrent() < self.capsuleRevealUntil);
+        root.floatingCapsule.alphaValue = visibleNow ? 1.0 : 0.0;
+        if (visibleNow) {
+            topViewportObstacle = std::max<CGFloat>(topViewportObstacle, notchInset + 46.0);
+        } else if (isFs) {
+            topViewportObstacle = notchInset;
+        }
+    }
+
+    // 3. Waiting / First-Frame Loading Card
+    BOOL showWaiting = !ui.hasFirstFrame || !ui.failureDetail.empty();
+    root.loadingCard.hidden = !showWaiting;
+    if (showWaiting) {
+        CGFloat videoAreaH = std::max<CGFloat>(120.0, H - (showWindowedHeader ? kHeaderHeightPt : 0.0));
+        root.loadingCard.frame = NSMakeRect(0, 0, W, videoAreaH);
+        [root.loadingCard layoutCardSubviews];
+    } else if (self.preAnimTimer) {
+        [self.preAnimTimer invalidate];
+        self.preAnimTimer = nil;
+    }
+
+    // 4. Matte Performance HUD Card (auto-hidden in tiny Compact PiP window)
+    BOOL showHud = ui.hud && !isCompact && !showWaiting && W >= 340.0 && H >= 160.0;
+    self.hudCard.hidden = !showHud;
+    if (showHud) {
+        NSString* codec = [NSString stringWithUTF8String:ui.codecName.c_str()] ?: @"HEVC";
+        self.hudLine1.stringValue = (ui.currentW > 0 && ui.currentH > 0)
+            ? [NSString stringWithFormat:@"%d×%d · %d FPS · %@",
+               ui.currentW, ui.currentH, ui.currentFps > 0 ? ui.currentFps : 60, codec]
+            : [NSString stringWithFormat:@"PiuLink 实时性能 · %@", codec];
+        self.hudLine2.stringValue = [NSString stringWithFormat:@"接收 %.1f FPS · 渲染 %.1f FPS",
+                                     tel.fps, tel.renderedFps];
+        self.hudLine3.stringValue = [NSString stringWithFormat:@"实时 %.1f Mb/s · 丢包 %.1f%% · RTT %.1f ms",
                                      tel.receivedMbps, tel.lossPercent, tel.rttMs];
-        self.hudLine4.stringValue = [NSString stringWithFormat:@"主机 %.1f · 解码 %.1f · 绘制 %.1f ms",
+        self.hudLine4.stringValue = [NSString stringWithFormat:@"主机 %.1f ms · 解码 %.1f ms · 渲染 %.1f ms",
                                      tel.hostMs, tel.decodeMs, tel.renderMs];
 
-        CGFloat hudX = NSMinX(winFrame) + 12.0;
-        CGFloat hudY = NSMaxY(winFrame) - self.hudPanel.frame.size.height - notchOrMenuInset;
-        [self.hudPanel setFrameOrigin:NSMakePoint(hudX, hudY)];
-        [self attachOverlay:self.hudPanel toTarget:target];
-        if (!self.hudPanel.isVisible) {
-            [self.hudPanel orderFrontRegardless];
-        }
-    } else if (self.hudPanel) {
-        [self detachOverlay:self.hudPanel];
+        CGFloat hudY = H - topViewportObstacle - 12.0 - NSHeight(self.hudCard.frame);
+        self.hudCard.frame = NSMakeRect(12.0, std::max<CGFloat>(12.0, hudY), 326.0, 100.0);
     }
 
-    if (!ui.mic.empty() && ui.mic != "off") {
-        [self ensureMicPanel];
-        NSString* micText = @"麦克风正在共享";
-        if (ui.mic == "starting") micText = @"正在开启麦克风";
-        else if (ui.mic == "stopping") micText = @"正在停止共享麦克风";
-        else if (ui.mic == "failed") micText = @"麦克风共享失败";
+    // 5. Microphone Sharing Pill
+    BOOL showMic = !ui.mic.empty() && ui.mic != "off";
+    self.micPill.hidden = !showMic;
+    if (showMic) {
+        NSString* micText = @"● 麦克风正在共享";
+        if (ui.mic == "starting") micText = @"● 正在开启麦克风…";
+        else if (ui.mic == "stopping") micText = @"● 正在停止麦克风…";
+        else if (ui.mic == "failed") micText = @"● 麦克风共享失败";
         self.micLabel.stringValue = micText;
-
-        CGFloat micX = NSMaxX(winFrame) - self.micPanel.frame.size.width - 14.0;
-        CGFloat micY = NSMinY(winFrame) + 14.0;
-        [self.micPanel setFrameOrigin:NSMakePoint(micX, micY)];
-        [self attachOverlay:self.micPanel toTarget:target];
-        if (!self.micPanel.isVisible) {
-            [self.micPanel orderFrontRegardless];
-        }
-    } else if (self.micPanel) {
-        [self detachOverlay:self.micPanel];
+        self.micPill.frame = NSMakeRect(W - 152.0 - 14.0, 14.0, 152.0, 28.0);
     }
 }
 
-- (void)refreshOverlay {
-    if (isHeadlessMode()) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self reposition];
-    });
+- (void)pumpMainThreadForSdlWindow:(SDL_Window*)sdlWindow {
+    if (isHeadlessLoopbackMode()) return;
+    if (sdlWindow && (!self.attachedWindow || gAttachedSdlWindow != sdlWindow)) {
+        [self attachToSdlWindow:sdlWindow];
+        return;
+    }
+    if (!self.chromeRoot) return;
+
+    static CFAbsoluteTime lastPeriodicTick = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    bool dirty = gUiDirty.exchange(false, std::memory_order_acq_rel);
+    if (dirty || (now - lastPeriodicTick) >= 0.15) {
+        lastPeriodicTick = now;
+        [self layoutAndRefreshChrome];
+    } else if (self.attachedWindow && self.attachedWindow.contentView &&
+               self.attachedWindow.contentView.subviews.lastObject != self.chromeRoot) {
+        [self.attachedWindow.contentView addSubview:self.chromeRoot positioned:NSWindowAbove relativeTo:nil];
+    }
+}
+
+- (void)noteMouseActivityAtX:(int)mx y:(int)my inSdlWindow:(SDL_Window*)sdlWindow {
+    (void)mx;
+    if (isHeadlessLoopbackMode() || !self.chromeRoot) return;
+    if (gFullscreenActive.load(std::memory_order_relaxed) || gCompactActive.load(std::memory_order_relaxed)) {
+        if (my <= 72) {
+            self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 3.5;
+            [self layoutAndRefreshChrome];
+        }
+    } else if (my <= kHeaderHeightPt + 4) {
+        SDL_ShowCursor(SDL_ENABLE);
+    }
+    (void)sdlWindow;
+}
+
+// ============================================================================
+// Window Mode Actions (Compact PiP, Fullscreen, Minimize, Controls Menu)
+// ============================================================================
+- (void)triggerVideoViewportRecalc {
+    if (!gAttachedSdlWindow) return;
+    int w = 0, h = 0;
+    SDL_GetWindowSize(gAttachedSdlWindow, &w, &h);
+    SDL_Event ev = {};
+    ev.type = SDL_WINDOWEVENT;
+    ev.window.windowID = SDL_GetWindowID(gAttachedSdlWindow);
+    ev.window.event = SDL_WINDOWEVENT_SIZE_CHANGED;
+    ev.window.data1 = w;
+    ev.window.data2 = h;
+    SDL_PushEvent(&ev);
 }
 
 - (void)applyCompactMode:(BOOL)compact {
-    if (isHeadlessMode()) return;
+    if (isHeadlessLoopbackMode()) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSWindow* target = [self findStreamTargetWindow];
-        if (!target) return;
-        if (compact == self.appliedCompactState) return;
+        NSWindow* target = self.attachedWindow;
+        if (!target || compact == self.appliedCompactState) return;
+        if ((target.styleMask & NSWindowStyleMaskFullScreen) != 0 && compact) {
+            [target toggleFullScreen:nil];
+            return;
+        }
         if (compact) {
-            self.savedWindowFrame = target.frame;
-            self.savedWindowLevel = target.level;
-            self.hasSavedWindowFrame = YES;
+            self.savedStreamFrame = target.frame;
+            self.savedStreamLevel = target.level;
+            self.hasSavedStreamFrame = YES;
             NSRect visible = target.screen ? target.screen.visibleFrame : [NSScreen mainScreen].visibleFrame;
             CGFloat w = 420.0;
-            CGFloat aspect = (self.savedWindowFrame.size.width > 0 && self.savedWindowFrame.size.height > 0)
-                ? (self.savedWindowFrame.size.height / self.savedWindowFrame.size.width)
+            CGFloat videoH = std::max<CGFloat>(180.0, self.savedStreamFrame.size.height - kHeaderHeightPt);
+            CGFloat aspect = (self.savedStreamFrame.size.width > 0)
+                ? (videoH / self.savedStreamFrame.size.width)
                 : (9.0 / 16.0);
-            CGFloat h = std::max(180.0, std::min(360.0, w * aspect));
+            CGFloat h = std::round(std::max<CGFloat>(210.0, std::min<CGFloat>(340.0, w * aspect)));
             NSRect pipFrame = NSMakeRect(NSMaxX(visible) - w - 20.0, NSMinY(visible) + 20.0, w, h);
+            self.appliedCompactState = YES;
+            gCompactActive.store(true, std::memory_order_release);
+            self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 4.5;
             target.level = NSFloatingWindowLevel;
             [target setFrame:pipFrame display:YES animate:YES];
-        } else if (self.hasSavedWindowFrame) {
-            target.level = self.savedWindowLevel;
-            [target setFrame:self.savedWindowFrame display:YES animate:YES];
+        } else {
+            self.appliedCompactState = NO;
+            gCompactActive.store(false, std::memory_order_release);
+            if (self.hasSavedStreamFrame) {
+                target.level = self.savedStreamLevel;
+                [target setFrame:self.savedStreamFrame display:YES animate:YES];
+            } else {
+                target.level = NSNormalWindowLevel;
+            }
         }
-        self.appliedCompactState = compact;
-        [self reposition];
+        [self layoutAndRefreshChrome];
+        [self triggerVideoViewportRecalc];
     });
 }
 
 - (void)applyFullscreenMode:(BOOL)fullscreen toggle:(BOOL)toggle {
-    if (isHeadlessMode()) return;
+    if (isHeadlessLoopbackMode()) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSWindow* target = [self findStreamTargetWindow];
+        NSWindow* target = self.attachedWindow;
         if (!target) return;
+        if (self.appliedCompactState) {
+            [self applyCompactMode:NO];
+        }
         BOOL isFs = (target.styleMask & NSWindowStyleMaskFullScreen) != 0;
         if (toggle || isFs != fullscreen) {
+            self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 5.0;
             [target toggleFullScreen:nil];
         }
     });
 }
 
-- (void)minimizeTarget {
-    if (isHeadlessMode()) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSWindow* target = [self findStreamTargetWindow];
-        if (target) {
-            [target miniaturize:nil];
-        }
-    });
-}
-
-- (void)show {
-    if (isHeadlessMode()) return;
-    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
-        [self ensurePanel];
-        [self reposition];
-        [self.followTimer invalidate];
-        NSTimer* timer = [NSTimer timerWithTimeInterval:0.2
-                                                 target:self
-                                               selector:@selector(reposition)
-                                               userInfo:nil
-                                                repeats:YES];
-        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-        self.followTimer = timer;
-    });
-    CFRunLoopWakeUp(CFRunLoopGetMain());
-}
-
-- (void)hide {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self.followTimer invalidate];
-        self.followTimer = nil;
-        [self detachOverlay:self.panel];
-        [self detachOverlay:self.hudPanel];
-        [self detachOverlay:self.micPanel];
-        self.lastTargetWindow = nil;
-        self.hasSavedWindowFrame = NO;
-        self.appliedCompactState = NO;
-    });
+- (void)onExitSpecialMode:(id)sender {
+    (void)sender;
+    if (self.appliedCompactState) {
+        [self onToggleCompact:nil];
+    } else {
+        [self onToggleFullscreen:nil];
+    }
 }
 
 - (void)onDisconnect:(id)sender {
@@ -801,24 +1829,38 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
     }
 }
 
+- (void)onCreateVirtualDisplay:(id)sender {
+    (void)sender;
+    sendActionJson("create-virtual", nil);
+}
+
 - (void)onSelectResolution:(NSMenuItem*)item {
     NSDictionary* mode = item.representedObject;
     if ([mode isKindOfClass:[NSDictionary class]]) {
-        sendActionJson("select-mode", mode);
+        int w = [mode[@"width"] intValue];
+        int h = [mode[@"height"] intValue];
+        int fps = [mode[@"fps"] intValue];
+        NSString* formatted = fps > 0
+            ? [NSString stringWithFormat:@"%dx%d@%d", w, h, fps]
+            : [NSString stringWithFormat:@"%dx%d", w, h];
+        sendActionJson("select-mode", formatted);
     }
 }
 
 - (void)onSelectFps:(NSMenuItem*)item {
     NSNumber* fps = item.representedObject;
     if ([fps isKindOfClass:[NSNumber class]]) {
-        int currentW = 0;
-        int currentH = 0;
+        int currentW = 1920;
+        int currentH = 1080;
         {
             std::lock_guard<std::mutex> lock(gStateMutex);
-            currentW = gUiState.currentW;
-            currentH = gUiState.currentH;
+            if (gUiState.currentW > 0) currentW = gUiState.currentW;
+            if (gUiState.currentH > 0) currentH = gUiState.currentH;
+            gUiState.currentFps = fps.intValue;
         }
-        sendActionJson("select-mode", @{@"width": @(currentW), @"height": @(currentH), @"fps": fps});
+        NSString* formatted = [NSString stringWithFormat:@"%dx%d@%d", currentW, currentH, fps.intValue];
+        sendActionJson("select-mode", formatted);
+        wakeCocoaEventLoop();
     }
 }
 
@@ -830,28 +1872,45 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
 
 - (void)onSelectAutoBitrate:(id)sender {
     (void)sender;
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        gUiState.autoBitrate = true;
+        syncRustStateLocked();
+    }
     pl_client_stream_bitrate_request(0);
     piulinkSendPiuLinkControl(2, 2);
     sendActionJson("set-auto-bitrate", @YES);
+    wakeCocoaEventLoop();
 }
 
 - (void)onSelectBitrate:(NSMenuItem*)item {
     NSNumber* kbps = item.representedObject;
     if (![kbps isKindOfClass:[NSNumber class]]) return;
     int rate = kbps.intValue;
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        gUiState.autoBitrate = false;
+        gUiState.bitrateKbps = rate;
+        syncRustStateLocked();
+    }
     pl_client_stream_bitrate_request(rate);
     piulinkSendPiuLinkControl(1, rate);
-    sendActionJson("set-bitrate", kbps);
+    sendActionJson("set-bitrate", [NSString stringWithFormat:@"%d", rate]);
+    wakeCocoaEventLoop();
 }
 
 - (void)onToggleMute:(id)sender {
     (void)sender;
+    bool muted = false;
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         gUiState.muted = !gUiState.muted;
+        muted = gUiState.muted;
         syncRustStateLocked();
     }
+    applyEngineAudioMute(muted);
     sendActionJson("toggle-mute", nil);
+    wakeCocoaEventLoop();
 }
 
 - (void)onToggleMic:(id)sender {
@@ -866,17 +1925,20 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
         gUiState.hud = !gUiState.hud;
         syncRustStateLocked();
     }
-    [self reposition];
+    [self layoutAndRefreshChrome];
     sendActionJson("toggle-hud", nil);
 }
 
 - (void)onToggleCursor:(id)sender {
     (void)sender;
+    bool showLocal = false;
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         gUiState.localCursor = !gUiState.localCursor;
+        showLocal = gUiState.localCursor;
         syncRustStateLocked();
     }
+    applyEngineLocalCursor(showLocal);
     sendActionJson("toggle-cursor", nil);
 }
 
@@ -901,11 +1963,25 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
 
 - (void)onMinimize:(id)sender {
     (void)sender;
-    [self minimizeTarget];
+    if (self.attachedWindow) {
+        [self.attachedWindow miniaturize:nil];
+    }
 }
 
-- (void)onOpenMenu:(id)sender {
-    (void)sender;
+- (void)menuWillOpen:(NSMenu*)menu {
+    (void)menu;
+    self.menuCurrentlyOpen = YES;
+}
+
+- (void)menuDidClose:(NSMenu*)menu {
+    (void)menu;
+    self.menuCurrentlyOpen = NO;
+    self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 2.5;
+    wakeCocoaEventLoop();
+}
+
+- (void)onOpenMenu:(NSView*)anchorView {
+    SDL_ShowCursor(SDL_ENABLE);
     MacStreamUiState snapshot;
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
@@ -914,20 +1990,67 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
     PlStreamBitrateState brState = {};
     pl_client_stream_bitrate_state(&brState);
 
-    NSMenu* menu = [[NSMenu alloc] initWithTitle:@"串流控制"];
+    NSMenu* menu = [[[NSMenu alloc] initWithTitle:@"串流控制"] autorelease];
     menu.autoenablesItems = NO;
+    menu.delegate = self;
+    if (@available(macOS 10.14, *)) {
+        menu.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    }
+
+    // Header info item
+    NSString* infoStr = (snapshot.currentW > 0 && snapshot.currentH > 0)
+        ? [NSString stringWithFormat:@"当前画面 · %d × %d · %d FPS (%s)",
+           snapshot.currentW, snapshot.currentH,
+           snapshot.currentFps > 0 ? snapshot.currentFps : 60,
+           snapshot.codecName.c_str()]
+        : @"PiuLink 串流控制";
+    NSMenuItem* headerInfo = [[[NSMenuItem alloc] initWithTitle:infoStr action:nil keyEquivalent:@""] autorelease];
+    headerInfo.enabled = NO;
+    [menu addItem:headerInfo];
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    // Display switcher submenu
+    if (!snapshot.displays.empty()) {
+        NSMenu* dispMenu = [[[NSMenu alloc] initWithTitle:@"切换显示器"] autorelease];
+        dispMenu.autoenablesItems = NO;
+        for (const auto& d : snapshot.displays) {
+            NSString* label = [NSString stringWithUTF8String:d.name.c_str()] ?: @"显示器";
+            if (d.isVirtual) label = [label stringByAppendingString:@" (虚拟屏)"];
+            NSMenuItem* item = [[[NSMenuItem alloc] initWithTitle:label
+                                                           action:@selector(onSelectDisplay:)
+                                                    keyEquivalent:@""] autorelease];
+            item.target = self;
+            item.representedObject = [NSString stringWithUTF8String:d.key.c_str()];
+            if (d.isCapture) item.state = NSControlStateValueOn;
+            [dispMenu addItem:item];
+        }
+        [dispMenu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem* createVirt = [[[NSMenuItem alloc] initWithTitle:@"创建虚拟扩展屏幕"
+                                                             action:@selector(onCreateVirtualDisplay:)
+                                                      keyEquivalent:@""] autorelease];
+        createVirt.target = self;
+        [dispMenu addItem:createVirt];
+
+        NSMenuItem* dispParent = [[[NSMenuItem alloc] initWithTitle:@"切换显示器" action:nil keyEquivalent:@""] autorelease];
+        [menu addItem:dispParent];
+        [menu setSubmenu:dispMenu forItem:dispParent];
+    }
 
     // Resolution submenu
-    if (!snapshot.resolutions.empty()) {
-        NSMenu* resMenu = [[NSMenu alloc] initWithTitle:@"分辨率"];
+    std::vector<std::string> resOptions = snapshot.resolutions;
+    if (resOptions.empty()) {
+        resOptions = {"1280x720", "1920x1080", "2560x1440", "2560x1600", "3840x2160"};
+    }
+    {
+        NSMenu* resMenu = [[[NSMenu alloc] initWithTitle:@"分辨率"] autorelease];
         resMenu.autoenablesItems = NO;
-        for (const auto& res : snapshot.resolutions) {
+        for (const auto& res : resOptions) {
             int w = 0, h = 0;
             if (std::sscanf(res.c_str(), "%dx%d", &w, &h) == 2) {
                 NSString* label = [NSString stringWithFormat:@"%d × %d", w, h];
-                NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:label
-                                                              action:@selector(onSelectResolution:)
-                                                       keyEquivalent:@""];
+                NSMenuItem* item = [[[NSMenuItem alloc] initWithTitle:label
+                                                               action:@selector(onSelectResolution:)
+                                                        keyEquivalent:@""] autorelease];
                 item.target = self;
                 item.representedObject = @{@"width": @(w), @"height": @(h), @"fps": @(snapshot.currentFps)};
                 if (w == snapshot.currentW && h == snapshot.currentH) {
@@ -936,261 +2059,256 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
                 [resMenu addItem:item];
             }
         }
-        NSMenuItem* resParent = [[NSMenuItem alloc] initWithTitle:@"分辨率" action:nil keyEquivalent:@""];
+        NSMenuItem* resParent = [[[NSMenuItem alloc] initWithTitle:@"分辨率" action:nil keyEquivalent:@""] autorelease];
         [menu addItem:resParent];
         [menu setSubmenu:resMenu forItem:resParent];
     }
 
     // FPS submenu
-    NSMenu* fpsMenu = [[NSMenu alloc] initWithTitle:@"帧率"];
-    fpsMenu.autoenablesItems = NO;
-    std::vector<int> rates = snapshot.fpsList;
-    if (rates.empty()) {
-        rates = {24, 30, 45, 60, 90, 120, 144, 165};
-    }
-    for (int rate : rates) {
-        NSString* label = [NSString stringWithFormat:@"%d FPS", rate];
-        NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:label action:@selector(onSelectFps:) keyEquivalent:@""];
-        item.target = self;
-        item.representedObject = @(rate);
-        if (rate == snapshot.currentFps) {
-            item.state = NSControlStateValueOn;
-        }
-        [fpsMenu addItem:item];
-    }
-    NSMenuItem* fpsParent = [[NSMenuItem alloc] initWithTitle:@"帧率" action:nil keyEquivalent:@""];
-    [menu addItem:fpsParent];
-    [menu setSubmenu:fpsMenu forItem:fpsParent];
-
-    // Display switcher submenu
-    if (!snapshot.displays.empty()) {
-        NSMenu* dispMenu = [[NSMenu alloc] initWithTitle:@"切换显示器"];
-        dispMenu.autoenablesItems = NO;
-        for (const auto& d : snapshot.displays) {
-            NSString* label = [NSString stringWithUTF8String:d.name.c_str()];
-            NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:label ?: @"Display"
-                                                          action:@selector(onSelectDisplay:)
-                                                   keyEquivalent:@""];
+    {
+        NSMenu* fpsMenu = [[[NSMenu alloc] initWithTitle:@"帧率"] autorelease];
+        fpsMenu.autoenablesItems = NO;
+        std::vector<int> rates = snapshot.fpsList.empty()
+            ? std::vector<int>{30, 60, 90, 120, 144, 165}
+            : snapshot.fpsList;
+        for (int rate : rates) {
+            NSString* label = [NSString stringWithFormat:@"%d FPS", rate];
+            NSMenuItem* item = [[[NSMenuItem alloc] initWithTitle:label
+                                                           action:@selector(onSelectFps:)
+                                                    keyEquivalent:@""] autorelease];
             item.target = self;
-            item.representedObject = [NSString stringWithUTF8String:d.key.c_str()];
-            if (d.isCapture) {
-                item.state = NSControlStateValueOn;
-            }
-            [dispMenu addItem:item];
+            item.representedObject = @(rate);
+            if (rate == snapshot.currentFps) item.state = NSControlStateValueOn;
+            [fpsMenu addItem:item];
         }
-        NSMenuItem* dispParent = [[NSMenuItem alloc] initWithTitle:@"切换显示器" action:nil keyEquivalent:@""];
-        [menu addItem:dispParent];
-        [menu setSubmenu:dispMenu forItem:dispParent];
-    }
-
-    NSMenuItem* refreshItem = [[NSMenuItem alloc] initWithTitle:@"刷新显示器列表"
-                                                         action:@selector(onRefreshDisplays:)
-                                                  keyEquivalent:@""];
-    refreshItem.target = self;
-    [menu addItem:refreshItem];
-
-    if (!snapshot.displayStatus.empty()) {
-        NSMenuItem* st = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:snapshot.displayStatus.c_str()]
-                                                    action:nil
-                                             keyEquivalent:@""];
-        st.enabled = NO;
-        [menu addItem:st];
+        NSMenuItem* fpsParent = [[[NSMenuItem alloc] initWithTitle:@"帧率" action:nil keyEquivalent:@""] autorelease];
+        [menu addItem:fpsParent];
+        [menu setSubmenu:fpsMenu forItem:fpsParent];
     }
 
     // Video bitrate submenu
-    int ceiling = snapshot.ceilingKbps > 0 ? snapshot.ceilingKbps : brState.ceiling_kbps;
-    if (ceiling >= 500) {
-        NSMenu* brMenu = [[NSMenu alloc] initWithTitle:@"视频码率"];
+    int ceiling = std::max(20000, snapshot.ceilingKbps > 0 ? snapshot.ceilingKbps : brState.ceiling_kbps);
+    {
+        NSMenu* brMenu = [[[NSMenu alloc] initWithTitle:@"视频码率"] autorelease];
         brMenu.autoenablesItems = NO;
 
-        NSMenuItem* autoItem = [[NSMenuItem alloc] initWithTitle:@"自动"
-                                                          action:@selector(onSelectAutoBitrate:)
-                                                   keyEquivalent:@""];
+        NSMenuItem* autoItem = [[[NSMenuItem alloc] initWithTitle:@"自动适应网络"
+                                                           action:@selector(onSelectAutoBitrate:)
+                                                    keyEquivalent:@""] autorelease];
         autoItem.target = self;
-        if (snapshot.autoBitrate) {
-            autoItem.state = NSControlStateValueOn;
-        }
+        if (snapshot.autoBitrate) autoItem.state = NSControlStateValueOn;
         [brMenu addItem:autoItem];
         [brMenu addItem:[NSMenuItem separatorItem]];
 
-        int32_t presets[16] = {};
-        size_t presetCount = pl_client_stream_bitrate_presets(presets, 16);
-        for (size_t i = 0; i < presetCount; ++i) {
-            if (presets[i] >= ceiling) continue;
-            NSString* label = [NSString stringWithFormat:@"%d Mbps", presets[i] / 1000];
-            NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:label
-                                                          action:@selector(onSelectBitrate:)
-                                                   keyEquivalent:@""];
+        const int presets[] = {5000, 10000, 15000, 20000, 35000, 50000, 80000, 100000};
+        for (int preset : presets) {
+            if (preset > std::max(ceiling, 100000)) continue;
+            NSString* label = [NSString stringWithFormat:@"%d Mbps", preset / 1000];
+            NSMenuItem* item = [[[NSMenuItem alloc] initWithTitle:label
+                                                           action:@selector(onSelectBitrate:)
+                                                    keyEquivalent:@""] autorelease];
             item.target = self;
-            item.representedObject = @(presets[i]);
-            if (!snapshot.autoBitrate && snapshot.bitrateKbps == presets[i]) {
+            item.representedObject = @(preset);
+            if (!snapshot.autoBitrate && snapshot.bitrateKbps == preset) {
                 item.state = NSControlStateValueOn;
             }
             [brMenu addItem:item];
         }
-
-        NSString* maxLabel = [NSString stringWithFormat:@"会话上限 (%.1f Mbps)", ceiling / 1000.0];
-        NSMenuItem* maxItem = [[NSMenuItem alloc] initWithTitle:maxLabel
-                                                         action:@selector(onSelectBitrate:)
-                                                  keyEquivalent:@""];
-        maxItem.target = self;
-        maxItem.representedObject = @(ceiling);
-        if (!snapshot.autoBitrate && snapshot.bitrateKbps == ceiling) {
-            maxItem.state = NSControlStateValueOn;
-        }
-        [brMenu addItem:maxItem];
-
         if (!snapshot.bitrateStatus.empty()) {
-            NSMenuItem* brSt = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:snapshot.bitrateStatus.c_str()]
-                                                          action:nil
-                                                   keyEquivalent:@""];
+            [brMenu addItem:[NSMenuItem separatorItem]];
+            NSMenuItem* brSt = [[[NSMenuItem alloc]
+                initWithTitle:[NSString stringWithUTF8String:snapshot.bitrateStatus.c_str()]
+                       action:nil
+                keyEquivalent:@""] autorelease];
             brSt.enabled = NO;
             [brMenu addItem:brSt];
         }
-
-        NSMenuItem* brParent = [[NSMenuItem alloc] initWithTitle:@"视频码率" action:nil keyEquivalent:@""];
+        NSMenuItem* brParent = [[[NSMenuItem alloc] initWithTitle:@"视频码率" action:nil keyEquivalent:@""] autorelease];
         [menu addItem:brParent];
         [menu setSubmenu:brMenu forItem:brParent];
     }
 
+    NSMenuItem* refreshItem = [[[NSMenuItem alloc] initWithTitle:@"刷新远端屏幕列表"
+                                                          action:@selector(onRefreshDisplays:)
+                                                   keyEquivalent:@""] autorelease];
+    refreshItem.target = self;
+    [menu addItem:refreshItem];
+
     [menu addItem:[NSMenuItem separatorItem]];
 
-    NSWindow* target = [self findStreamTargetWindow];
-    BOOL isFs = target ? ((target.styleMask & NSWindowStyleMaskFullScreen) != 0) : snapshot.fullscreen;
-    NSMenuItem* fsItem = [[NSMenuItem alloc] initWithTitle:(isFs ? @"退出全屏" : @"进入全屏")
-                                                    action:@selector(onToggleFullscreen:)
-                                             keyEquivalent:@""];
+    BOOL isFs = self.attachedWindow
+        ? ((self.attachedWindow.styleMask & NSWindowStyleMaskFullScreen) != 0)
+        : snapshot.fullscreen;
+    NSMenuItem* fsItem = [[[NSMenuItem alloc] initWithTitle:(isFs ? @"退出全屏" : @"进入全屏")
+                                                     action:@selector(onToggleFullscreen:)
+                                              keyEquivalent:@""] autorelease];
     fsItem.target = self;
     [menu addItem:fsItem];
 
-    NSMenuItem* minItem = [[NSMenuItem alloc] initWithTitle:@"最小化串流窗口"
-                                                     action:@selector(onMinimize:)
-                                              keyEquivalent:@""];
-    minItem.target = self;
-    [menu addItem:minItem];
-
-    NSMenuItem* compactItem = [[NSMenuItem alloc] initWithTitle:(snapshot.compact ? @"退出小窗" : @"进入小窗")
-                                                         action:@selector(onToggleCompact:)
-                                                  keyEquivalent:@""];
+    NSMenuItem* compactItem = [[[NSMenuItem alloc] initWithTitle:(snapshot.compact ? @"退出置顶小窗" : @"置顶小窗模式 (PiP)")
+                                                          action:@selector(onToggleCompact:)
+                                                   keyEquivalent:@""] autorelease];
     compactItem.target = self;
     compactItem.state = snapshot.compact ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:compactItem];
 
-    NSMenuItem* muteItem = [[NSMenuItem alloc] initWithTitle:@"静音串流声音"
-                                                      action:@selector(onToggleMute:)
-                                               keyEquivalent:@""];
+    NSMenuItem* minItem = [[[NSMenuItem alloc] initWithTitle:@"最小化窗口"
+                                                      action:@selector(onMinimize:)
+                                               keyEquivalent:@""] autorelease];
+    minItem.target = self;
+    [menu addItem:minItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem* hudItem = [[[NSMenuItem alloc] initWithTitle:@"显示实时性能数据 (HUD)"
+                                                      action:@selector(onToggleHud:)
+                                               keyEquivalent:@""] autorelease];
+    hudItem.target = self;
+    hudItem.state = snapshot.hud ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:hudItem];
+
+    NSMenuItem* muteItem = [[[NSMenuItem alloc] initWithTitle:@"静音远端声音"
+                                                       action:@selector(onToggleMute:)
+                                                keyEquivalent:@""] autorelease];
     muteItem.target = self;
     muteItem.state = snapshot.muted ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:muteItem];
 
     bool micEnabled = (snapshot.mic == "starting" || snapshot.mic == "on");
-    NSMenuItem* micItem = [[NSMenuItem alloc] initWithTitle:(micEnabled ? @"关闭麦克风" : @"开启麦克风")
-                                                     action:@selector(onToggleMic:)
-                                              keyEquivalent:@""];
+    NSMenuItem* micItem = [[[NSMenuItem alloc] initWithTitle:(micEnabled ? @"停止共享麦克风" : @"共享本机麦克风")
+                                                      action:@selector(onToggleMic:)
+                                               keyEquivalent:@""] autorelease];
     micItem.target = self;
     micItem.state = micEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     micItem.enabled = (snapshot.mic != "stopping");
     [menu addItem:micItem];
 
-    if (!snapshot.micDetail.empty()) {
-        NSMenuItem* micDetailItem = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:snapshot.micDetail.c_str()]
-                                                               action:nil
-                                                        keyEquivalent:@""];
-        micDetailItem.enabled = NO;
-        [menu addItem:micDetailItem];
-    }
-
-    NSMenuItem* hudItem = [[NSMenuItem alloc] initWithTitle:@"性能数据"
-                                                     action:@selector(onToggleHud:)
-                                              keyEquivalent:@""];
-    hudItem.target = self;
-    hudItem.state = snapshot.hud ? NSControlStateValueOn : NSControlStateValueOff;
-    [menu addItem:hudItem];
-
-    NSMenuItem* cursorItem = [[NSMenuItem alloc] initWithTitle:@"切换本地鼠标指针"
-                                                        action:@selector(onToggleCursor:)
-                                                 keyEquivalent:@""];
+    NSMenuItem* cursorItem = [[[NSMenuItem alloc] initWithTitle:@"显示本机鼠标指针"
+                                                         action:@selector(onToggleCursor:)
+                                                  keyEquivalent:@""] autorelease];
     cursorItem.target = self;
     cursorItem.state = snapshot.localCursor ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:cursorItem];
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem* discItem = [[NSMenuItem alloc] initWithTitle:@"断开串流"
-                                                      action:@selector(onDisconnect:)
-                                               keyEquivalent:@""];
+    NSMenuItem* discItem = [[[NSMenuItem alloc] initWithTitle:@"断开连接"
+                                                       action:@selector(onDisconnect:)
+                                                keyEquivalent:@""] autorelease];
     discItem.target = self;
     [menu addItem:discItem];
 
-    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, 0) inView:self.menuButton];
+    NSView* view = [anchorView isKindOfClass:[NSView class]] ? anchorView : self.headerMenuBtn;
+    if (view) {
+        [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, -4) inView:view];
+    }
 }
 
 @end
 
-static int SDLCALL onSdlStreamEvent(void* userdata, SDL_Event* event) {
-    (void)userdata;
-    if (!gRunning.load() || isHeadlessMode() || !event) return 1;
-    static std::atomic<bool> loggedEvent{false};
-    if (pthread_main_np() != 0 &&
-        (event->type == SDL_WINDOWEVENT ||
-         (gWakeEventType != 0 && event->type == gWakeEventType))) {
-        if (!loggedEvent.exchange(true)) {
-            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "MacStreamBar onSdlStreamEvent type=0x%x", (unsigned)event->type);
-        }
-        @autoreleasepool {
-            PiuLinkMacStreamBarController* ctrl = [PiuLinkMacStreamBarController shared];
-            [ctrl ensurePanel];
-            [ctrl reposition];
-        }
-    }
-    return 1;
+// ============================================================================
+// Public C++ Entry Points Called by main.cpp, session.cpp, vt_metal.mm, mouse.cpp, ffmpeg.cpp
+// ============================================================================
+
+int piulinkMacHeaderHeightPoints() {
+    return isHeadlessLoopbackMode() ? 0 : kHeaderHeightPt;
 }
 
-static Uint32 SDLCALL onStreamBarTimer(Uint32 interval, void* param) {
-    (void)param;
-    if (!gRunning.load()) return 0;
-    if (gWakeEventType != 0) {
-        SDL_Event ev = {};
-        ev.type = gWakeEventType;
-        SDL_PushEvent(&ev);
+void piulinkMacPrepareInitialWindowGeometry(int& x, int& y, int& width, int& height, bool isFullscreen) {
+    if (isHeadlessLoopbackMode() || isFullscreen) return;
+    PiuLinkMacStreamBarController* ctrl = [PiuLinkMacStreamBarController shared];
+    if (ctrl.preConnectWindow) {
+        NSRect f = ctrl.preConnectWindow.frame;
+        width = std::max(640, static_cast<int>(std::round(NSWidth(f))));
+        height = std::max(420, static_cast<int>(std::round(NSHeight(f))));
+        NSScreen* primary = [NSScreen screens].firstObject ?: [NSScreen mainScreen];
+        if (primary) {
+            CGFloat primaryH = NSHeight(primary.frame);
+            x = static_cast<int>(std::round(NSMinX(f)));
+            y = static_cast<int>(std::round(primaryH - NSMaxY(f)));
+        }
+        return;
     }
-    CFRunLoopWakeUp(CFRunLoopGetMain());
-    return interval;
+    height += kHeaderHeightPt;
+}
+
+void piulinkMacAttachStreamWindow(SDL_Window* window, const char* hostName, const char* appName,
+                                  bool initialHud, bool initialFullscreen) {
+    if (isHeadlessLoopbackMode()) return;
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        if (hostName && hostName[0] != '\0') gUiState.hostLabel = hostName;
+        if (appName && appName[0] != '\0') gUiState.appLabel = appName;
+        gUiState.hud = initialHud;
+        gUiState.fullscreen = initialFullscreen;
+        syncRustStateLocked();
+    }
+    [[PiuLinkMacStreamBarController shared] attachToSdlWindow:window];
+}
+
+void piulinkMacDetachStreamWindow() {
+    if (isHeadlessLoopbackMode()) return;
+    [[PiuLinkMacStreamBarController shared] detachFromSdlWindow];
+}
+
+void piulinkMacStreamPumpMainThread(SDL_Window* window) {
+    if (isHeadlessLoopbackMode()) return;
+    [[PiuLinkMacStreamBarController shared] pumpMainThreadForSdlWindow:window];
+}
+
+void piulinkMacNotifyMouseActivity(SDL_Window* window, int mouseX, int mouseY) {
+    if (isHeadlessLoopbackMode()) return;
+    [[PiuLinkMacStreamBarController shared] noteMouseActivityAtX:mouseX y:mouseY inSdlWindow:window];
+}
+
+void piulinkMacNotifyFirstFrame(int width, int height, int fps, const char* codecName) {
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        gUiState.hasFirstFrame = true;
+        gUiState.failureDetail.clear();
+        if (width > 0) gUiState.currentW = width;
+        if (height > 0) gUiState.currentH = height;
+        if (fps > 0) gUiState.currentFps = fps;
+        if (codecName && codecName[0] != '\0') gUiState.codecName = codecName;
+    }
+    wakeCocoaEventLoop();
+}
+
+int piulinkMacVideoTopInsetPoints(SDL_Window* window) {
+    if (isHeadlessLoopbackMode() || !window) return 0;
+    if (gFullscreenActive.load(std::memory_order_relaxed) ||
+        gCompactActive.load(std::memory_order_relaxed) ||
+        (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0) {
+        return 0;
+    }
+    return kHeaderHeightPt;
+}
+
+int piulinkMacVideoTopInsetPixels(SDL_Window* window, int drawableHeight) {
+    int insetPt = piulinkMacVideoTopInsetPoints(window);
+    if (insetPt <= 0 || drawableHeight <= 0) return 0;
+    int winW = 0, winH = 0;
+    SDL_GetWindowSize(window, &winW, &winH);
+    if (winH <= 0) return insetPt;
+    double scale = static_cast<double>(drawableHeight) / static_cast<double>(winH);
+    int px = static_cast<int>(std::lround(insetPt * scale));
+    return std::min(px, std::max(0, drawableHeight - 16));
 }
 
 void piulinkMacStreamBarStart() {
-    if (gRunning.exchange(true)) {
-        return;
-    }
-    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "MacStreamBar starting");
+    if (gRunning.exchange(true)) return;
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "PiuLink native stream controller starting");
     pl_client_stream_display_reset();
     pl_client_stream_controls_reset();
     pl_client_stream_bitrate_reset(0, true, true, 0);
-    gIpcThread = std::thread(ipcLoop);
-    if (!isHeadlessMode()) {
-        if (gWakeEventType == 0) {
-            Uint32 reg = SDL_RegisterEvents(1);
-            if (reg != static_cast<Uint32>(-1)) {
-                gWakeEventType = reg;
-            }
-        }
-        SDL_AddEventWatch(onSdlStreamEvent, nullptr);
-        if (gSdlTimerId == 0) {
-            gSdlTimerId = SDL_AddTimer(250, onStreamBarTimer, nullptr);
-        }
+    if (!isHeadlessLoopbackMode()) {
+        gIpcThread = std::thread(ipcLoop);
     }
-    [[PiuLinkMacStreamBarController shared] show];
+    wakeCocoaEventLoop();
 }
 
 void piulinkMacStreamBarStop() {
-    if (!gRunning.exchange(false)) {
-        return;
-    }
-    SDL_DelEventWatch(onSdlStreamEvent, nullptr);
-    if (gSdlTimerId != 0) {
-        SDL_RemoveTimer(gSdlTimerId);
-        gSdlTimerId = 0;
-    }
+    if (!gRunning.exchange(false)) return;
     int fd = gSocketFd.exchange(-1);
     if (fd >= 0) {
         ::shutdown(fd, SHUT_RDWR);
@@ -1199,7 +2317,6 @@ void piulinkMacStreamBarStop() {
     if (gIpcThread.joinable()) {
         gIpcThread.join();
     }
-    [[PiuLinkMacStreamBarController shared] hide];
 }
 
 void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double receivedMbps,
@@ -1213,7 +2330,7 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
             hostMs, decodeMs, renderMs, targetKbps, autoBitrateActive, bitrateAck
         };
     }
-    [[PiuLinkMacStreamBarController shared] refreshOverlay];
+    wakeCocoaEventLoop();
 
     @autoreleasepool {
         writeJsonLine(@{
@@ -1231,4 +2348,110 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
             @"bitrateAck": @(bitrateAck),
         });
     }
+}
+
+// Native AppKit Stream Launcher (completely bypasses QQmlApplicationEngine & QML windows!)
+int piulinkMacRunNativeStreamCli(QGuiApplication& app, const QString& host,
+                                 const QString& appName, StreamingPreferences* preferences) {
+    @autoreleasepool {
+        PiuLinkMacStreamBarController* ctrl = [PiuLinkMacStreamBarController shared];
+        [ctrl openPreConnectWindowForHost:host.toNSString()
+                                      app:appName.toNSString()
+                                    prefs:preferences];
+    }
+
+    ComputerManager* manager = new ComputerManager(preferences);
+    auto* launcher = new CliStartStream::Launcher(host, appName, preferences, &app);
+    auto sessionFailed = std::make_shared<bool>(false);
+
+    QObject::connect(launcher, &CliStartStream::Launcher::searchingComputer, &app, [host]() {
+        NSString* detail = [NSString stringWithFormat:@"正在连接远程主机 %@…", host.toNSString()];
+        [[PiuLinkMacStreamBarController shared] updateConnectStageHeading:@"正在连接"
+                                                                   detail:detail
+                                                                isFailure:NO];
+    });
+
+    QObject::connect(launcher, &CliStartStream::Launcher::searchingApp, &app, [appName]() {
+        NSString* detail = [NSString stringWithFormat:@"已验证主机身份，正在准备「%@」…", appName.toNSString()];
+        [[PiuLinkMacStreamBarController shared] updateConnectStageHeading:@"正在连接"
+                                                                   detail:detail
+                                                                isFailure:NO];
+    });
+
+    QObject::connect(launcher, &CliStartStream::Launcher::appQuitRequired, &app, [launcher](QString runningApp) {
+        NSString* detail = [NSString stringWithFormat:@"正在切换主机上的运行应用（%@）…", runningApp.toNSString()];
+        [[PiuLinkMacStreamBarController shared] updateConnectStageHeading:@"正在切换会话"
+                                                                   detail:detail
+                                                                isFailure:NO];
+        launcher->quitRunningApp();
+    });
+
+    QObject::connect(launcher, &CliStartStream::Launcher::failed, &app, [&app, sessionFailed](QString text) {
+        *sessionFailed = true;
+        [[PiuLinkMacStreamBarController shared] updateConnectStageHeading:@"连接未完成"
+                                                                   detail:text.toNSString()
+                                                                isFailure:YES];
+        QTimer::singleShot(3200, &app, [&app]() {
+            if (![PiuLinkMacStreamBarController shared].preConnectWindow) {
+                app.exit(1);
+            }
+        });
+    });
+
+    QObject::connect(launcher, &CliStartStream::Launcher::sessionCreated, &app,
+                     [&app, sessionFailed](QString, Session* session) {
+        QObject::connect(session, &Session::readyForDeletion, session, &QObject::deleteLater);
+
+        QObject::connect(session, &Session::stageStarting, &app, [](QString stage) {
+            NSString* detail = [NSString stringWithFormat:@"正在协商串流通道（%@）…", stage.toNSString()];
+            [[PiuLinkMacStreamBarController shared] updateConnectStageHeading:@"正在连接"
+                                                                       detail:detail
+                                                                    isFailure:NO];
+        });
+
+        QObject::connect(session, &Session::stageFailed, &app,
+                         [sessionFailed](QString stage, int errCode, QString) {
+            *sessionFailed = true;
+            NSString* detail = [NSString stringWithFormat:@"建立串流通道失败：%@（错误码 %d）", stage.toNSString(), errCode];
+            [[PiuLinkMacStreamBarController shared] updateConnectStageHeading:@"连接未完成"
+                                                                       detail:detail
+                                                                    isFailure:YES];
+        });
+
+        QObject::connect(session, &Session::displayLaunchError, &app, [sessionFailed](QString text) {
+            *sessionFailed = true;
+            [[PiuLinkMacStreamBarController shared] updateConnectStageHeading:@"连接未完成"
+                                                                       detail:text.toNSString()
+                                                                    isFailure:YES];
+        });
+
+        QObject::connect(session, &Session::connectionStarted, &app, []() {
+            [[PiuLinkMacStreamBarController shared] updateConnectStageHeading:@"等待远端画面"
+                                                                       detail:@"已连接到远端，正在接收首帧画面…"
+                                                                    isFailure:NO];
+        });
+
+        QObject::connect(session, &Session::sessionFinished, &app,
+                         [&app, sessionFailed](int) {
+            if (*sessionFailed && [PiuLinkMacStreamBarController shared].preConnectWindow) {
+                // Leave native error card visible until user clicks close
+                return;
+            }
+            piulinkMacDetachStreamWindow();
+            app.exit(*sessionFailed ? 1 : 0);
+        }, Qt::QueuedConnection);
+
+        QTimer::singleShot(0, session, [session]() {
+            session->exec(nullptr);
+        });
+    });
+
+    QTimer::singleShot(0, launcher, [launcher, manager]() {
+        launcher->execute(manager);
+    });
+
+    int err = app.exec();
+    QThreadPool::globalInstance()->waitForDone(30000);
+    delete manager;
+    return err;
 }

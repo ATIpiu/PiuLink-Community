@@ -8,6 +8,9 @@ using PiulinkPcmPlay = void (*)(const int16_t*, size_t);
 
 class NvHTTP;
 class QString;
+class QGuiApplication;
+class StreamingPreferences;
+struct SDL_Window;
 
 bool piulinkAuthenticateSharedRustHost(NvHTTP&, const QString& appVersion,
                                       PSTREAM_CONFIGURATION, PDECODER_RENDERER_CALLBACKS);
@@ -51,3 +54,16 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
                                       double lossPercent, double rttMs, double hostMs,
                                       double decodeMs, double renderMs, int targetKbps,
                                       bool autoBitrateActive, int bitrateAck);
+
+int piulinkMacRunNativeStreamCli(QGuiApplication& app, const QString& host,
+                                 const QString& appName, StreamingPreferences* preferences);
+int piulinkMacHeaderHeightPoints();
+void piulinkMacPrepareInitialWindowGeometry(int& x, int& y, int& width, int& height, bool isFullscreen);
+void piulinkMacAttachStreamWindow(SDL_Window* window, const char* hostName, const char* appName,
+                                  bool initialHud, bool initialFullscreen);
+void piulinkMacDetachStreamWindow();
+void piulinkMacStreamPumpMainThread(SDL_Window* window);
+void piulinkMacNotifyMouseActivity(SDL_Window* window, int mouseX, int mouseY);
+void piulinkMacNotifyFirstFrame(int width, int height, int fps, const char* codecName);
+int piulinkMacVideoTopInsetPoints(SDL_Window* window);
+int piulinkMacVideoTopInsetPixels(SDL_Window* window, int drawableHeight);

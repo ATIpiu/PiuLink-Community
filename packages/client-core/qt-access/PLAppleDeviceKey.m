@@ -21,7 +21,7 @@
     NSArray<NSURL *> *urls = [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask];
     NSURL *base = urls.firstObject ?: [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"] isDirectory:YES];
     NSURL *dir = [base URLByAppendingPathComponent:@"PiuLink" isDirectory:YES];
-    NSURL *fileURL = [dir URLByAppendingPathComponent:@"qt-device-key.bin" isDirectory:NO];
+    NSURL *fileURL = [dir URLByAppendingPathComponent:@"device-access-x963.bin" isDirectory:NO];
     NSDictionary *baseAttrs = @{
         (__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
         (__bridge id)kSecAttrKeyClass: (__bridge id)kSecAttrKeyClassPrivate,
