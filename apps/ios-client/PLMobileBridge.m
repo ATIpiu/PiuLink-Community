@@ -19,6 +19,8 @@ extern char *pl_mobile_mac_session_displays(const char *, uint16_t, const char *
     const uint8_t *, size_t, const uint8_t *, size_t, const char *, const char *, const char *, char **);
 extern char *pl_mobile_windows_session_display(const char *, uint16_t, const char *,
     const uint8_t *, size_t, const uint8_t *, size_t, const char *, int, const char *, uint32_t, uint32_t, uint32_t, char **);
+extern int pl_mobile_query_text_focus(const char *, uint16_t, const char *,
+    const uint8_t *, size_t, const uint8_t *, size_t, const char *, char **);
 extern char *pl_mobile_parse_access_invite(const char *, char **);
 extern char *pl_mobile_certificate_pin(const uint8_t *, size_t, char **);
 extern char *pl_mobile_read_access_pin(const char *, char **);
@@ -207,6 +209,13 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
 }
 - (PLWindowsSuperScreenState *)changeWindowsStreamFrameRate:(NSInteger)fps output:(NSString *)output error:(NSError **)error {
     return [self runWindowsDisplayAction:3 output:output mode:@{@"width": @0, @"height": @0, @"fps": @(fps)} error:error];
+}
+- (BOOL)queryTextInputFocus:(NSError **)error {
+    char *rawError = NULL;
+    int active = pl_mobile_query_text_focus(_address.UTF8String, _port, _pin.UTF8String,
+        _certificate.bytes, _certificate.length, _key.bytes, _key.length, _session.UTF8String, &rawError);
+    PLFinishCall(rawError, active >= 0, error);
+    return active == 1;
 }
 @end
 

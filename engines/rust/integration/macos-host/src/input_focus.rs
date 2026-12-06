@@ -21,8 +21,8 @@ const AX_POINT: u32 = 1;
 const AX_SIZE: u32 = 2;
 const AX_RECT: u32 = 3;
 const AX_RANGE: u32 = 4;
-const PROBE_BUDGET: Duration = Duration::from_millis(180);
-const CALL_BUDGET: Duration = Duration::from_millis(25);
+const PROBE_BUDGET: Duration = Duration::from_millis(450);
+const CALL_BUDGET: Duration = Duration::from_millis(150);
 const MAX_HIT_DEPTH: usize = 8;
 
 pub(super) type NormalizedPoint = (f64, f64);
@@ -42,6 +42,7 @@ extern "C" {
     fn AXUIElementCreateSystemWide() -> CfRef;
     fn AXUIElementSetMessagingTimeout(element: CfRef, seconds: f32) -> i32;
     fn AXUIElementCopyAttributeValue(element: CfRef, name: CfRef, output: *mut CfRef) -> i32;
+    fn AXUIElementSetAttributeValue(element: CfRef, name: CfRef, value: CfRef) -> i32;
     fn AXUIElementCopyParameterizedAttributeValue(
         element: CfRef,
         name: CfRef,
@@ -57,6 +58,7 @@ extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    static kCFBooleanTrue: CfRef;
     fn CFEqual(first: CfRef, second: CfRef) -> u8;
     fn CFGetTypeID(object: CfRef) -> usize;
     fn CFBooleanGetTypeID() -> usize;
@@ -194,6 +196,7 @@ struct Probe {
 impl Probe {
     fn open() -> Option<Self> {
         if unsafe { AXIsProcessTrusted() } == 0 {
+            eprintln!("PiuLink textFocus: AXIsProcessTrusted=0");
             return None;
         }
         Some(Self {
@@ -207,20 +210,46 @@ impl Probe {
             .deadline
             .saturating_duration_since(Instant::now())
             .min(CALL_BUDGET);
-        !time.is_zero()
-            && unsafe { AXUIElementSetMessagingTimeout(element.as_ref(), time.as_secs_f32()) == 0 }
+        if time.is_zero() {
+            return false;
+        }
+        let _ = unsafe { AXUIElementSetMessagingTimeout(element.as_ref(), time.as_secs_f32()) };
+        true
     }
 
-    fn attribute(&self, element: &Object, name: &CStr) -> Option<Object> {
-        let name = Object::name(name)?;
+    fn attribute_status(&self, element: &Object, name: &CStr) -> Result<Object, i32> {
+        let Some(name) = Object::name(name) else {
+            return Err(-1);
+        };
         if !self.prepare(element) {
-            return None;
+            return Err(-2);
         }
         let mut output = null();
         let status =
             unsafe { AXUIElementCopyAttributeValue(element.as_ref(), name.as_ref(), &mut output) };
         let output = Object::owned(output);
-        (status == 0).then_some(output).flatten()
+        if status == 0 {
+            output.ok_or(-3)
+        } else {
+            Err(status)
+        }
+    }
+
+    fn attribute(&self, element: &Object, name: &CStr) -> Option<Object> {
+        self.attribute_status(element, name).ok()
+    }
+
+    fn enable_app_accessibility(&self, app: &Object) {
+        if !self.prepare(app) {
+            return;
+        }
+        for attr in [c"AXManualAccessibility", c"AXEnhancedUserInterface"] {
+            if let Some(name) = Object::name(attr) {
+                unsafe {
+                    let _ = AXUIElementSetAttributeValue(app.as_ref(), name.as_ref(), kCFBooleanTrue);
+                }
+            }
+        }
     }
 
     fn hit(&self, point: Point) -> Option<Object> {
@@ -257,20 +286,64 @@ impl Probe {
     }
 
     fn focused(&self) -> Option<Object> {
-        self.attribute(&self.system, c"AXFocusedUIElement")?
-            .element()
+        match self.attribute_status(&self.system, c"AXFocusedUIElement") {
+            Ok(obj) => {
+                if let Some(el) = obj.element() {
+                    return Some(el);
+                }
+            }
+            Err(sys_err) => {
+                match self.attribute_status(&self.system, c"AXFocusedApplication") {
+                    Ok(app_obj) => {
+                        if let Some(app) = app_obj.element() {
+                            if let Some(el) = self
+                                .attribute(&app, c"AXFocusedUIElement")
+                                .and_then(Object::element)
+                            {
+                                return Some(el);
+                            }
+                            self.enable_app_accessibility(&app);
+                            match self.attribute_status(&app, c"AXFocusedUIElement") {
+                                Ok(obj) => {
+                                    if let Some(el) = obj.element() {
+                                        return Some(el);
+                                    }
+                                }
+                                Err(app_err) => {
+                                    eprintln!("PiuLink textFocus: sys_err={sys_err} app_err={app_err}");
+                                }
+                            }
+                        }
+                    }
+                    Err(app_err) => {
+                        eprintln!("PiuLink textFocus: sys_err={sys_err} focused_app_err={app_err}");
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn role(&self, element: &Object) -> Option<Role> {
         Some(role(&self.attribute(element, c"AXRole")?.string()?))
     }
 
-    fn editor(&self) -> Option<Editor> {
-        let element = self.focused()?;
-        let role = self.role(&element)?;
-        if matches!(role, Role::Other | Role::StaticText)
-            || self.attribute(&element, c"AXEnabled")?.boolean() != Some(true)
-        {
+    fn check_editor(&self, element: Object, log_reject: bool) -> Option<Editor> {
+        let Some(role_name) = self.attribute(&element, c"AXRole").and_then(|v| v.string()) else {
+            if log_reject {
+                eprintln!("PiuLink textFocus: element has no AXRole");
+            }
+            return None;
+        };
+        let role = role(&role_name);
+        let enabled = self
+            .attribute(&element, c"AXEnabled")
+            .and_then(|value| value.boolean())
+            != Some(false);
+        if matches!(role, Role::Other | Role::StaticText) || !enabled {
+            if log_reject {
+                eprintln!("PiuLink textFocus: rejected role={role_name} enabled={enabled}");
+            }
             return None;
         }
         let secure = role == Role::Field
@@ -279,16 +352,57 @@ impl Probe {
                 .and_then(|value| value.string())
                 .as_deref()
                 == Some("AXSecureTextField");
-        // AXValue is only tested for writability. Its contents (including
-        // password values) are never copied or returned by the probe.
-        let writable = !secure && role != Role::Group && self.settable(&element, c"AXValue");
+        // AXValue / AXSelectedTextRange are only tested for writability. Their
+        // contents (including password values) are never copied or returned.
+        let writable = !secure
+            && role != Role::Group
+            && (self.settable(&element, c"AXValue")
+                || self.settable(&element, c"AXSelectedTextRange"));
         let editable_root = !secure
             && !writable
             && self
                 .attribute(&element, c"AXEditableAncestor")
                 .and_then(Object::element)
-                .is_some_and(|ancestor| ancestor.equals(&element));
-        editable(role, true, secure, writable, editable_root).then_some(Editor { element, secure })
+                .is_some();
+        let ok = editable(role, true, secure, writable, editable_root);
+        if !ok && log_reject {
+            eprintln!(
+                "PiuLink textFocus: not editable role={role_name} secure={secure} writable={writable} editable_root={editable_root}"
+            );
+        }
+        ok.then_some(Editor { element, secure })
+    }
+
+    fn editor(&self) -> Option<Editor> {
+        let element = self.focused()?;
+        self.check_editor(element, true)
+    }
+
+    fn hit_editor(&self, point: Point) -> bool {
+        let Some(mut hit) = self.hit(point) else {
+            return false;
+        };
+        for _ in 0..MAX_HIT_DEPTH {
+            if let Some(role_name) = self.attribute(&hit, c"AXRole").and_then(|v| v.string()) {
+                let r = role(&role_name);
+                if matches!(r, Role::Field | Role::Area | Role::ComboBox) {
+                    if self.check_editor(hit, false).is_some() {
+                        return true;
+                    }
+                    return false;
+                }
+                if !allows_hit_parent(r) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            let Some(parent) = self.attribute(&hit, c"AXParent").and_then(Object::element) else {
+                return false;
+            };
+            hit = parent;
+        }
+        false
     }
 
     fn bounds(&self, element: &Object) -> Option<Bounds> {
@@ -301,11 +415,39 @@ impl Probe {
     }
 
     fn text_focus(&self, point: Point) -> Option<bool> {
-        let editor = self.editor()?.element;
-        let window = self.attribute(&editor, c"AXWindow")?.element()?;
-        if normalize(self.bounds(&editor)?, point).is_none()
-            || normalize(self.bounds(&window)?, point).is_none()
-        {
+        let Some(editor) = self.editor().map(|e| e.element) else {
+            if self.hit_editor(point) {
+                eprintln!("PiuLink textFocus: matched via hit_editor");
+                return Some(true);
+            }
+            return Some(false);
+        };
+        if let Some(window) = self.attribute(&editor, c"AXWindow").and_then(Object::element) {
+            if let Some(window_bounds) = self.bounds(&window) {
+                if normalize(window_bounds, point).is_none() {
+                    eprintln!(
+                        "PiuLink textFocus: point ({:.0},{:.0}) outside window ({:.0},{:.0},{:.0}x{:.0})",
+                        point.x, point.y,
+                        window_bounds.origin.x, window_bounds.origin.y,
+                        window_bounds.size.width, window_bounds.size.height
+                    );
+                    return Some(false);
+                }
+            }
+        }
+        if let Some(editor_bounds) = self.bounds(&editor) {
+            if editor_bounds.size.width < 10.0 || editor_bounds.size.height < 10.0 {
+                return Some(self.focused().is_some_and(|focused| focused.equals(&editor)));
+            }
+            if normalize(editor_bounds, point).is_some() {
+                return Some(self.focused().is_some_and(|focused| focused.equals(&editor)));
+            }
+            eprintln!(
+                "PiuLink textFocus: point ({:.0},{:.0}) outside editor ({:.0},{:.0},{:.0}x{:.0})",
+                point.x, point.y,
+                editor_bounds.origin.x, editor_bounds.origin.y,
+                editor_bounds.size.width, editor_bounds.size.height
+            );
             return Some(false);
         }
         let mut hit = self.hit(point)?;
@@ -460,9 +602,19 @@ pub(super) fn text_focus_at_pointer(display: u32) -> Option<bool> {
     let bounds = display_bounds(display)?;
     let position = pointer()?;
     if normalize(bounds, position).is_none() {
+        eprintln!(
+            "PiuLink textFocus: pointer ({:.0},{:.0}) outside display {display} ({:.0},{:.0},{:.0}x{:.0})",
+            position.x, position.y,
+            bounds.origin.x, bounds.origin.y,
+            bounds.size.width, bounds.size.height
+        );
         return Some(false);
     }
-    Some(probe(move |probe| probe.text_focus(position)).unwrap_or(false))
+    let result = probe(move |probe| probe.text_focus(position)).unwrap_or(false);
+    if result {
+        eprintln!("PiuLink textFocus: active=true");
+    }
+    Some(result)
 }
 
 #[cfg(test)]

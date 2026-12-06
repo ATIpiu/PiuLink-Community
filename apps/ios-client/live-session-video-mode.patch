@@ -57,6 +57,56 @@
          self.liveMacDisplays = verifiedLiveDisplays;
      }
      NSString *legacyReason = [self sharedRustFallbackReasonForServerInfo:serverInfoResp sessionURL:sessionUrl];
+--- a/Limelight/Stream/VideoDecoderRenderer.h
++++ b/Limelight/Stream/VideoDecoderRenderer.h
+@@ -23,6 +23,7 @@
+ #endif
+ 
+ - (void)setupWithVideoFormat:(int)videoFormat width:(int)videoWidth height:(int)videoHeight frameRate:(int)frameRate;
++- (void)updateFrameRate:(int)frameRate;
+ - (void)start;
+ - (void)stop;
+ - (void)setHdrMode:(BOOL)enabled;
+--- a/Limelight/Stream/VideoDecoderRenderer.m
++++ b/Limelight/Stream/VideoDecoderRenderer.m
+@@ -104,6 +104,19 @@
+     self->frameRate = frameRate;
+ }
+ 
++- (void)updateFrameRate:(int)newFrameRate
++{
++    if (newFrameRate <= 0) return;
++    self->frameRate = newFrameRate;
++    if (!_displayLink) return;
++    if (@available(iOS 15.0, tvOS 15.0, *)) {
++        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(self->frameRate, self->frameRate, self->frameRate);
++    }
++    else {
++        _displayLink.preferredFramesPerSecond = self->frameRate;
++    }
++}
++
+ - (void)start
+ {
+     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(displayLinkCallback:)];
+@@ -113,7 +126,7 @@
+     else {
+         _displayLink.preferredFramesPerSecond = self->frameRate;
+     }
+-    [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
++    [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+ }
+ 
+ // TODO: Refactor this
+@@ -700,7 +713,7 @@
+     }
+ 
+ #if !TARGET_OS_TV
+-    if (_pictureInPictureTimer) {
++    if (!framePacing || _pictureInPictureTimer) {
+         CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, true);
+         if (attachments && CFArrayGetCount(attachments)) {
+             CFMutableDictionaryRef info = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
 --- a/Limelight/ViewControllers/StreamFrameViewController.m
 +++ b/Limelight/ViewControllers/StreamFrameViewController.m
 @@ -555,10 +555,12 @@
@@ -206,7 +256,7 @@
      _liveMacSwitchPending = YES;
      [self updateStreamMenuPage];
      __weak typeof(self) weakSelf = self;
-@@ -777,16 +823,57 @@
+@@ -777,16 +823,59 @@
              if (!owner->_streamMenuReady || session != owner->_streamMan.liveMacDisplays) return;
              owner->_windowsSuperScreen = current;
              if (confirmed) {
@@ -257,6 +307,8 @@
 +            if (confirmed) {
 +                owner.streamConfig.frameRate = (int)confirmed.frameRate;
 +                owner->_draftVideoMode.fps = (int)confirmed.frameRate;
++                PLUpdateRustFrameRate((int)confirmed.frameRate);
++                [owner->_streamMan.pictureInPictureRenderer updateFrameRate:(int)confirmed.frameRate];
 +                PLRequestIdrFrame();
 +            }
 +            if (owner->_streamMenuOpen && owner->_streamMenuTab == 0) [owner updateStreamMenuPage];
@@ -268,7 +320,7 @@
                  preferredStyle:UIAlertControllerStyleAlert];
              [alert addAction:[UIAlertAction actionWithTitle:PLClientText(@"OK", @"确定")
                  style:UIAlertActionStyleCancel handler:nil]];
-@@ -795,39 +882,123 @@
+@@ -795,44 +884,128 @@
      });
  }
  
@@ -312,7 +364,7 @@
 +    NSMutableDictionary<NSString *, NSDictionary *> *bestModeBySize = [NSMutableDictionary new];
 +    for (NSDictionary *mode in desktop[@"modes"]) {
 +        NSInteger width = [mode[@"width"] integerValue], height = [mode[@"height"] integerValue], hz = [mode[@"fps"] integerValue];
-+        if (width <= 0 || height <= 0 || hz <= 0 || width > limit || height > limit) continue;
++        if (width <= 0 || height <= 0 || hz < 0 || width > limit || height > limit) continue;
 +        NSString *sizeKey = [NSString stringWithFormat:@"%ldx%ld", (long)width, (long)height];
 +        NSDictionary *existing = bestModeBySize[sizeKey];
 +        if (!existing) {
@@ -368,11 +420,11 @@
 -    button.menu = [UIMenu menuWithChildren:items];
 +    button.menu = [UIMenu menuWithTitle:PLClientText(@"Resolution", @"分辨率") image:nil identifier:nil
 +        options:UIMenuOptionsSingleSelection children:items];
-+    button.showsMenuAsPrimaryAction = YES;
-+    button.enabled = !_liveMacReadPending && !_liveMacSwitchPending;
-+    return button;
-+}
-+
+     button.showsMenuAsPrimaryAction = YES;
+     button.enabled = !_liveMacReadPending && !_liveMacSwitchPending;
+     return button;
+ }
+ 
 +- (UIButton *)windowsLiveFrameRateButton {
 +    PLWindowsSuperScreenState *state = _windowsSuperScreen;
 +    NSString *output = state.outputKey;
@@ -404,10 +456,15 @@
 +    button.configuration = configuration;
 +    button.menu = [UIMenu menuWithTitle:PLClientText(@"Frame rate", @"帧率") image:nil identifier:nil
 +        options:UIMenuOptionsSingleSelection children:actions];
-     button.showsMenuAsPrimaryAction = YES;
-     button.enabled = !_liveMacReadPending && !_liveMacSwitchPending;
-     return button;
-@@ -883,6 +1054,16 @@
++    button.showsMenuAsPrimaryAction = YES;
++    button.enabled = !_liveMacReadPending && !_liveMacSwitchPending;
++    return button;
++}
++
+ - (UIButton *)liveMacDisplayButton {
+     if (!_liveMacOutputs.count || !_streamMan.liveMacDisplays) return nil;
+     PLLiveMacOutput *current = nil;
+@@ -883,6 +1056,16 @@
              if (hostDisplay) [_streamMenuContent addArrangedSubview:hostDisplay];
              UIButton *physicalDisplay = [self windowsPhysicalDisplayButton];
              if (physicalDisplay) [_streamMenuContent addArrangedSubview:physicalDisplay];
@@ -424,7 +481,7 @@
              if (_windowsCaptureUnidentified) {
                  UILabel *hint = [self streamMenuLabel:PLClientText(
                      @"The host has not identified the screen it is capturing. To use host display controls, disconnect, then choose a screen from the app library and reconnect.",
-@@ -890,12 +1071,13 @@
+@@ -890,12 +1073,13 @@
                  hint.accessibilityIdentifier = @"piulink.stream.windows-capture-unidentified";
                  [_streamMenuContent addArrangedSubview:hint];
              }
@@ -443,7 +500,7 @@
                  NSString *mode = [NSString stringWithFormat:@"%d × %d · %d FPS", config.width, config.height, config.frameRate];
                  [_streamMenuContent addArrangedSubview:[self streamMenuLabel:mode]];
              }
-@@ -1726,7 +1908,7 @@
+@@ -1726,7 +1910,7 @@
  #if !TARGET_OS_TV
  - (void)videoModeReadyWithWidth:(int)width height:(int)height frameRate:(int)frameRate {
      [_streamView setStreamVideoWidth:width height:height];

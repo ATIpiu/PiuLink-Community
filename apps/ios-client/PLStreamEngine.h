@@ -35,6 +35,8 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     PCONNECTION_LISTENER_CALLBACKS listener, PDECODER_RENDERER_CALLBACKS video,
     int (*initPcm)(int, int), void (*playPcm)(const int16_t *, size_t), void (*cleanupPcm)(void));
 void PLStopRustSession(void);
+void PLUpdateRustFrameRate(int fps);
+void PLSendPiuLinkControl(int op, int value);
 void PLInterruptRustSession(void);
 bool PLPollRustVideoFrame(VIDEO_FRAME_HANDLE *handle, PDECODE_UNIT *unit);
 void PLCompleteRustVideoFrame(VIDEO_FRAME_HANDLE handle, int status);

@@ -551,11 +551,12 @@ fn serve(
                 if let Some((sequence, kind, body)) = authenticate(key, &mut record, &mut received)
                 {
                     if !connected && signals.hdr.load(Ordering::Relaxed) {
+                        let seq = server_sequence;
                         server_sequence = server_sequence.wrapping_add(1);
                         host.peer_mut(peer)
                             .send(
                                 0,
-                                &Packet::reliable(hdr_record(key, server_sequence)?.as_slice()),
+                                &Packet::reliable(hdr_record(key, seq)?.as_slice()),
                             )
                             .map_err(io::Error::other)?;
                         host.flush();
@@ -573,10 +574,12 @@ fn serve(
                         PIULINK_EXT if body.len() == 8 => {
                             let op = u32::from_le_bytes(body[..4].try_into().unwrap());
                             let val = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                            eprintln!("PiuLink control ext: op={op} val={val}");
                             match (op, val) {
                                 (0, _) => {
+                                    let seq = server_sequence;
                                     server_sequence = server_sequence.wrapping_add(1);
-                                    let ack = piulink_ack_record(key, server_sequence, 0, 4)?;
+                                    let ack = piulink_ack_record(key, seq, 0, 4)?;
                                     host.peer_mut(peer)
                                         .send(0, &Packet::reliable(ack.as_slice()))
                                         .map_err(io::Error::other)?;
@@ -586,10 +589,11 @@ fn serve(
                                     let hide = val == 1;
                                     signals.cursor_hidden.store(hide, Ordering::Release);
                                     signals.cursor_dirty.store(true, Ordering::Release);
+                                    let seq = server_sequence;
                                     server_sequence = server_sequence.wrapping_add(1);
                                     let ack = piulink_ack_record(
                                         key,
-                                        server_sequence,
+                                        seq,
                                         op,
                                         if hide { 1 } else { 2 },
                                     )?;

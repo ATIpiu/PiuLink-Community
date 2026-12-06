@@ -877,7 +877,9 @@ impl Authority {
         if device.trusted {
             return Ok(ready(&mut state, challenge.id, entry, device, "trusted"));
         }
-        if proof.request_approval && entry.allow_approval {
+        if proof.request_approval
+            && (entry.allow_approval || (proof.password.is_none() && entry.invitation.is_some()))
+        {
             entry.expires = entry.expires.min(Instant::now() + APPROVAL_LIFETIME);
             let approval = Approval {
                 id: challenge.id,
@@ -1855,10 +1857,8 @@ mod tests {
         let (challenge, proof) = invitation_proof(&host, &signer, lan, &*secret, true);
         rejected(host.evaluate(&challenge, proof).unwrap(), "InviteRequired");
         let (challenge, proof) = invitation_proof(&host, &signer, tunnel, &*secret, true);
-        rejected(
-            host.evaluate(&challenge, proof).unwrap(),
-            "PasswordRequired",
-        );
+        let pending = approval(host.evaluate(&challenge, proof).unwrap());
+        host.decide(pending, Decision::Deny).unwrap();
 
         assert!(host.renew_tunnel_invitation());
         let (challenge, mut proof) = invitation_proof(&host, &signer, tunnel, &*secret, true);

@@ -5,7 +5,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
-enum { maxFrames = 6, maxEntries = 8, maxFrameBytes = 8 * 1024 * 1024 };
+enum { maxFrames = 12, maxEntries = 8, maxFrameBytes = 8 * 1024 * 1024 };
 
 typedef struct {
     DECODE_UNIT unit;
@@ -234,6 +234,20 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
         ? pl_client_engine_start_with_bitrate(&params, tuning) : -1;
     if (status) PLStopRustSession();
     return status;
+}
+
+void PLUpdateRustFrameRate(int fps) {
+    if (fps <= 0) return;
+    pthread_mutex_lock(&frameLock);
+    frameRate = (unsigned)fps;
+    pthread_mutex_unlock(&frameLock);
+}
+
+extern int32_t pl_client_engine_send_piulink_control(int32_t op, int32_t value);
+
+void PLSendPiuLinkControl(int op, int value) {
+    if (!PLRustSessionActive()) return;
+    pl_client_engine_send_piulink_control(op, value);
 }
 
 void PLStopRustSession(void) {

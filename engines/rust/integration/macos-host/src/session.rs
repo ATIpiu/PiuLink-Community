@@ -1510,15 +1510,15 @@ fn send_video(
     require_complete: bool,
     mut send: impl FnMut(&[u8]) -> io::Result<usize>,
 ) -> io::Result<bool> {
-    const BATCH_SIZE: usize = 12;
-    const WOULD_BLOCK_RETRIES: usize = 16;
+    const BATCH_SIZE: usize = 6;
+    const WOULD_BLOCK_RETRIES: usize = 32;
     let mut sent = false;
     for (batch_idx, batch) in packets.chunks(BATCH_SIZE).enumerate() {
         if stop.load(Ordering::Acquire) {
             return Ok(false);
         }
         if batch_idx > 0 {
-            thread::sleep(Duration::from_micros(150));
+            thread::sleep(Duration::from_micros(100));
         }
         for packet in batch {
             let mut attempts = 0;

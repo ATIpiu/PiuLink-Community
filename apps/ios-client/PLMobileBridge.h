@@ -73,6 +73,7 @@
     mode:(NSDictionary *)mode error:(NSError **)error;
 - (PLWindowsSuperScreenState *)changeWindowsStreamFrameRate:(NSInteger)fps
     output:(NSString *)output error:(NSError **)error;
+- (BOOL)queryTextInputFocus:(NSError **)error;
 @end
 
 MobileSession *MobileStartInvite(NSString *link, NSData *certificate, NSData *key, NSData *pin, NSError **error);

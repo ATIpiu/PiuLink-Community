@@ -78,7 +78,7 @@ struct MacStreamUiState {
     std::string mic = "off";
     std::string micDetail;
     bool hud = false;
-    bool localCursor = false;
+    bool localCursor = true;
     bool compact = false;
     bool fullscreen = false;
     bool autoBitrate = true;
@@ -2452,14 +2452,21 @@ void piulinkMacNotifyMouseActivity(SDL_Window* window, int mouseX, int mouseY) {
 }
 
 void piulinkMacNotifyFirstFrame(int width, int height, int fps, const char* codecName) {
+    bool wasFirst = false;
+    bool showLocal = false;
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
+        wasFirst = !gUiState.hasFirstFrame;
         gUiState.hasFirstFrame = true;
+        showLocal = gUiState.localCursor;
         gUiState.failureDetail.clear();
         if (width > 0) gUiState.currentW = width;
         if (height > 0) gUiState.currentH = height;
         if (fps > 0) gUiState.currentFps = fps;
         if (codecName && codecName[0] != '\0') gUiState.codecName = codecName;
+    }
+    if (wasFirst && showLocal) {
+        applyEngineLocalCursor(true);
     }
     wakeCocoaEventLoop();
 }

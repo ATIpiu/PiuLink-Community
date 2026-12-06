@@ -29,7 +29,7 @@ public sealed partial class MainWindow
             MicState = "off",
             MicDetail = "",
             Hud = false,
-            LocalCursor = false,
+            LocalCursor = true,
             Compact = false,
             Fullscreen = false,
             AutoBitrate = false,
@@ -82,7 +82,7 @@ public sealed partial class MainWindow
         private string micState = "off";
         private string micDetail = "";
         private bool hudVisible;
-        private bool localCursor;
+        private bool localCursor = true;
         private bool compactMode;
         private bool fullscreenMode;
         private bool autoBitrate;
@@ -266,6 +266,7 @@ public sealed partial class MainWindow
                 pipe = new IpcClientPipe(writer, new SemaphoreSlim(1, 1));
                 lock (ipcLock) ipcClients.Add(pipe);
                 await SendIpcLineAsync(pipe, BuildIpcStatePayload()).ConfigureAwait(false);
+                if (localCursor) await SendIpcLineAsync(pipe, new { type = "command", cmd = "set-cursor", value = true }).ConfigureAwait(false);
                 if (latestSnapshot is not null) await SendIpcLineAsync(pipe, BuildIpcDisplaysPayload()).ConfigureAwait(false);
                 while (!sessionToken.IsCancellationRequested && await reader.ReadLineAsync(sessionToken).ConfigureAwait(false) is { } line)
                 {

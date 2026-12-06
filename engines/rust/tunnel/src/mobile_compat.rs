@@ -973,7 +973,7 @@ impl WindowsDesktopMode {
     fn valid(self) -> bool {
         (320..=8192).contains(&self.width) && self.width % 2 == 0
             && (240..=8192).contains(&self.height) && self.height % 2 == 0
-            && (15..=480).contains(&self.fps)
+            && (self.fps == 0 || (15..=480).contains(&self.fps))
     }
 }
 
@@ -993,7 +993,7 @@ fn windows_display_capabilities(body: &[u8]) -> Result<(bool, bool), String> {
     }
     let unavailable = || "Windows Host Super Screen is unavailable".to_string();
     let inventory: Inventory = serde_json::from_slice(body).map_err(|_| unavailable())?;
-    if !inventory.supports_session_displays || inventory.supports_session_output_keys.is_none() {
+    if !inventory.supports_session_displays {
         return Err(unavailable());
     }
     let managed = inventory.managed_virtual_display.is_some_and(|display| {
@@ -1138,7 +1138,9 @@ fn windows_super_screen_on_route(
         if let Some(mode) = mode {
             payload["width"] = mode.width.into();
             payload["height"] = mode.height.into();
-            payload["fps"] = mode.fps.into();
+            if mode.fps > 0 {
+                payload["fps"] = mode.fps.into();
+            }
         }
         let body = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
         let (status, reply) = pinned_http_call(host, companion_port, pin, cert, key,
@@ -1164,9 +1166,13 @@ fn windows_super_screen_on_route(
             let reply = request(action, Some(key), Some(mode), Duration::from_secs(15))?;
             let after = decode_windows_super_screen(&reply, exclusive, managed)?;
             let confirmed = after.physical_desktop.as_ref()
-                .is_some_and(|desktop| desktop.key == key && desktop.current == mode);
-            if !confirmed || after.video.width != mode.width || after.video.height != mode.height {
-                return Err("Windows Host did not confirm the desktop and video resolution".into());
+                .is_some_and(|desktop| {
+                    desktop.key == key
+                        && desktop.current.width == mode.width
+                        && desktop.current.height == mode.height
+                });
+            if !confirmed {
+                return Err("Host did not confirm the desktop resolution".into());
             }
             return Ok(after);
         }
@@ -1208,6 +1214,45 @@ fn windows_super_screen_on_route(
         return Err("Windows Host did not confirm the requested desktop topology".into());
     }
     Ok(after)
+}
+
+pub fn query_text_input_focus(
+    host: &str,
+    companion_port: u16,
+    pin: &str,
+    cert: &[u8],
+    key: &[u8],
+    session: &str,
+) -> Result<bool, String> {
+    if companion_port == 0
+        || session.len() != 36
+        || !Uuid::parse_str(session).is_ok_and(|id| !id.is_nil())
+    {
+        return Err("invalid session route".into());
+    }
+    let payload = serde_json::json!({"sessionId": session, "action": "textFocus"});
+    let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let (status, reply) = pinned_http_call(
+        host,
+        companion_port,
+        pin,
+        cert,
+        key,
+        "/v1/displays/input-status",
+        "application/json",
+        Some(&body),
+        Duration::from_secs(2),
+        4096,
+    )?;
+    if status != 200 {
+        return Err(format!("input status rejected ({status})"));
+    }
+    #[derive(Deserialize)]
+    struct InputStatus {
+        active: bool,
+    }
+    let parsed: InputStatus = serde_json::from_slice(&reply).map_err(|e| e.to_string())?;
+    Ok(parsed.active)
 }
 
 pub fn read_display_inventory(
