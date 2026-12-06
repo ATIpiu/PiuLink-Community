@@ -56,6 +56,22 @@ fn path_present(path: &Path, is_directory: bool) -> Result<bool> {
     }
 }
 
+fn has_legacy_identity(dir: &Path) -> Result<bool> {
+    if !path_present(&dir.join("sunshine_state.json"), false)? {
+        // An uninitialized legacy Sunshine install can leave cacert/cakey without sunshine_state.json;
+        // without state there are no paired devices or host UUID to preserve, so start fresh.
+        if path_present(&dir.join(LEGACY_FILES[0]), false)?
+            || path_present(&dir.join(LEGACY_FILES[1]), false)?
+        {
+            eprintln!(
+                "Skipping uninitialized legacy Host config at {} (missing sunshine_state.json); generating fresh Rust Host identity.",
+                dir.display()
+            );
+        }
+        return Ok(false);
+    }
+    has_identity(dir, LEGACY_FILES)
+}
 fn has_identity(dir: &Path, files: [&str; 3]) -> Result<bool> {
     let mut present = 0;
     for file in files {
@@ -99,7 +115,7 @@ fn initialize(
     }
 
     let legacy = engine.with_file_name("config");
-    let import = has_identity(&legacy, LEGACY_FILES)?;
+    let import = has_legacy_identity(&legacy)?;
     let stage = Staging::create(parent)?;
     if import {
         for (source, destination) in LEGACY_FILES.into_iter().zip(PROFILE_FILES) {
@@ -289,7 +305,8 @@ mod tests {
     fn refuses_incomplete_identity_in_either_location() -> Result<()> {
         let fixture = Fixture::new(true)?;
         let legacy = fixture.begin_legacy()?;
-        fs::write(legacy.join(LEGACY_FILES[0]), b"partial legacy cert")?;
+        // When sunshine_state.json exists, missing legacy cert/key must still be rejected.
+        fs::write(legacy.join(LEGACY_FILES[2]), b"{}")?;
         let err = fixture
             .initialize(|| panic!("read vault"), |_| panic!("write vault"))
             .unwrap_err();
@@ -307,6 +324,34 @@ mod tests {
             b"partial Rust cert"
         );
         assert!(!fixture.profile.join(PROFILE_FILES[1]).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn uninitialized_legacy_without_state_creates_fresh_identity() -> Result<()> {
+        let fixture = Fixture::new(true)?;
+        let legacy = fixture.begin_legacy()?;
+        let (cert, key) = windows::new_identity()?;
+        fs::write(legacy.join(LEGACY_FILES[0]), &cert)?;
+        fs::write(legacy.join(LEGACY_FILES[1]), key.as_bytes())?;
+        fs::write(legacy.join("sunshine.conf"), b"")?;
+        fs::write(legacy.join("apps.json"), b"{\"apps\":[]}")?;
+
+        let saved_account = RefCell::new(None::<Account>);
+        fixture.initialize(
+            || Ok(None),
+            |account| {
+                saved_account.replace(Some(Account {
+                    username: account.username.clone(),
+                    password: account.password.clone(),
+                }));
+                Ok(())
+            },
+        )?;
+
+        let identity = identity::Identity::open(&fixture.profile)?;
+        assert_ne!(identity.public_pem, cert);
+        assert!(saved_account.borrow().is_some());
         Ok(())
     }
 

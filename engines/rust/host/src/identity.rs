@@ -213,11 +213,14 @@ impl Identity {
         fs::create_dir_all(dir)?;
         let cert_path = dir.join("host.pem");
         let key_path = dir.join("host-key.pem");
-        if !cert_path.try_exists()? && !key_path.try_exists()? {
+        let state_path = dir.join("state.json");
+        let needs_identity =
+            !state_path.try_exists()? && (!non_empty_file(&cert_path)? || !non_empty_file(&key_path)?);
+        if needs_identity {
             let generated = piulink_client_core::generate_client_identity(None, None)
                 .map_err(|e| anyhow::anyhow!("failed to generate Host identity: {e}"))?;
-            fs::write(&cert_path, &generated.cert_pem)?;
-            fs::write(&key_path, &*generated.pkcs8_pem)?;
+            write_atomic(dir, &cert_path, &generated.cert_pem)?;
+            write_atomic(dir, &key_path, &generated.pkcs8_pem)?;
         }
         Self::open(dir)
     }
@@ -632,6 +635,23 @@ fn read_profile(path: &Path) -> Result<Value> {
     Ok(state)
 }
 
+fn non_empty_file(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_file() && meta.len() > 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = NamedTempFile::new_in(dir)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
 pub(crate) fn save(path: &Path, value: &Value) -> Result<()> {
     let mut file = NamedTempFile::new_in(path.parent().context("missing profile directory")?)?;
     serde_json::to_writer_pretty(&mut file, value)?;
@@ -639,6 +659,32 @@ pub(crate) fn save(path: &Path, value: &Value) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn open_or_create_recovers_partial_or_empty_identity_without_state() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("host.pem"), b"").unwrap();
+        let host = Identity::open_or_create(dir.path()).unwrap();
+        assert!(!host.public_pem.is_empty());
+        assert!(!host.id.is_empty());
+    }
+
+    #[test]
+    fn open_or_create_refuses_to_rotate_when_state_exists_and_key_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("state.json"),
+            br#"{"root":{"uniqueid":"11111111-1111-1111-1111-111111111111","named_devices":[]}}"#,
+        )
+        .unwrap();
+        fs::write(dir.path().join("host.pem"), b"partial").unwrap();
+        assert!(Identity::open_or_create(dir.path()).is_err());
+    }
 }
 
 #[cfg(all(test, windows))]
