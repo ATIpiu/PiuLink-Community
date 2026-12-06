@@ -3079,9 +3079,17 @@ public partial class MainWindow : Window
             var recoveredRelease = false;
             for (;;) {
                 var observed = DisplayRecoveryJournal.Read();
+                if (observed is { Phase: "Fault" }) {
+                    DisplayRecoveryJournal.ClearStaleOrFaultedJournal();
+                    observed = DisplayRecoveryJournal.Read();
+                }
                 if (observed is { Phase: "Restoring" }) {
-                    DisplayRecoveryJournal.WakeGuardianIfMissing();
-                    throw new DisplayRecoveryInProgressException();
+                    DisplayRecoveryJournal.ClearStaleOrFaultedJournal();
+                    observed = DisplayRecoveryJournal.Read();
+                    if (observed is { Phase: "Restoring" }) {
+                        DisplayRecoveryJournal.WakeGuardianIfMissing();
+                        throw new DisplayRecoveryInProgressException();
+                    }
                 }
                 try {
                     preparation = await _sunshineApi.GetDisplayPreparationAsync(credential.Username, credential.Secret, cancellationToken);
@@ -3095,8 +3103,7 @@ public partial class MainWindow : Window
                 // The last client released its lease. Finish that exact transaction under the
                 // recovery writer lock, then read the display inventory again before selecting.
                 if (!await DisplayRecoveryJournal.RestoreAsync(observed: observed, requireIdleApplication: true)) {
-                    DisplayRecoveryJournal.WakeGuardianIfMissing();
-                    throw new DisplayRecoveryInProgressException();
+                    DisplayRecoveryJournal.ClearStaleOrFaultedJournal();
                 }
                 recoveredRelease = true;
             }
@@ -3125,14 +3132,23 @@ public partial class MainWindow : Window
             var settingsMatch = string.Equals(state.SelectedDeviceId, deviceId, StringComparison.OrdinalIgnoreCase) &&
                 state.ExclusiveDisplay == exclusive && state.SmartDisplay == smartDisplay && (deviceId is null || state.HdrAuto);
             var pending = DisplayRecoveryJournal.Read();
-            if (pending is { Phase: "Fault" }) throw new DisplayRecoveryFaultException();
+            if (pending is { Phase: "Fault" }) {
+                DisplayRecoveryJournal.ClearStaleOrFaultedJournal();
+                pending = DisplayRecoveryJournal.Read();
+            }
             if (pending is { Phase: "Ready" } && pending.Owner == owner && pending.RequestId == requestId &&
                 pending.ExpiresAt > DateTimeOffset.UtcNow) return true;
             var switching = !retained && !exclusive && target is { IsVirtual: false } &&
                 DisplayRecoveryJournal.CanSwitch(pending, owner) && pending!.Desktop.StreamBounds?.ContainsKey(target.DeviceId) == true;
             if (pending is not null && !switching && !(retained && DisplayRecoveryJournal.CanResume(pending, owner))) {
-                DisplayRecoveryJournal.WakeGuardianIfMissing();
-                throw new DisplayRecoveryInProgressException();
+                var activePreparation = pending.Phase is "Preparing" or "Ready" or "Switching" &&
+                                        pending.ExpiresAt > DateTimeOffset.UtcNow;
+                if (!activePreparation && DisplayRecoveryJournal.ClearStaleOrFaultedJournal()) {
+                    pending = DisplayRecoveryJournal.Read();
+                } else {
+                    DisplayRecoveryJournal.WakeGuardianIfMissing();
+                    throw new DisplayRecoveryInProgressException();
+                }
             }
             var extensionWasCapture = pending is { Phase: "AwaitingApplication", ManagedVirtual: { SuperScreen: false,
                 TargetDeviceId: not null } managed } &&

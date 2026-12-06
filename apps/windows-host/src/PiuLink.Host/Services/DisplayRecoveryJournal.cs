@@ -364,8 +364,10 @@ internal static class DisplayRecoveryJournal
                 entry = RestoreMicrophone(entry);
                 if (!desktopRecovered) {
                     Save(entry with { Phase = "Restoring" });
-                    topologyRestored = DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: entry.RequiresDesktopRedrive());
-                    if (!topologyRestored) throw new IOException("Windows did not verify the recovered desktop.");
+                    if (entry.Exclusive || entry.RequiresDesktopRedrive()) {
+                        topologyRestored = DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: entry.RequiresDesktopRedrive());
+                        if (!topologyRestored) throw new IOException("Windows did not verify the recovered desktop.");
+                    }
                     desktopRecovered = true;
                 }
                 if (engineDead) {
@@ -417,10 +419,56 @@ internal static class DisplayRecoveryJournal
                     Save(entry with { Phase = "AwaitingEngine", Fault = "Desktop recovered; configuration reconciliation awaits the engine." });
                     return false;
                 }
-                Save(entry with { Phase = "Fault", Fault = error.Message });
+                ArchiveFaultedJournal(entry, error.Message);
                 return false;
             }
         } finally {
+            try { recoveryLock?.Dispose(); }
+            finally { Gate.Release(); }
+        }
+    }
+
+    private static void ArchiveFaultedJournal(Entry entry, string faultMessage)
+    {
+        try
+        {
+            Directory.CreateDirectory(DirectoryPath);
+            var faulted = entry with { Phase = "Fault", Fault = faultMessage };
+            var archivePath = Path.Combine(DirectoryPath, "fault-" + entry.RequestId + ".json");
+            File.WriteAllText(archivePath, JsonSerializer.Serialize(faulted, Json));
+        }
+        catch { }
+        RetryFileIo(() => File.Delete(JournalPath));
+    }
+
+    internal static bool ClearStaleOrFaultedJournal()
+    {
+        if (!Gate.Wait(0)) return false;
+        FileStream? recoveryLock = null;
+        try
+        {
+            Directory.CreateDirectory(DirectoryPath);
+            try { recoveryLock = new FileStream(Path.Combine(DirectoryPath, "recovery.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) { return false; }
+
+            var current = Read();
+            if (current is null) return true;
+            var activePreparation = current.Phase is "Preparing" or "Ready" or "Switching" &&
+                                    current.ExpiresAt > DateTimeOffset.UtcNow;
+            if (activePreparation) return false;
+
+            if (current.Phase == "Fault")
+            {
+                ArchiveFaultedJournal(current, current.Fault ?? "Cleared stale faulted journal.");
+            }
+            else
+            {
+                RetryFileIo(() => File.Delete(JournalPath));
+            }
+            return true;
+        }
+        finally
+        {
             try { recoveryLock?.Dispose(); }
             finally { Gate.Release(); }
         }
