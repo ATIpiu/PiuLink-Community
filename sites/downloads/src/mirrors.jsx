@@ -65,9 +65,9 @@ const VERIFIED_MIRRORS = MIRRORS.filter((m) => m.verified);
 const DIRECT_MIRROR = MIRRORS.find((m) => m.direct);
 
 const PROBE_URL =
-  "https://github.com/ATIpiu/PiuLink-Community/releases/download/windows-0.2.266/SHA256SUMS";
+  "https://github.com/ATIpiu/PiuLink-Community/releases/download/windows-0.2.271/SHA256SUMS";
 const PROBE_EXPECTED =
-  "6c682a4cf7914e36ea9355bf89e116f9921933fa832291186829d8efde6cd44f";
+  "127d65acdae7bcad2d088a1a9a203ab9cfe971cd6a9ce96681a7d76ffacebe31";
 const PROBE_TIMEOUT_MS = 5500;
 const STORAGE_KEY = "piulink-download-mirror";
 

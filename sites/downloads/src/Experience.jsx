@@ -506,6 +506,16 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "Windows 0.2.271：虚拟屏自动安装与模式上限修复、扩展模式免卡死恢复与串流断开修复",
+    tag: "windows-0.2.271",
+    date: "2026-12-06",
+    changes: [
+      "修复多 MttVDD 实例及 WinGet 便携驱动包（VirtualDrivers.Virtual-Display-Driver）点击一键安装未写入 MttVDD.inf 的问题，并收紧 vdd_settings.xml 模式数上限至 80 以解决 0xC00000BB 无法接入虚拟屏。",
+      "扩展模式交由 Windows 原生布局恢复，并自动清理过期/Fault 事务锁，避免阻塞后续连接；修复串流进行中「断开当前串流」返回 409 Conflict 的问题。",
+      "修复 MSIX LocalSystem 服务（piulink-stream-service）跨会话拉起用户子进程时的桌面上下文脱离问题。",
+    ],
+  },
+  {
     title: "全平台标准瘦身版同步上线（Windows 0.2.266 / Android 0.3.374 / macOS & Linux ARM64 0.1.23 / iOS 0.1.15 / 鸿蒙 0.1.19）",
     tag: "windows-0.2.266",
     date: "2026-12-05",
