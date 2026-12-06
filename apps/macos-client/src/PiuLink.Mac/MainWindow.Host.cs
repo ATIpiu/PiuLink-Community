@@ -1105,11 +1105,9 @@ public sealed partial class MainWindow
             { loginMessage = "无法保存登录项设置。"; }
             RefreshHostState();
         }
-        startAtLogin.Click += (_, _) => ChangeLoginStartup(startAtLogin.IsChecked == true);
-        startHostWithApp.Click += async (_, _) =>
+        async Task ChangeStartHostWithAppAsync(bool enabled)
         {
             if (loginStartup is not { } login) return;
-            bool enabled = startHostWithApp.IsChecked == true;
             try
             {
                 autoStartMessage = login.SetStartHost(enabled, (captureDisplay.SelectedItem as CaptureDisplayChoice)?.Id)
@@ -1119,7 +1117,9 @@ public sealed partial class MainWindow
             { autoStartMessage = "无法保存主机自启设置。"; }
             RefreshHostState();
             if (enabled && autoStartMessage is null) await StartHostWithAppAsync();
-        };
+        }
+        startAtLogin.Click += (_, _) => ChangeLoginStartup(startAtLogin.IsChecked == true);
+        startHostWithApp.Click += async (_, _) => await ChangeStartHostWithAppAsync(startHostWithApp.IsChecked == true);
         loginSettings.Click += (_, _) => loginStartup?.OpenSettings();
         sessionDisplay.SelectionChanged += (_, _) => RefreshHostState();
         switchDisplay.Click += async (_, _) => await SwitchSessionDisplayAsync();
@@ -1651,10 +1651,10 @@ public sealed partial class MainWindow
                         pairedDevices.ItemsSource = await host.UpdateDevicesAsync(toggleId, lifetime.Token, en);
                     break;
                 case "toggle-autostart":
-                    startAtLogin.IsChecked = flag ?? !(startAtLogin.IsChecked == true);
+                    ChangeLoginStartup(flag ?? !(startAtLogin.IsChecked == true));
                     break;
                 case "toggle-silentstart":
-                    startHostWithApp.IsChecked = flag ?? !(startHostWithApp.IsChecked == true);
+                    await ChangeStartHostWithAppAsync(flag ?? !(startHostWithApp.IsChecked == true));
                     break;
                 case "toggle-session-guardian":
                     if (host.IsRunning)

@@ -420,7 +420,7 @@ internal sealed class MacHostRuntime : IDisposable
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
                 await started.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
-                await RevokeUntrustedPairedDevicesAsync(cancellationToken).ConfigureAwait(false);
+                await RevokeUntrustedPairedDevicesLockedAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (Exception error)
             {
@@ -456,7 +456,7 @@ internal sealed class MacHostRuntime : IDisposable
         await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (IsRunning) await RevokeUntrustedPairedDevicesAsync(cancellationToken).ConfigureAwait(false);
+            if (IsRunning) await RevokeUntrustedPairedDevicesLockedAsync(cancellationToken).ConfigureAwait(false);
             await StopProcessAsync().ConfigureAwait(false);
             lock (state) lastError = null;
         }
@@ -478,14 +478,29 @@ internal sealed class MacHostRuntime : IDisposable
     internal async Task RevokeUntrustedPairedDevicesAsync(CancellationToken cancellationToken)
     {
         if (!IsRunning) return;
+        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await RevokeUntrustedPairedDevicesLockedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally { lifecycle.Release(); }
+    }
+
+    private async Task RevokeUntrustedPairedDevicesLockedAsync(CancellationToken cancellationToken)
+    {
+        if (!IsRunning) return;
         var untrustedCerts = ReadUntrustedDeviceCertificates();
         if (untrustedCerts.Count == 0) return;
         var pairedIds = ReadMatchingPairedDeviceIds(untrustedCerts);
         foreach (var id in pairedIds)
         {
             if (!IsRunning || cancellationToken.IsCancellationRequested) break;
-            try { await UpdateDevicesAsync(id, cancellationToken).ConfigureAwait(false); }
-            catch (IOException) { }
+            try
+            {
+                await RequestDevicesLockedAsync(request => $"unpair {request:D} {id:D}", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException) { }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
         }
     }
@@ -571,9 +586,20 @@ internal sealed class MacHostRuntime : IDisposable
     private async Task<IReadOnlyList<MacHostDevice>> RequestDevicesAsync(Func<Guid, string> command,
         CancellationToken cancellationToken)
     {
+        await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var reply = await RequestAdminAsync<DeviceReply>(DeviceReplyPrefix, command, TimeSpan.FromSeconds(12),
+            return await RequestDevicesLockedAsync(command, cancellationToken).ConfigureAwait(false);
+        }
+        finally { lifecycle.Release(); }
+    }
+
+    private async Task<IReadOnlyList<MacHostDevice>> RequestDevicesLockedAsync(Func<Guid, string> command,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var reply = await RequestAdminLockedAsync<DeviceReply>(DeviceReplyPrefix, command, TimeSpan.FromSeconds(12),
                 cancellationToken).ConfigureAwait(false);
             if (!reply.Ok) throw new IOException(reply.Error switch
             {
@@ -1076,39 +1102,46 @@ internal sealed class MacHostRuntime : IDisposable
         await lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var request = Guid.NewGuid();
-            var completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            Process process;
-            lock (state)
-            {
-                process = engine is not null && ready ? engine : throw new InvalidOperationException("主机未运行。");
-                if (expectedProcess is not null && !ReferenceEquals(process, expectedProcess))
-                    throw new InvalidOperationException("主机进程已更换。");
-                adminRequestId = request;
-                adminReplyPrefix = prefix;
-                adminReply = completion;
-            }
-            try
-            {
-                await process.StandardInput.WriteLineAsync(createCommand(request).AsMemory(), cancellationToken).ConfigureAwait(false);
-                string json = await completion.Task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
-                return JsonSerializer.Deserialize<T>(json, ReplyJsonOptions) ?? throw new JsonException();
-            }
-            catch (JsonException error)
-            {
-                throw new IOException("无法读取主机返回的管理结果。", error);
-            }
-            finally
-            {
-                lock (state)
-                {
-                    adminRequestId = null;
-                    adminReplyPrefix = null;
-                    adminReply = null;
-                }
-            }
+            return await RequestAdminLockedAsync<T>(prefix, createCommand, timeout, cancellationToken, expectedProcess)
+                .ConfigureAwait(false);
         }
         finally { lifecycle.Release(); }
+    }
+
+    private async Task<T> RequestAdminLockedAsync<T>(string prefix, Func<Guid, string> createCommand, TimeSpan timeout,
+        CancellationToken cancellationToken, Process? expectedProcess = null) where T : class
+    {
+        var request = Guid.NewGuid();
+        var completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Process process;
+        lock (state)
+        {
+            process = engine is not null && ready ? engine : throw new InvalidOperationException("主机未运行。");
+            if (expectedProcess is not null && !ReferenceEquals(process, expectedProcess))
+                throw new InvalidOperationException("主机进程已更换。");
+            adminRequestId = request;
+            adminReplyPrefix = prefix;
+            adminReply = completion;
+        }
+        try
+        {
+            await process.StandardInput.WriteLineAsync(createCommand(request).AsMemory(), cancellationToken).ConfigureAwait(false);
+            string json = await completion.Task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            return JsonSerializer.Deserialize<T>(json, ReplyJsonOptions) ?? throw new JsonException();
+        }
+        catch (JsonException error)
+        {
+            throw new IOException("无法读取主机返回的管理结果。", error);
+        }
+        finally
+        {
+            lock (state)
+            {
+                adminRequestId = null;
+                adminReplyPrefix = null;
+                adminReply = null;
+            }
+        }
     }
 
     private void HandleOutput(Process process, string? line, TaskCompletionSource started)

@@ -307,6 +307,7 @@ function choice(key, title, value, options) {
     normalized.map(([option,label])=>'<option value="'+esc(option)+'" '+(String(option)===String(value)?'selected':'')+'>'+esc(label)+'</option>').join('')+'</select></label>';
 }
 function renderHostSettingsBody() {
+  const hsLoaded = state.hostSettings != null;
   const hs = state.hostSettings || {};
   const portNow = hs.port || state.defaultPort || 48989;
   const addrs = hs.addresses || [];
@@ -318,7 +319,7 @@ function renderHostSettingsBody() {
 
   const statusBanner = '<div class="p-banner" style="margin-top:2px">' +
     '<span class="p-dot' + (hs.running ? ' online' : '') + '"></span>' +
-    '<span>' + (!hs.installed ? '未检测到本机被控组件' : hs.running ? (streamCount > 0 ? '正在被远程连接 (' + streamCount + ') · 端口 ' + portNow : '本机被控服务已就绪 · 端口 ' + portNow) : '本机被控服务未启动') + '</span>' +
+    '<span>' + (!hsLoaded ? '正在读取本机被控状态…' : !hs.installed ? '未检测到本机被控组件' : hs.running ? (streamCount > 0 ? '正在被远程连接 (' + streamCount + ') · 端口 ' + portNow : '本机被控服务已就绪 · 端口 ' + portNow) : '本机被控服务未启动') + '</span>' +
     '<div style="margin-left:auto;display:inline-flex;align-items:center;gap:8px">' +
       (hs.fingerprint ? '<small>' + esc(hs.fingerprint) + '</small>' : '') +
       '<button type="button" class="p-text-button" data-action="host-settings-cmd" data-cmd="refresh">刷新</button>' +
