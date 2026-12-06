@@ -894,7 +894,7 @@ pub fn mac_session_displays(
 ) -> Result<Vec<MacLiveOutput>, String> {
     if !host
         .parse::<std::net::Ipv4Addr>()
-        .is_ok_and(|ip| ip.is_private())
+        .is_ok_and(|ip| ip.is_private() || ip.is_loopback())
         || companion_port == 0
         || session.len() != 36
         || !Uuid::parse_str(session).is_ok_and(|id| !id.is_nil())
@@ -1074,7 +1074,7 @@ pub fn windows_super_screen(
     session: &str,
     change: Option<WindowsDisplayChange<'_>>,
 ) -> Result<WindowsSuperScreenState, String> {
-    if !host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_private())
+    if !host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_private() || ip.is_loopback())
         || companion_port == 0
         || session.len() != 36
         || !Uuid::parse_str(session).is_ok_and(|id| !id.is_nil())
@@ -1731,7 +1731,7 @@ mod tests {
     fn mac_capture_rejects_invalid_session_or_address_before_transport() {
         let session = "12345678-1234-1234-1234-123456789abc";
         for (address, id) in [
-            ("127.0.0.1", session),
+            ("8.8.8.8", session),
             ("192.168.1.2:48011", session),
             ("public.example", session),
             ("192.168.1.2", "00000000-0000-0000-0000-000000000000"),
@@ -1971,11 +1971,10 @@ mod tests {
         )
         .unwrap();
         abort_desktop_at("127.0.0.1", port, &pin, cert, key, request_id).unwrap();
-        // Production restricts mutation to a private LAN. Verify the typed Windows
-        // state and request construction independently of that address fence.
+        // Production restricts mutation to a private LAN or local P2P tunnel loopback.
         let enter = || Some(WindowsDisplayChange::SuperScreen(true));
-        assert!(windows_super_screen("127.0.0.1", port, &pin, cert, key, request_id, enter()).is_err());
-        let switched = windows_super_screen_on_route("127.0.0.1", port, &pin, cert, key, request_id, enter()).unwrap();
+        assert!(windows_super_screen("8.8.8.8", port, &pin, cert, key, request_id, enter()).is_err());
+        let switched = windows_super_screen("127.0.0.1", port, &pin, cert, key, request_id, enter()).unwrap();
         assert!(switched.enabled && switched.virtual_capture);
         assert_eq!(switched.video.width, 1920);
         let restored = windows_super_screen_on_route("127.0.0.1", port, &pin, cert, key, request_id,

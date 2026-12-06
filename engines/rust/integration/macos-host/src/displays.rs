@@ -87,7 +87,7 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
     let legacy_id = key.and_then(display_id);
     let has_output = output_key.is_some() || legacy_id.is_some();
     let action = command.action.as_str();
-    if (action != "stream-mode" && command.fps.is_some())
+    if (!matches!(action, "stream-mode" | "resize-display-stream") && command.fps.is_some())
         || (!matches!(
             action,
             "stream-mode" | "resize" | "resize-stream" | "resize-display-stream"
@@ -325,6 +325,7 @@ impl Inventory {
             "supportsWindowGathering": false,
             "supportsDisplayScaling": false,
             "supportsSessionDisplays": true,
+            "supportsSessionOutputKeys": true,
             "supportsVirtualDesktopResize": false,
         })
     }
