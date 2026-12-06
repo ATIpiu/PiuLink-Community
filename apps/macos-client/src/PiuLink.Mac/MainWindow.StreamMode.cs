@@ -68,6 +68,7 @@ public sealed partial class MainWindow
         private readonly GameStreamSessionControl control;
         private readonly string lease;
         private readonly CancellationTokenSource session;
+        private readonly CancellationToken sessionToken;
         private Action? refreshControls;
         private Window? window;
         private bool hardwareReady;
@@ -94,9 +95,13 @@ public sealed partial class MainWindow
         private double telemetryLoss;
         private double telemetryRtt;
         private bool hasTelemetry;
+        private sealed record IpcClientPipe(StreamWriter Writer, SemaphoreSlim Gate);
+        private sealed record TelemetrySample(double? Fps, double? RenderedFps, double? Mbps, double? Loss, double? Rtt,
+            bool? AutoBitrate, int? TargetKbps, int BitrateAck);
+
         private readonly string ipcSocketPath;
         private Socket? ipcListener;
-        private readonly List<StreamWriter> ipcClients = [];
+        private readonly List<IpcClientPipe> ipcClients = [];
         private readonly object ipcLock = new();
 
         public LiveModeSession(MainWindow owner, Guid hostId, HostCompanionClient companion, GameStreamSessionControl control,
@@ -114,10 +119,11 @@ public sealed partial class MainWindow
             fullscreenMode = string.Equals(profile.DisplayMode, "fullscreen", StringComparison.OrdinalIgnoreCase);
             ipcSocketPath = Path.Combine(Path.GetTempPath(), $"piulink-stream-{Environment.ProcessId}.sock");
             session = CancellationTokenSource.CreateLinkedTokenSource(owner.lifetime.Token);
+            sessionToken = session.Token;
             owner.activeLiveMode = this;
             StartIpcServer();
-            _ = ObserveAsync(output, session.Token);
-            _ = ObserveSessionOutputsAsync(session.Token);
+            _ = ObserveAsync(output, sessionToken);
+            _ = ObserveSessionOutputsAsync(sessionToken);
         }
 
         public void EnableSaving()
@@ -233,12 +239,12 @@ public sealed partial class MainWindow
 
         private async Task AcceptIpcClientsAsync()
         {
-            while (ipcListener is { } listener && !session.IsCancellationRequested)
+            while (ipcListener is { } listener && !sessionToken.IsCancellationRequested)
             {
                 Socket? client = null;
                 try
                 {
-                    client = await listener.AcceptAsync(session.Token).ConfigureAwait(false);
+                    client = await listener.AcceptAsync(sessionToken).ConfigureAwait(false);
                     _ = HandleIpcClientAsync(client);
                 }
                 catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or SocketException)
@@ -251,16 +257,17 @@ public sealed partial class MainWindow
 
         private async Task HandleIpcClientAsync(Socket client)
         {
-            StreamWriter? writer = null;
+            IpcClientPipe? pipe = null;
             try
             {
                 using var stream = new NetworkStream(client, ownsSocket: true);
                 using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
-                writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
-                lock (ipcLock) ipcClients.Add(writer);
-                await SendIpcLineAsync(writer, BuildIpcStatePayload());
-                if (latestSnapshot is not null) await SendIpcLineAsync(writer, BuildIpcDisplaysPayload());
-                while (!session.IsCancellationRequested && await reader.ReadLineAsync(session.Token).ConfigureAwait(false) is { } line)
+                var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+                pipe = new IpcClientPipe(writer, new SemaphoreSlim(1, 1));
+                lock (ipcLock) ipcClients.Add(pipe);
+                await SendIpcLineAsync(pipe, BuildIpcStatePayload()).ConfigureAwait(false);
+                if (latestSnapshot is not null) await SendIpcLineAsync(pipe, BuildIpcDisplaysPayload()).ConfigureAwait(false);
+                while (!sessionToken.IsCancellationRequested && await reader.ReadLineAsync(sessionToken).ConfigureAwait(false) is { } line)
                 {
                     if (string.IsNullOrWhiteSpace(line)) continue;
                     using var doc = JsonDocument.Parse(line);
@@ -268,68 +275,106 @@ public sealed partial class MainWindow
                     var type = root.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
                     if (type == "telemetry")
                     {
-                        Dispatcher.UIThread.Post(() => ApplyTelemetry(root));
+                        var sample = ParseTelemetrySample(root);
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            try { ApplyTelemetry(sample); }
+                            catch (Exception ex) { _ = LocalLog.WriteAsync("LiveMode telemetry UI update failed: " + ex.Message); }
+                        });
                     }
                     else if (type == "action" && root.TryGetProperty("cmd", out var cmdProp) && cmdProp.ValueKind == JsonValueKind.String)
                     {
                         var cmd = cmdProp.GetString()!;
                         string? val = root.TryGetProperty("value", out var v) ? v.ValueKind == JsonValueKind.String ? v.GetString() : v.GetRawText() : null;
-                        Dispatcher.UIThread.Post(() => _ = ExecuteCommandAsync(cmd, val));
+                        Dispatcher.UIThread.Post(async () =>
+                        {
+                            try { await ExecuteCommandAsync(cmd, val); }
+                            catch (Exception ex) { await LocalLog.WriteAsync("LiveMode IPC command failed: " + ex.Message); }
+                        });
                     }
                 }
             }
             catch (Exception error) when (error is IOException or SocketException or ObjectDisposedException or OperationCanceledException or JsonException) { }
             finally
             {
-                if (writer != null)
+                if (pipe != null)
                 {
-                    lock (ipcLock) ipcClients.Remove(writer);
-                    try { writer.Dispose(); } catch { }
+                    lock (ipcLock) ipcClients.Remove(pipe);
+                    try { pipe.Writer.Dispose(); } catch { }
+                    try { pipe.Gate.Dispose(); } catch { }
                 }
             }
         }
 
-        private void ApplyTelemetry(JsonElement root)
+        private static TelemetrySample ParseTelemetrySample(JsonElement root)
         {
-            if (disposed || session.IsCancellationRequested) return;
-            double Num(string key, double fallback) => root.TryGetProperty(key, out var p) && p.TryGetDouble(out var val) ? val : fallback;
-            int Int(string key, int fallback) => root.TryGetProperty(key, out var p) && p.TryGetInt32(out var val) ? val : fallback;
-            bool Flag(string key, bool fallback) => root.TryGetProperty(key, out var p) && p.ValueKind is JsonValueKind.True or JsonValueKind.False ? p.GetBoolean() : fallback;
+            static double? OptDouble(JsonElement el, string key) =>
+                el.TryGetProperty(key, out var p) && p.TryGetDouble(out var val) && double.IsFinite(val) ? val : null;
+            static int? OptInt(JsonElement el, string key) =>
+                el.TryGetProperty(key, out var p) && p.TryGetInt32(out var val) ? val : null;
+            static bool? OptBool(JsonElement el, string key) =>
+                el.TryGetProperty(key, out var p) && p.ValueKind is JsonValueKind.True or JsonValueKind.False ? p.GetBoolean() : null;
 
+            return new TelemetrySample(
+                OptDouble(root, "fps"),
+                OptDouble(root, "renderedFps"),
+                OptDouble(root, "receivedMbps"),
+                OptDouble(root, "lossPercent"),
+                OptDouble(root, "rttMs"),
+                OptBool(root, "autoBitrateActive"),
+                OptInt(root, "targetKbps"),
+                OptInt(root, "bitrateAck") ?? 0);
+        }
+
+        private void ApplyTelemetry(TelemetrySample sample)
+        {
+            if (disposed || sessionToken.IsCancellationRequested) return;
             hasTelemetry = true;
-            telemetryFps = Num("fps", telemetryFps);
-            telemetryRenderedFps = Num("renderedFps", telemetryRenderedFps);
-            telemetryMbps = Num("receivedMbps", telemetryMbps);
-            telemetryLoss = Num("lossPercent", telemetryLoss);
-            telemetryRtt = Num("rttMs", telemetryRtt);
-            autoBitrate = Flag("autoBitrateActive", autoBitrate);
-            int target = Int("targetKbps", bitrateKbps);
-            if (target >= 500) bitrateKbps = target;
-            int ack = Int("bitrateAck", 0);
-            if (ack > 0) bitrateStatus = "主机已确认";
-            else if (ack < 0) bitrateStatus = "主机未确认码率变更";
+            if (sample.Fps is { } fps) telemetryFps = fps;
+            if (sample.RenderedFps is { } rfps) telemetryRenderedFps = rfps;
+            if (sample.Mbps is { } mbps) telemetryMbps = mbps;
+            if (sample.Loss is { } loss) telemetryLoss = loss;
+            if (sample.Rtt is { } rtt) telemetryRtt = rtt;
+            if (sample.AutoBitrate is { } ab) autoBitrate = ab;
+            if (sample.TargetKbps is { } target && target >= 500) bitrateKbps = target;
+            if (sample.BitrateAck > 0) bitrateStatus = "主机已确认";
+            else if (sample.BitrateAck < 0) bitrateStatus = "主机未确认码率变更";
             refreshControls?.Invoke();
             owner.RefreshWebMatte();
         }
 
-        private static async Task SendIpcLineAsync(StreamWriter writer, object payload)
+        private static async Task SendIpcLineAsync(IpcClientPipe pipe, object payload)
         {
-            try { await writer.WriteLineAsync(JsonSerializer.Serialize(payload)); }
-            catch (Exception error) when (error is IOException or ObjectDisposedException) { }
+            await SendIpcRawLineAsync(pipe, JsonSerializer.Serialize(payload)).ConfigureAwait(false);
+        }
+
+        private static async Task SendIpcRawLineAsync(IpcClientPipe pipe, string json)
+        {
+            bool acquired = false;
+            try
+            {
+                await pipe.Gate.WaitAsync().ConfigureAwait(false);
+                acquired = true;
+                await pipe.Writer.WriteLineAsync(json).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException) { }
+            finally
+            {
+                if (acquired)
+                {
+                    try { pipe.Gate.Release(); } catch (ObjectDisposedException) { }
+                }
+            }
         }
 
         private void BroadcastIpc(object payload)
         {
             var json = JsonSerializer.Serialize(payload);
-            StreamWriter[] targets;
+            IpcClientPipe[] targets;
             lock (ipcLock) targets = [.. ipcClients];
-            foreach (var writer in targets)
+            foreach (var pipe in targets)
             {
-                _ = Task.Run(async () =>
-                {
-                    try { await writer.WriteLineAsync(json); }
-                    catch (Exception error) when (error is IOException or ObjectDisposedException) { }
-                });
+                _ = SendIpcRawLineAsync(pipe, json);
             }
         }
 
@@ -440,7 +485,7 @@ public sealed partial class MainWindow
 
         public async Task ExecuteCommandAsync(string cmd, string? value = null, int? width = null, int? height = null, int? fps = null)
         {
-            if (disposed || session.IsCancellationRequested) return;
+            if (disposed || sessionToken.IsCancellationRequested) return;
             switch (cmd)
             {
                 case "disconnect":
@@ -495,20 +540,20 @@ public sealed partial class MainWindow
                     break;
                 case "refresh":
                 case "refresh-displays":
-                    await RefreshSnapshotAsync(null, session.Token);
+                    await RefreshSnapshotAsync(null, sessionToken);
                     break;
                 case "create-virtual":
                     if (latestSnapshot is { CanCreateVirtualDisplay: true } prevCreate)
-                        await RefreshSnapshotAsync(async t => await companion.CreateLiveVirtualDisplayAsync(control, lease, prevCreate, t), session.Token);
+                        await RefreshSnapshotAsync(async t => await companion.CreateLiveVirtualDisplayAsync(control, lease, prevCreate, t), sessionToken);
                     break;
                 case "capture-output":
                 case "select-display":
                     if (latestSnapshot is { } prevCap && !string.IsNullOrEmpty(value))
-                        await RefreshSnapshotAsync(async t => await companion.CaptureLiveSessionOutputAsync(control, lease, prevCap, value, t), session.Token);
+                        await RefreshSnapshotAsync(async t => await companion.CaptureLiveSessionOutputAsync(control, lease, prevCap, value, t), sessionToken);
                     break;
                 case "remove-virtual":
                     if (latestSnapshot is { } prevRem && !string.IsNullOrEmpty(value))
-                        await RefreshSnapshotAsync(async t => await companion.RemoveLiveVirtualDisplayAsync(control, lease, prevRem, value, t), session.Token);
+                        await RefreshSnapshotAsync(async t => await companion.RemoveLiveVirtualDisplayAsync(control, lease, prevRem, value, t), sessionToken);
                     break;
                 case "toggle-super-screen":
                     if (latestSnapshot is { } prevSuper && latestWindowsSuperScreen is bool superOn)
@@ -516,7 +561,7 @@ public sealed partial class MainWindow
                         {
                             var actual = await companion.ChangeWindowsSuperScreenAsync(control, lease, prevSuper, !superOn, t);
                             return superOn ? await RestorePhysicalModeAsync(actual, t) : actual;
-                        }, session.Token, TimeSpan.FromSeconds(55));
+                        }, sessionToken, TimeSpan.FromSeconds(55));
                     break;
                 case "set-mode":
                 case "select-mode":
@@ -551,7 +596,7 @@ public sealed partial class MainWindow
                                 actual = await companion.ChangeLiveSessionStreamModeAsync(control, lease, updatedStream.Key,
                                     new HostDisplayMode(updatedStream.Mode.Width, updatedStream.Mode.Height, selected.Fps), t);
                             return actual;
-                        }, session.Token);
+                        }, sessionToken);
                     }
                     break;
             }
@@ -580,8 +625,8 @@ public sealed partial class MainWindow
 
         public async Task OpenAsync()
         {
-            if (window is not null || restoringPhysicalMode || session.IsCancellationRequested) return;
-            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
+            if (window is not null || restoringPhysicalMode || sessionToken.IsCancellationRequested) return;
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
             var size = new ComboBox { MinWidth = 148, DisplayMemberBinding = new Binding(nameof(HostResolution.Id)) };
             var fps = new ComboBox { MinWidth = 100 };
             var detail = new TextBlock { TextWrapping = TextWrapping.Wrap, Classes = { "hint" } };
@@ -1005,7 +1050,11 @@ public sealed partial class MainWindow
             ipcListener = null;
             lock (ipcLock)
             {
-                foreach (var w in ipcClients) { try { w.Dispose(); } catch { } }
+                foreach (var p in ipcClients)
+                {
+                    try { p.Writer.Dispose(); } catch { }
+                    try { p.Gate.Dispose(); } catch { }
+                }
                 ipcClients.Clear();
             }
             try { if (File.Exists(ipcSocketPath)) File.Delete(ipcSocketPath); } catch { }
