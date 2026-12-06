@@ -261,7 +261,10 @@ public sealed partial class MainWindow
                 }), deadline.Token);
             }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
-            catch (Exception) { }
+            catch (Exception error)
+            {
+                await LocalLog.WriteAsync($"External P2P invite loop failed: {error}");
+            }
             finally
             {
                 if (registration?.Lifetime == deadline)
@@ -523,22 +526,23 @@ public sealed partial class MainWindow
         async Task EnsureOrRotateHomeAsync(bool rotate)
         {
             if (closed || busy || !host.IsRunning) return;
-            if (!rotate && ActiveInvitation() is not null && copyable is not null) return;
-            if (snapshot is null) await Refresh();
-            if (closed || snapshot is null) return;
-
-            bool useExternal = (external.IsChecked == true || snapshot.Addresses.Length == 0) &&
-                hasAccessPassword() && host.HttpPort == MacHostPortConfig.DefaultHttpPort;
-            var selected = useExternal ? null : ChooseDirectInviteAddress(snapshot.Addresses, address.SelectedItem as string,
-                MacHostRuntime.GetConnectionAddresses().Preferred);
-            if (!useExternal && selected is null)
+            if (!rotate && ActiveInvitation() is { IsExternal: true } && copyable is not null) return;
+            if (!hasAccessPassword())
             {
-                feedback.Text = "未找到可用于邀请的局域网或虚拟组网地址。";
+                feedback.Text = "开启跨网 P2P 邀请前，请先在「连接设置 → 安全与授权」中设置 8–128 位连接密码。";
                 Sync();
                 return;
             }
-            if (!useExternal && selected is not null) address.SelectedItem = selected;
-            external.IsChecked = useExternal;
+            if (host.HttpPort != MacHostPortConfig.DefaultHttpPort)
+            {
+                feedback.Text = $"外部 P2P 邀请需要默认串流端口 {MacHostPortConfig.DefaultHttpPort}，请先在「连接设置 → 网络与端口」恢复默认端口。";
+                Sync();
+                return;
+            }
+            if (snapshot is null) await Refresh();
+            if (closed || snapshot is null) return;
+
+            external.IsChecked = true;
             long revision = host.DeviceAccessRevision;
             await RunAsync(async () =>
             {
@@ -547,30 +551,22 @@ public sealed partial class MainWindow
                 {
                     if (host.DeviceAccessRevision != revision)
                     {
-                        feedback.Text = "设备授权设置已更新。请重新创建邀请。";
+                        feedback.Text = "设备授权设置已更新。请重新开启 P2P 邀请。";
                         return;
                     }
                     await StopRegistrationAsync();
-                    var next = useExternal ? await host.CreateExternalInviteAsync(lifetime.Token)
-                        : await host.CreateInviteAsync(selected!, lifetime.Token);
+                    var next = await host.CreateExternalInviteAsync(lifetime.Token);
                     if (closed) return;
                     var invitation = next.Invitation!;
-                    var owner = useExternal ? Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant() : null;
-                    var link = invitation.CreateLink(selected, owner);
+                    var owner = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                    var link = invitation.CreateLink(null, owner);
                     SetSnapshot(next with { Invitation = invitation with { Secret = null } });
                     copyable = (invitation.Id, link);
-                    if (useExternal)
-                    {
-                        feedback.Text = "正在准备 P2P 邀请…";
-                        registrationCompletion = MaintainExternalInviteAsync(invitation, owner!, link, false);
-                    }
-                    else
-                    {
-                        feedback.Text = rotate ? "已更换全新二维码与链接。" : "二维码与邀请链接已生成。";
-                    }
+                    feedback.Text = "正在注册跨网 P2P 邀请…";
+                    registrationCompletion = MaintainExternalInviteAsync(invitation, owner, link, false);
                 }
                 finally { inviteChanges.Release(); }
-            }, rotate ? "正在刷新二维码与邀请…" : "正在生成二维码与邀请…");
+            }, rotate ? "正在刷新 P2P 二维码与邀请…" : "正在开启跨网 P2P 邀请…");
         }
         async Task RevokeDirectAsync()
         {
