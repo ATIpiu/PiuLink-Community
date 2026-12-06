@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     env,
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     sync::{
@@ -22,6 +22,77 @@ use crate::{
     platform::{self, HostPlatformBackend, VideoCaptureRequest, VideoCodec},
     rtsp_record, video_cipher::VideoCipher, video_header::pl_write_header, Query,
 };
+
+const UDP_VIDEO_BATCH_SIZE: usize = 6;
+const UDP_VIDEO_BATCH_SLEEP: Duration = Duration::from_micros(100);
+const UDP_VIDEO_WOULD_BLOCK_RETRIES: usize = 32;
+const UDP_VIDEO_WOULD_BLOCK_SLEEP: Duration = Duration::from_micros(150);
+
+#[derive(Default)]
+struct UdpVideoPacer {
+    packets_in_batch: usize,
+}
+
+impl UdpVideoPacer {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn send_packet(
+        &mut self,
+        packet: &[u8],
+        stopped: &AtomicBool,
+        send: impl FnMut(&[u8]) -> io::Result<usize>,
+    ) -> io::Result<bool> {
+        self.send_packet_with_sleep(packet, stopped, send, thread::sleep)
+    }
+
+    fn send_packet_with_sleep(
+        &mut self,
+        packet: &[u8],
+        stopped: &AtomicBool,
+        mut send: impl FnMut(&[u8]) -> io::Result<usize>,
+        mut sleep: impl FnMut(Duration),
+    ) -> io::Result<bool> {
+        if stopped.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if self.packets_in_batch >= UDP_VIDEO_BATCH_SIZE {
+            sleep(UDP_VIDEO_BATCH_SLEEP);
+            self.packets_in_batch = 0;
+            if stopped.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+        }
+        let mut attempts = 0usize;
+        loop {
+            if stopped.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            match send(packet) {
+                Ok(bytes) if bytes == packet.len() => {
+                    self.packets_in_batch += 1;
+                    return Ok(true);
+                }
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "partial video datagram",
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    attempts += 1;
+                    if attempts >= UDP_VIDEO_WOULD_BLOCK_RETRIES || stopped.load(Ordering::Acquire)
+                    {
+                        return Ok(false);
+                    }
+                    sleep(UDP_VIDEO_WOULD_BLOCK_SLEEP);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
 
 struct PortableSession {
     ri_key: [u8; 16],
@@ -447,6 +518,7 @@ impl PortableHost {
                 let _ = child.kill();
                 return;
             };
+            let mut pacer = UdpVideoPacer::new();
             let mut frame_index = 1u32;
             let mut seq = 0u16;
             let mut chunk = vec![0u8; 1016];
@@ -471,7 +543,12 @@ impl PortableHost {
                     rtp[2..4].copy_from_slice(&seq.to_be_bytes());
                     pkt.extend_from_slice(&rtp);
                     pkt.extend_from_slice(&body);
-                    let _ = sock.send_to(&pkt, client_video_peer);
+                    let _ = pacer.send_packet(&pkt, &stopped, |buf| {
+                        sock.send_to(buf, client_video_peer)
+                    });
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
                 seq = seq.wrapping_add(1);
                 frame_index = frame_index.wrapping_add(1);
@@ -553,4 +630,185 @@ pub fn run() -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_pacer_sleeps_between_batches_of_six() {
+        let mut pacer = UdpVideoPacer::new();
+        let stopped = AtomicBool::new(false);
+        let pkt = [0xABu8; 64];
+        let mut sleeps = Vec::new();
+        let mut sent = 0usize;
+
+        for _ in 0..13 {
+            let ok = pacer
+                .send_packet_with_sleep(
+                    &pkt,
+                    &stopped,
+                    |buf| {
+                        sent += 1;
+                        Ok(buf.len())
+                    },
+                    |d| sleeps.push(d),
+                )
+                .unwrap();
+            assert!(ok);
+        }
+
+        assert_eq!(sent, 13);
+        assert_eq!(sleeps, vec![UDP_VIDEO_BATCH_SLEEP, UDP_VIDEO_BATCH_SLEEP]);
+    }
+
+    #[test]
+    fn udp_pacer_retries_would_block_until_success() {
+        let mut pacer = UdpVideoPacer::new();
+        let stopped = AtomicBool::new(false);
+        let pkt = [0xCDu8; 32];
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+
+        let ok = pacer
+            .send_packet_with_sleep(
+                &pkt,
+                &stopped,
+                |buf| {
+                    attempts += 1;
+                    if attempts <= 3 {
+                        Err(io::Error::from(io::ErrorKind::WouldBlock))
+                    } else {
+                        Ok(buf.len())
+                    }
+                },
+                |d| sleeps.push(d),
+            )
+            .unwrap();
+
+        assert!(ok);
+        assert_eq!(attempts, 4);
+        assert_eq!(sleeps, vec![UDP_VIDEO_WOULD_BLOCK_SLEEP; 3]);
+    }
+
+    #[test]
+    fn udp_pacer_caps_would_block_retries_at_limit() {
+        let mut pacer = UdpVideoPacer::new();
+        let stopped = AtomicBool::new(false);
+        let pkt = [0xEFu8; 32];
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+
+        let ok = pacer
+            .send_packet_with_sleep(
+                &pkt,
+                &stopped,
+                |_| {
+                    attempts += 1;
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                },
+                |d| sleeps.push(d),
+            )
+            .unwrap();
+
+        assert!(!ok);
+        assert_eq!(attempts, UDP_VIDEO_WOULD_BLOCK_RETRIES);
+        assert_eq!(sleeps.len(), UDP_VIDEO_WOULD_BLOCK_RETRIES - 1);
+        assert!(sleeps.iter().all(|&d| d == UDP_VIDEO_WOULD_BLOCK_SLEEP));
+    }
+
+    #[test]
+    fn udp_pacer_aborts_immediately_when_stopped() {
+        let mut pacer = UdpVideoPacer::new();
+        let stopped = AtomicBool::new(true);
+        let pkt = [0x11u8; 16];
+        let mut calls = 0usize;
+        let mut sleeps = 0usize;
+
+        let ok = pacer
+            .send_packet_with_sleep(
+                &pkt,
+                &stopped,
+                |buf| {
+                    calls += 1;
+                    Ok(buf.len())
+                },
+                |_| sleeps += 1,
+            )
+            .unwrap();
+        assert!(!ok);
+        assert_eq!(calls, 0);
+        assert_eq!(sleeps, 0);
+
+        // Stop triggered mid-retry aborts before further retries.
+        stopped.store(false, Ordering::Release);
+        let ok = pacer
+            .send_packet_with_sleep(
+                &pkt,
+                &stopped,
+                |_| {
+                    calls += 1;
+                    if calls == 2 {
+                        stopped.store(true, Ordering::Release);
+                    }
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                },
+                |_| sleeps += 1,
+            )
+            .unwrap();
+        assert!(!ok);
+        assert_eq!(calls, 2);
+        assert_eq!(sleeps, 1);
+
+        // Stop triggered during inter-batch sleep aborts before sending packet 7.
+        let mut batch_pacer = UdpVideoPacer::new();
+        stopped.store(false, Ordering::Release);
+        for _ in 0..UDP_VIDEO_BATCH_SIZE {
+            assert!(batch_pacer
+                .send_packet_with_sleep(&pkt, &stopped, |buf| Ok(buf.len()), |_| {})
+                .unwrap());
+        }
+        let mut post_sleep_calls = 0usize;
+        let ok = batch_pacer
+            .send_packet_with_sleep(
+                &pkt,
+                &stopped,
+                |buf| {
+                    post_sleep_calls += 1;
+                    Ok(buf.len())
+                },
+                |_| stopped.store(true, Ordering::Release),
+            )
+            .unwrap();
+        assert!(!ok);
+        assert_eq!(post_sleep_calls, 0);
+    }
+
+    #[test]
+    fn udp_pacer_propagates_partial_and_fatal_errors() {
+        let mut pacer = UdpVideoPacer::new();
+        let stopped = AtomicBool::new(false);
+        let pkt = [0x22u8; 16];
+
+        let partial = pacer
+            .send_packet_with_sleep(&pkt, &stopped, |buf| Ok(buf.len() - 1), |_| {})
+            .unwrap_err();
+        assert_eq!(partial.kind(), io::ErrorKind::WriteZero);
+
+        let mut attempts = 0usize;
+        let fatal = pacer
+            .send_packet_with_sleep(
+                &pkt,
+                &stopped,
+                |_| {
+                    attempts += 1;
+                    Err(io::Error::from(io::ErrorKind::BrokenPipe))
+                },
+                |_| {},
+            )
+            .unwrap_err();
+        assert_eq!(fatal.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(attempts, 1);
+    }
 }

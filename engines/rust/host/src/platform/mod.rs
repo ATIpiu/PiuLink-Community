@@ -49,7 +49,7 @@ pub fn active_backend() -> Box<dyn HostPlatformBackend> {
     Box::new(linux::LinuxHostBackend::default())
 }
 
-#[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
+#[cfg(not(target_os = "linux"))]
 pub fn active_backend() -> Box<dyn HostPlatformBackend> {
     struct FallbackBackend;
     struct NoopInput;

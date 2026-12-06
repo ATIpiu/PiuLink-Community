@@ -70,33 +70,82 @@ internal static class SessionInputStatus
     [DllImport("user32.dll")] private static extern nint GetWindowDpiAwarenessContext(nint window);
     [DllImport("user32.dll")] private static extern nint SetThreadDpiAwarenessContext(nint context);
 
+    private const int MaxHitDepth = 8;
+    internal const double MinEditorBoundsDimension = 10.0;
+
+    internal static bool IsDegenerateEditorBounds(System.Windows.Rect bounds) =>
+        bounds.IsEmpty
+        || double.IsNaN(bounds.Width) || double.IsNaN(bounds.Height)
+        || double.IsInfinity(bounds.Width) || double.IsInfinity(bounds.Height)
+        || bounds.Width < MinEditorBoundsDimension
+        || bounds.Height < MinEditorBoundsDimension;
+
+    internal static bool MatchesEditorBounds(System.Windows.Rect bounds, System.Windows.Point location) =>
+        IsDegenerateEditorBounds(bounds) || bounds.Contains(location);
+
+    internal static bool IsEditableControlType(ControlType? type) =>
+        type == ControlType.Edit || type == ControlType.Document || type == ControlType.ComboBox;
+
+    internal static bool IsHitWrapperControlType(ControlType? type) =>
+        type == ControlType.Text || type == ControlType.Pane;
+
+    private static bool IsEditableTextControl(AutomationElement element)
+    {
+        if (!element.Current.IsEnabled) return false;
+        var type = element.Current.ControlType;
+        if (!IsEditableControlType(type)) return false;
+        var editable = element.GetCurrentPropertyValue(ValuePattern.IsReadOnlyProperty, true);
+        if (editable is bool readOnly) {
+            return !readOnly;
+        }
+        if (element.TryGetCurrentPattern(TextPattern.Pattern, out var pattern)) {
+            var selection = ((TextPattern)pattern).GetSelection();
+            return selection.Length == 1 &&
+                selection[0].GetAttributeValue(TextPattern.IsReadOnlyAttribute) is false;
+        }
+        return type == ControlType.Edit && element.Current.IsPassword;
+    }
+
+    private static bool HitEditableControl(System.Windows.Point location)
+    {
+        var hit = AutomationElement.FromPoint(location);
+        for (int depth = 0; hit != null && depth < MaxHitDepth; depth++) {
+            var type = hit.Current.ControlType;
+            if (IsEditableControlType(type)) {
+                return IsEditableTextControl(hit);
+            }
+            if (!IsHitWrapperControlType(type)) return false;
+            hit = TreeWalker.ControlViewWalker.GetParent(hit);
+        }
+        return false;
+    }
+
     public static bool TextInputAtPointer()
     {
         if (Interlocked.Exchange(ref _readingFocus, 1) != 0) return false;
         try {
-            var focused = AutomationElement.FocusedElement;
-            if (focused == null || !focused.Current.IsEnabled) return false;
-            var type = focused.Current.ControlType;
-            if (type != ControlType.Edit && type != ControlType.Document && type != ControlType.ComboBox) return false;
             var point = System.Windows.Forms.Cursor.Position;
             var location = new System.Windows.Point(point.X, point.Y);
-            if (!focused.Current.BoundingRectangle.Contains(location)) return false;
-            var editable = focused.GetCurrentPropertyValue(ValuePattern.IsReadOnlyProperty, true);
-            if (editable is bool readOnly) {
-                if (readOnly) return false;
-            } else if (focused.TryGetCurrentPattern(TextPattern.Pattern, out var pattern)) {
-                var selection = ((TextPattern)pattern).GetSelection();
-                if (selection.Length != 1 ||
-                    selection[0].GetAttributeValue(TextPattern.IsReadOnlyAttribute) is not false) return false;
-            } else if (type != ControlType.Edit || !focused.Current.IsPassword) return false;
+            var focused = AutomationElement.FocusedElement;
+            if (focused == null || !IsEditableTextControl(focused)) {
+                return HitEditableControl(location);
+            }
+            var bounds = focused.Current.BoundingRectangle;
+            if (IsDegenerateEditorBounds(bounds)) {
+                var current = AutomationElement.FocusedElement;
+                return current != null && Automation.Compare(current, focused);
+            }
+            if (!MatchesEditorBounds(bounds, location)) return false;
             // An overlapping window or a clickable child can cover an editor's bounding box.
             var hit = AutomationElement.FromPoint(location);
-            for (int depth = 0; hit != null && depth < 8; depth++) {
+            for (int depth = 0; hit != null && depth < MaxHitDepth; depth++) {
                 if (Automation.Compare(hit, focused)) return true;
-                if (hit.Current.ControlType != ControlType.Text && hit.Current.ControlType != ControlType.Pane)
+                if (!IsHitWrapperControlType(hit.Current.ControlType))
                     return false;
                 hit = TreeWalker.ControlViewWalker.GetParent(hit);
             }
+            return false;
+        } catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or COMException) {
             return false;
         } finally { Volatile.Write(ref _readingFocus, 0); }
     }

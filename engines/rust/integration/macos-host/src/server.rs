@@ -573,6 +573,14 @@ fn codec_support(output: &[u8]) -> CodecSupport {
     }
 }
 
+fn non_empty_file(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_file() && meta.len() > 0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn prepare_profile(directory: &Path) -> Result<Identity> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -594,50 +602,59 @@ fn prepare_profile(directory: &Path) -> Result<Identity> {
         .context("Host profile initialization in progress")?;
     let cert = directory.join("host.pem");
     let key = directory.join("host-key.pem");
-    match (cert.try_exists()?, key.try_exists()?) {
-        (true, true) => (),
-        (false, false) => {
-            let staging = tempfile::tempdir_in(directory)?;
-            let new_cert = staging.path().join("host.pem");
-            let new_key = staging.path().join("host-key.pem");
-            let config = staging.path().join("certificate.cnf");
-            fs::write(
-                &config,
-                "[req]\ndistinguished_name = name\nx509_extensions = host\n[name]\n[host]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\n",
-            )?;
-            let status = Command::new("/usr/bin/openssl")
-                .args([
-                    "req",
-                    "-new",
-                    "-x509",
-                    "-newkey",
-                    "rsa:2048",
-                    "-sha256",
-                    "-nodes",
-                    "-days",
-                    "3650",
-                    "-subj",
-                    "/CN=PiuLink Host",
-                    "-config",
-                ])
-                .arg(config)
-                .arg("-keyout")
-                .arg(&new_key)
-                .arg("-out")
-                .arg(&new_cert)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?;
-            ensure!(status.success(), "could not create the Host TLS identity");
-            fs::set_permissions(&new_key, fs::Permissions::from_mode(0o600))?;
-            fs::rename(&new_key, &key)?;
-            if let Err(error) = fs::rename(&new_cert, &cert) {
-                let _ = fs::remove_file(&key);
-                return Err(error.into());
+    let state_exists = directory.join("state.json").try_exists()?;
+    let cert_ready = non_empty_file(&cert)?;
+    let key_ready = non_empty_file(&key)?;
+    if !cert_ready || !key_ready {
+        if state_exists {
+            bail!("Host certificate and private key must both exist");
+        }
+        for path in [&cert, &key] {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
-        _ => bail!("Host certificate and private key must both exist"),
+        let staging = tempfile::tempdir_in(directory)?;
+        let new_cert = staging.path().join("host.pem");
+        let new_key = staging.path().join("host-key.pem");
+        let config = staging.path().join("certificate.cnf");
+        fs::write(
+            &config,
+            "[req]\ndistinguished_name = name\nx509_extensions = host\n[name]\n[host]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\n",
+        )?;
+        let status = Command::new("/usr/bin/openssl")
+            .args([
+                "req",
+                "-new",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-sha256",
+                "-nodes",
+                "-days",
+                "3650",
+                "-subj",
+                "/CN=PiuLink Host",
+                "-config",
+            ])
+            .arg(config)
+            .arg("-keyout")
+            .arg(&new_key)
+            .arg("-out")
+            .arg(&new_cert)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        ensure!(status.success(), "could not create the Host TLS identity");
+        fs::set_permissions(&new_key, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&new_key, &key)?;
+        if let Err(error) = fs::rename(&new_cert, &cert) {
+            let _ = fs::remove_file(&key);
+            return Err(error.into());
+        }
     }
     Identity::open(directory)
 }
@@ -5467,5 +5484,56 @@ mod tests {
         description.clear();
         av1.describe(&mut description);
         assert_eq!(description, "a=rtpmap:98 AV1/90000\n");
+    }
+
+    #[test]
+    fn prepare_profile_recovers_empty_or_partial_identity_without_state() {
+        let root = tempfile::tempdir().unwrap();
+
+        let empty_profile = root.path().join("empty-cert");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&empty_profile)
+            .unwrap();
+        fs::write(empty_profile.join("host.pem"), b"").unwrap();
+        let host = prepare_profile(&empty_profile).unwrap();
+        assert!(!host.public_pem.is_empty());
+        assert!(!host.id.is_empty());
+        assert!(non_empty_file(&empty_profile.join("host.pem")).unwrap());
+        assert!(non_empty_file(&empty_profile.join("host-key.pem")).unwrap());
+
+        let partial_profile = root.path().join("partial-cert");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&partial_profile)
+            .unwrap();
+        fs::write(partial_profile.join("host.pem"), b"partial").unwrap();
+        let host = prepare_profile(&partial_profile).unwrap();
+        assert!(!host.public_pem.is_empty());
+        assert!(!host.id.is_empty());
+        assert!(non_empty_file(&partial_profile.join("host.pem")).unwrap());
+        assert!(non_empty_file(&partial_profile.join("host-key.pem")).unwrap());
+    }
+
+    #[test]
+    fn prepare_profile_refuses_to_rotate_when_state_exists_and_key_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("state-without-key");
+        fs::DirBuilder::new().mode(0o700).create(&profile).unwrap();
+        fs::write(
+            profile.join("state.json"),
+            br#"{"root":{"uniqueid":"11111111-1111-1111-1111-111111111111","named_devices":[]}}"#,
+        )
+        .unwrap();
+        fs::write(profile.join("host.pem"), b"partial").unwrap();
+
+        let err = prepare_profile(&profile).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("Host certificate and private key must both exist"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(fs::read(profile.join("host.pem")).unwrap(), b"partial");
+        assert!(!profile.join("host-key.pem").try_exists().unwrap());
     }
 }

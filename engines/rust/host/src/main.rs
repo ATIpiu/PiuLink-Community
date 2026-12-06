@@ -1,7 +1,9 @@
 #![cfg_attr(not(windows), allow(dead_code))]
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
+#[cfg_attr(all(test, windows), allow(dead_code))]
 mod platform;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
+#[cfg_attr(all(test, windows), allow(dead_code))]
 mod portable_host;
 #[cfg(windows)]
 mod adapter_mac;
