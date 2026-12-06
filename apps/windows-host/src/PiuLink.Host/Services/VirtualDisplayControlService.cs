@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
@@ -275,6 +276,108 @@ internal sealed partial class VirtualDisplayControlService
                     : "Virtual display closed safely."
                 : "Windows accepted the request, but the display state did not change.",
             after);
+    }
+
+    public async Task InstallFromWinGetAsync(CancellationToken cancellationToken = default)
+    {
+        if (Inspect().Installed) return;
+
+        var (infPath, devconPath, settingsPath) = FindWinGetVddAssets();
+        if (infPath is null)
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                throw new InvalidOperationException("请使用普通权限运行或通过下载页安装虚拟屏驱动。");
+
+            using var winget = Process.Start(new ProcessStartInfo(
+                "winget.exe",
+                "install --id=VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            }) ?? throw new InvalidOperationException("无法启动 winget 下载虚拟显示驱动。");
+
+            await winget.WaitForExitAsync(cancellationToken);
+            (infPath, devconPath, settingsPath) = FindWinGetVddAssets();
+            if (infPath is null)
+                throw new InvalidOperationException("WinGet 未能获取到 MttVDD.inf 驱动文件，请通过官方驱动页手动安装。");
+        }
+
+        const string defaultVddDir = @"C:\VirtualDisplayDriver";
+        var targetSettings = Path.Combine(defaultVddDir, "vdd_settings.xml");
+        if (!File.Exists(targetSettings) && settingsPath is not null && File.Exists(settingsPath))
+        {
+            try
+            {
+                Directory.CreateDirectory(defaultVddDir);
+                File.Copy(settingsPath, targetSettings, overwrite: false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        _ = UpgradeVddSettingsXml();
+
+        var installerExe = devconPath ?? Path.Combine(Environment.SystemDirectory, "pnputil.exe");
+        var installerArgs = devconPath is not null
+            ? $"install \"{infPath}\" Root\\MttVDD"
+            : $"/add-driver \"{infPath}\" /install";
+
+        try
+        {
+            using var install = Process.Start(new ProcessStartInfo(installerExe, installerArgs)
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden
+            }) ?? throw new InvalidOperationException("无法启动 Windows 驱动安装程序。");
+
+            await install.WaitForExitAsync(cancellationToken);
+            if (install.ExitCode != 0)
+                throw new InvalidOperationException($"虚拟显示驱动安装失败（退出码 {install.ExitCode}）。");
+        }
+        catch (Win32Exception exception) when (exception.NativeErrorCode == 1223)
+        {
+            throw new InvalidOperationException("已取消管理员授权，未安装虚拟显示驱动。", exception);
+        }
+
+        for (var attempt = 0; attempt < 15 && !Inspect().Installed; attempt++)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(300), cancellationToken);
+        }
+
+        if (!Inspect().Installed)
+            throw new InvalidOperationException("驱动安装命令已执行，但 Windows 尚未检测到虚拟显示设备，请重启电脑或检查设备管理器。");
+    }
+
+    private static (string? InfPath, string? DevconPath, string? SettingsPath) FindWinGetVddAssets()
+    {
+        var packagesRoot = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Microsoft", "WinGet", "Packages");
+        if (!Directory.Exists(packagesRoot)) return (null, null, null);
+
+        var archFolder = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "ARM64" : "x86";
+        foreach (var packageDir in Directory.EnumerateDirectories(packagesRoot, "VirtualDrivers.Virtual-Display-Driver*"))
+        {
+            var preferredInf = Path.Combine(packageDir, "SignedDrivers", archFolder, "VDD", "MttVDD.inf");
+            var infPath = File.Exists(preferredInf)
+                ? preferredInf
+                : Directory.EnumerateFiles(packageDir, "MttVDD.inf", SearchOption.AllDirectories).FirstOrDefault();
+            if (infPath is null) continue;
+
+            var preferredDevcon = Path.Combine(packageDir, "Dependencies", "devcon.exe");
+            var devconPath = File.Exists(preferredDevcon)
+                ? preferredDevcon
+                : Directory.EnumerateFiles(packageDir, "devcon.exe", SearchOption.AllDirectories).FirstOrDefault();
+
+            var depSettings = Path.Combine(packageDir, "Dependencies", "vdd_settings.xml");
+            var infDirSettings = Path.Combine(Path.GetDirectoryName(infPath)!, "vdd_settings.xml");
+            var settingsPath = File.Exists(depSettings) ? depSettings
+                : File.Exists(infDirSettings) ? infDirSettings : null;
+
+            return (infPath, devconPath, settingsPath);
+        }
+
+        return (null, null, null);
     }
 
     // The supported driver's SETDISPLAYCOUNT command reloads its adapter. Keep

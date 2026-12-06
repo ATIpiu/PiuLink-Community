@@ -659,15 +659,9 @@ public partial class MainWindow
                 break;
             case "wingetVdd":
             {
-                using var identity = WindowsIdentity.GetCurrent();
-                if (new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
-                    throw new InvalidOperationException("请使用普通权限运行或通过下载页安装虚拟屏驱动。");
-                Process.Start(new ProcessStartInfo(
-                    "powershell.exe",
-                    "-NoProfile -NonInteractive -Command \"winget install --id=VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements\"")
-                {
-                    UseShellExecute = true
-                });
+                await _virtualDisplayControl.InstallFromWinGetAsync(token);
+                LoadVirtualDisplayStatus();
+                await RefreshAsync();
                 break;
             }
             case "openVddReleases":
