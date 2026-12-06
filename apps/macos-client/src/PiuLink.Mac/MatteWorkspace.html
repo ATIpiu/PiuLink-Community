@@ -136,6 +136,26 @@ function hostHomeCard() {
     : !changing && running && hs.inviteStatus && !inviteLink
       ? '<div class="p-banner" role="status" style="margin:8px 0 0">' + glyph('CircleAlert') + '<span>' + esc(hs.inviteStatus) + '</span></div>'
       : '';
+  const permMissing = state.isMac && (hs.inputAccessAllowed === false || hs.screenAccessAllowed === false);
+  const permBannerHtml = permMissing
+    ? '<div class="p-banner is-warning" role="alert" style="margin:8px 0 0">' +
+      '<span><strong>' +
+      (hs.screenAccessAllowed === false && hs.inputAccessAllowed === false
+        ? '缺少录屏与辅助功能权限'
+        : hs.screenAccessAllowed === false
+          ? '未开启录屏权限（无法采集画面）'
+          : '未开启辅助功能权限（远端仅可观看，无法操作键鼠）') +
+      '</strong></span>' +
+      '<div class="p-banner-actions">' +
+      (hs.screenAccessAllowed === false
+        ? '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="open-screen-access">录屏设置</button>'
+        : '') +
+      (hs.inputAccessAllowed === false
+        ? '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="request-input-access" ' + disabled(!!hs.checkingPermissions) + '>授权键鼠</button>'
+        : '') +
+      '<button type="button" class="p-btn p-ghost p-compact-pill" data-action="host-settings-cmd" data-cmd="recheck-permissions" ' + disabled(!!hs.checkingPermissions) + '>重检</button>' +
+      '</div></div>'
+    : '';
   const serviceSwitchHtml = '<div class="p-host-toggle-row" style="margin-top:10px">' +
     '<span><strong>被控服务</strong><small style="display:block;color:var(--subtle);font-size:11.5px">' + esc(serviceStatusText) + '</small></span>' +
     '<input id="p-host-service-switch" class="p-switch" type="checkbox" aria-label="被控服务" ' + (running ? 'checked ' : '') + disabled(changing || state.busy || (!running && hs.canStart === false)) + '>' +
@@ -187,7 +207,7 @@ function hostHomeCard() {
     '</div>' +
     serviceSwitchHtml +
     '<small class="p-host-sub" style="display:block;margin-top:4px">' + esc(subText) + '</small>' +
-    hostErrHtml + switchRowHtml + inlineInviteHtml + activeSessionHtml + approvalHtml + '</div>' +
+    hostErrHtml + permBannerHtml + switchRowHtml + inlineInviteHtml + activeSessionHtml + approvalHtml + '</div>' +
     '<div class="p-host-footer-rows">' + footerRows + '</div></aside>';
 }
 function hostInviteModal() {
@@ -356,6 +376,13 @@ function renderHostSettingsBody() {
           '<button type="button" class="p-btn p-secondary" data-action="host-settings-cmd" data-cmd="remove-vdd" data-val="' + esc(v.id) + '">移除虚拟屏幕 #' + esc(v.id) + ' (' + esc(v.width) + '×' + esc(v.height) + ')</button>'
         ).join('') +
         (streamCount > 0 ? '<button type="button" class="p-btn p-danger" data-action="host-settings-cmd" data-cmd="disconnect-stream">断开当前串流</button>' : '') +
+        '</div>') +
+      group('系统权限状态（macOS）',
+        '<p class="p-note" style="margin-top:0">辅助功能（远程键鼠）：<strong>' + esc(hs.inputAccessStatus || '检测中') + '</strong> · 屏幕录制（画面采集）：<strong>' + esc(hs.screenAccessStatus || '检测中') + '</strong></p>' +
+        '<div class="p-inline-actions" style="flex-wrap:wrap;margin-top:4px">' +
+        '<button type="button" class="p-btn p-secondary" data-action="host-settings-cmd" data-cmd="request-input-access">请求辅助功能权限</button>' +
+        '<button type="button" class="p-btn p-secondary" data-action="host-settings-cmd" data-cmd="open-screen-access">打开录屏设置</button>' +
+        '<button type="button" class="p-btn p-ghost" data-action="host-settings-cmd" data-cmd="recheck-permissions">重新检测</button>' +
         '</div>') +
       group('远端麦克风',
         '<p class="p-note" style="margin-top:0">当前状态：' + esc(hs.microphoneStatus || '未知') + '</p>' +

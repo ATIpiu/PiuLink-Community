@@ -240,6 +240,9 @@ public sealed partial class MainWindow
                 InviteQrSize = webInviteState?.QrSize ?? 0,
                 InviteQrPath = webInviteState?.QrPath,
                 InviteStatus = webInviteState?.Status,
+                InputAccessAllowed = inputAccessAllowed,
+                ScreenAccessAllowed = screenAccessAllowed,
+                CheckingPermissions = checkingInputAccess || checkingScreenAccess,
             };
         };
         handleMacHostApproval = async decision =>
@@ -1599,6 +1602,10 @@ public sealed partial class MainWindow
                 FileTransferStatus = host.IsRunning ? $"运行中 · {MacHostPortConfig.FileTransferPort}" : "未运行",
                 InboxPath = inboxPath,
                 HostLanguage = currentLang,
+                InputAccessAllowed = inputAccessAllowed,
+                ScreenAccessAllowed = screenAccessAllowed,
+                InputAccessStatus = inputAccessAllowed switch { true => "已授权", false => "未授权（仅可观看）", null => "检测中" },
+                ScreenAccessStatus = screenAccessAllowed switch { true => "已授权", false => "未授权", null => "检测中" },
                 Error = readError
             };
         };
@@ -1698,6 +1705,15 @@ public sealed partial class MainWindow
                     break;
                 case "toggle-openssh":
                     await Launcher.LaunchUriAsync(new Uri("x-apple.systempreferences:com.apple.Sharing-Settings.extension"));
+                    break;
+                case "request-input-access":
+                    await RefreshInputAccessAsync(prompt: true);
+                    break;
+                case "open-screen-access":
+                    await OpenPermissionGuideAsync(MacHostPermission.ScreenRecording);
+                    break;
+                case "recheck-permissions":
+                    await RefreshStartupPermissionsAsync();
                     break;
                 case "send-files":
                     OpenSection(networkSection, filesCard);
