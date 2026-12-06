@@ -810,7 +810,11 @@ private struct Capture {
                 if Codec.supportsHDRCapture && supportsEncoder(.hevcMain10) { supported.append(.hevcMain10) }
                 if supportsEncoder(.hevc444) { supported.append(.hevc444) }
                 if Codec.supportsHDRCapture && supportsEncoder(.hevc444Main10) { supported.append(.hevc444Main10) }
+                #if PIULINK_AV1
+                if supportsEncoder(.av1) || Av1Encoder.supportsCapture() { supported.append(.av1) }
+                #else
                 if supportsEncoder(.av1) { supported.append(.av1) }
+                #endif
                 print(supported.map(\.rawValue).joined(separator: " "))
                 return
             }
