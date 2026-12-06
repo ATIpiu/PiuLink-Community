@@ -414,9 +414,7 @@ NSPanel* makeOverlayPanel(CGFloat width, CGFloat height, BOOL interactive) {
     panel.hasShadow = YES;
     panel.hidesOnDeactivate = NO;
     panel.ignoresMouseEvents = !interactive;
-    panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                               NSWindowCollectionBehaviorFullScreenAuxiliary |
-                               NSWindowCollectionBehaviorStationary;
+    panel.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary;
     return panel;
 }
 
@@ -465,13 +463,18 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
 
 - (void)attachOverlay:(NSPanel*)overlay toTarget:(NSWindow*)target {
     if (!overlay || !target) return;
-    if (overlay.parentWindow && overlay.parentWindow != target) {
-        [overlay.parentWindow removeChildWindow:overlay];
+    @try {
+        if (overlay.parentWindow && overlay.parentWindow != target) {
+            [overlay.parentWindow removeChildWindow:overlay];
+        }
+        if (overlay.parentWindow != target) {
+            [target addChildWindow:overlay ordered:NSWindowAbove];
+        }
+    } @catch (NSException* ex) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "MacStreamBar addChildWindow skipped: %s",
+                    ex.reason ? [ex.reason UTF8String] : "unknown");
     }
-    if (overlay.parentWindow != target) {
-        [target addChildWindow:overlay ordered:NSWindowAbove];
-    }
-    overlay.level = NSPopUpMenuWindowLevel;
+    overlay.level = NSScreenSaverWindowLevel;
 }
 
 - (void)detachOverlay:(NSPanel*)overlay {
@@ -618,14 +621,23 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
     }
 
     NSRect winFrame = target.frame;
+    NSScreen* screen = target.screen ?: [NSScreen mainScreen];
+    CGFloat notchOrMenuInset = 8.0;
+    if (screen && NSMaxY(winFrame) > NSMaxY(screen.visibleFrame) - 4.0) {
+        CGFloat topChrome = NSMaxY(screen.frame) - NSMaxY(screen.visibleFrame);
+        notchOrMenuInset = std::max(8.0, topChrome + 6.0);
+    }
     CGFloat barW = self.panel.frame.size.width;
     CGFloat barH = self.panel.frame.size.height;
     CGFloat barX = NSMinX(winFrame) + (NSWidth(winFrame) - barW) * 0.5;
-    CGFloat barY = NSMaxY(winFrame) - barH - 8.0;
+    CGFloat barY = NSMaxY(winFrame) - barH - notchOrMenuInset;
     [self.panel setFrameOrigin:NSMakePoint(barX, barY)];
     [self attachOverlay:self.panel toTarget:target];
     if (!self.panel.isVisible) {
-        [self.panel orderFront:nil];
+        [self.panel orderFrontRegardless];
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "MacStreamBar attached panel at (%.0f, %.0f) for target %.0fx%.0f",
+                    barX, barY, NSWidth(winFrame), NSHeight(winFrame));
     }
 
     if (ui.hud) {
@@ -641,11 +653,11 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
                                      tel.hostMs, tel.decodeMs, tel.renderMs];
 
         CGFloat hudX = NSMinX(winFrame) + 12.0;
-        CGFloat hudY = NSMaxY(winFrame) - self.hudPanel.frame.size.height - 12.0;
+        CGFloat hudY = NSMaxY(winFrame) - self.hudPanel.frame.size.height - notchOrMenuInset;
         [self.hudPanel setFrameOrigin:NSMakePoint(hudX, hudY)];
         [self attachOverlay:self.hudPanel toTarget:target];
         if (!self.hudPanel.isVisible) {
-            [self.hudPanel orderFront:nil];
+            [self.hudPanel orderFrontRegardless];
         }
     } else if (self.hudPanel) {
         [self detachOverlay:self.hudPanel];
@@ -664,7 +676,7 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
         [self.micPanel setFrameOrigin:NSMakePoint(micX, micY)];
         [self attachOverlay:self.micPanel toTarget:target];
         if (!self.micPanel.isVisible) {
-            [self.micPanel orderFront:nil];
+            [self.micPanel orderFrontRegardless];
         }
     } else if (self.micPanel) {
         [self detachOverlay:self.micPanel];
