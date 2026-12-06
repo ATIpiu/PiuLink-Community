@@ -534,6 +534,10 @@ pub unsafe extern "C" fn pl_mobile_windows_session_display(
                 key: cstr_to_str(output)?,
                 mode: mobile_compat::WindowsDesktopMode { width, height, fps },
             }),
+            3 => Some(mobile_compat::WindowsDisplayChange::StreamMode {
+                key: cstr_to_str(output)?,
+                fps,
+            }),
             _ => return Err("invalid Windows session display action".to_string()),
         };
         let state = mobile_compat::windows_super_screen(

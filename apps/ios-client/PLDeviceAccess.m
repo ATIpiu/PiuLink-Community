@@ -87,17 +87,14 @@
         request.pin = saved.length ? saved : invite.hostKey;
         if (request.pin.length) { [request submit:nil once:NO]; return; }
         uint16_t httpPort = [Utils addressPortStringToPort:request.gameStreamRoute];
-        BOOL dedicatedRoute =
-            (httpPort == PLGameStreamDedicatedHTTPPort && request.httpsPort == PLGameStreamDedicatedHTTPSPort);
-        BOOL legacyRoute =
+        BOOL defaultRoute =
+            (httpPort == PLGameStreamDedicatedHTTPPort && request.httpsPort == PLGameStreamDedicatedHTTPSPort) ||
             (httpPort == PLGameStreamLegacyHTTPPort && request.httpsPort == PLGameStreamLegacyHTTPSPort);
-        BOOL defaultRoute = dedicatedRoute || legacyRoute;
-        uint16_t expectedCompanionPort = dedicatedRoute ? (uint16_t)(PLGameStreamDedicatedHTTPSPort + 27) : PLDefaultCompanionPort;
-        if (!defaultRoute || (request.unpairedPortHint && request.unpairedPortHint != expectedCompanionPort)) {
+        if (!defaultRoute || (request.unpairedPortHint && request.unpairedPortHint != PLDefaultCompanionPort)) {
             [request promptForCustomPortPin];
             return;
         }
-        request.pin = MobileReadAccessPinAt(request.address, expectedCompanionPort, &error);
+        request.pin = MobileReadAccessPin(request.address, &error);
         if (error || request.pin.length != 64) { [request fail:@"无法读取主机标识。"]; return; }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (attempt.cancelled) return;

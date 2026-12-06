@@ -177,6 +177,7 @@ def main():
             '            if (self.applyVideoMode) {\n                if (!physicalDisplay) [_streamMenuContent addArrangedSubview:[self streamVideoModePickerForFrameRates:NO]];',
         )
         stream_vc.write_text(vc_text, encoding="utf-8")
+        apply_patch("live-session-video-mode")
         if not args.sources_only:
             if sys.platform != "darwin":
                 parser.error("Building the iOS transport requires Xcode. Use --sources-only to inspect the sources.")

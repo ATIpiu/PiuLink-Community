@@ -533,6 +533,7 @@ pub struct HostDisplay {
     pub width: u32,
     pub height: u32,
     pub refresh_rate: f64,
+    pub is_primary: bool,
     pub is_virtual: bool,
     pub managed_virtual: bool,
 }
@@ -584,6 +585,8 @@ fn decode_display_inventory(body: &[u8]) -> Result<DisplayInventory, String> {
         width: Option<u32>,
         height: Option<u32>,
         refresh_rate: Option<f64>,
+        #[serde(default)]
+        is_primary: bool,
         #[serde(default)]
         is_virtual: bool,
         #[serde(default)]
@@ -650,6 +653,7 @@ fn decode_display_inventory(body: &[u8]) -> Result<DisplayInventory, String> {
             width,
             height,
             refresh_rate: row.refresh_rate.unwrap_or(0.0).max(0.0),
+            is_primary: row.is_primary,
             is_virtual: row.is_virtual,
             managed_virtual,
         });
@@ -942,9 +946,12 @@ pub struct WindowsSuperScreenState {
     enabled: bool,
     super_screen_available: bool,
     display_name: String,
+    output_key: String,
     video: MacEncodedMode,
     #[serde(skip)]
     virtual_capture: bool,
+    #[serde(skip)]
+    uses_virtual_resize: bool,
     physical_desktop: Option<WindowsPhysicalDesktop>,
 }
 
@@ -966,7 +973,7 @@ impl WindowsDesktopMode {
     fn valid(self) -> bool {
         (320..=8192).contains(&self.width) && self.width % 2 == 0
             && (240..=8192).contains(&self.height) && self.height % 2 == 0
-            && (15..=240).contains(&self.fps)
+            && (15..=480).contains(&self.fps)
     }
 }
 
@@ -999,15 +1006,16 @@ fn decode_windows_super_screen(body: &[u8], exclusive: bool, managed: bool) -> R
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Reply {
-        create_status: String,
+        create_status: Option<String>,
         outputs: Vec<Output>,
-        encoded_video: MacEncodedMode,
+        encoded_video: Option<MacEncodedMode>,
         capture_desktop: Option<WindowsPhysicalDesktop>,
+        virtual_desktop: Option<WindowsPhysicalDesktop>,
     }
     #[derive(Deserialize)]
     struct Output {
-        key: String,
-        name: String,
+        key: Option<String>,
+        name: Option<String>,
         active: bool,
         capture: bool,
         #[serde(rename = "virtual")]
@@ -1015,54 +1023,75 @@ fn decode_windows_super_screen(body: &[u8], exclusive: bool, managed: bool) -> R
     }
 
     let invalid = || "Windows Host did not confirm the Super Screen state".to_string();
-    let reply: Reply = serde_json::from_slice(body).map_err(|_| invalid())?;
-    let video = reply.encoded_video;
-    if reply.outputs.len() > 32
-        || !(320..=8192).contains(&video.width)
-        || !(240..=8192).contains(&video.height)
-        || video.width % 2 != 0
-        || video.height % 2 != 0
-        || !(15..=240).contains(&video.fps)
-    {
+    let reply: Reply = serde_json::from_slice(body).map_err(|e| format!("Windows Host session display JSON invalid: {e}"))?;
+    if let Some(ref video) = reply.encoded_video {
+        if !(320..=8192).contains(&video.width)
+            || !(240..=8192).contains(&video.height)
+            || video.width % 2 != 0
+            || video.height % 2 != 0
+            || !(15..=480).contains(&video.fps)
+        {
+            return Err(invalid());
+        }
+    }
+    if reply.outputs.len() > 32 {
         return Err(invalid());
     }
     let mut captures = reply.outputs.iter().filter(|row| row.capture);
     let capture = captures
         .next()
         .ok_or_else(|| WINDOWS_CAPTURE_UNIDENTIFIED.to_string())?;
+    let capture_key = capture.key.as_deref().unwrap_or("");
+    let capture_name = capture.name.as_deref().unwrap_or("");
     let physical_active = reply.outputs.iter().any(|row| row.active && !row.virtual_display);
     if captures.next().is_some()
         || !capture.active
-        || !output_key_valid(&capture.key)
-        || capture.name.trim().is_empty()
-        || capture.name.chars().count() > 128
-        || capture.name.chars().any(char::is_control)
+        || !output_key_valid(capture_key)
+        || capture_name.trim().is_empty()
+        || capture_name.chars().count() > 128
+        || capture_name.chars().any(char::is_control)
         || (exclusive && (!capture.virtual_display || physical_active))
-        || (!exclusive && !physical_active)
     {
         return Err(invalid());
     }
-    Ok(WindowsSuperScreenState {
-        enabled: exclusive,
-        super_screen_available: managed && reply.create_status == "managed",
-        display_name: capture.name.clone(),
-        video,
-        virtual_capture: capture.virtual_display,
-        physical_desktop: reply.capture_desktop.filter(|desktop| {
-            !capture.virtual_display && !exclusive && desktop.key == capture.key
-                && desktop.current.valid() && desktop.modes.len() <= 1024
-        }).map(|mut desktop| {
+    let (desktop_source, uses_virtual_resize) = match reply.capture_desktop {
+        Some(desktop) => (Some(desktop), false),
+        None if capture.virtual_display => (reply.virtual_desktop, true),
+        None => (None, false),
+    };
+    let physical_desktop = desktop_source
+        .filter(|desktop| {
+            desktop.key == capture_key && desktop.current.valid() && desktop.modes.len() <= 2048
+        })
+        .map(|mut desktop| {
             desktop.modes.retain(|mode| mode.valid());
             desktop.modes.sort_unstable_by_key(|mode| (mode.width, mode.height, mode.fps));
             desktop.modes.dedup();
             desktop
-        }),
+        });
+    let video = reply.encoded_video.unwrap_or_else(|| {
+        physical_desktop.as_ref().map(|d| MacEncodedMode {
+            width: d.current.width,
+            height: d.current.height,
+            fps: d.current.fps,
+        }).unwrap_or(MacEncodedMode { width: 0, height: 0, fps: 0 })
+    });
+    Ok(WindowsSuperScreenState {
+        enabled: exclusive,
+        super_screen_available: managed && reply.create_status.as_deref() == Some("managed"),
+        display_name: capture_name.to_owned(),
+        output_key: capture_key.to_owned(),
+        video,
+        virtual_capture: capture.virtual_display,
+        uses_virtual_resize,
+        physical_desktop,
     })
 }
 
 pub enum WindowsDisplayChange<'a> {
     SuperScreen(bool),
     PhysicalMode { key: &'a str, mode: WindowsDesktopMode },
+    StreamMode { key: &'a str, fps: u32 },
 }
 
 pub fn windows_super_screen(
@@ -1124,19 +1153,39 @@ fn windows_super_screen_on_route(
     let before = decode_windows_super_screen(&current, exclusive, managed)?;
     let enabled = match change {
         Some(WindowsDisplayChange::PhysicalMode { key, mode }) => {
-            let desktop = before.physical_desktop.as_ref().ok_or("Physical display mode is unavailable")?;
+            let desktop = before.physical_desktop.as_ref().ok_or("Display mode is unavailable")?;
             if desktop.key != key || !desktop.modes.contains(&mode) {
-                return Err("The selected physical display mode is no longer available".into());
+                return Err("The selected display mode is no longer available".into());
             }
             if desktop.current == mode && before.video.width == mode.width && before.video.height == mode.height {
                 return Ok(before);
             }
-            let reply = request("resize-display-stream", Some(key), Some(mode), Duration::from_secs(15))?;
-            let after = decode_windows_super_screen(&reply, false, managed)?;
+            let action = if before.uses_virtual_resize { "resize-stream" } else { "resize-display-stream" };
+            let reply = request(action, Some(key), Some(mode), Duration::from_secs(15))?;
+            let after = decode_windows_super_screen(&reply, exclusive, managed)?;
             let confirmed = after.physical_desktop.as_ref()
                 .is_some_and(|desktop| desktop.key == key && desktop.current == mode);
             if !confirmed || after.video.width != mode.width || after.video.height != mode.height {
-                return Err("Windows Host did not confirm the physical desktop and video resolution".into());
+                return Err("Windows Host did not confirm the desktop and video resolution".into());
+            }
+            return Ok(after);
+        }
+        Some(WindowsDisplayChange::StreamMode { key, fps }) => {
+            if !(15..=240).contains(&fps) || before.output_key != key {
+                return Err("The selected frame rate is unavailable".into());
+            }
+            if before.video.fps == fps {
+                return Ok(before);
+            }
+            let mode = WindowsDesktopMode {
+                width: before.video.width,
+                height: before.video.height,
+                fps,
+            };
+            let reply = request("stream-mode", Some(key), Some(mode), Duration::from_secs(15))?;
+            let after = decode_windows_super_screen(&reply, exclusive, managed)?;
+            if after.video.fps != fps || after.video.width != mode.width || after.video.height != mode.height {
+                return Err("Windows Host did not confirm the requested frame rate".into());
             }
             return Ok(after);
         }
@@ -1986,7 +2035,7 @@ mod tests {
         assert_eq!(resized.video.width, 1600);
         let stale = windows_super_screen_on_route("127.0.0.1", port, &pin, cert, key, request_id,
             Some(WindowsDisplayChange::PhysicalMode { key: &"c".repeat(64), mode }));
-        assert_eq!(stale.err().as_deref(), Some("The selected physical display mode is no longer available"));
+        assert_eq!(stale.err().as_deref(), Some("The selected display mode is no longer available"));
         let grant = authorize_device_at(
             "127.0.0.1", port, &pin, cert, key, &[1, 2, 3],
             |transcript| {

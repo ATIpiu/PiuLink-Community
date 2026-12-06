@@ -117,6 +117,7 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
 @property (nonatomic, readwrite, getter=isEnabled) BOOL enabled;
 @property (nonatomic, readwrite) BOOL superScreenAvailable;
 @property (nonatomic, copy, readwrite) NSString *displayName;
+@property (nonatomic, copy, readwrite) NSString *outputKey;
 @property (nonatomic, readwrite) NSInteger width, height, frameRate;
 @property (nonatomic, copy, readwrite) NSDictionary *physicalDesktop;
 @end
@@ -188,6 +189,7 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
     state.enabled = [fields[@"enabled"] boolValue];
     state.superScreenAvailable = [fields[@"superScreenAvailable"] boolValue];
     state.displayName = fields[@"displayName"];
+    state.outputKey = [fields[@"outputKey"] isKindOfClass:NSString.class] ? fields[@"outputKey"] : nil;
     state.width = [video[@"width"] integerValue];
     state.height = [video[@"height"] integerValue];
     state.frameRate = [video[@"fps"] integerValue];
@@ -202,6 +204,9 @@ static NSDictionary *PLReplyObject(char *raw, char *rawError, NSError **error) {
 }
 - (PLWindowsSuperScreenState *)resizeWindowsPhysicalDisplay:(NSString *)output mode:(NSDictionary *)mode error:(NSError **)error {
     return [self runWindowsDisplayAction:2 output:output mode:mode error:error];
+}
+- (PLWindowsSuperScreenState *)changeWindowsStreamFrameRate:(NSInteger)fps output:(NSString *)output error:(NSError **)error {
+    return [self runWindowsDisplayAction:3 output:output mode:@{@"width": @0, @"height": @0, @"fps": @(fps)} error:error];
 }
 @end
 
@@ -361,8 +366,7 @@ uint16_t PLResolveEnrollmentCompanionPort(NSString *host, uint16_t httpsPort, NS
         // The GameStream TLS listener may reject a first-time client before its device
         // is authorized. A same-host discovery hint is usable only for the companion
         // handshake, which verifies the supplied SPKI before producing a device proof.
-        uint16_t fallback = sameHostHint ?: (servicePort == PLDefaultGameStreamHTTPSPort ? (uint16_t)(PLDefaultGameStreamHTTPSPort + 27)
-            : (servicePort == PLLegacyGameStreamHTTPSPort ? PLDefaultCompanionPort : 0));
+        uint16_t fallback = sameHostHint ?: (PLIsStandardGameStreamHTTPSPort(servicePort) ? PLDefaultCompanionPort : 0);
         PLFinishCall(rawError, fallback != 0, error);
         if (sameHostHint) {
             Log(LOG_I, @"First-use Host enrollment will verify the certificate on companion port %u", (unsigned)fallback);
@@ -424,6 +428,7 @@ MobileDisplayInventory *MobileReadDisplayInventory(NSString *host, uint16_t comp
         display.width = [row[@"width"] integerValue];
         display.height = [row[@"height"] integerValue];
         display.refreshRate = [row[@"refreshRate"] doubleValue];
+        display.isPrimary = [row[@"isPrimary"] boolValue];
         display.isVirtual = [row[@"isVirtual"] boolValue];
         display.managedVirtual = [row[@"managedVirtual"] boolValue];
         [displays addObject:display];

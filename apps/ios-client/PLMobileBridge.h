@@ -34,6 +34,7 @@
 @property (nonatomic) NSInteger width;
 @property (nonatomic) NSInteger height;
 @property (nonatomic) double refreshRate;
+@property (nonatomic) BOOL isPrimary;
 @property (nonatomic) BOOL isVirtual;
 @property (nonatomic) BOOL managedVirtual;
 @end
@@ -56,6 +57,7 @@
 @property (nonatomic, readonly, getter=isEnabled) BOOL enabled;
 @property (nonatomic, readonly) BOOL superScreenAvailable;
 @property (nonatomic, copy, readonly) NSString *displayName;
+@property (nonatomic, copy, readonly) NSString *outputKey;
 @property (nonatomic, readonly) NSInteger width, height, frameRate;
 @property (nonatomic, copy, readonly) NSDictionary *physicalDesktop;
 @end
@@ -69,6 +71,8 @@
 - (PLWindowsSuperScreenState *)switchWindowsSuperScreen:(BOOL)enabled error:(NSError **)error;
 - (PLWindowsSuperScreenState *)resizeWindowsPhysicalDisplay:(NSString *)output
     mode:(NSDictionary *)mode error:(NSError **)error;
+- (PLWindowsSuperScreenState *)changeWindowsStreamFrameRate:(NSInteger)fps
+    output:(NSString *)output error:(NSError **)error;
 @end
 
 MobileSession *MobileStartInvite(NSString *link, NSData *certificate, NSData *key, NSData *pin, NSError **error);
