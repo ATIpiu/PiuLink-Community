@@ -1,5 +1,9 @@
 #import "PLAppleDeviceKey.h"
 #import <Security/Security.h>
+#import <TargetConditionals.h>
+#if TARGET_OS_OSX
+#import <sys/stat.h>
+#endif
 
 @implementation PLAppleDeviceKey {
     SecKeyRef _key;
@@ -13,6 +17,46 @@
 
 - (BOOL)open:(NSError **)error {
     if (_key) return YES;
+#if TARGET_OS_OSX
+    NSArray<NSURL *> *urls = [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask];
+    NSURL *base = urls.firstObject ?: [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"] isDirectory:YES];
+    NSURL *dir = [base URLByAppendingPathComponent:@"PiuLink" isDirectory:YES];
+    NSURL *fileURL = [dir URLByAppendingPathComponent:@"qt-device-key.bin" isDirectory:NO];
+    NSDictionary *baseAttrs = @{
+        (__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+        (__bridge id)kSecAttrKeyClass: (__bridge id)kSecAttrKeyClassPrivate,
+        (__bridge id)kSecAttrKeySizeInBits: @256
+    };
+    NSData *existing = [NSData dataWithContentsOfURL:fileURL];
+    if (existing.length > 0) {
+        CFErrorRef loadErr = NULL;
+        _key = SecKeyCreateWithData((__bridge CFDataRef)existing, (__bridge CFDictionaryRef)baseAttrs, &loadErr);
+        if (loadErr) CFRelease(loadErr);
+        if (_key) return YES;
+    }
+    CFErrorRef failure = NULL;
+    NSDictionary *genAttrs = @{
+        (__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+        (__bridge id)kSecAttrKeySizeInBits: @256,
+        (__bridge id)kSecAttrIsPermanent: @NO
+    };
+    _key = SecKeyCreateRandomKey((__bridge CFDictionaryRef)genAttrs, &failure);
+    if (_key) {
+        CFErrorRef exportErr = NULL;
+        NSData *raw = CFBridgingRelease(SecKeyCopyExternalRepresentation(_key, &exportErr));
+        if (exportErr) CFRelease(exportErr);
+        if (raw.length > 0) {
+            [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            if ([raw writeToURL:fileURL atomically:YES]) {
+                chmod(fileURL.path.UTF8String, 0600);
+            }
+        }
+        return YES;
+    }
+    NSError *cause = CFBridgingRelease(failure);
+    if (error) *error = cause ?: [NSError errorWithDomain:NSOSStatusErrorDomain code:errSecNotAvailable userInfo:nil];
+    return NO;
+#else
     NSData *tag = [@"labs.atipiu.piulink.access.v1" dataUsingEncoding:NSUTF8StringEncoding];
     NSDictionary *query = @{
         (__bridge id)kSecClass: (__bridge id)kSecClassKey,
@@ -48,6 +92,7 @@
     NSError *cause = CFBridgingRelease(failure);
     if (!_key && error) *error = cause ?: [NSError errorWithDomain:NSOSStatusErrorDomain code:errSecNotAvailable userInfo:nil];
     return _key != NULL;
+#endif
 }
 - (NSData *)publicKey:(NSError **)error {
     if (![self open:error]) return nil;

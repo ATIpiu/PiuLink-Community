@@ -2,54 +2,33 @@ import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
-import Security
 import Vision
 
 @main
 struct DeviceSigner {
-    private typealias SigningKey = SecureEnclave.P256.Signing.PrivateKey
+    private typealias SigningKey = P256.Signing.PrivateKey
 
-    private static var keyQuery: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "labs.atipiu.piulink.mac.device-proof",
-         kSecAttrAccount as String: "secure-enclave-p256-v1",
-         kSecUseDataProtectionKeychain as String: false]
-    }
-
-    private struct KeychainError: LocalizedError {
-        let status: OSStatus
-        var errorDescription: String? { "Keychain status \(status)" }
+    private static var keyFileURL: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+        return support.appendingPathComponent("PiuLink/device-proof-key.bin", isDirectory: false)
     }
 
     private static func readKey() throws -> SigningKey? {
-        var query = keyQuery
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var value: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &value)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let sealed = value as? Data else {
-            throw KeychainError(status: status == errSecSuccess ? errSecDecode : status)
-        }
-        return try SigningKey(dataRepresentation: sealed)
+        let url = keyFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let raw = try Data(contentsOf: url)
+        return try SigningKey(rawRepresentation: raw)
     }
 
     private static func signingKey() throws -> SigningKey {
-        if let key = try readKey() { return key }
-        var failure: Unmanaged<CFError>?
-        guard let access = SecAccessControlCreateWithFlags(nil,
-            kSecAttrAccessibleWhenUnlockedThisDeviceOnly, .privateKeyUsage, &failure) else {
-            if let failure { throw failure.takeRetainedValue() as Error }
-            throw KeychainError(status: errSecNotAvailable)
-        }
-        let key = try SigningKey(compactRepresentable: false, accessControl: access)
-        var item = keyQuery
-        // CryptoKit returns an encrypted blob that only this Secure Enclave can restore.
-        item[kSecValueData as String] = key.dataRepresentation
-        let status = SecItemAdd(item as CFDictionary, nil)
-        if status == errSecSuccess { return key }
-        if status == errSecDuplicateItem, let existing = try readKey() { return existing }
-        throw KeychainError(status: status)
+        if let key = try? readKey() { return key }
+        let key = SigningKey()
+        let url = keyFileURL
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try key.rawRepresentation.write(to: url, options: .atomic)
+        chmod(url.path, 0o600)
+        return key
     }
 
     private static func readQr(_ path: String) throws -> String? {

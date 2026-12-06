@@ -15,6 +15,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <pthread.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -75,6 +76,8 @@ std::atomic<bool> gRunning{false};
 std::atomic<int> gSocketFd{-1};
 std::mutex gWriteMutex;
 std::thread gIpcThread;
+SDL_TimerID gSdlTimerId = 0;
+Uint32 gWakeEventType = 0;
 
 bool isHeadlessMode() {
     const char* qtHeadless = std::getenv("PIULINK_QT_HEADLESS");
@@ -458,6 +461,18 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
             return win;
         }
     }
+    static bool loggedEmpty = false;
+    if (!loggedEmpty) {
+        loggedEmpty = true;
+        NSArray<NSWindow*>* wins = [NSApp windows];
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "MacStreamBar findTarget nil (windows=%lu, key=%p, main=%p)",
+                    (unsigned long)wins.count, (__bridge void*)keyWin, (__bridge void*)mainWin);
+        for (NSWindow* win in wins) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "  win=%p visible=%d frame=%.0fx%.0f level=%ld title=%s",
+                        (__bridge void*)win, (int)win.isVisible, win.frame.size.width, win.frame.size.height,
+                        (long)win.level, win.title ? [win.title UTF8String] : "");
+        }
+    }
     return nil;
 }
 
@@ -742,16 +757,19 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
 
 - (void)show {
     if (isHeadlessMode()) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
         [self ensurePanel];
         [self reposition];
         [self.followTimer invalidate];
-        self.followTimer = [NSTimer scheduledTimerWithTimeInterval:0.2
-                                                            target:self
-                                                          selector:@selector(reposition)
-                                                          userInfo:nil
-                                                           repeats:YES];
+        NSTimer* timer = [NSTimer timerWithTimeInterval:0.2
+                                                 target:self
+                                               selector:@selector(reposition)
+                                               userInfo:nil
+                                                repeats:YES];
+        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+        self.followTimer = timer;
     });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 
 - (void)hide {
@@ -1109,20 +1127,69 @@ NSTextField* makeHudLabel(CGFloat y, CGFloat width, CGFloat fontSize, NSFontWeig
 
 @end
 
+static int SDLCALL onSdlStreamEvent(void* userdata, SDL_Event* event) {
+    (void)userdata;
+    if (!gRunning.load() || isHeadlessMode() || !event) return 1;
+    static std::atomic<bool> loggedEvent{false};
+    if (pthread_main_np() != 0 &&
+        (event->type == SDL_WINDOWEVENT ||
+         (gWakeEventType != 0 && event->type == gWakeEventType))) {
+        if (!loggedEvent.exchange(true)) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "MacStreamBar onSdlStreamEvent type=0x%x", (unsigned)event->type);
+        }
+        @autoreleasepool {
+            PiuLinkMacStreamBarController* ctrl = [PiuLinkMacStreamBarController shared];
+            [ctrl ensurePanel];
+            [ctrl reposition];
+        }
+    }
+    return 1;
+}
+
+static Uint32 SDLCALL onStreamBarTimer(Uint32 interval, void* param) {
+    (void)param;
+    if (!gRunning.load()) return 0;
+    if (gWakeEventType != 0) {
+        SDL_Event ev = {};
+        ev.type = gWakeEventType;
+        SDL_PushEvent(&ev);
+    }
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+    return interval;
+}
+
 void piulinkMacStreamBarStart() {
     if (gRunning.exchange(true)) {
         return;
     }
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "MacStreamBar starting");
     pl_client_stream_display_reset();
     pl_client_stream_controls_reset();
     pl_client_stream_bitrate_reset(0, true, true, 0);
     gIpcThread = std::thread(ipcLoop);
+    if (!isHeadlessMode()) {
+        if (gWakeEventType == 0) {
+            Uint32 reg = SDL_RegisterEvents(1);
+            if (reg != static_cast<Uint32>(-1)) {
+                gWakeEventType = reg;
+            }
+        }
+        SDL_AddEventWatch(onSdlStreamEvent, nullptr);
+        if (gSdlTimerId == 0) {
+            gSdlTimerId = SDL_AddTimer(250, onStreamBarTimer, nullptr);
+        }
+    }
     [[PiuLinkMacStreamBarController shared] show];
 }
 
 void piulinkMacStreamBarStop() {
     if (!gRunning.exchange(false)) {
         return;
+    }
+    SDL_DelEventWatch(onSdlStreamEvent, nullptr);
+    if (gSdlTimerId != 0) {
+        SDL_RemoveTimer(gSdlTimerId);
+        gSdlTimerId = 0;
     }
     int fd = gSocketFd.exchange(-1);
     if (fd >= 0) {
