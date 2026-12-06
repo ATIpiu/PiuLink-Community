@@ -327,13 +327,14 @@ internal sealed partial class VirtualDisplayControlService
             "try {",
             "  foreach ($id in $conflicts) {",
             "    & pnputil.exe /disable-device $id | Out-Null",
-            "    if ($LASTEXITCODE -eq 0) { $disabled += $id }",
+            "    if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 3010) { $disabled += $id }",
             "  }",
+            "  if ($disabled.Count -gt 0) { Start-Sleep -Milliseconds 800 }",
             "  & pnputil.exe /disable-device $target | Out-Null",
-            "  Start-Sleep -Milliseconds 300",
+            "  Start-Sleep -Milliseconds 500",
             "  & pnputil.exe /enable-device $target | Out-Null",
             "  $ec = $LASTEXITCODE",
-            "  if ($ec -eq 0) { Start-Sleep -Milliseconds 1500 }",
+            "  if ($ec -eq 0 -or $ec -eq 3010) { Start-Sleep -Milliseconds 2000 }",
             "  exit $ec",
             "} finally {",
             "  foreach ($id in $disabled) {",
@@ -515,13 +516,15 @@ internal sealed partial class VirtualDisplayControlService
             if (rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF)
                 changed = true;
 
+            var rateCount = 0;
             var global = root.Element("global");
             if (global != null)
             {
                 var existingRates = global.Elements("g_refresh_rate")
                     .Select(e => int.TryParse(e.Value.Trim(), out var hz) ? hz : -1)
+                    .Where(hz => hz > 0)
                     .ToHashSet();
-                foreach (var hz in new[] { 60, 90, 120, 144, 165 })
+                foreach (var hz in new[] { 60, 90, 120, 144 })
                 {
                     if (existingRates.Add(hz))
                     {
@@ -529,6 +532,7 @@ internal sealed partial class VirtualDisplayControlService
                         changed = true;
                     }
                 }
+                rateCount = existingRates.Count;
             }
 
             var resolutions = root.Element("resolutions");
@@ -536,13 +540,14 @@ internal sealed partial class VirtualDisplayControlService
             {
                 (int Width, int Height)[] safeCurated =
                 [
-                    (800, 600),
-                    (1280, 720), (1366, 768), (1920, 1080), (2560, 1440), (3840, 2160),
+                    (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160),
                     (1920, 1200), (2560, 1600), (2880, 1800),
-                    (2160, 1440), (2880, 1920), (3408, 2272),
-                    (2048, 1536), (2732, 2048),
-                    (3440, 1440)
+                    (2160, 1440), (2048, 1536), (3440, 1440)
                 ];
+
+                // MttVDD's IddCxMonitorArrival buffer rejects > ~90 target modes with STATUS_NOT_SUPPORTED (0xC00000BB).
+                const int maxSafeTargetModes = 80;
+                var maxResolutions = Math.Max(1, maxSafeTargetModes / Math.Max(1, 1 + rateCount));
 
                 var existingPairs = resolutions.Elements("resolution")
                     .Select(r => (
@@ -551,8 +556,7 @@ internal sealed partial class VirtualDisplayControlService
                     .Where(p => p.W > 0 && p.H > 0)
                     .ToHashSet();
 
-                // Keep (resolutions * (1 + g_refresh_rates)) strictly <= 128 IddCx mode limit.
-                if (existingPairs.Count > 15)
+                if (existingPairs.Count > maxResolutions)
                 {
                     resolutions.RemoveNodes();
                     existingPairs.Clear();
@@ -561,6 +565,7 @@ internal sealed partial class VirtualDisplayControlService
 
                 foreach (var (w, h) in safeCurated)
                 {
+                    if (existingPairs.Count >= maxResolutions) break;
                     if (existingPairs.Add((w, h)))
                     {
                         resolutions.Add(new System.Xml.Linq.XElement("resolution",

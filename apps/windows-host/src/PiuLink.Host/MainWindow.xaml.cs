@@ -3672,11 +3672,12 @@ public partial class MainWindow : Window
                     ? ResourceBrush("WarningBrush")
                     : ResourceBrush("ErrorBrush");
             await _log.WriteAsync(
-                $"Virtual display enable completed. Succeeded={result.Succeeded}; Cancelled={result.Cancelled}; Instance={result.Status.InstanceId ?? "none"}");
+                $"Virtual display enable completed. Succeeded={result.Succeeded}; Cancelled={result.Cancelled}; Instance={result.Status.InstanceId ?? "none"}; Message={result.Message}");
 
             if (!result.Succeeded)
             {
                 failureMessage = result.Message;
+                VirtualDisplayManagerStatusDetail.Text = result.Message;
             }
             else
             {
