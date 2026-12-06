@@ -93,8 +93,17 @@ public sealed class UnixAccessTarget
         byte[]? secret = invite?.AccessSecret == null ? null : Convert.FromHexString(invite.AccessSecret);
         try
         {
-            var result = await DeviceAccessClient.AuthorizeAsync(socket.GetStream(), Fingerprint, identity, SignAsync,
-                Environment.MachineName, password, secret, operationToken, once, secret == null);
+            DeviceAccessClientResult result;
+            try
+            {
+                result = await DeviceAccessClient.AuthorizeAsync(socket.GetStream(), Fingerprint, identity, SignAsync,
+                    Environment.MachineName, password, secret, operationToken, once, secret == null);
+            }
+            catch (AuthenticationException authError) when (OperatingSystem.IsMacOS() &&
+                authError.InnerException?.Message.Contains("Internal error", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                throw new AuthenticationException("应用组件已在后台更新，请退出并重新打开 PiuLink 后再连接。", authError);
+            }
             if (result.Status != "Authorized") return result;
             if (result.PeerCertificate is not { } der) throw new AuthenticationException("主机没有提供证书。");
             var record = await engine.ExecuteAsync(["--piulink-access-enroll", hostId, endpoint.Host,

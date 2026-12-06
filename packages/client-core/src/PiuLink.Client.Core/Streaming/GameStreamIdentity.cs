@@ -56,14 +56,28 @@ public sealed class GameStreamIdentity : IDisposable
             WriteAtomically(certPath, created.ExportCertificatePem());
             WriteAtomically(keyPath, rsa.ExportPkcs8PrivateKeyPem());
         }
-        using var certificate = X509Certificate2.CreateFromPemFile(certPath, keyPath);
-        var uniqueId = File.Exists(idPath) ? File.ReadAllText(idPath).Trim() : "";
-        if (uniqueId.Length == 0)
+        var certificate = X509Certificate2.CreateFromPemFile(certPath, keyPath);
+        try
         {
-            uniqueId = Convert.ToHexString(RandomNumberGenerator.GetBytes(8));
-            WriteAtomically(idPath, uniqueId);
+            if (OperatingSystem.IsWindows())
+            {
+                var persisted = PersistForSchannel(certificate);
+                certificate.Dispose();
+                certificate = persisted;
+            }
+            var uniqueId = File.Exists(idPath) ? File.ReadAllText(idPath).Trim() : "";
+            if (uniqueId.Length == 0)
+            {
+                uniqueId = Convert.ToHexString(RandomNumberGenerator.GetBytes(8));
+                WriteAtomically(idPath, uniqueId);
+            }
+            return new GameStreamIdentity(directory, certificate, uniqueId);
         }
-        return new GameStreamIdentity(directory, PersistForSchannel(certificate), uniqueId);
+        catch
+        {
+            certificate.Dispose();
+            throw;
+        }
     }
 
     private static void WriteAtomically(string path, string contents)
