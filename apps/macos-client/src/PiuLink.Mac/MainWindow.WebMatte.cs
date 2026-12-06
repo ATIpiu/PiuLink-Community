@@ -223,7 +223,11 @@ public sealed partial class MainWindow
             else OpenWebModal("");
             return;
         }
-        if (busy && action is not ("about" or "minimize" or "maximize" or "quit")) return;
+        if (busy && action is not ("about" or "minimize" or "maximize" or "quit" or
+            "disconnect-stream" or "live-drawer" or "live-stream-mode" or "live-command" or
+            "settings" or "host-settings" or "settings-scope" or "host-settings-action" or
+            "host-disconnect-session" or "host-approval-allow" or "host-approval-trust" or "host-approval-ignore"))
+            return;
         try
         {
             switch (action)

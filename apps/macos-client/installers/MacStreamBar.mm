@@ -432,9 +432,12 @@ typedef NS_ENUM(NSInteger, PiuLinkPillStyle) {
 - (void)mouseUp:(NSEvent*)event {
     if (!_pressed) return;
     _pressed = NO;
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    NSPoint winPt = (event && event.window == self.window && self.window != nil)
+        ? event.locationInWindow
+        : (self.window ? [self.window mouseLocationOutsideOfEventStream] : (event ? event.locationInWindow : NSZeroPoint));
+    NSPoint pt = [self convertPoint:winPt fromView:nil];
     [self setNeedsDisplay:YES];
-    if (!_showsMenuArrow && NSPointInRect(pt, self.bounds) && _target && _action) {
+    if (!_showsMenuArrow && NSPointInRect(pt, NSInsetRect(self.bounds, -4.0, -4.0)) && _target && _action) {
         [_target performSelector:_action withObject:self];
     }
 }
@@ -695,10 +698,10 @@ typedef NS_ENUM(NSInteger, PiuLinkPillStyle) {
     NSPoint local = [self convertPoint:point fromView:self.superview];
     if (_headerBar && !_headerBar.isHidden && NSPointInRect(local, _headerBar.frame)) {
         NSPoint inHeader = [_headerBar convertPoint:local fromView:self];
-        for (NSView* sub in _headerBar.subviews) {
-            if (!sub.isHidden && NSPointInRect(inHeader, sub.frame)) {
-                NSView* hit = [sub hitTest:local];
-                if (hit) return hit;
+        for (NSView* sub in [_headerBar.subviews reverseObjectEnumerator]) {
+            if (!sub.isHidden && [sub isKindOfClass:[PiuLinkCapsuleButton class]] &&
+                NSPointInRect(inHeader, sub.frame)) {
+                return sub;
             }
         }
         return _headerBar;
@@ -706,16 +709,21 @@ typedef NS_ENUM(NSInteger, PiuLinkPillStyle) {
     if (_floatingCapsule && !_floatingCapsule.isHidden && _floatingCapsule.alphaValue > 0.15 &&
         NSPointInRect(local, _floatingCapsule.frame)) {
         NSPoint inCap = [_floatingCapsule convertPoint:local fromView:self];
-        for (NSView* sub in _floatingCapsule.subviews) {
-            if (!sub.isHidden && NSPointInRect(inCap, sub.frame)) {
-                NSView* hit = [sub hitTest:local];
-                if (hit) return hit;
+        for (NSView* sub in [_floatingCapsule.subviews reverseObjectEnumerator]) {
+            if (!sub.isHidden && [sub isKindOfClass:[PiuLinkCapsuleButton class]] &&
+                NSPointInRect(inCap, sub.frame)) {
+                return sub;
             }
         }
         return _floatingCapsule;
     }
     if (_loadingCard && !_loadingCard.isHidden && NSPointInRect(local, _loadingCard.frame)) {
-        return [_loadingCard hitTest:point];
+        NSPoint inCard = [_loadingCard convertPoint:local fromView:self];
+        if (_loadingCard.leaveButton && !_loadingCard.leaveButton.isHidden &&
+            NSPointInRect(inCard, _loadingCard.leaveButton.frame)) {
+            return _loadingCard.leaveButton;
+        }
+        return _loadingCard;
     }
     // Pass 100% of clicks & motion in the video area straight through to SDL!
     return nil;
@@ -728,11 +736,15 @@ typedef NS_ENUM(NSInteger, PiuLinkPillStyle) {
 @interface PiuLinkMacStreamBarController : NSObject <NSMenuDelegate>
 @property(nonatomic, retain) NSWindow* preConnectWindow;
 @property(nonatomic, retain) PiuLinkHeaderBarView* preHeaderBar;
+@property(nonatomic, assign) PiuLinkCapsuleButton* preHeaderCancelBtn;
 @property(nonatomic, retain) NSTextField* preHostLabel;
 @property(nonatomic, retain) PiuLinkLoadingCardView* preLoadingCard;
 @property(nonatomic, retain) NSTimer* preAnimTimer;
 @property(nonatomic, assign) BOOL hasSavedPreFrame;
 @property(nonatomic, assign) NSRect savedPreFrame;
+
+@property(nonatomic, retain) id localMouseMonitor;
+@property(nonatomic, assign) PiuLinkCapsuleButton* activePressedButton;
 
 @property(nonatomic, assign) NSWindow* attachedWindow;
 @property(nonatomic, retain) PiuLinkChromeRootView* chromeRoot;
@@ -774,6 +786,7 @@ typedef NS_ENUM(NSInteger, PiuLinkPillStyle) {
 - (void)noteMouseActivityAtX:(int)mx y:(int)my inSdlWindow:(SDL_Window*)sdlWindow;
 - (void)applyCompactMode:(BOOL)compact;
 - (void)applyFullscreenMode:(BOOL)fullscreen toggle:(BOOL)toggle;
+- (void)performImmediateDisconnect;
 @end
 
 namespace {
@@ -819,12 +832,8 @@ void applyCommandFromParent(NSString* cmd, id value) {
     if (!cmd) return;
     std::string c = cmd.UTF8String ? cmd.UTF8String : "";
     if (c == "disconnect") {
-        pl_client_stream_controls_request_disconnect();
-        SDL_Event ev = {};
-        ev.type = SDL_QUIT;
-        SDL_PushEvent(&ev);
         dispatch_async(dispatch_get_main_queue(), ^{
-            QCoreApplication::quit();
+            [[PiuLinkMacStreamBarController shared] performImmediateDisconnect];
         });
         return;
     }
@@ -1170,8 +1179,10 @@ void ipcLoop() {
 
     self.preConnectWindow = win;
     self.preHeaderBar = header;
+    self.preHeaderCancelBtn = cancelHeaderBtn;
     self.preHostLabel = sub;
     self.preLoadingCard = card;
+    [self installLocalMouseMonitorIfNeeded];
 
     [NSApp activateIgnoringOtherApps:YES];
     [win makeKeyAndOrderFront:nil];
@@ -1211,6 +1222,7 @@ void ipcLoop() {
         [self.preConnectWindow close];
         self.preConnectWindow = nil;
         self.preHeaderBar = nil;
+        self.preHeaderCancelBtn = nil;
         self.preHostLabel = nil;
         self.preLoadingCard = nil;
     }
@@ -1484,6 +1496,7 @@ void ipcLoop() {
     [contentView addSubview:self.chromeRoot positioned:NSWindowAbove relativeTo:nil];
 
     self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 5.0;
+    [self installLocalMouseMonitorIfNeeded];
     [self layoutAndRefreshChrome];
     positionTrafficLightsInHeader(nsWin);
 
@@ -1499,6 +1512,11 @@ void ipcLoop() {
     gAttachedSdlWindow = nullptr;
     gCompactActive.store(false, std::memory_order_release);
     gFullscreenActive.store(false, std::memory_order_release);
+    self.activePressedButton = nil;
+    if (self.localMouseMonitor) {
+        [NSEvent removeMonitor:self.localMouseMonitor];
+        self.localMouseMonitor = nil;
+    }
     [self.preAnimTimer invalidate];
     self.preAnimTimer = nil;
     [self closePreConnectWindow];
@@ -1717,11 +1735,165 @@ void ipcLoop() {
     }
 }
 
+- (BOOL)isPointOnWindowStandardButtons:(NSPoint)winPt inWindow:(NSWindow*)win {
+    if (!win || (win.styleMask & NSWindowStyleMaskFullScreen) != 0) return NO;
+    const NSWindowButton kinds[3] = {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton};
+    for (int i = 0; i < 3; ++i) {
+        NSButton* b = [win standardWindowButton:kinds[i]];
+        if (b && !b.isHidden && b.superview) {
+            NSPoint pt = [b.superview convertPoint:winPt fromView:nil];
+            if (NSPointInRect(pt, NSInsetRect(b.frame, -2.0, -2.0))) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+- (NSArray<PiuLinkCapsuleButton*>*)visibleButtonsInWindow:(NSWindow*)win {
+    NSMutableArray<PiuLinkCapsuleButton*>* list = [NSMutableArray arrayWithCapacity:8];
+    auto addIfVisible = ^(PiuLinkCapsuleButton* btn) {
+        if (btn && !btn.isHidden && btn.superview && !btn.superview.isHidden) {
+            [list addObject:btn];
+        }
+    };
+    if (win == self.preConnectWindow) {
+        addIfVisible(self.preHeaderCancelBtn);
+        if (self.preLoadingCard) addIfVisible(self.preLoadingCard.leaveButton);
+    } else if (win == self.attachedWindow && self.chromeRoot) {
+        if (self.chromeRoot.headerBar && !self.chromeRoot.headerBar.isHidden) {
+            addIfVisible(self.headerDiscBtn);
+            addIfVisible(self.headerMenuBtn);
+            addIfVisible(self.headerFullscreenBtn);
+            addIfVisible(self.headerCompactBtn);
+            addIfVisible(self.headerHudBtn);
+        }
+        if (self.chromeRoot.floatingCapsule && !self.chromeRoot.floatingCapsule.isHidden &&
+            self.chromeRoot.floatingCapsule.alphaValue > 0.15) {
+            addIfVisible(self.floatDiscBtn);
+            addIfVisible(self.floatMenuBtn);
+            addIfVisible(self.floatExitModeBtn);
+            addIfVisible(self.floatHudBtn);
+        }
+        if (self.chromeRoot.loadingCard && !self.chromeRoot.loadingCard.isHidden) {
+            addIfVisible(self.chromeRoot.loadingCard.leaveButton);
+        }
+    }
+    return list;
+}
+
+- (PiuLinkCapsuleButton*)capsuleButtonAtWindowPoint:(NSPoint)winPt inWindow:(NSWindow*)win {
+    NSArray<PiuLinkCapsuleButton*>* buttons = [self visibleButtonsInWindow:win];
+    for (PiuLinkCapsuleButton* btn in buttons) {
+        NSPoint pt = [btn convertPoint:winPt fromView:nil];
+        if (NSPointInRect(pt, btn.bounds)) {
+            return btn;
+        }
+    }
+    return nil;
+}
+
+- (void)installLocalMouseMonitorIfNeeded {
+    if (self.localMouseMonitor || isHeadlessLoopbackMode()) return;
+    NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
+                       NSEventMaskLeftMouseDragged | NSEventMaskMouseMoved;
+    self.localMouseMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask
+                                                                   handler:^NSEvent*(NSEvent* event) {
+        if (!event) return event;
+        NSEventType type = event.type;
+
+        if (type == NSEventTypeLeftMouseUp && self.activePressedButton != nil) {
+            PiuLinkCapsuleButton* pressed = self.activePressedButton;
+            self.activePressedButton = nil;
+            [pressed mouseUp:event];
+            return nil;
+        }
+
+        NSWindow* evWin = event.window;
+        if (!evWin || (evWin != self.attachedWindow && evWin != self.preConnectWindow)) {
+            if (type == NSEventTypeLeftMouseDragged && self.activePressedButton != nil) {
+                return nil;
+            }
+            return event;
+        }
+
+        NSPoint winPt = event.locationInWindow;
+        PiuLinkCapsuleButton* hitBtn = [self capsuleButtonAtWindowPoint:winPt inWindow:evWin];
+
+        if (type == NSEventTypeMouseMoved || type == NSEventTypeLeftMouseDragged) {
+            for (PiuLinkCapsuleButton* btn in [self visibleButtonsInWindow:evWin]) {
+                BOOL shouldHover = (btn == hitBtn);
+                if (btn.hovered != shouldHover) {
+                    btn.hovered = shouldHover;
+                    [btn setNeedsDisplay:YES];
+                }
+            }
+            if (hitBtn != nil) {
+                SDL_ShowCursor(SDL_ENABLE);
+            } else if (evWin == self.attachedWindow && self.chromeRoot) {
+                NSPoint ptInRoot = [self.chromeRoot convertPoint:winPt fromView:nil];
+                if ((self.chromeRoot.headerBar && !self.chromeRoot.headerBar.isHidden &&
+                     NSPointInRect(ptInRoot, self.chromeRoot.headerBar.frame)) ||
+                    (self.chromeRoot.floatingCapsule && !self.chromeRoot.floatingCapsule.isHidden &&
+                     self.chromeRoot.floatingCapsule.alphaValue > 0.15 &&
+                     NSPointInRect(ptInRoot, self.chromeRoot.floatingCapsule.frame))) {
+                    SDL_ShowCursor(SDL_ENABLE);
+                }
+            }
+            if (type == NSEventTypeLeftMouseDragged && self.activePressedButton != nil) {
+                return nil;
+            }
+            return event;
+        }
+
+        if (type == NSEventTypeLeftMouseDown) {
+            if ([self isPointOnWindowStandardButtons:winPt inWindow:evWin]) {
+                return event;
+            }
+            if (hitBtn != nil) {
+                SDL_ShowCursor(SDL_ENABLE);
+                if (hitBtn.showsMenuArrow) {
+                    self.activePressedButton = nil;
+                    [hitBtn mouseDown:event];
+                } else {
+                    self.activePressedButton = hitBtn;
+                    [hitBtn mouseDown:event];
+                }
+                return nil;
+            }
+            if (evWin == self.attachedWindow && self.chromeRoot) {
+                NSPoint ptInRoot = [self.chromeRoot convertPoint:winPt fromView:nil];
+                if (self.chromeRoot.headerBar && !self.chromeRoot.headerBar.isHidden &&
+                    NSPointInRect(ptInRoot, self.chromeRoot.headerBar.frame)) {
+                    SDL_ShowCursor(SDL_ENABLE);
+                    if (event.clickCount == 2) {
+                        [evWin zoom:nil];
+                    } else {
+                        [evWin performWindowDragWithEvent:event];
+                    }
+                    return nil;
+                }
+                if (self.chromeRoot.floatingCapsule && !self.chromeRoot.floatingCapsule.isHidden &&
+                    self.chromeRoot.floatingCapsule.alphaValue > 0.15 &&
+                    NSPointInRect(ptInRoot, self.chromeRoot.floatingCapsule.frame)) {
+                    SDL_ShowCursor(SDL_ENABLE);
+                    if (self.appliedCompactState) {
+                        [evWin performWindowDragWithEvent:event];
+                    }
+                    return nil;
+                }
+            }
+        }
+        return event;
+    }];
+}
+
 - (void)noteMouseActivityAtX:(int)mx y:(int)my inSdlWindow:(SDL_Window*)sdlWindow {
     (void)mx;
     if (isHeadlessLoopbackMode() || !self.chromeRoot) return;
     if (gFullscreenActive.load(std::memory_order_relaxed) || gCompactActive.load(std::memory_order_relaxed)) {
         if (my <= 72) {
+            SDL_ShowCursor(SDL_ENABLE);
             self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 3.5;
             [self layoutAndRefreshChrome];
         }
@@ -1813,13 +1985,31 @@ void ipcLoop() {
     }
 }
 
-- (void)onDisconnect:(id)sender {
-    (void)sender;
+- (void)performImmediateDisconnect {
+    self.activePressedButton = nil;
+    if (self.attachedWindow) {
+        [self.attachedWindow orderOut:nil];
+    }
+    [self closePreConnectWindow];
     pl_client_stream_controls_request_disconnect();
-    sendActionJson("disconnect", nil);
     SDL_Event ev = {};
     ev.type = SDL_QUIT;
     SDL_PushEvent(&ev);
+    wakeCocoaEventLoop();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        QCoreApplication::exit(0);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            std::_Exit(0);
+        });
+    });
+}
+
+- (void)onDisconnect:(id)sender {
+    (void)sender;
+    sendActionJson("disconnect", nil);
+    [self performImmediateDisconnect];
 }
 
 - (void)onSelectDisplay:(NSMenuItem*)item {

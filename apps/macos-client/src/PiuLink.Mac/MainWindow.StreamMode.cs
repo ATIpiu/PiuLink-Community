@@ -330,6 +330,11 @@ public sealed partial class MainWindow
         {
             if (disposed || sessionToken.IsCancellationRequested) return;
             hasTelemetry = true;
+            if (!hardwareReady)
+            {
+                hardwareReady = true;
+                owner.liveStreamModeButton.IsVisible = true;
+            }
             if (sample.Fps is { } fps) telemetryFps = fps;
             if (sample.RenderedFps is { } rfps) telemetryRenderedFps = rfps;
             if (sample.Mbps is { } mbps) telemetryMbps = mbps;
@@ -422,6 +427,7 @@ public sealed partial class MainWindow
         private void BroadcastIpcState() => BroadcastIpc(BuildIpcStatePayload());
         private void BroadcastIpcDisplays() => BroadcastIpc(BuildIpcDisplaysPayload());
         private void SendIpcCommand(string cmd, object? value = null) => BroadcastIpc(new { type = "command", cmd, value });
+        public void SendDisconnectCommand() => SendIpcCommand("disconnect");
 
         private static readonly int[] BitratePresetMbps = [2, 5, 8, 10, 15, 20, 35, 50, 80, 100];
 

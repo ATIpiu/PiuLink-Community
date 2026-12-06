@@ -72,6 +72,7 @@ public sealed partial class MainWindow : Window
     private string? previousInstaller;
     private Button? macWebUpdateBaseButton;
     private Process? activeClientStreamProcess;
+    private bool userRequestedStreamDisconnect;
     private sealed record DisplayChoice(string? Id, string Label)
     {
         public override string ToString() => Label;
@@ -906,6 +907,7 @@ public sealed partial class MainWindow : Window
         Action<Func<Task>>? tunnelCreated = null, Action? receiverReady = null)
     {
         var host = connectionHost ?? SelectedHost();
+        userRequestedStreamDisconnect = false;
         if (!await ConfirmPeer(false, connectionHost: host) || hosts.SelectedIndex < 0 || SelectedHost().Id != host.Id) return;
         var token = startupToken ?? lifetime.Token;
         token.ThrowIfCancellationRequested();
@@ -1015,8 +1017,9 @@ public sealed partial class MainWindow : Window
                 await WaitForStreamWithClipboardAsync(exit, companion.OpenClipboard(control, lease));
             else await exit;
             receiverMayBeRunning = false;
-            if (process.ExitCode != 0) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value:process.ExitCode);
-            status.Text = process.ExitCode == 0 ? "串流已结束。" : "串流未正常结束，请检查主机和网络后重试。";
+            bool normalExit = process.ExitCode == 0 || userRequestedStreamDisconnect;
+            if (!normalExit) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value: process.ExitCode);
+            status.Text = normalExit ? "串流已结束。" : "串流未正常结束，请检查主机和网络后重试。";
         }
         finally
         {
@@ -1397,11 +1400,26 @@ public sealed partial class MainWindow : Window
 
     private void DisconnectActiveClientStream()
     {
+        userRequestedStreamDisconnect = true;
         macStartup?.Cancel();
+        activeLiveMode?.SendDisconnectCommand();
         if (activeClientStreamProcess is { HasExited: false } proc)
         {
-            try { proc.Kill(entireProcessTree: true); }
-            catch (Exception error) when (error is InvalidOperationException or NotSupportedException or System.ComponentModel.Win32Exception) { }
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(600));
+                    await proc.WaitForExitAsync(grace.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { }
+                catch (InvalidOperationException) { }
+                try
+                {
+                    if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+                }
+                catch (Exception error) when (error is InvalidOperationException or NotSupportedException or System.ComponentModel.Win32Exception) { }
+            });
         }
     }
 }
