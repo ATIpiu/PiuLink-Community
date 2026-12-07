@@ -1130,6 +1130,11 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             return;
         }
 
+        if (openDesktop && !UiHelper.isTelevision(this)) {
+            launchDesktopDirectly(computer, superScreen);
+            return;
+        }
+
         Intent i = new Intent(this, AppView.class);
         i.putExtra(AppView.NAME_EXTRA, computer.name);
         i.putExtra(AppView.UUID_EXTRA, computer.uuid);
@@ -1144,6 +1149,78 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         openingLibrary = true;
         try { startActivity(i); }
         catch (RuntimeException error) { openingLibrary = false; throw error; }
+    }
+
+    private void launchDesktopDirectly(final ComputerDetails computer, final boolean superScreen) {
+        final ComputerManagerService.ComputerManagerBinder binder = managerBinder;
+        if (binder == null) {
+            Toast.makeText(PcView.this, getResources().getString(R.string.error_manager_not_running), Toast.LENGTH_LONG).show();
+            return;
+        }
+        openingLibrary = true;
+        if (matteHome != null && matteHome.isPageLoaded()) {
+            matteHome.setConnectingState(true, "正在进入桌面…", computer.uuid);
+        }
+        new Thread(() -> {
+            com.limelight.nvstream.http.NvApp target = null;
+            String errorText = null;
+            try {
+                com.limelight.nvstream.http.NvHTTP http = new com.limelight.nvstream.http.NvHTTP(
+                        ServerHelper.getCurrentAddressFromComputer(computer),
+                        computer.httpsPort, binder.getUniqueId(), computer.serverCert,
+                        PlatformBinding.getCryptoProvider(PcView.this));
+                NetHelper.bindToDirectLocalNetwork(PcView.this, http,
+                        ServerHelper.getCurrentAddressFromComputer(computer).address);
+                java.util.List<com.limelight.nvstream.http.NvApp> apps = http.getAppList();
+                int runningId = computer.runningGameId;
+                if (runningId != 0) {
+                    for (com.limelight.nvstream.http.NvApp app : apps) {
+                        if (app.getAppId() == runningId) {
+                            target = app;
+                            break;
+                        }
+                    }
+                }
+                if (target == null) {
+                    for (com.limelight.nvstream.http.NvApp app : apps) {
+                        if (app.hasDesktopName()) {
+                            target = app;
+                            break;
+                        }
+                    }
+                }
+                if (target == null && !apps.isEmpty()) {
+                    target = apps.get(0);
+                }
+                if (target == null) {
+                    errorText = getString(R.string.pc_desktop_unavailable);
+                }
+            } catch (Exception e) {
+                LimeLog.warning("launchDesktopDirectly failed: " + e.getMessage());
+                errorText = e.getLocalizedMessage() != null && !e.getLocalizedMessage().isEmpty()
+                        ? e.getLocalizedMessage()
+                        : getString(R.string.pc_desktop_unavailable);
+            }
+            final com.limelight.nvstream.http.NvApp launchTarget = target;
+            final String failure = errorText;
+            runOnUiThread(() -> {
+                openingLibrary = false;
+                if (matteHome != null && matteHome.isPageLoaded()) {
+                    matteHome.setConnectingState(false, "", computer.uuid);
+                }
+                if (isFinishing() || isDestroyed()) return;
+                if (launchTarget == null) {
+                    Toast.makeText(PcView.this, failure != null ? failure : getString(R.string.pc_desktop_unavailable), Toast.LENGTH_LONG).show();
+                    return;
+                }
+                ComputerManagerService.ComputerManagerBinder activeBinder = managerBinder;
+                if (activeBinder == null) return;
+                ServerHelper.doStart(PcView.this, launchTarget, computer, activeBinder, superScreen, 0, intent -> {
+                    stopComputerUpdates(false);
+                    startActivity(intent);
+                });
+            });
+        }, "PiuLink direct desktop launch").start();
     }
 
     private boolean handleComputerAction(MenuItem item, ComputerObject computer, int runningId) {

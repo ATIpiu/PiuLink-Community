@@ -182,11 +182,26 @@ public final class MonitorSelection {
             activity.runOnUiThread(() -> {
                 if (activity.isFinishing() || activity.isDestroyed() || !isCurrent(activity, selected)) { loading.dismiss(); return; }
                 String saved = preferences(activity).getString(key(host) + DEVICE_SUFFIX, "");
-                DisplayInventoryClient.Display target = DisplayInventoryClient.defaultDisplay(inventory, saved, virtualApp);
-                if (target == null && virtualApp) {
-                    loading.dismiss();
-                    com.limelight.utils.Dialog.displayTip(activity, R.string.reminder_screen, R.string.reminder_screen, R.string.super_screen_missing, () -> {});
-                    return;
+                boolean effectiveVirtualApp = virtualApp;
+                DisplayInventoryClient.Display target = DisplayInventoryClient.defaultDisplay(inventory, saved, effectiveVirtualApp);
+                if (target == null && effectiveVirtualApp) {
+                    // Super Screen is unavailable on the Host right now; fall back cleanly to the active desktop
+                    // instead of silently trapping the user on an unlaunchable state.
+                    setSuperScreenPreferred(activity, host, false);
+                    effectiveVirtualApp = false;
+                    target = DisplayInventoryClient.defaultDisplay(inventory, saved, false);
+                    if (target == null) target = DisplayInventoryClient.activeDesktop(inventory);
+                    if (target != null) {
+                        android.widget.Toast.makeText(activity, R.string.super_screen_missing, android.widget.Toast.LENGTH_SHORT).show();
+                    } else {
+                        loading.dismiss();
+                        new TouchDialog(activity)
+                                .setTitle(R.string.reminder_screen)
+                                .setMessage(R.string.super_screen_missing)
+                                .setPositiveButton(android.R.string.ok, null)
+                                .show();
+                        return;
+                    }
                 }
                 if (target == null) {
                     loading.dismiss();
@@ -210,7 +225,7 @@ public final class MonitorSelection {
                     return;
                 }
                 int width = 0, height = 0, fps = 0;
-                if (virtualApp && target.virtual) {
+                if (effectiveVirtualApp && target.virtual) {
                     DisplayInventoryClient.Mode mode = preferredMode(activity, host, supportedModes(activity, target));
                     if (mode == null && !target.managedVirtual) {
                         loading.dismiss();
@@ -229,7 +244,7 @@ public final class MonitorSelection {
                     DisplayInventoryClient.Mode mode = physicalMode(activity, host, address, target);
                     width = mode.width; height = mode.height; fps = mode.fps;
                 }
-                boolean exclusive = target.virtual ? virtualApp : !isVirtualSelected(activity, host) && usesPhysicalDisplayExclusively(activity, host);
+                boolean exclusive = target.virtual ? effectiveVirtualApp : !isVirtualSelected(activity, host) && usesPhysicalDisplayExclusively(activity, host);
                 int scalePercent = preferredScale(activity, host, target);
                 prepareAndAccept(activity, host, address, selected, target, exclusive,
                         width, height, fps, scalePercent);
