@@ -167,7 +167,7 @@ impl Session {
                 }
                 .into());
             }
-            wait(cancel, Duration::from_millis(25))?;
+            wait(cancel, Duration::from_millis(10))?;
         }
     }
 
@@ -185,7 +185,7 @@ impl Session {
             }
             let deadline = Instant::now() + Duration::from_secs(4);
             while status.is_none() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(15));
                 status = self.poll()?;
             }
         }

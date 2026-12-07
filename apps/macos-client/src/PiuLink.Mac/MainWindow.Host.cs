@@ -1002,6 +1002,15 @@ public sealed partial class MainWindow
                 }
                 finally { inviteChanges.Release(); }
                 actionMessage = null;
+                if (loginStartup is { } login)
+                {
+                    try
+                    {
+                        if (!login.SetStartHost(start, start ? selectedDisplay?.Id : null) && start)
+                            login.SetStartHost(true, null);
+                    }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+                }
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             catch (Exception error)

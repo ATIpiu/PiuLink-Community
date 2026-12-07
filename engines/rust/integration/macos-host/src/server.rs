@@ -1358,6 +1358,7 @@ impl Host {
     }
 
     fn capture_inventory(&self) -> Result<Inventory> {
+        self.sessions.wake_display_if_interactive();
         let mut inventory = Inventory::read(self.sessions.capture_path())?;
         let owned: Vec<_> = self
             .virtual_displays

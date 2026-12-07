@@ -533,6 +533,7 @@ mod tests {
             endpoint_port: 47989,
             device_access: true,
             https_port: None,
+            server_codec_modes: None,
         };
         let pin = certificate_key(host.cert.der()).unwrap();
         let expected_nonce = "AE".repeat(32);

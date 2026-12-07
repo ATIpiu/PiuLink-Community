@@ -623,7 +623,11 @@ impl RtspClient<'_> {
             let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
             let _ = crate::bind_socket_to_network(&sock, self.network_handle);
             match sock.connect_timeout(&self.peer.into(), POLL) {
-                Ok(()) => return Ok(sock.into()),
+                Ok(()) => {
+                    let stream: TcpStream = sock.into();
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -633,7 +637,7 @@ impl RtspClient<'_> {
                             | io::ErrorKind::ConnectionRefused
                     ) =>
                 {
-                    thread::sleep(Duration::from_millis(80));
+                    thread::sleep(Duration::from_millis(25));
                 }
                 Err(e) => return Err(e),
             }

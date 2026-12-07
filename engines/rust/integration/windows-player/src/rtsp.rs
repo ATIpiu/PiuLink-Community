@@ -103,6 +103,7 @@ impl VideoProfile {
     fn host_capability(self) -> Option<(u32, &'static str)> {
         match self {
             Self::HevcMain10 => Some((0x0200, "sprop-parameter-sets=AAAAAU")),
+            Self::Av1Main => Some((0x010000, "AV1/90000")),
             Self::Av1Main10 => Some((0x020000, "AV1/90000")),
             Self::Hevc444 => Some((0x080000, "sprop-parameter-sets=AAAAAU")),
             Self::Hevc44410 => Some((0x100000, "sprop-parameter-sets=AAAAAU")),
@@ -159,8 +160,10 @@ impl SetupRequest<'_> {
             {
                 return Err(unsupported(if self.yuv444 {
                     "The host did not advertise the selected 4:4:4 video profile"
-                } else {
+                } else if self.hdr {
                     "The host did not advertise the selected Main 10 codec"
+                } else {
+                    "The host did not advertise the selected video codec"
                 }));
             }
         }
@@ -504,11 +507,14 @@ impl Rtsp<'_> {
         loop {
             check_deadline(self.stopped, deadline)?;
             match TcpStream::connect_timeout(&self.peer, POLL) {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
                 Err(error)
                     if retryable(&error) || error.kind() == io::ErrorKind::ConnectionRefused =>
                 {
-                    thread::sleep(Duration::from_millis(80))
+                    thread::sleep(Duration::from_millis(25))
                 }
                 Err(error) => return Err(error),
             }

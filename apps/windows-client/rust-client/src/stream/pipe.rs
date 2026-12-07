@@ -33,7 +33,7 @@ use windows_sys::Win32::{
 use super::{cancelled, wait};
 
 const LIMIT: usize = 64 * 1024;
-const TICK: Duration = Duration::from_millis(25);
+const TICK: Duration = Duration::from_millis(10);
 
 pub(super) struct EnginePipe {
     handle: OwnedHandle,

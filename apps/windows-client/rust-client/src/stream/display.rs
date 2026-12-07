@@ -427,7 +427,12 @@ impl<'a> Lease<'a> {
                     }
                     .into());
                 }
-                wait(cancel, Duration::from_millis(500))?;
+                let backoff = if attempt < 12 {
+                    Duration::from_millis(120)
+                } else {
+                    Duration::from_millis(350)
+                };
+                wait(cancel, backoff)?;
                 continue;
             }
             check_status(response.status)?;

@@ -35,7 +35,7 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-mod display_power;
+pub(crate) mod display_power;
 
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -350,6 +350,12 @@ impl Sessions {
 
     pub(crate) fn capture_path(&self) -> &Path {
         &self.capture
+    }
+
+    pub(crate) fn wake_display_if_interactive(&self) {
+        if !self.headless {
+            let _ = display_power::wake_display();
+        }
     }
 
     pub(crate) fn with_virtual_displays(mut self, manager: Arc<Mutex<VirtualDisplays>>) -> Self {
@@ -1035,6 +1041,9 @@ struct Session {
 impl Session {
     fn run(self, virtual_displays: Option<&Mutex<VirtualDisplays>>) -> Result<()> {
         let headless = self.headless;
+        if !headless {
+            let _ = display_power::wake_display();
+        }
         self.run_with_display_probe(
             |id| display_available(id, headless, virtual_displays),
             |id| {

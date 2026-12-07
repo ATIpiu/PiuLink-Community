@@ -623,11 +623,16 @@ fn run_video_loop(
                 window_lost = 0;
             }
         }
-        if last_ping.elapsed() >= Duration::from_millis(500) {
+        let ping_interval = if any_traffic {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(150)
+        };
+        if last_ping.elapsed() >= ping_interval {
             send_media_ping(&sock, ping_token.as_ref(), &mut ping_seq);
             last_ping = Instant::now();
         }
-        if needs_idr && last_idr_req.elapsed() >= Duration::from_millis(650) {
+        if needs_idr && last_idr_req.elapsed() >= Duration::from_millis(250) {
             let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
             last_idr_req = Instant::now();
         }

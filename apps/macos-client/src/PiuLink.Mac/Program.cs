@@ -39,8 +39,17 @@ public sealed partial class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
+            var connectTarget = OperatingSystem.IsMacOS() ? desktop.Args switch
+            {
+                ["--connect-host", var t] => t,
+                ["--connect-host", var t, "--connect-password", _] => t,
+                _ => null
+            } : null;
+            var connectPassword = OperatingSystem.IsMacOS() && desktop.Args is ["--connect-host", _, "--connect-password", var pwd] ? pwd : null;
             var window = new MainWindow {
-                StartupHostProbe = OperatingSystem.IsMacOS() && desktop.Args is ["--check-host", var address] ? address : null
+                StartupHostProbe = OperatingSystem.IsMacOS() && desktop.Args is ["--check-host", var address] ? address : null,
+                StartupConnectHost = connectTarget,
+                StartupConnectPassword = connectPassword
             };
             desktop.MainWindow = window;
             if (OperatingSystem.IsMacOS())

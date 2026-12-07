@@ -223,6 +223,10 @@ enum UiEvent {
     },
     UpdateChecked(Result<Option<UpdateRelease>, String>),
     UpdatePrepared(Result<String, String>),
+    HostCodecModesLoaded {
+        device_key: String,
+        codec_modes: Option<u32>,
+    },
 }
 
 #[derive(Clone)]
@@ -325,6 +329,7 @@ struct MatteUiState {
     host_languages: settings::HostLanguagesState,
     draft_settings: StreamSettings,
     draft_display: Option<String>,
+    host_codec_modes: std::collections::HashMap<String, u32>,
     custom_port_enabled: bool,
     custom_port_input: String,
     custom_port_error: String,
@@ -453,6 +458,7 @@ impl MatteUiState {
             host_languages: settings::HostLanguagesState::default(),
             draft_settings: StreamSettings::default(),
             draft_display: None,
+            host_codec_modes: std::collections::HashMap::new(),
             custom_port_enabled: crate::devices::custom_port().is_some(),
             custom_port_input: crate::devices::configured_default_port().to_string(),
             custom_port_error: String::new(),
@@ -862,6 +868,62 @@ fn spawn_background_receiver(mut state: Signal<MatteUiState>, target: String, de
                 let _ = tx.send(UiEvent::ReceiverError(err));
             }
         }
+    });
+}
+
+fn available_video_codecs(codec_modes: Option<u32>) -> Vec<&'static str> {
+    let mut codecs = vec!["auto", "H.264"];
+    if codec_modes.is_none_or(|modes| modes & 0x0100 != 0) {
+        codecs.push("HEVC");
+    }
+    if codec_modes.is_none_or(|modes| modes & 0x010000 != 0) {
+        codecs.push("AV1");
+    }
+    codecs
+}
+
+fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
+    let (device_key, address, tx) = {
+        let st = state.read();
+        let Some(dev) = st.selected_device() else {
+            return;
+        };
+        (
+            dev.target().to_string(),
+            dev.address.clone(),
+            st.tx.clone(),
+        )
+    };
+    if address.trim().is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        let codec_modes = crate::devices::routes::resolve_for_stream(&device_key, &cancel)
+            .ok()
+            .and_then(|route| {
+                route
+                    .paired_peer
+                    .as_ref()
+                    .and_then(|peer| peer.advertisement().server_codec_modes)
+                    .or_else(|| {
+                        crate::native_session::stream_advertisement_cancellable(
+                            &route.address,
+                            Some(&cancel),
+                        )
+                        .ok()
+                        .and_then(|adv| adv.server_codec_modes)
+                    })
+            })
+            .or_else(|| {
+                crate::native_session::stream_advertisement_cancellable(&address, Some(&cancel))
+                    .ok()
+                    .and_then(|adv| adv.server_codec_modes)
+            });
+        let _ = tx.send(UiEvent::HostCodecModesLoaded {
+            device_key,
+            codec_modes,
+        });
     });
 }
 
@@ -1544,6 +1606,31 @@ fn App() -> Element {
                                 Err(err) => err,
                             };
                         }
+                        UiEvent::HostCodecModesLoaded {
+                            device_key,
+                            codec_modes,
+                        } => {
+                            let mut should_persist = false;
+                            {
+                                let mut s = state.write();
+                                if let Some(modes) = codec_modes {
+                                    s.host_codec_modes.insert(device_key.clone(), modes);
+                                    let is_selected = s
+                                        .selected_device()
+                                        .is_some_and(|d| d.target() == device_key);
+                                    if is_selected {
+                                        let allowed = available_video_codecs(Some(modes));
+                                        if !allowed.contains(&s.draft_settings.video_codec.as_str()) {
+                                            s.draft_settings.video_codec = "auto".to_string();
+                                            should_persist = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if should_persist {
+                                persist_draft_settings(state);
+                            }
+                        }
                         UiEvent::SkillExported(res) => {
                             state.write().skill_export_busy = false;
                             match res {
@@ -1731,11 +1818,14 @@ fn App() -> Element {
                                         "data-act": "settings",
                                         "aria-label": "设置",
                                         onclick: move |_| {
-                                            let mut st = state.write();
-                                            st.menu_open = false;
-                                            st.sync_draft_from_selected();
-                                            st.settings_tab = SettingsTab::Stream;
-                                            st.modal = ModalKind::Settings;
+                                            {
+                                                let mut st = state.write();
+                                                st.menu_open = false;
+                                                st.sync_draft_from_selected();
+                                                st.settings_tab = SettingsTab::Stream;
+                                                st.modal = ModalKind::Settings;
+                                            }
+                                            spawn_probe_host_codecs(state);
                                         },
                                         Icon { kind: IconKind::Settings2, size: 15 }
                                         span { "设置" }
@@ -1746,12 +1836,15 @@ fn App() -> Element {
                                             r#type: "button",
                                             class: "p-settings-pop-item",
                                             onclick: move |_| {
-                                                let mut st = state.write();
-                                                st.menu_open = false;
-                                                st.sync_draft_from_selected();
-                                                st.settings_scope = SettingsScope::Client;
-                                                st.settings_tab = SettingsTab::Stream;
-                                                st.modal = ModalKind::Settings;
+                                                {
+                                                    let mut st = state.write();
+                                                    st.menu_open = false;
+                                                    st.sync_draft_from_selected();
+                                                    st.settings_scope = SettingsScope::Client;
+                                                    st.settings_tab = SettingsTab::Stream;
+                                                    st.modal = ModalKind::Settings;
+                                                }
+                                                spawn_probe_host_codecs(state);
                                             },
                                             Icon { kind: IconKind::Monitor, size: 16 }
                                             span {
@@ -4568,6 +4661,10 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
     let exe_path = s.exe_path.clone();
     let dev = s.selected_device().cloned();
     let dev_id = dev.as_ref().and_then(|d| d.id.clone()).unwrap_or_default();
+    let dev_codec_modes = dev
+        .as_ref()
+        .and_then(|d| s.host_codec_modes.get(d.target()).copied());
+    let codec_options = available_video_codecs(dev_codec_modes);
     let stgs = s.draft_settings.clone();
     let custom_port_enabled = s.custom_port_enabled;
     let custom_port_input = s.custom_port_input.clone();
@@ -4759,12 +4856,12 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             span { "视频编码" }
                             select {
                                 class: "p-field",
-                                value: "{stgs.video_codec}",
+                                value: if codec_options.contains(&stgs.video_codec.as_str()) { stgs.video_codec.as_str() } else { "auto" },
                                 onchange: move |e| {
                                     state.write().draft_settings.video_codec = e.value();
                                     persist_draft_settings(state);
                                 },
-                                for codec in ["auto", "H.264", "HEVC", "AV1"] {
+                                for codec in codec_options.iter().copied() {
                                     option { value: "{codec}", selected: stgs.video_codec == codec, "{codec}" }
                                 }
                             }

@@ -43,6 +43,7 @@ struct HostStatus {
     id: String,
     https_port: Option<u16>,
     device_access: bool,
+    server_codec_modes: Option<u32>,
 }
 
 pub(crate) struct StreamAdvertisement {
@@ -52,6 +53,7 @@ pub(crate) struct StreamAdvertisement {
     pub(crate) endpoint_port: u16,
     pub(crate) device_access: bool,
     pub(crate) https_port: Option<u16>,
+    pub(crate) server_codec_modes: Option<u32>,
 }
 
 pub(crate) fn stream_advertisement_cancellable(
@@ -66,6 +68,7 @@ pub(crate) fn stream_advertisement_cancellable(
         endpoint_port: endpoint.port,
         device_access: status.device_access,
         https_port: status.https_port,
+        server_codec_modes: status.server_codec_modes,
     })
 }
 
@@ -91,6 +94,7 @@ impl PairedHost {
             endpoint_port: self.endpoint.port,
             device_access: self.status.device_access,
             https_port: self.status.https_port,
+            server_codec_modes: self.status.server_codec_modes,
         }
     }
 
@@ -139,6 +143,7 @@ impl PairedHost {
                 id: advertisement.host_id.clone(),
                 https_port: advertisement.https_port,
                 device_access: advertisement.device_access,
+                server_codec_modes: advertisement.server_codec_modes,
             },
             identity,
             config,
@@ -331,6 +336,7 @@ fn paired_fixture_identities(peer: SocketAddr, id: &str) -> (PairedHost, Identit
                 id: id.to_owned(),
                 https_port: Some(peer.port()),
                 device_access: true,
+                server_codec_modes: None,
             },
             identity: client_identity,
             config,
@@ -453,6 +459,8 @@ fn discover_endpoint(
             .and_then(|port| port.parse().ok())
             .filter(|port| *port != 0),
         device_access: child_text(root, "PiuLinkDeviceAccess") == Some("1"),
+        server_codec_modes: child_text(root, "ServerCodecModeSupport")
+            .and_then(|modes| modes.parse().ok()),
     };
     Ok((endpoint, peer, status))
 }

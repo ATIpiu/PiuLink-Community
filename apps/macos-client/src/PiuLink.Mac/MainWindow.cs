@@ -26,6 +26,8 @@ public sealed partial class MainWindow : Window
         false;
 #endif
     internal string? StartupHostProbe { private get; init; }
+    internal string? StartupConnectHost { private get; init; }
+    internal string? StartupConnectPassword { private get; init; }
     private readonly JsonHostRepository repository;
     private readonly CancellationTokenSource lifetime = new();
     private readonly Panel controls = OperatingSystem.IsMacOS() ? new StackPanel { Spacing = 14 } : new Grid();
@@ -322,6 +324,23 @@ public sealed partial class MainWindow : Window
                     : $"暂未验证 {endpoint.MoonlightTarget} 的连接。";
                 await LocalLog.WriteAsync($"Host probe {endpoint.MoonlightTarget}: {probe.Error ?? "paired"}");
             }
+            if (StartupConnectHost is { } connectTarget && !string.IsNullOrWhiteSpace(connectTarget))
+            {
+                var matched = saved.FirstOrDefault(h =>
+                    string.Equals(h.Id.ToString(), connectTarget, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(h.Name, connectTarget, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(h.Address, connectTarget, StringComparison.OrdinalIgnoreCase));
+                if (matched is not null)
+                {
+                    RenderHosts(matched.Id);
+                    await LocalLog.WriteAsync($"Auto-connecting saved host {matched.Name} ({matched.Address})");
+                    Avalonia.Threading.Dispatcher.UIThread.Post(async () =>
+                    {
+                        await Task.Delay(1500);
+                        await Run(() => StartMacConnectionAsync("Desktop"), "stream");
+                    });
+                }
+            }
         });
         SetDisplayChoices(null);
         UpdateControls();
@@ -433,6 +452,8 @@ public sealed partial class MainWindow : Window
         var warning = pairing
             ? "反诈骗提醒：授权连接会保存设备关系。请通过熟悉的联系方式核对电脑主人，只授权自己或认识的人的电脑。"
             : "反诈骗提醒：请核对目标电脑。有人以退款、贷款或办案为由要求远程操作时，请取消连接。";
+        if (StartupConnectHost is not null && !pairing && compare is null)
+            return Task.FromResult(true);
         return ConfirmAsync(this, pairing ? "核对授权设备" : "核对本次连接",
             $"{host.Name}\n{address}\n\n{warning}", pairing ? "确认授权" : "连接此电脑");
     }
@@ -704,6 +725,10 @@ public sealed partial class MainWindow : Window
     }
     private async Task<(string? Password, bool Once)?> ChooseAccess(UnixAccessTarget target, string status, bool canRequestOwner)
     {
+        if (StartupConnectPassword is { } autoPassword && status != "PasswordRejected")
+            return string.Equals(autoPassword, "__ONCE__", StringComparison.Ordinal)
+                ? (null, true)
+                : (autoPassword, false);
         if (CanShowWebMattePrompt)
             return await AskWebAuthorizationAsync(target.Fingerprint[..16], status, canRequestOwner);
         var dialog = new Window
@@ -922,7 +947,7 @@ public sealed partial class MainWindow : Window
         token.ThrowIfCancellationRequested();
         var app = requestedApp ?? apps.SelectedItem as string ?? throw new InvalidOperationException("请先刷新并选择应用。");
         var profile = ReadStreamSettings(host);
-        var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id;
+        var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id ?? host.DisplayId;
         var endpoint = await ResolveHostAsync(host, token, progress, tunnelCreated, allowBonjourRecovery: connectionHost is null);
         if (hosts.SelectedIndex < 0 || SelectedHost().Id != host.Id) throw new OperationCanceledException();
         if (string.IsNullOrWhiteSpace(app) || app.StartsWith("-", StringComparison.Ordinal))
@@ -1158,7 +1183,7 @@ public sealed partial class MainWindow : Window
     {
         var host = SelectedHost();
         var profile = ReadStreamSettings(host);
-        var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id;
+        var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id ?? host.DisplayId;
         var next = saved.Select(item => item.Id == host.Id ? item with { StreamSettings = profile, DisplayId = displayId } : item).ToList();
         await repository.SaveAsync(next, lifetime.Token);
         saved = next;

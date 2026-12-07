@@ -362,7 +362,7 @@ fn end_other_app(host: &PairedHost, cancel: &AtomicBool) -> Result<(), String> {
         if server_info_until(host, deadline, cancel)?.current == 0 {
             return Ok(());
         }
-        wait(cancel, Duration::from_millis(150))?;
+        wait(cancel, Duration::from_millis(60))?;
     }
 }
 

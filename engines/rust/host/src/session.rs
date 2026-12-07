@@ -800,10 +800,15 @@ impl Sessions {
         Ok(result)
     }
 
+    pub fn is_stopping(&self) -> bool {
+        self.registry.lock().unwrap().stopping
+    }
+
     pub fn display_busy(&self, owner: &[u8; 32]) -> bool {
         use sha2::{Digest, Sha256};
         let state = self.registry.lock().unwrap();
-        state.active().next().is_some()
+        state.stopping
+            || state.active().next().is_some()
             || state.application.as_ref().is_some_and(|a| {
                 !a.done.load(Ordering::Acquire)
                     && (a.stop.load(Ordering::Acquire)

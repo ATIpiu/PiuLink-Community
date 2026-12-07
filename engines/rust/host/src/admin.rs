@@ -780,14 +780,19 @@ fn serve_connection(
     socket.set_write_timeout(Some(Duration::from_secs(4)))?;
     let connection = ServerConnection::new(tls)?;
     let mut stream = StreamOwned::new(connection, socket);
-    let Response(code, response) = handle(host, tokens, &mut BufReader::new(&mut stream), restart, credentials)
-        .unwrap_or_else(|_| (400, json!({"status": false})).into());
+    let Response(code, response) = if host.sessions.is_stopping() {
+        (503, json!({"status": false, "error": "restarting"})).into()
+    } else {
+        handle(host, tokens, &mut BufReader::new(&mut stream), restart, credentials)
+            .unwrap_or_else(|_| (400, json!({"status": false})).into())
+    };
     let reason = match code {
         200 => "OK",
         401 => "Unauthorized",
         403 => "Forbidden",
         409 => "Conflict",
         404 => "Not Found",
+        503 => "Service Unavailable",
         _ => "Bad Request",
     };
     let json;
@@ -818,6 +823,9 @@ pub fn start(host: Arc<Host>, listener: TcpListener, credentials: CredentialMode
         let tokens = Arc::new(csrf::Tokens::default());
         let credentials = Arc::new(credentials);
         for socket in listener.incoming().flatten() {
+            if host.sessions.is_stopping() {
+                break;
+            }
             if workers.fetch_add(1, Ordering::Relaxed) >= 16 {
                 workers.fetch_sub(1, Ordering::Relaxed);
                 continue;

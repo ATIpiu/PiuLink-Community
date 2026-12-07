@@ -1,10 +1,13 @@
 use std::{
     ffi::{c_char, c_void, CStr},
     ptr::null,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
 const RECHECK: Duration = Duration::from_secs(1);
+const WAKE_COOLDOWN: Duration = Duration::from_secs(2);
+static LAST_WAKE: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub(super) struct IdleDisplay<T> {
     display: Option<u32>,
@@ -50,6 +53,7 @@ type CfRef = *const c_void;
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     fn IOPMAssertionCreateWithName(kind: CfRef, level: u32, name: CfRef, id: *mut u32) -> i32;
+    fn IOPMAssertionDeclareUserActivity(name: CfRef, user_type: u32, id: *mut u32) -> i32;
     fn IOPMAssertionRelease(id: u32) -> i32;
 }
 
@@ -124,6 +128,33 @@ pub(super) fn display_can_stay_awake(display: u32) -> bool {
             && CFGetTypeID(user) == CFNumberGetTypeID()
             && CFNumberGetValue(user, SINT64, &mut uid) != 0
             && uid == i64::from(libc::geteuid())
+    }
+}
+
+pub(crate) fn wake_display() -> bool {
+    let now = Instant::now();
+    {
+        let mut last = LAST_WAKE.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|prev| now.duration_since(prev) < WAKE_COOLDOWN) {
+            return true;
+        }
+        *last = Some(now);
+    }
+    let Some(name) = OwnedCf::string(c"PiuLink remote display wake") else {
+        return false;
+    };
+    const IOPM_USER_ACTIVE_LOCAL: u32 = 0;
+    let mut id = 0;
+    let status =
+        unsafe { IOPMAssertionDeclareUserActivity(name.0, IOPM_USER_ACTIVE_LOCAL, &mut id) };
+    if status == 0 {
+        if id != 0 {
+            let _ = unsafe { IOPMAssertionRelease(id) };
+        }
+        true
+    } else {
+        eprintln!("Could not wake the capture display ({status:#x})");
+        false
     }
 }
 

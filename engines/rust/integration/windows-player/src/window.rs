@@ -156,48 +156,15 @@ impl Config {
     }
 
     fn setup(&self) -> io::Result<SetupRequest<'_>> {
-        let codec = match self.codec.as_str() {
-            "auto" if self.enable_yuv444 => self
-                .server_codec_modes
-                .and_then(|modes| VideoProfile::preferred_444_codec(modes, self.hdr))
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "The host did not advertise a compatible 4:4:4 codec",
-                    )
-                })?,
-            "auto"
-                if self.hdr
-                    && self
-                        .server_codec_modes
-                        .is_some_and(|modes| modes & 0x200 == 0 && modes & 0x20000 != 0) =>
-            {
-                Codec::Av1
-            }
-            "auto" if self.hdr => Codec::Hevc,
-            "auto"
-                if self
-                    .server_codec_modes
-                    .is_some_and(|modes| modes & 0x0100 != 0)
-                    && Decoder::supports_hardware(
-                        Codec::Hevc,
-                        self.width,
-                        self.height,
-                        self.fps,
-                    ) =>
-            {
-                Codec::Hevc
-            }
-            "auto" | "H.264" => Codec::H264,
-            "HEVC" => Codec::Hevc,
-            "AV1" => Codec::Av1,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Unsupported video codec",
-                ))
-            }
-        };
+        let hevc_hw =
+            Decoder::supports_hardware(Codec::Hevc, self.width, self.height, self.fps);
+        let codec = resolve_video_codec(
+            &self.codec,
+            self.server_codec_modes,
+            self.hdr,
+            self.enable_yuv444,
+            hevc_hw,
+        )?;
         let mut version = [7, 1, 450, -1];
         if let Some(value) = &self.app_version {
             if value.split('.').count() == 3 {
@@ -2424,5 +2391,104 @@ impl Bitmap {
             height: frame.height as i32,
             pixels,
         }
+    }
+}
+
+fn resolve_video_codec(
+    requested: &str,
+    server_codec_modes: Option<u32>,
+    hdr: bool,
+    enable_yuv444: bool,
+    hevc_hw: bool,
+) -> io::Result<Codec> {
+    match requested {
+        "auto" if enable_yuv444 => server_codec_modes
+            .and_then(|modes| VideoProfile::preferred_444_codec(modes, hdr))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "The host did not advertise a compatible 4:4:4 codec",
+                )
+            }),
+        "auto"
+            if hdr
+                && server_codec_modes
+                    .is_some_and(|modes| modes & 0x0200 == 0 && modes & 0x020000 != 0) =>
+        {
+            Ok(Codec::Av1)
+        }
+        "auto" if hdr => Ok(Codec::Hevc),
+        "auto" if server_codec_modes.is_some_and(|modes| modes & 0x0100 != 0) && hevc_hw => {
+            Ok(Codec::Hevc)
+        }
+        "auto" | "H.264" => Ok(Codec::H264),
+        "HEVC" => {
+            if !hdr
+                && !enable_yuv444
+                && server_codec_modes.is_some_and(|modes| modes & 0x0100 == 0)
+            {
+                Ok(Codec::H264)
+            } else {
+                Ok(Codec::Hevc)
+            }
+        }
+        "AV1" => {
+            let av1_mask = match (hdr, enable_yuv444) {
+                (false, false) => 0x010000,
+                (true, false) => 0x020000,
+                (false, true) => 0x200000,
+                (true, true) => 0x400000,
+            };
+            if server_codec_modes.is_some_and(|modes| modes & av1_mask == 0) {
+                resolve_video_codec("auto", server_codec_modes, hdr, enable_yuv444, hevc_hw)
+            } else {
+                Ok(Codec::Av1)
+            }
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Unsupported video codec",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod codec_tests {
+    use super::*;
+
+    #[test]
+    fn auto_and_av1_fallback_when_host_lacks_av1() {
+        // macOS M4 host: H.264 + HEVC + HEVC Main10 + HEVC 4:4:4, no AV1 bits.
+        let mac_m4_modes = Some(0x180301);
+        assert_eq!(
+            resolve_video_codec("AV1", mac_m4_modes, false, false, true).unwrap(),
+            Codec::Hevc
+        );
+        assert_eq!(
+            resolve_video_codec("AV1", mac_m4_modes, false, false, false).unwrap(),
+            Codec::H264
+        );
+        assert_eq!(
+            resolve_video_codec("auto", mac_m4_modes, false, false, true).unwrap(),
+            Codec::Hevc
+        );
+        assert_eq!(
+            resolve_video_codec("auto", mac_m4_modes, true, false, true).unwrap(),
+            Codec::Hevc
+        );
+        // Host supporting AV1 SDR keeps AV1 when explicitly selected.
+        assert_eq!(
+            resolve_video_codec("AV1", Some(0x010301), false, false, true).unwrap(),
+            Codec::Av1
+        );
+        // Host supporting only H.264 falls back from HEVC/AV1 to H.264.
+        assert_eq!(
+            resolve_video_codec("HEVC", Some(0x0001), false, false, true).unwrap(),
+            Codec::H264
+        );
+        assert_eq!(
+            resolve_video_codec("AV1", Some(0x0001), false, false, true).unwrap(),
+            Codec::H264
+        );
     }
 }
