@@ -169,7 +169,7 @@ sunshine_name = PiuLink Linux $(hostname -s)
 port = 48989
 origin_web_ui_allowed = pc
 upnp = disabled
-address_family = ipv4
+address_family = both
 install_steam_drivers = disabled
 lan_encryption_mode = 1
 EOF
@@ -193,7 +193,7 @@ EOF
         export PIULINK_OUTPUT_INDEX="$capture_output"
     fi
     options=(
-        "port=$host_port" "origin_web_ui_allowed=pc" "upnp=disabled" "address_family=ipv4" "lan_encryption_mode=1"
+        "port=$host_port" "origin_web_ui_allowed=pc" "upnp=disabled" "address_family=both" "lan_encryption_mode=1"
         "capture=$capture" "output_name=$capture_output"
         "file_apps=$PIULINK_ENGINE_CONFIG/apps.json"
     )

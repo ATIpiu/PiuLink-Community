@@ -1233,7 +1233,7 @@ impl Dialog {
             guide,
         );
         self.muted(
-            "串流快捷键：Ctrl + Alt + Shift + Q 断开 · X 全屏 · S 性能统计",
+            "串流快捷键：Ctrl + Alt + Shift + Q 断开 · X 全屏 · Z 释放鼠标 · S 性能统计",
             label(240, 244, 464, 24),
             guide,
         );

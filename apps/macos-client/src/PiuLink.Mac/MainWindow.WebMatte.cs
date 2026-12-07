@@ -402,7 +402,10 @@ public sealed partial class MainWindow
                     }
                     return;
                 case "history":
-                    webHistory = saved.SelectMany(host => HistoryFor(host).Select(entry => (Host: host, Entry: entry)))
+                    Guid? historyHostId = Guid.TryParse(Text("id"), out var parsedHistoryHostId) ? parsedHistoryHostId : null;
+                    webHistory = saved
+                        .Where(host => historyHostId is null || host.Id == historyHostId)
+                        .SelectMany(host => HistoryFor(host).Select(entry => (Host: host, Entry: entry)))
                         .OrderByDescending(item => item.Entry.ConnectedAt).Take(30).ToArray();
                     OpenWebModal("history");
                     return;

@@ -2015,7 +2015,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             return true;
         }
 
-        if (streamMenuOpen && (keyCode == KeyEvent.KEYCODE_BACK || gamepadBack)) {
+        if (streamMenuOpen && (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE || gamepadBack)) {
             if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
                 if (gamepadBack) {
                     suppressOverlayFallbackUntilMs = SystemClock.uptimeMillis() + 750;
@@ -2028,7 +2028,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
 
         if (shortcutRailOpen && (keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
-                keyCode == KeyEvent.KEYCODE_BACK || gamepadBack)) {
+                keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE || gamepadBack)) {
             if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
                 if (gamepadBack) {
                     suppressOverlayFallbackUntilMs = SystemClock.uptimeMillis() + 750;
@@ -3985,11 +3985,26 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         finish();
     }
 
+    private AlertDialog leaveConfirmDialog;
+
     private void confirmTvLeave() {
+        confirmLeaveStream();
+    }
+
+    private void confirmLeaveStream() {
+        if (leavingStream || isFinishing() || isDestroyed()) return;
+        if (leaveConfirmDialog != null && leaveConfirmDialog.isShowing()) return;
         AlertDialog dialog = com.limelight.utils.ReminderPreferences.confirm(this, R.string.tv_leave_title,
                 getText(R.string.tv_leave_title), getText(R.string.tv_leave_message), R.string.stream_disconnect,
-                R.string.tv_continue_stream, this::disconnectFromStreamMenu, null);
-        if (dialog != null) dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();
+                R.string.tv_continue_stream, this::disconnectFromStreamMenu,
+                () -> { if (streamView != null) streamView.requestFocus(); });
+        leaveConfirmDialog = dialog;
+        if (dialog != null) {
+            dialog.setOnDismissListener(d -> {
+                if (leaveConfirmDialog == dialog) leaveConfirmDialog = null;
+            });
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();
+        }
     }
 
     public static void disconnectBackgroundStream(String session) {
@@ -5401,6 +5416,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
         if (television && connected && !leavingStream) {
             disconnectFromStreamMenu();
+            return;
+        }
+        if (!television && connected && !leavingStream) {
+            confirmLeaveStream();
             return;
         }
         // Cleanup may already be running or stalled. It must never keep the stream Activity

@@ -5,7 +5,7 @@ namespace PiuLink.Host.Core.Diagnostics;
 public sealed class SunshineProbe
 {
     public const string IndependentSunshine = "Waiting for independent Sunshine";
-    private static readonly string[] KnownServiceNames = ["SunshineService", "sunshinesvc"];
+    private static readonly string[] KnownServiceNames = ["PiuLinkStreamService", "SunshineService", "sunshinesvc"];
     private readonly IProcessRunner _processRunner;
     private readonly Func<string?> _executableLocator;
 

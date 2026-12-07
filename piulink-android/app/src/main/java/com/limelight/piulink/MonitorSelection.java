@@ -255,7 +255,7 @@ public final class MonitorSelection {
             }
             if (!prefs.smartDisplay) return new DisplayInventoryClient.Mode(prefs.width, prefs.height, fps);
             DisplayInventoryClient.Mode stream = AutoBitratePolicy.physicalMode(AutoBitrateManager.routeFor(activity, address),
-                    display.width, display.height, prefs.autoBitrate, prefs.autoBitrateMode, prefs.saveDataOnMeteredNetwork);
+                    display.width, display.height, prefs.fps, prefs.autoBitrate, prefs.autoBitrateMode, prefs.saveDataOnMeteredNetwork);
             if (fps != prefs.fps && fps > 0) {
                 stream = new DisplayInventoryClient.Mode(stream.width, stream.height, fps);
             }
@@ -268,7 +268,7 @@ public final class MonitorSelection {
             return AutoBitratePolicy.fitTvOutput(stream, outputs);
         }
         DisplayInventoryClient.Mode stream = AutoBitratePolicy.physicalMode(AutoBitrateManager.routeFor(activity, address),
-                display.width, display.height, prefs.autoBitrate, prefs.autoBitrateMode, prefs.saveDataOnMeteredNetwork);
+                display.width, display.height, prefs.fps, prefs.autoBitrate, prefs.autoBitrateMode, prefs.saveDataOnMeteredNetwork);
         if (!prefs.autoBitrate || !com.limelight.utils.UiHelper.isTelevision(activity)) return stream;
         List<DisplayInventoryClient.Mode> outputs = new ArrayList<>();
         for (Display.Mode mode : activity.getWindowManager().getDefaultDisplay().getSupportedModes()) {
@@ -1346,11 +1346,15 @@ public final class MonitorSelection {
                                          int scalePercent, String accessPassword, boolean askOwner) {
         String uuid = hostId.length() >= 36 ? hostId.substring(0, 36) : hostId;
         final DisplayPreparationState lease;
+        GuardedSelection guarded = (GuardedSelection) selected;
         synchronized (MonitorSelection.class) {
-            if (!isCurrent(activity, selected)) return;
+            if (!isCurrent(activity, selected)) {
+                if (guarded.progress != null && guarded.progress.isActive()) guarded.progress.dismiss();
+                guarded.progress = null;
+                return;
+            }
             lease = preparations.start(activity, hostAddress);
         }
-        GuardedSelection guarded = (GuardedSelection) selected;
         final ReminderNotifications.Progress preparing;
         if (guarded.progress != null && guarded.progress.isActive()) {
             preparing = guarded.progress;

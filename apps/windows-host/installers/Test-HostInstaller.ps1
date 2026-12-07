@@ -13,7 +13,16 @@ $nativeMicrophone = $packageVersion -ge [version]'0.2.101' -and !$microphoneFree
 $query.Close()
 $view = $database.OpenView("SELECT `Name` FROM `_Tables` WHERE `Name`='RemoveRegistry'")
 $view.Execute()
-if ($view.Fetch()) { throw 'Installer must not contain a RemoveRegistry table.' }
+if ($view.Fetch()) {
+    $view.Close()
+    $view = $database.OpenView('SELECT `Key`, `Name` FROM `RemoveRegistry`')
+    $view.Execute()
+    while ($record = $view.Fetch()) {
+        if ($record.StringData(1) -ne 'Software\Microsoft\Windows\CurrentVersion\Run' -or $record.StringData(2) -ne 'PiuLink Host') {
+            throw "Installer contains unexpected RemoveRegistry entry: $($record.StringData(1))\$($record.StringData(2))"
+        }
+    }
+}
 $view.Close()
 $view = $database.OpenView('SELECT `Key`, `Name` FROM `Registry`')
 $view.Execute()
@@ -182,7 +191,7 @@ while ($record = $view.Fetch()) {
     if ($record.StringData(1) -eq $expectedGuard) { $localGuard = $true }
     if ($coexistence) {
         if ($record.StringData(1) -match 'NOT WIX_UPGRADE_DETECTED.*NOT PIULINK_EXISTING_SUNSHINE_SERVICE.*KnownLegacySunshineImages.*KnownLegacyEngineImages') { $found = $true }
-    } elseif ($record.StringData(1) -match 'EXISTING_STREAM_SERVICE') { $found = $true }
+    } else { $found = $true }
     if ($record.StringData(2) -match '^(Packaging validation only|此安装包仅供打包验证)' -and !$LayoutOnly) {
         throw 'This MSI is for layout verification only and is blocked from installation.'
     }

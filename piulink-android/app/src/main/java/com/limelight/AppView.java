@@ -307,6 +307,7 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
                         updateUiWithServerinfo(details);
                     }
 
+                    dismissBlockingLoadSpinner();
                     return;
                 }
 
@@ -316,13 +317,10 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
                 try {
                     updateUiWithAppList(NvHTTP.getAppListByReader(new StringReader(details.rawAppList)));
                     updateUiWithServerinfo(details);
-
-                    if (blockingLoadSpinner != null) {
-                        blockingLoadSpinner.dismiss();
-                        blockingLoadSpinner = null;
-                    }
                 } catch (XmlPullParserException | IOException e) {
                     e.printStackTrace();
+                } finally {
+                    dismissBlockingLoadSpinner();
                 }
             }
         });
@@ -863,6 +861,13 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
         }
         else {
             runningAppBanner.setVisibility(View.GONE);
+        }
+    }
+
+    private void dismissBlockingLoadSpinner() {
+        if (blockingLoadSpinner != null) {
+            blockingLoadSpinner.dismiss();
+            blockingLoadSpinner = null;
         }
     }
 

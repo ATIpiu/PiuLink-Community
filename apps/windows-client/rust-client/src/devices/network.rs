@@ -46,16 +46,19 @@ pub(super) fn discover(cancelled: &AtomicBool) -> Result<Vec<Device>, String> {
                         host: ip.clone(),
                         port: scan_port,
                     };
-                    let info = server_info(agent, &endpoint, parse_discovery);
-                    if let Some(name) = info {
-                        let name = name.unwrap_or_else(|| ip.clone());
+                    let info = server_info(agent, &endpoint, parse_discovery_info);
+                    if let Some(info) = info {
+                        let name = info.name.unwrap_or_else(|| ip.clone());
                         let saved_address = endpoint.moonlight_target();
                         if tx
-                            .send(Device {
-                                name,
-                                address: saved_address,
-                                ..Device::default()
-                            })
+                            .send((
+                                info.unique_id,
+                                Device {
+                                    name,
+                                    address: saved_address,
+                                    ..Device::default()
+                                },
+                            ))
                             .is_err()
                         {
                             break;
@@ -67,8 +70,18 @@ pub(super) fn discover(cancelled: &AtomicBool) -> Result<Vec<Device>, String> {
     });
     check_cancelled(cancelled)?;
     drop(tx);
-    let mut devices: Vec<_> = rx.into_iter().collect();
-    devices.sort_by_cached_key(|device| (device.name.to_lowercase(), device.address.clone()));
+    let mut entries: Vec<_> = rx.into_iter().collect();
+    entries.sort_by_cached_key(|(_, device)| (device.name.to_lowercase(), device.address.clone()));
+    let mut seen_hosts = std::collections::HashSet::new();
+    let mut devices = Vec::with_capacity(entries.len());
+    for (unique_id, device) in entries {
+        if let Some(id) = unique_id.map(|id| id.to_ascii_lowercase()) {
+            if !seen_hosts.insert(id) {
+                continue;
+            }
+        }
+        devices.push(device);
+    }
     Ok(devices)
 }
 
@@ -170,7 +183,17 @@ fn server_info<T>(
     parse(&roxmltree::Document::parse(&xml).ok()?)
 }
 
+struct DiscoveryInfo {
+    name: Option<String>,
+    unique_id: Option<String>,
+}
+
+#[cfg(test)]
 fn parse_discovery(xml: &roxmltree::Document<'_>) -> Option<Option<String>> {
+    parse_discovery_info(xml).map(|info| info.name)
+}
+
+fn parse_discovery_info(xml: &roxmltree::Document<'_>) -> Option<DiscoveryInfo> {
     let value = |tag| {
         xml.descendants()
             .find(|node| node.has_tag_name(tag))
@@ -179,7 +202,21 @@ fn parse_discovery(xml: &roxmltree::Document<'_>) -> Option<Option<String>> {
             .filter(|text| !text.is_empty())
     };
     value("appversion")?;
-    Some(value("hostname").map(str::to_owned))
+    Some(DiscoveryInfo {
+        name: value("hostname").map(str::to_owned),
+        unique_id: value("uniqueid").map(str::to_owned),
+    })
+}
+
+pub(super) fn read_host_id(endpoint: &Endpoint, cancelled: &AtomicBool) -> Option<Uuid> {
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    server_info(
+        &direct_http(Duration::from_millis(800)),
+        endpoint,
+        parse_host_id,
+    )
 }
 
 fn parse_host_id(xml: &roxmltree::Document<'_>) -> Option<Uuid> {

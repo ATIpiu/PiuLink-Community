@@ -28,13 +28,11 @@ public sealed class TailscaleProbe
         }
 
         ProcessResult result;
+        TailscaleProbeResult? parsed = null;
+        string? parseError = null;
         try
         {
-            result = await _processRunner.RunAsync(
-                executable,
-                ["status", "--json", "--peers=false"],
-                TimeSpan.FromSeconds(8),
-                cancellationToken);
+            (result, parsed, parseError) = await ReadStatusAsync(executable, attempts: 3, cancellationToken);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -44,27 +42,99 @@ public sealed class TailscaleProbe
                 null);
         }
 
+        if (parsed is not null)
+        {
+            return parsed;
+        }
+
         if (!result.Succeeded)
         {
-            var detail = result.TimedOut ? "Status check timed out." : FirstUsefulLine(result.StandardError);
+            var detail = result.TimedOut
+                ? "Status check timed out."
+                : FirstUsefulLine(result.StandardError, result.StandardOutput);
             return new TailscaleProbeResult(
                 new ComponentHealth("Tailscale", ComponentState.NeedsAttention, "Installed; sign-in or service required", detail),
                 null,
                 null);
         }
 
+        return new TailscaleProbeResult(
+            new ComponentHealth(
+                "Tailscale",
+                ComponentState.NeedsAttention,
+                "Status output was not valid JSON",
+                parseError ?? FirstUsefulLine(result.StandardOutput, result.StandardError)),
+            null,
+            null);
+    }
+
+    private async Task<(ProcessResult Result, TailscaleProbeResult? Parsed, string? ParseError)> ReadStatusAsync(
+        string executable,
+        int attempts,
+        CancellationToken cancellationToken)
+    {
+        ProcessResult result = new(-1, string.Empty, string.Empty, false);
+        string? parseError = null;
+        for (var attempt = 0; attempt < attempts; attempt++)
+        {
+            result = await _processRunner.RunAsync(
+                executable,
+                ["status", "--json", "--peers=false"],
+                TimeSpan.FromSeconds(8),
+                cancellationToken);
+            if (TryParseStatus(result.StandardOutput, result.Succeeded, out var parsed, out parseError))
+            {
+                return (result, parsed, null);
+            }
+
+            if (attempt + 1 < attempts)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(250 * (attempt + 1)), cancellationToken);
+            }
+        }
+
+        return (result, null, parseError);
+    }
+
+    private static bool TryParseStatus(
+        string output,
+        bool processSucceeded,
+        out TailscaleProbeResult? parsed,
+        out string? errorDetail)
+    {
+        parsed = null;
+        errorDetail = null;
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            errorDetail = "Tailscale status returned empty output.";
+            return false;
+        }
+
         try
         {
-            using var document = JsonDocument.Parse(result.StandardOutput);
+            using var document = JsonDocument.Parse(output);
             var root = document.RootElement;
-            var state = ReadString(root, "BackendState") ?? "Unknown";
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                errorDetail = "Tailscale status output was not a JSON object.";
+                return false;
+            }
+
+            var rawState = ReadString(root, "BackendState");
+            if (!processSucceeded && rawState is null)
+            {
+                errorDetail = "Tailscale status failed without a BackendState.";
+                return false;
+            }
+
+            var state = rawState ?? "Unknown";
             var ip = ReadFirstArrayString(root, "TailscaleIPs");
-            var deviceName = root.TryGetProperty("Self", out var self)
+            var deviceName = root.TryGetProperty("Self", out var self) && self.ValueKind == JsonValueKind.Object
                 ? ReadString(self, "HostName") ?? ReadString(self, "DNSName")?.TrimEnd('.')
                 : null;
             var ready = state.Equals("Running", StringComparison.OrdinalIgnoreCase) && ip is not null;
 
-            return new TailscaleProbeResult(
+            parsed = new TailscaleProbeResult(
                 new ComponentHealth(
                     "Tailscale",
                     ready ? ComponentState.Ready : ComponentState.NeedsAttention,
@@ -72,13 +142,15 @@ public sealed class TailscaleProbe
                     ready ? null : "Use PiuLink's private-network guide to complete sign-in."),
                 ip,
                 deviceName);
+            return true;
         }
         catch (JsonException exception)
         {
-            return new TailscaleProbeResult(
-                new ComponentHealth("Tailscale", ComponentState.NeedsAttention, "Status output was not valid JSON", exception.Message),
-                null,
-                null);
+            var firstLine = FirstUsefulLine(output);
+            errorDetail = !firstLine.StartsWith('{') && !firstLine.StartsWith('[')
+                ? firstLine
+                : exception.Message;
+            return false;
         }
     }
 
@@ -105,7 +177,9 @@ public sealed class TailscaleProbe
         return null;
     }
 
-    private static string FirstUsefulLine(string text) =>
-        text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault()
+    private static string FirstUsefulLine(params string[] values) =>
+        values
+            .SelectMany(value => value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            .FirstOrDefault()
         ?? "No diagnostic detail was returned.";
 }

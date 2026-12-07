@@ -77,7 +77,7 @@ Headless 模式通过私有 X11 连接接收已配对串流的键盘和鼠标事
 - Android 的 SSH 设备授权发出请求后，运行 `piulink-host ssh-pending` 查看设备、来源和公钥指纹。核对设备公钥后，使用 `piulink-host ssh-approve <request-id> <ssh-key-fingerprint>` 进行本机批准。持续终端会话要求 SSH 命令环境中的 `PATH` 能找到 `tmux`。
 - `piulink-host clients`、`piulink-host config` 和 `journalctl --user -u piulink-host.service` 可检查已配对设备、有效配置和日志。诊断同时列出网卡、MAC、地址、Tailscale 接口和输入设备权限。
 
-管理 API 由 Sunshine 的本机访问策略限制。Companion 的显示和传输接口用 Sunshine 的同一主机证书，并验证对端仍然是已启用的配对证书。Linux 版使用 IPv4 监听，关闭 UPnP，局域网按客户端能力协商串流加密。SSH 信息与待批准请求兼容当前 Android 客户端的局域网 HTTP 接口，写入 OpenSSH 公钥必须在 Host 本机批准。
+管理 API 由 Sunshine 的本机访问策略限制。Companion 的显示和传输接口用 Sunshine 的同一主机证书，并验证对端仍然是已启用的配对证书。Linux 版使用 IPv4/IPv6 双栈监听，关闭 UPnP，局域网按客户端能力协商串流加密。SSH 信息与待批准请求兼容当前 Android 客户端的局域网 HTTP 接口，写入 OpenSSH 公钥必须在 Host 本机批准。
 
 本版使用项目固定版本的上游 Sunshine AppImage。Windows 定制引擎的内容自适应码率、显示租约和活动串流遥测还需要 Linux 引擎构建及独立验证。 [本次使用的 Sunshine 版本](https://github.com/LizardByte/Sunshine/releases/tag/v2026.516.143833)
 

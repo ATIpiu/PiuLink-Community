@@ -629,9 +629,18 @@ public sealed partial class MainWindow : Window
     internal async Task<int> SaveDiscoveredHostsAsync(IReadOnlyList<DiscoveredHost> found)
     {
         var known = new HashSet<string>(saved.Select(host => host.Address), StringComparer.OrdinalIgnoreCase);
-        var additions = found.Where(host => known.Add(host.Address))
-            .Select(host => new HostProfile(Guid.NewGuid(), host.Name, host.Address, DateTimeOffset.UtcNow)).ToArray();
-        if (additions.Length == 0) return 0;
+        var knownNames = new HashSet<string>(
+            saved.Select(host => host.Name.Trim()).Where(name => name.Length > 0),
+            StringComparer.OrdinalIgnoreCase);
+        var additions = new List<HostProfile>();
+        foreach (var host in found)
+        {
+            if (!known.Add(host.Address)) continue;
+            var trimmedName = host.Name.Trim();
+            if (trimmedName.Length > 0 && !knownNames.Add(trimmedName)) continue;
+            additions.Add(new HostProfile(Guid.NewGuid(), host.Name, host.Address, DateTimeOffset.UtcNow));
+        }
+        if (additions.Count == 0) return 0;
 
         var next = saved.Concat(additions).ToList();
         await repository.SaveAsync(next, lifetime.Token);
@@ -644,13 +653,18 @@ public sealed partial class MainWindow : Window
             UpdateControls();
         }
         else RenderHosts(additions[0].Id);
-        return additions.Length;
+        return additions.Count;
     }
 
     internal static DiscoveredHost[] MergeDiscoveredHosts(IEnumerable<DiscoveredHost> hosts, IReadOnlySet<string> known) =>
         hosts.OrderByDescending(host => known.Contains(host.Address))
             .ThenBy(host => host.Address.StartsWith('['))
-            .DistinctBy(host => host.HostId is { } id ? $"id:{id:D}" : $"address:{host.Address}", StringComparer.OrdinalIgnoreCase)
+            .DistinctBy(host => host.HostId is { } id
+                ? $"id:{id:D}"
+                : !string.IsNullOrWhiteSpace(host.Name)
+                    ? $"name:{host.Name.Trim()}"
+                    : $"address:{host.Address}",
+                StringComparer.OrdinalIgnoreCase)
             .OrderBy(host => host.Name).ToArray();
 
     private Task AddHost(bool useP2p) => AddHost(address.Text, name.Text, useP2p, lifetime.Token);

@@ -507,6 +507,11 @@ public sealed class DisplayCompanionServer : IDisposable
                     {
                         await WriteResponseAsync(stream, 409, new { error = "display_recovering", retrySamePermit = PrepareAuthorizedDevice is not null }, cancellationToken);
                     }
+                    catch (InvalidOperationException exception) when (
+                        exception.Message.Contains("does not support this resolution and refresh rate", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await WriteResponseAsync(stream, 409, new { error = "unsupported_display_mode" }, cancellationToken);
+                    }
                     catch (Exception exception) when (exception is not OperationCanceledException)
                     {
                         await WriteResponseAsync(stream, 503,

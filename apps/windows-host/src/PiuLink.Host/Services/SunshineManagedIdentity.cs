@@ -137,15 +137,15 @@ internal sealed class SunshineManagedIdentity
         return string.Join(
             Environment.NewLine,
             "$ErrorActionPreference = 'Stop'",
-            "$service = Get-Service -Name 'SunshineService' -ErrorAction Stop",
-            "if ($service.Status -ne 'Stopped') { Stop-Service -Name 'SunshineService' -Force -ErrorAction Stop }",
+            "$service = Get-Service -Name 'PiuLinkStreamService' -ErrorAction Stop",
+            "if ($service.Status -ne 'Stopped') { Stop-Service -Name 'PiuLinkStreamService' -Force -ErrorAction Stop }",
             "try {",
             $"  $configPath = {Quote(configPath)}",
             "  $configDirectory = Split-Path -Parent $configPath",
             "  [System.IO.Directory]::CreateDirectory($configDirectory) | Out-Null",
             "  $lines = if ([System.IO.File]::Exists($configPath)) { [System.IO.File]::ReadAllLines($configPath) } else { @() }",
-            "  $lines = @($lines | Where-Object { $_ -notmatch '^\\s*system_tray\\s*=' })",
-            "  $updatedConfig = (@($lines) + 'system_tray = false') -join [Environment]::NewLine",
+            "  $lines = @($lines | Where-Object { $_ -notmatch '^\\s*(system_tray|address_family)\\s*=' })",
+            "  $updatedConfig = (@($lines) + 'system_tray = false' + 'address_family = both') -join [Environment]::NewLine",
             "  $updatedConfig += [Environment]::NewLine",
             "  [System.IO.File]::WriteAllText($configPath, $updatedConfig, [System.Text.UTF8Encoding]::new($false))",
             $"  Push-Location -LiteralPath {Quote(sunshineDirectory)}",
@@ -155,7 +155,7 @@ internal sealed class SunshineManagedIdentity
             "  } finally { Pop-Location }",
             "}",
             "finally {",
-            "  Start-Service -Name 'SunshineService' -ErrorAction Stop",
+            "  Start-Service -Name 'PiuLinkStreamService' -ErrorAction Stop",
             "}");
     }
 }

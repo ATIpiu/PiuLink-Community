@@ -82,7 +82,7 @@ public class ComputerDatabaseManager {
     }
 
     public void deleteComputer(ComputerDetails details) {
-        computerDb.delete(COMPUTER_TABLE_NAME, COMPUTER_UUID_COLUMN_NAME+"=?", new String[]{details.uuid});
+        computerDb.delete(COMPUTER_TABLE_NAME, COMPUTER_UUID_COLUMN_NAME+"=? COLLATE NOCASE", new String[]{details.uuid});
     }
 
     public static JSONObject tupleToJson(ComputerDetails.AddressTuple tuple) throws JSONException {
@@ -221,7 +221,7 @@ public class ComputerDatabaseManager {
      */
     public ComputerDetails getComputerByUUID(String uuid) {
         try (final Cursor c = computerDb.query(
-                COMPUTER_TABLE_NAME, null, COMPUTER_UUID_COLUMN_NAME+"=?",
+                COMPUTER_TABLE_NAME, null, COMPUTER_UUID_COLUMN_NAME+"=? COLLATE NOCASE",
                 new String[]{ uuid }, null, null, null)
         ) {
             if (!c.moveToFirst()) {

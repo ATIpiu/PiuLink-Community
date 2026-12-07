@@ -10,7 +10,7 @@ index d249d76..49c4417 100644
  #import "CryptoManager.h"
  #import "HttpManager.h"
  #import "Utils.h"
-@@ -20,6 +21,64 @@
+@@ -20,6 +21,69 @@
  #include <sys/socket.h>
  #include <netdb.h>
  
@@ -58,15 +58,20 @@ index d249d76..49c4417 100644
 +    NSMutableArray* result = [NSMutableArray array];
 +    for (NSString* ip in ips) {
 +        if (![ip isKindOfClass:NSString.class]) continue;
++        NSRange hostRange, portRange;
++        if (![Utils parseAddressPortString:ip address:&hostRange port:&portRange]) continue;
++        NSString* host = [ip substringWithRange:hostRange];
++        NSString* portSuffix = portRange.location != NSNotFound ? [@":" stringByAppendingString:[ip substringWithRange:portRange]] : @"";
 +        struct in_addr v4;
 +        struct in6_addr v6;
-+        if (inet_pton(AF_INET, ip.UTF8String, &v4) == 1) {
++        if (inet_pton(AF_INET, host.UTF8String, &v4) == 1) {
 +            uint32_t n = ntohl(v4.s_addr);
-+            if ((n >> 24) != 127 && (n >> 24) != 0 && (n >> 24) < 224 && (n >> 16) != 0xa9fe) [result addObject:ip];
++            if ((n >> 24) != 127 && (n >> 24) != 0 && (n >> 24) < 224 && (n >> 16) != 0xa9fe)
++                [result addObject:[host stringByAppendingString:portSuffix]];
 +        }
-+        else if (inet_pton(AF_INET6, ip.UTF8String, &v6) == 1 &&
++        else if (inet_pton(AF_INET6, host.UTF8String, &v6) == 1 &&
 +                 ((v6.s6_addr[0] >> 5) == 1 || (v6.s6_addr[0] & 0xfe) == 0xfc))
-+            [result addObject:[NSString stringWithFormat:@"[%@]", ip]];
++            [result addObject:[NSString stringWithFormat:@"[%@]%@", host, portSuffix]];
 +    }
 +    return result;
 +}

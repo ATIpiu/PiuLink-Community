@@ -1022,9 +1022,13 @@ fn spawn_action(mut state: Signal<MatteUiState>, action: Action, status_msg: &st
         if s.busy {
             return;
         }
+        let is_apps = matches!(action, Action::Apps(_));
+        let is_displays = matches!(action, Action::Displays(_));
         let cancel = Arc::new(AtomicBool::new(false));
         s.active_cancel = Some(cancel.clone());
         s.busy = true;
+        s.apps_loading = is_apps;
+        s.displays_loading = is_displays;
         s.error.clear();
         s.connection_text = status_msg.to_string();
         (s.tx.clone(), cancel)
@@ -2019,6 +2023,7 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                         id: "p-feature-menu",
                                         class: "p-icon-button p-hero-more",
                                         disabled: busy && !connecting,
+                                        title: String::from(if busy && !connecting { "当前有其他操作正在进行，请稍候" } else { "更多操作" }),
                                         "aria-label": "{dev_name_menu}的更多操作",
                                         onclick: move |e| {
                                             e.stop_propagation();
@@ -2044,6 +2049,7 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                     id: "p-connect-main",
                                                     class: "p-btn p-primary p-connect-button",
                                                     disabled: busy,
+                                                    title: String::from(if busy { "当前有连接或操作正在进行" } else { "开始桌面串流" }),
                                                     onclick: move |_| {
                                                         start_stream(state, target.clone(), "Desktop".to_string(), None, None);
                                                     },
@@ -2208,6 +2214,7 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                             r#type: "button",
                             class: "p-btn p-primary",
                             disabled: busy,
+                            title: String::from(if busy { "当前有其他操作正在进行" } else { "允许此设备连接本机" }),
                             onclick: move |_| {
                                 state.write().local_host_busy = true;
                                 let exe = exe_approve.clone();
@@ -2242,6 +2249,7 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                                     r#type: "checkbox",
                                     "aria-label": "开启邀请",
                                     disabled: busy || !host.installed,
+                                    title: String::from(if !host.installed { "请先安装本机 Host 服务" } else if busy { "当前有其他操作正在进行" } else { "切换远程邀请开关" }),
                                     checked: host.enabled,
                                     onchange: move |e| {
                                         let turn_on = e.checked();
@@ -2515,9 +2523,10 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                 onclick: move |_| {
                     let mut st = state.write();
                     st.menu_open = false;
-                    st.apps_loading = true;
-                    st.app_filter = AppFilter::All;
-                    st.app_search.clear();
+                    if !st.busy {
+                        st.app_filter = AppFilter::All;
+                        st.app_search.clear();
+                    }
                     drop(st);
                     spawn_action(state, Action::Apps(t_apps.clone()), "正在读取远端应用…");
                 },
@@ -2546,7 +2555,6 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                 onclick: move |_| {
                     let mut st = state.write();
                     st.menu_open = false;
-                    st.displays_loading = true;
                     drop(st);
                     spawn_action(state, Action::Displays(t_disp.clone()), "正在读取显示器列表…");
                 },
@@ -2833,6 +2841,7 @@ fn render_host_invite_qr_modal(mut state: Signal<MatteUiState>) -> Element {
                                 r#type: "button",
                                 class: "p-btn p-ghost",
                                 disabled: busy || !host.ready,
+                                title: String::from(if !host.ready { "本机 Host 服务未就绪" } else if busy { "当前有其他操作正在进行" } else { "生成新的邀请二维码与链接" }),
                                 onclick: move |_| {
                                     state.write().local_host_busy = true;
                                     state.write().invite_copied = false;
@@ -3112,6 +3121,7 @@ fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> Element {
                             r#type: "button",
                             class: "p-list-item",
                             disabled: busy,
+                            title: String::from(if busy { "当前有其他操作正在进行" } else { "扫描同一局域网内正在运行的 PiuLink Host" }),
                             onclick: move |_| {
                                 spawn_action(state, Action::Discover, "正在局域网发现电脑…");
                             },
@@ -3126,6 +3136,7 @@ fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> Element {
                             r#type: "button",
                             class: "p-list-item",
                             disabled: busy,
+                            title: String::from(if busy { "当前有其他操作正在进行" } else { "扫描同一局域网内正在运行的 PiuLink Host" }),
                             onclick: move |_| match routes::connection_history(None) {
                                 Ok(entries) => {
                                     let mut st = state.write();
@@ -3165,6 +3176,7 @@ fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> Element {
                 form: "p-new-form",
                 class: "p-btn p-primary",
                 disabled: !can_submit,
+                title: String::from(if busy { "正在验证，请稍候" } else if !can_submit { "请填写完整的设备名称和地址或邀请链接" } else { "" }),
                 if busy {
                     "正在验证…"
                 } else if tab == NewConnTab::Invite {
@@ -3538,6 +3550,7 @@ fn render_edit_device_modal(mut state: Signal<MatteUiState>) -> Element {
                 r#type: "button",
                 class: "p-btn p-primary",
                 disabled: busy || target.is_empty(),
+                title: String::from(if target.is_empty() { "未选中设备" } else if busy { "当前有其他操作正在进行" } else { "保存修改" }),
                 onclick: move |_| {
                     let (name, addr) = {
                         let st = state.read();
@@ -4907,6 +4920,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 option { value: "borderless", selected: stgs.display_mode == "borderless", "无边框全屏" }
                             }
                         }
+                        small { class: "p-hint", "全屏/串流快捷键：Ctrl + Alt + Shift + Q 断开 · X 切换全屏 · Z 释放鼠标 · S 性能统计" }
                         label { class: "p-setting-row",
                             span { "声道" }
                             select {

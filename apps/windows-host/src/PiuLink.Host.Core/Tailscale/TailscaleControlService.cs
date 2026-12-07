@@ -65,7 +65,10 @@ public sealed class TailscaleControlService
         }
 
         return ParsePreferences(result.StandardOutput) ??
-               throw new InvalidDataException("Tailscale returned invalid settings data.");
+               throw new InvalidDataException(
+                   FirstUsefulLine(result.StandardOutput, result.StandardError) is { } detail
+                       ? $"Tailscale returned unrecognized settings data: {detail}"
+                       : "Tailscale returned empty settings data.");
     }
 
     public async Task ApplyPreferencesAsync(
@@ -266,19 +269,55 @@ public sealed class TailscaleControlService
             return null;
         }
 
-        try
+        if (TryParseJsonPreferences(json, out var parsed))
         {
-            using var document = JsonDocument.Parse(json);
-            var root = document.RootElement;
+            return parsed;
+        }
+
+        return ParseLegacyPreferences(json);
+    }
+
+    private static bool TryParseJsonPreferences(string raw, out TailscalePreferences? preferences)
+    {
+        preferences = null;
+        var json = raw.Trim();
+        var options = new JsonDocumentOptions
+        {
+            AllowTrailingCommas = true,
+            CommentHandling = JsonCommentHandling.Skip
+        };
+
+        if (!TryParseJsonDocument(json, options, out var document))
+        {
+            var start = json.IndexOf('{');
+            var end = json.LastIndexOf('}');
+            if (start < 0 || end <= start || !TryParseJsonDocument(json[start..(end + 1)], options, out document))
+            {
+                return false;
+            }
+        }
+
+        using (document)
+        {
+            var root = document!.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             {
-                return null;
+                return false;
             }
 
-            var autoUpdate = root.TryGetProperty("AutoUpdate", out var autoUpdateElement) &&
-                             autoUpdateElement.ValueKind == JsonValueKind.Object &&
-                             ReadBoolean(autoUpdateElement, "Apply");
-            return new TailscalePreferences(
+            var autoUpdate = false;
+            if (TryGetPropertyIgnoreCase(root, "AutoUpdate", out var autoUpdateElement))
+            {
+                autoUpdate = autoUpdateElement.ValueKind switch
+                {
+                    JsonValueKind.Object => ReadBoolean(autoUpdateElement, "Apply"),
+                    JsonValueKind.True => true,
+                    JsonValueKind.False => false,
+                    _ => ReadBooleanValue(autoUpdateElement)
+                };
+            }
+
+            preferences = new TailscalePreferences(
                 ReadBoolean(root, "RouteAll"),
                 ReadBoolean(root, "CorpDNS"),
                 ReadBoolean(root, "ShieldsUp"),
@@ -286,18 +325,98 @@ public sealed class TailscaleControlService
                 ReadBoolean(root, "RunWebClient"),
                 autoUpdate,
                 ReadBoolean(root, "WantRunning"));
+            return true;
+        }
+    }
+
+    private static bool TryParseJsonDocument(string json, JsonDocumentOptions options, out JsonDocument? document)
+    {
+        try
+        {
+            document = JsonDocument.Parse(json, options);
+            return true;
         }
         catch (JsonException)
         {
+            document = null;
+            return false;
+        }
+    }
+
+    private static TailscalePreferences? ParseLegacyPreferences(string output)
+    {
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rawLine in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var separator = rawLine.IndexOfAny([':', '=']);
+            if (separator <= 0)
+            {
+                continue;
+            }
+
+            var key = rawLine[..separator].Trim();
+            var value = rawLine[(separator + 1)..].Trim();
+            if (key.Length > 0 && value.Length > 0)
+            {
+                values[key] = value;
+            }
+        }
+
+        string[] knownKeys = ["RouteAll", "CorpDNS", "ShieldsUp", "RunSSH", "RunWebClient", "AutoUpdate", "WantRunning"];
+        if (!knownKeys.Any(values.ContainsKey))
+        {
             return null;
         }
+
+        static bool ParseBool(Dictionary<string, string> map, string key) =>
+            map.TryGetValue(key, out var val) && bool.TryParse(val, out var parsed) && parsed;
+
+        var autoUpdate = values.TryGetValue("AutoUpdate", out var autoUpdateVal) &&
+                         ((bool.TryParse(autoUpdateVal, out var autoBool) && autoBool) ||
+                          autoUpdateVal.Contains("Apply:true", StringComparison.OrdinalIgnoreCase) ||
+                          autoUpdateVal.Contains("Apply: true", StringComparison.OrdinalIgnoreCase));
+
+        return new TailscalePreferences(
+            ParseBool(values, "RouteAll"),
+            ParseBool(values, "CorpDNS"),
+            ParseBool(values, "ShieldsUp"),
+            ParseBool(values, "RunSSH"),
+            ParseBool(values, "RunWebClient"),
+            autoUpdate,
+            ParseBool(values, "WantRunning"));
     }
 
     private string RequireExecutable() =>
         _executableLocator() ?? throw new FileNotFoundException("Tailscale is not installed.");
 
+    private static bool TryGetPropertyIgnoreCase(JsonElement element, string propertyName, out JsonElement value)
+    {
+        if (element.TryGetProperty(propertyName, out value))
+        {
+            return true;
+        }
+
+        foreach (var property in element.EnumerateObject())
+        {
+            if (string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase))
+            {
+                value = property.Value;
+                return true;
+            }
+        }
+
+        value = default;
+        return false;
+    }
+
     private static bool ReadBoolean(JsonElement element, string propertyName) =>
-        element.TryGetProperty(propertyName, out var property) && property.ValueKind == JsonValueKind.True;
+        TryGetPropertyIgnoreCase(element, propertyName, out var property) && ReadBooleanValue(property);
+
+    private static bool ReadBooleanValue(JsonElement property) =>
+        property.ValueKind == JsonValueKind.True ||
+        (property.ValueKind == JsonValueKind.String &&
+         bool.TryParse(property.GetString(), out var parsed) &&
+         parsed);
 
     private static string BooleanArgument(bool value) => value ? "true" : "false";
 

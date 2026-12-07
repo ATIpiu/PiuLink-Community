@@ -116,6 +116,15 @@
                   ExeCommand="&quot;[System64Folder]sc.exe&quot; sdset PiuLinkRustStream D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"
                   Execute="deferred" Impersonate="no" Return="ignore" />
     <?endif?>
+    <CustomAction Id="CleanupLegacyPiuLinkServiceOnInstall" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;if((gp 'HKLM:\SYSTEM\CurrentControlSet\Services\SunshineService' -EA 0).ImagePath -like '*PiuLink Host*'){sc.exe stop SunshineService;sc.exe delete SunshineService}&quot;"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="CleanupPiuLinkDisplayRecoveryOnUninstall" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;ri (Join-Path $env:LOCALAPPDATA PiuLink\DisplayRecovery) -Rec -Fo -EA 0&quot;"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="StopPiuLinkHostOnUninstall" Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;Stop-Process -Name 'PiuLink.Host' -Force -ErrorAction SilentlyContinue&quot;"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="SecureHostInstallFolder" After="InstallFiles" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="SecureHostInstallRoot" After="SecureHostInstallFolder" Condition="NOT (REMOVE~=&quot;ALL&quot;) AND PIULINK_SUITE_INSTALL" />
@@ -148,13 +157,10 @@
       <?endif?>
       <Custom Action="UnregisterPiuLinkShareTarget" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <?endif?>
+      <Custom Action="StopPiuLinkHostOnUninstall" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot;" />
+      <Custom Action="CleanupLegacyPiuLinkServiceOnInstall" Before="InstallServices" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
+      <Custom Action="CleanupPiuLinkDisplayRecoveryOnUninstall" Before="InstallFinalize" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
-    <?if $(var.EmbeddedEngine) = 1 AND $(var.RustEngine) = 0 ?>
-    <Property Id="EXISTING_STREAM_SERVICE">
-      <RegistrySearch Id="ExistingStreamService" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\SunshineService" Name="ImagePath" Type="raw" />
-    </Property>
-    <Launch Condition="NOT EXISTING_STREAM_SERVICE OR Installed OR WIX_UPGRADE_DETECTED" Message="此旧版引擎与现有 Sunshine 共用服务名。请使用当前版本的 PiuLink 安装包。" />
-    <?endif?>
 
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StandaloneHostShortcut" Guid="3C9239AF-C2D6-48F3-94DE-CF57A705EB39" Condition="NOT PIULINK_SUITE_INSTALL">
@@ -162,10 +168,29 @@
         <RegistryValue Root="HKCU" Key="Software\ATIPiu Labs\PiuLink Host" Name="StandaloneShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="PiuLinkDesktopShortcut" Guid="A4C9E2B1-7D38-4F6A-9E12-5B8C3D1F4A09" Condition="NOT PIULINK_SUITE_INSTALL">
+        <Shortcut Id="PiuLinkHostDesktopShortcut"
+                  Name="PiuLink Host"
+                  Description="Manage remote streaming on this PC"
+                  Target="[INSTALLFOLDER]PiuLink.Host.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\ATIPiu Labs\PiuLink Host"
+                       Name="DesktopShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="CompanyFolder" Name="ATIPiu Labs">
         <Directory Id="INSTALLFOLDER" Name="PiuLink Host">
           <Component Id="HostInstallLocation" Guid="1C8B6CFE-A211-409B-A5F0-B0766963ACED">
+            <RemoveRegistryValue Id="RemovePiuLinkHostRunValue"
+                                 Root="HKCU"
+                                 Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                                 Name="PiuLink Host" />
             <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Host" Name="InstallLocation"
                            Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
           </Component>

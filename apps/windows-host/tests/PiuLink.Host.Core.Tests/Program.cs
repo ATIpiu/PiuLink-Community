@@ -43,6 +43,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Guided Tailscale sign-in retries incomplete status JSON", TestTailscaleIncompleteStatusRetry),
     ("Guided Tailscale sign-in accepts the secure URL printed by Tailscale up", TestTailscaleInlineAuthUrl),
     ("Tailscale preferences parse and save through supported set flags", TestTailscalePreferences),
+    ("Tailscale probe retries transient non-JSON and preferences parser tolerates legacy formats", TailscaleResilienceTests.RunAsync),
     ("Bundled Sunshine manifest and payload reject tampering", TestBundledSunshinePayload),
     ("Wake-on-LAN device information is normalized", TestWakeOnLanUtilities)
 };

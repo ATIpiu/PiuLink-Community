@@ -431,13 +431,44 @@ fn store_device(
 ) -> Result<Reply, String> {
     let address = endpoint.moonlight_target();
     let mac = network::read_mac(endpoint, cancelled);
+    let host_id = if let Some(link) = link {
+        Some(Invite::parse(link)?.host_id)
+    } else {
+        crate::native_session::identity::remembered_paired_host(endpoint)
+            .ok()
+            .flatten()
+            .or_else(|| network::read_host_id(endpoint, cancelled))
+    };
     Repository::local()?.mutate(cancelled, |profiles| {
-        ensure_address_available(profiles, &address, None)?;
-        let profile = repository::Profile::new(name, &address, link, mac.as_deref())?;
-        let device = profile.device()?;
-        profiles.push(profile);
-        Ok(Reply::Saved(device))
+        save_or_merge_profile(profiles, name, &address, link, mac.as_deref(), host_id)
     })
+}
+
+fn save_or_merge_profile(
+    profiles: &mut Vec<repository::Profile>,
+    name: &str,
+    address: &str,
+    link: Option<&str>,
+    mac: Option<&str>,
+    host_id: Option<Uuid>,
+) -> Result<Reply, String> {
+    ensure_address_available(profiles, address, None)?;
+    if let Some(hid) = host_id {
+        if let Some(existing) = profiles
+            .iter_mut()
+            .find(|profile| routes::profile_host_id(profile) == Some(hid))
+        {
+            routes::merge_route(existing, address, link, hid)?;
+            return existing.device().map(Reply::Saved);
+        }
+    }
+    let mut profile = repository::Profile::new(name, address, link, mac)?;
+    if let Some(hid) = host_id {
+        routes::merge_route(&mut profile, address, link, hid)?;
+    }
+    let device = profile.device()?;
+    profiles.push(profile);
+    Ok(Reply::Saved(device))
 }
 
 pub(crate) fn edit(
@@ -692,5 +723,61 @@ mod tests {
             Endpoint::parse_persisted(&explicit.moonlight_target()).unwrap().port,
             DEFAULT_PORT
         );
+    }
+
+    #[test]
+    fn save_or_merge_deduplicates_same_host_across_lan_tailscale_and_invite() {
+        let host_id = Uuid::new_v4();
+        let link = format!("https://router.test/piulink/join#{}.{host_id}.", "a".repeat(64));
+        let mut profiles = Vec::new();
+
+        let first = save_or_merge_profile(
+            &mut profiles,
+            "Workstation",
+            "192.168.1.10:48989",
+            None,
+            None,
+            Some(host_id),
+        )
+        .unwrap();
+        assert_eq!(profiles.len(), 1);
+        let Reply::Saved(first_dev) = first else {
+            panic!("expected Saved");
+        };
+
+        // Saving the same host via Tailscale IP merges into the existing profile.
+        let second = save_or_merge_profile(
+            &mut profiles,
+            "Workstation TS",
+            "100.80.1.20:48989",
+            None,
+            None,
+            Some(host_id),
+        )
+        .unwrap();
+        assert_eq!(profiles.len(), 1);
+        let Reply::Saved(second_dev) = second else {
+            panic!("expected Saved");
+        };
+        assert_eq!(second_dev.id, first_dev.id);
+
+        // Saving the same host via Invite link also merges into the existing profile.
+        let third = save_or_merge_profile(
+            &mut profiles,
+            "Workstation Invite",
+            "100.80.1.21:48989",
+            Some(&link),
+            None,
+            Some(host_id),
+        )
+        .unwrap();
+        assert_eq!(profiles.len(), 1);
+        let Reply::Saved(third_dev) = third else {
+            panic!("expected Saved");
+        };
+        assert_eq!(third_dev.id, first_dev.id);
+
+        let history = routes::History::load(&profiles[0]).unwrap();
+        assert_eq!(history.route_count(), 3);
     }
 }

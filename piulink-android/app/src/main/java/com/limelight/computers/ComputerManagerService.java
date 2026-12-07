@@ -815,7 +815,7 @@ public class ComputerManagerService extends Service {
         public void invalidateStateForComputer(String uuid) {
             synchronized (pollingTuples) {
                 for (PollingTuple tuple : pollingTuples) {
-                    if (uuid.equals(tuple.computer.uuid)) {
+                    if (uuid.equalsIgnoreCase(tuple.computer.uuid)) {
                         // We need the network lock to prevent a concurrent poll
                         // from wiping this change out
                         synchronized (tuple.networkLock) {
@@ -829,7 +829,7 @@ public class ComputerManagerService extends Service {
         public void persistPairedCertificate(String uuid) {
             synchronized (pollingTuples) {
                 for (PollingTuple tuple : pollingTuples) {
-                    if (uuid.equals(tuple.computer.uuid)) {
+                    if (uuid.equalsIgnoreCase(tuple.computer.uuid)) {
                         // Pairing updates the certificate on the shared ComputerDetails instance.
                         // Persist it immediately instead of waiting for a later serverinfo poll,
                         // which may be interrupted while Sunshine finishes the pairing exchange.
@@ -1120,7 +1120,7 @@ public class ComputerManagerService extends Service {
         synchronized (pollingTuples) {
             // Remove the computer from the computer list
             for (PollingTuple tuple : pollingTuples) {
-                if (tuple.computer.uuid.equals(computer.uuid)) {
+                if (tuple.computer.uuid.equalsIgnoreCase(computer.uuid)) {
                     if (tuple.thread != null) {
                         // Interrupt the thread on this entry
                         tuple.thread.interrupt();
@@ -1689,7 +1689,7 @@ public class ComputerManagerService extends Service {
         private PollingTuple getPollingTuple(ComputerDetails details) {
             synchronized (pollingTuples) {
                 for (PollingTuple tuple : pollingTuples) {
-                    if (details.uuid.equals(tuple.computer.uuid)) {
+                    if (details.uuid.equalsIgnoreCase(tuple.computer.uuid)) {
                         return tuple;
                     }
                 }

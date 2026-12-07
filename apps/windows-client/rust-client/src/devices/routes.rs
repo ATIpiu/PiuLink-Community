@@ -61,6 +61,13 @@ pub(super) struct History {
     routes: Vec<StoredRoute>,
 }
 
+impl History {
+    #[cfg(test)]
+    pub(super) fn route_count(&self) -> usize {
+        self.routes.len()
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredRoute {
@@ -661,6 +668,68 @@ pub(crate) fn clear_host_authorization(
         crate::stream::access::forget_host(host_id, address.as_deref())?;
     }
     Ok(())
+}
+
+pub(super) fn profile_host_id(profile: &Profile) -> Option<Uuid> {
+    if let Ok(history) = History::load(profile) {
+        if let Some(id) = history.expected_host() {
+            return Some(id);
+        }
+        if let Some(id) = history
+            .routes
+            .iter()
+            .find_map(|route| route.destination.remembered_host().ok().flatten())
+        {
+            return Some(id);
+        }
+    }
+    profile
+        .target_metadata()
+        .ok()
+        .and_then(|meta| meta.expected_host)
+}
+
+pub(super) fn merge_route(
+    profile: &mut Profile,
+    address: &str,
+    link: Option<&str>,
+    host_id: Uuid,
+) -> Result<(), String> {
+    let mut history = History::load(profile)?;
+    let destination = match link {
+        Some(link) => Destination::Invite {
+            link: link.to_owned(),
+            cached_address: address.to_owned(),
+        },
+        None => Destination::Direct {
+            address: address.to_owned(),
+        },
+    };
+    let label = match &destination {
+        Destination::Invite { .. } => "邀请链接".to_owned(),
+        Destination::Direct { address } => address.clone(),
+    };
+    if let Some(existing) = history
+        .routes
+        .iter_mut()
+        .find(|route| route.destination.same_route(&destination))
+    {
+        if let Destination::Invite { cached_address, .. } = &mut existing.destination {
+            cached_address.clone_from(&address.to_owned());
+        }
+    } else {
+        history.routes.push(StoredRoute {
+            id: Uuid::new_v4().to_string(),
+            label,
+            last_used: None,
+            confirmed_used: None,
+            destination,
+        });
+    }
+    if history.expected_host().is_none() {
+        history.host_id = Some(host_id.to_string());
+    }
+    profile.save_history(&history)
 }
 
 pub(super) fn verify_paired_host(

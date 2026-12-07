@@ -104,7 +104,7 @@ let seenToast = '', toastTimeout;
 let streamDraft, newName = '', newAddress = '', newPort = '', newMode = 'invite', inputRevision;
 let routeAddress = '', routeName = '', routeTunnel = false, renameRouteId = '', renameRouteValue = '';
 let remarkDraft = '', addressDraft = '', wakeMacDraft = '', hostPwdDraft = '', hostPortDraft = '48989', opener = '', lastMenu = false;
-let customPortEnabled = false, customPortDraft = '48989', hostPwdRevealed = false, hostPortCustom = false;
+let customPortEnabled = false, customPortDraft = '48989', hostPwdRevealed = false, hostPortCustom = false, inviteCopied = false;
 function hostHomeCard() {
   const hs = state.hostSummary || {};
   const available = state.isMac && hs.available !== false;
@@ -187,8 +187,8 @@ function hostHomeCard() {
           : '<div class="p-qr-inline-wait">' + glyph('LoaderCircle', 22, 'p-spinner') + '<span>正在生成二维码…</span></div>') +
         (inviteLink
           ? '<div class="p-invite-inline-actions">' +
-            withAction('host-invite-copy', '复制邀请链接', 'Copy', 'p-btn p-primary p-compact-pill', disabled(inviteBusy)) +
-            withAction('host-invite-rotate', '', 'RotateCw', 'p-icon-button', 'title="刷新二维码" aria-label="刷新二维码" ' + disabled(inviteBusy)) +
+            withAction('host-invite-copy', inviteCopied ? '已复制' : '复制邀请链接', inviteCopied ? 'CircleCheck' : 'Copy', 'p-btn p-primary p-compact-pill', disabled(inviteBusy)) +
+            withAction('host-invite-rotate', '', 'RefreshCw', 'p-icon-button', 'title="刷新二维码" aria-label="刷新二维码" ' + disabled(inviteBusy)) +
             '</div>'
           : '') +
       '</div>' +
@@ -221,9 +221,9 @@ function hostInviteModal() {
     : '<div class="p-qr-modal-wait">' + glyph('LoaderCircle', 28, 'p-spinner') + '<small>正在生成二维码与邀请链接…</small></div>';
   const linkActions = inviteLink
     ? '<div class="p-host-qr-actions">' +
-      withAction('host-invite-copy', '复制邀请链接', 'Copy', 'p-btn p-primary', disabled(inviteBusy)) +
+      withAction('host-invite-copy', inviteCopied ? '已复制' : '复制邀请链接', inviteCopied ? 'CircleCheck' : 'Copy', 'p-btn p-primary', disabled(inviteBusy)) +
       '<div class="p-host-qr-secondary-row">' +
-      withAction('host-invite-rotate', '刷新二维码', 'RotateCw', 'p-btn p-ghost', disabled(inviteBusy)) +
+      withAction('host-invite-rotate', '刷新二维码', 'RefreshCw', 'p-btn p-ghost', disabled(inviteBusy)) +
       '</div></div>'
     : '<p class="p-note" style="margin-top:0;text-align:center">正在登记本机连接地址，请稍候…</p>';
   const errHtml = hs.error ? '<p class="p-form-error">' + esc(hs.error) + '</p>' : '';
@@ -239,19 +239,24 @@ function home() {
   let left;
   let othersSection = '';
   if (!d) {
-    left = '<div class="p-empty">' + deviceArt + '<h1>连接第一台电脑</h1>' +
-      withAction('new','新建连接','Plus','p-btn p-primary') + '</div>';
+    left = '<div class="p-empty">' + deviceArt +
+      '<span class="p-eyebrow">控制端 · 从这里开始</span>' +
+      '<h1>连接第一台电脑</h1>' +
+      '<p class="p-note">输入 IP 或邀请链接、导入二维码图片，或扫描局域网中的 PiuLink 主机。</p>' +
+      '<div class="p-inline-actions" style="justify-content: center; margin-top: 4px;">' +
+        withAction('new','新建连接','Plus','p-btn p-primary',disabled(state.busy)) +
+        withAction('discover','发现附近电脑','Radar','p-btn p-secondary',disabled(state.busy)) +
+      '</div></div>';
   } else {
     const connecting = state.connecting;
-    const title = connecting ? '正在连接…' : state.error ? '重新连接' : '连接桌面';
-    const moreBtn = (!connecting && !state.busy)
-      ? withAction('menu','','Ellipsis','p-icon-button p-hero-more','id="p-feature-menu" aria-label="设备操作" aria-haspopup="menu" aria-expanded="'+!!state.menu+'"')
-      : '';
+    const title = connecting ? (state.status || '正在连接…') : state.error ? '重新连接' : '连接桌面';
+    const moreBtn = withAction('menu','','Ellipsis','p-icon-button p-hero-more',
+      'id="p-feature-menu" aria-label="'+esc(d.name)+'的更多操作" aria-haspopup="menu" aria-expanded="'+!!state.menu+'" '+disabled(state.busy && !connecting));
     const buttons = withAction('connect',title,connecting ? 'LoaderCircle' : state.error ? 'RotateCw' : 'ArrowUpRight',
       'p-btn p-primary p-connect-button','id="p-connect-main" '+disabled(state.busy)) +
-      (connecting ? withAction('cancel-startup','取消',null,'p-btn p-ghost p-cancel') : '');
+      (connecting || state.busy ? withAction('cancel-startup','取消',null,'p-btn p-ghost p-cancel') : '');
     const live = connecting
-      ? '<div class="p-connect-status" role="status">'+esc(state.status || '正在连接…')+'</div>'
+      ? '<p class="p-connect-status" role="status">正在通过加密通道启动 PiuLink 串流，可随时取消</p>'
       : d.authorizationRequired ? '<span class="p-status pending" role="status"><span class="p-dot pending"></span>等待授权</span>' : '';
     const ls = state.liveStream || {};
     const tel = ls.telemetry;
@@ -265,12 +270,15 @@ function home() {
         withAction('disconnect-stream', '断开串流', 'Power', 'p-btn p-danger p-compact-pill') +
         '</div></div>'
       : '';
-    const failure = state.error ? '<div class="p-banner p-error" role="alert">'+glyph('CircleAlert')+'<span>'+esc(state.error)+'</span></div>' : '';
+    const historyRecoveryBtn = d.id
+      ? '<button type="button" class="p-text-button" data-action="history" data-id="'+esc(d.id)+'">历史线路</button>'
+      : '';
+    const failure = state.error ? '<div class="p-banner p-error" role="alert">'+glyph('CircleAlert')+'<span>'+esc(state.error)+'</span>'+historyRecoveryBtn+'</div>' : '';
+    const progressBar = '<div class="p-progress'+(connecting ? ' is-active' : '')+'" role="progressbar" aria-label="正在连接" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+(connecting ? 45 : 0)+'"><span style="transform:scaleX('+(connecting ? .45 : 0)+')"></span></div>';
     left = '<section class="p-hero-card">'+moreBtn+'<div class="p-hero"><div class="p-hero-text">'+
       (d.recent ? '<div class="p-eyebrow"><span>最近使用</span></div>' : '')+
       '<h1>'+esc(d.name)+'</h1>'+live+'<div class="p-connect-row">'+buttons+'</div>'+
-      (connecting ? '<div class="p-progress is-active" role="progressbar" aria-label="正在连接"><span style="transform:scaleX(.45)"></span></div>' : '')+
-      liveStreamBanner+failure+'</div>'+deviceArt+'</div></section>';
+      progressBar+liveStreamBanner+failure+'</div>'+deviceArt+'</div></section>';
     const others = (state.devices || []).filter(item => item.id !== d.id);
     if (others.length) {
       const cls = others.length > 6 ? 'p-device-grid is-compact' : 'p-device-grid';
@@ -527,7 +535,8 @@ function settings() {
         '<div class="p-inline-actions" style="margin-top:8px">' +
         withAction('key-mappings','键盘按键映射','Terminal','p-btn p-secondary') +
         withAction('native-settings','更多 macOS 串流选项',null,'p-btn p-ghost') +
-        '</div>')+
+        '</div>' +
+        '<p class="p-note">串流快捷键：Ctrl+Alt+Shift+Q 退出串流 · Ctrl+Alt+Shift+Z 释放鼠标</p>')+
       group('主机屏幕与接收器路径',
         choice('displayId','连接时使用的屏幕',s.displayId||'',displayOptions)+
         '<div class="p-inline-actions" style="margin:6px 0 10px">' +
@@ -649,6 +658,7 @@ function liveStreamModal() {
       '<button type="button" class="p-btn ' + (ls.compact ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-compact">' + (ls.compact ? '退出小窗' : '进入小窗') + '</button>' +
       '<button type="button" class="p-btn ' + (ls.fullscreen ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-fullscreen">' + (ls.fullscreen ? '退出全屏' : '进入全屏') + '</button>' +
     '</div>' +
+    '<p class="p-note">串流快捷键：Ctrl+Alt+Shift+Q 退出串流 · Ctrl+Alt+Shift+Z 释放鼠标</p>' +
     (ls.micDetail ? '<p class="p-note">' + esc(ls.micDetail) + '</p>' : ''));
   return '<div class="p-modal-body">' + telHtml + bitrateSection + displaySection + controlsSection + '</div>' +
     foot(withAction('disconnect-stream', '断开串流', 'Power', 'p-btn p-danger') + close());
@@ -774,6 +784,7 @@ window.PiuLinkRender = next => {
     if(nextMode==='remark') remarkDraft=next.selected?.remark||'';
     if(nextMode==='edit-address') addressDraft=next.selected?.address||'';
     if(nextMode==='routes') wakeMacDraft=next.selected?.macAddress||'';
+    if(nextMode==='host-invite') inviteCopied=false;
     lastModal=nextMode;
   }
   if(nextMode==='routes' && next.selected?.macAddress && next.selected.macAddress !== state.selected?.macAddress) wakeMacDraft=next.selected.macAddress;
@@ -786,10 +797,11 @@ window.PiuLinkRender = next => {
   const demo = $('#piulink-demo');
   demo.dataset.piuTheme = state.theme || 'light';
   demo.className=(state.transparent===false?'p-solid ':'')+(state.reducedMotion?'p-reduced-motion':'');
+  const approvalPending = !state.appStore && !!state.hostSummary?.pendingApproval;
   paint('#p-titlebar',
     '<div class="p-brand-wrap"><button type="button" class="p-brand-btn" data-action="about" aria-label="关于 PiuLink · 开源与交流">' +
       '<span class="p-brand-icon">' + mark(17) + '</span><span>PiuLink</span><span class="p-brand-tag">开源 · 关于</span>' +
-    '</button></div>' +
+    '</button>' + (approvalPending ? '<span class="p-badge p-badge-warn">有待批准的本机连接</span>' : '') + '</div>' +
     '<div class="p-topbar-right"><div class="p-topbar-actions">' +
       withAction('new','新连接','Plus','p-btn p-ghost','data-act="new" '+disabled(state.busy)) +
       '<div class="p-settings-split">' +
@@ -803,13 +815,19 @@ window.PiuLinkRender = next => {
       '</div>' +
     '</div></div>');
   paint('#p-home-content',home());
-  const footerStatus = state.status || ((state.appStore ? '远程桌面客户端 · 默认端口 ' : '客户端与被控端一体化工作台 · 默认端口 ') + (state.defaultPort || 48989));
-  paint('#p-footer', '<span class="p-note" style="margin-top:0">' + esc(footerStatus) + '</span>' +
+  const footerStatus = (state.connecting && state.status)
+    ? state.status
+    : state.error
+      ? ('连接异常：' + state.error)
+      : state.status || ((!state.appStore && state.hostSummary?.running)
+        ? ('客户端与被控端已就绪 · 默认端口 ' + (state.defaultPort || 48989))
+        : ((state.appStore ? '远程桌面客户端 · 默认端口 ' : '客户端与被控端一体化工作台 · 默认端口 ') + (state.defaultPort || 48989)));
+  paint('#p-footer', '<span class="p-note" style="margin-top: 0">' + esc(footerStatus) + '</span>' +
     '<div class="p-community-strip">' +
       withAction('link', 'GitHub 开源', 'Github', 'p-community-pill', 'data-index="0"') +
       withAction('link', 'BUG 反馈群', 'MessageCircle', 'p-community-pill', 'data-index="1"') +
-      withAction('about', '博客与社媒', 'Globe', 'p-community-pill') +
-      withAction('export-skill', '导出诊断 Skill', 'ArrowDownToLine', 'p-community-pill is-accent p-skill-export-btn', 'title="导出便携式 AI 诊断 Skill 包 (piulink-diagnose-skill.zip)"') +
+      withAction('about', '博客与社媒', 'Sparkles', 'p-community-pill is-accent') +
+      withAction('export-skill', '导出诊断 Skill', 'ArrowDownToLine', 'p-community-pill p-skill-export-btn', 'title="导出便携式 AI 诊断 Skill 包 (piulink-diagnose-skill.zip)"') +
     '</div>');
   modal();
   context();
@@ -860,6 +878,8 @@ document.addEventListener('click', event => {
   if(action==='save-wake-mac') { msg(action,{mac:wakeMacDraft});return; }
   if(action==='save-custom-port') { msg(action,{enabled:customPortEnabled,port:customPortDraft});return; }
   if(action==='rename-route') { const route=(state.routes||[]).find(item=>item.id===button.dataset.id); if(route) { renameRouteId=route.id; renameRouteValue=route.label; msg(action); } return; }
+  if(action==='host-invite-copy') { inviteCopied=true; if(state.modal) modal(); else paint('#p-home-content',home()); }
+  if(action==='host-invite-rotate') { inviteCopied=false; }
   if(action==='answer-password') return;
   msg(action,{id:button.dataset.id,index:button.dataset.index,app:button.dataset.app});
 });
@@ -869,6 +889,7 @@ document.addEventListener('change', event => {
     return;
   }
   if(event.target.id==='p-host-invite-switch') {
+    inviteCopied=false;
     msg(event.target.checked ? 'host-invite-enable' : 'host-invite-disable');
     return;
   }

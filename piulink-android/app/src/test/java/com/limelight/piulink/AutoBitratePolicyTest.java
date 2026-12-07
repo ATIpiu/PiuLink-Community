@@ -42,11 +42,22 @@ public class AutoBitratePolicyTest {
         assertMode(800, 600, 30, "private", 800, 600, true, "stable", false);
         assertMode(3840, 2160, 60, "local", 3840, 2160, true, "balanced", false);
         assertMode(3840, 2160, 60, "private", 3840, 2160, false, "balanced", false);
+        assertMode(2560, 1080, 120, "private", 5120, 2160, 120, true, "quality", false);
+        assertMode(3840, 2160, 120, "local", 3840, 2160, 120, true, "balanced", false);
+        assertMode(3840, 2160, 120, "private", 3840, 2160, 120, false, "balanced", false);
     }
 
     private static void assertMode(int width, int height, int fps, String route, int sourceWidth,
                                    int sourceHeight, boolean auto, String mode, boolean save) {
         DisplayInventoryClient.Mode result = AutoBitratePolicy.physicalMode(route, sourceWidth, sourceHeight, auto, mode, save);
+        assertEquals(width, result.width);
+        assertEquals(height, result.height);
+        assertEquals(fps, result.fps);
+    }
+
+    private static void assertMode(int width, int height, int fps, String route, int sourceWidth,
+                                   int sourceHeight, int configuredFps, boolean auto, String mode, boolean save) {
+        DisplayInventoryClient.Mode result = AutoBitratePolicy.physicalMode(route, sourceWidth, sourceHeight, configuredFps, auto, mode, save);
         assertEquals(width, result.width);
         assertEquals(height, result.height);
         assertEquals(fps, result.fps);
