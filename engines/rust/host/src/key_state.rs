@@ -166,7 +166,7 @@ impl Keyboard {
         }
     }
 
-    fn held_modifiers(&self) -> u8 {
+    pub fn held_modifiers(&self) -> u8 {
         self.held.iter().fold(0, |mask, &(code, _)| {
             mask | modifier(self.settings.map(code))
         })

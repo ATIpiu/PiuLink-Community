@@ -16,18 +16,53 @@ mod mouse_buttons;
 mod thread_desktop;
 use policy::{HORIZONTAL_WHEEL, VERTICAL_WHEEL};
 
-struct InputDesktop(thread_desktop::Binding);
+struct InputDesktop {
+    binding: thread_desktop::Binding,
+    secure_desktop: bool,
+    last_probe: Option<Instant>,
+}
 
 impl Default for InputDesktop {
     fn default() -> Self {
-        Self(thread_desktop::Binding::new())
+        Self {
+            binding: thread_desktop::Binding::new(),
+            secure_desktop: false,
+            last_probe: None,
+        }
     }
 }
 
 impl InputDesktop {
+    const PROBE_INTERVAL: Duration = Duration::from_millis(80);
+
+    fn sync_now(&mut self) -> thread_desktop::SyncStatus {
+        let status = self
+            .binding
+            .sync_input_with_access(thread_desktop::INPUT_DESKTOP_ACCESS);
+        self.secure_desktop = status == thread_desktop::SyncStatus::AccessDenied;
+        self.last_probe = Some(Instant::now());
+        status
+    }
+
+    fn probe_if_due(&mut self) {
+        if !crate::secure_input_client::configured() {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_probe
+            .is_none_or(|previous| now.saturating_duration_since(previous) >= Self::PROBE_INTERVAL)
+        {
+            let _ = self.sync_now();
+        }
+    }
+
     fn follow_input(&mut self) -> bool {
-        self.0
-            .follow_input_with_access(thread_desktop::INPUT_DESKTOP_ACCESS)
+        matches!(self.sync_now(), thread_desktop::SyncStatus::Switched)
+    }
+
+    fn is_secure(&self) -> bool {
+        self.secure_desktop
     }
 }
 
@@ -283,12 +318,34 @@ thread_local! {
     static REJECT_INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    static PREFER_SECURE_BROKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_broker_preference<T>(prefer: bool, f: impl FnOnce() -> T) -> T {
+    let previous = PREFER_SECURE_BROKER.replace(prefer);
+    let result = f();
+    PREFER_SECURE_BROKER.set(previous);
+    result
+}
+
 fn inject(events: &[INPUT]) -> usize {
     #[cfg(test)]
     if REJECT_INPUT.get() {
         return 0;
     }
-    unsafe { SendInput(events, size_of::<INPUT>() as i32) as usize }
+    if PREFER_SECURE_BROKER.get() && crate::secure_input_client::configured() {
+        if let Some(delivered) = crate::secure_input_client::inject_events(events) {
+            return delivered;
+        }
+    }
+    let delivered = unsafe { SendInput(events, size_of::<INPUT>() as i32) as usize };
+    if delivered < events.len() && crate::secure_input_client::configured() {
+        if let Some(extra) = crate::secure_input_client::inject_events(&events[delivered..]) {
+            return delivered + extra;
+        }
+    }
+    delivered
 }
 
 fn send(event: INPUT) -> Result<()> {
@@ -333,7 +390,104 @@ fn send_keyboard(stroke: key_state::Stroke) -> Result<()> {
     Ok(())
 }
 
-fn send_unicode(bytes: &[u8]) -> Result<()> {
+fn is_password_focus() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetGUIThreadInfo, GetWindowLongW, GUITHREADINFO, GWL_STYLE,
+    };
+    const ES_PASSWORD: i32 = 0x0020;
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(0, &mut info) } == 0 || info.hwndFocus.is_null() {
+        return false;
+    }
+    let style = unsafe { GetWindowLongW(info.hwndFocus, GWL_STYLE) };
+    (style & ES_PASSWORD) != 0
+}
+
+fn ascii_char_events(ch: char) -> Option<Vec<INPUT>> {
+    let (vk, need_shift) = match ch {
+        '\r' | '\n' => (0x0Du8, false),
+        '\t' => (0x09u8, false),
+        ' '..='~' => {
+            let mapped = unsafe { VkKeyScanW(ch as u16) };
+            if mapped == -1 {
+                return None;
+            }
+            let vk = (mapped & 0xFF) as u8;
+            let shift_state = (mapped >> 8) & 0xFF;
+            if shift_state != 0 && shift_state != 1 {
+                return None;
+            }
+            (vk, shift_state == 1)
+        }
+        _ => return None,
+    };
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 };
+    let mut flags = KEYBD_EVENT_FLAGS::default();
+    if key_scan::extended(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    let make_key = |up: bool| {
+        let f = if up { flags | KEYEVENTF_KEYUP } else { flags };
+        if scan != 0 {
+            keyboard_input(0, scan, f | KEYEVENTF_SCANCODE)
+        } else {
+            keyboard_input(u16::from(vk), 0, f)
+        }
+    };
+    let mut events = Vec::with_capacity(if need_shift { 4 } else { 2 });
+    if need_shift {
+        let shift_scan = unsafe { MapVirtualKeyW(0xA0, MAPVK_VK_TO_VSC) as u16 };
+        let shift_down = if shift_scan != 0 {
+            keyboard_input(0, shift_scan, KEYEVENTF_SCANCODE)
+        } else {
+            keyboard_input(0xA0, 0, KEYBD_EVENT_FLAGS::default())
+        };
+        let shift_up = if shift_scan != 0 {
+            keyboard_input(0, shift_scan, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP)
+        } else {
+            keyboard_input(0xA0, 0, KEYEVENTF_KEYUP)
+        };
+        events.push(shift_down);
+        events.push(make_key(false));
+        events.push(make_key(true));
+        events.push(shift_up);
+    } else {
+        events.push(make_key(false));
+        events.push(make_key(true));
+    }
+    Some(events)
+}
+
+fn send_unicode(bytes: &[u8], prefer_scancode: bool) -> Result<()> {
+    if prefer_scancode {
+        let text = std::str::from_utf8(bytes).unwrap_or_default();
+        for ch in text.chars() {
+            if let Some(events) = ascii_char_events(ch) {
+                let delivered = inject(&events);
+                if delivered != events.len() {
+                    if events.len() == 4 && delivered > 0 && delivered < 4 {
+                        let _ = inject(&events[3..4]);
+                    }
+                    return Err(InputRejected.into());
+                }
+            } else {
+                let mut units = [0u16; 2];
+                let encoded = ch.encode_utf16(&mut units);
+                let mut events = Vec::with_capacity(encoded.len() * 2);
+                for &unit in encoded.iter() {
+                    events.push(keyboard_input(0, unit, KEYEVENTF_UNICODE));
+                }
+                for &unit in encoded.iter() {
+                    events.push(keyboard_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                }
+                submit_unicode(&events, inject)?;
+            }
+        }
+        return Ok(());
+    }
     let events: Vec<_> = crate::unicode_input::events(bytes)
         .map(|(unit, up)| {
             let flags = if up {
@@ -406,11 +560,17 @@ impl SessionInput {
         }
     }
     pub fn poll_keyboard(&mut self) -> Result<()> {
-        let result = self.keys.poll(Instant::now(), send_keyboard);
+        let prefer_broker = self.desktop.is_secure();
+        let result = with_broker_preference(prefer_broker, || {
+            self.keys.poll(Instant::now(), send_keyboard)
+        });
         self.input_result(result).map(|_| ())
     }
     pub fn poll_mouse(&mut self) -> Result<bool> {
-        let result = self.buttons.poll(Instant::now(), send_button);
+        let prefer_broker = self.desktop.is_secure();
+        let result = with_broker_preference(prefer_broker, || {
+            self.buttons.poll(Instant::now(), send_button)
+        });
         self.input_result(result)
     }
     pub fn select_target(&mut self, target: PointerTarget) -> Result<()> {
@@ -499,9 +659,11 @@ impl SessionInput {
     }
 
     fn deliver_input(&mut self, body: &[u8]) -> Result<bool> {
+        self.desktop.probe_if_due();
         if self.needs_recovery {
             self.desktop.follow_input();
-            let releases = self.release_held_input();
+            let prefer_broker = self.desktop.is_secure();
+            let releases = with_broker_preference(prefer_broker, || self.release_held_input());
             if !self.input_result(releases)? {
                 return Ok(false);
             }
@@ -510,11 +672,17 @@ impl SessionInput {
         if !self.poll_mouse()? {
             return Ok(false);
         }
-        let mut result = self.input(body);
-        if matches!(&result, Err(error) if error.is::<InputRejected>())
-            && self.desktop.follow_input()
-        {
-            result = self.input(body);
+        let prefer_broker = self.desktop.is_secure();
+        let mut result = with_broker_preference(prefer_broker, || self.input(body));
+        if matches!(&result, Err(error) if error.is::<InputRejected>()) {
+            let status = self.desktop.sync_now();
+            if matches!(
+                status,
+                thread_desktop::SyncStatus::Switched | thread_desktop::SyncStatus::AccessDenied
+            ) {
+                let retry_broker = self.desktop.is_secure();
+                result = with_broker_preference(retry_broker, || self.input(body));
+            }
         }
         self.input_result(result)
     }
@@ -569,6 +737,13 @@ impl SessionInput {
                 if !keyboard::pl_read_key(body.try_into()?, &mut k) {
                     return Ok(());
                 }
+                if !k.release
+                    && k.code == 0x2E
+                    && ((k.modifiers | self.keys.held_modifiers()) & 0b110) == 0b110
+                    && crate::secure_input_client::configured()
+                {
+                    let _ = crate::secure_input_client::send_sas();
+                }
                 match self.keys.update(k, Instant::now(), send_keyboard)? {
                     Some(key_state::Shortcut::Display(index)) => self.display_shortcut = Some(index),
                     Some(key_state::Shortcut::ToggleCursor) => self.cursor_toggled = !self.cursor_toggled,
@@ -606,7 +781,10 @@ impl SessionInput {
                     send(mouse(flags, 0, 0, delta as u32))?;
                 }
             }
-            0x17 => send_unicode(&body[8..])?,
+            0x17 => {
+                let prefer_scancode = self.desktop.is_secure() || is_password_focus();
+                send_unicode(&body[8..], prefer_scancode)?;
+            }
             pointer_packet::TOUCH | pointer_packet::PEN => {
                 if let (Some(pointers), Some(packet)) = (&mut self.pointers, pointer_packet::Packet::decode(body)) {
                     if let Some(target) = &self.target {
@@ -882,6 +1060,17 @@ mod tests {
             })
         );
     }
+    #[test]
+    fn ascii_password_chars_map_to_scancode_press_and_release() {
+        let lower = ascii_char_events('a').expect("lowercase ASCII maps to scancodes");
+        assert_eq!(lower.len(), 2);
+        let upper = ascii_char_events('A').expect("uppercase ASCII maps with Shift");
+        assert_eq!(upper.len(), 4);
+        let enter = ascii_char_events('\n').expect("newline maps to Return");
+        assert_eq!(enter.len(), 2);
+        assert!(ascii_char_events('密').is_none());
+    }
+
     #[test]
     fn accepts_reordered_channels_once() {
         let mut seq = Sequences::default();

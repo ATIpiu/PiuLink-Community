@@ -24,7 +24,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Security::{
         Authorization::*, DuplicateTokenEx, SecurityImpersonation, SetTokenInformation,
-        TokenPrimary, TokenUIAccess, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
+        TokenPrimary, TokenSessionId, TokenUIAccess, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
     },
     System::{
         Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS},
@@ -41,6 +41,12 @@ use windows_sys::Win32::{
 mod owned_vdd_broker;
 #[cfg(windows)]
 use owned_vdd_broker::{OwnedDisplayBroker, OwnedDisplayPipe};
+#[cfg(windows)]
+#[path = "../secure_input_wire.rs"]
+mod secure_input_wire;
+#[cfg(windows)]
+#[path = "../secure_input_broker.rs"]
+mod secure_input_broker;
 #[cfg(windows)]
 #[path = "../service_sunshine_conflict.rs"]
 mod sunshine_conflict;
@@ -283,6 +289,43 @@ fn token_with_ui_access(token: &OwnedHandle) -> io::Result<OwnedHandle> {
 }
 
 #[cfg(windows)]
+fn system_session_token(session: u32) -> io::Result<OwnedHandle> {
+    let mut current = null_mut();
+    checked(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut current) })?;
+    let current = unsafe { OwnedHandle::from_raw_handle(current) };
+    let mut duplicated = null_mut();
+    checked(unsafe {
+        DuplicateTokenEx(
+            current.as_raw_handle(),
+            TOKEN_ALL_ACCESS,
+            null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut duplicated,
+        )
+    })?;
+    let duplicated = unsafe { OwnedHandle::from_raw_handle(duplicated) };
+    checked(unsafe {
+        SetTokenInformation(
+            duplicated.as_raw_handle(),
+            TokenSessionId,
+            (&session as *const u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    })?;
+    let ui_access: u32 = 1;
+    let _ = unsafe {
+        SetTokenInformation(
+            duplicated.as_raw_handle(),
+            TokenUIAccess,
+            (&ui_access as *const u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    Ok(duplicated)
+}
+
+#[cfg(windows)]
 const GRACEFUL_STOP_MS: u32 = 20_000;
 
 #[cfg(windows)]
@@ -297,6 +340,7 @@ struct Worker {
     stop_event: OwnedHandle,
     child: Option<Child>,
     display_broker: Option<OwnedDisplayBroker>,
+    secure_input_helper: Option<Child>,
 }
 
 #[cfg(windows)]
@@ -309,6 +353,14 @@ struct Child {
 impl Child {
     fn start(token: &OwnedHandle, arguments: &str) -> io::Result<Self> {
         let executable = std::env::current_exe()?.with_file_name("piulink-stream-host.exe");
+        Self::start_executable(token, &executable, arguments)
+    }
+
+    fn start_executable(
+        token: &OwnedHandle,
+        executable: &Path,
+        arguments: &str,
+    ) -> io::Result<Self> {
         unsafe {
             let raw_job = CreateJobObjectW(null(), null());
             if raw_job.is_null() {
@@ -325,7 +377,7 @@ impl Child {
             ))?;
             let (process, thread) = launch_in_session(
                 token,
-                &executable,
+                executable,
                 arguments,
                 CREATE_SUSPENDED | CREATE_NO_WINDOW,
             )?;
@@ -404,13 +456,58 @@ impl Worker {
         let display_broker = display_pipe
             .and_then(|pipe| pipe.serve(&child.process))
             .ok();
+        let secure_input_helper = Self::start_secure_input_helper(session, &id, &token, &child.process);
         Ok(Self {
             session,
             token,
             stop_event,
             child: Some(child),
             display_broker,
+            secure_input_helper,
         })
+    }
+
+    fn start_secure_input_helper(
+        session: u32,
+        id: &uuid::Uuid,
+        user_token: &OwnedHandle,
+        worker_process: &OwnedHandle,
+    ) -> Option<Child> {
+        let worker_pid = unsafe { GetProcessId(worker_process.as_raw_handle()) };
+        if worker_pid == 0 {
+            return None;
+        }
+        let sid = match owned_vdd_broker::logon_sid(user_token) {
+            Ok(sid) => sid,
+            Err(error) => {
+                eprintln!("PiuLink service: could not read worker logon SID for secure input broker ({error})");
+                return None;
+            }
+        };
+        let sys_token = match system_session_token(session) {
+            Ok(token) => token,
+            Err(error) => {
+                eprintln!("PiuLink service: could not create SYSTEM session token for secure input broker ({error})");
+                return None;
+            }
+        };
+        let service_exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                eprintln!("PiuLink service: could not locate service executable for secure input broker ({error})");
+                return None;
+            }
+        };
+        let args = format!("--secure-input-broker {id} {worker_pid} {sid}");
+        match Child::start_executable(&sys_token, &service_exe, &args) {
+            Ok(helper) => Some(helper),
+            Err(error) => {
+                eprintln!(
+                    "PiuLink service: could not start SYSTEM secure input broker ({error}); UAC/Winlogon prompts may block remote input"
+                );
+                None
+            }
+        }
     }
 
     fn exited(&self) -> bool {
@@ -434,6 +531,7 @@ impl Worker {
 #[cfg(windows)]
 impl Drop for Worker {
     fn drop(&mut self) {
+        drop(self.secure_input_helper.take());
         drop(self.display_broker.take());
         let Some(child) = self.child.take() else {
             return;
@@ -527,8 +625,18 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
 #[cfg(windows)]
 fn main() -> io::Result<()> {
     unsafe { SetUnhandledExceptionFilter(Some(unhandled_exception_filter)) };
-    if std::env::args_os()
-        .nth(1)
+    let cli_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if cli_args.len() == 4 && cli_args[0] == "--secure-input-broker" {
+        let id = cli_args[1].to_string_lossy();
+        let worker_pid: u32 = cli_args[2]
+            .to_string_lossy()
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid worker pid"))?;
+        let logon_sid = cli_args[3].to_string_lossy();
+        return secure_input_broker::run_broker(&id, worker_pid, &logon_sid);
+    }
+    if cli_args
+        .first()
         .is_some_and(|arg| arg == "--check-sunshine-conflict")
     {
         println!("clear");

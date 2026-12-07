@@ -185,7 +185,7 @@ impl Drop for LocalAllocation {
     }
 }
 
-fn logon_sid(token: &OwnedHandle) -> io::Result<String> {
+pub(crate) fn logon_sid(token: &OwnedHandle) -> io::Result<String> {
     let mut bytes = 0;
     unsafe {
         GetTokenInformation(

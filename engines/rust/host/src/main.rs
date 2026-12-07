@@ -171,6 +171,10 @@ mod teardown_watchdog;
 #[cfg(windows)]
 mod owned_vdd_client;
 #[cfg(windows)]
+mod secure_input_wire;
+#[cfg(windows)]
+mod secure_input_client;
+#[cfg(windows)]
 mod stream_mouse_keys;
 #[cfg(windows)]
 mod stream_platform;
@@ -594,6 +598,9 @@ fn main() -> Result<()> {
         [installed, option, id] if installed == "--installed" && option == "--service-stop" => {
             let id = uuid::Uuid::parse_str(id)?;
             let stop = teardown_watchdog::open_service_stop(id)?;
+            if stop.system_owned {
+                secure_input_client::configure(id);
+            }
             let broker = stop.system_owned.then(|| owned_vdd_client::Client::new(id));
             (Some(stop), broker)
         }

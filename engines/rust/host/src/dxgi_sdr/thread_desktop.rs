@@ -13,6 +13,15 @@ const CAPTURE_DESKTOP_ACCESS: u32 = DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW;
 pub(crate) const INPUT_DESKTOP_ACCESS: u32 =
     DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW;
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncStatus {
+    Same,
+    Switched,
+    AccessDenied,
+    Error,
+}
+
 struct DesktopHandle(HDESK);
 
 impl DesktopHandle {
@@ -88,14 +97,27 @@ impl Binding {
 
     #[allow(dead_code)]
     pub(crate) fn follow_input_with_access(&mut self, access: u32) -> bool {
+        matches!(self.sync_input_with_access(access), SyncStatus::Switched)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn sync_input_with_access(&mut self, access: u32) -> SyncStatus {
         // Use the caller's own desktop access and leave hook and
         // inheritance flags clear.
         let input = DesktopHandle::from_open(unsafe { OpenInputDesktop(0, 0, access) });
-        match input.and_then(|desktop| self.attach(desktop)) {
-            Ok(switched) => switched,
+        match input {
+            Ok(desktop) => match self.attach(desktop) {
+                Ok(true) => SyncStatus::Switched,
+                Ok(false) => SyncStatus::Same,
+                Err(error) => {
+                    eprintln!("Synchronizing the thread desktop: {error}");
+                    SyncStatus::Error
+                }
+            },
+            Err(error) if error.raw_os_error() == Some(5) => SyncStatus::AccessDenied,
             Err(error) => {
                 eprintln!("Synchronizing the thread desktop: {error}");
-                false
+                SyncStatus::Error
             }
         }
     }
