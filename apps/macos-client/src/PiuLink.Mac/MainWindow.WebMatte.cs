@@ -123,6 +123,7 @@ public sealed partial class MainWindow
                 Favorite = host?.FavoriteApplications?.Contains(app, StringComparer.Ordinal) == true
             }).ToArray(),
             Version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3),
+            AppStore = IsAppStoreBuild,
             Theme = NormalizeMacTheme(appearance.Theme),
             Transparent = !Classes.Contains("matte-solid"),
             ReducedMotion = appearance.ReducedMotion,
@@ -246,11 +247,12 @@ public sealed partial class MainWindow
                     await RefreshWebHostSettingsAsync();
                     return;
                 case "settings-scope":
-                    webSettingsScope = Text("scope") == "host" ? "host" : "client";
+                    webSettingsScope = !IsAppStoreBuild && Text("scope") == "host" ? "host" : "client";
                     if (webSettingsScope == "host") await RefreshWebHostSettingsAsync();
                     else RefreshWebMatte();
                     return;
                 case "host-settings-action":
+                    if (IsAppStoreBuild) return;
                     if (runMacHostSettingsAction != null && Text("cmd") is { Length: > 0 } hostCmd)
                     {
                         bool? hostFlag = command.TryGetProperty("flag", out var hf) && hf.ValueKind is JsonValueKind.True or JsonValueKind.False
@@ -260,14 +262,18 @@ public sealed partial class MainWindow
                         await RefreshWebHostSettingsAsync();
                     }
                     return;
-                case "open-updates": OpenWebModal("settings", "updates"); return;
+                case "open-updates":
+                    if (!IsAppStoreBuild) OpenWebModal("settings", "updates");
+                    return;
                 case "host":
                 case "host-console":
+                    if (IsAppStoreBuild) return;
                     OpenWebModal("settings", "security", "host");
                     await RefreshWebHostSettingsAsync();
                     return;
                 case "host-toggle":
                 case "host-toggle-service":
+                    if (IsAppStoreBuild) return;
                     if (toggleMacHostState != null)
                     {
                         bool running = readWebHostSummary?.Invoke() is { } summary &&
@@ -479,10 +485,10 @@ public sealed partial class MainWindow
                     await ExportDiagnoseSkillAsync();
                     return;
                 case "updates":
-                    macWebUpdateButton?.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    if (!IsAppStoreBuild) macWebUpdateButton?.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     return;
                 case "choose-update-base":
-                    await ChooseUpdateBaseAsync();
+                    if (!IsAppStoreBuild) await ChooseUpdateBaseAsync();
                     return;
                 case "key-mappings":
                     await OpenKeyMappingsAsync();

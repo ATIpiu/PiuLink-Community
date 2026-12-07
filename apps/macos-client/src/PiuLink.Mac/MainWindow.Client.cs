@@ -229,6 +229,12 @@ public sealed partial class MainWindow
                 Children = { manageHost, localHostIndicator, localHostStatus, CreateCommunityStrip() }
             }
         };
+        if (IsAppStoreBuild)
+        {
+            manageHost.IsVisible = false;
+            localHostIndicator.IsVisible = false;
+            localHostStatus.IsVisible = false;
+        }
         localHostStatus.VerticalAlignment = VerticalAlignment.Center;
         var otherHeading = new TextBlock { Classes = { "client-label" }, Text = "其他设备" };
         var deviceList = new Border

@@ -166,7 +166,7 @@ function openAppsModal(uuid) {
 
 
 
-def add_matte_resource(repo: Path, checkout: Path) -> None:
+def add_matte_resource(repo: Path, checkout: Path, app_store: bool = False) -> None:
     source = repo / CANONICAL
     if source.is_file():
         html = source.read_text(encoding="utf-8")
@@ -176,6 +176,15 @@ def add_matte_resource(repo: Path, checkout: Path) -> None:
             ["git", "-C", str(repo), "show", f"HEAD:{CANONICAL.as_posix()}"]
         ).decode("utf-8")
     html = apply_glass_preview(html)
+    if app_store:
+        html, removed = re.subn(
+            r'\s*<button\b[^>]*openUpdates\(\)[^>]*>.*?</button>',
+            "",
+            html,
+            flags=re.DOTALL,
+        )
+        if removed == 0:
+            raise ValueError("Could not locate in-app update button in Matte UI for App Store build")
     # Android interpolates untrusted device/app fields into inline event handlers.
     # Keep their labels unchanged while protecting the JavaScript string boundary.
     helper = r"""function iosMatteArg(s) {
@@ -213,4 +222,5 @@ def add_matte_resource(repo: Path, checkout: Path) -> None:
 
 
 if __name__ == "__main__":
-    add_matte_resource(Path(__file__).resolve().parents[2], Path(sys.argv[1]).resolve())
+    app_store = "--app-store" in sys.argv[2:]
+    add_matte_resource(Path(__file__).resolve().parents[2], Path(sys.argv[1]).resolve(), app_store=app_store)

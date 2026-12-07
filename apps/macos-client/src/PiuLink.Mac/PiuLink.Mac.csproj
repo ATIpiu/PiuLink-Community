@@ -10,6 +10,7 @@
     <AssemblyName Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('linux-'))">PiuLink.Linux</AssemblyName>
     <UseAppHost>true</UseAppHost>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <DefineConstants Condition="'$(PiuLinkAppStore)' == 'true'">$(DefineConstants);PIULINK_APP_STORE</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="PiuLink.Desktop.Ui.Tests" />

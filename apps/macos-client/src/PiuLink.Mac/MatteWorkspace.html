@@ -282,7 +282,7 @@ function home() {
   }
   const totalDevices = (state.devices || []).length;
   const shellClass = totalDevices <= 3 ? 'p-home-shell is-few-devices' : 'p-home-shell is-many-devices';
-  return '<div class="' + shellClass + '"><h2 class="p-home-label">设备</h2><div class="p-home-top">'+left+hostHomeCard()+'</div>'+othersSection+'</div>';
+  return '<div class="' + shellClass + '"><h2 class="p-home-label">设备</h2><div class="p-home-top">'+left+(state.appStore ? '' : hostHomeCard())+'</div>'+othersSection+'</div>';
 }
 function inputNew() {
   const isInvite = newMode === 'invite';
@@ -315,8 +315,8 @@ function inputNew() {
 }
 function about() {
   return '<div class="p-modal-body">'+group('', '<div class="p-about-hero"><div class="p-about-id"><span class="p-about-mark">'+mark(22)+
-    '</span><div class="p-about-meta"><h3>PiuLink macOS 客户端</h3><p>开源跨平台低延迟远程桌面与游戏串流 · GPL-3.0</p></div></div><span class="p-badge">v'+
-    esc(state.version)+'</span></div>')+community()+'</div>'+foot(withAction('open-updates','检查版本更新')+close());
+    '</span><div class="p-about-meta"><h3>PiuLink macOS 客户端</h3><p>开源跨平台低延迟远程桌面与游戏串流</p></div></div><span class="p-badge">v'+
+    esc(state.version)+'</span></div>')+community()+'</div>'+foot((state.appStore ? '' : withAction('open-updates','检查版本更新'))+close());
 }
 function toggle(key, title, on, description = '') {
   return '<label class="p-setting-row"><span>'+esc(title)+(description?'<small>'+esc(description)+'</small>':'')+
@@ -451,11 +451,17 @@ function settings() {
     '</div>' +
     '<span class="p-note" style="margin-top:0">默认端口 ' + esc(state.defaultPort || 48989) + '</span></div>';
 
+  if (state.appStore) {
+    scope = 'client';
+    if (tab === 'updates') tab = 'stream';
+  }
   if (scope === 'host') {
     return '<div class="p-modal-body">' + scopeSwitch + renderHostSettingsBody() + '</div>' + foot(close());
   }
 
-  const tabs = [['stream','画面与连接'],['appearance','外观体验'],['diagnostics','日志与诊断'],['updates','版本与更新'],['community','社区与反馈']];
+  const tabs = [['stream','画面与连接'],['appearance','外观体验'],['diagnostics','日志与诊断']]
+    .concat(state.appStore ? [] : [['updates','版本与更新']])
+    .concat([['community','社区与反馈']]);
   let body;
   const curTheme = state.theme || 'light';
   if (tab === 'appearance') body = group('主题',
@@ -540,7 +546,7 @@ function settings() {
           :'<div class="p-inline-actions" style="margin-top:4px">'+withAction('save-custom-port','使用默认端口 '+(state.defaultPort||48989),null,'p-btn p-secondary')+'</div>')+
         formError());
   }
-  return '<div class="p-modal-body">' + scopeSwitch + '<div class="p-tabs">'+tabs.map(([key,text])=>withAction('settings-tab',text,null,'p-tab'+(key===tab?' is-active':''),'data-tab="'+key+'"')).join('')+
+  return '<div class="p-modal-body">' + (state.appStore ? '' : scopeSwitch) + '<div class="p-tabs">'+tabs.map(([key,text])=>withAction('settings-tab',text,null,'p-tab'+(key===tab?' is-active':''),'data-tab="'+key+'"')).join('')+
     '</div>'+body+'</div>'+foot(tab==='stream'?withAction('close','关闭')+
       withAction('save-settings','保存设置',null,'p-btn p-primary',disabled(!state.selected||state.busy)):close());
 }
@@ -788,16 +794,16 @@ window.PiuLinkRender = next => {
       withAction('new','新连接','Plus','p-btn p-ghost','data-act="new" '+disabled(state.busy)) +
       '<div class="p-settings-split">' +
         '<button type="button" class="p-settings-trigger" data-action="settings" data-act="settings" aria-label="设置">' +
-          glyph('Settings2',15) + '<span>设置</span>' + glyph('ChevronDown',13) +
+          glyph('Settings2',15) + '<span>设置</span>' + (state.appStore ? '' : glyph('ChevronDown',13)) +
         '</button>' +
-        '<div class="p-settings-popover" role="menu" aria-label="设置分类">' +
+        (state.appStore ? '' : '<div class="p-settings-popover" role="menu" aria-label="设置分类">' +
           '<button type="button" class="p-settings-pop-item" data-action="settings" role="menuitem">' + glyph('Monitor',16) + '<span><strong>客户端设置</strong><small>画面、高级连接端口与外观</small></span></button>' +
           '<button type="button" class="p-settings-pop-item" data-action="host-settings" role="menuitem">' + glyph('Shield',16) + '<span><strong>被控端设置</strong><small>连接密码、公网直连与授权设备</small></span></button>' +
-        '</div>' +
+        '</div>') +
       '</div>' +
     '</div></div>');
   paint('#p-home-content',home());
-  const footerStatus = state.status || ('客户端与被控端一体化工作台 · 默认端口 ' + (state.defaultPort || 48989));
+  const footerStatus = state.status || ((state.appStore ? '远程桌面客户端 · 默认端口 ' : '客户端与被控端一体化工作台 · 默认端口 ') + (state.defaultPort || 48989));
   paint('#p-footer', '<span class="p-note" style="margin-top:0">' + esc(footerStatus) + '</span>' +
     '<div class="p-community-strip">' +
       withAction('link', 'GitHub 开源', 'Github', 'p-community-pill', 'data-index="0"') +

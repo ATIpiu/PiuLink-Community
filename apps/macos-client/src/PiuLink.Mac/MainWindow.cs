@@ -19,6 +19,12 @@ public sealed partial class MainWindow : Window
 {
     private const string LocalNetworkGuidance = "Mac 无法连接所选主机。如果主机在同一局域网，请在「系统设置 → 隐私与安全性 → 本地网络」允许 PiuLink，然后重试。";
     private static readonly Uri LocalNetworkSettings = new("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork");
+    private static bool IsAppStoreBuild =>
+#if PIULINK_APP_STORE
+        true;
+#else
+        false;
+#endif
     internal string? StartupHostProbe { private get; init; }
     private readonly JsonHostRepository repository;
     private readonly CancellationTokenSource lifetime = new();
@@ -261,8 +267,11 @@ public sealed partial class MainWindow : Window
         Closed += (_, _) => { closed = true; DisposeLinuxHostResources(); lifetime.Cancel(); };
         var pages = new List<(string Label, Control Page)> { (mac ? "连接" : "远程控制", home) };
         if (mac)
-            pages.AddRange([("画面与输入", settings), ("我的设备", devices), (HostRoute, CreateMacHostPage(loginStartup)),
-                ("应用设置", support)]);
+        {
+            pages.AddRange([("画面与输入", settings), ("我的设备", devices)]);
+            if (!IsAppStoreBuild) pages.Add((HostRoute, CreateMacHostPage(loginStartup)));
+            pages.Add(("应用设置", support));
+        }
         else
             pages.AddRange([("我的设备", devices), ("串流设置", settings), (HostRoute, CreateLinuxHostPage()),
                 ("帮助与更新", support)]);

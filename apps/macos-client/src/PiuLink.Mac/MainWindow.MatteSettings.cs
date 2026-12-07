@@ -86,7 +86,7 @@ public sealed partial class MainWindow
         var devices = ClientButton("管理已保存设备", () => macClientRoutes["我的设备"].IsChecked = true);
         var open = ClientButton("关于 PiuLink", ShowCommunityAbout, primary: true);
         var community = new StackPanel { Spacing = 12, Children = { CreateCommunityStrip(), open } };
-        return new TabControl
+        var tabs = new TabControl
         {
             Classes = { "matte-settings" },
             TabStripPlacement = Dock.Top,
@@ -95,9 +95,10 @@ public sealed partial class MainWindow
                 new TabItem { Header = "串流", Content = ClientCard("串流与设备", Flow(stream, devices)) },
                 new TabItem { Header = "外观", Content = ClientCard("雾面玻璃与动效", glass, motion) },
                 new TabItem { Header = "诊断", Content = diagnostics },
-                new TabItem { Header = "更新", Content = updates },
-                new TabItem { Header = "社区", Content = ClientCard("开源与交流", community) },
             }
         };
+        if (!IsAppStoreBuild) tabs.Items.Add(new TabItem { Header = "更新", Content = updates });
+        tabs.Items.Add(new TabItem { Header = "社区", Content = ClientCard("开源与交流", community) });
+        return tabs;
     }
 }

@@ -357,7 +357,9 @@
     if ([command isEqualToString:@"openHistory"]) { [self plShowHistory]; return; }
     if ([command isEqualToString:@"openSetupWizard"]) { [self plShowNewConnectionGuide]; return; }
     if ([command isEqualToString:@"openFullSettings"]) { [self plToggleSettings]; return; }
+#ifndef PIULINK_APP_STORE
     if ([command isEqualToString:@"openUpdates"]) { PLCheckUpdate([self activeViewController]); return; }
+#endif
     if ([command isEqualToString:@"openLogs"]) { PLConfirmDiagnosticUpload([self activeViewController]); return; }
     if ([command isEqualToString:@"openTailscale"]) {
         [UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://tailscale.com/download/ios"] options:@{} completionHandler:nil];

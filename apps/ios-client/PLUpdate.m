@@ -1,4 +1,13 @@
 #import "PLUpdate.h"
+
+#ifdef PIULINK_APP_STORE
+
+void PLCheckUpdate(UIViewController *owner) {
+    (void)owner;
+}
+
+#else
+
 #import "PLMobileBridge.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
@@ -67,3 +76,5 @@ void PLCheckUpdate(UIViewController *owner) {
     objc_setAssociatedObject(owner, &key, update, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [update check];
 }
+
+#endif

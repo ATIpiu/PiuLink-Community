@@ -16,6 +16,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new directory for the editable Xcode project")
     parser.add_argument("--sources-only", action="store_true", help="apply patches without building the Apple transport framework")
+    parser.add_argument("--app-store", action="store_true",
+                        help="configure for App Store distribution (removes in-app IPA updater UI and defines PIULINK_APP_STORE=1)")
+    parser.add_argument("--bundle-id", help="override the iOS app PRODUCT_BUNDLE_IDENTIFIER (default: labs.atipiu.piulink.ios)")
+    parser.add_argument("--team-id", help="set DEVELOPMENT_TEAM in the generated Xcode project")
     args = parser.parse_args()
     dest = args.output.resolve()
     if dest.exists():
@@ -152,6 +156,30 @@ def main():
         if count != 2:
             raise ValueError("Unexpected iOS deployment target settings")
         project_text = project_text.replace("Mobile.xcframework", "PiuLinkCore.xcframework")
+        if args.app_store:
+            project_text, macro_count = re.subn(
+                r'(PRODUCT_BUNDLE_IDENTIFIER = labs\.atipiu\.piulink\.ios;)',
+                r'\1\n\t\t\t\tGCC_PREPROCESSOR_DEFINITIONS = (\n\t\t\t\t\t"$(inherited)",\n\t\t\t\t\t"PIULINK_APP_STORE=1",\n\t\t\t\t);',
+                project_text,
+            )
+            if macro_count != 2:
+                raise ValueError("Unexpected iOS target configurations for PIULINK_APP_STORE macro")
+        if args.bundle_id:
+            project_text, bid_count = re.subn(
+                r'PRODUCT_BUNDLE_IDENTIFIER = labs\.atipiu\.piulink\.ios;',
+                f'PRODUCT_BUNDLE_IDENTIFIER = {args.bundle_id};',
+                project_text,
+            )
+            if bid_count != 2:
+                raise ValueError("Unexpected iOS bundle identifier settings")
+        if args.team_id:
+            project_text, team_count = re.subn(
+                r'DEVELOPMENT_TEAM = "";',
+                f'DEVELOPMENT_TEAM = {args.team_id};',
+                project_text,
+            )
+            if team_count < 2:
+                raise ValueError("Unexpected iOS development team settings")
         xcode.write_text(project_text)
         # The GameStream static library is compiled by its own Xcode project.
         common_project = checkout / "moonlight-common/moonlight-common.xcodeproj/project.pbxproj"
@@ -160,7 +188,18 @@ def main():
         if common_text.count(recommended_target) != 2:
             raise ValueError("Unexpected Moonlight library iOS deployment target settings")
         common_project.write_text(common_text.replace(recommended_target, 'IPHONEOS_DEPLOYMENT_TARGET = 15.0;'))
-        subprocess.run([sys.executable, sources / "prepare-matte-web.py", checkout], check=True)
+        matte_cmd = [sys.executable, sources / "prepare-matte-web.py", checkout]
+        if args.app_store:
+            matte_cmd.append("--app-store")
+        subprocess.run(matte_cmd, check=True)
+        if args.app_store:
+            settings_vc = checkout / "Limelight/ViewControllers/SettingsViewController.m"
+            settings_text = settings_vc.read_text(encoding="utf-8")
+            settings_text = settings_text.replace(
+                "@[appearance, clientHeading, updates, diagnostics, guide,",
+                "@[appearance, clientHeading, diagnostics, guide,",
+            )
+            settings_vc.write_text(settings_text, encoding="utf-8")
         stream_vc = checkout / "Limelight/ViewControllers/StreamFrameViewController.m"
         vc_text = stream_vc.read_text(encoding="utf-8")
         vc_text = vc_text.replace(

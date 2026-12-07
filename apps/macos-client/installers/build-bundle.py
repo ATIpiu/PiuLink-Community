@@ -42,8 +42,41 @@ def run(*args):
     subprocess.run(args, check=True)
 
 
-def sign(path, identity, *options):
-    run("codesign", "--force", "--timestamp=none", "--sign", identity, *options, path)
+def sign(path, identity, *options, hardened_runtime=False):
+    flags = ["--force"]
+    if identity == "-":
+        flags.append("--timestamp=none")
+    else:
+        flags.append("--timestamp")
+        if hardened_runtime:
+            flags.extend(["--options", "runtime"])
+    run("codesign", *flags, "--sign", identity, *options, path)
+
+
+def write_entitlements(path, data):
+    with path.open("wb") as stream:
+        plistlib.dump(data, stream)
+    return path
+
+
+def sign_bundle_inside_out(bundle_path, identity, bundle_entitlements=None, hardened_runtime=False):
+    """Sign nested Mach-O libraries, frameworks, and finally the app bundle without --deep."""
+    executable_dir = bundle_path / "Contents/MacOS"
+    machos = [
+        p for p in bundle_path.rglob("*")
+        if p.is_file() and not p.is_symlink() and is_macho(p) and p.parent != executable_dir
+    ]
+    for item in sorted(machos, key=lambda p: len(p.parts), reverse=True):
+        sign(item, identity, hardened_runtime=hardened_runtime)
+    frameworks = sorted(
+        (p for p in bundle_path.rglob("*.framework") if p.is_dir() and not p.is_symlink()),
+        key=lambda p: len(p.parts),
+        reverse=True,
+    )
+    for fw in frameworks:
+        sign(fw, identity, hardened_runtime=hardened_runtime)
+    extra = ["--entitlements", bundle_entitlements] if bundle_entitlements is not None else []
+    sign(bundle_path, identity, *extra, hardened_runtime=hardened_runtime)
 
 
 def is_macho(path):
@@ -298,6 +331,16 @@ def main():
                         help="pinned Moonlight libopus.a to enable Host surround when reusing a receiver bundle")
     parser.add_argument("--sign-identity", default="-",
                         help="local codesign identity (defaults to an ad hoc signature)")
+    parser.add_argument("--bundle-id", default="labs.atipiu.piulink.mac",
+                        help="CFBundleIdentifier for PiuLink.app (default: labs.atipiu.piulink.mac)")
+    parser.add_argument("--app-store", action="store_true",
+                        help="build a client-only sandboxed bundle for Mac App Store (omits PiuLinkHost.app and in-app updater)")
+    parser.add_argument("--hardened-runtime", action="store_true",
+                        help="enable Hardened Runtime (--options runtime) when signing with a non-ad-hoc identity")
+    parser.add_argument("--provisioning-profile", type=Path,
+                        help="Mac App Store provisioning profile to embed at Contents/embedded.provisionprofile")
+    parser.add_argument("--installer-identity",
+                        help="Apple Installer signing identity for productbuild .pkg output (used with --app-store)")
     parser.add_argument("--host-gamepad-profile", type=Path,
                         help="Apple provisioning profile authorizing virtual HID for the Host executable")
     parser.add_argument("--preview-virtual-displays", action="store_true",
@@ -336,10 +379,13 @@ def main():
     check_receiver(receiver, [RUNTIMES[rid] for rid in runtimes])
     for rid in runtimes:
         arch = RUNTIMES[rid]
-        signature_label = "unsigned" if args.sign_identity == "-" else "signed"
+        hardened_runtime = args.hardened_runtime or (args.sign_identity != "-")
+        bundle_id = args.bundle_id
+        signature_label = "appstore" if args.app_store else ("unsigned" if args.sign_identity == "-" else "signed")
         archive = output / f"PiuLink-Mac-{version}-{rid}-{signature_label}.zip"
         dmg = output / f"PiuLink-Mac-{version}-{rid}-{signature_label}.dmg"
-        if archive.exists() or dmg.exists():
+        pkg = output / f"PiuLink-Mac-{version}-{rid}-{signature_label}.pkg"
+        if archive.exists() or dmg.exists() or pkg.exists():
             parser.error(f"Choose a fresh output directory: {archive}")
         with tempfile.TemporaryDirectory(prefix=f"{rid}-", dir=output) as staging:
             stage = Path(staging)
@@ -349,16 +395,42 @@ def main():
             resources = bundle / "Contents/Resources"
             for directory in (binaries, helpers, resources):
                 directory.mkdir(parents=True, exist_ok=True)
-            run("dotnet", "publish", PROJECT, "-c", "Release", "-r", rid, "--self-contained", "true",
+            app_entitlements = None
+            child_entitlements = None
+            if args.app_store:
+                app_entitlements = write_entitlements(stage / "PiuLink.entitlements", {
+                    "com.apple.security.app-sandbox": True,
+                    "com.apple.security.network.client": True,
+                    "com.apple.security.network.server": True,
+                    "com.apple.security.files.user-selected.read-write": True,
+                    "com.apple.security.cs.allow-jit": True,
+                    "com.apple.security.cs.allow-unsigned-executable-memory": True,
+                })
+                child_entitlements = write_entitlements(stage / "PiuLinkHelper.entitlements", {
+                    "com.apple.security.app-sandbox": True,
+                    "com.apple.security.inherit": True,
+                })
+            elif hardened_runtime and args.sign_identity != "-":
+                app_entitlements = write_entitlements(stage / "PiuLink.entitlements", {
+                    "com.apple.security.cs.allow-jit": True,
+                    "com.apple.security.cs.allow-unsigned-executable-memory": True,
+                })
+            publish_cmd = [
+                "dotnet", "publish", PROJECT, "-c", "Release", "-r", rid, "--self-contained", "true",
                 "-p:UseAppHost=true", "-p:PublishTrimmed=false", "-p:DebugType=None",
-                "-p:DebugSymbols=false", "-o", binaries)
+                "-p:DebugSymbols=false", "-o", binaries,
+            ]
+            if args.app_store:
+                publish_cmd.append("-p:PiuLinkAppStore=true")
+            run(*publish_cmd)
             run("xcrun", "lipo", binaries / "PiuLink.Mac", "-verify_arch", arch)
             give_apphost_build_uuid(binaries / "PiuLink.Mac")
             matte_webview = helpers / "PiuLinkMatteWebView.dylib"
             (binaries / matte_webview.name).rename(matte_webview)
             run("xcrun", "lipo", matte_webview, "-verify_arch", arch)
             strip_macho_debug(matte_webview)
-            sign(matte_webview, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.matte-webview")
+            sign(matte_webview, args.sign_identity, "--identifier", f"{bundle_id}.matte-webview",
+                 hardened_runtime=hardened_runtime)
             # Keep managed assemblies out of the signed code directory. The
             # apphost resolves the assembly link and finds the runtime beside it.
             managed = resources / "managed"
@@ -370,31 +442,53 @@ def main():
             tunnel = managed / "piulink-direct"
             for item in managed.rglob("*"):
                 if item.is_file() and not item.is_symlink() and item != tunnel and is_macho(item):
-                    sign(item, args.sign_identity)
+                    sign(item, args.sign_identity, hardened_runtime=hardened_runtime)
             run("xcrun", "lipo", tunnel, "-verify_arch", arch)
             strip_macho_debug(tunnel)
-            sign(tunnel, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.direct-tunnel")
+            tunnel_opts = ["--identifier", f"{bundle_id}.direct-tunnel"]
+            if child_entitlements is not None:
+                tunnel_opts.extend(["--entitlements", child_entitlements])
+            sign(tunnel, args.sign_identity, *tunnel_opts, hardened_runtime=hardened_runtime)
             (binaries / "PiuLink.Mac.dll").symlink_to("../Resources/managed/PiuLink.Mac.dll")
             build_app_icon(resources / ICON_NAME)
-            app_info(bundle, "PiuLink.Mac", "labs.atipiu.piulink.mac", "PiuLink", version, "12.0",
-                     CFBundleIconFile=ICON_NAME,
-                     NSAudioCaptureUsageDescription="Capture system audio from the default playback device for streaming.",
-                     NSBonjourServices=["_nvstream._tcp"],
-                     NSLocalNetworkUsageDescription="Connect to PiuLink devices on the local network.")
+            plist_extras = {
+                "CFBundleIconFile": ICON_NAME,
+                "LSApplicationCategoryType": "public.app-category.utilities",
+                "NSBonjourServices": ["_nvstream._tcp"],
+                "NSLocalNetworkUsageDescription": "Connect to PiuLink devices on the local network.",
+            }
+            if not args.app_store:
+                plist_extras["NSAudioCaptureUsageDescription"] = (
+                    "Capture system audio from the default playback device for streaming."
+                )
+            app_info(bundle, "PiuLink.Mac", bundle_id, "PiuLink", version, "12.0", **plist_extras)
+            if args.provisioning_profile is not None:
+                shutil.copy2(args.provisioning_profile.resolve(strict=True),
+                             bundle / "Contents/embedded.provisionprofile")
             shutil.copy2(INSTALLERS.parent / "README.md", resources)
             receiver_copy = helpers / "PiuLinkStream.app"
             run("ditto", receiver, receiver_copy)
             prune_qt_bloat(receiver_copy)
             thin_and_strip_macho(receiver_copy, arch)
-            sign(receiver_copy, args.sign_identity, "--deep")
+            if args.app_store or hardened_runtime:
+                sign_bundle_inside_out(receiver_copy, args.sign_identity,
+                                       bundle_entitlements=child_entitlements,
+                                       hardened_runtime=hardened_runtime)
+            else:
+                sign(receiver_copy, args.sign_identity, "--deep")
             signer = helpers / "PiuLinkDeviceSigner"
             run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx12.0",
                 "-parse-as-library", "-O", INSTALLERS / "DeviceSigner.swift", "-o", signer)
             strip_macho_debug(signer)
-            sign(signer, args.sign_identity, "--identifier", "labs.atipiu.piulink.mac.device-signer")
-            build_host(helpers / "PiuLinkHost.app", version, arch, output / "rust-target", args.sign_identity,
-                       gamepad_profile, args.preview_virtual_displays, opus_archive)
-            sign(bundle, args.sign_identity)
+            signer_opts = ["--identifier", f"{bundle_id}.device-signer"]
+            if child_entitlements is not None:
+                signer_opts.extend(["--entitlements", child_entitlements])
+            sign(signer, args.sign_identity, *signer_opts, hardened_runtime=hardened_runtime)
+            if not args.app_store:
+                build_host(helpers / "PiuLinkHost.app", version, arch, output / "rust-target", args.sign_identity,
+                           gamepad_profile, args.preview_virtual_displays, opus_archive)
+            bundle_opts = ["--entitlements", app_entitlements] if app_entitlements is not None else []
+            sign(bundle, args.sign_identity, *bundle_opts, hardened_runtime=hardened_runtime)
             run("codesign", "--verify", "--deep", "--strict", bundle)
             temporary_archive = stage / archive.name
             run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", bundle, temporary_archive)
@@ -404,7 +498,7 @@ def main():
             run("ditto", "-x", "-k", temporary_archive, archive_check)
             recovered = archive_check / bundle.name
             run("codesign", "--verify", "--deep", "--strict", recovered)
-            if platform.machine() == arch:
+            if platform.machine() == arch and not args.app_store:
                 probe = subprocess.run([recovered / "Contents/MacOS/PiuLink.Mac", "--probe-host"],
                                        capture_output=True, timeout=8)
                 result = json.loads(probe.stdout)
@@ -413,9 +507,16 @@ def main():
             (output / rid).mkdir(parents=True, exist_ok=True)
             bundle.rename(output / rid / bundle.name)
             temporary_archive.rename(archive)
-        create_dmg(output / rid / bundle.name, dmg)
-        run("shasum", "-a", "256", archive)
-        run("shasum", "-a", "256", dmg)
+        if args.app_store:
+            if args.installer_identity:
+                run("productbuild", "--component", output / rid / bundle.name, "/Applications",
+                    "--sign", args.installer_identity, pkg)
+                run("shasum", "-a", "256", pkg)
+            run("shasum", "-a", "256", archive)
+        else:
+            create_dmg(output / rid / bundle.name, dmg)
+            run("shasum", "-a", "256", archive)
+            run("shasum", "-a", "256", dmg)
 
 
 if __name__ == "__main__":
