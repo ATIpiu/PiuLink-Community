@@ -369,7 +369,10 @@ internal static class DisplayRecoveryJournal
                     if (needsPhysicalFallback) {
                         topologyRestored = DisplayTopologyService.RestoreAvailablePhysicalDisplays();
                         if (!topologyRestored) throw new IOException("Windows did not verify the recovered physical desktop.");
-                    } else if (entry.Exclusive || entry.RequiresDesktopRedrive() || !DisplayTopologyService.HasKnownPhysicalDisplay()) {
+                    } else {
+                        // Always reconcile the saved desktop snapshot (including non-exclusive sessions where
+                        // live resolution/refresh/scale was changed during streaming). RestoreDesktop itself
+                        // fast-paths via CanSkipRestore when the desktop is already unchanged.
                         topologyRestored = DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: entry.RequiresDesktopRedrive());
                         if (!topologyRestored && !DisplayTopologyService.HasKnownPhysicalDisplay() &&
                             DisplayTopologyService.HasAvailablePhysicalDisplay())
