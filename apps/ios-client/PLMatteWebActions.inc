@@ -87,7 +87,7 @@
 - (TemporaryHost *)plWebHost:(id)uuid {
     if (![uuid isKindOfClass:NSString.class] || ![uuid length] || [uuid length] > 128) return nil;
     @synchronized (hostList) {
-        for (TemporaryHost *host in hostList) if ([host.uuid isEqualToString:uuid]) return host;
+        for (TemporaryHost *host in hostList) if ([host.uuid caseInsensitiveCompare:uuid] == NSOrderedSame) return host;
     }
     return nil;
 }
@@ -121,9 +121,19 @@
         }];
     }
     [_plMatteWeb updateComputers:rows];
-    if (_plHostToReveal.length && [[rows valueForKey:@"uuid"] containsObject:_plHostToReveal]) {
-        [_plMatteWeb selectComputer:_plHostToReveal];
-        if ([_plMatteWeb usesPage]) _plHostToReveal = nil;
+    if (_plHostToReveal.length) {
+        BOOL hasReveal = NO;
+        for (NSDictionary *row in rows) {
+            NSString *rowUuid = row[@"uuid"];
+            if ([rowUuid isKindOfClass:NSString.class] && [rowUuid caseInsensitiveCompare:_plHostToReveal] == NSOrderedSame) {
+                hasReveal = YES;
+                break;
+            }
+        }
+        if (hasReveal) {
+            [_plMatteWeb selectComputer:_plHostToReveal];
+            if ([_plMatteWeb usesPage]) _plHostToReveal = nil;
+        }
     }
 }
 
@@ -163,7 +173,7 @@
 }
 
 - (PLDeviceAccessChallenge)plWebAccessChallengeForHost:(TemporaryHost *)host {
-    if (![_plMatteWeb usesPage] || ![_plWebConnectID isEqualToString:host.uuid]) return nil;
+    if (![_plMatteWeb usesPage] || [_plWebConnectID caseInsensitiveCompare:host.uuid] != NSOrderedSame) return nil;
     NSProgress *attempt = _plWebRouteAttempt;
     __weak typeof(self) weakSelf = self;
     return ^(NSString *detail, PLDeviceAccessAnswer answer) {

@@ -197,7 +197,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                     [self fail:@"配对期间主机证书已改变。"]; return;
                 }
                 if (![self.gameStreamRoute isEqualToString:self.host.activeAddress] ||
-                    ![self.hostID isEqualToString:self.host.uuid] || self.httpsPort != self.host.httpsPort) {
+                    [self.hostID caseInsensitiveCompare:self.host.uuid] != NSOrderedSame || self.httpsPort != self.host.httpsPort) {
                     [self fail:@"主机地址已变更。请重新连接。"];
                     return;
                 }

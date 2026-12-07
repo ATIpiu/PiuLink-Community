@@ -10,9 +10,36 @@ inline void NormalizeInstallFolder(std::wstring& path) {
     while (path.size() > 3 && path.back() == L'\\') path.pop_back();
 }
 
+inline bool CurrentAdminUserSid(PSID sid) {
+    SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+    PSID adminGroup = nullptr;
+    if (!AllocateAndInitializeSid(&ntAuthority, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+                                  0, 0, 0, 0, 0, 0, &adminGroup)) return false;
+    BOOL isAdmin = FALSE;
+    const bool checked = CheckTokenMembership(nullptr, adminGroup, &isAdmin) && isAdmin;
+    FreeSid(adminGroup);
+    if (!checked) return false;
+
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    DWORD needed = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+    bool match = false;
+    if (needed > 0) {
+        std::string buffer(needed, '\0');
+        if (GetTokenInformation(token, TokenUser, buffer.data(), needed, &needed)) {
+            auto* user = reinterpret_cast<TOKEN_USER*>(buffer.data());
+            match = user->User.Sid && EqualSid(sid, user->User.Sid);
+        }
+    }
+    CloseHandle(token);
+    return match;
+}
+
 inline bool TrustedInstallerPrincipal(PSID sid, bool inheritedCreator = false) {
     if (IsWellKnownSid(sid, WinBuiltinAdministratorsSid) || IsWellKnownSid(sid, WinLocalSystemSid) ||
-        (inheritedCreator && IsWellKnownSid(sid, WinCreatorOwnerSid))) return true;
+        (inheritedCreator && IsWellKnownSid(sid, WinCreatorOwnerSid)) ||
+        CurrentAdminUserSid(sid)) return true;
     PSID installer = nullptr;
     if (!ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &installer))
         return false;
