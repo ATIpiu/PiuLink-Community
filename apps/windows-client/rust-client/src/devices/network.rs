@@ -232,13 +232,46 @@ fn parse_host_id(xml: &roxmltree::Document<'_>) -> Option<Uuid> {
         .ok()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct HintEndpoint {
+    address: IpAddr,
+    port: Option<u16>,
+}
+
+fn parse_hint(hint: &str) -> Option<HintEndpoint> {
+    let (address, port) = if let Some(rest) = hint.strip_prefix('[') {
+        let (addr, port_str) = rest.split_once("]:")?;
+        let ip = IpAddr::V6(addr.parse().ok()?);
+        let port: u16 = port_str.parse().ok()?;
+        if !(1024..=65514).contains(&port) {
+            return None;
+        }
+        (ip, Some(port))
+    } else if let Some((addr, port_str)) = hint.split_once(':') {
+        if port_str.contains(':') {
+            // Bare IPv6 address without port.
+            (hint.parse::<IpAddr>().ok()?, None)
+        } else {
+            let ip = IpAddr::V4(addr.parse().ok()?);
+            let port: u16 = port_str.parse().ok()?;
+            if !(1024..=65514).contains(&port) {
+                return None;
+            }
+            (ip, Some(port))
+        }
+    } else {
+        (hint.parse::<IpAddr>().ok()?, None)
+    };
+    is_local_hint(address).then_some(HintEndpoint { address, port })
+}
+
 pub(crate) struct Invite<'a> {
     authority: &'a str,
     pub(crate) room: &'a str,
     pub(crate) host_id: Uuid,
     pub(crate) host_key: Option<&'a str>,
     pub(crate) access_secret: Option<&'a str>,
-    hints: Vec<IpAddr>,
+    hints: Vec<HintEndpoint>,
 }
 
 pub(crate) enum DirectInviteError {
@@ -289,17 +322,12 @@ impl<'a> Invite<'a> {
             return Err(invalid());
         }
         let host_id: Uuid = id.parse().map_err(|_| invalid())?;
-        let hints: Vec<IpAddr> = if hints.is_empty() {
+        let hints: Vec<HintEndpoint> = if hints.is_empty() {
             Vec::new()
         } else {
             hints
                 .split('~')
-                .map(|hint| {
-                    hint.parse::<IpAddr>()
-                        .ok()
-                        .filter(|address| is_local_hint(*address))
-                        .ok_or_else(invalid)
-                })
+                .map(|hint| parse_hint(hint).ok_or_else(invalid))
                 .collect::<Result<_, _>>()?
         };
         if hints.len() > 4 {
@@ -343,13 +371,24 @@ impl<'a> Invite<'a> {
         use DirectInviteError::{Invalid, Unavailable};
         let direct = direct_http(Duration::from_secs(3));
         check_cancelled(cancelled).map_err(Invalid)?;
+        let hint_port = self.hints.iter().find_map(|hint| hint.port);
         if let Some(cached) = cached
             .trim_matches(['[', ']'])
             .parse::<IpAddr>()
             .ok()
             .filter(|ip| is_candidate(*ip))
         {
-            if let Some(endpoint) = self.probe(&direct, [cached], cancelled).map_err(Invalid)? {
+            if let Some(endpoint) = self
+                .probe(
+                    &direct,
+                    [HintEndpoint {
+                        address: cached,
+                        port: hint_port,
+                    }],
+                    cancelled,
+                )
+                .map_err(Invalid)?
+            {
                 return Ok(endpoint);
             }
         }
@@ -404,10 +443,15 @@ impl<'a> Invite<'a> {
         {
             return Err(Invalid("邀请与服务返回的主机信息不符。".into()));
         }
-        let addresses = presence
-            .addresses
-            .iter()
-            .filter_map(|address| address.parse::<IpAddr>().ok());
+        let addresses = presence.addresses.iter().filter_map(|address| {
+            address
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| HintEndpoint {
+                    address: ip,
+                    port: hint_port,
+                })
+        });
         self.probe(&direct, addresses, cancelled)
             .map_err(Invalid)?
             .ok_or(Unavailable)
@@ -416,23 +460,26 @@ impl<'a> Invite<'a> {
     fn probe(
         &self,
         agent: &Agent,
-        addresses: impl IntoIterator<Item = IpAddr>,
+        addresses: impl IntoIterator<Item = HintEndpoint>,
         cancelled: &AtomicBool,
     ) -> Result<Option<Endpoint>, String> {
         let addresses: BTreeSet<_> = addresses
             .into_iter()
-            .map(|address| address.to_canonical())
-            .filter(|address| is_candidate(*address))
+            .map(|hint| HintEndpoint {
+                address: hint.address.to_canonical(),
+                port: hint.port,
+            })
+            .filter(|hint| is_candidate(hint.address))
             .collect();
         let (tx, rx) = mpsc::channel();
         thread::scope(|scope| {
-            for address in addresses {
+            for hint in addresses {
                 let tx = tx.clone();
                 scope.spawn(move || {
                     if !cancelled.load(Ordering::Acquire) {
                         let endpoint = Endpoint {
-                            host: address.to_string(),
-                            port: configured_default_port(),
+                            host: hint.address.to_string(),
+                            port: hint.port.unwrap_or_else(configured_default_port),
                         };
                         if server_info(agent, &endpoint, parse_host_id) == Some(self.host_id) {
                             let _ = tx.send(endpoint);
@@ -765,6 +812,14 @@ mod tests {
         let parsed = Invite::parse(&invite).unwrap();
         assert_eq!(parsed.authority, "example.org:8443");
         assert_eq!(parsed.hints.len(), 2);
+        let custom_port_invite = format!(
+            "https://example.org:8443/piulink/join#{room}.{id}.{key}.{key}.192.168.1.4:8046~100.105.52.18:8046~[fd00::7]:8046"
+        );
+        let parsed_custom = Invite::parse(&custom_port_invite).unwrap();
+        assert_eq!(parsed_custom.hints.len(), 3);
+        assert_eq!(parsed_custom.hints[0].port, Some(8046));
+        assert_eq!(parsed_custom.hints[1].port, Some(8046));
+        assert_eq!(parsed_custom.hints[2].port, Some(8046));
         for bad in [
             invite.replace("https://", "http://"),
             invite.replace("example.org:", "example.org@elsewhere.org:"),
@@ -772,6 +827,8 @@ mod tests {
             invite.replace("192.168.1.2", "127.0.0.1"),
             invite.replace("192.168.1.2", "8.8.8.8"),
             invite.replace("192.168.1.2", "::ffff:192.168.1.2"),
+            invite.replace("192.168.1.2", "192.168.1.2:80"),
+            invite.replace("192.168.1.2", "192.168.1.2:99999"),
         ] {
             assert!(Invite::parse(&bad).is_err());
         }

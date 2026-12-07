@@ -21,7 +21,10 @@ mod legacy;
 mod tests;
 
 const CHANNEL_LIMIT: usize = 0x30;
-const KEEP_ALIVE: Duration = Duration::from_millis(100);
+const KEEP_ALIVE: Duration = Duration::from_millis(500);
+const CONTROL_TIMEOUT_LIMIT: u32 = 32;
+const CONTROL_TIMEOUT_MIN_MS: u32 = 15_000;
+const CONTROL_TIMEOUT_MAX_MS: u32 = 30_000;
 const REQUEST_IDR: u16 = 0x0302;
 const START_A: u16 = 0x0305;
 const START_B: u16 = 0x0307;
@@ -128,17 +131,28 @@ impl Control {
                     peer: connected, ..
                 }) if connected == peer => {
                     let (protocol, enable_legacy_haptics) = match negotiated.0 {
-                        Mode::V2 { sunshine } => (
-                            Protocol::V2 {
-                                sunshine,
-                                sequence: 0,
-                                server_sequence: None,
-                            },
-                            false,
-                        ),
+                        Mode::V2 { sunshine } => {
+                            host.peer_mut(peer).set_timeout(
+                                CONTROL_TIMEOUT_LIMIT,
+                                CONTROL_TIMEOUT_MIN_MS,
+                                CONTROL_TIMEOUT_MAX_MS,
+                            );
+                            (
+                                Protocol::V2 {
+                                    sunshine,
+                                    sequence: 0,
+                                    server_sequence: None,
+                                },
+                                false,
+                            )
+                        }
                         Mode::V1(profile) => {
                             host.flush();
-                            host.peer_mut(peer).set_timeout(2, 10_000, 10_000);
+                            host.peer_mut(peer).set_timeout(
+                                CONTROL_TIMEOUT_LIMIT,
+                                CONTROL_TIMEOUT_MIN_MS,
+                                CONTROL_TIMEOUT_MAX_MS,
+                            );
                             (
                                 Protocol::V1(legacy::Legacy::new(profile, key_id)),
                                 profile.supports_haptics(),

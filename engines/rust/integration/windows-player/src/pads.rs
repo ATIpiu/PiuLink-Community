@@ -1,4 +1,4 @@
-use crate::virtual_pad::VirtualPadState;
+use crate::{hid_pads::HidPads, virtual_pad::VirtualPadState};
 use piulink_windows_player::Input;
 use std::{
     collections::VecDeque,
@@ -10,6 +10,7 @@ use windows_sys::Win32::UI::Input::XboxController::{
 
 pub struct Pads {
     players: [Option<Pad>; 4],
+    hid: HidPads,
     pending: VecDeque<Input>,
     last_poll: Option<Instant>,
     multiple: bool,
@@ -29,6 +30,7 @@ impl Pads {
     pub fn new(multiple: bool, swap_faces: bool, deadzone: u8) -> Self {
         Self {
             players: [None; 4],
+            hid: HidPads::default(),
             pending: VecDeque::with_capacity(4),
             last_poll: None,
             multiple,
@@ -80,6 +82,19 @@ impl Pads {
                         right: pad.bRightTrigger,
                         axes,
                     });
+                }
+                let max_slots = if self.multiple { 4 } else { 1 };
+                let hid_states = self.hid.poll(max_slots, self.swap_faces, self.deadzone);
+                for hid_pad in hid_states {
+                    let mapped = Pad {
+                        buttons: hid_pad.buttons,
+                        left: hid_pad.left,
+                        right: hid_pad.right,
+                        axes: hid_pad.axes,
+                    };
+                    if let Some(empty) = current.iter_mut().take(max_slots).find(|s| s.is_none()) {
+                        *empty = Some(mapped);
+                    }
                 }
             }
             if let Some(pad) = virtual_pad {

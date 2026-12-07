@@ -355,7 +355,9 @@ impl AutoBitrate {
             }
         }
 
-        if !pressure && !delayed && !hold_loss_window && carrying_video {
+        let low_motion_recovery =
+            self.target < self.initial && received > 0 && rendered_fps >= self.fps as f32 * 0.5;
+        if !pressure && !delayed && !hold_loss_window && (carrying_video || low_motion_recovery) {
             self.healthy = self.healthy.saturating_add(1);
         } else {
             self.healthy = 0;
@@ -405,31 +407,54 @@ pub extern "C" fn pl_client_auto_bitrate_startup(
     let base = match (route, preference) {
         (1, 0) => {
             if pixels_per_second >= p4k {
-                15_000
+                25_000
+            } else if pixels_per_second >= p1440 {
+                20_000
             } else if pixels_per_second >= p1080 {
+                15_000
+            } else {
+                10_000
+            }
+        }
+        (1, 1) => {
+            if pixels_per_second >= p1080 {
                 10_000
             } else {
                 8_000
             }
         }
-        (1, 1) => 8_000,
         (1, 2) => {
             if pixels_per_second >= p4k {
-                20_000
+                35_000
             } else if pixels_per_second >= p1440 {
-                15_000
+                25_000
             } else {
-                12_000
+                18_000
             }
         }
-        // Keep unknown/public routes at the conservative balanced budget.
-        // Managed overlays expose the same remote preference budgets as the
-        // Android client: stable trims 25%, while quality opts into 14 Mbps.
-        (2, 0) => 8_000,
-        (2, 1) => 6_000,
-        (2, 2) => 14_000,
-        (0, _) => 8_000,
-        _ => 8_000,
+        // Managed overlay / virtual LAN (e.g. Tailscale/EasyTier/ZeroTier 100.x).
+        (2, 0) => {
+            if pixels_per_second >= p1440 {
+                15_000
+            } else if pixels_per_second >= p1080 {
+                12_000
+            } else {
+                10_000
+            }
+        }
+        (2, 1) => 8_000,
+        (2, 2) => 20_000,
+        // Unknown / public / P2P routes.
+        (0, 1) => 8_000,
+        (0, 2) => 18_000,
+        (0, _) => {
+            if pixels_per_second >= p1080 {
+                12_000
+            } else {
+                10_000
+            }
+        }
+        _ => 10_000,
     };
     base.min(cap_kbps).clamp(MIN_KBPS, MAX_KBPS)
 }
@@ -532,25 +557,24 @@ mod tests {
     fn startup_caps_are_conservative_and_respect_manual_ceiling() {
         assert_eq!(
             pl_client_auto_bitrate_startup(2560, 1440, 60, 1, 0, 45000),
-            10000
+            20000
         );
         assert_eq!(
             pl_client_auto_bitrate_startup(1920, 1080, 60, 1, 0, 45000),
-            10000
-        );
-        assert_eq!(
-            pl_client_auto_bitrate_startup(3840, 2160, 60, 1, 0, 45000),
             15000
         );
         assert_eq!(
-            pl_client_auto_bitrate_startup(2560, 1440, 60, 0, 2, 45000),
-            8000
+            pl_client_auto_bitrate_startup(3840, 2160, 60, 1, 0, 45000),
+            25000
         );
-        assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 0, 45000), 8000);
-        assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 1, 45000), 6000);
-        assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 2, 45000), 14000);
-        // Remote preference remains independent of resolution, but both the
-        // configured ceiling and protocol minimum still bound the result.
+        assert_eq!(
+            pl_client_auto_bitrate_startup(2560, 1440, 60, 0, 2, 45000),
+            18000
+        );
+        assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 0, 45000), 15000);
+        assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 1, 45000), 8000);
+        assert_eq!(pl_client_auto_bitrate_startup(2560, 1440, 60, 2, 2, 45000), 20000);
+        // Both the configured ceiling and protocol minimum still bound the result.
         assert_eq!(pl_client_auto_bitrate_startup(1280, 720, 30, 2, 2, 9000), 9000);
         assert_eq!(pl_client_auto_bitrate_startup(1280, 720, 30, 2, 1, 5000), 5000);
         assert_eq!(
@@ -643,7 +667,7 @@ mod tests {
     fn conservative_45mbps_start_retains_cap_and_reduces_again_on_late_loss() {
         let configured_cap = 45_000;
         let initial = pl_client_auto_bitrate_startup(2560, 1440, 60, 1, 0, configured_cap);
-        assert_eq!(initial, 10_000);
+        assert_eq!(initial, 20_000);
         let mut state = AutoBitrate::new(initial, configured_cap, 60).unwrap();
 
         // Good startup telemetry is not permission to immediately jump back
@@ -652,15 +676,15 @@ mod tests {
         for second in 0..RECOVERY_WINDOWS - 1 {
             assert_eq!(sample(&mut state, u64::from(second) * 1000, initial, 60.0, 0.0, 0.0, 2.0, 2.0), 0);
         }
-        assert_eq!(sample(&mut state, 14_000, initial, 60.0, 0.0, 0.0, 2.0, 2.0), 11_000);
-        assert_eq!(sample(&mut state, 15_000, 11_000, 60.0, 0.0, 0.0, 2.0, 2.0), 0);
+        assert_eq!(sample(&mut state, 14_000, initial, 60.0, 0.0, 0.0, 2.0, 2.0), 22_000);
+        assert_eq!(sample(&mut state, 15_000, 22_000, 60.0, 0.0, 0.0, 2.0, 2.0), 0);
         assert_eq!(state.ceiling, configured_cap);
 
         // A later poor-delivery/late-frame window with output below 35% FPS
         // triggers the existing emergency trial after its normal cooldown.
         assert_eq!(
-            state.observe(20_000, 11_000, 2_000, 8.0, 5.0, 4.0, 2.0, 2.0, 20),
-            5_000
+            state.observe(20_000, 22_000, 2_000, 8.0, 5.0, 4.0, 2.0, 2.0, 20),
+            8_000
         );
     }
 

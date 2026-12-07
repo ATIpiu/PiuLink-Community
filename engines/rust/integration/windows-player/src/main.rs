@@ -7,6 +7,8 @@ mod compact;
 #[cfg(windows)]
 mod frame_pacing;
 #[cfg(windows)]
+mod hid_pads;
+#[cfg(windows)]
 mod ipc;
 #[cfg(windows)]
 mod loading;
@@ -18,6 +20,8 @@ mod mouse;
 mod pads;
 #[cfg(windows)]
 mod performance;
+#[cfg(windows)]
+mod stats_hud;
 #[cfg(windows)]
 #[path = "../../portable/client_stream_bar.rs"]
 mod stream_bar;

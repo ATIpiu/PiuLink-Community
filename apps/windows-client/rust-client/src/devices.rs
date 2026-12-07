@@ -31,6 +31,37 @@ fn custom_port_file() -> Option<PathBuf> {
         .map(|base| base.join("PiuLink").join("Client").join("custom-port.txt"))
 }
 
+fn default_stream_settings_file() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|base| {
+            base.join("PiuLink")
+                .join("Client")
+                .join("default-stream-settings.json")
+        })
+}
+
+pub(crate) fn load_default_stream_settings() -> StreamSettings {
+    default_stream_settings_file()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<StreamSettings>(&text).ok())
+        .filter(|settings| validate_settings(settings).is_ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_default_stream_settings(settings: &StreamSettings) -> Result<(), String> {
+    validate_settings(settings)?;
+    let Some(path) = default_stream_settings_file() else {
+        return Err("无法定位本地配置目录。".into());
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建配置目录：{e}"))?;
+    }
+    let body = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("无法序列化默认串流设置：{e}"))?;
+    fs::write(&path, body).map_err(|e| format!("无法保存默认串流设置：{e}"))
+}
+
 fn parse_valid_custom_port(text: &str) -> Option<u16> {
     let port = text.trim().parse::<u16>().ok()?;
     (MIN_CUSTOM_PORT..=MAX_CUSTOM_PORT).contains(&port).then_some(port)

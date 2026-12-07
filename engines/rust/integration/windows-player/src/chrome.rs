@@ -420,6 +420,18 @@ impl Chrome {
             .then(|| rect(area.left + margin, top, width, height))
     }
 
+    pub(crate) fn title_font(&self) -> HFONT {
+        self.title
+    }
+
+    pub(crate) fn body_font(&self) -> HFONT {
+        self.body
+    }
+
+    pub(crate) fn scale_px(&self, value: i32) -> i32 {
+        self.s(value)
+    }
+
     pub unsafe fn paint_performance(&self, dc: HDC, panel: RECT, lines: &[String; 4]) {
         rounded(dc, panel, self.s(14), CARD, Some(BORDER));
         for (index, row_text) in lines.iter().enumerate() {

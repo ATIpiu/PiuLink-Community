@@ -8,6 +8,7 @@ use crate::{
     mouse::{AbsoluteClip, RelativeMouse},
     pads::Pads,
     performance::Performance,
+    stats_hud::StatsHud,
     stream_bar,
     system_keys::{Policy as SystemKeyPolicy, SystemKeys, SYSTEM_KEY},
     virtual_pad::{VirtualPad, VirtualPadInput},
@@ -371,6 +372,7 @@ struct State {
     fullscreen_on_ready: Cell<bool>,
     virtual_pad: RefCell<Option<VirtualPad>>,
     surface: RefCell<Option<VideoSurface>>,
+    stats_hud: RefCell<StatsHud>,
     surface_unavailable: Cell<bool>,
     surface_monitor: Cell<isize>,
     last_gpu_present: Cell<Option<GpuPresentKey>>,
@@ -395,6 +397,7 @@ struct Controls {
     render_measurement: Mutex<(u32, Duration)>,
     performance: Mutex<Performance>,
     muted: AtomicBool,
+    view_only: AtomicBool,
     stats: AtomicBool,
     cursor_hidden: AtomicBool,
     fps_milli: AtomicI32,
@@ -563,11 +566,13 @@ impl PlaybackHooks for Hooks {
         }
         self.publish_rate();
         self.rate.poll(self.rate_time()).or_else(|| {
+            let allow_input = !self.controls.view_only.load(Ordering::Relaxed);
             self.pads.next_with_virtual(
-                self.background_gamepad || self.controls.focused.load(Ordering::Relaxed),
-                self.virtual_pad
-                    .as_ref()
-                    .and_then(VirtualPadInput::snapshot),
+                allow_input
+                    && (self.background_gamepad || self.controls.focused.load(Ordering::Relaxed)),
+                allow_input
+                    .then(|| self.virtual_pad.as_ref().and_then(VirtualPadInput::snapshot))
+                    .flatten(),
             )
         })
     }
@@ -732,6 +737,7 @@ fn new_state(
         render_measurement: Mutex::default(),
         performance: Mutex::default(),
         muted: AtomicBool::new(false),
+        view_only: AtomicBool::new(false),
         stats: AtomicBool::new(config.show_performance_overlay),
         cursor_hidden: AtomicBool::new(false),
         fps_milli: AtomicI32::new(0),
@@ -774,6 +780,7 @@ fn new_state(
         user_closed: Cell::new(false),
         virtual_pad: RefCell::new(None),
         surface: RefCell::new(None),
+        stats_hud: RefCell::new(StatsHud::default()),
         surface_unavailable: Cell::new(false),
         surface_monitor: Cell::new(0),
         last_gpu_present: Cell::new(None),
@@ -1054,6 +1061,7 @@ unsafe extern "system" fn wndproc(
             if message == WM_SIZE {
                 if wparam == SIZE_MINIMIZED as usize {
                     state.change_microphone(false);
+                    state.stats_hud.borrow_mut().hide();
                 }
                 state
                     .controls
@@ -1068,6 +1076,11 @@ unsafe extern "system" fn wndproc(
                 state.relative_mouse.update_clip(window, video);
             }
             state.update_pointer_lock(window);
+            if state.controls.painting.load(Ordering::Relaxed)
+                && state.controls.stats.load(Ordering::Relaxed)
+            {
+                InvalidateRect(window, null(), 0);
+            }
         }
         WM_PAINT => state.paint(window, null_mut()),
         WM_PRINTCLIENT if wparam != 0 => state.paint(window, wparam as HDC),
@@ -1127,6 +1140,7 @@ unsafe extern "system" fn wndproc(
         }
         SESSION_ENDED if wparam == 1 && state.auto_reconnect => {
             state.playing.set(false);
+            state.stats_hud.borrow_mut().hide();
             state.update_system_keys(window);
             state.release();
             state.surface.borrow_mut().take();
@@ -1149,6 +1163,7 @@ unsafe extern "system" fn wndproc(
         SESSION_ENDED if !state.playing.get() || wparam != 0 => {
             KillTimer(window, SPINNER);
             state.playing.set(false);
+            state.stats_hud.borrow_mut().hide();
             state.update_system_keys(window);
             if let Some(pad) = state.virtual_pad.borrow().as_ref() {
                 pad.set_enabled(false);
@@ -1182,6 +1197,7 @@ unsafe extern "system" fn wndproc(
             state.last_gpu_present.set(None);
             state.last_chrome_layout.set(None);
             state.paint_buffer.borrow_mut().release();
+            state.stats_hud.borrow_mut().destroy();
             DestroyWindow(window);
         }
         WM_DESTROY => PostQuitMessage(0),
@@ -1289,18 +1305,20 @@ unsafe extern "system" fn wndproc(
                 if released {
                     PostMessageW(window, WM_CLOSE, 0, 0);
                 }
-            } else if state.playing.get() && released {
+            } else if state.playing.get() && !state.view_only() && released {
                 if state.keys.borrow_mut().remove(&code) {
                     state.map_key(code, released, modifiers, 0);
                 }
-            } else if state.playing.get() {
+            } else if state.playing.get() && !state.view_only() {
                 state.keys.borrow_mut().insert(code);
                 state.map_key(code, released, modifiers, 0);
             }
         }
         WM_INPUT => {
-            if let Some((x, y)) = state.relative_mouse.movement(wparam, lparam) {
-                state.enqueue(Input::Relative { x, y });
+            if !state.view_only() {
+                if let Some((x, y)) = state.relative_mouse.movement(wparam, lparam) {
+                    state.enqueue(Input::Relative { x, y });
+                }
             }
             return DefWindowProcW(window, message, wparam, lparam);
         }
@@ -1317,7 +1335,7 @@ unsafe extern "system" fn wndproc(
             if state.hovered.replace(hover) != hover || toolbar_changed {
                 InvalidateRect(window, null(), 0);
             }
-            if state.video_point(window, point) {
+            if !state.view_only() && state.video_point(window, point) {
                 state.move_mouse(window, point);
             } else {
                 state.mouse.set(None);
@@ -1335,6 +1353,9 @@ unsafe extern "system" fn wndproc(
                     state.press_local(window, local);
                     return 0;
                 }
+            }
+            if state.view_only() {
+                return 0;
             }
             let button = match message {
                 WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
@@ -1370,7 +1391,7 @@ unsafe extern "system" fn wndproc(
             }
             state.enqueue(Input::Button { button, released });
         }
-        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if state.playing.get() => {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if state.playing.get() && !state.view_only() => {
             let (x, y) = coordinates(lparam);
             let mut point = POINT { x, y };
             if ScreenToClient(window, &mut point) != 0
@@ -1547,7 +1568,8 @@ impl State {
                 chrome.menu_anchor(area, self.windowed.get().is_some())
             });
         let compact = Some(self.compact.get().is_some());
-        let action = stream_bar::native_menu(window, &state, anchor, microphone, compact);
+        let view_only = Some(self.view_only());
+        let action = stream_bar::native_menu(window, &state, anchor, microphone, compact, view_only);
         self.pointer_lock_suspended.set(false);
         self.update_system_keys(window);
         match action.kind {
@@ -1589,6 +1611,7 @@ impl State {
                 self.change_microphone(enable);
             }
             stream_bar::TOGGLE_COMPACT => self.toggle_compact(window),
+            stream_bar::TOGGLE_VIEW_ONLY => self.toggle_view_only(window),
             _ => {}
         }
         self.update_pointer_lock(window);
@@ -1633,7 +1656,7 @@ impl State {
         }
         if !matches!(
             code,
-            b'M' | b'X' | b'S' | b'C' | b'D' | b'Q' | b'L' | b'V' | b'P'
+            b'M' | b'X' | b'S' | b'C' | b'D' | b'Q' | b'L' | b'V' | b'P' | b'W'
         ) {
             return false;
         }
@@ -1643,6 +1666,7 @@ impl State {
                 b'M' => self.toggle_mouse_mode(window),
                 b'X' => self.toggle_fullscreen(window),
                 b'P' => self.toggle_compact(window),
+                b'W' => self.toggle_view_only(window),
                 b'S' => {
                     self.controls.stats.fetch_xor(true, Ordering::Relaxed);
                 }
@@ -1652,7 +1676,7 @@ impl State {
                         .set(Some(!self.pointer_lock_requested()));
                     self.update_pointer_lock(window);
                 }
-                b'V' => {
+                b'V' if !self.view_only() => {
                     self.release_keys();
                     if let Some(text) = local_clipboard::read(window) {
                         self.enqueue(Input::Text(text));
@@ -1711,8 +1735,22 @@ impl State {
         });
     }
 
+    fn view_only(&self) -> bool {
+        self.controls.view_only.load(Ordering::Relaxed)
+    }
+
+    unsafe fn toggle_view_only(&self, window: HWND) {
+        let now_view_only = !self.controls.view_only.fetch_xor(true, Ordering::Relaxed);
+        if now_view_only {
+            self.release();
+        }
+        self.update_system_keys(window);
+        self.update_pointer_lock(window);
+    }
+
     unsafe fn update_system_keys(&self, window: HWND) {
         let target = if self.playing.get()
+            && !self.view_only()
             && self.compact.get().is_none()
             && !self.stop.load(Ordering::Relaxed)
             && self.controls.focused.load(Ordering::Relaxed)
@@ -1748,6 +1786,7 @@ impl State {
 
     unsafe fn update_pointer_lock(&self, window: HWND) {
         let video = if self.absolute.get()
+            && !self.view_only()
             && self.playing.get()
             && !self.stop.load(Ordering::Relaxed)
             && self.pointer_lock_requested()
@@ -2011,7 +2050,18 @@ impl State {
                 _ => None,
             });
         let target = letterbox(viewport, frame.width as i32, frame.height as i32);
-        let overlays = [toolbar, stats_panel, mic_panel];
+        if let (Some(skin), Some(panel)) = (chrome.as_ref(), stats_panel) {
+            if let Ok(info) = self.controls.performance.lock() {
+                let lines = info.lines(frame.width, frame.height);
+                let _ = self
+                    .stats_hud
+                    .borrow_mut()
+                    .update(window, skin, panel, &lines);
+            }
+        } else {
+            self.stats_hud.borrow_mut().hide();
+        }
+        let overlays = [toolbar, None, mic_panel];
         let layout = ChromeLayout {
             client: rect_key(rect),
             viewport: rect_key(viewport),
@@ -2079,9 +2129,28 @@ impl State {
         let target = frame
             .as_ref()
             .map(|frame| letterbox(viewport, frame.width as i32, frame.height as i32));
+        let mut hud_rendered = false;
+        if print_dc.is_null() {
+            if let (Some(skin), Some((panel, lines))) = (chrome.as_ref(), stats.as_ref()) {
+                if self.controls.painting.load(Ordering::Relaxed) {
+                    hud_rendered = self
+                        .stats_hud
+                        .borrow_mut()
+                        .update(window, skin, *panel, lines);
+                } else {
+                    self.stats_hud.borrow_mut().hide();
+                }
+            } else {
+                self.stats_hud.borrow_mut().hide();
+            }
+        }
         let overlays = [
             toolbar,
-            stats.as_ref().map(|(panel, _)| *panel),
+            if hud_rendered {
+                None
+            } else {
+                stats.as_ref().map(|(panel, _)| *panel)
+            },
             microphone.map(|(_, rect)| rect),
         ];
         let now = Instant::now();
@@ -2149,8 +2218,10 @@ impl State {
                 if toolbar.is_some() {
                     skin.paint_fullscreen_controls(dc, viewport, self.hovered.get());
                 }
-                if let Some((panel, lines)) = stats {
-                    skin.paint_performance(dc, panel, &lines);
+                if !hud_rendered {
+                    if let Some((panel, lines)) = stats {
+                        skin.paint_performance(dc, panel, &lines);
+                    }
                 }
                 if let Some((label, panel)) = microphone {
                     skin.paint_microphone(dc, panel, label);

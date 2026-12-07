@@ -355,10 +355,12 @@ internal static class DisplayRecoveryJournal
                         await api.RegisterPreparedDisplayLeaseAsync(entry.RequestId, entry.Owner,
                             credential.Username, credential.Secret, CancellationToken.None, ready: false);
                     }
-                    catch (System.Net.Http.HttpRequestException error) when (error.StatusCode == System.Net.HttpStatusCode.BadRequest)
+                    catch (System.Net.Http.HttpRequestException error) when (error.StatusCode is
+                        System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Conflict)
                     {
                         if ((await api.GetOverviewAsync(credential.Username, credential.Secret)).HasActiveStreams) return false;
-                        throw;
+                        // The engine is idle and has already cleared or superseded this lease;
+                        // continue restoring the saved desktop resolution and layout.
                     }
                 }
                 entry = RestoreMicrophone(entry);
@@ -414,6 +416,10 @@ internal static class DisplayRecoveryJournal
                     try {
                         await api.RegisterPreparedDisplayLeaseAsync(entry.RequestId, entry.Owner,
                             credential.Username, credential.Secret, CancellationToken.None, action: "abort"); break;
+                    } catch (System.Net.Http.HttpRequestException error) when (error.StatusCode is
+                        System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.NotFound) {
+                        // Lease already cleared/expired on engine side after stream teardown.
+                        break;
                     } catch (Exception) when (attempt < 10) { await Task.Delay(500); }
                 }
                 if (entry.Microphone is not null) {
@@ -432,23 +438,30 @@ internal static class DisplayRecoveryJournal
                     Save(entry with { Phase = "AwaitingEngine", Fault = "Desktop recovered; configuration reconciliation awaits the engine." });
                     return false;
                 }
-                // Never abandon an unrecovered black/virtual-only desktop by deleting transaction.json on the first fault.
-                // Attempt an emergency physical-display recovery first when no physical display is lit, and keep the
-                // journal in Fault phase so RunGuardianAsync can retry with backoff.
-                if (!desktopRecovered && !DisplayTopologyService.HasKnownPhysicalDisplay() &&
-                    DisplayTopologyService.HasAvailablePhysicalDisplay())
+                // Never abandon an unrecovered desktop (either black/virtual-only OR stuck at a
+                // streamed resolution such as 2K instead of 4K) just because the engine HTTP API
+                // returned a transient error before RestoreDesktop ran.
+                if (!desktopRecovered)
                 {
                     try
                     {
-                        var emergencyRecovered = DisplayTopologyService.SnapshotHasPhysicalTarget(entry.Desktop)
-                            ? DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: true)
-                            : DisplayTopologyService.RestoreAvailablePhysicalDisplays();
-                        if (!emergencyRecovered && !DisplayTopologyService.HasKnownPhysicalDisplay())
-                            emergencyRecovered = DisplayTopologyService.RestoreAvailablePhysicalDisplays();
-                        if (emergencyRecovered)
+                        var needsPhysicalEmergency = !DisplayTopologyService.HasKnownPhysicalDisplay() &&
+                            DisplayTopologyService.HasAvailablePhysicalDisplay();
+                        var needsModeRestore = DisplayTopologyService.SnapshotHasPhysicalTarget(entry.Desktop) &&
+                            !DisplayTopologyService.CanSkipRestore(entry.Desktop, false, DisplayTopologyService.CaptureDesktop);
+                        if (needsPhysicalEmergency || needsModeRestore)
                         {
-                            Save(entry with { Phase = "AwaitingEngine", Fault = $"Desktop recovered after error: {error.Message}" });
-                            return false;
+                            var emergencyRecovered = DisplayTopologyService.SnapshotHasPhysicalTarget(entry.Desktop)
+                                ? DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: needsPhysicalEmergency || entry.RequiresDesktopRedrive())
+                                : DisplayTopologyService.RestoreAvailablePhysicalDisplays();
+                            if (!emergencyRecovered && !DisplayTopologyService.HasKnownPhysicalDisplay() &&
+                                DisplayTopologyService.HasAvailablePhysicalDisplay())
+                                emergencyRecovered = DisplayTopologyService.RestoreAvailablePhysicalDisplays();
+                            if (emergencyRecovered)
+                            {
+                                Save(entry with { Phase = "AwaitingEngine", Fault = $"Desktop recovered after error: {error.Message}" });
+                                return false;
+                            }
                         }
                     }
                     catch { }
@@ -676,6 +689,13 @@ internal static class DisplayRecoveryJournal
                         if (!restored && Read() is { Phase: "Fault" } faultedEntry) {
                             faultAttempts++;
                             if (faultAttempts >= 3 && (DisplayTopologyService.HasKnownPhysicalDisplay() || !DisplayTopologyService.HasAvailablePhysicalDisplay())) {
+                                // Last-chance desktop mode/layout restore before archiving the faulted journal.
+                                try {
+                                    if (DisplayTopologyService.SnapshotHasPhysicalTarget(faultedEntry.Desktop) &&
+                                        !DisplayTopologyService.CanSkipRestore(faultedEntry.Desktop, false, DisplayTopologyService.CaptureDesktop)) {
+                                        DisplayTopologyService.RestoreDesktop(faultedEntry.Desktop, forceRedrive: faultedEntry.RequiresDesktopRedrive());
+                                    }
+                                } catch { }
                                 ArchiveFaultedJournal(faultedEntry, faultedEntry.Fault ?? "Display recovery failed after retries.");
                             } else {
                                 nextFaultRetry = DateTimeOffset.UtcNow.AddSeconds(faultAttempts switch { 1 => 10, 2 => 30, _ => 60 });

@@ -71,7 +71,7 @@ pub struct StreamSettings {
 impl Default for StreamSettings {
     fn default() -> Self {
         Self {
-            resolution: "1280x720".into(),
+            resolution: "1920x1080".into(),
             frames_per_second: 60,
             bitrate_kbps: 20_000,
             auto_bitrate: true,

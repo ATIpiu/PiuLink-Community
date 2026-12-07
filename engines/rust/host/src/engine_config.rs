@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::time::Duration;
 
-pub const DEFAULT_PING_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_PING_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[path = "display_remap.rs"]
 pub mod display_remap;

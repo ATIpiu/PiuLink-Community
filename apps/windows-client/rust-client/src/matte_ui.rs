@@ -327,6 +327,7 @@ struct MatteUiState {
     settings_tab: SettingsTab,
     host_tab: HostSettingsTab,
     host_languages: settings::HostLanguagesState,
+    host_audio_exclude_input: String,
     draft_settings: StreamSettings,
     draft_display: Option<String>,
     host_codec_modes: std::collections::HashMap<String, u32>,
@@ -456,7 +457,8 @@ impl MatteUiState {
             settings_tab: SettingsTab::Stream,
             host_tab: HostSettingsTab::Security,
             host_languages: settings::HostLanguagesState::default(),
-            draft_settings: StreamSettings::default(),
+            host_audio_exclude_input: load_audio_exclude_processes(),
+            draft_settings: crate::devices::load_default_stream_settings(),
             draft_display: None,
             host_codec_modes: std::collections::HashMap::new(),
             custom_port_enabled: crate::devices::custom_port().is_some(),
@@ -492,10 +494,12 @@ impl MatteUiState {
 
     fn sync_draft_from_selected(&mut self) {
         if let Some(d) = self.selected_device().cloned() {
-            self.draft_settings = d.stream_settings.unwrap_or_default();
+            self.draft_settings = d
+                .stream_settings
+                .unwrap_or_else(crate::devices::load_default_stream_settings);
             self.draft_display = d.display_id;
         } else {
-            self.draft_settings = StreamSettings::default();
+            self.draft_settings = crate::devices::load_default_stream_settings();
             self.draft_display = None;
         }
     }
@@ -930,16 +934,20 @@ fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
 fn persist_draft_settings(mut state: Signal<MatteUiState>) {
     let (dev_id, stgs, disp) = {
         let mut st = state.write();
-        let Some(id) = st.selected_device().and_then(|d| d.id.clone()) else {
-            return;
-        };
         let stgs = st.draft_settings.clone();
         let disp = st.draft_display.clone();
-        if let Some(entry) = st.devices.iter_mut().find(|d| d.id.as_deref() == Some(id.as_str())) {
-            entry.stream_settings = Some(stgs.clone());
-            entry.display_id = disp.clone();
+        let id = st.selected_device().and_then(|d| d.id.clone());
+        if let Some(ref id) = id {
+            if let Some(entry) = st.devices.iter_mut().find(|d| d.id.as_deref() == Some(id.as_str())) {
+                entry.stream_settings = Some(stgs.clone());
+                entry.display_id = disp.clone();
+            }
         }
         (id, stgs, disp)
+    };
+    let _ = crate::devices::save_default_stream_settings(&stgs);
+    let Some(dev_id) = dev_id else {
+        return;
     };
     let tx = state.read().tx.clone();
     std::thread::spawn(move || {
@@ -967,7 +975,7 @@ fn start_stream(
     let settings = dev
         .as_ref()
         .and_then(|d| d.stream_settings.clone())
-        .unwrap_or_else(|| s.draft_settings.clone());
+        .unwrap_or_else(crate::devices::load_default_stream_settings);
     let display = dev.and_then(|d| d.display_id);
     let cancel = Arc::new(AtomicBool::new(false));
     let reconfigure = Arc::new(ReconfigureControl::default());
@@ -4784,9 +4792,25 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                         section { class: "p-modal-group",
                             div { class: "p-modal-group-title", "画面与码率" }
                         if let Some(d) = dev {
-                            p { class: "p-note", style: "margin-top: 0;", "当前配置设备：{d.name}" }
+                            div { class: "p-setting-row", style: "margin-top: 0;",
+                                span { class: "p-note", style: "margin: 0;", "当前配置设备：{d.name}（同时更新默认设置）" }
+                                {
+                                    let target_for_disp = d.target().to_owned();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: "p-btn p-ghost",
+                                            disabled: busy,
+                                            onclick: move |_| {
+                                                spawn_action(state, Action::Displays(target_for_disp.clone()), "正在读取显示器列表…");
+                                            },
+                                            "选择目标显示器"
+                                        }
+                                    }
+                                }
+                            }
                         } else {
-                            p { class: "p-note", style: "margin-top: 0;", "先保存一台设备后可持久化该设备的串流参数。" }
+                            p { class: "p-note", style: "margin-top: 0;", "当前保存为全局默认串流参数，新连接或未单独配置的设备将自动生效。" }
                         }
                         label { class: "p-setting-row",
                             span { "分辨率" }
@@ -5415,7 +5439,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                 },
                 "关闭"
             }
-            if scope == SettingsScope::Client && tab == SettingsTab::Stream && !dev_id.is_empty() {
+            if scope == SettingsScope::Client && tab == SettingsTab::Stream {
                 button {
                     r#type: "button",
                     class: "p-btn p-primary",
@@ -5425,11 +5449,19 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             let st = state.read();
                             (st.draft_settings.clone(), st.draft_display.clone())
                         };
-                        spawn_action(
-                            state,
-                            Action::Configure(dev_id.clone(), stgs_save, disp_save),
-                            "正在保存串流设置…",
-                        );
+                        let default_res = crate::devices::save_default_stream_settings(&stgs_save);
+                        if !dev_id.is_empty() {
+                            spawn_action(
+                                state,
+                                Action::Configure(dev_id.clone(), stgs_save, disp_save),
+                                "正在保存串流设置…",
+                            );
+                        } else {
+                            match default_res {
+                                Ok(()) => announce(state, "默认串流设置已保存"),
+                                Err(err) => announce(state, format!("保存失败：{err}")),
+                            }
+                        }
                     },
                     "保存设置"
                 }
@@ -5445,6 +5477,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
     let host = s.local_host.clone();
     let host_tab = s.host_tab;
     let host_langs = s.host_languages.clone();
+    let audio_exclude_input = s.host_audio_exclude_input.clone();
     let busy = s.local_host_busy;
     let local_host_err = s.local_host_error.clone();
     let new_pwd = s.host_new_pwd_input.clone();
@@ -5847,6 +5880,58 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                             onchange: move |e| {
                                 spawn_host_pref(state, "sessionGuardian", e.checked(), "已更新会话守护设置");
                             },
+                        }
+                    }
+                }
+
+                section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "声音屏蔽（按进程排除回声）" }
+                    p { class: "p-note", style: "margin-top: 0;",
+                        "屏蔽指定语音软件的声音回传到控制端（例如开黑语音时的 QQ / Discord 回声），支持串流中实时生效（约 2 秒内自动切换）。多个进程用逗号分隔。"
+                    }
+                    input {
+                        class: "p-field",
+                        r#type: "text",
+                        placeholder: "例如：QQ.exe, Discord.exe, KOOK.exe",
+                        value: "{audio_exclude_input}",
+                        oninput: move |e| {
+                            state.write().host_audio_exclude_input = e.value();
+                        },
+                    }
+                    div { class: "p-inline-actions", style: "margin-top: 8px; flex-wrap: wrap;",
+                        for preset in ["QQ.exe", "WeChat.exe", "Discord.exe", "KOOK.exe"] {
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-ghost",
+                                onclick: move |_| {
+                                    let mut st = state.write();
+                                    let mut items: Vec<String> = st
+                                        .host_audio_exclude_input
+                                        .split([',', ';', '\n'])
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+                                    if let Some(pos) = items.iter().position(|x| x.eq_ignore_ascii_case(preset)) {
+                                        items.remove(pos);
+                                    } else {
+                                        items.push(preset.to_string());
+                                    }
+                                    st.host_audio_exclude_input = items.join(", ");
+                                },
+                                "+ {preset}"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-primary",
+                            onclick: move |_| {
+                                let val = state.read().host_audio_exclude_input.clone();
+                                match save_audio_exclude_processes(&val) {
+                                    Ok(()) => announce(state, "声音屏蔽进程已保存（串流中自动生效）"),
+                                    Err(err) => announce(state, format!("保存失败：{err}")),
+                                }
+                            },
+                            "保存屏蔽列表"
                         }
                     }
                 }
@@ -6403,5 +6488,62 @@ fn render_remove_confirm_modal(mut state: Signal<MatteUiState>) -> Element {
                 "确认移除"
             }
         }
+    }
+}
+
+fn audio_exclude_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        paths.push(
+            std::path::PathBuf::from(dir)
+                .join("PiuLink")
+                .join("Host")
+                .join("audio-exclude-processes.txt"),
+        );
+    }
+    if let Some(dir) = std::env::var_os("PROGRAMDATA") {
+        paths.push(
+            std::path::PathBuf::from(dir)
+                .join("PiuLink")
+                .join("Host")
+                .join("audio-exclude-processes.txt"),
+        );
+    }
+    paths
+}
+
+fn load_audio_exclude_processes() -> String {
+    for path in audio_exclude_paths() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let cleaned = text.trim();
+            if !cleaned.is_empty() {
+                return cleaned.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn save_audio_exclude_processes(value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    let paths = audio_exclude_paths();
+    let mut saved_any = false;
+    let mut last_err = None;
+    for path in paths {
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                last_err = Some(e.to_string());
+                continue;
+            }
+        }
+        match std::fs::write(&path, trimmed) {
+            Ok(()) => saved_any = true,
+            Err(e) => last_err = Some(e.to_string()),
+        }
+    }
+    if saved_any {
+        Ok(())
+    } else {
+        Err(last_err.unwrap_or_else(|| "无法写入声音屏蔽配置".into()))
     }
 }

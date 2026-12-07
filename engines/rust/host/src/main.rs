@@ -42,6 +42,8 @@ mod audio;
 #[cfg(windows)]
 mod audio_capture;
 #[cfg(windows)]
+mod audio_exclude;
+#[cfg(windows)]
 mod audio_format;
 #[cfg(windows)]
 mod audio_route;

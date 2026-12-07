@@ -15,6 +15,7 @@ use windows::Win32::{
 const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 const RETRY_DELAY: Duration = Duration::from_millis(250);
+const EXCLUDE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 fn format_description(format: WAVEFORMATEXTENSIBLE) -> String {
     let subtype = format.SubFormat;
@@ -110,6 +111,7 @@ impl Drop for Monitor {
 
 struct Capture {
     id: Vec<u16>,
+    excluded_pid: Option<u32>,
     client: IAudioClient,
     input: IAudioCaptureClient,
     pcm: Vec<f32>,
@@ -184,6 +186,84 @@ impl Capture {
         );
         Ok(Self {
             id,
+            excluded_pid: None,
+            client,
+            input,
+            pcm,
+            used: 0,
+            discontinuities: 0,
+            overflows: 0,
+            event,
+        })
+    }
+
+    fn open_excluding_pid(pid: u32, count: u8, samples: usize) -> Result<Self> {
+        let event = unsafe { Owned::new(CreateEventW(None, false, false, None)?) };
+        let client = crate::audio_exclude::activate_excluding_pid(pid)?;
+        let channels = usize::from(count);
+        let mask = match channels {
+            2 => 3,
+            6 => 0x3f,
+            8 => 0x63f,
+            _ => bail!("unsupported WASAPI speaker count"),
+        };
+        let format = WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: 0xfffe,
+                nChannels: count.into(),
+                nSamplesPerSec: 48000,
+                nAvgBytesPerSec: 48000 * 4 * u32::from(count),
+                nBlockAlign: 4 * u16::from(count),
+                wBitsPerSample: 32,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: 32,
+            },
+            dwChannelMask: mask,
+            SubFormat: IEEE_FLOAT,
+        };
+        let init_res = unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK
+                    | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                0,
+                0,
+                &format.Format,
+                None,
+            )
+        };
+        if init_res.is_err() {
+            unsafe {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    0,
+                    0,
+                    &format.Format,
+                    None,
+                )
+            }
+            .context("WASAPI process-excluded loopback")?;
+        }
+        unsafe { client.SetEventHandle(*event) }.context("WASAPI capture event")?;
+        let input: IAudioCaptureClient = unsafe { client.GetService() }?;
+        let capacity =
+            wasapi::buffer_capacity(unsafe { client.GetBufferSize()? } as usize, samples, channels);
+        let pcm = vec![0.; capacity];
+        unsafe {
+            client.Start()?;
+        }
+        eprintln!(
+            "Audio: WASAPI process-excluded loopback (excluding PID tree {pid}) {}",
+            format_description(format)
+        );
+        Ok(Self {
+            id: Vec::new(),
+            excluded_pid: Some(pid),
             client,
             input,
             pcm,
@@ -228,6 +308,7 @@ pub struct Loopback {
     capture: Option<Capture>,
     monitor: Option<Monitor>,
     retry_at: Instant,
+    exclude_check_at: Instant,
     channels: u8,
     samples: usize,
     continuous: bool,
@@ -346,6 +427,7 @@ impl Loopback {
             capture: None,
             monitor: None,
             retry_at: Instant::now(),
+            exclude_check_at: Instant::now(),
             channels,
             samples,
             continuous,
@@ -354,11 +436,35 @@ impl Loopback {
         }
     }
     fn refresh(&mut self) -> Result<()> {
+        let excluded_targets = crate::audio_exclude::configured_excluded_processes();
+        let target_pid = crate::audio_exclude::resolve_excluded_pid(&excluded_targets);
+        self.exclude_check_at = Instant::now() + EXCLUDE_POLL_INTERVAL;
+        if let Some(pid) = target_pid {
+            if self.capture.as_ref().is_some_and(|c| c.excluded_pid == Some(pid)) {
+                return Ok(());
+            }
+            match Capture::open_excluding_pid(pid, self.channels, self.samples) {
+                Ok(capture) => {
+                    self.capture = Some(capture);
+                    self.unavailable = false;
+                    return Ok(());
+                }
+                Err(error) => {
+                    eprintln!(
+                        "Audio: process-excluded loopback for PID {pid} failed ({error:#}), falling back to default endpoint"
+                    );
+                }
+            }
+        }
         if self.monitor.is_none() {
             self.monitor = Some(Monitor::new()?);
         }
         let (endpoint, id) = self.monitor.as_ref().unwrap().current()?;
-        if self.capture.as_ref().is_some_and(|c| c.id == id) {
+        if self
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.excluded_pid.is_none() && c.id == id)
+        {
             return Ok(());
         }
         let capture = Capture::open(endpoint, id, self.channels, self.samples)?;
@@ -381,6 +487,16 @@ impl Loopback {
             .monitor
             .as_ref()
             .is_some_and(|m| m.changed.swap(false, Ordering::AcqRel));
+        let exclude_due = self.capture.is_some() && Instant::now() >= self.exclude_check_at;
+        if exclude_due {
+            let excluded_targets = crate::audio_exclude::configured_excluded_processes();
+            let desired_pid = crate::audio_exclude::resolve_excluded_pid(&excluded_targets);
+            let current_pid = self.capture.as_ref().and_then(|c| c.excluded_pid);
+            self.exclude_check_at = Instant::now() + EXCLUDE_POLL_INTERVAL;
+            if desired_pid != current_pid {
+                let _ = self.refresh();
+            }
+        }
         if (changed && !self.route_pending)
             || ((self.capture.is_none() || self.route_pending) && Instant::now() >= self.retry_at)
         {

@@ -55,6 +55,8 @@ const DISCONNECT: i32 = 8;
 const TOGGLE_MICROPHONE: i32 = 9;
 pub(crate) const TOGGLE_COMPACT: i32 = 10;
 const COMPACT_MENU_ITEM: usize = 43;
+pub(crate) const TOGGLE_VIEW_ONLY: i32 = 11;
+const VIEW_ONLY_MENU_ITEM: usize = 44;
 
 const DISPLAY_PENDING: i32 = 1;
 const DISPLAY_APPLIED: i32 = 2;
@@ -293,6 +295,7 @@ fn menu_action(id: usize) -> MenuAction {
         41 => (BITRATE, -1),
         42 => (DISPLAY_MODE, REFRESH_DISPLAY_MENU),
         COMPACT_MENU_ITEM => (TOGGLE_COMPACT, 0),
+        VIEW_ONLY_MENU_ITEM => (TOGGLE_VIEW_ONLY, 0),
         id if (FIRST_DISPLAY_TOKEN as usize..=i32::MAX as usize).contains(&id) => {
             (DISPLAY_MODE, id as i32)
         }
@@ -374,7 +377,7 @@ pub unsafe extern "C" fn pl_client_stream_menu_show(
 ) -> MenuAction {
     #[cfg(target_os = "windows")]
     {
-        show_menu(window, state, tick, context, None, None, None)
+        show_menu(window, state, tick, context, None, None, None, None)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -397,6 +400,7 @@ pub(crate) unsafe fn native_menu(
     anchor: (i32, i32),
     microphone: Option<MicrophoneMenu<'_>>,
     compact: Option<bool>,
+    view_only: Option<bool>,
 ) -> MenuAction {
     show_menu(
         window,
@@ -406,6 +410,7 @@ pub(crate) unsafe fn native_menu(
         Some(anchor),
         microphone,
         compact,
+        view_only,
     )
 }
 
@@ -418,6 +423,7 @@ unsafe fn show_menu(
     anchor: Option<(i32, i32)>,
     microphone: Option<MicrophoneMenu<'_>>,
     compact: Option<bool>,
+    view_only: Option<bool>,
 ) -> MenuAction {
     let (Some(state), Some(menu)) = (state.as_ref(), Menu::new()) else {
         return MenuAction::default();
@@ -572,6 +578,16 @@ unsafe fn show_menu(
                     "进入小窗\tCtrl+Alt+Shift+P",
                 )
             },
+        );
+    }
+    if let Some(view_only) = view_only {
+        menu.append(
+            checked(view_only),
+            VIEW_ONLY_MENU_ITEM,
+            local(
+                "View-only mode\tCtrl+Alt+Shift+W",
+                "观看模式（仅查看）\tCtrl+Alt+Shift+W",
+            ),
         );
     }
     menu.append(

@@ -13,8 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
-const VIDEO_TIMEOUT: Duration = Duration::from_secs(12);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+const VIDEO_TIMEOUT: Duration = Duration::from_secs(20);
 const MEDIA_POLL: Duration = Duration::from_millis(1);
 const MEDIA_PING: Duration = Duration::from_millis(500);
 const RETRY_IDR: Duration = Duration::from_millis(650);

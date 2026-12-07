@@ -331,6 +331,7 @@ impl Routes {
                             {
                                 route.connection = Some((peer, address));
                                 self.by_peer.insert(peer, data);
+                                host.peer_mut(peer).set_timeout(32, 15_000, 30_000);
                                 host.socket_mut().accept(address);
                                 return;
                             }
