@@ -19,7 +19,7 @@
                  [chooser addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
 --- a/Limelight/Stream/StreamManager.m
 +++ b/Limelight/Stream/StreamManager.m
-@@ -107,6 +107,11 @@
+@@ -107,6 +107,12 @@
                      displayFailure = @"无法确认原串流使用的屏幕，请在主机上检查后重试。";
                  }
 -            } else if (![inventory hasActiveDisplay:displayID]) {
@@ -29,7 +29,8 @@
 +                if (display) {
 +                    exclusive = display.managedVirtual;
 +                } else {
-+                    displayFailure = @"之前选择的屏幕当前不可用。请在主机应用库的“选择屏幕”中重新选择。";
++                    displayID = nil;
++                    exclusive = NO;
 +                }
              }
          }
