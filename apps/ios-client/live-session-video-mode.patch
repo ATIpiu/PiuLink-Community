@@ -3,7 +3,7 @@
 @@ -134,7 +134,45 @@
                      exclusive = display.managedVirtual;
                  } else {
-                     displayFailure = @"之前选择的屏幕当前不可用。请在主机应用库的“选择屏幕”中重新选择。";
+                     displayID = nil; exclusive = NO;
 +                }
 +            }
 +        } else if (!error && companionPort && _config.accessPermit.length && !resuming && !displayID.length) {
