@@ -268,23 +268,6 @@ index e686ec1..ab6bae6 100644
  				PRODUCT_NAME = "$(TARGET_NAME)";
  				PROVISIONING_PROFILE = "";
  				SKIP_INSTALL = NO;
-diff --git a/Limelight/Utility/Utils.m b/Limelight/Utility/Utils.m
-index 0000000..0000001
---- a/Limelight/Utility/Utils.m
-+++ b/Limelight/Utility/Utils.m
-@@ -100,6 +100,12 @@
-         // Cut at the brackets
-         *address = NSMakeRange(locationOfOpeningBracket + 1, locationOfClosingBracket - locationOfOpeningBracket - 1);
-     }
-+    else if ([addressPort rangeOfString:@":"].location != [addressPort rangeOfString:@":" options:NSBackwardsSearch].location) {
-+        // Bare IPv6 address without brackets (multiple colons, no port)
-+        *address = NSMakeRange(0, [addressPort length]);
-+        *port = NSMakeRange(NSNotFound, 0);
-+        return TRUE;
-+    }
-     else {
-         // It's an IPv4 address, so just cut at the port separator
-         *address = NSMakeRange(0, [addressPort rangeOfString:@":"].location);
 @@ -1285,8 +1285,8 @@
  					"$(PROJECT_DIR)/libs/SDL2/lib/iOS-Sim",
  					"$(PROJECT_DIR)/libs/FFmpeg/lib/iOS-Sim",
