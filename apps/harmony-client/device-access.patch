@@ -91,7 +91,7 @@
 +        });
 +        DeviceAccess.rememberGrant(computer.uuid, host, grant);
 +        this.ui.syncViewModel();
-+        AppNav.push('AppListPageV2', { computerId: computer.uuid } as AppListPageParams);
++        this.handleQuickStream(computer);
 +        return;
 +      }
 +      ToastQueue.show({ message: '目标主机未启用设备授权，请升级对方 PiuLink 后重试。' });

@@ -440,6 +440,117 @@ html, body {
   display: inline-flex; align-items: center; justify-content: center;
 }
 #piulink-app .p-more-pill:hover { background: rgba(255, 255, 255, 0.84); }
+#piulink-app .p-target-pill {
+  min-height: 46px; padding: 0 13px 0 14px; border-radius: 999px;
+  display: inline-flex; align-items: center; gap: 6px;
+  background: rgba(255, 255, 255, 0.58);
+  border: 1px solid rgba(255, 255, 255, 0.86);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  color: var(--ink); font-size: 13.5px; font-weight: 560;
+  white-space: nowrap;
+}
+#piulink-app .p-target-pill:hover { background: rgba(255, 255, 255, 0.84); }
+#piulink-app .p-target-pill.is-running {
+  background: rgba(15, 118, 110, 0.11);
+  border-color: rgba(15, 118, 110, 0.34);
+  color: var(--piu-primary);
+}
+#piulink-app .p-target-count {
+  min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: rgba(21, 31, 30, 0.08); color: var(--muted);
+  font-size: 11px; font-weight: 600;
+}
+#piulink-app[data-piu-theme="dark"] .p-target-pill {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: none;
+}
+#piulink-app[data-piu-theme="dark"] .p-target-pill.is-running {
+  background: rgba(20, 184, 166, 0.16);
+  border-color: rgba(45, 212, 191, 0.36);
+  color: #5eead4;
+}
+#piulink-app[data-piu-theme="dark"] .p-target-count {
+  background: rgba(255, 255, 255, 0.12); color: var(--muted);
+}
+.p-launcher-running {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 12px 14px; border-radius: 16px; margin-bottom: 12px;
+  background: rgba(15, 118, 110, 0.1);
+  border: 1px solid rgba(15, 118, 110, 0.24);
+}
+#piulink-app[data-piu-theme="dark"] .p-launcher-running {
+  background: rgba(20, 184, 166, 0.14);
+  border-color: rgba(45, 212, 191, 0.28);
+}
+.p-launcher-running-meta { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+.p-launcher-running-meta strong { display: block; font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.p-launcher-running-meta small { display: block; font-size: 11.5px; color: var(--muted); }
+.p-launcher-running-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+#piulink-app .p-mini-pill {
+  min-height: 30px; padding: 0 11px; border-radius: 999px;
+  font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 4px;
+}
+.p-launcher-tag {
+  flex: none; padding: 3px 8px; border-radius: 999px;
+  background: rgba(15, 118, 110, 0.11); color: var(--piu-primary);
+  font-size: 11px; font-weight: 600;
+}
+#piulink-app[data-piu-theme="dark"] .p-launcher-tag {
+  background: rgba(20, 184, 166, 0.18); color: #5eead4;
+}
+.p-app-section-label {
+  margin: 14px 2px 8px; font-size: 12px; font-weight: 600; color: var(--muted);
+  display: flex; align-items: center; justify-content: space-between;
+}
+.p-app-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px;
+}
+@media (max-width: 340px) { .p-app-grid { grid-template-columns: 1fr; } }
+#piulink-app .p-app-chip {
+  display: flex; align-items: center; gap: 10px; text-align: left;
+  padding: 11px 12px; border-radius: 16px; min-width: 0;
+  background: rgba(255, 255, 255, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.86);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  color: var(--ink);
+}
+#piulink-app .p-app-chip:hover { background: rgba(255, 255, 255, 0.88); }
+#piulink-app .p-app-chip.is-running {
+  background: rgba(15, 118, 110, 0.1);
+  border-color: rgba(15, 118, 110, 0.34);
+}
+#piulink-app[data-piu-theme="dark"] .p-app-chip {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: none;
+}
+#piulink-app[data-piu-theme="dark"] .p-app-chip.is-running {
+  background: rgba(20, 184, 166, 0.16);
+  border-color: rgba(45, 212, 191, 0.35);
+}
+#piulink-app.p-solid .p-app-chip { background: var(--piu-surface); border-color: var(--line); box-shadow: none; }
+.p-app-chip-ico {
+  width: 34px; height: 34px; border-radius: 11px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: rgba(21, 31, 30, 0.06); color: var(--ink);
+}
+#piulink-app .p-app-chip.is-running .p-app-chip-ico {
+  background: var(--piu-primary); color: var(--piu-on-primary);
+}
+#piulink-app[data-piu-theme="dark"] .p-app-chip-ico {
+  background: rgba(255, 255, 255, 0.1);
+}
+.p-app-chip-text { min-width: 0; flex: 1; }
+.p-app-chip-text strong {
+  display: block; font-size: 13.5px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.p-app-chip-text small {
+  display: block; font-size: 11.5px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 1px;
+}
 
 .p-progress {
   height: 3px; max-width: 240px; margin: 14px auto 0;
@@ -843,6 +954,8 @@ function ico(name, size = 18, cls = '') {
     check: '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
     info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
     star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
+    chevronDown: '<path d="m6 9 6 6 6-6"/>',
+    gamepad: '<line x1="6" x2="10" y1="12" y2="12"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="15" x2="15.01" y1="13" y2="13"/><line x1="18" x2="18.01" y1="11" y2="11"/><rect width="20" height="12" x="2" y="6" rx="2"/>',
   };
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" class="${cls}">${paths[name] || ''}</svg>`;
 }
@@ -859,6 +972,7 @@ const state = {
   accessPasswordInput: '',
   pairing: { active: false, mode: '', title: '', message: '', error: '', targetRaw: '', expectedUuid: '', busy: false },
   apps: { loading: false, error: '', items: [], search: '', uuid: '' },
+  appsCache: {},
   remarkInput: '',
   settings: {
     resolution: '1920x1080',
@@ -932,6 +1046,7 @@ window.onComputersUpdated = function(jsonStr) {
         state.selectedUuid = state.devices.length ? state.devices[0].uuid : '';
       }
       renderHome();
+      prefetchAppsForPrimary();
       if (state.modal === 'discovering') renderModal();
     }
   } catch (e) {}
@@ -967,14 +1082,78 @@ window.onPairingEvent = function(jsonStr) {
   } catch (e) {}
 };
 
+function isDesktopApp(app) {
+  const n = String((app && app.name) || '').trim().toLowerCase();
+  return n === 'desktop' || n === '桌面' || n === 'full desktop' || n === '远程桌面';
+}
+
+function appIconName(app) {
+  if (app && app.running) return 'play';
+  const n = String((app && app.name) || '').toLowerCase();
+  if (n.includes('ssh') || n.includes('terminal') || n.includes('shell')) return 'terminal';
+  if (n.includes('steam') || n.includes('game') || n.includes('playnite') || n.includes('epic')) return 'gamepad';
+  return 'grid';
+}
+
+function otherAppsFor(uuid) {
+  const cached = state.appsCache[uuid];
+  if (!cached || !Array.isArray(cached.items)) return [];
+  return cached.items.filter(a => !isDesktopApp(a));
+}
+
+function runningAppFor(d) {
+  if (!d) return null;
+  const cached = state.appsCache[d.uuid];
+  const items = cached && Array.isArray(cached.items) ? cached.items : [];
+  const byFlag = items.find(a => a.running);
+  if (byFlag) return byFlag;
+  if (d.runningGameId && d.runningGameId !== 0) {
+    return items.find(a => a.id === d.runningGameId) || { id: d.runningGameId, name: '正在运行的会话', running: true };
+  }
+  return null;
+}
+
+let matteAppsPrefetchSeq = 0;
+function prefetchAppsForPrimary() {
+  const primary = activeDevice();
+  if (!primary || !primary.online || !primary.paired || !native() || !native().loadApps) return;
+  const entry = state.appsCache[primary.uuid];
+  const now = Date.now();
+  if (entry && (entry.inFlight || (now - entry.fetchedAt < 45000))) return;
+  state.appsCache[primary.uuid] = {
+    items: entry ? entry.items : [],
+    fetchedAt: entry ? entry.fetchedAt : 0,
+    inFlight: true
+  };
+  try {
+    if (window.plBridgeInstance) {
+      native().loadApps(primary.uuid, window.plBridgeInstance + '-pf-' + ++matteAppsPrefetchSeq);
+    } else {
+      native().loadApps(primary.uuid);
+    }
+  } catch (e) {
+    state.appsCache[primary.uuid].inFlight = false;
+  }
+}
+
 window.onAppsLoaded = function(jsonStr) {
   try {
     const res = JSON.parse(jsonStr);
+    const items = Array.isArray(res.items) ? res.items : [];
+    if (res.uuid) {
+      const prev = state.appsCache[res.uuid];
+      state.appsCache[res.uuid] = {
+        items: res.error && prev && prev.items.length ? prev.items : items,
+        fetchedAt: Date.now(),
+        inFlight: false
+      };
+      renderHome();
+    }
     if (res.uuid && res.uuid !== state.apps.uuid) return;
     state.apps.loading = false;
     state.apps.error = res.error || '';
-    state.apps.items = Array.isArray(res.items) ? res.items : [];
-    if (state.modal === 'apps') renderModal();
+    state.apps.items = items;
+    if (state.modal === 'apps') updateMatteAppResults();
   } catch (e) {}
 };
 
@@ -1073,6 +1252,17 @@ function renderHome() {
   if (isConn) heroSub = state.connectingText || '正在检测最优路线…';
   else if (!primary.paired) heroSub = '首次连接需在电脑端完成连接密码或访问授权。';
 
+  const otherApps = (primary.online && primary.paired) ? otherAppsFor(primary.uuid) : [];
+  const runningApp = (primary.online && primary.paired) ? runningAppFor(primary) : null;
+  const showTargetPill = !isConn && primary.online && primary.paired && (otherApps.length > 0 || !!runningApp);
+  const targetPillHtml = showTargetPill
+    ? `<button class="p-target-pill ${runningApp ? 'is-running' : ''}" type="button" aria-label="切换启动目标" data-act="open-apps" data-uuid="${esc(primary.uuid)}">
+         ${runningApp ? '<span class="p-dot online"></span><span>应用</span>' : '<span>桌面</span>'}
+         ${otherApps.length > 1 ? `<span class="p-target-count">${otherApps.length}</span>` : ''}
+         ${ico('chevronDown', 15)}
+       </button>`
+    : '';
+
   root.innerHTML = `
     <div class="p-home-single">
       <div class="p-hero-card-mobile">
@@ -1088,7 +1278,7 @@ function renderHome() {
               </button>
               ${isConn
                 ? `<button class="p-btn p-secondary p-apps-pill" type="button" onclick="cancelConnecting()">取消</button>`
-                : `<button class="p-more-pill" type="button" aria-label="设备操作" data-act="device-actions" data-uuid="${esc(primary.uuid)}">${ico('ellipsis', 19)}</button>`}
+                : `${targetPillHtml}<button class="p-more-pill" type="button" aria-label="设备操作" data-act="device-actions" data-uuid="${esc(primary.uuid)}">${ico('ellipsis', 19)}</button>`}
             </div>
             ${isConn ? `<div class="p-progress"><span></span></div>` : ''}
             ${heroSub ? `<p class="p-hero-sub">${esc(heroSub)}</p>` : ''}
@@ -1249,9 +1439,72 @@ function submitNewConn() {
 }
 
 function openAppsModal(uuid) {
-  state.apps = { loading: true, error: '', items: [], search: '', uuid };
+  const cached = state.appsCache[uuid];
+  const cachedItems = cached && Array.isArray(cached.items) ? cached.items : [];
+  state.apps = { loading: cachedItems.length === 0, error: '', items: cachedItems, search: '', uuid };
   openModal('apps');
-  if (native()) native().loadApps(uuid);
+  if (native() && native().loadApps) native().loadApps(uuid);
+}
+
+function matteAppResults() {
+  const d = state.devices.find(x => x.uuid === state.apps.uuid) || activeDevice();
+  const q = state.apps.search.trim().toLowerCase();
+  const others = state.apps.items.filter(a => !isDesktopApp(a));
+  const list = others.filter(a => !q || (a.name || '').toLowerCase().includes(q));
+  const running = state.apps.items.find(a => a.running) || (d ? runningAppFor(d) : null);
+  const runningIdx = running ? state.apps.items.findIndex(a => a.id === running.id) : -1;
+  const runningHtml = running ? `
+    <div class="p-launcher-running">
+      <div class="p-launcher-running-meta">
+        <span class="p-dot online"></span>
+        <div style="min-width:0;">
+          <strong>${esc(running.name || '正在运行的会话')}</strong>
+          <small>远端会话运行中</small>
+        </div>
+      </div>
+      <div class="p-launcher-running-actions">
+        ${runningIdx >= 0
+          ? `<button class="p-btn p-primary p-mini-pill" type="button" data-act="launch-app" data-app-idx="${runningIdx}">恢复</button>`
+          : `<button class="p-btn p-primary p-mini-pill" type="button" data-act="modal-primary" data-uuid="${esc(state.apps.uuid)}">恢复</button>`}
+        <button class="p-btn p-danger p-mini-pill" type="button" data-act="quit-app" data-uuid="${esc(state.apps.uuid)}">结束</button>
+      </div>
+    </div>` : '';
+  const desktopHtml = `
+    <div class="p-modal-group">
+      <button class="p-list-item" type="button" data-act="modal-primary" data-uuid="${esc(state.apps.uuid)}">
+        ${ico('monitor', 19)}
+        <span><strong>完整桌面</strong><small>${esc(d && cleanRoute(d.activeAddress) ? cleanRoute(d.activeAddress) + ' · 直接进入电脑桌面' : '直接进入电脑完整桌面')}</small></span>
+        <span class="p-launcher-tag">推荐</span>
+      </button>
+    </div>`;
+  return `
+    ${runningHtml}
+    ${desktopHtml}
+    ${state.apps.loading ? `<div class="p-banner" style="margin-top:12px;">${ico('loader', 17, 'p-spinner')}<span>正在同步主机应用…</span></div>` : ''}
+    ${state.apps.error ? `<div class="p-banner p-error" style="margin-top:12px;">${ico('alert', 17)}<span>${esc(state.apps.error)}</span></div>` : ''}
+    ${others.length ? `
+      <div class="p-app-section-label"><span>其他已发布应用</span><span>${list.length}</span></div>
+      ${list.length ? `
+        <div class="p-app-grid">
+          ${list.map(a => {
+            const idx = state.apps.items.indexOf(a);
+            return `
+              <button class="p-app-chip ${a.running ? 'is-running' : ''}" type="button" data-act="launch-app" data-app-idx="${idx}">
+                <span class="p-app-chip-ico">${ico(appIconName(a), 17)}</span>
+                <span class="p-app-chip-text">
+                  <strong>${esc(a.name)}</strong>
+                  <small>${a.running ? '正在运行 · 恢复' : '直接启动'}</small>
+                </span>
+              </button>`;
+          }).join('')}
+        </div>` : '<p class="p-note">没有匹配的应用。</p>'}` : (!state.apps.loading && !state.apps.error ? '<p class="p-note" style="margin-top:12px;">当前主机仅配置了桌面，点击上方「完整桌面」即可直接连接。</p>' : '')}
+  `;
+}
+
+function updateMatteAppResults() {
+  const results = document.getElementById('matte-app-results');
+  if (results) results.innerHTML = matteAppResults();
+  else if (state.modal === 'apps') renderModal();
 }
 
 function setPref(key, val) {
@@ -1395,7 +1648,7 @@ function renderModal() {
             ${ico('monitor', 19)}<span><strong>进入桌面</strong><small>${esc(cleanRoute(d.activeAddress) || '自动探测最优路线')}</small></span>${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" data-act="open-apps" data-uuid="${esc(d.uuid)}">
-            ${ico('grid', 19)}<span><strong>打开应用列表</strong><small>查看已发布应用或恢复正在运行的会话</small></span>${ico('chevronRight', 17)}
+            ${ico('grid', 19)}<span><strong>选择启动目标</strong><small>切换桌面或其他已发布应用</small></span>${ico('chevronRight', 17)}
           </button>
           ${d.hasInvite ? `
           <button class="p-list-item" type="button" data-act="connect-p2p" data-uuid="${esc(d.uuid)}">
@@ -1468,33 +1721,16 @@ function renderModal() {
   }
 
   if (state.modal === 'apps') {
-    const q = state.apps.search.trim().toLowerCase();
-    const list = state.apps.items.filter(a => !q || (a.name || '').toLowerCase().includes(q));
+    const targetDev = state.devices.find(x => x.uuid === state.apps.uuid) || activeDevice();
+    const otherCount = state.apps.items.filter(a => !isDesktopApp(a)).length;
     modal.innerHTML = `
       <div class="p-modal-head">
-        <h2>应用列表</h2>
+        <h2>${esc(targetDev ? (targetDev.remark || targetDev.name || '启动目标') : '启动目标')}</h2>
         <button class="p-icon-button" type="button" onclick="closeModal()">${ico('x', 19)}</button>
       </div>
       <div class="p-modal-body">
-        <input class="p-field" placeholder="搜索应用…" value="${esc(state.apps.search)}" oninput="state.apps.search=this.value; renderModal();">
-        ${state.apps.loading ? `<div class="p-banner">${ico('loader', 17, 'p-spinner')}<span>正在从主机读取应用列表…</span></div>` : ''}
-        ${state.apps.error ? `<div class="p-banner p-error">${ico('alert', 17)}<span>${esc(state.apps.error)}</span></div>` : ''}
-        ${list.length ? `
-        <div class="p-modal-group" style="margin-top:10px;">
-          ${list.map(a => {
-            const idx = state.apps.items.indexOf(a);
-            return `
-            <button class="p-list-item" type="button" data-act="launch-app" data-app-idx="${idx}">
-              ${ico(a.running ? 'play' : 'grid', 18)}
-              <span><strong>${esc(a.name)}</strong><small>${a.running ? '正在运行 · 点击恢复' : '点击启动串流'}</small></span>
-              ${ico('chevronRight', 17)}
-            </button>`;
-          }).join('')}
-        </div>` : ''}
-        ${!state.apps.loading && !list.length && !state.apps.error ? '<p class="p-note">没有匹配的应用。</p>' : ''}
-      </div>
-      <div class="p-modal-foot">
-        <button class="p-btn p-secondary" type="button" data-act="open-native-apps">打开原生应用页</button>
+        ${otherCount > 6 ? `<input class="p-field" style="margin-bottom:12px;" placeholder="搜索应用…" value="${esc(state.apps.search)}" oninput="state.apps.search=this.value; updateMatteAppResults();">` : ''}
+        <div id="matte-app-results" aria-live="polite">${matteAppResults()}</div>
       </div>`;
     return;
   }
@@ -1805,7 +2041,6 @@ document.addEventListener('click', function (e) {
       native().launchApp(state.apps.uuid, app.id, app.name || '', !!app.hdr);
     }
   }
-  else if (act === 'open-native-apps') { closeModal(); if (native()) native().openAppList(state.apps.uuid, true); }
 });
 
 document.getElementById('brand-logo').innerHTML = PIULINK_MARK;

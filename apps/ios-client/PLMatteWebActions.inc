@@ -385,7 +385,6 @@
         _plPreferredHomeHostID = [host.uuid copy];
         [_plMatteWeb selectComputer:host.uuid];
     }
-    else if ([command isEqualToString:@"openAppList"]) { _showHiddenApps = [args[1] boolValue]; [self hostClicked:host view:_plMatteWeb]; }
     else if ([command isEqualToString:@"openAssistant"]) [self plWebCheckHost:host];
     else if ([command isEqualToString:@"setRemark"] && [args[1] isKindOfClass:NSString.class]) {
         NSString *key = PLHostRemarkKey(host);

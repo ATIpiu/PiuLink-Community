@@ -364,8 +364,18 @@ internal static class DisplayRecoveryJournal
                 entry = RestoreMicrophone(entry);
                 if (!desktopRecovered) {
                     Save(entry with { Phase = "Restoring" });
-                    if (entry.Exclusive || entry.RequiresDesktopRedrive()) {
+                    var needsPhysicalFallback = !DisplayTopologyService.SnapshotHasPhysicalTarget(entry.Desktop) &&
+                        DisplayTopologyService.HasAvailablePhysicalDisplay();
+                    if (needsPhysicalFallback) {
+                        topologyRestored = DisplayTopologyService.RestoreAvailablePhysicalDisplays();
+                        if (!topologyRestored) throw new IOException("Windows did not verify the recovered physical desktop.");
+                    } else if (entry.Exclusive || entry.RequiresDesktopRedrive() || !DisplayTopologyService.HasKnownPhysicalDisplay()) {
                         topologyRestored = DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: entry.RequiresDesktopRedrive());
+                        if (!topologyRestored && !DisplayTopologyService.HasKnownPhysicalDisplay() &&
+                            DisplayTopologyService.HasAvailablePhysicalDisplay())
+                        {
+                            topologyRestored = DisplayTopologyService.RestoreAvailablePhysicalDisplays();
+                        }
                         if (!topologyRestored) throw new IOException("Windows did not verify the recovered desktop.");
                     }
                     desktopRecovered = true;
@@ -419,7 +429,28 @@ internal static class DisplayRecoveryJournal
                     Save(entry with { Phase = "AwaitingEngine", Fault = "Desktop recovered; configuration reconciliation awaits the engine." });
                     return false;
                 }
-                ArchiveFaultedJournal(entry, error.Message);
+                // Never abandon an unrecovered black/virtual-only desktop by deleting transaction.json on the first fault.
+                // Attempt an emergency physical-display recovery first when no physical display is lit, and keep the
+                // journal in Fault phase so RunGuardianAsync can retry with backoff.
+                if (!desktopRecovered && !DisplayTopologyService.HasKnownPhysicalDisplay() &&
+                    DisplayTopologyService.HasAvailablePhysicalDisplay())
+                {
+                    try
+                    {
+                        var emergencyRecovered = DisplayTopologyService.SnapshotHasPhysicalTarget(entry.Desktop)
+                            ? DisplayTopologyService.RestoreDesktop(entry.Desktop, forceRedrive: true)
+                            : DisplayTopologyService.RestoreAvailablePhysicalDisplays();
+                        if (!emergencyRecovered && !DisplayTopologyService.HasKnownPhysicalDisplay())
+                            emergencyRecovered = DisplayTopologyService.RestoreAvailablePhysicalDisplays();
+                        if (emergencyRecovered)
+                        {
+                            Save(entry with { Phase = "AwaitingEngine", Fault = $"Desktop recovered after error: {error.Message}" });
+                            return false;
+                        }
+                    }
+                    catch { }
+                }
+                Save(entry with { Phase = "Fault", Fault = error.Message });
                 return false;
             }
         } finally {
@@ -538,8 +569,10 @@ internal static class DisplayRecoveryJournal
         }
         if (archives.Length > 0) throw new IOException("请接回原显示器，再点“修复桌面布局”。已保留原始位置。");
         if (current == null) {
-            DisplayTopologyService.RestoreLastExtendedDesktop();
+            try { DisplayTopologyService.RestoreLastExtendedDesktop(); } catch { }
             foreach (var target in DisplayTopologyService.GetActiveVirtualTargets()) DisplayTopologyService.DisconnectVirtualDesktop(target);
+            if (!DisplayTopologyService.IsPhysicalDesktopOnly() && DisplayTopologyService.HasAvailablePhysicalDisplay())
+                DisplayTopologyService.RestoreAvailablePhysicalDisplays();
             if (!DisplayTopologyService.IsPhysicalDesktopOnly()) throw new IOException("Windows 未确认物理桌面恢复。");
         }
         return "桌面恢复完成。";
@@ -637,9 +670,13 @@ internal static class DisplayRecoveryJournal
                             wasStreaming, disconnectedSince is null ? null : DateTimeOffset.UtcNow - disconnectedSince.Value)))
                     {
                         var restored = await RestoreAsync(engineDead, entry, requireIdleApplication: released);
-                        if (!restored && Read()?.Phase == "Fault") {
+                        if (!restored && Read() is { Phase: "Fault" } faultedEntry) {
                             faultAttempts++;
-                            nextFaultRetry = DateTimeOffset.UtcNow.AddSeconds(faultAttempts switch { 1 => 10, 2 => 30, _ => 60 });
+                            if (faultAttempts >= 3 && (DisplayTopologyService.HasKnownPhysicalDisplay() || !DisplayTopologyService.HasAvailablePhysicalDisplay())) {
+                                ArchiveFaultedJournal(faultedEntry, faultedEntry.Fault ?? "Display recovery failed after retries.");
+                            } else {
+                                nextFaultRetry = DateTimeOffset.UtcNow.AddSeconds(faultAttempts switch { 1 => 10, 2 => 30, _ => 60 });
+                            }
                         }
                     }
                 }

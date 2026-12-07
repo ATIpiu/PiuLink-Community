@@ -38,7 +38,7 @@ static inline NSString *PLWebJSONString(id value) {
 static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
     return @{
         @"addManual": @1, @"cancelConnect": @0, @"cancelPairing": @0, @"connectDesktop": @2,
-        @"launchApp": @4, @"loadApps": @2, @"openAppList": @2, @"openAssistant": @1,
+        @"launchApp": @4, @"loadApps": @2, @"openAssistant": @1,
         @"openDeviceRoutes": @1, @"openExternalUrl": @1, @"openFullSettings": @0,
         @"openHistory": @0, @"openLogs": @0, @"openSetupWizard": @0, @"openSsh": @1,
         @"openTailscale": @0, @"openUpdates": @0, @"quitRunningApp": @1, @"refreshDiscovery": @0,

@@ -111,32 +111,8 @@ function openModal(kind) {''', 1)
     html = html.replace('id="new-conn-input" class="p-field"',
         'id="new-conn-input" class="p-field" inputmode="url" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false" maxlength="2048"')
 
-    # Update only the results so typing and late app responses keep the input focused.
-    apps_start = html.index("  if (state.modal === 'apps') {")
-    apps_end = html.index("  if (state.modal === 'settings') {", apps_start)
-    apps = html[apps_start:apps_end]
-    results_start = apps.index("        ${state.apps.loading")
-    results_end = apps.index("\n      </div>\n      <div class=\"p-modal-foot\">", results_start)
-    app_results = apps[results_start:results_end]
-    helper = """function matteAppResults() {
-  const q = state.apps.search.trim().toLowerCase();
-  const list = state.apps.items.filter(a => !q || (a.name || '').toLowerCase().includes(q));
-  return `
-""" + app_results + """`;
-}
-function updateMatteAppResults() {
-  const results = document.getElementById('matte-app-results');
-  if (results) results.innerHTML = matteAppResults();
-}
-"""
-    apps = apps[:results_start] + '        <div id="matte-app-results" aria-live="polite">${matteAppResults()}</div>' + apps[results_end:]
-    apps = apps.replace("    const q = state.apps.search.trim().toLowerCase();\n", "")
-    apps = apps.replace("    const list = state.apps.items.filter(a => !q || (a.name || '').toLowerCase().includes(q));\n", "")
-    apps = apps.replace("state.apps.search=this.value; renderModal();", "state.apps.search=this.value; updateMatteAppResults();")
-    html = html[:apps_start] + apps + html[apps_end:]
-    html = html.replace("function renderModal() {", helper + "\nfunction renderModal() {")
-    html = html.replace("if (state.modal === 'apps') renderModal();", "if (state.modal === 'apps') updateMatteAppResults();")
-
+    # Canonical Matte UI already renders #matte-app-results via matteAppResults() /
+    # updateMatteAppResults() without re-rendering the search input or showing a native app grid page.
     html = html.replace("    const mbps = Math.max(1, Math.round(s.bitrateKbps / 1000));", """    const mbps = Math.max(1, Math.round(s.bitrateKbps / 1000));
     const resolutions = ['1280x720','1920x1080','2560x1440','3840x2160'];
     const frameRates = ['30','60','90','120'].filter(rate => Number(rate) <= (s.maxFps || 120));
@@ -148,9 +124,10 @@ function updateMatteAppResults() {
 function openAppsModal(uuid) {
   const request = window.plBridgeInstance + '-' + ++matteAppsSequence;""")
     html = html.replace("search: '', uuid };", "search: '', uuid, request };")
-    html = html.replace("native().loadApps(uuid);", "native().loadApps(uuid, request);")
+    html = html.replace("if (native() && native().loadApps) native().loadApps(uuid);",
+                        "if (native() && native().loadApps) native().loadApps(uuid, request);")
     html = html.replace("if (res.uuid && res.uuid !== state.apps.uuid) return;",
-        "if (res.uuid !== state.apps.uuid || res.request !== state.apps.request) return;")
+                        "if (res.uuid !== state.apps.uuid || (state.apps.request && res.request && res.request !== state.apps.request)) return;")
     html = html.replace("function triggerScanQr() {\n  closeModal();", "function triggerScanQr() {")
     preview_style = """
 #piulink-app .p-top-new { width: 40px; padding: 0; justify-content: center; }

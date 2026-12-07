@@ -954,8 +954,8 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                                 openDeviceAccessPairing(computer);
                             }
                         } else if (toastSuccess) {
-                            // Open the app list after a successful pairing attempt
-                            doAppList(computer, true, false);
+                            // Launch desktop directly after a successful pairing attempt (no standalone app grid page)
+                            doAppList(computer, true, false, true);
                         }
                         else {
                             // Start polling again if we're still in the foreground
@@ -1035,7 +1035,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
                     @Override
                     public void onOpenLibrary() {
-                        doAppList(computer, false, false);
+                        doAppList(computer, false, false, true);
                     }
 
                     @Override
@@ -1427,7 +1427,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             // failure would fall back to trusted auto-pair and show "Pairing" on every
             // application restart. Authenticated app-list/launch requests remain protected
             // by this pin; the explicit Pair action is the repair path after a Host reset.
-            doAppList(computer, false, false);
+            doAppList(computer, false, false, true);
         }
     }
 
@@ -1584,7 +1584,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
             @Override
             public void openAppList(ComputerDetails pc, boolean showHidden) {
-                doAppList(pc, false, showHidden);
+                doAppList(pc, false, false, true);
             }
 
             @Override

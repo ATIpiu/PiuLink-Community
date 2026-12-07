@@ -38,6 +38,85 @@ internal static partial class DisplayTopologyService
 
     internal static bool HasKnownPhysicalDisplay() => ReadActive().Paths.Any(IsKnownPhysicalPath);
 
+    internal static bool HasAvailablePhysicalDisplay() =>
+        ReadTopology(AllPaths).Paths.Any(path => path.Target.Available != 0 && IsKnownPhysicalPath(path));
+
+    internal static bool SnapshotHasPhysicalTarget(Snapshot snapshot)
+    {
+        if (snapshot.TargetNames.Length == 0) return false;
+        var availablePhysical = ReadTopology(AllPaths).Paths
+            .Where(path => path.Target.Available != 0 && IsKnownPhysicalPath(path))
+            .Select(path => GetTargetName(path).DevicePath)
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return snapshot.TargetNames.Any(availablePhysical.Contains);
+    }
+
+    internal static bool RestoreAvailablePhysicalDisplays()
+    {
+        var (allPaths, _) = ReadTopology(AllPaths);
+        var physicalGroups = allPaths
+            .Where(path => path.Target.Available != 0 && IsKnownPhysicalPath(path))
+            .GroupBy(path => GetTargetName(path).DevicePath, StringComparer.OrdinalIgnoreCase)
+            .Where(group => !string.IsNullOrWhiteSpace(group.Key))
+            .ToArray();
+        if (physicalGroups.Length == 0) return false;
+
+        var chosen = new List<DisplayPath>(physicalGroups.Length);
+        var usedSources = new HashSet<(Luid Adapter, uint Id)>();
+        foreach (var group in physicalGroups)
+        {
+            var candidates = group
+                .OrderByDescending(path => (path.Flags & PathActive) != 0)
+                .ThenBy(path => path.Source.Id)
+                .ToArray();
+            var picked = candidates.FirstOrDefault(path => !usedSources.Contains((path.Source.Adapter, path.Source.Id)));
+            if (picked.Target.Available == 0) continue;
+            usedSources.Add((picked.Source.Adapter, picked.Source.Id));
+            picked.Flags |= PathActive;
+            picked.Source.ModeIndex = InvalidModeIndex;
+            picked.Target.ModeIndex = InvalidModeIndex;
+            chosen.Add(picked);
+        }
+
+        if (chosen.Count > 0)
+        {
+            var route = chosen.ToArray();
+            if (SetDisplayConfig((uint)route.Length, route, 0, null!, Supplied | Validate | AllowChanges) == 0 &&
+                SetDisplayConfig((uint)route.Length, route, 0, null!,
+                    Supplied | Apply | NoOptimization | AllowChanges | ForceModeEnumeration) == 0)
+            {
+                var actual = ReadActive();
+                if (actual.Paths.Length > 0 && actual.Paths.Any(IsKnownPhysicalPath) && actual.Paths.All(path => !IsVirtual(path)))
+                {
+                    SetDisplayConfig((uint)actual.Paths.Length, actual.Paths, (uint)actual.Modes.Length,
+                        actual.Modes, Supplied | Apply | SaveToDatabase);
+                    return true;
+                }
+            }
+        }
+
+        // Fallback: light up at least one physical display so the local user is never left on a black screen.
+        foreach (var group in physicalGroups)
+        {
+            var candidate = group.OrderByDescending(path => (path.Flags & PathActive) != 0).First();
+            candidate.Flags |= PathActive;
+            candidate.Source.ModeIndex = InvalidModeIndex;
+            candidate.Target.ModeIndex = InvalidModeIndex;
+            DisplayPath[] single = [candidate];
+            if (SetDisplayConfig(1, single, 0, null!, Supplied | Validate | AllowChanges) == 0 &&
+                SetDisplayConfig(1, single, 0, null!,
+                    Supplied | Apply | NoOptimization | AllowChanges | ForceModeEnumeration) == 0)
+            {
+                var actual = ReadActive();
+                if (actual.Paths.Length > 0 && actual.Paths.Any(IsKnownPhysicalPath) && actual.Paths.All(path => !IsVirtual(path)))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
     internal static bool CanDisableManagedVirtualDisplay(string instanceId)
     {
         var paths = ReadActive().Paths;

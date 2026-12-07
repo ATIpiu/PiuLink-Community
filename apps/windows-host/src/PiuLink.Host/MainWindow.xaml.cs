@@ -53,6 +53,7 @@ public partial class MainWindow : Window
     private DisplayTopologyService.Snapshot? _physicalDesktopSnapshot;
     private bool _physicalDisplayRecoveryBusy;
     private string? _bundledIdleLayoutChecked;
+    private long _nextIdlePhysicalRestoreTick;
     private bool _remoteDisplaySettingsBusy;
     private readonly Forms.NotifyIcon _trayIcon;
     private readonly Forms.ToolStripMenuItem _trayNetworkStatus;
@@ -2217,16 +2218,38 @@ public partial class MainWindow : Window
                 if (_displaySettingsBusy || _virtualDisplayBusy || _remoteDisplaySettingsBusy) return;
                 var current = DisplayTopologyService.ReadDesktopState();
                 if (!overview.HasActiveStreams && !overview.HasCurrentApplication && !current.PhysicalOnly &&
-                    current.Layout != _bundledIdleLayoutChecked && !DisplayRecoveryJournal.Pending)
+                    !DisplayRecoveryJournal.Pending)
                 {
-                    if (VirtualDisplayControlService.IsBundledAdapter())
+                    if (!DisplayTopologyService.HasKnownPhysicalDisplay() &&
+                        DisplayTopologyService.HasAvailablePhysicalDisplay() &&
+                        Environment.TickCount64 >= _nextIdlePhysicalRestoreTick)
+                    {
+                        _nextIdlePhysicalRestoreTick = Environment.TickCount64 + 15000;
+                        using var writer = DisplayRecoveryJournal.AcquireSessionWriter();
+                        if (DisplayRecoveryJournal.Pending) return;
+                        var restoredPhysical = _physicalDesktopSnapshot is { } saved &&
+                            DisplayTopologyService.SnapshotHasPhysicalTarget(saved) &&
+                            DisplayTopologyService.RestoreDesktop(saved, forceRedrive: true);
+                        if (!restoredPhysical && !DisplayTopologyService.HasKnownPhysicalDisplay())
+                            restoredPhysical = DisplayTopologyService.RestoreAvailablePhysicalDisplays();
+                        if (restoredPhysical)
+                        {
+                            current = DisplayTopologyService.ReadDesktopState();
+                            _bundledIdleLayoutChecked = null;
+                            await _log.InfoAsync("display-idle-recover", "display-window",
+                                "Recovered physical displays after idle virtual-only desktop was detected.");
+                        }
+                    }
+                    if (!current.PhysicalOnly && current.Layout != _bundledIdleLayoutChecked &&
+                        VirtualDisplayControlService.IsBundledAdapter())
                     {
                         using var writer = DisplayRecoveryJournal.AcquireSessionWriter();
                         if (DisplayRecoveryJournal.Pending) return;
                         if (DisplayTopologyService.DetachBundledIdleDisplay(VirtualDisplaySetup.InstanceId))
                             current = DisplayTopologyService.ReadDesktopState();
                     }
-                    _bundledIdleLayoutChecked = current.Layout;
+                    if (current.PhysicalOnly || DisplayTopologyService.HasKnownPhysicalDisplay())
+                        _bundledIdleLayoutChecked = current.Layout;
                 }
                 if (!overview.HasActiveStreams && !overview.HasCurrentApplication)
                     await NormalizeIdleManagedDisplayAsync(credential);
