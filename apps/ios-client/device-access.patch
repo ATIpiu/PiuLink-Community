@@ -78,7 +78,7 @@
 +    if (![ips isKindOfClass:NSArray.class] || ips.count > 13) return result;
      for (NSString* ip in ips) {
          if (![ip isKindOfClass:NSString.class]) continue;
-         struct in_addr v4;
+         NSRange hostRange, portRange;
 @@ -339,9 +382,11 @@
              }
          }
