@@ -132,8 +132,9 @@ try {
             $runId = ''
             for ($attempt = 0; $attempt -lt 12; $attempt++) {
                 Start-Sleep -Seconds 3
-                $runId = (& gh run list -R ATIpiu/PiuLink-Community --workflow=website.yml --branch $Branch --limit 5 --json databaseId,headSha --jq "map(select(.headSha == `"$headSha`")) | .[0].databaseId // empty").Trim()
-                if ($runId) { break }
+                $runs = (& gh run list -R ATIpiu/PiuLink-Community --workflow=website.yml --branch $Branch --limit 5 --json databaseId,headSha) | ConvertFrom-Json
+                $matched = $runs | Where-Object { $_.headSha -eq $headSha } | Select-Object -First 1
+                if ($matched) { $runId = [string]$matched.databaseId; break }
             }
             if ($runId) {
                 & gh run watch $runId -R ATIpiu/PiuLink-Community --exit-status
