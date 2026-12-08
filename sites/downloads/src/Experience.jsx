@@ -506,13 +506,13 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
-    title: "全端同步更新（Windows 0.2.279 / Android 0.3.378 / macOS & Linux ARM64 0.1.27 / iOS 0.1.17 / 鸿蒙 0.1.21）：代理/VPN 直连提速、双显卡多屏 503 修复、窗口恢复与增量一键安装",
-    tag: "windows-0.2.279",
+    title: "全端同步更新（Windows 0.2.280 / Android 0.3.378 / macOS & Linux ARM64 0.1.27 / iOS 0.1.17 / 鸿蒙 0.1.21）：修复 Win10/D 盘安装、双显卡多屏 503 与代理直连提速",
+    tag: "windows-0.2.280",
     date: "2026-12-08",
     changes: [
+      "修复 Windows 自定义目录（如 D 盘）安装报错 0x80070642（#22 / #8 / #16，支持 UAC 提权前识别管理员关联令牌并放行非系统 NTFS 盘默认继承权限，提权后由 MSI 统一加固目录权限）及关闭系统防火墙时报错 0x80070643。",
       "修复 Windows 双显卡多显示器（核显 + 独显）扩展屏连接报 503「主机未确认桌面已启动」（#19）：会话级输出切换不再受同显卡限制，并让引擎重启期间 /api/config 返回 503 根除重启竞态。",
-      "全端 P2P 隧道过滤代理 Fake-IP（198.18.0.0/15）并新增物理网卡直连 UDP DNS 与接口绑定（Windows IP_UNICAST_IF / macOS & iOS IP_BOUND_IF / Linux & 鸿蒙虚拟网卡过滤），Android 默认开启直连优先并支持降级后自动恢复物理直连，开启代理软件时无需手动配置即可秒连低延迟串流。",
-      "修复 Windows 实体屏串流结束时 PiuLink 窗口及桌面应用未恢复原有尺寸与位置的问题；Windows / Linux / macOS 增量更新下载校验完成后新增一键「立即安装 / 打开安装包」按钮。",
+      "全端 P2P 隧道过滤代理 Fake-IP（198.18.0.0/15）并新增物理网卡直连绑定；修复 Windows 实体屏串流结束窗口尺寸未恢复，并为 Windows / Linux / macOS 增量更新新增一键「立即安装 / 打开安装包」按钮。",
     ],
   },
   {
