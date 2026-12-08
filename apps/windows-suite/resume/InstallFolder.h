@@ -3,6 +3,7 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include <algorithm>
+#include <cwctype>
 #include <string>
 
 inline void NormalizeInstallFolder(std::wstring& path) {
@@ -10,15 +11,38 @@ inline void NormalizeInstallFolder(std::wstring& path) {
     while (path.size() > 3 && path.back() == L'\\') path.pop_back();
 }
 
-inline bool CurrentAdminUserSid(PSID sid) {
+inline bool CurrentProcessHasAdminMembership() {
     SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
     PSID adminGroup = nullptr;
     if (!AllocateAndInitializeSid(&ntAuthority, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
                                   0, 0, 0, 0, 0, 0, &adminGroup)) return false;
     BOOL isAdmin = FALSE;
-    const bool checked = CheckTokenMembership(nullptr, adminGroup, &isAdmin) && isAdmin;
+    bool checked = CheckTokenMembership(nullptr, adminGroup, &isAdmin) && isAdmin;
+    if (!checked) {
+        // Burn BA UI runs with a filtered (unelevated) UAC split token during Plan.
+        // Check the linked elevated token so administrators can pick their own folders before UAC.
+        HANDLE token = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+            TOKEN_ELEVATION_TYPE elevationType = TokenElevationTypeDefault;
+            DWORD size = sizeof(elevationType);
+            if (GetTokenInformation(token, TokenElevationType, &elevationType, size, &size) &&
+                elevationType == TokenElevationTypeLimited) {
+                TOKEN_LINKED_TOKEN linked{};
+                size = sizeof(linked);
+                if (GetTokenInformation(token, TokenLinkedToken, &linked, size, &size) && linked.LinkedToken) {
+                    checked = CheckTokenMembership(linked.LinkedToken, adminGroup, &isAdmin) && isAdmin;
+                    CloseHandle(linked.LinkedToken);
+                }
+            }
+            CloseHandle(token);
+        }
+    }
     FreeSid(adminGroup);
-    if (!checked) return false;
+    return checked;
+}
+
+inline bool CurrentAdminUserSid(PSID sid) {
+    if (!CurrentProcessHasAdminMembership()) return false;
 
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
@@ -36,6 +60,12 @@ inline bool CurrentAdminUserSid(PSID sid) {
     return match;
 }
 
+inline bool IsSystemDrivePath(const std::wstring& path) {
+    wchar_t winDir[MAX_PATH]{};
+    const UINT len = GetWindowsDirectoryW(winDir, ARRAYSIZE(winDir));
+    return len >= 2 && path.size() >= 2 && towupper(path[0]) == towupper(winDir[0]);
+}
+
 inline bool TrustedInstallerPrincipal(PSID sid, bool inheritedCreator = false) {
     if (IsWellKnownSid(sid, WinBuiltinAdministratorsSid) || IsWellKnownSid(sid, WinLocalSystemSid) ||
         (inheritedCreator && IsWellKnownSid(sid, WinCreatorOwnerSid)) ||
@@ -48,7 +78,7 @@ inline bool TrustedInstallerPrincipal(PSID sid, bool inheritedCreator = false) {
     return trusted;
 }
 
-inline bool ProtectedDirectory(HANDLE directory, bool installParent) {
+inline bool ProtectedDirectory(HANDLE directory, bool installParent, bool allowInheritedNonSystemAcl = false) {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     PSID owner = nullptr;
     PACL acl = nullptr;
@@ -67,9 +97,14 @@ inline bool ProtectedDirectory(HANDLE directory, bool installParent) {
         }
         const auto& header = *static_cast<ACE_HEADER*>(raw);
         const bool inheritOnly = (header.AceFlags & INHERIT_ONLY_ACE) != 0;
+        const bool inherited = (header.AceFlags & INHERITED_ACE) != 0;
         if (inheritOnly && (!installParent || !(header.AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)))) continue;
         if (header.AceType == ACCESS_ALLOWED_ACE_TYPE) {
             auto& ace = *static_cast<ACCESS_ALLOWED_ACE*>(raw);
+            // Non-system Windows NTFS drives (e.g. D:\) grant Authenticated Users:(OI)(CI)(M) by default.
+            // The elevated MSI breaks inheritance (/inheritance:r) and locks down the installed directory.
+            if (allowInheritedNonSystemAcl && inherited && IsWellKnownSid(&ace.SidStart, WinAuthenticatedUserSid))
+                continue;
             const DWORD mask = installParent ? write : replace;
             if ((ace.Mask & mask) && !TrustedInstallerPrincipal(&ace.SidStart, inheritOnly))
                 protectedDirectory = false;
@@ -99,6 +134,8 @@ inline bool SafeInstallFolder(std::wstring& path) {
         !GetVolumeInformationW(drive.c_str(), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) ||
         !(flags & FILE_PERSISTENT_ACLS)) return false;
 
+    const bool nonSystemDrive = !IsSystemDrivePath(path);
+
     // Walk from the drive down. Ancestors may allow creating unrelated folders,
     // but no unprivileged user may replace a component of the chosen path.
     size_t end = 3;
@@ -110,8 +147,7 @@ inline bool SafeInstallFolder(std::wstring& path) {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (directory == INVALID_HANDLE_VALUE) {
-            // The existing parent already passed ProtectedDirectory(parent, false)
-            // (non-admins cannot replace/delete it, e.g. D:\ or C:\Program Files).
+            // The existing parent already passed checks.
             // The elevated MSI locks down the newly created folder with a protected DACL.
             safe = GetLastError() == ERROR_FILE_NOT_FOUND && parent != INVALID_HANDLE_VALUE;
             break;
@@ -121,8 +157,12 @@ inline bool SafeInstallFolder(std::wstring& path) {
         BY_HANDLE_FILE_INFORMATION info{};
         if (!GetFileInformationByHandle(directory, &info) ||
             !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
-            !ProtectedDirectory(directory, end == path.size())) break;
+            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) break;
+        // A drive root (e.g. D:\) cannot be renamed/replaced, and non-system NTFS roots
+        // ship with Authenticated Users:(OI)(CI)(M) by default on Windows.
+        const bool isDriveRoot = (end == 3);
+        if (!(isDriveRoot && nonSystemDrive) &&
+            !ProtectedDirectory(directory, end == path.size(), nonSystemDrive)) break;
         if (end == path.size()) {
             safe = true;
             break;

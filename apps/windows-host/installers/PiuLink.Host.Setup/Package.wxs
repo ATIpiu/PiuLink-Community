@@ -222,18 +222,18 @@
               <File Id="RustServiceFile" Source="$(var.PublishDir)\engine\piulink-stream-service.exe" KeyPath="yes" />
               <ServiceInstall Id="RustServiceInstall" Name="PiuLinkRustStream" DisplayName="PiuLink Rust Streaming Service" Description="Starts the PiuLink streaming Host in the signed-in console session." Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" />
               <ServiceControl Id="RustServiceControl" Name="PiuLinkRustStream" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
-                <firewall:FirewallException Id="RustEnginePairingTls" Name="PiuLink stream pairing TLS" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48984" Protocol="tcp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineDiscovery" Name="PiuLink stream discovery" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48989" Protocol="tcp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineSession" Name="PiuLink stream session" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="49010" Protocol="tcp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineVideo" Name="PiuLink video" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48998" Protocol="udp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineControl" Name="PiuLink stream control" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48999" Protocol="udp" Profile="all" Scope="any" />
-                <firewall:FirewallException Id="RustEngineAudio" Name="PiuLink audio" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="49000" Protocol="udp" Profile="all" Scope="any" />
+                <firewall:FirewallException Id="RustEnginePairingTls" Name="PiuLink stream pairing TLS" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48984" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
+                <firewall:FirewallException Id="RustEngineDiscovery" Name="PiuLink stream discovery" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48989" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
+                <firewall:FirewallException Id="RustEngineSession" Name="PiuLink stream session" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="49010" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
+                <firewall:FirewallException Id="RustEngineVideo" Name="PiuLink video" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48998" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
+                <firewall:FirewallException Id="RustEngineControl" Name="PiuLink stream control" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="48999" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
+                <firewall:FirewallException Id="RustEngineAudio" Name="PiuLink audio" Program="[ENGINEFOLDER]piulink-stream-host.exe" Port="49000" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
             </Component>
           </Directory>
           <?endif?>
           <Component Id="PiuLinkWebAccessFirewall" Guid="50F1A9CA-F63D-4AD4-B473-22F36939E3A8">
             <firewall:FirewallException Id="WebAccessDirectUdp" Name="PiuLink browser direct access"
-                Program="[INSTALLFOLDER]piulink-web-host.exe" Port="52620-52635" Protocol="udp" Profile="all" Scope="any" />
+                Program="[INSTALLFOLDER]piulink-web-host.exe" Port="52620-52635" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
           </Component>
           <Component Id="PiuLinkDisplayCompanionFirewall" Guid="EAC7BD67-C084-43DF-88F2-C20D711C2C80">
             <firewall:FirewallException Id="DisplayCompanionFirewallException"
@@ -242,20 +242,23 @@
                                         Port="48011"
                                         Protocol="tcp"
                                         Profile="all"
-                                        Scope="any" />
+                                        Scope="any"
+                                        IgnoreFailure="yes" />
             <firewall:FirewallException Id="FileTransferFirewallException"
                                         Name="PiuLink file transfer"
                                         Program="[INSTALLFOLDER]PiuLink.Host.exe"
                                         Port="48012"
                                         Protocol="tcp"
                                         Profile="all"
-                                        Scope="any" />
+                                        Scope="any"
+                                        IgnoreFailure="yes" />
             <firewall:FirewallException Id="DirectTunnelUdpFirewallException"
                                         Name="PiuLink direct P2P tunnel"
                                         Program="[INSTALLFOLDER]piulink-direct.exe"
                                         Protocol="udp"
                                         Profile="all"
-                                        Scope="any" />
+                                        Scope="any"
+                                        IgnoreFailure="yes" />
             <RegistryValue Root="HKLM"
                            Key="Software\ATIPiu Labs\PiuLink Host"
                            Name="DisplayCompanionFirewall"

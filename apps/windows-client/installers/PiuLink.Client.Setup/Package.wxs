@@ -29,7 +29,7 @@
           </Component>
           <Component Id="NativeClientFileTransferFirewall" Guid="1C2A05F7-D16E-4E15-B749-EA00D24291FE">
             <firewall:FirewallException Id="NativeClientFileTransferTcp" Name="PiuLink native file transfer"
-                Program="[INSTALLFOLDER]PiuLink.Client.Rust.exe" Port="48012-48013" Protocol="tcp" Profile="all" Scope="any" />
+                Program="[INSTALLFOLDER]PiuLink.Client.Rust.exe" Port="48012-48013" Protocol="tcp" Profile="all" Scope="any" IgnoreFailure="yes" />
             <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Client"
                            Name="NativeFileTransferFirewall" Type="integer" Value="1" KeyPath="yes" />
           </Component>
