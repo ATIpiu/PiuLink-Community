@@ -128,8 +128,13 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "git push $Remote HEAD:$Branch failed." }
 
         if (-not $SkipWatch) {
-            Start-Sleep -Seconds 4
-            $runId = (& gh run list -R ATIpiu/PiuLink-Community --workflow=website.yml --branch $Branch --limit 1 --json databaseId --jq '.[0].databaseId').Trim()
+            $headSha = (& git rev-parse HEAD).Trim()
+            $runId = ''
+            for ($attempt = 0; $attempt -lt 12; $attempt++) {
+                Start-Sleep -Seconds 3
+                $runId = (& gh run list -R ATIpiu/PiuLink-Community --workflow=website.yml --branch $Branch --limit 5 --json databaseId,headSha --jq "map(select(.headSha == `"$headSha`")) | .[0].databaseId // empty").Trim()
+                if ($runId) { break }
+            }
             if ($runId) {
                 & gh run watch $runId -R ATIpiu/PiuLink-Community --exit-status
                 if ($LASTEXITCODE -ne 0) { throw 'website.yml workflow failed.' }

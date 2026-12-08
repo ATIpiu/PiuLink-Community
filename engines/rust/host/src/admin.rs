@@ -513,6 +513,9 @@ fn handle<R: BufRead>(
                     "liveVideoResize":true,"liveVideoFrameRate":true,"perSessionCaptureOutput":true,"liveDisplayInventory":true,"displays":crate::display::management_displays()}),
                 )
             }
+            Some("/api/config") if host.sessions.is_stopping() => {
+                (503, json!({"status":false,"error":"restarting"}))
+            }
             Some("/api/config") => (200, host.catalog.configuration()?),
             Some("/api/configLocale") => (200, json!({"status":true,"locale":host.catalog.locale})),
             Some("/api/vigembus/status") => (200, crate::vigembus_status::status()),

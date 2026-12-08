@@ -283,12 +283,18 @@ pub(crate) fn capture_target(
         },
     );
     if let (Some((_, output)), Some(id)) = (&selected, output_id) {
-        // Windows may reassign a GDI name between the display and DXGI snapshots.
+        // Windows may reassign a GDI name between the display and DXGI snapshots, especially across multiple GPUs.
         let observed = display_name(id)?;
-        anyhow::ensure!(
-            observed.is_some_and(|name| name.eq_ignore_ascii_case(&text(&output.desc.DeviceName))),
-            "capture output no longer matches the requested display"
-        );
+        let gdi_matches = observed
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&text(&output.desc.DeviceName)));
+        if !gdi_matches {
+            eprintln!(
+                "PiuLink capture: GDI name differs from DXGI snapshot ({:?} vs {}); continuing with matched DXGI output",
+                observed,
+                text(&output.desc.DeviceName)
+            );
+        }
         crate::capture_topology::ensure_current(&output.factory)?;
     }
     Ok(selected)

@@ -3262,10 +3262,10 @@ public partial class MainWindow : Window
             }
             var soleOutput = preparation.CanUseSolePhysicalOutput(target, physicalPrepared ? 1 : before.Paths.Length) &&
                 DisplayTopologyService.IsOnlyActiveSource(target!.DisplayName);
-            // A different GPU can require a new encoder probe. Keep the configuration path for those desktops.
+            // The Rust Host engine enumerates all DXGI adapters per session, so extended
+            // multi-GPU desktops can also use the session output fast path without restarting.
             var sessionOutput = !settingsMatch && !soleOutput && preparation.CanCaptureExtendedOutput(target, exclusive,
-                    before.Paths.Select(path => (path.Source.Adapter, path.Source.Id)).Distinct().Count()) &&
-                before.Paths.All(path => path.Source.Adapter.Equals(before.Paths[0].Source.Adapter));
+                before.Paths.Select(path => (path.Source.Adapter, path.Source.Id)).Distinct().Count());
             // A retained game must never be restarted on a failed fast-path check.
             if (retained && !settingsMatch && !soleOutput && !sessionOutput) throw new RetainedDisplayRouteException();
             if (settingsMatch || soleOutput || sessionOutput)
