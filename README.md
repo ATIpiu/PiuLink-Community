@@ -18,14 +18,14 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.278](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.278) |
+| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.279](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.279) |
 | Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.378](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.378) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.17](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.17) |
 | 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.21](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.21) |
 | macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.27](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.27) |
 | Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [ARM64 客户端 0.1.27](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-client-0.1.27) / [整合版 0.1.8](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-client-0.1.19) |
 
-Windows 0.2.278、Android 0.3.378、macOS & Linux ARM64 0.1.27、iOS 0.1.17 与鸿蒙 0.1.21 已同步发布：全端新增代理/VPN Fake-IP 过滤与物理网卡直连绑定（开启 Clash 等代理时无需手动配置即可秒连低延迟串流），修复 Windows 实体屏串流结束后窗口尺寸未恢复的问题，并为桌面端增量更新补齐下载后的一键安装按钮。
+Windows 0.2.279、Android 0.3.378、macOS & Linux ARM64 0.1.27、iOS 0.1.17 与鸿蒙 0.1.21 已同步发布：修复双显卡多显示器扩展屏 503 竞态问题（#19），全端新增代理/VPN Fake-IP 过滤与物理网卡直连绑定（开启 Clash 等代理时无需手动配置即可秒连低延迟串流），修复 Windows 实体屏串流结束后窗口尺寸未恢复的问题，并为桌面端增量更新补齐下载后的一键安装按钮。
 
 1. Windows 安装整合版后打开 PiuLink。要连接别人，在首页输入邀请链接或电脑地址。要让别人连接自己，在首页分享邀请，再核对连接请求中的设备标识。Android 手机、平板和电视可选通用版。
 2. 第一次连接建议让两台设备使用同一局域网。在客户端发现或手动添加电脑，按提示在 Host 确认配对。
