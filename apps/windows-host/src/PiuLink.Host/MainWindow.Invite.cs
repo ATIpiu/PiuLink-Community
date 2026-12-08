@@ -285,6 +285,7 @@ public partial class MainWindow
                     else invite = await InvitePublisher.PublishAsync(owner, token, service, PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort);
                     token.ThrowIfCancellationRequested();
                     _inviteAddressRegistered = true;
+                    PreloginInviteBridge.Save(owner, service, access?.PublicEnabled == true);
                     if(punch == null || punch.IsCompleted)
                         punch = DirectInviteHost.RunAsync(owner,invite,ApprovePunchAsync,s => _log.WriteAsync(s),token,
                             access is null ? null : () => access.PublicEnabled, ready =>
@@ -381,6 +382,7 @@ public partial class MainWindow
         try
         {
             new WindowsCredentialStore().Write(InviteCredential, new("disabled", "-"));
+            PreloginInviteBridge.Clear();
             _deviceAccess?.Authority.CloseInvitation();
             _inviteSession?.Cancel();
             _inviteSession = null;

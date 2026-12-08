@@ -188,11 +188,130 @@ impl Drop for ProcThreadAttrList {
 }
 
 #[cfg(windows)]
+fn extract_env_var(block: *const u16, key: &str) -> Option<OsString> {
+    if block.is_null() {
+        return None;
+    }
+    let mut offset = 0usize;
+    loop {
+        let mut len = 0usize;
+        while unsafe { *block.add(offset + len) } != 0 {
+            len += 1;
+        }
+        if len == 0 {
+            break;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(block.add(offset), len) };
+        let entry = String::from_utf16_lossy(slice);
+        if let Some((k, v)) = entry.split_once('=') {
+            if k.eq_ignore_ascii_case(key) && !v.is_empty() {
+                return Some(OsString::from(v));
+            }
+        }
+        offset += len + 1;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn build_env_block_with_overrides(
+    base_block: *const u16,
+    overrides: &[(&str, &OsStr)],
+) -> Vec<u16> {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    if !base_block.is_null() {
+        let mut offset = 0usize;
+        loop {
+            let mut len = 0usize;
+            while unsafe { *base_block.add(offset + len) } != 0 {
+                len += 1;
+            }
+            if len == 0 {
+                break;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(base_block.add(offset), len) };
+            let entry = String::from_utf16_lossy(slice);
+            if let Some((k, v)) = entry.split_once('=') {
+                if !overrides.iter().any(|(ok, _)| ok.eq_ignore_ascii_case(k)) {
+                    entries.push((k.to_string(), v.to_string()));
+                }
+            }
+            offset += len + 1;
+        }
+    }
+    for (k, v) in overrides {
+        entries.push(((*k).to_string(), v.to_string_lossy().into_owned()));
+    }
+    entries.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    let mut out = Vec::new();
+    for (k, v) in entries {
+        out.extend(k.encode_utf16());
+        out.push(b'=' as u16);
+        out.extend(v.encode_utf16());
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+#[cfg(windows)]
+fn prelogin_profile_record_path() -> std::path::PathBuf {
+    let program_data = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    program_data.join("PiuLink").join("prelogin-profile.txt")
+}
+
+#[cfg(windows)]
+fn save_prelogin_local_app_data(token: &OwnedHandle) {
+    let mut env = null_mut();
+    if unsafe { CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0) } == 0 || env.is_null() {
+        return;
+    }
+    let _guard = Environment(env);
+    let Some(local_app_data) = extract_env_var(env.cast(), "LOCALAPPDATA") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(&local_app_data);
+    if !path.is_absolute() || !path.join("PiuLink").join("RustHost").is_dir() {
+        return;
+    }
+    let record = prelogin_profile_record_path();
+    if let Some(parent) = record.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&record, path.to_string_lossy().as_bytes());
+}
+
+#[cfg(windows)]
+fn load_prelogin_local_app_data() -> Option<std::path::PathBuf> {
+    let raw = std::fs::read_to_string(prelogin_profile_record_path()).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    (path.is_absolute() && path.join("PiuLink").join("RustHost").is_dir()).then_some(path)
+}
+
+#[cfg(windows)]
 fn launch_in_session(
     token: &OwnedHandle,
     executable: &Path,
     arguments: &str,
     flags: u32,
+) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    launch_in_session_ex(token, executable, arguments, flags, "winsta0\\default", &[])
+}
+
+#[cfg(windows)]
+fn launch_in_session_ex(
+    token: &OwnedHandle,
+    executable: &Path,
+    arguments: &str,
+    flags: u32,
+    desktop_name: &str,
+    extra_env: &[(&str, &OsStr)],
 ) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let app = wide(executable.as_os_str());
     let cwd = wide(executable.parent().unwrap().as_os_str());
@@ -201,11 +320,20 @@ fn launch_in_session(
     command.push("\" ");
     command.push(arguments);
     let mut args = wide(&command);
-    let mut desktop = wide(OsStr::new("winsta0\\default"));
+    let mut desktop = wide(OsStr::new(desktop_name));
     unsafe {
         let mut env = null_mut();
         checked(CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0))?;
         let environment = Environment(env);
+        let mut custom_env = if extra_env.is_empty() {
+            None
+        } else {
+            Some(build_env_block_with_overrides(environment.0.cast(), extra_env))
+        };
+        let env_ptr = custom_env
+            .as_mut()
+            .map(|buf| buf.as_mut_ptr().cast())
+            .unwrap_or(environment.0);
         let mut info = PROCESS_INFORMATION::default();
         if let Some(mut attrs) = ProcThreadAttrList::desktop_app_breakaway() {
             let startup_ex = STARTUPINFOEXW {
@@ -224,7 +352,7 @@ fn launch_in_session(
                 null(),
                 0,
                 flags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-                environment.0,
+                env_ptr,
                 cwd.as_ptr(),
                 (&startup_ex as *const STARTUPINFOEXW).cast(),
                 &mut info,
@@ -250,7 +378,7 @@ fn launch_in_session(
             null(),
             0,
             flags | CREATE_UNICODE_ENVIRONMENT,
-            environment.0,
+            env_ptr,
             cwd.as_ptr(),
             &startup,
             &mut info,
@@ -337,10 +465,13 @@ fn await_graceful_exit(signal: impl FnOnce() -> bool, wait: impl FnOnce(u32) -> 
 struct Worker {
     session: u32,
     token: OwnedHandle,
+    prelogin: bool,
+    user_signed_in: bool,
     stop_event: OwnedHandle,
     child: Option<Child>,
     display_broker: Option<OwnedDisplayBroker>,
     secure_input_helper: Option<Child>,
+    prelogin_bridge: Option<Child>,
 }
 
 #[cfg(windows)]
@@ -361,6 +492,16 @@ impl Child {
         executable: &Path,
         arguments: &str,
     ) -> io::Result<Self> {
+        Self::start_ex(token, executable, arguments, "winsta0\\default", &[])
+    }
+
+    fn start_ex(
+        token: &OwnedHandle,
+        executable: &Path,
+        arguments: &str,
+        desktop_name: &str,
+        extra_env: &[(&str, &OsStr)],
+    ) -> io::Result<Self> {
         unsafe {
             let raw_job = CreateJobObjectW(null(), null());
             if raw_job.is_null() {
@@ -375,11 +516,13 @@ impl Child {
                 (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 size_of_val(&limits) as u32,
             ))?;
-            let (process, thread) = launch_in_session(
+            let (process, thread) = launch_in_session_ex(
                 token,
                 executable,
                 arguments,
                 CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                desktop_name,
+                extra_env,
             )?;
             if let Err(e) = checked(AssignProcessToJobObject(raw_job, process.as_raw_handle())) {
                 TerminateProcess(process.as_raw_handle(), 1);
@@ -403,11 +546,7 @@ impl Drop for Child {
 }
 #[cfg(windows)]
 impl Worker {
-    fn start(session: u32) -> io::Result<Self> {
-        let mut raw = null_mut();
-        checked(unsafe { WTSQueryUserToken(session, &mut raw) })?;
-        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let id = uuid::Uuid::new_v4();
+    fn create_stop_event(id: &uuid::Uuid) -> io::Result<OwnedHandle> {
         let name = wide(OsStr::new(&format!("Global\\PiuLinkRustStop-{id}")));
         // Session 0 owns and signals the event. The worker can wait and verify its owner.
         let dacl = wide(OsStr::new("O:SYD:P(A;;GA;;;SY)(A;;0x00120000;;;IU)"));
@@ -436,6 +575,22 @@ impl Worker {
         if status == ERROR_ALREADY_EXISTS {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
+        Ok(stop_event)
+    }
+
+    fn start(session: u32) -> io::Result<Self> {
+        let mut raw = null_mut();
+        let user_token_res = checked(unsafe { WTSQueryUserToken(session, &mut raw) });
+        if let Err(err) = user_token_res {
+            if err.raw_os_error() == Some(ERROR_NO_TOKEN as i32) {
+                return Self::start_prelogin(session);
+            }
+            return Err(err);
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+        save_prelogin_local_app_data(&token);
+        let id = uuid::Uuid::new_v4();
+        let stop_event = Self::create_stop_event(&id)?;
         // Create the first pipe instance before revealing the worker generation ID.
         let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token);
         let ui_token = match token_with_ui_access(&token) {
@@ -456,15 +611,76 @@ impl Worker {
         let display_broker = display_pipe
             .and_then(|pipe| pipe.serve(&child.process))
             .ok();
-        let secure_input_helper = Self::start_secure_input_helper(session, &id, &token, &child.process);
+        let secure_input_helper = Self::start_secure_input_helper(session, &id, &token, &child.process, None);
         Ok(Self {
             session,
             token,
+            prelogin: false,
+            user_signed_in: true,
             stop_event,
             child: Some(child),
             display_broker,
             secure_input_helper,
+            prelogin_bridge: None,
         })
+    }
+
+    fn start_prelogin(session: u32) -> io::Result<Self> {
+        let local_app_data = load_prelogin_local_app_data()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no saved user profile for pre-login streaming"))?;
+        let token = system_session_token(session)?;
+        let id = uuid::Uuid::new_v4();
+        let stop_event = Self::create_stop_event(&id)?;
+        let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token);
+        let host_exe = std::env::current_exe()?.with_file_name("piulink-stream-host.exe");
+        let extra_env = [
+            ("LOCALAPPDATA", local_app_data.as_os_str()),
+            ("PIULINK_PROFILE_LOCALAPPDATA", local_app_data.as_os_str()),
+        ];
+        let args = format!("--installed --service-stop {id}");
+        let child = Child::start_ex(&token, &host_exe, &args, "winsta0\\Winlogon", &extra_env)
+            .or_else(|_| Child::start_ex(&token, &host_exe, &args, "winsta0\\default", &extra_env))?;
+        let display_broker = display_pipe
+            .and_then(|pipe| pipe.serve(&child.process))
+            .ok();
+        let secure_input_helper =
+            Self::start_secure_input_helper(session, &id, &token, &child.process, Some("S-1-5-18"));
+        let prelogin_bridge = Self::start_prelogin_bridge(&token, &local_app_data);
+        Ok(Self {
+            session,
+            token,
+            prelogin: true,
+            user_signed_in: false,
+            stop_event,
+            child: Some(child),
+            display_broker,
+            secure_input_helper,
+            prelogin_bridge,
+        })
+    }
+
+    fn start_prelogin_bridge(token: &OwnedHandle, local_app_data: &Path) -> Option<Child> {
+        let invite_state = local_app_data.join("PiuLink").join("prelogin-invite.bin");
+        if !invite_state.is_file() {
+            return None;
+        }
+        let service = std::env::current_exe().ok()?;
+        let install_root = service.parent().and_then(Path::parent)?;
+        let host_ui = install_root.join("PiuLink.Host.exe");
+        if !host_ui.is_file() {
+            return None;
+        }
+        let extra_env = [
+            ("LOCALAPPDATA", local_app_data.as_os_str()),
+            ("PIULINK_PROFILE_LOCALAPPDATA", local_app_data.as_os_str()),
+        ];
+        match Child::start_ex(token, &host_ui, "--prelogin-bridge", "winsta0\\default", &extra_env) {
+            Ok(bridge) => Some(bridge),
+            Err(error) => {
+                eprintln!("PiuLink service: could not start pre-login WAN invite bridge ({error})");
+                None
+            }
+        }
     }
 
     fn start_secure_input_helper(
@@ -472,17 +688,21 @@ impl Worker {
         id: &uuid::Uuid,
         user_token: &OwnedHandle,
         worker_process: &OwnedHandle,
+        explicit_sid: Option<&str>,
     ) -> Option<Child> {
         let worker_pid = unsafe { GetProcessId(worker_process.as_raw_handle()) };
         if worker_pid == 0 {
             return None;
         }
-        let sid = match owned_vdd_broker::logon_sid(user_token) {
-            Ok(sid) => sid,
-            Err(error) => {
-                eprintln!("PiuLink service: could not read worker logon SID for secure input broker ({error})");
-                return None;
-            }
+        let sid = match explicit_sid {
+            Some(s) => s.to_string(),
+            None => match owned_vdd_broker::logon_sid(user_token) {
+                Ok(sid) => sid,
+                Err(error) => {
+                    eprintln!("PiuLink service: could not read worker logon SID for secure input broker ({error})");
+                    return None;
+                }
+            },
         };
         let sys_token = match system_session_token(session) {
             Ok(token) => token,
@@ -515,7 +735,7 @@ impl Worker {
         unsafe { WaitForSingleObject(child.process.as_raw_handle(), 0) != WAIT_TIMEOUT }
     }
 
-    fn launch_tray(&self) -> io::Result<()> {
+    fn launch_tray_with_token(token: &OwnedHandle) -> io::Result<()> {
         let service = std::env::current_exe()?;
         let install_root = service
             .parent()
@@ -523,14 +743,40 @@ impl Worker {
             .ok_or(io::ErrorKind::NotFound)?;
         // The UI runs with the signed-in user's token and owns its own lifetime.
         let executable = install_root.join("PiuLink.Host.exe");
-        launch_in_session(&self.token, &executable, "--sign-in", 0)?;
+        launch_in_session(token, &executable, "--sign-in", 0)?;
         Ok(())
+    }
+
+    fn launch_tray(&self) -> io::Result<()> {
+        if self.prelogin {
+            return Ok(());
+        }
+        Self::launch_tray_with_token(&self.token)
+    }
+
+    fn check_prelogin_sign_in(&mut self) -> bool {
+        if !self.prelogin || self.user_signed_in {
+            return false;
+        }
+        let mut raw = null_mut();
+        if unsafe { WTSQueryUserToken(self.session, &mut raw) } == 0 || raw.is_null() {
+            return false;
+        }
+        let user_token = unsafe { OwnedHandle::from_raw_handle(raw) };
+        save_prelogin_local_app_data(&user_token);
+        // Stop the pre-login WAN invite bridge before launching the signed-in user UI
+        // so only one process registers the direct invite.
+        drop(self.prelogin_bridge.take());
+        let _ = Self::launch_tray_with_token(&user_token);
+        self.user_signed_in = true;
+        true
     }
 }
 
 #[cfg(windows)]
 impl Drop for Worker {
     fn drop(&mut self) {
+        drop(self.prelogin_bridge.take());
         drop(self.secure_input_helper.take());
         drop(self.display_broker.take());
         let Some(child) = self.child.take() else {
@@ -611,10 +857,14 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
             worker = Worker::start(session).ok();
             retry = std::time::Instant::now() + Duration::from_secs(5);
         }
-        if let Some(worker) = worker.as_ref().filter(|w| Some(w.session) != tray_session) {
-            // Worker recovery must never reopen a tray the user has closed.
-            tray_session = Some(worker.session);
-            let _ = worker.launch_tray();
+        if let Some(worker) = worker.as_mut() {
+            if worker.check_prelogin_sign_in() {
+                tray_session = Some(worker.session);
+            } else if !worker.prelogin && Some(worker.session) != tray_session {
+                // Worker recovery must never reopen a tray the user has closed.
+                tray_session = Some(worker.session);
+                let _ = worker.launch_tray();
+            }
         }
         thread::sleep(Duration::from_millis(250));
     }

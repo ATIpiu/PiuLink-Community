@@ -94,6 +94,12 @@ public partial class App : System.Windows.Application
             await DisplayRecoveryJournal.RunGuardianAsync();
             Shutdown(); return;
         }
+        if (e.Args.Contains("--prelogin-bridge", StringComparer.OrdinalIgnoreCase)) {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            try { await PreloginInviteBridge.RunAsync(CancellationToken.None); }
+            catch { }
+            Shutdown(0); return;
+        }
         var uiPreview = string.Equals(Environment.GetEnvironmentVariable("PIULINK_UI_PREVIEW"), "1", StringComparison.Ordinal);
         if (uiPreview)
         {

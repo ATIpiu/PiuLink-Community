@@ -12,8 +12,13 @@ public static class RustHostPortConfig
     public const int CompanionPort = 48011;
     public const int FileTransferPort = 48012;
 
+    private static string ProfileLocalAppData =>
+        Environment.GetEnvironmentVariable("PIULINK_PROFILE_LOCALAPPDATA") is { Length: > 0 } overridden
+            ? overridden
+            : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+
     public static string ConfigPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        ProfileLocalAppData,
         "PiuLink", "RustHost", "sunshine.conf");
 
     public static bool IsValidBasePort(int port) => port is >= MinPort and <= MaxPort;

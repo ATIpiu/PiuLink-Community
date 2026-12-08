@@ -609,7 +609,9 @@ fn main() -> Result<()> {
         _ => (None, None),
     };
     let installed = stop_event.is_some() || (args.len() == 2 && args[1] == "--installed");
-    let managed_profile = env::var_os("LOCALAPPDATA")
+    let managed_profile = env::var_os("PIULINK_PROFILE_LOCALAPPDATA")
+        .filter(|path| !path.is_empty())
+        .or_else(|| env::var_os("LOCALAPPDATA"))
         .map(|path| std::path::PathBuf::from(path).join("PiuLink").join("RustHost"));
 const DEFAULT_INSTALLED_HTTP_PORT: u16 = 48989;
 

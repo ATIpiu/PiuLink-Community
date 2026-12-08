@@ -12,7 +12,11 @@ internal static class PairedDisplaySecurity
     internal static bool IsRustHost => ExecutableLocator.FindBundledRustHost() is not null;
     internal static string EngineDirectory => Path.GetDirectoryName(ExecutableLocator.FindBundledRustHost() ??
         ExecutableLocator.FindSunshine() ?? throw new IOException("Streaming engine is missing."))!;
-    private static string Profile => IsRustHost ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiuLink", "RustHost")
+    private static string ProfileLocalAppData =>
+        Environment.GetEnvironmentVariable("PIULINK_PROFILE_LOCALAPPDATA") is { Length: > 0 } overridden
+            ? overridden
+            : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    private static string Profile => IsRustHost ? Path.Combine(ProfileLocalAppData, "PiuLink", "RustHost")
         : Path.Combine(EngineDirectory, "config");
     private static string StateFile => Path.Combine(Profile, IsRustHost ? "state.json" : "sunshine_state.json");
 
