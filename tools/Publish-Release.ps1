@@ -473,9 +473,10 @@ if (-not $SkipSite) {
         & $pythonCmd (Join-Path $RepoRoot 'tools\update-release-catalog.py') @selectedTags --local-dir $StageDir
         if ($LASTEXITCODE -ne 0) { throw 'update-release-catalog.py failed.' }
 
+        & $pythonCmd (Join-Path $RepoRoot 'tools\sync-public-surfaces.py')
+        if ($LASTEXITCODE -ne 0) { throw 'sync-public-surfaces.py failed.' }
+
         $integrityScript = Join-Path $siteDir 'tools\release-integrity.mjs'
-        & node $integrityScript --refresh
-        if ($LASTEXITCODE -ne 0) { throw 'release-integrity --refresh failed.' }
         & node $integrityScript --check
         if ($LASTEXITCODE -ne 0) { throw 'release-integrity --check failed.' }
 
@@ -520,7 +521,7 @@ if (-not $SkipPush) {
     Write-Phase 'Pushing Release Updates & Verifying Live Sites'
     Push-Location $RepoRoot
     try {
-        & git add updates/channels.json updates/maps/ sites/downloads/src/catalog.js sites/downloads/src/Experience.jsx sites/downloads/src/release-integrity.json README.md
+        & git add updates/channels.json updates/maps/ sites/downloads/src/catalog.js sites/downloads/src/device.js sites/downloads/src/Experience.jsx sites/downloads/src/release-integrity.json README.md
         $pending = & git diff --cached --name-only
         if ($pending) {
             & git commit -m "chore(release): publish $($selectedTags -join ' & ') catalog and website"

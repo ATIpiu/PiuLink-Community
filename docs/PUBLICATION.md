@@ -31,7 +31,7 @@ PiuLink 由主工程、Android 工程和原生依赖组成。公开仓库的同�
 | macOS ZIP、Linux TAR.GZ、iOS 源码套件 | 分别说明架构、平台、签名或实机验证情况。iOS 源码套件应标明需要自行编译。 |
 | 对应源码、第三方声明、`SHA256SUMS` | 精确对应每一份分发的 GPL 二进制，提供应用修改、引擎补丁、子模块、必要的构建输入和构建脚本。GitHub 自动生成的仓库 ZIP 不展开子模块。 |
 
-同名附件随其原标签保留。新版建立独立的版本记录。整份工作目录、现场诊断 ZIP、配置备份、签名材料和带私有邀请的启动脚本都不作为 Release 附件。附件的 SHA-256 用于核对下载内容，签名状态另行说明。各端安装包体积瘦身规范、预算检查及官网/VPS 同步标准流程见 [安装包瘦身与发布标准](PACKAGE_SLIMMING.md)。
+同名附件随其原标签保留。新版建立独立的版本记录。整份工作目录、现场诊断 ZIP、配置备份、签名材料和带私有邀请的启动脚本都不作为 Release 附件。附件的 SHA-256 用于核对下载内容，签名状态另行说明。每次发布新版本后，必须同步更新官网下载页（`sites/downloads/` → `blog.atipiu.org/piulink/` 与 GitHub Pages）和仓库 `README.md`（执行 `pwsh ./tools/Publish-PublicSurfaces.ps1`）。各端安装包体积瘦身规范、预算检查及官网/VPS 同步标准流程见 [安装包瘦身与发布标准](PACKAGE_SLIMMING.md)。
 
 ## 许可证
 
