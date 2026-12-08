@@ -21,7 +21,7 @@ public class NetHelper {
 
     public static boolean preferPhysicalInviteNetwork(Context context) {
         return android.preference.PreferenceManager.getDefaultSharedPreferences(context)
-                .getBoolean(DIRECT_INVITE_NETWORK, false);
+                .getBoolean(DIRECT_INVITE_NETWORK, true);
     }
 
     /** Choose an already active Internet bearer only when Android permits binding to it. */

@@ -351,10 +351,10 @@ public final class DirectInviteTunnel {
             Path existing = sessions.get(inviteKey);
             if (existing != null) {
                 // A second caller may already have replaced the exact path we probed.
-                if (existing != failedProbe && existing.current(ctx)) return existing;
+                if (existing != failedProbe && existing.current(ctx) && !existing.retryForExplicitInvite(ctx)) return existing;
                 if (mayReconnect != null && !mayReconnect.getAsBoolean()) return null;
                 stopPath(inviteKey, existing);
-                LimeLog.info("PiuLink P2P reconnecting after Host discovery failed on the previous tunnel");
+                LimeLog.info("PiuLink P2P reconnecting to upgrade or recover the previous tunnel");
             }
             sessions.forEach((id, path) -> {
                 if (!path.session.alive()) stopPath(id, path);
@@ -521,7 +521,7 @@ public final class DirectInviteTunnel {
             Path path = entry.path;
             if (path.invitation == null || path.peerCertificate == null || retained.get(path.hostId) != entry) continue;
             long now = SystemClock.elapsedRealtime();
-            if (path.current(context)) {
+            if (path.current(context) && !path.retryForExplicitInvite(context)) {
                 Network preferred = path.boundNetwork == null ? null : NetHelper.allowedInviteNetwork(context);
                 if ((preferred == null || preferred.equals(path.boundNetwork)) && entry.keepAlive(context, now)) continue;
             }

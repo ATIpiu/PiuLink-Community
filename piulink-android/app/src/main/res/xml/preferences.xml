@@ -113,7 +113,7 @@
             android:key="checkbox_direct_invite_network"
             android:title="@string/direct_invite_network"
             android:summary="@string/direct_invite_summary"
-            android:defaultValue="false" />
+            android:defaultValue="true" />
         <com.limelight.preferences.TvListPreference
             android:key="frame_pacing"
             android:title="@string/title_frame_pacing"
