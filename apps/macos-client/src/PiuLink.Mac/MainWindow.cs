@@ -181,13 +181,30 @@ public sealed partial class MainWindow : Window
         macWebUpdateButton = updateButton;
         var chooseBase = new Button { Content = "选择旧安装包", IsVisible = false };
         macWebUpdateBaseButton = chooseBase;
+        string? preparedUpdatePath = null;
+        var openUpdateButton = new Button { Content = "打开安装包", IsVisible = false };
+        openUpdateButton.Click += (_, _) => {
+            if (string.IsNullOrWhiteSpace(preparedUpdatePath)) return;
+            try {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(preparedUpdatePath) { UseShellExecute = true });
+            } catch (Exception launchError) when (launchError is System.ComponentModel.Win32Exception or InvalidOperationException) {
+                try {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                        System.IO.Path.GetDirectoryName(preparedUpdatePath)!) { UseShellExecute = true });
+                } catch {
+                    status.Text = "无法直接打开，请手动打开：" + preparedUpdatePath;
+                }
+            }
+        };
         chooseBase.Click += async (_, _) => await ChooseUpdateBaseAsync();
         updateButton.Click += async (_, _) => {
             updateButton.IsEnabled = false;
             chooseBase.IsEnabled = false;
+            openUpdateButton.IsEnabled = false;
             try {
                 var channel = PiuLink.Updates.ReleaseDownload.Channel(false);
                 if (offeredUpdate == null) {
+                    preparedUpdatePath = null;
                     offeredUpdate = await PiuLink.Updates.ReleaseDownload.CheckAsync(channel);
                     status.Text = offeredUpdate == null ? "当前已是最新版本。" : $"发现 {offeredUpdate.Version} 版，可复用本机旧安装包。";
                 } else {
@@ -195,12 +212,13 @@ public sealed partial class MainWindow : Window
                     string preparedVersion = offeredUpdate.Version;
                     offeredUpdate = null;
                     previousInstaller = null;
-                    status.Text = $"已校验 {preparedVersion} 安装包，下载 {prepared.Downloaded / 1048576.0:F1} MiB，复用 {prepared.Reused / 1048576.0:F1} MiB。文件位于 {prepared.Path}";
+                    preparedUpdatePath = prepared.Path;
+                    status.Text = $"已校验 {preparedVersion} 安装包，下载 {prepared.Downloaded / 1048576.0:F1} MiB，复用 {prepared.Reused / 1048576.0:F1} MiB。点击「打开安装包」继续安装。";
                     try {
                         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
                             System.IO.Path.GetDirectoryName(prepared.Path)!) { UseShellExecute = true });
                     } catch (Exception launchError) when (launchError is System.ComponentModel.Win32Exception or InvalidOperationException) {
-                        status.Text += " 请手动打开上述路径。";
+                        status.Text += " 文件位于 " + prepared.Path;
                     }
                 }
             } catch (Exception error) {
@@ -210,6 +228,8 @@ public sealed partial class MainWindow : Window
             finally {
                 chooseBase.IsVisible = offeredUpdate != null;
                 chooseBase.IsEnabled = true;
+                openUpdateButton.IsVisible = !string.IsNullOrWhiteSpace(preparedUpdatePath);
+                openUpdateButton.IsEnabled = true;
                 updateButton.Content = offeredUpdate == null ? "检查更新" : "下载更新";
                 updateButton.IsEnabled = true;
                 RefreshWebMatte();
@@ -217,7 +237,7 @@ public sealed partial class MainWindow : Window
         };
         var keyMappingsButton = new Button { Content = "键盘按键映射" };
         keyMappingsButton.Click += async (_, _) => await OpenKeyMappingsAsync();
-        var updates = Card("软件更新", Flow(updateButton, chooseBase));
+        var updates = Card("软件更新", Flow(openUpdateButton, updateButton, chooseBase));
         if (!mac)
             Activated += (_, _) => linuxHostState?.SyncUi?.Invoke();
         var options = new StackPanel { Spacing = 12 };

@@ -120,6 +120,7 @@ internal static class WindowPlacementService
     public static bool SessionRestorePending => Recovery.Pending || Recovery.Waiting || PendingRestores.Count > 0;
     public static bool HasSessionTransition => Recovery.Pending;
     public static void BeginSessionDesktopTransition() => Recovery.BeginTransition();
+    public static void ObserveActiveStreamDesktop(bool physicalOnly, string layout) => Recovery.ObserveActiveStream(physicalOnly, layout);
 
     public static void CaptureSessionDesktop(string layout)
     {
@@ -347,7 +348,7 @@ internal static class WindowPlacementService
         var shell = GetShellWindow();
         EnumWindows((window, _) =>
         {
-            if (!IsApplicationWindow(window, shell)) return true;
+            if (!IsApplicationWindow(window, shell, includeCurrentProcess: true)) return true;
             var placement = new WindowPlacement { Length = Marshal.SizeOf<WindowPlacement>() };
             var thread = GetWindowThreadProcessId(window, out var process);
             if (thread != 0 && GetWindowPlacement(window, ref placement))
@@ -527,12 +528,12 @@ internal static class WindowPlacementService
         return new WindowMoveResult(moved, alreadyReachable, failed);
     }
 
-    private static bool IsApplicationWindow(IntPtr window, IntPtr shellWindow)
+    private static bool IsApplicationWindow(IntPtr window, IntPtr shellWindow, bool includeCurrentProcess = false)
     {
         _ = GetWindowThreadProcessId(window, out var processId);
         if (window == IntPtr.Zero ||
             window == shellWindow ||
-            processId == (uint)Environment.ProcessId ||
+            (!includeCurrentProcess && processId == (uint)Environment.ProcessId) ||
             !IsWindowVisible(window) ||
             GetWindow(window, GwOwner) != IntPtr.Zero ||
             GetWindowTextLength(window) == 0)

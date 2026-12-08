@@ -2292,11 +2292,13 @@ public partial class MainWindow : Window
                         await LogWindowResultAsync("window.gather", $"Physical desktop windows gathered: Moved={gathered.Moved}; Failed={gathered.Failed}", gathered.Failed);
                     }
                 }
+                var activeStreamDesktop = DisplayTopologyService.ReadDesktopState();
+                WindowPlacementService.ObserveActiveStreamDesktop(activeStreamDesktop.PhysicalOnly, activeStreamDesktop.Layout);
                 if (UsesExclusiveVirtualDesktop || WindowPlacementService.HasSessionTransition)
                     WindowPlacementService.BeginSessionDesktopTransition();
                 if (UsesExclusiveVirtualDesktop)
                 {
-                    var activeDesktop = DisplayTopologyService.ReadDesktopState();
+                    var activeDesktop = activeStreamDesktop;
                     var virtualDisplayName = ExclusiveVirtualDesktopDisplayName;
                     var virtualFriendlyName = ExclusiveVirtualDesktopFriendlyName;
                     var activeVirtualDisplayName = DisplayTopologyService.FindActiveVirtualDisplayName(

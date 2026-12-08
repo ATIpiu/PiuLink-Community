@@ -20,6 +20,13 @@ internal sealed class DesktopRecoveryTracker
         _idleLayout = null;
     }
 
+    public void ObserveActiveStream(bool physicalOnly, string layout)
+    {
+        if (Pending) return;
+        if (!physicalOnly || (_baseline is not null && !string.Equals(_baseline, layout, StringComparison.Ordinal)))
+            BeginTransition();
+    }
+
     public bool CaptureBaseline(string layout)
     {
         // Reconnecting before restoration must not replace the original desktop with

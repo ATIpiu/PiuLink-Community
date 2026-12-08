@@ -222,7 +222,7 @@ enum UiEvent {
         paths: Result<Vec<PathBuf>, String>,
     },
     UpdateChecked(Result<Option<UpdateRelease>, String>),
-    UpdatePrepared(Result<String, String>),
+    UpdatePrepared(Result<(String, PathBuf), String>),
     HostCodecModesLoaded {
         device_key: String,
         codec_modes: Option<u32>,
@@ -348,6 +348,7 @@ struct MatteUiState {
     update_busy: bool,
     update_status: String,
     update_release: Option<UpdateRelease>,
+    update_prepared_path: Option<PathBuf>,
 
     // Toast
     toast: String,
@@ -478,6 +479,7 @@ impl MatteUiState {
             update_busy: false,
             update_status: String::new(),
             update_release: None,
+            update_prepared_path: None,
             toast: String::new(),
             toast_visible: false,
             toast_serial: 0,
@@ -708,6 +710,14 @@ fn open_external_url(url: &str) {
         return;
     }
     spawn_open_url(url.to_owned());
+}
+
+fn spawn_open_local_path(path: PathBuf) {
+    let target = path.to_string_lossy().into_owned();
+    if target.is_empty() {
+        return;
+    }
+    spawn_open_url(target);
 }
 
 fn host_executable(exe_path: &Path) -> Option<PathBuf> {
@@ -1663,6 +1673,7 @@ fn App() -> Element {
                         UiEvent::UpdateChecked(res) => {
                             let mut s = state.write();
                             s.update_busy = false;
+                            s.update_prepared_path = None;
                             match res {
                                 Ok(Some(rel)) => {
                                     s.update_status = format!(
@@ -1684,10 +1695,16 @@ fn App() -> Element {
                         UiEvent::UpdatePrepared(res) => {
                             let mut s = state.write();
                             s.update_busy = false;
-                            s.update_status = match res {
-                                Ok(msg) => msg,
-                                Err(err) => err,
-                            };
+                            match res {
+                                Ok((msg, path)) => {
+                                    s.update_status = msg;
+                                    s.update_prepared_path = Some(path);
+                                }
+                                Err(err) => {
+                                    s.update_status = err;
+                                    s.update_prepared_path = None;
+                                }
+                            }
                         }
                     }
                 }
@@ -4703,6 +4720,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
     let upd_busy = s.update_busy;
     let upd_status = s.update_status.clone();
     let upd_rel = s.update_release.clone();
+    let upd_prepared_path = s.update_prepared_path.clone();
     let busy = s.busy;
     drop(s);
 
@@ -5362,9 +5380,22 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                         div { class: "p-inline-actions",
+                            if let Some(installer_path) = upd_prepared_path.clone() {
+                                button {
+                                    r#type: "button",
+                                    class: "p-btn p-primary",
+                                    disabled: upd_busy,
+                                    onclick: move |_| {
+                                        let p = installer_path.clone();
+                                        spawn_open_local_path(p);
+                                        state.write().update_status = "已启动安装程序，请按向导完成升级。".to_string();
+                                    },
+                                    "立即安装"
+                                }
+                            }
                             button {
                                 r#type: "button",
-                                class: "p-btn p-primary",
+                                class: if upd_prepared_path.is_some() { "p-btn p-secondary" } else { "p-btn p-primary" },
                                 disabled: upd_busy,
                                 onclick: move |_| {
                                     state.write().update_busy = true;
@@ -5379,30 +5410,32 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 if upd_busy { "检查中…" } else { "检查更新" }
                             }
                             if let Some(rel) = upd_rel {
-                                button {
-                                    r#type: "button",
-                                    class: "p-btn p-secondary",
-                                    disabled: upd_busy,
-                                    onclick: move |_| {
-                                        state.write().update_busy = true;
-                                        let exe = exe_dl.clone();
-                                        let rel_c = rel.clone();
-                                        let tx = state.read().tx.clone();
-                                        std::thread::spawn(move || {
-                                            let cancel = AtomicBool::new(false);
-                                            let res = settings::prepare_update(&exe, &rel_c, &cancel).and_then(|prep| {
-                                                prep.verify(&cancel)?;
-                                                Ok(format!(
-                                                    "更新包已就绪（复用 {:.1} MB / 下载 {:.1} MB）：{}",
-                                                    prep.reused as f64 / 1_048_576.0,
-                                                    prep.downloaded as f64 / 1_048_576.0,
-                                                    prep.path.display()
-                                                ))
+                                if upd_prepared_path.is_none() {
+                                    button {
+                                        r#type: "button",
+                                        class: "p-btn p-secondary",
+                                        disabled: upd_busy,
+                                        onclick: move |_| {
+                                            state.write().update_busy = true;
+                                            let exe = exe_dl.clone();
+                                            let rel_c = rel.clone();
+                                            let tx = state.read().tx.clone();
+                                            std::thread::spawn(move || {
+                                                let cancel = AtomicBool::new(false);
+                                                let res = settings::prepare_update(&exe, &rel_c, &cancel).and_then(|prep| {
+                                                    prep.verify(&cancel)?;
+                                                    let msg = format!(
+                                                        "更新包已校验就绪（复用 {:.1} MB / 下载 {:.1} MB），点击「立即安装」开始升级。",
+                                                        prep.reused as f64 / 1_048_576.0,
+                                                        prep.downloaded as f64 / 1_048_576.0,
+                                                    );
+                                                    Ok((msg, prep.path))
+                                                });
+                                                let _ = tx.send(UiEvent::UpdatePrepared(res));
                                             });
-                                            let _ = tx.send(UiEvent::UpdatePrepared(res));
-                                        });
-                                    },
-                                    "下载增量更新"
+                                        },
+                                        "下载增量更新"
+                                    }
                                 }
                             }
                         }
