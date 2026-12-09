@@ -816,6 +816,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 new ComputerDetails.AddressTuple(host, port),
                 httpsPort, uniqueId, config,
                 PlatformBinding.getCryptoProvider(this), serverCert);
+        conn.prelaunchApp(this);
         controllerHandler = new ControllerHandler(this, conn, this, prefConfig);
         keyboardTranslator = new KeyboardTranslator();
 
@@ -1484,6 +1485,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         if (activeInstance == this) {
             activeInstance = null;
+        }
+        if (!attemptedConnection && conn != null) {
+            final NvConnection prelaunched = conn;
+            new Thread(() -> prelaunched.stop(true), "PiuLinkPrelaunchCleanup").start();
         }
 
         super.onDestroy();

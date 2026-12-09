@@ -104,6 +104,10 @@ public class NvConnection {
     private final AppSwitchConfirmation switchConfirmation;
     private long directLanNetworkHandle;
 
+    private final Object prelaunchLock = new Object();
+    private java.util.concurrent.FutureTask<Boolean> prelaunchTask;
+    private volatile Exception prelaunchError;
+
     public NvConnection(Context appContext, ComputerDetails.AddressTuple host, int httpsPort, String uniqueId, StreamConfiguration config, LimelightCryptoProvider cryptoProvider, X509Certificate serverCert)
     {
         this.appContext = appContext;
@@ -555,6 +559,48 @@ public class NvConnection {
         return (System.nanoTime() - startedNanos) / 1_000_000L;
     }
 
+    public void prelaunchApp(final NvConnectionListener connectionListener)
+    {
+        final java.util.concurrent.FutureTask<Boolean> task;
+        synchronized (prelaunchLock) {
+            if (stopRequested || prelaunchTask != null) {
+                return;
+            }
+            context.connListener = connectionListener;
+            task = new java.util.concurrent.FutureTask<>(() -> {
+                connectionAllowed.acquire();
+                boolean started = false;
+                try {
+                    synchronized (sessionControl) {
+                        if (stopRequested) {
+                            return false;
+                        }
+                        ownsConnectionPermit = true;
+                        try {
+                            started = startApp();
+                            if (started) {
+                                ownsHostSession = true;
+                            }
+                        } catch (XmlPullParserException | IOException e) {
+                            prelaunchError = e;
+                        }
+                    }
+                    return started;
+                } finally {
+                    boolean keepPermit = started || (stopRequested && ownsConnectionPermit);
+                    if (!keepPermit) {
+                        ownsConnectionPermit = false;
+                        connectionAllowed.release();
+                    }
+                }
+            });
+            prelaunchTask = task;
+        }
+        Thread prelaunchThread = new Thread(task, "PiuLinkPrelaunch");
+        prelaunchThread.setDaemon(true);
+        prelaunchThread.start();
+    }
+
     public void start(final AudioRenderer audioRenderer, final VideoDecoderRenderer videoDecoderRenderer, final NvConnectionListener connectionListener)
     {
         new Thread(new Runnable() {
@@ -566,32 +612,67 @@ public class NvConnection {
 
                 context.connListener.stageStarting(appName);
 
-                try { connectionAllowed.acquire(); }
-                catch (InterruptedException error) {
-                    Thread.currentThread().interrupt();
-                    if (!stopRequested) context.connListener.launchFailed(appName, error);
+                final java.util.concurrent.FutureTask<Boolean> pending;
+                synchronized (prelaunchLock) {
+                    pending = prelaunchTask;
+                    prelaunchTask = null;
+                }
+
+                if (pending != null) {
+                    boolean appStarted;
+                    try {
+                        appStarted = Boolean.TRUE.equals(pending.get());
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                        if (!stopRequested) context.connListener.launchFailed(appName, error);
+                        return;
+                    } catch (java.util.concurrent.ExecutionException error) {
+                        Throwable cause = error.getCause();
+                        Exception failure = cause instanceof Exception ? (Exception) cause : new IOException(cause);
+                        if (!stopRequested) context.connListener.launchFailed(appName, failure);
+                        return;
+                    }
+                    if (!appStarted) {
+                        if (!stopRequested) context.connListener.launchFailed(appName, prelaunchError);
+                        return;
+                    }
+                } else {
+                    try { connectionAllowed.acquire(); }
+                    catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                        if (!stopRequested) context.connListener.launchFailed(appName, error);
+                        return;
+                    }
+                }
+
+                synchronized (sessionControl) {
+                if (pending == null) {
+                    if (stopRequested) { connectionAllowed.release(); return; }
+                    ownsConnectionPermit = true;
+                } else if (stopRequested || !ownsConnectionPermit) {
                     return;
                 }
-                synchronized (sessionControl) {
-                if (stopRequested) { connectionAllowed.release(); return; }
-                ownsConnectionPermit = true;
                 boolean established = false;
                 try {
 
-                try {
-                    boolean appStarted;
-                    synchronized (sessionControl) { appStarted = startApp(); }
-                    if (!appStarted) {
-                        context.connListener.launchFailed(appName, null);
+                if (pending == null) {
+                    try {
+                        boolean appStarted;
+                        synchronized (sessionControl) { appStarted = startApp(); }
+                        if (!appStarted) {
+                            context.connListener.launchFailed(appName, null);
+                            return;
+                        }
+                        ownsHostSession = true;
+                        if (stopRequested) return;
+                    } catch (XmlPullParserException | IOException e) {
+                        if (!stopRequested) context.connListener.launchFailed(appName, e);
                         return;
                     }
-                    ownsHostSession = true;
-                    if (stopRequested) return;
-                    context.connListener.stageComplete(appName);
-                } catch (XmlPullParserException | IOException e) {
-                    if (!stopRequested) context.connListener.launchFailed(appName, e);
+                } else if (stopRequested) {
                     return;
                 }
+                context.connListener.stageComplete(appName);
 
                 ByteBuffer ib = ByteBuffer.allocate(16);
                 ib.putInt(context.riKeyId);

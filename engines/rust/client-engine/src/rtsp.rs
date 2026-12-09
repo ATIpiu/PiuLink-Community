@@ -138,6 +138,7 @@ pub fn negotiate(
         } else {
             None
         },
+        tcp_stream: None,
         key: encrypted_rtsp.then_some(req.key),
         client_version,
         major,
@@ -455,6 +456,7 @@ struct RtspClient<'a> {
     peer: SocketAddr,
     authority: &'a str,
     enet: Option<LegacyEnet>,
+    tcp_stream: Option<TcpStream>,
     key: Option<&'a [u8; 16]>,
     client_version: i32,
     major: i32,
@@ -501,6 +503,9 @@ impl RtspClient<'_> {
         )?;
         if self.enet.is_none() {
             write!(message, "Host: {}\r\n", self.authority)?;
+            if self.key.is_some() && method != "PLAY" {
+                write!(message, "Connection: keep-alive\r\n")?;
+            }
         }
         for (k, v) in headers {
             write!(message, "{k}: {v}\r\n")?;
@@ -538,55 +543,98 @@ impl RtspClient<'_> {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "RTSP seal failed"));
             }
         }
-        let mut stream = self.connect_tcp(deadline)?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(POLL))?;
-        stream.set_write_timeout(Some(POLL))?;
-        for chunk in message.chunks(536) {
-            write_all_before(&mut stream, chunk, deadline, self.stopped)?;
-        }
-        let mut reply = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            check_deadline(self.stopped, deadline)?;
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) if n <= MAX_MESSAGE - reply.len() => reply.extend_from_slice(&buf[..n]),
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "RTSP reply too large",
-                    ))
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    continue
-                }
-                Err(e) => return Err(e),
-            }
-            if self.key.is_some() && reply.len() >= 4 {
-                let size = rtsp_record::encrypted_payload_length(reply[..4].try_into().unwrap())
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "Cleartext RTSP reply")
-                    })? as usize;
-                if size > MAX_MESSAGE - rtsp_record::HEADER {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Oversized RTSP record",
-                    ));
-                }
-                if reply.len() >= size + rtsp_record::HEADER {
-                    reply.truncate(size + rtsp_record::HEADER);
-                    break;
+        let stream = loop {
+            let reused = self.tcp_stream.is_some();
+            let mut stream = match self.tcp_stream.take() {
+                Some(s) => s,
+                None => self.connect_tcp(deadline)?,
+            };
+            stream.set_nodelay(true)?;
+            stream.set_read_timeout(Some(POLL))?;
+            stream.set_write_timeout(Some(POLL))?;
+            let mut stale = false;
+            for chunk in message.chunks(536) {
+                match write_all_before(&mut stream, chunk, deadline, self.stopped) {
+                    Ok(()) => {}
+                    Err(e)
+                        if reused
+                            && matches!(
+                                e.kind(),
+                                io::ErrorKind::BrokenPipe
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::ConnectionAborted
+                                    | io::ErrorKind::UnexpectedEof
+                                    | io::ErrorKind::WriteZero
+                            ) =>
+                    {
+                        stale = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
                 }
             }
-        }
+            if stale {
+                continue;
+            }
+            let mut reply = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                check_deadline(self.stopped, deadline)?;
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) if n <= MAX_MESSAGE - reply.len() => reply.extend_from_slice(&buf[..n]),
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "RTSP reply too large",
+                        ))
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::TimedOut
+                                | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue
+                    }
+                    Err(e)
+                        if reused
+                            && reply.is_empty()
+                            && matches!(
+                                e.kind(),
+                                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                            ) =>
+                    {
+                        stale = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+                if self.key.is_some() && reply.len() >= 4 {
+                    let size = rtsp_record::encrypted_payload_length(reply[..4].try_into().unwrap())
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "Cleartext RTSP reply")
+                        })? as usize;
+                    if size > MAX_MESSAGE - rtsp_record::HEADER {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Oversized RTSP record",
+                        ));
+                    }
+                    if reply.len() >= size + rtsp_record::HEADER {
+                        reply.truncate(size + rtsp_record::HEADER);
+                        break;
+                    }
+                }
+            }
+            if stale || (reused && reply.is_empty()) {
+                continue;
+            }
+            break (stream, reply);
+        };
+        let (stream, mut reply) = stream;
         let clear = if let Some(key) = self.key {
             if !rtsp_record::open(key, true, &mut reply) {
                 return Err(io::Error::new(
@@ -603,7 +651,16 @@ impl RtspClient<'_> {
         } else {
             reply.as_slice()
         };
-        RtspResponse::parse(clear, self.request_seq)
+        let resp = RtspResponse::parse(clear, self.request_seq)?;
+        let keep_alive = self.key.is_some()
+            && resp.get("connection").is_some_and(|v| {
+                v.split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("keep-alive"))
+            });
+        if keep_alive {
+            self.tcp_stream = Some(stream);
+        }
+        Ok(resp)
     }
 
     fn connect_tcp(&self, deadline: Instant) -> io::Result<TcpStream> {
@@ -976,5 +1033,146 @@ mod tests {
             tcp_connect_attempt_timeout(now + Duration::from_millis(50), now),
             POLL
         );
+    }
+
+    fn read_encrypted_request(stream: &mut TcpStream, key: &[u8; 16]) -> io::Result<(u32, String)> {
+        let mut header = [0u8; rtsp_record::HEADER];
+        stream.read_exact(&mut header)?;
+        let size = rtsp_record::encrypted_payload_length(header[..4].try_into().unwrap())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad record"))?
+            as usize;
+        let mut record = vec![0u8; rtsp_record::HEADER + size];
+        record[..rtsp_record::HEADER].copy_from_slice(&header);
+        stream.read_exact(&mut record[rtsp_record::HEADER..])?;
+        if !rtsp_record::open(key, false, &mut record) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "auth failed"));
+        }
+        let seq = u32::from_be_bytes(record[4..8].try_into().unwrap());
+        let text = String::from_utf8(record[rtsp_record::HEADER..].to_vec())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok((seq, text))
+    }
+
+    fn send_encrypted_reply(
+        stream: &mut TcpStream,
+        key: &[u8; 16],
+        outgoing: u32,
+        cseq: u32,
+        keep_alive: bool,
+    ) -> io::Result<()> {
+        let ka = if keep_alive { "Connection: keep-alive\r\n" } else { "" };
+        let body = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n{ka}Content-Length: 0\r\n\r\n");
+        let mut record = vec![0u8; rtsp_record::HEADER];
+        record.extend_from_slice(body.as_bytes());
+        assert!(rtsp_record::seal(key, true, outgoing, &mut record));
+        stream.write_all(&record)?;
+        stream.flush()
+    }
+
+    #[test]
+    fn encrypted_rtsp_client_reuses_single_tcp_connection_with_keep_alive_host() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+            Arc,
+        };
+
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = [0x44; 16];
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, AtomicOrdering::SeqCst);
+            for outgoing in 1u32..=3 {
+                let (_seq, msg) = read_encrypted_request(&mut stream, &key).unwrap();
+                assert!(msg.contains("Connection: keep-alive\r\n") || msg.starts_with("PLAY "));
+                let cseq: u32 = msg
+                    .lines()
+                    .find_map(|l| l.strip_prefix("CSeq: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let keep_alive = !msg.starts_with("PLAY ");
+                send_encrypted_reply(&mut stream, &key, outgoing, cseq, keep_alive).unwrap();
+            }
+        });
+
+        let authority = addr.to_string();
+        let stopped = AtomicBool::new(false);
+        let mut client = RtspClient {
+            peer: addr,
+            authority: &authority,
+            enet: None,
+            tcp_stream: None,
+            key: Some(&key),
+            client_version: 14,
+            major: 7,
+            network_handle: 0,
+            stopped: &stopped,
+            request_seq: 0,
+            server_seq: 0,
+        };
+        let target = format!("rtspenc://{authority}");
+        client.exchange("OPTIONS", &target, &[], &[]).unwrap();
+        assert!(client.tcp_stream.is_some());
+        client.exchange("DESCRIBE", &target, &[], &[]).unwrap();
+        assert!(client.tcp_stream.is_some());
+        client.exchange("PLAY", "/", &[], &[]).unwrap();
+        assert!(client.tcp_stream.is_none());
+        server.join().unwrap();
+        assert_eq!(accepts.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[test]
+    fn encrypted_rtsp_client_falls_back_when_host_omits_keep_alive() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+            Arc,
+        };
+
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = [0x45; 16];
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = thread::spawn(move || {
+            for outgoing in 1u32..=3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                accepts_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                let (_seq, msg) = read_encrypted_request(&mut stream, &key).unwrap();
+                let cseq: u32 = msg
+                    .lines()
+                    .find_map(|l| l.strip_prefix("CSeq: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                send_encrypted_reply(&mut stream, &key, outgoing, cseq, false).unwrap();
+            }
+        });
+
+        let authority = addr.to_string();
+        let stopped = AtomicBool::new(false);
+        let mut client = RtspClient {
+            peer: addr,
+            authority: &authority,
+            enet: None,
+            tcp_stream: None,
+            key: Some(&key),
+            client_version: 14,
+            major: 7,
+            network_handle: 0,
+            stopped: &stopped,
+            request_seq: 0,
+            server_seq: 0,
+        };
+        let target = format!("rtspenc://{authority}");
+        client.exchange("OPTIONS", &target, &[], &[]).unwrap();
+        assert!(client.tcp_stream.is_none());
+        client.exchange("DESCRIBE", &target, &[], &[]).unwrap();
+        assert!(client.tcp_stream.is_none());
+        client.exchange("PLAY", "/", &[], &[]).unwrap();
+        server.join().unwrap();
+        assert_eq!(accepts.load(AtomicOrdering::SeqCst), 3);
     }
 }

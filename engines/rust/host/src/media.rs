@@ -1623,6 +1623,35 @@ pub fn stream(
         uso_supported: None,
     };
     let feeds = desktop.map(crate::session::DesktopLease::feeds);
+    let mut prewarm: Option<(u64, mpsc::Receiver<Result<(Capture, crate::input::PointerTarget)>>)> =
+        match feeds {
+            Some(f) => f.try_display_generation()?.map(|g| *g),
+            None => Some(0),
+        }
+        .and_then(|gen| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let prewarm_output = output.map(str::to_owned);
+            let prewarm_method = capture_method.map(str::to_owned);
+            let prewarm_adapter = capture_adapter.map(str::to_owned);
+            let prewarm_feeds = feeds.cloned();
+            thread::Builder::new()
+                .name("piulink-capture-prewarm".into())
+                .spawn(move || {
+                    let result = Capture::start_with_notice(
+                        mode,
+                        prewarm_output.as_deref(),
+                        prewarm_method.as_deref(),
+                        prewarm_adapter.as_deref(),
+                        None,
+                        true,
+                        prewarm_feeds.as_ref(),
+                        |_| Ok(()),
+                    );
+                    let _ = tx.send(result);
+                })
+                .ok()
+                .map(|_| (gen, rx))
+        });
     let mut cursor = cursor::Session::begin();
     while !stop.load(Ordering::Acquire) && !last.expired() {
         while !stop.load(Ordering::Acquire) {
@@ -1734,14 +1763,45 @@ pub fn stream(
             };
             let display_generation = generation_guard.as_deref().copied().unwrap_or_default();
             if capture.is_none() {
-                let (started, target) =
-                    Capture::start_with_notice(
-                        mode, output, capture_method, capture_adapter, None, true,
-                        feeds, |hdr| {
-                        rates.hdr(hdr, &control, key)?;
-                        control.flush();
-                        Ok(())
-                    })?;
+                let mut ready_capture = None;
+                if let Some((gen, rx)) = prewarm.take() {
+                    if gen == display_generation {
+                        match rx.try_recv() {
+                            Ok(result) => {
+                                let (started, target) = result?;
+                                if mode.control_v13 {
+                                    rates.hdr(started.hdr, &control, key)?;
+                                    control.flush();
+                                }
+                                ready_capture = Some((started, target));
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {
+                                prewarm = Some((gen, rx));
+                                drop(generation_guard);
+                                sender.timer.wait_until(Instant::now() + Duration::from_millis(1))?;
+                                continue;
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => {}
+                        }
+                    }
+                }
+                let (started, target) = match ready_capture {
+                    Some(pair) => pair,
+                    None => Capture::start_with_notice(
+                        mode,
+                        output,
+                        capture_method,
+                        capture_adapter,
+                        None,
+                        true,
+                        feeds,
+                        |hdr| {
+                            rates.hdr(hdr, &control, key)?;
+                            control.flush();
+                            Ok(())
+                        },
+                    )?,
+                };
                 input.select_target(target)?;
                 capture = Some(started);
                 capture_generation = display_generation;

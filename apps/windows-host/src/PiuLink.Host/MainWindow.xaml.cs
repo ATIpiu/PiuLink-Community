@@ -3151,6 +3151,7 @@ public partial class MainWindow : Window
 
             // The independent recovery process can briefly restart the control endpoint.
             // Only repeat the read; no lease or display mutation has been made here.
+            var prepStartedAt = preparationTimer.ElapsedMilliseconds;
             SunshineDisplayPreparation preparation;
             var probeDeadline = Environment.TickCount64 + 5000;
             var recoveredRelease = false;
@@ -3184,6 +3185,7 @@ public partial class MainWindow : Window
                 }
                 recoveredRelease = true;
             }
+            var prepMs = preparationTimer.ElapsedMilliseconds - prepStartedAt;
             if (preparation.ActiveStreams != 0) return false;
             var retained = preparation.CurrentApplicationId != 0;
             var state = preparation.State;
@@ -3239,7 +3241,9 @@ public partial class MainWindow : Window
                         ? string.Equals(previousDevice, deviceId, StringComparison.OrdinalIgnoreCase) && pending.Exclusive == exclusive
                         : settingsMatch);
             if (retained && !sameRetainedRoute) throw new RetainedDisplayRouteException();
+            var captureStartedAt = preparationTimer.ElapsedMilliseconds;
             var before = DisplayTopologyService.CaptureDesktop();
+            var captureMs = preparationTimer.ElapsedMilliseconds - captureStartedAt;
             if (before.Paths.Length == 0) throw new InvalidOperationException("No recoverable desktop is available.");
             if (managedSuperScreen && pending?.ManagedVirtual?.SuperScreen != true &&
                 !DisplayTopologyService.HasKnownPhysicalDisplay())
@@ -3266,8 +3270,21 @@ public partial class MainWindow : Window
                     credential.Username, credential.Secret, cancellationToken, action: "abort");
             }
             transactionStarted = true;
-            await _sunshineApi.RegisterPreparedDisplayLeaseAsync(DisplayRequestContext.RequestId.Value!, DisplayRequestContext.Owner.Value!,
-                credential.Username, credential.Secret, cancellationToken, ready: false, mode: DisplayRequestContext.Mode.Value ?? "");
+            var canSkipIntermediateLease =
+                !managedSuperScreen &&
+                !switching &&
+                !(exclusive && target?.IsVirtual == true) &&
+                !(exclusive && before.Paths.Length > 1) &&
+                (settingsMatch ||
+                 (preparation.CanUseSolePhysicalOutput(target, before.Paths.Length) &&
+                  DisplayTopologyService.IsOnlyActiveSource(target!.DisplayName)) ||
+                 preparation.CanCaptureExtendedOutput(target, exclusive,
+                     before.Paths.Select(path => (path.Source.Adapter, path.Source.Id)).Distinct().Count()));
+            if (!canSkipIntermediateLease)
+            {
+                await _sunshineApi.RegisterPreparedDisplayLeaseAsync(DisplayRequestContext.RequestId.Value!, DisplayRequestContext.Owner.Value!,
+                    credential.Username, credential.Secret, cancellationToken, ready: false, mode: DisplayRequestContext.Mode.Value ?? "");
+            }
             if (managedSuperScreen)
             {
                 await PrepareManagedSuperScreenAsync(credential, width, height, scalePercent, idleDesktop, cancellationToken);
@@ -3332,10 +3349,12 @@ public partial class MainWindow : Window
                 _gatherWindowsTarget = gatherWindows ? target!.DisplayName : null;
                 _gatherWindowsApplied = false;
                 ClearPendingDisplaySettings();
+                var leaseStartedAt = preparationTimer.ElapsedMilliseconds;
                 await RegisterPreparedDisplayLeaseAsync(credential, target, exclusive, cancellationToken, transientRoute: !settingsMatch,
                     output: sessionOutput ? target!.DeviceId : null);
+                var leaseMs = preparationTimer.ElapsedMilliseconds - leaseStartedAt;
                 var route = sessionOutput ? "session capture output" : soleOutput ? "sole physical output" : "configured output";
-                await _log.WriteAsync($"Remote display ready in {preparationTimer.ElapsedMilliseconds} ms. Route={route}; engine restart=false.");
+                await _log.WriteAsync($"Remote display ready in {preparationTimer.ElapsedMilliseconds} ms (prep={prepMs}ms, capture={captureMs}ms, lease={leaseMs}ms). Route={route}; engine restart=false.");
                 return true;
             }
 

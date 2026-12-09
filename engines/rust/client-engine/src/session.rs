@@ -396,76 +396,119 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
     send_media_ping(&video_sock, setup.video.ping.as_ref(), &mut v_ping_seq);
     send_media_ping(&audio_sock, setup.audio.ping.as_ref(), &mut a_ping_seq);
 
-    // Stage 8: Control stream start
+    // Stage 8: Control stream start overlapped with MediaCodec/AudioTrack setup
     platform::cl_stage_starting(STAGE_CONTROL_STREAM_START);
-    let mut control = match ControlStream::connect(
-        setup.control,
-        setup.control_data,
-        &params.ri_aes_key,
-        params.ri_key_id,
-        version,
-        setup.encryption_enabled,
-        net_handle,
-        stopped,
-    ) {
-        Ok(c) => c,
+    let video_key = (setup.encryption_enabled & 2 != 0).then_some(&params.ri_aes_key);
+    let audio_key =
+        (setup.encryption_enabled & 4 != 0).then_some((&params.ri_aes_key, params.ri_key_id));
+    let (ctrl_res, video_res, audio_res) = thread::scope(|scope| {
+        let ctrl_handle = scope.spawn(|| {
+            ControlStream::connect(
+                setup.control,
+                setup.control_data,
+                &params.ri_aes_key,
+                params.ri_key_id,
+                version,
+                setup.encryption_enabled,
+                net_handle,
+                stopped,
+            )
+        });
+
+        let video_res = match VideoReceiver::for_codec(video_key, setup.packet_size, version, setup.codec) {
+            Some(receiver) => {
+                let dr_rc = platform::dr_setup(
+                    setup.negotiated_video_format,
+                    params.width,
+                    params.height,
+                    params.fps,
+                );
+                if dr_rc != 0 {
+                    Err(dr_rc)
+                } else {
+                    platform::dr_start();
+                    Ok(receiver)
+                }
+            }
+            None => Err(-601),
+        };
+
+        let audio_res = if video_res.is_ok() {
+            match AudioReceiver::open(&setup.opus, audio_key) {
+                Ok(receiver) => {
+                    let ar_rc = platform::ar_init(
+                        params.audio_configuration,
+                        setup.opus.sample_rate as i32,
+                        setup.opus.samples_per_frame as i32,
+                    );
+                    if ar_rc != 0 {
+                        Err(ar_rc)
+                    } else {
+                        platform::ar_start();
+                        Ok(receiver)
+                    }
+                }
+                Err(_) => Err(-701),
+            }
+        } else {
+            Err(0)
+        };
+
+        let ctrl_res = match ctrl_handle.join() {
+            Ok(res) => res,
+            Err(_) => Err(io::Error::other("Control connect worker panicked")),
+        };
+        (ctrl_res, video_res, audio_res)
+    });
+
+    let mut control = match ctrl_res {
+        Ok(c) => {
+            platform::cl_stage_complete(STAGE_CONTROL_STREAM_START);
+            c
+        }
         Err(error) => {
+            if audio_res.is_ok() {
+                platform::ar_stop();
+                platform::ar_cleanup();
+            }
+            if video_res.is_ok() {
+                platform::dr_stop();
+                platform::dr_cleanup();
+            }
             eprintln!("Rust client control connection failed: {error}");
             let err = if stopped.load(Ordering::Acquire) { -4 } else { -500 };
             platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, err);
             return err;
         }
     };
-    platform::cl_stage_complete(STAGE_CONTROL_STREAM_START);
 
     // Stage 9: Video stream start (configure MediaCodec)
     platform::cl_stage_starting(STAGE_VIDEO_STREAM_START);
-    let video_key = (setup.encryption_enabled & 2 != 0).then_some(&params.ri_aes_key);
-    let Some(mut video_receiver) =
-        VideoReceiver::for_codec(video_key, setup.packet_size, version, setup.codec)
-    else {
-        platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, -601);
-        return -601;
+    let mut video_receiver = match video_res {
+        Ok(receiver) => {
+            platform::cl_stage_complete(STAGE_VIDEO_STREAM_START);
+            receiver
+        }
+        Err(err) => {
+            platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, err);
+            return err;
+        }
     };
-    let dr_rc = platform::dr_setup(
-        setup.negotiated_video_format,
-        params.width,
-        params.height,
-        params.fps,
-    );
-    if dr_rc != 0 {
-        platform::cl_stage_failed(STAGE_VIDEO_STREAM_START, dr_rc);
-        return dr_rc;
-    }
-    platform::dr_start();
-    platform::cl_stage_complete(STAGE_VIDEO_STREAM_START);
 
     // Stage 10: Audio stream start (configure AudioTrack + Opus decoder)
     platform::cl_stage_starting(STAGE_AUDIO_STREAM_START);
-    let audio_key =
-        (setup.encryption_enabled & 4 != 0).then_some((&params.ri_aes_key, params.ri_key_id));
-    let mut audio_receiver = match AudioReceiver::open(&setup.opus, audio_key) {
-        Ok(a) => a,
-        Err(_) => {
+    let mut audio_receiver = match audio_res {
+        Ok(receiver) => {
+            platform::cl_stage_complete(STAGE_AUDIO_STREAM_START);
+            receiver
+        }
+        Err(err) => {
             platform::dr_stop();
             platform::dr_cleanup();
-            platform::cl_stage_failed(STAGE_AUDIO_STREAM_START, -701);
-            return -701;
+            platform::cl_stage_failed(STAGE_AUDIO_STREAM_START, err);
+            return err;
         }
     };
-    let ar_rc = platform::ar_init(
-        params.audio_configuration,
-        setup.opus.sample_rate as i32,
-        setup.opus.samples_per_frame as i32,
-    );
-    if ar_rc != 0 {
-        platform::dr_stop();
-        platform::dr_cleanup();
-        platform::cl_stage_failed(STAGE_AUDIO_STREAM_START, ar_rc);
-        return ar_rc;
-    }
-    platform::ar_start();
-    platform::cl_stage_complete(STAGE_AUDIO_STREAM_START);
 
     // Stage 11: Input stream start
     platform::cl_stage_starting(STAGE_INPUT_STREAM_START);

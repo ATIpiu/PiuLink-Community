@@ -931,21 +931,20 @@ impl Transport {
             if HostAddress::from(from) != peer {
                 continue;
             }
+            let _ = socket.set_nodelay(true);
+            socket.set_nonblocking(false)?;
+            while !deadline.expired() && !stop.load(Ordering::Acquire) {
             let wait_first = deadline.remaining();
             if wait_first.is_zero() {
                 break;
             }
-            socket.set_nonblocking(false)?;
             let request_timeout = deadline.remaining().min(Duration::from_secs(8));
             if request_timeout.is_zero() {
                 break;
             }
             socket.set_write_timeout(Some(request_timeout))?;
             let Some(first_byte) = await_first_byte(&mut socket, wait_first, stop)? else {
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                continue;
+                break;
             };
             let read_timeout = deadline.remaining().min(Duration::from_secs(8));
             if read_timeout.is_zero() {
@@ -966,24 +965,24 @@ impl Transport {
                     // rejecting a malformed, oversized, truncated, or unauthenticated
                     // encrypted record. Keep the total read bounded by both the
                     // session deadline and the existing two-second request limit.
-                    continue;
+                    break;
                 }
             };
             if stop.load(Ordering::Acquire) {
                 break;
             }
             if seq <= incoming {
-                continue;
+                break;
             }
             incoming = seq;
             let request = match Request::parse(&msg, &self.id) {
                 Ok(request) => request,
                 Err(e) => {
                     reject_request(&mut socket, key, &mut outgoing, e);
-                    continue;
+                    break;
                 }
             };
-            let Request { method, target, body, cseq, host } = request;
+            let Request { method, target, body, cseq, host, keep_alive } = request;
             let mut extra = String::new();
             let mut payload = String::new();
             let mut play = false;
@@ -1049,6 +1048,10 @@ impl Transport {
                 "SETUP" | "ANNOUNCE" | "PLAY" => 455,
                 _ => 404,
             };
+            let persist = keep_alive && !play;
+            if persist {
+                extra.push_str("Connection: keep-alive\r\n");
+            }
             eprintln!("RTSP {method} {code} CSeq={cseq}");
             let reason = match code {
                 200 => "OK",
@@ -1071,6 +1074,9 @@ impl Transport {
             }
             socket.write_all(&record)?;
             socket.flush()?;
+            if persist {
+                continue;
+            }
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(25));
                 let _ = socket.shutdown(std::net::Shutdown::Write);
@@ -1112,6 +1118,8 @@ impl Transport {
                     ping_timeout,
                 );
             }
+            break;
+            }
         }
         Ok(())
     }
@@ -1123,6 +1131,7 @@ struct Request<'a> {
     body: &'a str,
     cseq: u32,
     host: Option<&'a str>,
+    keep_alive: bool,
 }
 
 impl<'a> Request<'a> {
@@ -1146,12 +1155,18 @@ impl<'a> Request<'a> {
         if let Some(id) = field("Session") {
             ensure!(id == session_id, "unexpected session ID");
         }
+        let keep_alive = field("Connection").is_some_and(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("keep-alive"))
+        });
         Ok(Self {
             method,
             target,
             body,
             cseq,
             host: field("Host"),
+            keep_alive,
         })
     }
 }
@@ -2157,6 +2172,103 @@ mod tests {
             if let Err(failure) = result {
                 std::panic::resume_unwind(failure);
             }
+        });
+    }
+
+    #[test]
+    fn persistent_rtsp_keep_alive_completes_handshake_on_one_tcp_connection() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = SessionStop::default();
+        let playing = AtomicBool::new(false);
+        let key = [0x47; 16];
+        let transport = test_transport(
+            loopback(),
+            Selection {
+                backend: crate::encoder_policy::Backend::Nvenc,
+                support: crate::codec_support::CodecSupport::AVC_ONLY,
+            },
+        );
+        let session = transport.id.clone();
+
+        fn read_framed_reply(socket: &mut TcpStream, key: &[u8; 16]) -> String {
+            let mut header = [0u8; rtsp_record::HEADER];
+            socket.read_exact(&mut header).unwrap();
+            let size = rtsp_record::encrypted_payload_length(header[..4].try_into().unwrap()).unwrap() as usize;
+            let mut record = vec![0u8; rtsp_record::HEADER + size];
+            record[..rtsp_record::HEADER].copy_from_slice(&header);
+            socket.read_exact(&mut record[rtsp_record::HEADER..]).unwrap();
+            assert!(rtsp_record::open(key, true, &mut record));
+            String::from_utf8(record.split_off(rtsp_record::HEADER)).unwrap()
+        }
+
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                transport.run(
+                    listener,
+                    loopback(),
+                    &key,
+                    0,
+                    &stop,
+                    &playing,
+                    &Diagnostics::default(),
+                )
+            });
+            let result = std::panic::catch_unwind(|| {
+                let mut stream = TcpStream::connect(addr).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut seq = 0u32;
+                let mut send = |method: &str, target: &str, headers: &str, body: &str, keep_alive: bool| {
+                    seq += 1;
+                    let mut req = vec![0u8; rtsp_record::HEADER];
+                    let ka = if keep_alive { "Connection: keep-alive\r\n" } else { "" };
+                    write!(
+                        req,
+                        "{method} {target} RTSP/1.0\r\nCSeq: {seq}\r\n{ka}{headers}Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                    assert!(rtsp_record::seal(&key, false, seq, &mut req));
+                    stream.write_all(&req).unwrap();
+                    read_framed_reply(&mut stream, &key)
+                };
+
+                let r1 = send("OPTIONS", "/", "", "", true);
+                assert!(r1.starts_with("RTSP/1.0 200 OK\r\n") && r1.contains("\r\nConnection: keep-alive\r\n"));
+                let r2 = send("DESCRIBE", "/", "", "", true);
+                assert!(r2.starts_with("RTSP/1.0 200 OK\r\n") && r2.contains("\r\nConnection: keep-alive\r\n"));
+                for channel in ["audio", "video", "control"] {
+                    let r = send(
+                        "SETUP",
+                        &format!("streamid={channel}/0/0"),
+                        &format!("Session: {session}\r\n"),
+                        "",
+                        true,
+                    );
+                    assert!(r.starts_with("RTSP/1.0 200 OK\r\n") && r.contains("\r\nConnection: keep-alive\r\n"));
+                }
+                let r6 = send(
+                    "ANNOUNCE",
+                    "/",
+                    &format!("Session: {session}\r\n"),
+                    crate::media::TEST_STEREO_SDP,
+                    true,
+                );
+                assert!(r6.starts_with("RTSP/1.0 200 OK\r\n") && r6.contains("\r\nConnection: keep-alive\r\n"));
+                let r7 = send("PLAY", "/", &format!("Session: {session}\r\n"), "", false);
+                assert!(r7.starts_with("RTSP/1.0 200 OK\r\n") && !r7.contains("Connection: keep-alive"));
+                // Verify the Host closes the persistent TCP socket after PLAY and begins streaming.
+                let mut eof = Vec::new();
+                let _ = stream.read_to_end(&mut eof);
+                assert!(eof.is_empty());
+            });
+            stop.request();
+            if let Err(failure) = result {
+                std::panic::resume_unwind(failure);
+            }
+            worker.join().unwrap().unwrap();
+            assert!(playing.load(Ordering::Acquire));
         });
     }
 }
