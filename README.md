@@ -18,12 +18,12 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.284](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.284) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.381](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.381) |
+| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.285](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.285) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.382](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.382) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.19](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.19) |
 | 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.22](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.22) |
-| macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.30](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.30) |
-| Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [ARM64 客户端 0.1.30](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-client-0.1.30) / [整合版 0.1.8](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-client-0.1.19) |
+| macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.31](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.31) |
+| Linux | [整合版、独立客户端和被控端](https://blog.atipiu.org/piulink/?platform=linux#downloads) | [ARM64 客户端 0.1.31](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-client-0.1.31) / [整合版 0.1.8](https://github.com/ATIpiu/PiuLink-Community/releases/tag/linux-client-0.1.19) |
 
 Windows 0.2.281、Android 0.3.378、macOS & Linux ARM64 0.1.27、iOS 0.1.17 与鸿蒙 0.1.21 已同步发布：新增 Windows 重启未登录前远程解锁与外网直连守护支持，修复 Win10/D 盘自定义目录安装 `0x80070642` 与防火墙服务关闭导致的 `0x80070643`（#22 / #8 / #16），修复双显卡多显示器扩展屏 503 竞态（#19），全端新增代理/VPN Fake-IP 过滤与物理网卡直连绑定，修复实体屏窗口恢复并为桌面端增量更新补齐一键安装按钮。
 
@@ -44,7 +44,7 @@ Windows 0.2.281、Android 0.3.378、macOS & Linux ARM64 0.1.27、iOS 0.1.17 与�
 | Windows Client | 管理主机、启动桌面与游戏、设置串流画质，提供图形界面和命令行。 |
 | Android 手机、平板、电视 | 桌面和游戏串流、键鼠、触控、手柄。手机和平板另有桌面快捷栏、文件互传、麦克风回传和 SSH 终端。 |
 | Linux Host / Client | 控制端提供 amd64 和 arm64 的 DEB 及便携压缩包，需另装 Moonlight Qt。Ubuntu 26.04 amd64 被控端也提供 DEB 及压缩包。 |
-| macOS | 0.1.30 内置串流接收引擎和直连工具。应用未签名、未公证。macOS 构建机已验证解压后的接收器能启动，个人 Mac 的影音串流尚待实测。 |
+| macOS | 0.1.31 内置串流接收引擎和直连工具。应用未签名、未公证。macOS 构建机已验证解压后的接收器能启动，个人 Mac 的影音串流尚待实测。 |
 | iOS / iPadOS | 0.1.19 提供 ARM64 未签名 IPA，支持 iOS / iPadOS 15 及以上。iPhone 模拟器完成桌面影音和输入验证；真机安装前需自行签名。 |
 | HarmonyOS NEXT | 原生客户端 0.1.22 提供 ARM64 / x86_64 未签名 HAP。API 24 模拟器已安装并发现局域网主机。 |
 
