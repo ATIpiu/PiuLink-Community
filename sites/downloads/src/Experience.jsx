@@ -506,6 +506,16 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "全端同步更新（Windows 0.2.283 / Android 0.3.380 / macOS & Linux ARM64 0.1.29 / iOS 0.1.19）：锁屏唤醒与安全桌面串流、开机预登录串流、主页 AI 诊断与反馈入口",
+    tag: "windows-0.2.283",
+    date: "2026-12-09",
+    changes: [
+      "修复 Windows 锁屏/息屏状态无法唤醒屏幕、Win+L 锁屏桌面黑屏或拒绝访问（ERROR_ACCESS_DENIED）以及开机未登录前（winsta0\\Winlogon）无法发起串流问题：新增 SYSTEM 级安全桌面采集代理（PiuLinkSecureCapture）、无条件屏幕唤醒指令与预登录 TCP 48011 设备陪伴监听，解锁瞬间自动无缝切回用户态采集。",
+      "全平台被控端主页新增「AI 导出诊断 Skill」指引提示（内置自动上传脱敏日志能力，上传前先展示预览并征求用户同意与隐私检查）；全平台控制端（Windows / macOS / Linux / Android / iOS）主页直接放置「上传日志反馈」快捷入口。",
+      "修复 Windows Host 升级后安装目录缺失 piulink-host.exe 的文件版本递减问题（FileVersion=1.0.283.0），确保开箱即可通过 CLI 与 AI 诊断 Skill 自检。",
+    ],
+  },
+  {
     title: "全端同步更新（Windows 0.2.282 / Android 0.3.379 / macOS & Linux ARM64 0.1.28 / iOS 0.1.18 / 鸿蒙 0.1.22）：v3 NAT 打洞、凭据自愈与设置密码修复、Android 移除设备修复",
     tag: "windows-0.2.282",
     date: "2026-12-09",

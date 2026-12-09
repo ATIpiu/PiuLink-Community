@@ -209,6 +209,36 @@ fn digest(s: &str) -> Result<[u8; 32]> {
     hex::decode_to_slice(s, &mut result)?;
     Ok(result)
 }
+fn prelogin_token_authenticated(header: &str) -> bool {
+    if std::env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_none() {
+        return false;
+    }
+    let Ok(expected) = std::env::var("PIULINK_PRELOGIN_ADMIN_TOKEN") else {
+        return false;
+    };
+    if expected.len() < 32 {
+        return false;
+    }
+    let Some(token) = header.strip_prefix("Basic ") else {
+        return false;
+    };
+    let Ok(raw) = Base64::decode_vec(token) else {
+        return false;
+    };
+    let raw = Zeroizing::new(raw);
+    let Some((user, pass)) = std::str::from_utf8(&raw)
+        .ok()
+        .and_then(|s| s.split_once(':'))
+    else {
+        return false;
+    };
+    user == "piulink-prelogin"
+        && bool::from(subtle::ConstantTimeEq::ct_eq(
+            pass.as_bytes(),
+            expected.as_bytes(),
+        ))
+}
+
 fn authenticated(header: &str, state: &Value) -> bool {
     let Some(token) = header.strip_prefix("Basic ") else {
         return false;
@@ -412,7 +442,8 @@ fn handle<R: BufRead>(
         }
     }
     let state = host.identity.admin_state(credentials.vault())?;
-    if !authenticated(field("Authorization")?.unwrap_or(""), &state) {
+    let auth_header = field("Authorization")?.unwrap_or("");
+    if !prelogin_token_authenticated(auth_header) && !authenticated(auth_header, &state) {
         if upload_cover {
             let _ = discard_cover_body(r);
         }
@@ -917,5 +948,25 @@ mod tests {
         );
         assert!(read_body(&mut &b""[..], Some("15000"), None).is_err());
         assert!(read_body(&mut &b""[..], Some("2"), Some("chunked")).is_err());
+    }
+    #[test]
+    fn prelogin_admin_token_requires_profile_override_and_exact_secret() {
+        let token = "a".repeat(64);
+        let auth = format!(
+            "Basic {}",
+            Base64::encode_string(format!("piulink-prelogin:{token}").as_bytes())
+        );
+        std::env::set_var("PIULINK_PRELOGIN_ADMIN_TOKEN", &token);
+        std::env::remove_var("PIULINK_PROFILE_LOCALAPPDATA");
+        assert!(!prelogin_token_authenticated(&auth));
+        std::env::set_var("PIULINK_PROFILE_LOCALAPPDATA", r"C:\Users\QA\AppData\Local");
+        assert!(prelogin_token_authenticated(&auth));
+        let wrong = format!(
+            "Basic {}",
+            Base64::encode_string(b"piulink-prelogin:wrong-secret-0000000000000000000000")
+        );
+        assert!(!prelogin_token_authenticated(&wrong));
+        std::env::remove_var("PIULINK_PRELOGIN_ADMIN_TOKEN");
+        std::env::remove_var("PIULINK_PROFILE_LOCALAPPDATA");
     }
 }

@@ -143,10 +143,10 @@ def main():
         import re
         project_text, count = re.subn(
             r"(CURRENT_PROJECT_VERSION = )1(;(?:(?![{}]).)*?MARKETING_VERSION = 0\.1\.6;)",
-            r"\g<1>122\2", project_text, flags=re.DOTALL)
+            r"\g<1>123\2", project_text, flags=re.DOTALL)
         if count != 2:
             raise ValueError("Unexpected iOS build version settings")
-        project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.18;")
+        project_text = project_text.replace("MARKETING_VERSION = 0.1.6;", "MARKETING_VERSION = 0.1.19;")
         # Xcode's recommended deployment target changes across SDKs. Keep the iOS
         # app target in sync with the Rust library and documented minimum.
         project_text, count = re.subn(

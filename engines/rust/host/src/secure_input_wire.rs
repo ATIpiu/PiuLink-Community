@@ -5,6 +5,7 @@ pub(crate) const PIPE_PREFIX: &str = r"\\.\pipe\PiuLinkSecureInput-";
 pub(crate) const MAX_BATCH_EVENTS: usize = 64;
 pub(crate) const OP_INJECT_BATCH: u8 = 1;
 pub(crate) const OP_SEND_SAS: u8 = 2;
+pub(crate) const OP_WAKE_DISPLAY: u8 = 3;
 
 pub(crate) const KIND_MOUSE: u8 = 1;
 pub(crate) const KIND_KEYBOARD: u8 = 2;
@@ -65,6 +66,7 @@ impl WireInput {
 pub(crate) enum Request {
     Inject(Vec<WireInput>),
     SendSas,
+    WakeDisplay,
 }
 
 pub(crate) fn encode_batch(events: &[WireInput]) -> Option<Vec<u8>> {
@@ -99,6 +101,7 @@ pub(crate) fn decode_request(bytes: &[u8]) -> Option<Request> {
             Some(Request::Inject(events))
         }
         OP_SEND_SAS if rest.is_empty() => Some(Request::SendSas),
+        OP_WAKE_DISPLAY if rest.is_empty() => Some(Request::WakeDisplay),
         _ => None,
     }
 }
@@ -207,6 +210,7 @@ mod tests {
         let encoded = encode_batch(&batch).unwrap();
         assert_eq!(decode_request(&encoded), Some(Request::Inject(batch)));
         assert_eq!(decode_request(&[OP_SEND_SAS]), Some(Request::SendSas));
+        assert_eq!(decode_request(&[OP_WAKE_DISPLAY]), Some(Request::WakeDisplay));
     }
 
     #[test]
@@ -216,6 +220,7 @@ mod tests {
         assert!(decode_request(&[OP_INJECT_BATCH, 0]).is_none());
         assert!(decode_request(&[OP_INJECT_BATCH, 1, 0, 1, 2]).is_none());
         assert!(decode_request(&[OP_SEND_SAS, 0]).is_none());
+        assert!(decode_request(&[OP_WAKE_DISPLAY, 0]).is_none());
         let mut bad_kind = vec![0u8; 2 + WIRE_EVENT_BYTES];
         bad_kind[0] = OP_INJECT_BATCH;
         bad_kind[1] = 1;

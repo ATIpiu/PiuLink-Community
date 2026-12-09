@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use std::{
-    io::{BufReader, Write},
+    io::{self, BufReader, Read, Write},
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -281,13 +281,13 @@ impl DesktopSource {
         metadata: &crate::colorspace::CodecColor,
         cursor_visible: bool,
         wake_idle_desktop: bool,
+        secure_desktop: bool,
     ) -> Result<DesktopWorker> {
-        use std::os::windows::process::CommandExt;
-        let mut helper = Command::new(executable.with_file_name("piulink-dxgi-sdr.exe"));
+        let mut args: Vec<String> = Vec::new();
         let (format, width, height) = match self {
             Self::Native { .. } => anyhow::bail!("native NVENC owns its capture surface"),
             Self::GraphicsCapture { index, monitor, .. } | Self::Duplication { index, monitor, .. } => {
-                helper.args([
+                args.extend([
                     index.to_string(),
                     mode.width.to_string(),
                     mode.height.to_string(),
@@ -297,24 +297,24 @@ impl DesktopSource {
                 ]);
                 match self {
                     Self::GraphicsCapture { color, .. } => {
-                        helper.arg(format!("--{}", color.method()));
+                        args.push(format!("--{}", color.method()));
                     }
-                    Self::Duplication { pq: true, .. } => { helper.arg("--scrgb-pq"); }
-                    Self::Duplication { scrgb: false, .. } => { helper.arg("--bgra"); }
+                    Self::Duplication { pq: true, .. } => { args.push("--scrgb-pq".into()); }
+                    Self::Duplication { scrgb: false, .. } => { args.push("--bgra".into()); }
                     _ => {}
                 }
                 if mode.main10 {
-                    helper.arg("--main10");
+                    args.push("--main10".into());
                 }
                 if mode.chroma444 {
-                    helper.arg("--444");
+                    args.push("--444".into());
                 }
                 (crate::codec::pixel_format(mode.main10, mode.chroma444), mode.width, mode.height)
             }
             Self::Gdi { monitor, name } => {
                 let display =
                     crate::display::current_mode(name).context("capture output disappeared")?;
-                helper.args([
+                args.extend([
                     "--gdi".to_owned(),
                     monitor.to_string(),
                     display.dmPelsWidth.to_string(),
@@ -324,24 +324,31 @@ impl DesktopSource {
                 ("bgra", display.dmPelsWidth, display.dmPelsHeight)
             }
         };
+        let env = [
+            ("PIULINK_CAPTURE_CURSOR", if cursor_visible { "1" } else { "0" }),
+            ("PIULINK_CAPTURE_WAKE", if wake_idle_desktop { "1" } else { "0" }),
+            (
+                "PIULINK_NVENC_REALTIME_HAGS",
+                if mode.encoder_options.nvenc_realtime_hags { "1" } else { "0" },
+            ),
+        ];
         let mut worker = DesktopWorker(
-            helper
-                .creation_flags(0x08000000)
-                .env("PIULINK_CAPTURE_CURSOR", if cursor_visible { "1" } else { "0" })
-                .env("PIULINK_CAPTURE_WAKE", if wake_idle_desktop { "1" } else { "0" })
-                .env("PIULINK_NVENC_REALTIME_HAGS", if mode.encoder_options.nvenc_realtime_hags { "1" } else { "0" })
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .context("starting Rust desktop capture")?,
+            spawn_dxgi_sdr_helper(
+                &executable.with_file_name("piulink-dxgi-sdr.exe"),
+                &args,
+                &env,
+                secure_desktop,
+                None,
+                None,
+            )
+            .context("starting Rust desktop capture")?,
         );
-        command.stdin(Stdio::from(
+        command.stdin(
             worker
                 .0
-                .stdout
-                .take()
+                .take_stdout_stdio()
                 .context("missing desktop pixel pipe")?,
-        ));
+        );
         command.args([
             "-f",
             "rawvideo",
@@ -370,7 +377,183 @@ impl DesktopSource {
     }
 }
 
-struct DesktopWorker(Child);
+enum PipeRead {
+    ChildOut(std::process::ChildStdout),
+    ChildErr(std::process::ChildStderr),
+    File(std::fs::File),
+}
+
+impl Read for PipeRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::ChildOut(out) => out.read(buf),
+            Self::ChildErr(err) => err.read(buf),
+            Self::File(file) => file.read(buf),
+        }
+    }
+}
+
+enum CaptureChild {
+    Local(Child),
+    Brokered(crate::secure_capture_client::BrokeredProcess),
+}
+
+impl CaptureChild {
+    #[allow(dead_code)]
+    fn id(&self) -> u32 {
+        match self {
+            Self::Local(child) => child.id(),
+            Self::Brokered(brokered) => brokered.id(),
+        }
+    }
+
+    fn stdin_mut(&mut self) -> Option<&mut dyn Write> {
+        match self {
+            Self::Local(child) => child.stdin.as_mut().map(|pipe| pipe as &mut dyn Write),
+            Self::Brokered(brokered) => brokered.stdin.as_mut().map(|pipe| pipe as &mut dyn Write),
+        }
+    }
+
+    fn take_stdout(&mut self) -> Option<PipeRead> {
+        match self {
+            Self::Local(child) => child.stdout.take().map(PipeRead::ChildOut),
+            Self::Brokered(brokered) => brokered.stdout.take().map(PipeRead::File),
+        }
+    }
+
+    fn take_stderr(&mut self) -> Option<PipeRead> {
+        match self {
+            Self::Local(child) => child.stderr.take().map(PipeRead::ChildErr),
+            Self::Brokered(brokered) => brokered.stderr.take().map(PipeRead::File),
+        }
+    }
+
+    fn take_stdout_stdio(&mut self) -> Option<Stdio> {
+        match self {
+            Self::Local(child) => child.stdout.take().map(Stdio::from),
+            Self::Brokered(brokered) => brokered.stdout.take().map(Stdio::from),
+        }
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        match self {
+            Self::Local(child) => child.kill(),
+            Self::Brokered(brokered) => brokered.kill(),
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<()> {
+        match self {
+            Self::Local(child) => child.wait().map(|_| ()),
+            Self::Brokered(brokered) => brokered.wait(),
+        }
+    }
+
+    fn stop_gracefully(&mut self) {
+        match self {
+            Self::Local(child) => crate::shared_capture::stop_worker(child),
+            Self::Brokered(brokered) => {
+                let _ = brokered.kill();
+                let _ = brokered.wait();
+            }
+        }
+    }
+}
+
+fn secure_desktop_active() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
+        use windows_sys::Win32::System::StationsAndDesktops::{
+            CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_READOBJECTS,
+            UOI_NAME,
+        };
+        let hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if hdesk.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut bytes = 0u32;
+        GetUserObjectInformationW(hdesk, UOI_NAME, std::ptr::null_mut(), 0, &mut bytes);
+        let mut is_winlogon = false;
+        if bytes > 0 {
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+            if GetUserObjectInformationW(
+                hdesk,
+                UOI_NAME,
+                buf.as_mut_ptr().cast(),
+                bytes,
+                &mut bytes,
+            ) != 0
+            {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let name = String::from_utf16_lossy(&buf[..len]);
+                is_winlogon = name.eq_ignore_ascii_case("Winlogon");
+            }
+        }
+        CloseDesktop(hdesk);
+        is_winlogon
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn spawn_dxgi_sdr_helper(
+    helper: &std::path::Path,
+    args: &[String],
+    env: &[(&str, &str)],
+    secure_desktop: bool,
+    feed_token: Option<&str>,
+    nvenc_options: Option<crate::engine_config::NvencOptions>,
+) -> Result<CaptureChild> {
+    if secure_desktop
+        && feed_token.is_none()
+        && std::env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_none()
+        && crate::secure_capture_client::configured()
+    {
+        let mut owned_env: Vec<(&str, String)> =
+            env.iter().map(|(k, v)| (*k, (*v).to_owned())).collect();
+        if let Some(opts) = nvenc_options {
+            if let Some(preset) = opts.preset {
+                owned_env.push(("PIULINK_CAPTURE_NVENC_PRESET", preset.to_string()));
+            }
+            if let Some(multipass) = opts.multipass {
+                owned_env.push(("PIULINK_CAPTURE_NVENC_MULTIPASS", multipass.to_owned()));
+            }
+            if let Some(split) = opts.split {
+                owned_env.push(("PIULINK_CAPTURE_NVENC_SPLIT", split.to_owned()));
+            }
+        }
+        let borrowed: Vec<(&str, &str)> =
+            owned_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        return Ok(CaptureChild::Brokered(
+            crate::secure_capture_client::spawn(args, &borrowed)?,
+        ));
+    }
+
+    use std::os::windows::process::CommandExt;
+    let mut command = Command::new(helper);
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(0x08000000);
+    command.env_remove("PIULINK_CAPTURE_FEED");
+    for (k, v) in env {
+        command.env(k, v);
+    }
+    if let Some(token) = feed_token {
+        command.env("PIULINK_CAPTURE_FEED", token);
+    }
+    if let Some(opts) = nvenc_options {
+        crate::codec::configure_nvenc_worker(&mut command, opts);
+    }
+    Ok(CaptureChild::Local(command.spawn()?))
+}
+
+struct DesktopWorker(CaptureChild);
 impl Drop for DesktopWorker {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -394,13 +577,14 @@ enum EncoderInput<'a> {
 }
 
 struct Capture {
-    child: Child,
+    child: CaptureChild,
     last_sent: Option<crate::video_control::SentPictures>,
     rate_request: Option<(RateRequest, Instant, mpsc::Sender<Result<bool>>)>,
     desktop: Option<DesktopWorker>,
     shared: Option<NativeFeed>,
     hardware: Option<VendorFrames>,
     cursor_visible: bool,
+    secure_desktop: bool,
     source: DesktopSource,
     output_id: Option<String>,
     hdr: Option<hdr::Metadata>,
@@ -411,7 +595,7 @@ struct Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         if self.shared.is_some() {
-            crate::shared_capture::stop_worker(&mut self.child);
+            self.child.stop_gracefully();
         } else {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -430,8 +614,8 @@ impl Capture {
             return;
         }
         let stdin = match &mut self.desktop {
-            Some(raw) => &mut raw.0.stdin,
-            None => &mut self.child.stdin,
+            Some(raw) => raw.0.stdin_mut(),
+            None => self.child.stdin_mut(),
         };
         if let Some(pipe) = stdin {
             if let Err(error) = writeln!(pipe, "cursor {}", u8::from(visible)) {
@@ -456,8 +640,7 @@ impl Capture {
         }
         let result = self
             .child
-            .stdin
-            .as_mut()
+            .stdin_mut()
             .context("missing NVENC control pipe")
             .and_then(|pipe| {
                 Ok(match request {
@@ -518,7 +701,7 @@ impl Capture {
         deadline: Option<Instant>,
         feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
     ) -> Result<(Self, crate::input::PointerTarget)> {
-        Self::start_with_notice(m, output, capture, adapter, deadline, false, feeds, |_| Ok(()))
+        Self::start_with_notice(m, output, capture, adapter, deadline, true, feeds, |_| Ok(()))
     }
 
     fn start_with_notice(
@@ -535,6 +718,10 @@ impl Capture {
         use windows::Win32::Graphics::Dxgi::{
             Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, IDXGIOutput6,
         };
+        if wake_idle_desktop {
+            crate::display_power::wake();
+            let _ = crate::secure_input_client::wake_display();
+        }
         let mut target = crate::display::capture_target(output, adapter)?;
         let wake_delay = Duration::from_millis(500);
         if target.is_none()
@@ -542,6 +729,7 @@ impl Capture {
             && deadline.is_none_or(|until| Instant::now() + wake_delay < until)
         {
             crate::display_power::wake();
+            let _ = crate::secure_input_client::wake_display();
             thread::sleep(wake_delay);
             target = crate::display::capture_target(output, adapter)?;
         }
@@ -580,9 +768,11 @@ impl Capture {
             monitor: desc.Monitor.0 as usize,
             name: desc.DeviceName,
         };
+        let secure_desktop = secure_desktop_active();
         let automatic = [&primary, &duplication, &gdi];
         let unknown = [&primary, &gdi];
         let sources = match capture {
+            _ if secure_desktop => &automatic[1..],
             None | Some("") if space.is_none() => &unknown[..],
             None | Some("") => &automatic[..],
             Some("ddx") => &automatic[1..2],
@@ -633,11 +823,12 @@ impl Capture {
             notify_hdr(metadata)?;
         }
         let mut capture = Self::try_sources(
-            m, &encoder_path()?, &ordered, deadline, wake_idle_desktop, feeds,
+            m, &encoder_path()?, &ordered, deadline, wake_idle_desktop, secure_desktop, feeds,
         )?;
         eprintln!("Video capture output: {index}");
         capture.output_id = output_id;
         capture.hdr = metadata;
+        capture.secure_desktop = secure_desktop;
         Ok((
             capture,
             crate::input::PointerTarget {
@@ -653,6 +844,7 @@ impl Capture {
         sources: &[&DesktopSource],
         deadline: Option<Instant>,
         wake_idle_desktop: bool,
+        secure_desktop: bool,
         feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
     ) -> Result<Self> {
         let vendor = crate::codec::hardware_frames(
@@ -664,7 +856,10 @@ impl Capture {
                 continue;
             }
             let preferred = match capture_source {
-                DesktopSource::Native { .. } => feeds.map(EncoderInput::Shared),
+                DesktopSource::Native { .. } => (!secure_desktop)
+                    .then_some(feeds)
+                    .flatten()
+                    .map(EncoderInput::Shared),
                 DesktopSource::GraphicsCapture { .. } | DesktopSource::Duplication { .. } => {
                     vendor.map(EncoderInput::Hardware)
                 }
@@ -676,7 +871,7 @@ impl Capture {
                     "capture request expired"
                 );
                 let mut capture = match Self::spawn(
-                    m, executable, capture_source, wake_idle_desktop, input, deadline,
+                    m, executable, capture_source, wake_idle_desktop, secure_desktop, input, deadline,
                 ) {
                     Ok(capture) => capture,
                     Err(error) => {
@@ -730,6 +925,7 @@ impl Capture {
         executable: &std::path::Path,
         source: &DesktopSource,
         wake_idle_desktop: bool,
+        secure_desktop: bool,
         input: EncoderInput<'_>,
         deadline: Option<Instant>,
     ) -> Result<Self> {
@@ -742,15 +938,12 @@ impl Capture {
         {
             ensure!(m.encoder == Backend::Nvenc, "native capture requires NVENC");
             let helper = executable.with_file_name("piulink-dxgi-sdr.exe");
-            let mut command = Command::new(&helper);
-            command.env_remove("PIULINK_CAPTURE_FEED");
             let shared = if let EncoderInput::Shared(registry) = input {
                 let output = crate::shared_capture::Output { method, index: *index, monitor: *monitor };
                 let start_limit = Instant::now() + CAPTURE_START_TIMEOUT;
                 let deadline = deadline.map_or(start_limit, |end| end.min(start_limit));
                 let publisher =
                     registry.acquire(&helper, output, cursor_visible, wake_idle_desktop, deadline)?;
-                command.env("PIULINK_CAPTURE_FEED", publisher.token());
                 Some(NativeFeed { registry: registry.clone(), publisher })
             } else {
                 None
@@ -760,35 +953,45 @@ impl Capture {
                 Codec::Hevc => "1",
                 Codec::Av1 => "2",
             };
-            command
-                .args([
-                    "--nvenc",
-                    method,
-                    &index.to_string(),
-                    &monitor.to_string(),
-                    &m.width.to_string(),
-                    &m.height.to_string(),
-                    &m.rate.to_string(),
-                    &m.csc.to_string(),
-                    format,
-                    &m.bitrate_kbps.to_string(),
-                    &m.reference_limit.to_string(),
-                ])
-                .stdin(Stdio::piped())
-                .env("PIULINK_CAPTURE_CURSOR", if cursor_visible { "1" } else { "0" })
-                .env("PIULINK_CAPTURE_WAKE", if wake_idle_desktop { "1" } else { "0" })
-                .env("PIULINK_NVENC_REALTIME_HAGS", if m.encoder_options.nvenc_realtime_hags { "1" } else { "0" });
+            let mut args = vec![
+                "--nvenc".to_owned(),
+                (*method).to_owned(),
+                index.to_string(),
+                monitor.to_string(),
+                m.width.to_string(),
+                m.height.to_string(),
+                m.rate.to_string(),
+                m.csc.to_string(),
+                format.to_owned(),
+                m.bitrate_kbps.to_string(),
+                m.reference_limit.to_string(),
+            ];
             if m.main10 {
-                command.arg("--main10");
+                args.push("--main10".into());
             }
             if m.chroma444 {
-                command.arg("--444");
+                args.push("--444".into());
             }
             if m.adaptive {
-                command.arg("--adaptive");
+                args.push("--adaptive".into());
             }
-            crate::codec::configure_nvenc_worker(&mut command, m.encoder_options.nvenc);
-            let mut capture = Self::launch(command, m, source, None, cursor_visible)?;
+            let env = [
+                ("PIULINK_CAPTURE_CURSOR", if cursor_visible { "1" } else { "0" }),
+                ("PIULINK_CAPTURE_WAKE", if wake_idle_desktop { "1" } else { "0" }),
+                (
+                    "PIULINK_NVENC_REALTIME_HAGS",
+                    if m.encoder_options.nvenc_realtime_hags { "1" } else { "0" },
+                ),
+            ];
+            let child = spawn_dxgi_sdr_helper(
+                &helper,
+                &args,
+                &env,
+                secure_desktop,
+                shared.as_ref().map(|s| s.publisher.token()),
+                Some(m.encoder_options.nvenc),
+            )?;
+            let mut capture = Self::launch_child(child, m, source, None, cursor_visible, secure_desktop)?;
             capture.shared = shared;
             return Ok(capture);
         }
@@ -805,7 +1008,15 @@ impl Capture {
         if let EncoderInput::Hardware(vendor) = input {
             vendor.device(&mut command);
         }
-        let desktop = source.input(&mut command, m, executable, &metadata, cursor_visible, wake_idle_desktop)?;
+        let desktop = source.input(
+            &mut command,
+            m,
+            executable,
+            &metadata,
+            cursor_visible,
+            wake_idle_desktop,
+            secure_desktop,
+        )?;
         command.args([
             "-an",
             "-fps_mode",
@@ -860,7 +1071,7 @@ impl Capture {
             "data",
             "pipe:1",
         ]);
-        let mut capture = Self::launch(command, m, source, Some(desktop), cursor_visible)?;
+        let mut capture = Self::launch(command, m, source, Some(desktop), cursor_visible, secure_desktop)?;
         if let EncoderInput::Hardware(vendor) = input {
             capture.hardware = Some(vendor);
         }
@@ -872,6 +1083,7 @@ impl Capture {
         source: &DesktopSource,
         desktop: Option<DesktopWorker>,
         cursor_visible: bool,
+        secure_desktop: bool,
     ) -> Result<Self> {
         command.stderr(Stdio::piped()).stdout(Stdio::piped());
         #[cfg(windows)]
@@ -879,12 +1091,22 @@ impl Capture {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        let mut child = command.spawn()?;
-        let mut output = child.stdout.take().context("capture pipe unavailable")?;
+        let child = CaptureChild::Local(command.spawn()?);
+        Self::launch_child(child, m, source, desktop, cursor_visible, secure_desktop)
+    }
+
+    fn launch_child(
+        mut child: CaptureChild,
+        m: Mode,
+        source: &DesktopSource,
+        desktop: Option<DesktopWorker>,
+        cursor_visible: bool,
+        secure_desktop: bool,
+    ) -> Result<Self> {
+        let mut output = child.take_stdout().context("capture pipe unavailable")?;
         let mut meta = BufReader::new(
             child
-                .stderr
-                .take()
+                .take_stderr()
                 .context("capture metadata unavailable")?,
         );
         let (tx, frames) = crate::capture_queue::channel(3);
@@ -913,6 +1135,7 @@ impl Capture {
             shared: None,
             hardware: None,
             cursor_visible,
+            secure_desktop,
             source: source.to_owned(),
             output_id: None,
             hdr: None,
@@ -967,7 +1190,7 @@ impl Refresh {
         }
         self.range = None;
         if let Some((f, l)) = active.last_sent.and_then(|p| p.encoder_range(first, last)) {
-            if let Some(pipe) = active.child.stdin.as_mut() {
+            if let Some(pipe) = active.child.stdin_mut() {
                 if writeln!(pipe, "invalidate {f} {l}").is_ok() {
                     self.last_invalidation = active.last_sent.map(|p| p.wire);
                     return;
@@ -980,19 +1203,19 @@ impl Refresh {
         if !matches!(active.source, DesktopSource::Native { .. }) {
             self.request(mode, active);
         } else if self.can_request() {
-            if let Some(pipe) = active.child.stdin.as_mut() {
+            if let Some(pipe) = active.child.stdin_mut() {
                 self.request_native_idr(pipe);
             }
         }
     }
-    fn request_native_idr(&mut self, pipe: &mut impl Write) {
+    fn request_native_idr(&mut self, pipe: &mut (impl Write + ?Sized)) {
         self.attempted = Some(Instant::now());
         let _ = writeln!(pipe, "idr");
     }
     fn recover_native_queue(
         &mut self,
         frames: &crate::capture_queue::Receiver,
-        pipe: &mut impl Write,
+        pipe: &mut (impl Write + ?Sized),
     ) {
         // After overflow the queue discards every interframe until an IDR arrives.
         // Request it once per gap. The native encoder already coalesces close IDRs.
@@ -1014,7 +1237,7 @@ impl Refresh {
                 let input = active.shared.as_ref().map(|feed| EncoderInput::Shared(&feed.registry))
                     .or_else(|| active.hardware.map(EncoderInput::Hardware))
                     .unwrap_or_default();
-                Capture::spawn(mode, &exe, &active.source, false, input, None)
+                Capture::spawn(mode, &exe, &active.source, false, active.secure_desktop, input, None)
             })
         {
             Ok(mut next) => {
@@ -1319,6 +1542,7 @@ pub fn stream(
     let session_started = Instant::now();
     let mut last = crate::session_timeout::Deadline::at(session_started, ping_timeout);
     let mut received_frame = Instant::now();
+    let mut last_desktop_check = Instant::now();
     let epoch = Instant::now();
     let mut sender = Sender {
         source: local_ip,
@@ -1514,6 +1738,15 @@ pub fn stream(
                 })?,
                 Err(_) => {}
             }
+            if last_desktop_check.elapsed() >= Duration::from_millis(250) {
+                last_desktop_check = Instant::now();
+                let now_secure = secure_desktop_active();
+                if capture.secure_desktop != now_secure {
+                    crate::display_power::wake();
+                    let _ = crate::secure_input_client::wake_display();
+                    capture_recovery.schedule(&live, Instant::now() + Duration::from_secs(8), true)?;
+                }
+            }
             if capture_generation != display_generation {
                 capture_recovery.schedule(&live, received_frame + Duration::from_secs(8), true)?;
                 drop(generation_guard);
@@ -1535,7 +1768,7 @@ pub fn stream(
             capture.sync_cursor();
             refresh.apply_range(mode, capture);
             if capture.native_rate() {
-                if let Some(pipe) = capture.child.stdin.as_mut() {
+                if let Some(pipe) = capture.child.stdin_mut() {
                     refresh.recover_native_queue(&capture.frames, pipe);
                 }
             } else if refresh.can_request() && capture.frames.take_keyframe_request() {
@@ -1913,6 +2146,7 @@ mod tests {
                     color: WgcMode::Sdr,
                 },
                 false,
+                false,
                 EncoderInput::Standard,
                 None,
             )
@@ -2016,6 +2250,7 @@ mod tests {
                 },
             ],
             None,
+            false,
             false,
             None,
         )

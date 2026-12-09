@@ -5,6 +5,8 @@ description: Stateless CLI diagnostic playbook for external AI agents (Claude Co
 
 # PiuLink Stateless AI Diagnostic Playbook
 
+> **给用户的说明（中文）**：遇到连接、黑屏、锁屏或端口问题时，可以让 AI 使用本 Skill 进行无状态一键排查与修复。本 Skill 还内置了**自动上传脱敏诊断日志**功能——在执行实际上传前，AI **必须先通过 `--dry-run` 展示即将发送的完整内容并征求你的明确同意，由你检查确认不包含任何个人隐私信息后才会提交**。
+
 Use this skill whenever the user asks you to diagnose a PiuLink streaming, connection, pairing, custom-port, or display issue, or when an exception needs anonymized diagnostic log submission.
 
 ## Core Design Principles

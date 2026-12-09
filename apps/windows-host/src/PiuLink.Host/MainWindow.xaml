@@ -404,6 +404,7 @@
               <RowDefinition Height="Auto" />
               <RowDefinition Height="Auto" />
               <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
             <Grid Grid.Row="0">
@@ -651,15 +652,51 @@
               </Grid>
             </StackPanel>
 
+            <!-- AI Diagnostic Skill Callout -->
+            <Border x:Name="MatteDiagnosticSkillBanner"
+                    Grid.Row="2"
+                    Background="#1828535C"
+                    BorderBrush="#3328535C"
+                    BorderThickness="1"
+                    CornerRadius="14"
+                    Padding="14,10"
+                    Margin="0,16,0,0">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Border Width="28" Height="28" CornerRadius="8" Background="#1F28535C" VerticalAlignment="Center" Margin="0,0,12,0">
+                  <TextBlock Text="&#xE946;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="#1E4650" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                </Border>
+                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                  <TextBlock Text="遇到问题了？用 AI 导出诊断 Skill 试着自己解决一下"
+                             FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" TextWrapping="Wrap" />
+                  <TextBlock Text="Skill 支持自动上传诊断日志，上传前会先征求你的同意，并让你检查是否包含个人隐私内容。"
+                             FontSize="11.5" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                </StackPanel>
+                <Button Grid.Column="2"
+                        Content="导出诊断 Skill"
+                        Style="{StaticResource PrimaryCompactPillStyle}"
+                        Background="#28535C"
+                        BorderBrush="#28535C"
+                        Foreground="#FFFFFF"
+                        VerticalAlignment="Center"
+                        Click="ExportDiagnoseSkill_Click"
+                        ToolTip="导出便携式 AI 诊断 Skill 包 (piulink-diagnose-skill.zip)" />
+              </Grid>
+            </Border>
+
             <!-- Unified Bottom Community Capsule & Version Strip -->
             <Border x:Name="MatteCommunityStrip"
-                    Grid.Row="2"
+                    Grid.Row="3"
                     Background="#78FFFFFF"
                     BorderBrush="{DynamicResource GlassRimBrush}"
                     BorderThickness="1"
                     CornerRadius="14"
                     Padding="12,6"
-                    Margin="0,20,0,0">
+                    Margin="0,14,0,0">
               <DockPanel>
                 <TextBlock x:Name="MatteVersionFooterText" DockPanel.Dock="Left" Text="ATIPiu Labs" FontSize="11.5"
                            Foreground="{DynamicResource SubtleBrush}" VerticalAlignment="Center" Margin="4,0,12,0" />

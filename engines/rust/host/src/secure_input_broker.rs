@@ -8,7 +8,9 @@ use std::{
     ptr::{null, null_mut},
 };
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
+};
 use windows_sys::Win32::{
     Foundation::*,
     Security::{
@@ -28,6 +30,7 @@ use windows_sys::Win32::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
             PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
         },
+        Power::{SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED},
         StationsAndDesktops::{
             CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
             SetThreadDesktop, DESKTOP_CREATEWINDOW, DESKTOP_HOOKCONTROL, DESKTOP_READOBJECTS,
@@ -39,7 +42,10 @@ use windows_sys::Win32::{
         },
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
     },
-    UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+    UI::{
+        HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+        WindowsAndMessaging::{SendNotifyMessageW, HWND_BROADCAST, SC_MONITORPOWER, WM_SYSCOMMAND},
+    },
 };
 
 use crate::secure_input_wire::{
@@ -168,6 +174,27 @@ fn trigger_sas() -> bool {
     let send_sas: unsafe extern "system" fn(i32) = unsafe { std::mem::transmute(proc) };
     unsafe { send_sas(0) };
     true
+}
+
+fn wake_display_on_desktop() {
+    unsafe {
+        let _ = SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        let _ = SendNotifyMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER as usize, -1);
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+    }
 }
 
 fn bind_pipe(id: &str, logon_sid: &str) -> io::Result<OwnedHandle> {
@@ -351,6 +378,11 @@ impl BrokerServer {
                     [STATUS_ERROR, 0]
                 }
             }
+            Request::WakeDisplay => {
+                let _ = self.desktop.sync_to_input_desktop();
+                wake_display_on_desktop();
+                [STATUS_OK, 1]
+            }
         }
     }
 
@@ -408,6 +440,15 @@ pub(crate) fn run_broker(id: &str, worker_pid: u32, logon_sid: &str) -> io::Resu
         return Err(io::Error::last_os_error());
     }
     let worker_process = unsafe { OwnedHandle::from_raw_handle(raw_worker) };
+    let capture_id = parsed_id.to_string();
+    let capture_sid = logon_sid.to_owned();
+    let _capture_thread = std::thread::Builder::new()
+        .name("piulink-secure-capture".into())
+        .spawn(move || {
+            if let Err(error) = crate::secure_capture_broker::run_broker(&capture_id, worker_pid, &capture_sid) {
+                eprintln!("PiuLink secure capture broker stopped: {error}");
+            }
+        });
     let pipe = bind_pipe(&parsed_id.to_string(), logon_sid)?;
     let server = BrokerServer {
         pipe,

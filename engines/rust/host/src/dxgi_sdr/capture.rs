@@ -605,6 +605,7 @@ impl Source {
         capture_wake::first(
             start, wake, |deadline| self.next_before(deadline),
             || {
+                crate::display_power::wake();
                 if capture_wake::wake_cursor(monitor) {
                     eprintln!("Desktop capture requested an initial cursor wake");
                 }

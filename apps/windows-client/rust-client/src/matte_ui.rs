@@ -2379,6 +2379,21 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                 }
             }
 
+            div { class: "p-host-skill-note",
+                div { class: "p-host-skill-note-title", "遇到问题了？用 AI 导出诊断 Skill 试着自己解决一下" }
+                div { class: "p-host-skill-note-desc", "Skill 支持自动上传诊断日志，上传前会先征求你的同意，并让你检查是否包含个人隐私内容。" }
+                div { class: "p-host-skill-note-actions",
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-secondary p-compact-pill",
+                        title: "导出便携式 AI 诊断 Skill 包 (piulink-diagnose-skill.zip)",
+                        onclick: move |_| trigger_export_skill(state),
+                        Icon { kind: IconKind::ArrowDownToLine, size: 13 }
+                        span { "导出诊断 Skill" }
+                    }
+                }
+            }
+
             div { class: "p-host-footer-rows",
                 button {
                     r#type: "button",
@@ -2452,6 +2467,29 @@ fn HomeFooterBar(mut state: Signal<MatteUiState>) -> Element {
                     },
                     Icon { kind: IconKind::Sparkles, size: 14 }
                     span { "博客与社媒" }
+                }
+                button {
+                    r#type: "button",
+                    class: "p-community-pill",
+                    title: "查看脱敏诊断摘要并上传日志反馈",
+                    onclick: move |_| {
+                        let tx = {
+                            let mut st = state.write();
+                            st.menu_open = false;
+                            st.settings_scope = SettingsScope::Client;
+                            st.settings_tab = SettingsTab::Diagnostics;
+                            st.diag_confirm_open = false;
+                            st.diag_result.clear();
+                            st.logs_loading = true;
+                            st.modal = ModalKind::Settings;
+                            st.tx.clone()
+                        };
+                        std::thread::spawn(move || {
+                            let _ = tx.send(UiEvent::LogsLoaded(settings::load_logs()));
+                        });
+                    },
+                    Icon { kind: IconKind::Upload, size: 14 }
+                    span { "上传日志反馈" }
                 }
                 button {
                     r#type: "button",

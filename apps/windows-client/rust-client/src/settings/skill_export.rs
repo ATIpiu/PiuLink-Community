@@ -63,6 +63,7 @@ Stateless CLI quick reference
 - Upload anonymized logs (after OK):   `piulink upload-logs --yes --json`
 
 All diagnostic probes are stateless and redact IP addresses, paths, URLs, and secrets.
+Auto-upload always runs `--dry-run --json` first so the user can review the exact payload for personal privacy and explicitly approve before uploading.
 ";
 
 struct ZipEntry<'a> {

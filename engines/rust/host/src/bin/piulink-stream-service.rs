@@ -48,6 +48,12 @@ mod secure_input_wire;
 #[path = "../secure_input_broker.rs"]
 mod secure_input_broker;
 #[cfg(windows)]
+#[path = "../secure_capture_wire.rs"]
+mod secure_capture_wire;
+#[cfg(windows)]
+#[path = "../secure_capture_broker.rs"]
+mod secure_capture_broker;
+#[cfg(windows)]
 #[path = "../service_sunshine_conflict.rs"]
 mod sunshine_conflict;
 
@@ -633,9 +639,11 @@ impl Worker {
         let stop_event = Self::create_stop_event(&id)?;
         let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token);
         let host_exe = std::env::current_exe()?.with_file_name("piulink-stream-host.exe");
+        let prelogin_token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let extra_env = [
             ("LOCALAPPDATA", local_app_data.as_os_str()),
             ("PIULINK_PROFILE_LOCALAPPDATA", local_app_data.as_os_str()),
+            ("PIULINK_PRELOGIN_ADMIN_TOKEN", OsStr::new(&prelogin_token)),
         ];
         let args = format!("--installed --service-stop {id}");
         let child = Child::start_ex(&token, &host_exe, &args, "winsta0\\Winlogon", &extra_env)
@@ -645,7 +653,7 @@ impl Worker {
             .ok();
         let secure_input_helper =
             Self::start_secure_input_helper(session, &id, &token, &child.process, Some("S-1-5-18"));
-        let prelogin_bridge = Self::start_prelogin_bridge(&token, &local_app_data);
+        let prelogin_bridge = Self::start_prelogin_bridge(&token, &local_app_data, &prelogin_token);
         Ok(Self {
             session,
             token,
@@ -659,11 +667,11 @@ impl Worker {
         })
     }
 
-    fn start_prelogin_bridge(token: &OwnedHandle, local_app_data: &Path) -> Option<Child> {
-        let invite_state = local_app_data.join("PiuLink").join("prelogin-invite.bin");
-        if !invite_state.is_file() {
-            return None;
-        }
+    fn start_prelogin_bridge(
+        token: &OwnedHandle,
+        local_app_data: &Path,
+        prelogin_token: &str,
+    ) -> Option<Child> {
         let service = std::env::current_exe().ok()?;
         let install_root = service.parent().and_then(Path::parent)?;
         let host_ui = install_root.join("PiuLink.Host.exe");
@@ -673,11 +681,12 @@ impl Worker {
         let extra_env = [
             ("LOCALAPPDATA", local_app_data.as_os_str()),
             ("PIULINK_PROFILE_LOCALAPPDATA", local_app_data.as_os_str()),
+            ("PIULINK_PRELOGIN_ADMIN_TOKEN", OsStr::new(prelogin_token)),
         ];
         match Child::start_ex(token, &host_ui, "--prelogin-bridge", "winsta0\\default", &extra_env) {
             Ok(bridge) => Some(bridge),
             Err(error) => {
-                eprintln!("PiuLink service: could not start pre-login WAN invite bridge ({error})");
+                eprintln!("PiuLink service: could not start pre-login bridge ({error})");
                 None
             }
         }

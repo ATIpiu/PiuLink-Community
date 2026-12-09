@@ -681,6 +681,35 @@ html, body, #main {
 #piulink-demo .p-host-row-btn span { flex: 1; min-width: 0; }
 #piulink-demo .p-host-row-btn svg:last-child { color: var(--muted); transition: transform .18s ease; }
 #piulink-demo .p-host-row-btn:hover svg:last-child { transform: translateX(2px); }
+.p-host-skill-note {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(40, 83, 92, 0.08);
+  border: 1px solid rgba(40, 83, 92, 0.18);
+}
+.p-host-skill-note-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.4;
+}
+.p-host-skill-note-desc {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.p-host-skill-note-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+#piulink-demo[data-piu-theme="dark"] .p-host-skill-note {
+  background: rgba(45, 212, 191, 0.09);
+  border-color: rgba(45, 212, 191, 0.22);
+}
 
 /* D03 Invite Modal & QR */
 .p-qr-modal-stage {

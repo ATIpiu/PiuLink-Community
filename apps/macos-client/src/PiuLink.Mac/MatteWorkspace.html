@@ -34,6 +34,11 @@
 .p-engine-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .p-engine-row .p-field { flex: 1; min-width: 180px; }
 .p-summary-box { padding: 10px 12px; border-radius: 12px; border: 1px solid var(--divider, rgba(0,0,0,.08)); background: rgba(127,145,152,.08); font-size: 12.5px; color: var(--muted); line-height: 1.5; word-break: break-word; }
+.p-host-skill-note { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; padding: 10px 12px; border-radius: 12px; background: rgba(40,83,92,.08); border: 1px solid rgba(40,83,92,.18); }
+.p-host-skill-note strong { font-size: 12px; line-height: 1.4; color: var(--ink, var(--text)); }
+.p-host-skill-note small { font-size: 11.5px; line-height: 1.45; color: var(--muted); }
+.p-host-skill-note-actions { display: flex; justify-content: flex-end; margin-top: 2px; }
+#piulink-demo[data-piu-theme="dark"] .p-host-skill-note { background: rgba(45,212,191,.09); border-color: rgba(45,212,191,.22); }
 </style>
 </head>
 <body>
@@ -207,7 +212,12 @@ function hostHomeCard() {
     '</div>' +
     serviceSwitchHtml +
     '<small class="p-host-sub" style="display:block;margin-top:4px">' + esc(subText) + '</small>' +
-    hostErrHtml + permBannerHtml + switchRowHtml + inlineInviteHtml + activeSessionHtml + approvalHtml + '</div>' +
+    hostErrHtml + permBannerHtml + switchRowHtml + inlineInviteHtml + activeSessionHtml + approvalHtml +
+    '<div class="p-host-skill-note">' +
+      '<strong>遇到问题了？用 AI 导出诊断 Skill 试着自己解决一下</strong>' +
+      '<small>Skill 支持自动上传诊断日志，上传前会先征求你的同意，并让你检查是否包含个人隐私内容。</small>' +
+      '<div class="p-host-skill-note-actions">' + withAction('export-skill', '导出诊断 Skill', 'ArrowDownToLine', 'p-btn p-secondary p-compact-pill') + '</div>' +
+    '</div></div>' +
     '<div class="p-host-footer-rows">' + footerRows + '</div></aside>';
 }
 function hostInviteModal() {
@@ -827,6 +837,7 @@ window.PiuLinkRender = next => {
       withAction('link', 'GitHub 开源', 'Github', 'p-community-pill', 'data-index="0"') +
       withAction('link', 'BUG 反馈群', 'MessageCircle', 'p-community-pill', 'data-index="1"') +
       withAction('about', '博客与社媒', 'Sparkles', 'p-community-pill is-accent') +
+      withAction('diagnostics', '上传日志反馈', 'Upload', 'p-community-pill', 'title="查看脱敏预览并上传客户端诊断日志"') +
       withAction('export-skill', '导出诊断 Skill', 'ArrowDownToLine', 'p-community-pill p-skill-export-btn', 'title="导出便携式 AI 诊断 Skill 包 (piulink-diagnose-skill.zip)"') +
     '</div>');
   modal();

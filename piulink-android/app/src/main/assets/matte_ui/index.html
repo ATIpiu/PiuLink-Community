@@ -407,6 +407,18 @@ html, body {
   gap: 12px;
   padding-top: 6px;
 }
+.p-mobile-feedback-row {
+  display: flex;
+  justify-content: center;
+  padding-top: 10px;
+}
+.p-feedback-pill {
+  min-height: 34px !important;
+  padding: 6px 14px !important;
+  border-radius: 999px !important;
+  font-size: 12.5px !important;
+  color: var(--muted) !important;
+}
 .p-hero-card-mobile {
   padding: 20px 18px 22px;
   border-radius: 22px;
@@ -956,6 +968,7 @@ function ico(name, size = 18, cls = '') {
     star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
     chevronDown: '<path d="m6 9 6 6 6-6"/>',
     gamepad: '<line x1="6" x2="10" y1="12" y2="12"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="15" x2="15.01" y1="13" y2="13"/><line x1="18" x2="18.01" y1="11" y2="11"/><rect width="20" height="12" x="2" y="6" rx="2"/>',
+    upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>',
   };
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" class="${cls}">${paths[name] || ''}</svg>`;
 }
@@ -1213,6 +1226,9 @@ function renderHome() {
           <button class="p-btn p-primary" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新建连接</span></button>
           <button class="p-btn p-secondary" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫描二维码</span></button>
         </div>
+        <div class="p-mobile-feedback-row">
+          <button class="p-btn p-secondary p-feedback-pill" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>上传日志反馈</span></button>
+        </div>
       </div>`;
     return;
   }
@@ -1296,6 +1312,9 @@ function renderHome() {
       <div class="p-mobile-bottom-bar">
         <button class="p-btn p-primary" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新连接</span></button>
         <button class="p-btn p-secondary" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫一扫</span></button>
+      </div>
+      <div class="p-mobile-feedback-row">
+        <button class="p-btn p-secondary p-feedback-pill" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>上传日志反馈</span></button>
       </div>
     </div>`;
 }

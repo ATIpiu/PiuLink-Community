@@ -177,6 +177,10 @@ mod secure_input_wire;
 #[cfg(windows)]
 mod secure_input_client;
 #[cfg(windows)]
+mod secure_capture_wire;
+#[cfg(windows)]
+mod secure_capture_client;
+#[cfg(windows)]
 mod stream_mouse_keys;
 #[cfg(windows)]
 mod stream_platform;
@@ -602,6 +606,7 @@ fn main() -> Result<()> {
             let stop = teardown_watchdog::open_service_stop(id)?;
             if stop.system_owned {
                 secure_input_client::configure(id);
+                secure_capture_client::configure(id);
             }
             let broker = stop.system_owned.then(|| owned_vdd_client::Client::new(id));
             (Some(stop), broker)
@@ -761,7 +766,8 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
     });
     host.sessions.diagnostics().record(diagnostics::Event::ListenersReady);
     if let Some(management) = management {
-        let credentials = if managed {
+        let prelogin = env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_some();
+        let credentials = if managed && !prelogin {
             admin::CredentialMode::Managed {
                 vault: windows_credentials::WindowsVault::canonical(),
                 installed,

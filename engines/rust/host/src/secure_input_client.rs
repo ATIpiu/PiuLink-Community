@@ -28,8 +28,8 @@ use windows_sys::Win32::{
 };
 
 use crate::secure_input_wire::{
-    encode_batch, from_win32_input, MAX_BATCH_EVENTS, OP_SEND_SAS, PIPE_PREFIX, REPLY_BYTES,
-    STATUS_OK,
+    encode_batch, from_win32_input, MAX_BATCH_EVENTS, OP_SEND_SAS, OP_WAKE_DISPLAY, PIPE_PREFIX,
+    REPLY_BYTES, STATUS_OK,
 };
 
 const CONNECT_WAIT_MS: u32 = 250;
@@ -79,6 +79,16 @@ pub(crate) fn send_sas() -> bool {
         return false;
     };
     matches!(guard.exchange(&[OP_SEND_SAS]), Ok([STATUS_OK, 1]))
+}
+
+pub(crate) fn wake_display() -> bool {
+    let Some(client) = CLIENT.get() else {
+        return false;
+    };
+    let Ok(mut guard) = client.lock() else {
+        return false;
+    };
+    matches!(guard.exchange(&[OP_WAKE_DISPLAY]), Ok([STATUS_OK, 1]))
 }
 
 struct Client {
