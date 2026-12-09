@@ -267,8 +267,10 @@ public partial class MainWindow
         try
         {
             var access = DeviceAccessRequested() ? GetDeviceAccess() : null;
+            var retrySeconds = 2;
             while (!token.IsCancellationRequested)
             {
+                var published = false;
                 try
                 {
                     HostInvite invite;
@@ -287,18 +289,34 @@ public partial class MainWindow
                         SetInviteButtonText("复制连接邀请");
                         InviteButton.IsEnabled = true;
                         RefreshInviteRoute();
+                        PreloginInviteBridge.Save(owner, service, access.PublicEnabled);
+                        // Start the P2P direct listener immediately instead of blocking on public
+                        // directory registration, so transient sign-in network timeouts never stall
+                        // incoming P2P reconnects for 30 seconds.
+                        if (punch == null || punch.IsCompleted)
+                            punch = DirectInviteHost.RunAsync(owner, invite, ApprovePunchAsync, s => _log.WriteAsync(s), token,
+                                () => access.PublicEnabled, ready =>
+                                {
+                                    if (session != _inviteSession || token.IsCancellationRequested || ready == _invitePunchRegistered) return;
+                                    _invitePunchRegistered = ready;
+                                    RefreshInviteRoute();
+                                });
                         try { await InvitePublisher.PublishAsync(owner, token, service, configuredPort); }
                         catch (Exception failure) when (!token.IsCancellationRequested)
                         {
                             _inviteAddressRegistered = false;
                             RefreshInviteRoute();
                             await _log.WriteAsync("PiuLink public invitation registration unavailable: " + failure.GetType().Name);
-                            await Task.Delay(TimeSpan.FromSeconds(30), token);
+                            var backoff = retrySeconds;
+                            retrySeconds = Math.Min(retrySeconds * 2, 30);
+                            await Task.Delay(TimeSpan.FromSeconds(backoff), token);
                             continue;
                         }
                     }
                     else invite = await InvitePublisher.PublishAsync(owner, token, service, PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort);
                     token.ThrowIfCancellationRequested();
+                    published = true;
+                    retrySeconds = 2;
                     _inviteAddressRegistered = true;
                     PreloginInviteBridge.Save(owner, service, access?.PublicEnabled == true);
                     if(punch == null || punch.IsCompleted)
@@ -333,9 +351,11 @@ public partial class MainWindow
                     UpdateOverviewQr(null);
                     HideInviteLink();
                     InviteButton.IsEnabled = false;
-                    InviteStatus.Text = "登记失败，请检查本机服务和网络。30 秒后自动重试。";
+                    InviteStatus.Text = $"登记失败，请检查本机服务和网络。{retrySeconds} 秒后自动重试。";
                 }
-                await Task.Delay(TimeSpan.FromSeconds(30), token);
+                var delaySeconds = published ? 30 : retrySeconds;
+                if (!published) retrySeconds = Math.Min(retrySeconds * 2, 30);
+                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), token);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -431,5 +451,15 @@ public partial class MainWindow
             else window.ShowDialog();
         }
         catch (Exception ex) { InviteStatus.Text = ex.Message; }
+    }
+
+    private bool StartDisplayCompanionWithRetry()
+    {
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            if (_displayCompanion.Start()) return true;
+            Thread.Sleep(150);
+        }
+        return false;
     }
 }

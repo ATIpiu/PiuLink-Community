@@ -478,6 +478,7 @@ struct Worker {
     display_broker: Option<OwnedDisplayBroker>,
     secure_input_helper: Option<Child>,
     prelogin_bridge: Option<Child>,
+    prelogin_handoff_event: Option<OwnedHandle>,
 }
 
 #[cfg(windows)]
@@ -552,9 +553,9 @@ impl Drop for Child {
 }
 #[cfg(windows)]
 impl Worker {
-    fn create_stop_event(id: &uuid::Uuid) -> io::Result<OwnedHandle> {
-        let name = wide(OsStr::new(&format!("Global\\PiuLinkRustStop-{id}")));
-        // Session 0 owns and signals the event. The worker can wait and verify its owner.
+    fn create_named_event(event_name: &str) -> io::Result<OwnedHandle> {
+        let name = wide(OsStr::new(event_name));
+        // Session 0 owns and signals the event. The worker/bridge can wait and verify its owner.
         let dacl = wide(OsStr::new("O:SYD:P(A;;GA;;;SY)(A;;0x00120000;;;IU)"));
         let mut descriptor = null_mut();
         checked(unsafe {
@@ -577,11 +578,15 @@ impl Worker {
         if event.is_null() {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
-        let stop_event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let handle = unsafe { OwnedHandle::from_raw_handle(event) };
         if status == ERROR_ALREADY_EXISTS {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
-        Ok(stop_event)
+        Ok(handle)
+    }
+
+    fn create_stop_event(id: &uuid::Uuid) -> io::Result<OwnedHandle> {
+        Self::create_named_event(&format!("Global\\PiuLinkRustStop-{id}"))
     }
 
     fn start(session: u32) -> io::Result<Self> {
@@ -628,6 +633,7 @@ impl Worker {
             display_broker,
             secure_input_helper,
             prelogin_bridge: None,
+            prelogin_handoff_event: None,
         })
     }
 
@@ -637,6 +643,8 @@ impl Worker {
         let token = system_session_token(session)?;
         let id = uuid::Uuid::new_v4();
         let stop_event = Self::create_stop_event(&id)?;
+        let handoff_event_name = format!("Global\\PiuLinkPreloginHandoff-{id}");
+        let prelogin_handoff_event = Self::create_named_event(&handoff_event_name).ok();
         let display_pipe = OwnedDisplayPipe::bind(&id.to_string(), &token);
         let host_exe = std::env::current_exe()?.with_file_name("piulink-stream-host.exe");
         let prelogin_token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
@@ -653,7 +661,12 @@ impl Worker {
             .ok();
         let secure_input_helper =
             Self::start_secure_input_helper(session, &id, &token, &child.process, Some("S-1-5-18"));
-        let prelogin_bridge = Self::start_prelogin_bridge(&token, &local_app_data, &prelogin_token);
+        let prelogin_bridge = Self::start_prelogin_bridge(
+            &token,
+            &local_app_data,
+            &prelogin_token,
+            prelogin_handoff_event.as_ref().map(|_| handoff_event_name.as_str()),
+        );
         Ok(Self {
             session,
             token,
@@ -664,6 +677,7 @@ impl Worker {
             display_broker,
             secure_input_helper,
             prelogin_bridge,
+            prelogin_handoff_event,
         })
     }
 
@@ -671,6 +685,7 @@ impl Worker {
         token: &OwnedHandle,
         local_app_data: &Path,
         prelogin_token: &str,
+        handoff_event_name: Option<&str>,
     ) -> Option<Child> {
         let service = std::env::current_exe().ok()?;
         let install_root = service.parent().and_then(Path::parent)?;
@@ -678,11 +693,14 @@ impl Worker {
         if !host_ui.is_file() {
             return None;
         }
-        let extra_env = [
+        let mut extra_env: Vec<(&str, &OsStr)> = vec![
             ("LOCALAPPDATA", local_app_data.as_os_str()),
             ("PIULINK_PROFILE_LOCALAPPDATA", local_app_data.as_os_str()),
             ("PIULINK_PRELOGIN_ADMIN_TOKEN", OsStr::new(prelogin_token)),
         ];
+        if let Some(event_name) = handoff_event_name {
+            extra_env.push(("PIULINK_PRELOGIN_HANDOFF_EVENT", OsStr::new(event_name)));
+        }
         match Child::start_ex(token, &host_ui, "--prelogin-bridge", "winsta0\\default", &extra_env) {
             Ok(bridge) => Some(bridge),
             Err(error) => {
@@ -773,12 +791,31 @@ impl Worker {
         }
         let user_token = unsafe { OwnedHandle::from_raw_handle(raw) };
         save_prelogin_local_app_data(&user_token);
-        // Stop the pre-login WAN invite bridge before launching the signed-in user UI
-        // so only one process registers the direct invite.
-        drop(self.prelogin_bridge.take());
+        // Signal the pre-login WAN invite bridge to release TCP 48011 and stop polling
+        // rendezvous for new offers, while keeping any active P2P tunnel alive across
+        // the Winlogon -> user desktop sign-in transition so live streams do not freeze.
+        if let Some(handoff) = self.prelogin_handoff_event.as_ref() {
+            unsafe { SetEvent(handoff.as_raw_handle()) };
+            if let Some(bridge) = self.prelogin_bridge.as_ref() {
+                if unsafe { WaitForSingleObject(bridge.process.as_raw_handle(), 300) } == WAIT_OBJECT_0 {
+                    drop(self.prelogin_bridge.take());
+                }
+            }
+        } else {
+            drop(self.prelogin_bridge.take());
+        }
         let _ = Self::launch_tray_with_token(&user_token);
         self.user_signed_in = true;
         true
+    }
+
+    fn reap_exited_prelogin_bridge(&mut self) {
+        let exited = self.prelogin_bridge.as_ref().is_some_and(|bridge| {
+            unsafe { WaitForSingleObject(bridge.process.as_raw_handle(), 0) != WAIT_TIMEOUT }
+        });
+        if exited {
+            drop(self.prelogin_bridge.take());
+        }
     }
 }
 
@@ -867,6 +904,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
             retry = std::time::Instant::now() + Duration::from_secs(5);
         }
         if let Some(worker) = worker.as_mut() {
+            worker.reap_exited_prelogin_bridge();
             if worker.check_prelogin_sign_in() {
                 tray_session = Some(worker.session);
             } else if !worker.prelogin && Some(worker.session) != tray_session {

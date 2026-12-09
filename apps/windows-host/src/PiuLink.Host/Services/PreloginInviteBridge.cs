@@ -178,57 +178,101 @@ internal static class PreloginInviteBridge
             : $"Pre-login display companion could not listen on TCP {DisplayCompanionServer.Port}: {companion.StartFailure}");
 
         var state = TryLoadInviteSnapshot();
-        if (state is null)
+        using var handoffCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var handoffToken = handoffCts.Token;
+        EventWaitHandle? handoffEvent = null;
+        RegisteredWaitHandle? handoffRegistration = null;
+        var handoffEventName = Environment.GetEnvironmentVariable("PIULINK_PRELOGIN_HANDOFF_EVENT");
+        if (!string.IsNullOrWhiteSpace(handoffEventName))
         {
-            try { await Task.Delay(Timeout.Infinite, token); }
-            catch (OperationCanceledException) { }
-            await log.WriteAsync("Pre-login bridge stopped.");
-            return;
+            try
+            {
+                handoffEvent = EventWaitHandle.OpenExisting(handoffEventName);
+                handoffRegistration = ThreadPool.RegisterWaitForSingleObject(
+                    handoffEvent,
+                    (_, _) =>
+                    {
+                        try { companion.Dispose(); } catch { }
+                        try { handoffCts.Cancel(); } catch { }
+                    },
+                    null,
+                    Timeout.Infinite,
+                    executeOnlyOnce: true);
+            }
+            catch (Exception ex)
+            {
+                await log.WriteAsync("Pre-login handoff event unavailable: " + ex.GetType().Name);
+            }
         }
 
-        await log.WriteAsync("Pre-login WAN direct-invite bridge started.");
-        using var session = CancellationTokenSource.CreateLinkedTokenSource(token);
-        Task? punch = null;
         try
         {
-            while (!session.Token.IsCancellationRequested)
+            if (state is null)
             {
-                try
-                {
-                    var port = RustHostPortConfig.HttpPort;
-                    var invite = await InvitePublisher.PublishAsync(state.Owner, session.Token, state.Service, port);
-                    if (punch is null || punch.IsCompleted)
-                    {
-                        punch = DirectInviteHost.RunAsync(
-                            state.Owner,
-                            invite,
-                            (_, _) => Task.FromResult(false),
-                            msg => log.WriteAsync("[prelogin] " + msg),
-                            session.Token,
-                            (state.AllowDeviceAccess || (access?.PublicEnabled ?? false)) ? () => true : null);
-                    }
-                }
-                catch (OperationCanceledException) when (session.Token.IsCancellationRequested)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    await log.WriteAsync("Pre-login WAN bridge retry: " + ex.GetType().Name);
-                }
+                try { await Task.Delay(Timeout.Infinite, handoffToken); }
+                catch (OperationCanceledException) { }
+                await log.WriteAsync("Pre-login bridge stopped.");
+                return;
+            }
 
-                await Task.Delay(TimeSpan.FromSeconds(30), session.Token);
+            await log.WriteAsync("Pre-login WAN direct-invite bridge started.");
+            using var session = CancellationTokenSource.CreateLinkedTokenSource(token);
+            Task? punch = null;
+            var retrySeconds = 2;
+            try
+            {
+                while (!handoffToken.IsCancellationRequested)
+                {
+                    var published = false;
+                    try
+                    {
+                        var port = RustHostPortConfig.HttpPort;
+                        var invite = await InvitePublisher.PublishAsync(state.Owner, handoffToken, state.Service, port);
+                        published = true;
+                        retrySeconds = 2;
+                        if (punch is null || punch.IsCompleted)
+                        {
+                            punch = DirectInviteHost.RunAsync(
+                                state.Owner,
+                                invite,
+                                (_, _) => Task.FromResult(false),
+                                msg => log.WriteAsync("[prelogin] " + msg),
+                                session.Token,
+                                (state.AllowDeviceAccess || (access?.PublicEnabled ?? false)) ? () => true : null,
+                                stopPollingToken: handoffToken);
+                        }
+                    }
+                    catch (OperationCanceledException) when (handoffToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        await log.WriteAsync("Pre-login WAN bridge retry: " + ex.GetType().Name);
+                    }
+
+                    var delaySeconds = published ? 30 : retrySeconds;
+                    if (!published) retrySeconds = Math.Min(retrySeconds * 2, 30);
+                    await Task.Delay(TimeSpan.FromSeconds(delaySeconds), handoffToken);
+                }
+            }
+            catch (OperationCanceledException) when (handoffToken.IsCancellationRequested) { }
+            finally
+            {
+                try { companion.Dispose(); } catch { }
+                if (token.IsCancellationRequested)
+                    session.Cancel();
+                if (punch is not null)
+                {
+                    try { await punch; } catch { }
+                }
+                await log.WriteAsync("Pre-login WAN direct-invite bridge stopped.");
             }
         }
-        catch (OperationCanceledException) when (session.Token.IsCancellationRequested) { }
         finally
         {
-            session.Cancel();
-            if (punch is not null)
-            {
-                try { await punch; } catch { }
-            }
-            await log.WriteAsync("Pre-login WAN direct-invite bridge stopped.");
+            handoffRegistration?.Unregister(null);
+            handoffEvent?.Dispose();
         }
     }
 }

@@ -45,16 +45,21 @@ internal static class DirectInviteHost
     }
 
     public static async Task RunAsync(string owner, HostInvite invite, Func<string, CancellationToken, Task<bool>> approve,
-        Func<string,Task> log, CancellationToken token, Func<bool>? allowDeviceAccess = null, Action<bool>? registrationChanged = null)
+        Func<string,Task> log, CancellationToken token, Func<bool>? allowDeviceAccess = null, Action<bool>? registrationChanged = null,
+        CancellationToken stopPollingToken = default)
     {
         var running = new List<ActivePunch>();
         var seen = new Dictionary<string,long>();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var pollCts = stopPollingToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(token, stopPollingToken)
+            : CancellationTokenSource.CreateLinkedTokenSource(token);
+        var pollToken = pollCts.Token;
         using var identity = PairedDisplaySecurity.LoadServerCertificate();
         var cert = Convert.ToBase64String(identity.RawData);
         try
         {
-            while (!token.IsCancellationRequested)
+            while (!pollToken.IsCancellationRequested)
             {
                 bool waited = false;
                 for (int i = running.Count - 1; i >= 0; i--)
@@ -76,12 +81,12 @@ internal static class DirectInviteHost
                     if (allowDeviceAccess is not null)
                         request.Headers.TryAddWithoutValidation("X-PiuLink-Public-Direct", allowDeviceAccess() ? "enabled" : "disabled");
                     request.Content = JsonContent.Create(new {hostId = invite.HostId, cert});
-                    using var response = await HostInvite.DirectoryClient.SendAsync(request,token);
+                    using var response = await HostInvite.DirectoryClient.SendAsync(request, pollToken);
                     registrationChanged?.Invoke(response.StatusCode is HttpStatusCode.OK or HttpStatusCode.NoContent);
                     waited = !atCapacity && response.IsSuccessStatusCode && response.Headers.TryGetValues("Preference-Applied", out var applied) && applied.Contains("wait=2");
                     if (response.StatusCode == HttpStatusCode.OK && !atCapacity)
                     {
-                        var job = await response.Content.ReadFromJsonAsync<Pending>(Json,token);
+                        var job = await response.Content.ReadFromJsonAsync<Pending>(Json, pollToken);
                         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                         foreach(var id in seen.Where(p=>p.Value < now-120).Select(p=>p.Key).ToArray()) seen.Remove(id);
                         if (job != null && job.Offer.Id.Length == 32 && job.Offer.Id.All(char.IsAsciiHexDigit) &&
@@ -103,21 +108,37 @@ internal static class DirectInviteHost
                             running.Add(slot);
                         }
                     }
-                    else if (!response.IsSuccessStatusCode) await Task.Delay(2500,token);
+                    else if (!response.IsSuccessStatusCode) await Task.Delay(2500, pollToken);
                 }
-                catch (Exception) when (!token.IsCancellationRequested)
+                catch (Exception) when (!pollToken.IsCancellationRequested)
                 {
                     registrationChanged?.Invoke(false);
-                    await Task.Delay(2500,token);
+                    await Task.Delay(2500, pollToken);
                 }
-                if (!waited) await Task.Delay(1400,token);
+                if (!waited) await Task.Delay(1400, pollToken);
             }
         }
-        catch(OperationCanceledException) when(token.IsCancellationRequested) { }
+        catch(OperationCanceledException) when(pollToken.IsCancellationRequested) { }
         finally
         {
             registrationChanged?.Invoke(false);
-            lifetime.Cancel();
+            if (!token.IsCancellationRequested && stopPollingToken.IsCancellationRequested)
+            {
+                // Graceful handoff: cancel unestablished punch attempts, but let active
+                // ready tunnels keep carrying live streams until they disconnect naturally.
+                var activeReady = 0;
+                foreach (var slot in running)
+                {
+                    if (!slot.Ready) slot.Cancel.Cancel();
+                    else if (!slot.Task.IsCompleted) activeReady++;
+                }
+                if (activeReady > 0)
+                    await log($"P2P handoff: draining {activeReady} active tunnel(s).");
+            }
+            else
+            {
+                lifetime.Cancel();
+            }
             await Task.WhenAll(running.Select(slot => slot.Task));
             foreach (var slot in running) slot.Cancel.Dispose();
         }

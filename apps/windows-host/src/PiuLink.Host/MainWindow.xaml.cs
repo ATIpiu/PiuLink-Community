@@ -195,7 +195,7 @@ public partial class MainWindow : Window
             _displayCompanion.PrepareAuthorizedDevice = (permit, owner, request, peer, local, apply, token) =>
                 GetDeviceAccess().PrepareAsync(permit, owner, request, peer, local, apply, token);
         }
-        if (!_isUiPreview && !_displayCompanion.Start())
+        if (!_isUiPreview && !StartDisplayCompanionWithRetry())
             _ = _log.WriteAsync($"Display companion failed to listen on TCP {DisplayCompanionServer.Port}: {_displayCompanion.StartFailure}");
         _fileTransferServer = new FileTransferServer(_fileTransferPairings.Validate, _log,
             PairedDisplaySecurity.IsPaired, PairedDisplaySecurity.LoadServerCertificate,
@@ -3341,7 +3341,9 @@ public partial class MainWindow : Window
             {
                 // Configuration equality does not imply that the idle Windows topology is
                 // ready. A previous crash may have left the VDD attached after streaming.
+                var vddStartedAt = preparationTimer.ElapsedMilliseconds;
                 if (!physicalPrepared) PrepareClientManagedVirtualDesktop(target, exclusive, virtualTarget, width, height);
+                var vddMs = preparationTimer.ElapsedMilliseconds - vddStartedAt;
                 if (soleOutput && !DisplayTopologyService.IsOnlyActiveSource(target!.DisplayName))
                     throw new InvalidOperationException("The capture desktop changed during preparation.");
                 _displayState = state with { SelectedDeviceId = deviceId, ExclusiveDisplay = exclusive, SmartDisplay = smartDisplay };
@@ -3354,7 +3356,7 @@ public partial class MainWindow : Window
                     output: sessionOutput ? target!.DeviceId : null);
                 var leaseMs = preparationTimer.ElapsedMilliseconds - leaseStartedAt;
                 var route = sessionOutput ? "session capture output" : soleOutput ? "sole physical output" : "configured output";
-                await _log.WriteAsync($"Remote display ready in {preparationTimer.ElapsedMilliseconds} ms (prep={prepMs}ms, capture={captureMs}ms, lease={leaseMs}ms). Route={route}; engine restart=false.");
+                await _log.WriteAsync($"Remote display ready in {preparationTimer.ElapsedMilliseconds} ms (prep={prepMs}ms, capture={captureMs}ms, vdd={vddMs}ms, lease={leaseMs}ms). Route={route}; engine restart=false.");
                 return true;
             }
 
