@@ -13,10 +13,50 @@ import (
 	"net/netip"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+var extraStunServers = parseExtraStun(os.Getenv("PIULINK_EXTRA_STUN"))
+
+func parseExtraStun(raw string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" || seen[item] {
+			continue
+		}
+		host, portStr, err := net.SplitHostPort(item)
+		if err != nil || host == "" {
+			continue
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
+}
+
+func stunAltPort() int {
+	raw := strings.TrimSpace(os.Getenv("PIULINK_STUN_ALT_PORT"))
+	if raw == "" {
+		return 3479
+	}
+	port, err := strconv.Atoi(raw)
+	if err != nil || port < 0 || port > 65535 {
+		return 3479
+	}
+	return port
+}
 
 const prefix = "/piulink/"
 const lease = 90 * time.Second
@@ -78,6 +118,10 @@ func (d *directory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var p presence
 	if strings.HasPrefix(r.URL.Path, prefix+"v2/") {
 		punches.serve(w, r, bearer, d)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, prefix+"v3/") {
+		punches.serveV3(w, r, bearer, d)
 		return
 	}
 	switch r.URL.Path {
@@ -174,6 +218,29 @@ func main() {
 	}
 	defer stun.Close()
 	go serveSTUN(stun)
+	altPort := stunAltPort()
+	if altPort > 0 && altPort != 3478 {
+		if stunAlt, err := net.ListenUDP("udp4", &net.UDPAddr{Port: altPort}); err == nil {
+			defer stunAlt.Close()
+			go serveSTUN(stunAlt)
+		} else {
+			log.Printf("optional udp4 STUN alt port %d disabled: %v", altPort, err)
+		}
+	}
+	for _, port := range []int{3478, altPort} {
+		if port <= 0 {
+			continue
+		}
+		if port == altPort && altPort == 3478 {
+			continue
+		}
+		if stunV6, err := net.ListenUDP("udp6", &net.UDPAddr{Port: port}); err == nil {
+			defer stunV6.Close()
+			go serveSTUN(stunV6)
+		} else {
+			log.Printf("optional udp6 STUN port %d disabled: %v", port, err)
+		}
+	}
 	d := &directory{rooms: make(map[string]entry), now: time.Now}
 	go func() {
 		for now := range time.Tick(lease) {
@@ -187,6 +254,6 @@ func main() {
 		}
 	}()
 	server := &http.Server{Addr: "127.0.0.1:5086", Handler: d, ReadTimeout: 4 * time.Second,
-		ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 4096}
+		ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 12 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 4096}
 	log.Fatal(server.ListenAndServe())
 }

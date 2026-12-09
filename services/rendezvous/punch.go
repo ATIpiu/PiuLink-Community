@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
@@ -27,6 +28,15 @@ type iceInfo struct {
 	Fingerprint string   `json:"fingerprint"`
 	Proof       string   `json:"proof"`
 }
+type signalEvent struct {
+	Seq        uint32          `json:"seq"`
+	ServerTime int64           `json:"serverTimeMs"`
+	Payload    json.RawMessage `json:"payload"`
+}
+
+const maxV3Events = 32
+const maxV3PayloadBytes = 4096
+
 type call struct {
 	room        string
 	offer       offer
@@ -34,6 +44,9 @@ type call struct {
 	tickets     [2]string
 	ice         [2]*iceInfo
 	lastOffered time.Time
+	v3Seen      [2]bool
+	v3Events    [2][]signalEvent
+	v3Wake      [2]chan struct{}
 }
 type punchState struct {
 	sync.Mutex
@@ -124,11 +137,11 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		// Receiving the Host's authenticated ICE description acknowledges the offer.
+		// Receiving the Host's authenticated ICE description or v3 signal acknowledges the offer.
 		// A lost poll reply must not consume it. New offers take precedence over retries.
 		var next *call
 		for _, c := range s.calls {
-			if c.room != room || c.ice[1] != nil || now.Sub(c.lastOffered) < 4*time.Second {
+			if c.room != room || c.ice[1] != nil || c.v3Seen[1] || now.Sub(c.lastOffered) < 4*time.Second {
 				continue
 			}
 			if next == nil || c.lastOffered.Before(next.lastOffered) {
@@ -238,12 +251,168 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 		}
 		if c.ice[role] == nil {
 			c.ice[role] = &info
+			s.wakeV3Locked(c, 1-role)
 		}
 		if peer := c.ice[1-role]; peer != nil {
 			sendJSON(w, peer)
 		} else {
 			w.WriteHeader(204)
 		}
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *punchState) wakeV3Locked(c *call, role int) {
+	if ch := c.v3Wake[role]; ch != nil {
+		close(ch)
+		c.v3Wake[role] = nil
+	}
+}
+
+func (c *call) peerMode(role int) string {
+	peer := 1 - role
+	if c.v3Seen[peer] {
+		return "v3"
+	}
+	if c.ice[peer] != nil {
+		return "v2"
+	}
+	return "unknown"
+}
+
+func (s *punchState) serveV3(w http.ResponseWriter, r *http.Request, key string, d *directory) {
+	now := d.now()
+	switch r.URL.Path {
+	case prefix + "v3/signal":
+		var req struct {
+			ID      string          `json:"id"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if !decodeSmall(w, r, &req) {
+			return
+		}
+		trimmed := bytes.TrimSpace(req.Payload)
+		if !sidPattern.MatchString(req.ID) || len(trimmed) < 2 || len(trimmed) > maxV3PayloadBytes || trimmed[0] != '{' || !json.Valid(trimmed) {
+			w.WriteHeader(400)
+			return
+		}
+		s.Lock()
+		defer s.Unlock()
+		c := s.calls[req.ID]
+		if c == nil || !now.Before(c.expires) {
+			w.WriteHeader(404)
+			return
+		}
+		role := 0
+		if key == c.tickets[1] {
+			role = 1
+		} else if key != c.tickets[0] {
+			w.WriteHeader(403)
+			return
+		}
+		if len(c.v3Events[role]) >= maxV3Events {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		seq := uint32(len(c.v3Events[role]) + 1)
+		ev := signalEvent{
+			Seq:        seq,
+			ServerTime: now.UnixMilli(),
+			Payload:    append(json.RawMessage(nil), trimmed...),
+		}
+		c.v3Events[role] = append(c.v3Events[role], ev)
+		c.v3Seen[role] = true
+		s.wakeV3Locked(c, 1-role)
+		extra := extraStunServers
+		if extra == nil {
+			extra = []string{}
+		}
+		sendJSON(w, map[string]any{
+			"ackSeq":       seq,
+			"serverTimeMs": now.UnixMilli(),
+			"peerMode":     c.peerMode(role),
+			"extraStun":    extra,
+		})
+	case prefix + "v3/poll":
+		var req struct {
+			ID       string `json:"id"`
+			AfterSeq uint32 `json:"afterSeq"`
+			WaitMs   int    `json:"waitMs"`
+		}
+		if !decodeSmall(w, r, &req) || !sidPattern.MatchString(req.ID) {
+			w.WriteHeader(400)
+			return
+		}
+		waitMs := req.WaitMs
+		if waitMs < 0 {
+			waitMs = 0
+		} else if waitMs > 4000 {
+			waitMs = 4000
+		}
+		collect := func(c *call, role int, current time.Time) map[string]any {
+			peer := 1 - role
+			events := []signalEvent{}
+			for _, ev := range c.v3Events[peer] {
+				if ev.Seq > req.AfterSeq {
+					events = append(events, ev)
+				}
+			}
+			return map[string]any{
+				"serverTimeMs": current.UnixMilli(),
+				"peerMode":     c.peerMode(role),
+				"events":       events,
+			}
+		}
+
+		s.Lock()
+		c := s.calls[req.ID]
+		if c == nil || !now.Before(c.expires) {
+			s.Unlock()
+			w.WriteHeader(404)
+			return
+		}
+		role := 0
+		if key == c.tickets[1] {
+			role = 1
+		} else if key != c.tickets[0] {
+			s.Unlock()
+			w.WriteHeader(403)
+			return
+		}
+		resp := collect(c, role, now)
+		events := resp["events"].([]signalEvent)
+		if len(events) > 0 || resp["peerMode"] == "v2" || waitMs == 0 {
+			s.Unlock()
+			sendJSON(w, resp)
+			return
+		}
+		ch := c.v3Wake[role]
+		if ch == nil {
+			ch = make(chan struct{})
+			c.v3Wake[role] = ch
+		}
+		s.Unlock()
+
+		timer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
+		select {
+		case <-ch:
+		case <-timer.C:
+		case <-r.Context().Done():
+		}
+		timer.Stop()
+
+		now = d.now()
+		s.Lock()
+		c = s.calls[req.ID]
+		if c == nil || !now.Before(c.expires) {
+			s.Unlock()
+			w.WriteHeader(404)
+			return
+		}
+		resp = collect(c, role, now)
+		s.Unlock()
+		sendJSON(w, resp)
 	default:
 		http.NotFound(w, r)
 	}

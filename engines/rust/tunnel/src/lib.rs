@@ -2,19 +2,29 @@ pub mod c_abi;
 pub mod forward;
 pub mod ice;
 pub mod mobile_compat;
+pub mod nat_probe;
+pub mod net_iface;
+pub mod punch;
 pub mod quic;
 pub mod raw;
+pub mod signal_v3;
+pub mod stun;
+pub mod transport;
 pub mod updates;
+pub mod upnp;
 
 #[cfg(target_os = "android")]
 pub mod android_jni;
+
+#[cfg(test)]
+pub mod sim_nat;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     io,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
@@ -573,10 +583,7 @@ fn run_worker(
                     }
                 }
                 active.connection.close(0u32.into(), b"closed");
-                if let Some(mux) = active.path._udp_mux {
-                    let _ = webrtc_ice::udp_mux::UDPMux::close(mux.as_ref()).await;
-                }
-                let _ = tokio::time::timeout(Duration::from_millis(300), active.path.agent.close()).await;
+                active.path.close().await;
             }
             Err(e) => {
                 let _ = ready_tx.send(Err(e));
@@ -587,12 +594,117 @@ fn run_worker(
     runtime.shutdown_timeout(Duration::from_millis(200));
 }
 
+enum TransportPath {
+    V3(punch::Path),
+    LegacyV2(ice::Path),
+}
+
+impl TransportPath {
+    fn connection(&self) -> &Arc<dyn Conn + Send + Sync> {
+        match self {
+            Self::V3(p) => &p.connection,
+            Self::LegacyV2(p) => &p.connection,
+        }
+    }
+
+    fn local(&self) -> SocketAddr {
+        match self {
+            Self::V3(p) => p.local,
+            Self::LegacyV2(p) => p.local,
+        }
+    }
+
+    fn peer(&self) -> SocketAddr {
+        match self {
+            Self::V3(p) => p.peer,
+            Self::LegacyV2(p) => p.peer,
+        }
+    }
+
+    fn fingerprint(&self) -> &str {
+        match self {
+            Self::V3(p) => &p.fingerprint,
+            Self::LegacyV2(p) => &p.fingerprint,
+        }
+    }
+
+    async fn close(self) {
+        if let Self::LegacyV2(path) = self {
+            if let Some(mux) = path._udp_mux {
+                let _ = webrtc_ice::udp_mux::UDPMux::close(mux.as_ref()).await;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(300), path.agent.close()).await;
+        }
+    }
+}
+
 struct ActiveSession {
-    path: ice::Path,
+    path: TransportPath,
     _endpoint: quinn::Endpoint,
     connection: quinn::Connection,
     from_ice: tokio::task::JoinHandle<()>,
     to_ice: tokio::task::JoinHandle<()>,
+}
+
+async fn establish_path(
+    cfg: &Config,
+    base: &str,
+    secret: &[u8; 32],
+    bound: Option<&(String, Arc<SocketBinder>)>,
+    host_fp_ref: Option<&str>,
+    stopping: Arc<AtomicBool>,
+) -> Result<TransportPath, String> {
+    if !cfg.allow_loopback_test {
+        match punch::rendezvous_v3(
+            base,
+            &cfg.lease.lease_id,
+            &cfg.lease.ticket,
+            secret,
+            cfg.role,
+            host_fp_ref,
+            bound.map(|(iface, binder)| (iface.as_str(), binder)),
+            stopping.clone(),
+        )
+        .await
+        {
+            Ok(punch::RendezvousOutcome::Connected(path)) => return Ok(TransportPath::V3(path)),
+            Ok(punch::RendezvousOutcome::FallbackToV2) => {}
+            Err(err) if stopping.load(Ordering::Acquire) => return Err(err),
+            Err(_) => {
+                // Fall back to legacy ICE if v3 path fails before peer responds (e.g. legacy proxy/firewall)
+                if !stopping.load(Ordering::Acquire) {
+                    let bound_ref = bound.map(|(iface, binder)| (iface.as_str(), binder.as_ref()));
+                    return ice::rendezvous(
+                        base,
+                        &cfg.lease.lease_id,
+                        &cfg.lease.ticket,
+                        secret,
+                        cfg.role,
+                        host_fp_ref,
+                        bound_ref,
+                        cfg.allow_loopback_test,
+                        stopping,
+                    )
+                    .await
+                    .map(TransportPath::LegacyV2);
+                }
+            }
+        }
+    }
+    let bound_ref = bound.map(|(iface, binder)| (iface.as_str(), binder.as_ref()));
+    ice::rendezvous(
+        base,
+        &cfg.lease.lease_id,
+        &cfg.lease.ticket,
+        secret,
+        cfg.role,
+        host_fp_ref,
+        bound_ref,
+        cfg.allow_loopback_test,
+        stopping,
+    )
+    .await
+    .map(TransportPath::LegacyV2)
 }
 
 async fn establish(
@@ -608,20 +720,8 @@ async fn establish(
         None
     };
     let host_fp_ref = host_cert.as_ref().map(|c| c.fingerprint.as_str());
-    let bound_ref = bound.map(|(iface, binder)| (iface.as_str(), binder.as_ref()));
 
-    let path = ice::rendezvous(
-        base,
-        &cfg.lease.lease_id,
-        &cfg.lease.ticket,
-        secret,
-        cfg.role,
-        host_fp_ref,
-        bound_ref,
-        cfg.allow_loopback_test,
-        stopping,
-    )
-    .await?;
+    let path = establish_path(cfg, base, secret, bound, host_fp_ref, stopping).await?;
 
     let (quic_in, quic_recv) = asynchronous::channel(QUIC_QUEUE);
     let (quic_send, quic_out) = asynchronous::channel(QUIC_QUEUE);
@@ -630,18 +730,18 @@ async fn establish(
     let ice_overflow = Arc::new(AtomicU64::new(0));
 
     let from_ice = tokio::spawn(read_ice(
-        path.connection.clone(),
+        path.connection().clone(),
         quic_in,
         raw_in,
         ice_overflow.clone(),
     ));
-    let to_ice = tokio::spawn(write_ice(path.connection.clone(), quic_out, raw_out));
-    let socket = quic::Socket::new(path.local, path.peer, quic_send, quic_recv);
+    let to_ice = tokio::spawn(write_ice(path.connection().clone(), quic_out, raw_out));
+    let socket = quic::Socket::new(path.local(), path.peer(), quic_send, quic_recv);
 
     let setup = async {
         let (endpoint, connection) = tokio::time::timeout(Duration::from_secs(8), async {
             match cfg.role {
-                Role::Source => quic::connect(socket, &path.fingerprint, cfg.idle_timeout).await,
+                Role::Source => quic::connect(socket, path.fingerprint(), cfg.idle_timeout).await,
                 Role::Host => quic::accept(socket, host_cert.unwrap(), cfg.idle_timeout).await,
             }
         })
@@ -654,7 +754,7 @@ async fn establish(
             &cfg.lease.lease_id,
             &cfg.client_id,
             cfg.peer_client_id(),
-            &path.fingerprint,
+            path.fingerprint(),
             secret,
             cfg.reverse_file_transfer,
         )
@@ -696,15 +796,12 @@ async fn establish(
         Err(err) => {
             from_ice.abort();
             to_ice.abort();
-            if let Some(mux) = path._udp_mux {
-                let _ = webrtc_ice::udp_mux::UDPMux::close(mux.as_ref()).await;
-            }
-            let _ = path.agent.close().await;
+            path.close().await;
             return Err(err);
         }
     };
 
-    let peer_str = path.peer.to_string();
+    let peer_str = path.peer().to_string();
     Ok((
         ActiveSession {
             path,
@@ -736,6 +833,9 @@ async fn read_ice(
             continue;
         }
         let payload = packet[..length].to_vec();
+        if payload[0] == punch::MAGIC_BYTE {
+            continue;
+        }
         if payload[0] == raw::MAGIC {
             if raw_in.try_send(payload).is_err() {
                 overflow.fetch_add(1, Ordering::Relaxed);
