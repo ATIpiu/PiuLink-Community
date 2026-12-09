@@ -1168,15 +1168,56 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             com.limelight.nvstream.http.NvApp target = null;
             String errorText = null;
             try {
-                com.limelight.nvstream.http.NvHTTP http = new com.limelight.nvstream.http.NvHTTP(
-                        ServerHelper.getCurrentAddressFromComputer(computer),
-                        computer.httpsPort, binder.getUniqueId(), computer.serverCert,
-                        PlatformBinding.getCryptoProvider(PcView.this));
-                NetHelper.bindToDirectLocalNetwork(PcView.this, http,
-                        ServerHelper.getCurrentAddressFromComputer(computer).address);
-                java.util.List<com.limelight.nvstream.http.NvApp> apps = http.getAppList();
+                com.limelight.nvstream.http.ComputerDetails.AddressTuple endpoint =
+                        ServerHelper.getCurrentAddressFromComputer(computer);
+                if (endpoint != null && endpoint.address != null) {
+                    com.limelight.piulink.MonitorSelection.warmInventory(PcView.this, endpoint.address);
+                    com.limelight.piulink.access.DeviceAccessFlow.warmLaunchPermit(
+                            PcView.this, computer.uuid, endpoint.address);
+                }
                 int runningId = computer.runningGameId;
-                if (runningId != 0) {
+                java.util.List<com.limelight.nvstream.http.NvApp> apps = null;
+                try {
+                    String cachedRaw = com.limelight.utils.CacheHelper.readInputStreamToString(
+                            com.limelight.utils.CacheHelper.openCacheFileForInput(getCacheDir(), "applist", computer.uuid));
+                    java.util.List<com.limelight.nvstream.http.NvApp> cachedApps =
+                            com.limelight.nvstream.http.NvHTTP.getAppListByReader(new java.io.StringReader(cachedRaw));
+                    if (cachedApps != null && !cachedApps.isEmpty()) {
+                        if (runningId != 0) {
+                            for (com.limelight.nvstream.http.NvApp app : cachedApps) {
+                                if (app.getAppId() == runningId) {
+                                    apps = cachedApps;
+                                    break;
+                                }
+                            }
+                        } else {
+                            for (com.limelight.nvstream.http.NvApp app : cachedApps) {
+                                if (app.hasDesktopName()) {
+                                    apps = cachedApps;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                if (apps == null) {
+                    com.limelight.nvstream.http.NvHTTP http = new com.limelight.nvstream.http.NvHTTP(
+                            endpoint,
+                            computer.httpsPort, binder.getUniqueId(), computer.serverCert,
+                            PlatformBinding.getCryptoProvider(PcView.this));
+                    NetHelper.bindToDirectLocalNetwork(PcView.this, http, endpoint.address);
+                    String raw = http.getAppListRaw();
+                    apps = com.limelight.nvstream.http.NvHTTP.getAppListByReader(new java.io.StringReader(raw));
+                    if (apps != null && !apps.isEmpty()) {
+                        try (java.io.OutputStream out =
+                                com.limelight.utils.CacheHelper.openCacheFileForOutput(getCacheDir(), "applist", computer.uuid)) {
+                            com.limelight.utils.CacheHelper.writeStringToOutputStream(out, raw);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                if (runningId != 0 && apps != null) {
                     for (com.limelight.nvstream.http.NvApp app : apps) {
                         if (app.getAppId() == runningId) {
                             target = app;
@@ -1184,7 +1225,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                         }
                     }
                 }
-                if (target == null) {
+                if (target == null && apps != null) {
                     for (com.limelight.nvstream.http.NvApp app : apps) {
                         if (app.hasDesktopName()) {
                             target = app;
@@ -1192,7 +1233,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                         }
                     }
                 }
-                if (target == null && !apps.isEmpty()) {
+                if (target == null && apps != null && !apps.isEmpty()) {
                     target = apps.get(0);
                 }
                 if (target == null) {
@@ -1428,8 +1469,9 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     
     private void updateComputer(ComputerDetails details) {
         if (details.state == ComputerDetails.State.ONLINE && details.pairState == PairState.PAIRED && details.serverCert != null &&
-                details.activeAddress != null && com.limelight.piulink.NetworkPathClassifier.classify(
-                    details.activeAddress.address) == com.limelight.piulink.NetworkPathClassifier.Path.TAILSCALE_MANAGED) {
+                details.activeAddress != null && (com.limelight.piulink.NetworkPathClassifier.classify(
+                    details.activeAddress.address) == com.limelight.piulink.NetworkPathClassifier.Path.TAILSCALE_MANAGED ||
+                    com.limelight.computers.DirectInviteTunnel.isEndpoint(details.activeAddress.address))) {
             String address = details.activeAddress.address;
             if (!address.equals(warmedDisplayRoutes.put(details.uuid, address))) {
                 com.limelight.piulink.MonitorSelection.warmInventory(this, address);

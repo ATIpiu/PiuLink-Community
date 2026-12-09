@@ -117,7 +117,7 @@ impl AdapterBuffer<'_> {
             let mac = adapter
                 .PhysicalAddress
                 .get(..adapter.PhysicalAddressLength as usize);
-            let Some(mac) = mac.filter(|mac| !mac.is_empty()) else {
+            let Some(mac) = mac.filter(|mac| !mac.is_empty() && mac.iter().any(|&b| b != 0)) else {
                 continue;
             };
             let mut unicast_ptr = adapter.FirstUnicastAddress;

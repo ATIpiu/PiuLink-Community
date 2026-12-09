@@ -273,6 +273,26 @@ impl PairedHost {
         self.request_cancellable(port, "GET", &path, &[], &[], XML_LIMIT, deadline, cancel)
     }
 
+    pub(crate) fn read_wake_mac(&self, cancel: Option<&AtomicBool>) -> Option<String> {
+        let response = self
+            .game_request_cancellable(
+                "serverinfo",
+                Instant::now() + Duration::from_secs(2),
+                cancel,
+            )
+            .ok()?;
+        let xml = parse_xml(&response.body).ok()?;
+        let root = success_root(&xml).ok()?;
+        let raw = child_text(root, "mac")?.trim();
+        crate::devices::magic_packet(raw)?;
+        let hex: String = raw.chars().filter(|ch| ch.is_ascii_hexdigit()).collect();
+        let pairs: Vec<_> = (0..12)
+            .step_by(2)
+            .map(|i| hex[i..i + 2].to_ascii_uppercase())
+            .collect();
+        Some(pairs.join(":"))
+    }
+
     pub(crate) fn trigger_auto_unlock(&self, credential: &str, cancel: Option<&AtomicBool>) {
         if credential.is_empty() {
             return;

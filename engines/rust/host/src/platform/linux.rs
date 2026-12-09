@@ -257,4 +257,41 @@ impl HostPlatformBackend for LinuxHostBackend {
     fn trigger_auto_unlock(&self, credential: zeroize::Zeroizing<String>) -> &'static str {
         super::linux_unlock::trigger(credential)
     }
+
+    fn wake_mac(&self, local_ip: std::net::IpAddr) -> Option<String> {
+        if local_ip.is_loopback() || local_ip.is_unspecified() {
+            return None;
+        }
+        let target = local_ip.to_string();
+        let out = Command::new("ip")
+            .args(["-o", "addr", "show"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let _idx = parts.next()?;
+            let iface = parts.next()?;
+            if iface == "lo" {
+                continue;
+            }
+            if parts.any(|tok| {
+                tok.split('/').next() == Some(target.as_str())
+            }) {
+                let path = format!("/sys/class/net/{iface}/address");
+                if let Ok(raw) = std::fs::read_to_string(path) {
+                    if let Some(mac) = super::parse_valid_unicast_mac(&raw) {
+                        return Some(mac);
+                    }
+                }
+            }
+        }
+        None
+    }
 }

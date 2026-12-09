@@ -22,6 +22,7 @@ public final class DeviceAccessFlow {
     private static final int PORT = 48011;
     private static final String PREFS = "piulink_access_hosts";
     private static final ConcurrentHashMap<String, SavedPermit> permits = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, PendingPermit> pendingPermits = new ConcurrentHashMap<>();
 
     public static final class ConfirmHost extends IOException {
         public final String fingerprint;
@@ -81,6 +82,16 @@ public final class DeviceAccessFlow {
         SavedPermit(String address, String value) {
             this.address = address;
             this.value = value;
+        }
+    }
+
+    private static final class PendingPermit {
+        final String address;
+        final java.util.concurrent.FutureTask<SavedPermit> task;
+
+        PendingPermit(String address, java.util.concurrent.FutureTask<SavedPermit> task) {
+            this.address = address;
+            this.task = task;
         }
     }
 
@@ -184,6 +195,42 @@ public final class DeviceAccessFlow {
         return true;
     }
 
+    public static void warmLaunchPermit(Context context, String hostId, String address) {
+        if (context == null || hostId == null || address == null || address.trim().isEmpty()) return;
+        String pin = pinnedKey(context, hostId);
+        if (pin == null) return;
+        String normalized = key(hostId);
+        SavedPermit existing = permits.get(normalized);
+        if (existing != null && existing.address.equalsIgnoreCase(address)
+                && SystemClock.elapsedRealtime() + 5_000 < existing.expires) {
+            return;
+        }
+        Context appContext = context.getApplicationContext();
+        PendingPermit created = new PendingPermit(address, new java.util.concurrent.FutureTask<>(() -> {
+            try {
+                DeviceAccessClient.Result result = authorize(appContext, address, pin, null, null, false, false);
+                sessionMethods.put(normalized, result.method);
+                SavedPermit permit = new SavedPermit(address, result.launchPermit);
+                permits.put(normalized, permit);
+                return permit;
+            } catch (Exception ignored) {
+                return null;
+            }
+        }));
+        if (pendingPermits.putIfAbsent(normalized, created) != null) {
+            return;
+        }
+        Thread worker = new Thread(() -> {
+            try {
+                created.task.run();
+            } finally {
+                pendingPermits.remove(normalized, created);
+            }
+        }, "PiuLink access warm");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
     public static String launchPermit(Context context, String hostId, String address, String password) throws Exception {
         return launchPermit(context, hostId, address, password, false);
     }
@@ -191,11 +238,25 @@ public final class DeviceAccessFlow {
     public static String launchPermit(Context context, String hostId, String address, String password, boolean askOwner) throws Exception {
         String pin = pinnedKey(context, hostId);
         if (pin == null) return null;
-        SavedPermit saved = permits.remove(key(hostId));
+        String normalized = key(hostId);
+        SavedPermit saved = permits.remove(normalized);
         if (saved != null && saved.address.equalsIgnoreCase(address) && SystemClock.elapsedRealtime() < saved.expires)
             return saved.value;
+        if (password == null && !askOwner) {
+            PendingPermit pending = pendingPermits.get(normalized);
+            if (pending != null && pending.address.equalsIgnoreCase(address)) {
+                try {
+                    SavedPermit warmed = pending.task.get();
+                    if (warmed != null && SystemClock.elapsedRealtime() < warmed.expires) {
+                        permits.remove(normalized, warmed);
+                        return warmed.value;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
         DeviceAccessClient.Result result = authorize(context, address, pin, password, null, askOwner, false);
-        sessionMethods.put(key(hostId), result.method);
+        sessionMethods.put(normalized, result.method);
         return result.launchPermit;
     }
 }

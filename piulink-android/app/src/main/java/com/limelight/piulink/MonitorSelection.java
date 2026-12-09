@@ -161,6 +161,8 @@ public final class MonitorSelection {
                 () -> cancelReconnect(activity));
         ((GuardedSelection) selected).progress = loading;
         new Thread(() -> {
+            com.limelight.piulink.access.DeviceAccessFlow.warmLaunchPermit(
+                    activity, baseDisplayProfile(host), address);
             long inventoryStarted = android.os.SystemClock.elapsedRealtime();
             DisplayInventoryClient.Inventory inventory;
             try {

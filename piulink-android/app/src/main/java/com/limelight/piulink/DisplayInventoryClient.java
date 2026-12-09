@@ -35,7 +35,7 @@ final class DisplayInventoryClient {
     private static final int PEER_RETRY_DELAY_MS = 250;
     // Device IDs and capture indices are stable for a running Host. Failed preparation
     // invalidates this cache, so normal launches avoid a second control round-trip.
-    private static final long INVENTORY_CACHE_MS = 8000;
+    private static final long INVENTORY_CACHE_MS = 30_000;
     private static final ConcurrentHashMap<String, CachedInventory> inventoryCache = new ConcurrentHashMap<>();
 
     private static final class CachedInventory {

@@ -389,6 +389,15 @@ static Task WakeOnLanPacket()
     for (var offset = 6; offset < packet.Length; offset += 6)
         True(packet.AsSpan(offset, 6).SequenceEqual(mac));
     Throws<FormatException>(() => WakeOnLanService.CreateMagicPacket("not-a-mac"));
+    Throws<FormatException>(() => WakeOnLanService.CreateMagicPacket("00:00:00:00:00:00"));
+    Throws<FormatException>(() => WakeOnLanService.CreateMagicPacket("01:11:22:33:44:55"));
+    Throws<FormatException>(() => WakeOnLanService.CreateMagicPacket("xyz 00:11:22:33:44:55"));
+    Equal("192.168.1.255", WakeOnLanService.SubnetBroadcast(
+        System.Net.IPAddress.Parse("192.168.1.42"),
+        System.Net.IPAddress.Parse("255.255.255.0"))?.ToString());
+    Equal(null, WakeOnLanService.SubnetBroadcast(
+        System.Net.IPAddress.Parse("192.168.1.42"),
+        System.Net.IPAddress.Parse("255.255.255.255")));
     return Task.CompletedTask;
 }
 

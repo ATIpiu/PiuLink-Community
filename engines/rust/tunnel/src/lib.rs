@@ -669,26 +669,7 @@ async fn establish_path(
         {
             Ok(punch::RendezvousOutcome::Connected(path)) => return Ok(TransportPath::V3(path)),
             Ok(punch::RendezvousOutcome::FallbackToV2) => {}
-            Err(err) if stopping.load(Ordering::Acquire) => return Err(err),
-            Err(_) => {
-                // Fall back to legacy ICE if v3 path fails before peer responds (e.g. legacy proxy/firewall)
-                if !stopping.load(Ordering::Acquire) {
-                    let bound_ref = bound.map(|(iface, binder)| (iface.as_str(), binder.as_ref()));
-                    return ice::rendezvous(
-                        base,
-                        &cfg.lease.lease_id,
-                        &cfg.lease.ticket,
-                        secret,
-                        cfg.role,
-                        host_fp_ref,
-                        bound_ref,
-                        cfg.allow_loopback_test,
-                        stopping,
-                    )
-                    .await
-                    .map(TransportPath::LegacyV2);
-                }
-            }
+            Err(err) => return Err(err),
         }
     }
     let bound_ref = bound.map(|(iface, binder)| (iface.as_str(), binder.as_ref()));

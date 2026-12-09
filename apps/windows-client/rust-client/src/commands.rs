@@ -238,13 +238,20 @@ impl Backend {
                         items,
                     })
                 };
+                let learn_mac = |host: &native_session::PairedHost| {
+                    if !devices::has_mac(target) {
+                        if let Some(mac) = host.read_wake_mac(Some(cancelled)) {
+                            devices::remember_mac(target, &mac, cancelled);
+                        }
+                    }
+                };
                 let catalog = match &route.paired_peer {
-                    Some(peer) => read_catalog(peer),
+                    Some(peer) => read_catalog(peer).inspect(|_| learn_mac(peer)),
                     None => native_session::PairedHost::discover_cancellable(
                         &route.address,
                         Some(cancelled),
                     )
-                    .and_then(|peer| read_catalog(&peer)),
+                    .and_then(|peer| read_catalog(&peer).inspect(|_| learn_mac(&peer))),
                 };
                 return if cancelled.load(Ordering::Acquire) {
                     Ok(Reply::Cancelled)

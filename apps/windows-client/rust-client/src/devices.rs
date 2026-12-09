@@ -14,7 +14,7 @@ mod repository;
 pub(crate) mod routes;
 pub(crate) mod unlock_store;
 
-pub(crate) use network::{is_local_approval_route, DirectInviteError, Invite};
+pub(crate) use network::{is_local_approval_route, magic_packet, DirectInviteError, Invite};
 use repository::Repository;
 
 pub(crate) const DEFAULT_PORT: u16 = 48_989;
@@ -408,6 +408,36 @@ fn handle_device_action(action: Action, cancelled: &AtomicBool) -> Result<Reply,
         }
         _ => Err("此操作不属于设备管理。".into()),
     }
+}
+
+pub(crate) fn has_mac(target: &str) -> bool {
+    let Ok(repo) = Repository::local() else {
+        return false;
+    };
+    let Ok(profiles) = repo.load() else {
+        return false;
+    };
+    repository::find(&profiles, target)
+        .ok()
+        .flatten()
+        .and_then(|p| p.string("macAddress"))
+        .is_some()
+}
+
+pub(crate) fn remember_mac(target: &str, mac: &str, cancelled: &AtomicBool) {
+    let Ok(repo) = Repository::local() else {
+        return;
+    };
+    let _ = repo.mutate(cancelled, |profiles| {
+        if let Some(id) = repository::find(profiles, target)?.and_then(|profile| profile.id()) {
+            if let Some(profile) = profiles.iter_mut().find(|profile| profile.id() == Some(id)) {
+                if profile.string("macAddress").is_none() {
+                    profile.set_mac(mac);
+                }
+            }
+        }
+        Ok(())
+    });
 }
 
 pub(crate) fn save(name: &str, input: &str, cancelled: &AtomicBool) -> Result<Reply, SaveError> {

@@ -11,7 +11,7 @@ use std::{
 pub const STUN_PRIMARY_PORT: u16 = 3478;
 pub const STUN_ALT_PORT: u16 = 3479;
 pub const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
-pub const DEFAULT_STUN_DELAYS_MS: &[u64] = &[200, 350, 500];
+pub const DEFAULT_STUN_DELAYS_MS: &[u64] = &[150, 250, 350];
 
 const DOMESTIC_STUN_FALLBACKS: &[(&str, u16)] = &[
     ("stun.miwifi.com", 3478),
@@ -119,7 +119,7 @@ pub async fn probe_stun_batch(
     let mut results: Vec<Option<SocketAddr>> = vec![None; targets.len()];
     let mut buf = [0u8; 512];
 
-    for &wait_ms in delays_ms {
+    for (attempt_idx, &wait_ms) in delays_ms.iter().enumerate() {
         let mut sent_any = false;
         for (idx, &target) in targets.iter().enumerate() {
             if results[idx].is_some() {
@@ -153,7 +153,10 @@ pub async fn probe_stun_batch(
                 Ok(Err(_)) | Err(_) => break,
             }
         }
-        if results.iter().all(Option::is_some) {
+        if results.iter().all(Option::is_some)
+            || (targets.len() >= 2 && results[0].is_some() && results[1..].iter().any(Option::is_some))
+            || (attempt_idx >= 1 && results.iter().any(Option::is_some))
+        {
             break;
         }
     }
@@ -205,14 +208,25 @@ pub async fn resolve_secondary_stun_v4(extra_stun: &[String], primary_ip: IpAddr
             }
         }
     }
+    let mut set = tokio::task::JoinSet::new();
     for &(host, port) in DOMESTIC_STUN_FALLBACKS {
-        if let Ok(Some(addr)) =
-            tokio::time::timeout(Duration::from_millis(600), resolve_ipv4_addr(host, port)).await
-        {
-            if addr.ip() != primary_ip {
+        set.spawn(async move { resolve_ipv4_addr(host, port).await });
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, set.join_next()).await {
+            Ok(Some(Ok(Some(addr)))) if addr.ip() != primary_ip => {
+                set.abort_all();
                 return Some(addr);
             }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
         }
     }
+    set.abort_all();
     None
 }

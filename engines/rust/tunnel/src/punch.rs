@@ -777,7 +777,7 @@ async fn run_punch_loop(
                         };
                         let peer_srflx = best_v4_srflx(&remote_cands);
                         let local_srflx = probe.v4_srflx.first().copied();
-                        let fresh_enough = started.elapsed() < Duration::from_millis(600);
+                        let fresh_enough = started.elapsed() < Duration::from_millis(1500);
 
                         if mode == SyncMode::PredictDelta {
                             if !local_kind.is_easy_sym()
@@ -1088,6 +1088,12 @@ async fn run_punch_loop(
                                 && (local_kind.is_symmetric() || remote_kind.is_symmetric())
                             {
                                 200
+                            } else if both_v6
+                                && !plausible_lan
+                                && !has_open_or_upnp
+                                && (local_kind.is_symmetric() || remote_kind.is_symmetric())
+                            {
+                                350
                             } else {
                                 1200
                             };

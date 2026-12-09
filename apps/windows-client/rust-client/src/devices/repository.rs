@@ -167,6 +167,10 @@ impl Profile {
         }
     }
 
+    pub(super) fn set_mac(&mut self, mac: &str) {
+        self.0.insert("macAddress".into(), json!(mac));
+    }
+
     fn set_app_favorite(
         &mut self,
         host_id: &str,

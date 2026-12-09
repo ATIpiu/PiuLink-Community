@@ -161,6 +161,10 @@ impl PortableHost {
         } else {
             String::new()
         };
+        let mac = authenticated
+            .then(|| self.platform.wake_mac(local_ip))
+            .flatten()
+            .unwrap_or_else(|| "00:00:00:00:00:00".into());
         format!(
             concat!(
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
@@ -172,7 +176,7 @@ impl PortableHost {
                 "<HttpsPort>{}</HttpsPort>",
                 "<ExternalPort>{}</ExternalPort>",
                 "<MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>",
-                "<mac>00:00:00:00:00:00</mac>",
+                "<mac>{}</mac>",
                 "<LocalIP>{}</LocalIP>",
                 "<ServerCodecModeSupport>{}</ServerCodecModeSupport>",
                 "<PairStatus>{}</PairStatus>",
@@ -187,6 +191,7 @@ impl PortableHost {
             https_port,
             self.port,
             codecs.max_hevc_luma(),
+            mac,
             local_ip,
             codecs.flags(),
             pair_status,

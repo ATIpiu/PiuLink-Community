@@ -90,9 +90,9 @@ public sealed partial class MainWindow
     {
         var host = SelectedHost();
         var endpoint = HostEndpoint.Parse(host.Address);
-        if (IsTunnelEndpoint(endpoint.Host) || MacNetworkWake.NormalizeAddress(host.MacAddress) is not { } mac)
+        if (MacNetworkWake.NormalizeAddress(host.MacAddress) is not { } mac)
         {
-            wakeStatus!.Text = "请先添加主机的局域网地址并保存网卡的 MAC 地址。";
+            wakeStatus!.Text = "请先保存主机网卡的 MAC 地址。";
             return;
         }
         try

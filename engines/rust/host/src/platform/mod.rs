@@ -52,6 +52,49 @@ pub trait HostPlatformBackend: Send + Sync {
     fn trigger_auto_unlock(&self, _credential: zeroize::Zeroizing<String>) -> &'static str {
         "unavailable"
     }
+    fn wake_mac(&self, _local_ip: std::net::IpAddr) -> Option<String> {
+        None
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_valid_unicast_mac(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let hex: String = trimmed.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() != 12
+        || trimmed
+            .chars()
+            .any(|c| !c.is_ascii_hexdigit() && !matches!(c, ':' | '-'))
+    {
+        return None;
+    }
+    let mut bytes = [0u8; 6];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    (bytes != [0; 6] && bytes[0] & 1 == 0).then(|| {
+        bytes
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(":")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_valid_unicast_mac;
+
+    #[test]
+    fn validates_and_normalizes_unicast_mac_addresses() {
+        assert_eq!(
+            parse_valid_unicast_mac("aa:bb:cc:dd:ee:ff\n").as_deref(),
+            Some("AA:BB:CC:DD:EE:FF")
+        );
+        assert_eq!(parse_valid_unicast_mac("00:00:00:00:00:00"), None);
+        assert_eq!(parse_valid_unicast_mac("01:00:5e:00:00:01"), None);
+        assert_eq!(parse_valid_unicast_mac("invalid"), None);
+    }
 }
 
 #[cfg(target_os = "linux")]

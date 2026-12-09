@@ -506,6 +506,16 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "全端同步更新（Windows 0.2.285 / Android 0.3.382 / macOS & Linux ARM64 0.1.31）：全端网络唤醒（WoL）修复、P2P 直连与准备桌面提速、Android 菜单与删除设备修复",
+    tag: "windows-0.2.285",
+    date: "2026-12-09",
+    changes: [
+      "修复全平台 Wake-on-LAN 网络唤醒漏洞：Windows / macOS / Linux / Android 改为枚举所有物理网卡绑定源地址并双发受限广播与子网定向广播（绕过 VPN / TUN / 虚拟网卡拦截），补全 Echo 端口 7 与全零/组播 MAC 校验；Windows 客户端接入配对 /serverinfo 自动补全持久化 MAC，macOS 解除邀请链接设备局域网唤醒拦截，Linux/便携 Host 停止返回全零 MAC。",
+      "大幅压缩 P2P v3 打洞与 Android「准备桌面/连接」耗时：STUN DNS 与多网卡探测改为并发并与 IPv6/UPnP 竞速（缩短阶段延迟、放宽零 RTT 锚点有效期至 1500ms、v3 超时不再回退重跑旧 v2 ICE）；Android 为 P2P 隧道同步预热显示清单与桌面目录，并行化接入许可与清单请求并优先命中本地 applist 缓存。",
+      "修复 Android 主页设备弹窗「三个点」全菜单选项及移除设备点击无响应问题（移除 #p-modal 上阻断事件委托的 stopPropagation），并修复删除设备后后台轮询线程竞态写回导致设备复活的问题。",
+    ],
+  },
+  {
     title: "全端同步更新（Windows 0.2.284 / Android 0.3.381 / macOS & Linux ARM64 0.1.30）：锁屏无感自动解锁、修复「忘记了我的 PIN」断连、macOS/Linux 锁屏输入增强",
     tag: "windows-0.2.284",
     date: "2026-12-09",

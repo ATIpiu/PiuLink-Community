@@ -514,7 +514,7 @@ fn is_local_hint(address: IpAddr) -> bool {
 }
 
 fn wake_ports(port: u16) -> BTreeSet<u16> {
-    [9, 47_009]
+    [7, 9, 47_009]
         .into_iter()
         .chain(
             [9, 10, 11, 13, 21]
@@ -524,25 +524,66 @@ fn wake_ports(port: u16) -> BTreeSet<u16> {
         .collect()
 }
 
+fn subnet_broadcast(address: Ipv4Addr, prefix: u8) -> Option<Ipv4Addr> {
+    if !(1..=30).contains(&prefix) {
+        return None;
+    }
+    let mask = subnet_mask(prefix);
+    Some(Ipv4Addr::from((u32::from(address) & mask) | !mask))
+}
+
 pub(super) fn wake(endpoint: &Endpoint, mac: &str, cancelled: &AtomicBool) -> Result<(), String> {
     let packet = magic_packet(mac).ok_or("此设备保存的 MAC 地址无效。")?;
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(wake_error)?;
-    socket.set_broadcast(true).map_err(wake_error)?;
-    socket
-        .set_write_timeout(Some(Duration::from_millis(200)))
-        .map_err(wake_error)?;
-    let destinations: BTreeSet<_> = [Ipv4Addr::BROADCAST]
-        .into_iter()
-        .chain(host_ipv4(endpoint))
-        .collect();
     let ports = wake_ports(endpoint.port);
     let mut sent = false;
-    for address in destinations {
-        for &port in &ports {
+
+    // Bind per active LAN interface so VPN/TUN or virtual adapters (Clash, WSL, Hyper-V)
+    // do not swallow subnet or limited broadcasts before they reach the physical NIC.
+    if let Ok(interfaces) = ipv4_interfaces() {
+        for iface in interfaces.into_iter().filter(|i| i.active) {
             check_cancelled(cancelled)?;
-            sent |= socket.send_to(&packet, (address, port)).is_ok();
+            let Ok(sock) = UdpSocket::bind((iface.address, 0)) else {
+                continue;
+            };
+            if sock.set_broadcast(true).is_err() {
+                continue;
+            }
+            let _ = sock.set_write_timeout(Some(Duration::from_millis(200)));
+            let mut targets = BTreeSet::from([Ipv4Addr::BROADCAST]);
+            if let Some(bcast) = subnet_broadcast(iface.address, iface.prefix) {
+                targets.insert(bcast);
+            }
+            for target in targets {
+                for &port in &ports {
+                    check_cancelled(cancelled)?;
+                    sent |= sock.send_to(&packet, (target, port)).is_ok();
+                }
+            }
         }
     }
+
+    if let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+        if socket.set_broadcast(true).is_ok() {
+            let _ = socket.set_write_timeout(Some(Duration::from_millis(200)));
+            let mut destinations = BTreeSet::new();
+            if !sent {
+                destinations.insert(Ipv4Addr::BROADCAST);
+            }
+            destinations.extend(
+                host_ipv4(endpoint)
+                    .filter(|ip| !ip.is_loopback() && !ip.is_unspecified()),
+            );
+            for address in destinations {
+                for &port in &ports {
+                    check_cancelled(cancelled)?;
+                    sent |= socket.send_to(&packet, (address, port)).is_ok();
+                }
+            }
+        }
+    } else if !sent {
+        return Err(wake_error(io::Error::other("socket unavailable")));
+    }
+
     if sent {
         Ok(())
     } else {
@@ -554,7 +595,7 @@ fn wake_error(error: io::Error) -> String {
     format!("无法打开网络唤醒套接字（{error}）。")
 }
 
-pub(super) fn magic_packet(mac: &str) -> Option<[u8; 102]> {
+pub(crate) fn magic_packet(mac: &str) -> Option<[u8; 102]> {
     let compact: String = mac.chars().filter(|ch| ch.is_ascii_hexdigit()).collect();
     if compact.len() != 12
         || mac
@@ -566,6 +607,9 @@ pub(super) fn magic_packet(mac: &str) -> Option<[u8; 102]> {
     let mut bytes = [0; 6];
     for (index, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&compact[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    if bytes == [0; 6] || bytes[0] & 1 != 0 {
+        return None;
     }
     let mut packet = [0xff; 102];
     for repeat in packet[6..].chunks_exact_mut(6) {
@@ -720,21 +764,28 @@ mod tests {
 
     #[test]
     fn wake_packet_matches_the_sunshine_ports_and_packet_format() {
-        let packet = magic_packet("33-44-55:66:77:88").unwrap();
+        let packet = magic_packet("32-44-55:66:77:88").unwrap();
         assert_eq!(&packet[..6], &[0xff; 6]);
         assert!(packet[6..]
             .chunks_exact(6)
-            .all(|bytes| bytes == [0x33, 0x44, 0x55, 0x66, 0x77, 0x88]));
-        assert!(magic_packet("different data 33-44-55:66:77:88").is_none());
+            .all(|bytes| bytes == [0x32, 0x44, 0x55, 0x66, 0x77, 0x88]));
+        assert!(magic_packet("different data 32-44-55:66:77:88").is_none());
+        assert!(magic_packet("00:00:00:00:00:00").is_none());
+        assert!(magic_packet("01:11:22:33:44:55").is_none());
+        assert_eq!(
+            subnet_broadcast(Ipv4Addr::new(192, 168, 1, 42), 24),
+            Some(Ipv4Addr::new(192, 168, 1, 255))
+        );
+        assert_eq!(subnet_broadcast(Ipv4Addr::new(192, 168, 1, 42), 32), None);
         assert_eq!(
             wake_ports(crate::devices::DEFAULT_PORT),
-            BTreeSet::from([9, 47_009, 48_998, 48_999, 49_000, 49_002, 49_010])
+            BTreeSet::from([7, 9, 47_009, 48_998, 48_999, 49_000, 49_002, 49_010])
         );
         assert_eq!(
             wake_ports(47_989),
-            BTreeSet::from([9, 47_009, 47_998, 47_999, 48_000, 48_002, 48_010])
+            BTreeSet::from([7, 9, 47_009, 47_998, 47_999, 48_000, 48_002, 48_010])
         );
-        assert_eq!(wake_ports(65_530), BTreeSet::from([9, 47_009]));
+        assert_eq!(wake_ports(65_530), BTreeSet::from([7, 9, 47_009]));
     }
 
     #[test]

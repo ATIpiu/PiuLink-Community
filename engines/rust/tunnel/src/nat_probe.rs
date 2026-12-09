@@ -95,35 +95,45 @@ pub async fn probe_nat_profile(
     let v4_ifaces = factory.local_v4_ifaces();
     let v6_ifaces = factory.local_v6_ifaces();
 
-    // Resolve primary IPv4 and IPv6 STUN endpoints concurrently.
-    let (resolved_v4_p1, stun_v6_target) = if stun_override.is_some() || stun_v6_override.is_some() {
-        let v4_fut = async {
-            if stun_override.is_some() {
-                None
-            } else if let Some(host) = stun_host {
-                resolve_ipv4_addr(host, STUN_PRIMARY_PORT).await
-            } else {
-                None
-            }
+    // Resolve primary IPv4, secondary IPv4, and IPv6 STUN endpoints concurrently.
+    let no_primary = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    let (resolved_v4_p1, stun_v6_target, resolved_v4_sec) =
+        if stun_override.is_some() || stun_v6_override.is_some() {
+            let v4_fut = async {
+                if stun_override.is_some() {
+                    None
+                } else if let Some(host) = stun_host {
+                    resolve_ipv4_addr(host, STUN_PRIMARY_PORT).await
+                } else {
+                    None
+                }
+            };
+            let v6_fut = async {
+                if let Some(ov) = stun_v6_override {
+                    Some(ov)
+                } else if let Some(host) = stun_host {
+                    resolve_ipv6_addr(host, STUN_PRIMARY_PORT).await
+                } else {
+                    None
+                }
+            };
+            let sec_fut = async {
+                if stun_override.is_some() || stun_host.is_none() {
+                    None
+                } else {
+                    resolve_secondary_stun_v4(extra_stun, no_primary).await
+                }
+            };
+            tokio::join!(v4_fut, v6_fut, sec_fut)
+        } else if let Some(host) = stun_host {
+            tokio::join!(
+                resolve_ipv4_addr(host, STUN_PRIMARY_PORT),
+                resolve_ipv6_addr(host, STUN_PRIMARY_PORT),
+                resolve_secondary_stun_v4(extra_stun, no_primary)
+            )
+        } else {
+            (None, None, None)
         };
-        let v6_fut = async {
-            if let Some(ov) = stun_v6_override {
-                Some(ov)
-            } else if let Some(host) = stun_host {
-                resolve_ipv6_addr(host, STUN_PRIMARY_PORT).await
-            } else {
-                None
-            }
-        };
-        tokio::join!(v4_fut, v6_fut)
-    } else if let Some(host) = stun_host {
-        tokio::join!(
-            resolve_ipv4_addr(host, STUN_PRIMARY_PORT),
-            resolve_ipv6_addr(host, STUN_PRIMARY_PORT)
-        )
-    } else {
-        (None, None)
-    };
 
     let mut stun_targets: Vec<SocketAddr> = Vec::new();
     if let Some(ov) = stun_override {
@@ -131,7 +141,7 @@ pub async fn probe_nat_profile(
     } else if let Some(p1) = resolved_v4_p1 {
         stun_targets.push(p1);
         stun_targets.push(SocketAddr::new(p1.ip(), STUN_ALT_PORT));
-        if let Some(sec) = resolve_secondary_stun_v4(extra_stun, p1.ip()).await {
+        if let Some(sec) = resolved_v4_sec.filter(|sec| sec.ip() != p1.ip()) {
             stun_targets.push(sec);
         }
     }
@@ -166,6 +176,7 @@ pub async fn probe_nat_profile(
             Option<SocketAddr>,
         )> = None;
         let mut lan_v4: Vec<SocketAddr> = Vec::new();
+        let mut bound_ifaces = Vec::new();
 
         for (idx, iface) in v4_ifaces.iter().enumerate() {
             let bound_pair = if idx == 0 {
@@ -188,24 +199,56 @@ pub async fn probe_nat_profile(
                 chosen_v4 = Some((s1, iface.clone(), local, Vec::new(), None));
                 break;
             }
-            let s2 = factory.bind_v4(iface.ip, 0, iface.if_index).ok();
-            let primary_target = stun_targets[0];
-            let (batch_res, s2_res) = tokio::join!(
-                probe_stun_batch(s1.as_ref(), &stun_targets, DEFAULT_STUN_DELAYS_MS),
-                async {
-                    if let Some(ref sock2) = s2 {
-                        probe_binding(sock2.as_ref(), primary_target, DEFAULT_STUN_DELAYS_MS).await
-                    } else {
-                        None
+            if bound_ifaces.len() < 3 {
+                bound_ifaces.push((s1, iface.clone(), local));
+            }
+        }
+
+        if chosen_v4.is_none() && !bound_ifaces.is_empty() {
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, (s1, iface, local)) in bound_ifaces.into_iter().enumerate() {
+                let s2 = factory.bind_v4(iface.ip, 0, iface.if_index).ok();
+                let targets = stun_targets.clone();
+                let primary_target = targets[0];
+                set.spawn(async move {
+                    let (batch_res, s2_res) = tokio::join!(
+                        probe_stun_batch(s1.as_ref(), &targets, DEFAULT_STUN_DELAYS_MS),
+                        async {
+                            if let Some(ref sock2) = s2 {
+                                probe_binding(sock2.as_ref(), primary_target, DEFAULT_STUN_DELAYS_MS)
+                                    .await
+                            } else {
+                                None
+                            }
+                        }
+                    );
+                    (idx, s1, iface, local, batch_res, s2_res)
+                });
+            }
+            let mut fallback: Option<(
+                usize,
+                Arc<dyn UdpSocketLike>,
+                V4IfaceAddr,
+                SocketAddr,
+                Vec<Option<SocketAddr>>,
+                Option<SocketAddr>,
+            )> = None;
+            while let Some(res) = set.join_next().await {
+                if let Ok((idx, s1, iface, local, batch_res, s2_res)) = res {
+                    if batch_res.iter().any(Option::is_some) {
+                        chosen_v4 = Some((s1, iface, local, batch_res, s2_res));
+                        set.abort_all();
+                        break;
+                    }
+                    if fallback.as_ref().is_none_or(|(best_idx, ..)| idx < *best_idx) {
+                        fallback = Some((idx, s1, iface, local, batch_res, s2_res));
                     }
                 }
-            );
-            if batch_res.iter().any(Option::is_some) {
-                chosen_v4 = Some((s1, iface.clone(), local, batch_res, s2_res));
-                break;
             }
             if chosen_v4.is_none() {
-                chosen_v4 = Some((s1, iface.clone(), local, batch_res, s2_res));
+                if let Some((_, s1, iface, local, batch_res, s2_res)) = fallback {
+                    chosen_v4 = Some((s1, iface, local, batch_res, s2_res));
+                }
             }
         }
         (chosen_v4, lan_v4)
@@ -257,14 +300,14 @@ pub async fn probe_nat_profile(
 
     let ((chosen_v4, lan_v4), chosen_v6) = tokio::join!(v4_probe_fut, v6_probe_fut);
 
-    // Give UPnP a short 160ms inline budget; if still pending, let punch loop trickle it asynchronously.
+    // Give UPnP a short 60ms inline budget; if still pending, let punch loop trickle it asynchronously.
     let mut v4_upnp: Option<UpnpLease> = None;
     let mut pending_upnp: Option<oneshot::Receiver<Option<UpnpLease>>> = None;
     if let Some(mut rx) = upnp_rx {
         match rx.try_recv() {
             Ok(lease) => v4_upnp = lease,
             Err(oneshot::error::TryRecvError::Empty) => {
-                match tokio::time::timeout(Duration::from_millis(160), &mut rx).await {
+                match tokio::time::timeout(Duration::from_millis(60), &mut rx).await {
                     Ok(Ok(lease)) => v4_upnp = lease,
                     Ok(Err(_)) => {}
                     Err(_) => pending_upnp = Some(rx),

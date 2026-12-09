@@ -89,6 +89,8 @@ public class ComputerManagerService extends Service {
     private static final String PREFS_DISMISSED_MDNS = "dismissed-mdns-hosts";
     private static final String KEY_DISMISSED_MDNS_UUIDS = "uuids";
     private final Object dismissedMdnsLock = new Object();
+    private final Object computerDbLock = new Object();
+    private final java.util.Set<String> removedComputerUuids = java.util.concurrent.ConcurrentHashMap.newKeySet();
     // Give a real Wi-Fi/Ethernet route a bounded chance to answer before an
     // overlay route wins. All candidates are probed concurrently.
     private static final int DIRECT_LAN_PREFERENCE_WINDOW_MS = 750;
@@ -198,53 +200,61 @@ public class ComputerManagerService extends Service {
             activePolls.decrementAndGet();
         }
 
-        if (!newPc && (details.uuid == null || dbManager.getComputerByUUID(details.uuid) == null)) {
-            releaseLocalDatabaseReference();
-            return false;
-        }
-
-        // If it's online, update our persistent state
-        if (details.state == ComputerDetails.State.ONLINE) {
-            ComputerDetails existingComputer = dbManager.getComputerByUUID(details.uuid);
-
-            // Check if it's in the database because it could have been
-            // removed after this was issued
-            if (!newPc && existingComputer == null) {
-                // It's gone
+        String normalizedUuid = details.uuid == null ? null : details.uuid.toLowerCase(java.util.Locale.ROOT);
+        synchronized (computerDbLock) {
+            if (!newPc && (normalizedUuid == null || removedComputerUuids.contains(normalizedUuid) ||
+                    dbManager.getComputerByUUID(details.uuid) == null)) {
                 releaseLocalDatabaseReference();
                 return false;
             }
 
-            // If we already have an entry for this computer in the DB, we must
-            // combine the existing data with this new data (which may be partially available
-            // due to detecting the PC via mDNS) without the saved external address. If we
-            // write to the DB without doing this first, we can overwrite our existing data.
-            if (existingComputer != null) {
-                if (newPc) rememberRoutes(existingComputer);
-                existingComputer.update(details);
-                dbManager.updateComputer(existingComputer);
-            }
-            else {
-                try {
-                    // If the active address is a site-local address (RFC 1918),
-                    // then use STUN to populate the external address field if
-                    // it's not set already.
-                    if (details.remoteAddress == null) {
-                        InetAddress addr = InetAddress.getByName(details.activeAddress.address);
-                        if (addr.isSiteLocalAddress()) {
-                            populateExternalAddress(details);
+            // If it's online, update our persistent state
+            if (details.state == ComputerDetails.State.ONLINE) {
+                ComputerDetails existingComputer = dbManager.getComputerByUUID(details.uuid);
+
+                // Check if it's in the database because it could have been
+                // removed after this was issued
+                if (!newPc && existingComputer == null) {
+                    // It's gone
+                    releaseLocalDatabaseReference();
+                    return false;
+                }
+
+                // If we already have an entry for this computer in the DB, we must
+                // combine the existing data with this new data (which may be partially available
+                // due to detecting the PC via mDNS) without the saved external address. If we
+                // write to the DB without doing this first, we can overwrite our existing data.
+                if (existingComputer != null) {
+                    if (newPc) rememberRoutes(existingComputer);
+                    existingComputer.update(details);
+                    dbManager.updateComputer(existingComputer);
+                }
+                else {
+                    try {
+                        // If the active address is a site-local address (RFC 1918),
+                        // then use STUN to populate the external address field if
+                        // it's not set already.
+                        if (details.remoteAddress == null) {
+                            InetAddress addr = InetAddress.getByName(details.activeAddress.address);
+                            if (addr.isSiteLocalAddress()) {
+                                populateExternalAddress(details);
+                            }
                         }
+                    } catch (UnknownHostException ignored) {}
+
+                    if (normalizedUuid != null && removedComputerUuids.contains(normalizedUuid)) {
+                        releaseLocalDatabaseReference();
+                        return false;
                     }
-                } catch (UnknownHostException ignored) {}
-
-                dbManager.updateComputer(details);
+                    dbManager.updateComputer(details);
+                }
             }
-        }
 
-        // Don't call the listener if this is a failed lookup of a new PC
-        ComputerManagerListener activeListener = listener;
-        if ((!newPc || details.state == ComputerDetails.State.ONLINE) && activeListener != null) {
-            activeListener.notifyComputerUpdated(details);
+            // Don't call the listener if this is a failed lookup of a new PC
+            ComputerManagerListener activeListener = listener;
+            if ((!newPc || details.state == ComputerDetails.State.ONLINE) && activeListener != null) {
+                activeListener.notifyComputerUpdated(details);
+            }
         }
 
         releaseLocalDatabaseReference();
@@ -1057,8 +1067,16 @@ public class ComputerManagerService extends Service {
             // We cannot use runPoll() here because it will attempt to persist the state of the
             // machine before we have loaded a pinned certificate.
             if (alreadyDiscovered || pollComputer(fakeDetails)) {
-                if (!fromAutoDiscovery && fakeDetails.uuid != null) {
-                    clearMdnsDismissed(fakeDetails.uuid);
+                if (fakeDetails.uuid != null) {
+                    String normalizedUuid = fakeDetails.uuid.toLowerCase(java.util.Locale.ROOT);
+                    if (fromAutoDiscovery) {
+                        if (removedComputerUuids.contains(normalizedUuid)) {
+                            return false;
+                        }
+                    } else {
+                        clearMdnsDismissed(fakeDetails.uuid);
+                        removedComputerUuids.remove(normalizedUuid);
+                    }
                 }
                 // See if we have record of this PC to pull its pinned cert. New-host capacity is
                 // reserved until addTuple() completes, closing the race between concurrent mDNS
@@ -1076,7 +1094,8 @@ public class ComputerManagerService extends Service {
                     }
 
                     if (!existingHost) {
-                        if (fromAutoDiscovery && isMdnsDismissed(fakeDetails.uuid)) {
+                        if (fromAutoDiscovery && (isMdnsDismissed(fakeDetails.uuid) ||
+                                (fakeDetails.uuid != null && removedComputerUuids.contains(fakeDetails.uuid.toLowerCase(java.util.Locale.ROOT))))) {
                             return false;
                         }
                         if (!hasCapacityForNewHostLocked()) {
@@ -1171,13 +1190,17 @@ public class ComputerManagerService extends Service {
         if (computer == null || computer.uuid == null) {
             return;
         }
+        String normalizedUuid = computer.uuid.toLowerCase(java.util.Locale.ROOT);
+        removedComputerUuids.add(normalizedUuid);
         markMdnsDismissed(computer.uuid);
         if (!getLocalDatabaseReference()) {
             return;
         }
 
         // Remove it from the database
-        dbManager.deleteComputer(computer);
+        synchronized (computerDbLock) {
+            dbManager.deleteComputer(computer);
+        }
         storeInvitation(computer.uuid, null);
         com.limelight.piulink.access.DeviceAccessFlow.forget(this, computer.uuid);
         ConnectionHistory.forget(this, computer.uuid);
