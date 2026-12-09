@@ -728,6 +728,7 @@ public sealed partial class MainWindow : Window
         var host = SelectedHost();
         if (!await ConfirmAsync(this, "移除电脑", $"移除「{host.Name}」在这台设备上的已保存记录？", "移除记录")) return;
         foreach (var invitation in MacHostInvites(host)) await HostEndpoint.DisconnectInviteAsync(invitation);
+        PiuLink.Client.Core.Storage.UnlockCredentialStore.Remove(host.Id);
         var next = saved.Where(h => h.Id != host.Id).ToList();
         await repository.SaveAsync(next, lifetime.Token);
         saved = next; RenderHosts(); status.Text = "已移除本机的主机记录。";
@@ -1031,6 +1032,12 @@ public sealed partial class MainWindow : Window
             try
             {
                 token.ThrowIfCancellationRequested();
+                if (PiuLink.Client.Core.Storage.UnlockCredentialStore.TryLoad(host.Id, out var unlockCred))
+                {
+                    _ = control is not null
+                        ? control.TriggerAutoUnlockBestEffortAsync(unlockCred, CancellationToken.None)
+                        : GameStreamSessionControl.TriggerAutoUnlockForEndpointAsync(endpoint, unlockCred, CancellationToken.None);
+                }
                 launched = receiver.LaunchExternalStream(endpoint, app, profile, lease,
                     reportLiveStreamMode: reportLiveMode, preferSharedRustClient: preferSharedRust);
             }

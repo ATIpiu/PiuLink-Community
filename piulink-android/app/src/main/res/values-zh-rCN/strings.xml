@@ -589,4 +589,13 @@
     <string name="stream_launch_timeout">主机未及时响应启动请求。</string>
     <string name="stream_launch_tls">无法验证与主机的安全连接。请检查配对和主机身份。</string>
     <string name="stream_launch_unconfirmed">主机未确认桌面已启动。请先查看电脑上的串流状态再重试。</string>
+    <string name="pcview_menu_auto_unlock">锁屏自动解锁密码</string>
+    <string name="pcview_auto_unlock_hint_empty">输入 Windows 锁屏 PIN 或密码</string>
+    <string name="pcview_auto_unlock_hint_saved">输入新密码以覆盖（当前已保存）</string>
+    <string name="pcview_auto_unlock_desc_empty">使用 Android KeyStore 在本机加密保存 Windows 锁屏 PIN 或密码。远控开始时如检测到主机锁屏，将自动输入密码并回车解锁；未锁屏时不会发送任何按键。</string>
+    <string name="pcview_auto_unlock_desc_saved">已为此电脑在本机加密保存解锁密码。输入新密码可更新，或点击“清除”移除。</string>
+    <string name="pcview_auto_unlock_clear">清除</string>
+    <string name="pcview_auto_unlock_saved">已加密保存锁屏自动解锁密码。</string>
+    <string name="pcview_auto_unlock_cleared">已清除锁屏自动解锁密码。</string>
+    <string name="pcview_auto_unlock_save_failed">保存解锁密码失败。</string>
 </resources>

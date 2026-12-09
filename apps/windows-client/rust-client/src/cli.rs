@@ -397,6 +397,7 @@ fn play(
         }
     };
     let address = &route.address;
+    let unlock_credential = profile.and_then(|id| crate::devices::unlock_store::load(id).ok().flatten());
     let one_time_requested = AtomicBool::new(false);
     eprintln!("Streaming {app} from {address}. Close the window or press Ctrl+C to disconnect.");
     match stream::run(
@@ -408,6 +409,7 @@ fn play(
             settings: &settings,
             privacy,
             label: label.as_deref(),
+            unlock_credential: unlock_credential.as_deref().map(String::as_str),
             invite: route.tunnel.as_ref().map(stream::InviteAccess::from_route),
             auto_reconnect: false,
             report_route_failure: false,

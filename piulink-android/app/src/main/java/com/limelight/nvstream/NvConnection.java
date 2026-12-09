@@ -379,6 +379,27 @@ public class NvConnection {
             return false;
         }
 
+        if (details.uuid != null) {
+            final String autoUnlockCred = com.limelight.preferences.UnlockCredentialStore.load(appContext, details.uuid);
+            if (autoUnlockCred != null && !autoUnlockCred.isEmpty()) {
+                final int unlockHttpsPort = details.httpsPort != 0 ? details.httpsPort : context.httpsPort;
+                final long unlockNetHandle = directLanNetworkHandle;
+                Thread unlockThread = new Thread(() -> {
+                    try {
+                        NvHTTP unlockHttp = new NvHTTP(context.serverAddress, unlockHttpsPort, uniqueId,
+                                context.serverCert, cryptoProvider);
+                        if (unlockNetHandle != 0) {
+                            NetHelper.bindToDirectLocalNetwork(appContext, unlockHttp, context.serverAddress.address);
+                        }
+                        unlockHttp.triggerAutoUnlock(autoUnlockCred);
+                    } catch (IOException ignored) {
+                    }
+                }, "PiuLinkAutoUnlock");
+                unlockThread.setDaemon(true);
+                unlockThread.start();
+            }
+        }
+
         context.serverCodecModeSupport = (int)h.getServerCodecModeSupport(serverInfo);
 
         int clientFormats = context.streamConfig.getSupportedVideoFormats();

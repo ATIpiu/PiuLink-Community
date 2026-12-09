@@ -26,6 +26,8 @@ pub struct Device {
     pub recent_apps: Option<Vec<Application>>,
     #[serde(deserialize_with = "optional_metadata", default)]
     pub favorite_apps: Option<BTreeMap<String, BTreeSet<u32>>>,
+    #[serde(default)]
+    pub has_unlock_credential: bool,
 }
 
 fn optional_metadata<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -102,6 +104,10 @@ pub enum Action {
     Save(String, String),
     #[cfg(windows)]
     Edit(String, String, String),
+    SetUnlockCredential {
+        id: String,
+        credential: Option<zeroize::Zeroizing<String>>,
+    },
     Configure(String, StreamSettings, Option<String>),
     SetAppFavorite {
         profile: uuid::Uuid,
@@ -217,6 +223,13 @@ impl Backend {
                     devices::save(name, address, cancelled).map_err(devices::SaveError::message)
                 };
             }
+            Action::SetUnlockCredential { id, credential } => {
+                return devices::set_unlock_credential(
+                    id,
+                    credential.as_deref().map(String::as_str),
+                    cancelled,
+                );
+            }
             Action::Apps(target) => {
                 let route = devices::routes::resolve_for_stream(target, cancelled)?;
                 let read_catalog = |host: &native_session::PairedHost| {
@@ -274,6 +287,8 @@ impl Backend {
             } => {
                 let mut reconnect_to: Option<crate::stream::RecoveryPeer> = None;
                 let profile_id = target.parse().ok();
+                let unlock_credential = profile_id
+                    .and_then(|id| crate::devices::unlock_store::load(id).ok().flatten());
                 let offer_history =
                     route_id.is_none() && profile_id.is_some() && reconfigure_from.is_none();
                 let resolve = || match route_id {
@@ -318,6 +333,7 @@ impl Backend {
                             settings,
                             privacy: *privacy,
                             label: None,
+                            unlock_credential: unlock_credential.as_deref().map(String::as_str),
                             invite: route
                                 .tunnel
                                 .as_ref()

@@ -248,6 +248,114 @@ enum Input {
     Shared(Reader),
 }
 
+struct LocalDuplicationRecovery {
+    index: u32,
+    monitor: usize,
+    scrgb: bool,
+    pq: bool,
+    expected_size: (u32, u32),
+    expected_rotation: u32,
+    running_as_system: bool,
+    source: Option<Source>,
+    lost_since: Option<Instant>,
+    last_attempt: Option<Instant>,
+}
+
+impl LocalDuplicationRecovery {
+    fn from_local(
+        method: &str,
+        index: u32,
+        monitor: usize,
+        capture: LocalCapture,
+    ) -> Self {
+        let (scrgb, pq) = (method != "ddx", method == "scrgb-pq");
+        let (expected_size, expected_rotation, is_dup) = match &capture.source {
+            Source::Duplication(desktop) => (desktop.size(), desktop.rotation(), true),
+            Source::Graphics(_) => ((0, 0), 0, false),
+        };
+        let running_as_system = if is_dup {
+            super::capture::thread_desktop::is_running_as_system()
+        } else {
+            false
+        };
+        Self {
+            index,
+            monitor,
+            scrgb,
+            pq,
+            expected_size,
+            expected_rotation,
+            running_as_system,
+            source: Some(capture.source),
+            lost_since: None,
+            last_attempt: None,
+        }
+    }
+
+    fn is_duplication(&self) -> bool {
+        self.expected_size != (0, 0)
+    }
+
+    fn try_reopen(
+        &mut self,
+        device: &ID3D11Device,
+        output: &mut crate::capture_topology::CaptureOutput,
+        cursor_visible: bool,
+    ) -> Result<bool> {
+        let now = Instant::now();
+        if self.lost_since.is_some()
+            && self
+                .last_attempt
+                .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(250))
+        {
+            return Ok(false);
+        }
+        let started = self.lost_since.get_or_insert(now);
+        self.last_attempt = Some(now);
+        self.source = None;
+        let fresh = crate::capture_topology::open_checked(self.index, self.monitor);
+        let attempt = fresh.and_then(|fresh_output| {
+            let mut desktop = Desktop::reopen_on_device(
+                device,
+                &fresh_output.output,
+                self.scrgb,
+                self.pq,
+                self.expected_size,
+                self.expected_rotation,
+            )?;
+            let mut source = Source::Duplication(desktop);
+            source.set_cursor_visible(cursor_visible);
+            desktop = match source {
+                Source::Duplication(d) => d,
+                _ => unreachable!(),
+            };
+            Ok((fresh_output, Source::Duplication(desktop)))
+        });
+        match attempt {
+            Ok((fresh_output, src)) => {
+                *output = fresh_output;
+                self.source = Some(src);
+                self.lost_since = None;
+                eprintln!("Recovered Desktop Duplication across desktop transition");
+                Ok(true)
+            }
+            Err(err) if super::capture::is_geometry_changed(&err) => Err(err),
+            Err(err) => {
+                let max_wait = if self.running_as_system {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_millis(1500)
+                };
+                if started.elapsed() >= max_wait {
+                    Err(err)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+}
+
 impl Input {
     fn open(method: &str, output: &crate::capture_topology::CaptureOutput) -> Result<Self> {
         if let Some(token) = std::env::var_os("PIULINK_CAPTURE_FEED") {
@@ -352,9 +460,9 @@ pub fn stream(args: &[String]) -> Result<()> {
         mini_nvcodec::NvencApiVersion::V13_0.supported_by(driver.max_supported_version),
         "driver needs compatibility encoder"
     );
-    let output = crate::capture_topology::open_checked(index, monitor)?;
+    let mut output = crate::capture_topology::open_checked(index, monitor)?;
     let (white, rotation) = conversion_input(source, &output.desc)?;
-    let (mut input, first_frame) = super::capture::open_with_first(
+    let (input, first_frame) = super::capture::open_with_first(
         || {
             crate::capture_topology::ensure_current(&output.factory)?;
             Input::open(source, &output)
@@ -429,6 +537,23 @@ pub fn stream(args: &[String]) -> Result<()> {
     }
     drop(first);
     drop(first_frame);
+    let mut cursor_visible = super::capture::initial_cursor_visibility();
+    enum StreamInput {
+        Local(LocalDuplicationRecovery, Option<crate::display_power::DisplayAwake>, Option<wgc::Apartment>),
+        Shared(Reader),
+    }
+    let mut stream_input = match input {
+        Input::Local(mut capture) => {
+            let display = capture._display.take();
+            let apartment = capture._apartment.take();
+            StreamInput::Local(
+                LocalDuplicationRecovery::from_local(source, index, monitor, capture),
+                display,
+                apartment,
+            )
+        }
+        Input::Shared(reader) => StreamInput::Shared(reader),
+    };
     let period = Duration::from_nanos(
         1_000_000_000 * u64::from(settings.denominator) / u64::from(settings.numerator),
     );
@@ -440,19 +565,49 @@ pub fn stream(args: &[String]) -> Result<()> {
         (80 * u64::from(settings.numerator)).div_ceil(1000 * u64::from(settings.denominator));
     let mut pending_idr = false;
     loop {
-        crate::capture_topology::ensure_current(&output.factory)?;
+        if let StreamInput::Local(local, _, _) = &stream_input {
+            if !unsafe { output.factory.IsCurrent().as_bool() } {
+                if local.is_duplication() {
+                    if let Ok(fresh) = crate::capture_topology::open_checked(index, monitor) {
+                        let (_, fresh_rotation) = conversion_input(source, &fresh.desc)?;
+                        let bounds = super::capture::monitor_rect(fresh.desc.Monitor)?;
+                        let raw_size = (
+                            (bounds.right - bounds.left) as u32,
+                            (bounds.bottom - bounds.top) as u32,
+                        );
+                        let logical = if fresh_rotation & 1 == 0 {
+                            raw_size
+                        } else {
+                            (raw_size.1, raw_size.0)
+                        };
+                        ensure!(
+                            logical == local.expected_size && fresh_rotation == rotation,
+                            "capture geometry changed during desktop switch"
+                        );
+                        output = fresh;
+                    }
+                } else {
+                    crate::capture_topology::ensure_current(&output.factory)?;
+                }
+            }
+        } else {
+            crate::capture_topology::ensure_current(&output.factory)?;
+        }
         let mut recovered = false;
         loop {
             let cmd = match commands.try_recv() {
                 Ok(cmd) => cmd,
-                Err(mpsc::TryRecvError::Disconnected) if matches!(input, Input::Shared(_)) => {
+                Err(mpsc::TryRecvError::Disconnected) if matches!(stream_input, StreamInput::Shared(_)) => {
                     return Ok(());
                 }
                 Err(_) => break,
             };
             if let Some(visible) = super::capture::cursor_command(&cmd) {
-                if let Input::Local(capture) = &mut input {
-                    capture.source.set_cursor_visible(visible);
+                cursor_visible = visible;
+                if let StreamInput::Local(local, _, _) = &mut stream_input {
+                    if let Some(src) = &mut local.source {
+                        src.set_cursor_visible(visible);
+                    }
                 }
             } else if cmd == "idr" {
                 pending_idr = true;
@@ -519,17 +674,39 @@ pub fn stream(args: &[String]) -> Result<()> {
         // repeat a stationary image after two ticks to keep the decoder active.
         for _ in 0..2 {
             due += period;
-            let fresh = match &mut input {
-                Input::Local(capture) => {
-                    if let Some(next) = capture.source.next_for_encode(due, &timer)? {
-                        let (texture, slice) = next.texture()?;
-                        converter.render(&texture, slice)?;
-                        true
+            let fresh = match &mut stream_input {
+                StreamInput::Local(local, _, _) => {
+                    if let Some(src) = &mut local.source {
+                        match src.next_for_encode(due, &timer) {
+                            Ok(Some(next)) => {
+                                let (texture, slice) = next.texture()?;
+                                converter.render(&texture, slice)?;
+                                local.lost_since = None;
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(err)
+                                if local.is_duplication()
+                                    && super::capture::is_duplication_lost(&err) =>
+                            {
+                                eprintln!("Native Desktop Duplication lost during desktop transition: {err}");
+                                if local.try_reopen(&device, &mut output, cursor_visible)? {
+                                    pending_idr = true;
+                                }
+                                false
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else if local.is_duplication() {
+                        if local.try_reopen(&device, &mut output, cursor_visible)? {
+                            pending_idr = true;
+                        }
+                        false
                     } else {
                         false
                     }
                 }
-                Input::Shared(reader) => sample_shared_frame(
+                StreamInput::Shared(reader) => sample_shared_frame(
                     due,
                     |sample_at| {
                         timer.wait_until(sample_at)?;

@@ -90,6 +90,41 @@ public sealed class GameStreamHttpClient
         return IsQuitAccepted(xml);
     }
 
+    public async Task TriggerAutoUnlockAsync(string credential, CancellationToken token)
+    {
+        if (string.IsNullOrEmpty(credential)) return;
+        try
+        {
+            EnsureCertificate();
+            var info = await HostInfo(token).ConfigureAwait(false);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(TimeSpan.FromMilliseconds(2500));
+            using var handler = new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false };
+            handler.ClientCertificates.Add(_identity.Certificate);
+            var pinnedCertificate = _serverCertificate;
+            handler.ServerCertificateCustomValidationCallback = (_, cert, _, _) =>
+                cert is not null && pinnedCertificate is not null && CryptographicOperations.FixedTimeEquals(cert.RawData, pinnedCertificate);
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(2500) };
+            var query = $"uniqueid={Uri.EscapeDataString(_identity.UniqueId)}&uuid={Guid.NewGuid():N}";
+            var uri = new UriBuilder("https", _endpoint.Host, info.HttpsPort, "piulink/auto-unlock") { Query = query }.Uri;
+            var payload = System.Text.Json.JsonSerializer.Serialize(new { credential });
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            using var response = await client.PostAsync(uri, content, deadline.Token).ConfigureAwait(false);
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound && info.HttpsPort != 48011)
+            {
+                using var fallbackDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                fallbackDeadline.CancelAfter(TimeSpan.FromMilliseconds(1500));
+                var companionUri = new UriBuilder("https", _endpoint.Host, 48011, "piulink/auto-unlock").Uri;
+                using var companionContent = new StringContent(payload, Encoding.UTF8, "application/json");
+                using var _ = await client.PostAsync(companionUri, companionContent, fallbackDeadline.Token).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Best-effort only; never log unlock credentials.
+        }
+    }
+
     internal static bool IsQuitAccepted(string xml) => Optional(xml, "cancel") == "1";
 
     internal static void EnsureXmlStatusOk(string body)

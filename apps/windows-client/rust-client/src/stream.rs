@@ -69,6 +69,7 @@ pub(crate) struct StreamRequest<'a> {
     pub settings: &'a StreamSettings,
     pub privacy: bool,
     pub label: Option<&'a str>,
+    pub unlock_credential: Option<&'a str>,
     pub invite: Option<InviteAccess<'a>>,
     pub auto_reconnect: bool,
     pub report_route_failure: bool,
@@ -344,6 +345,9 @@ fn run_stream(
             &newly_paired
         }
     };
+    if let Some(credential) = request.unlock_credential {
+        host.trigger_auto_unlock(credential, Some(cancel));
+    }
     (request.on_progress)("正在准备主机显示器…");
     let inventory = Inventory::read(host, port, Instant::now() + Duration::from_secs(15), cancel)
         .inspect_err(|_| log_failure(cancel, "connect.control"))?;

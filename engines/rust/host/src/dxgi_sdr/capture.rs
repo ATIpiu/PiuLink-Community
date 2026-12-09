@@ -25,10 +25,10 @@ use windows_sys::Win32::UI::HiDpi::{
 #[path = "capture_wake.rs"]
 mod capture_wake;
 #[path = "thread_desktop.rs"]
-mod thread_desktop;
+pub(super) mod thread_desktop;
 
 #[derive(Debug)]
-struct DuplicationLost(&'static str, HRESULT);
+pub(super) struct DuplicationLost(&'static str, HRESULT);
 
 impl std::fmt::Display for DuplicationLost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,6 +36,26 @@ impl std::fmt::Display for DuplicationLost {
     }
 }
 impl std::error::Error for DuplicationLost {}
+
+#[derive(Debug)]
+struct GeometryChanged;
+
+impl std::fmt::Display for GeometryChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Desktop Duplication output geometry changed")
+    }
+}
+impl std::error::Error for GeometryChanged {}
+
+#[allow(dead_code)]
+pub(super) fn is_duplication_lost(error: &anyhow::Error) -> bool {
+    error.is::<DuplicationLost>()
+}
+
+#[allow(dead_code)]
+pub(super) fn is_geometry_changed(error: &anyhow::Error) -> bool {
+    error.is::<GeometryChanged>()
+}
 
 pub(super) fn open_with_first<S, F>(
     mut open: impl FnMut() -> Result<S>,
@@ -135,9 +155,11 @@ fn classify_acquisition(status: HRESULT) -> Acquisition {
     match status {
         S_OK => Acquisition::Frame,
         DXGI_ERROR_WAIT_TIMEOUT => Acquisition::Timeout,
-        DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_ACCESS_DENIED | DUPLICATION_WAIT_ABANDONED => {
-            Acquisition::Reinitialize
-        }
+        DXGI_ERROR_ACCESS_LOST
+        | DXGI_ERROR_ACCESS_DENIED
+        | DXGI_ERROR_SESSION_DISCONNECTED
+        | DUPLICATION_WAIT_ABANDONED => Acquisition::Reinitialize,
+        _ if status == windows::Win32::Foundation::E_ACCESSDENIED => Acquisition::Reinitialize,
         _ => Acquisition::Error,
     }
 }
@@ -193,10 +215,6 @@ impl Desktop {
         scrgb: bool,
         hdr: bool,
     ) -> Result<Self> {
-        let mut thread_desktop = thread_desktop::Binding::new();
-        thread_desktop.follow_input();
-        // DuplicateOutput1 can reject a high-density output from a DPI-unaware thread.
-        let _dpi = DpiContext::per_monitor();
         let mut device = None;
         unsafe {
             D3D11CreateDevice(
@@ -213,6 +231,48 @@ impl Desktop {
         }
         let device = device.context("missing Desktop Duplication D3D11 device")?;
         super::scheduling::tune(adapter, &device);
+        Self::open_with_device(device, output, scrgb, hdr, None)
+    }
+
+    #[allow(dead_code)]
+    pub fn reopen_on_device(
+        device: &ID3D11Device,
+        output: &IDXGIOutput,
+        scrgb: bool,
+        hdr: bool,
+        expected_size: (u32, u32),
+        expected_rotation: u32,
+    ) -> Result<Self> {
+        Self::open_with_device(
+            device.clone(),
+            output,
+            scrgb,
+            hdr,
+            Some((expected_size, expected_rotation)),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    #[allow(dead_code)]
+    pub fn rotation(&self) -> u32 {
+        self.rotation
+    }
+
+    fn open_with_device(
+        device: ID3D11Device,
+        output: &IDXGIOutput,
+        scrgb: bool,
+        hdr: bool,
+        expected: Option<((u32, u32), u32)>,
+    ) -> Result<Self> {
+        let mut thread_desktop = thread_desktop::Binding::new();
+        thread_desktop.follow_input();
+        // DuplicateOutput1 can reject a high-density output from a DPI-unaware thread.
+        let _dpi = DpiContext::per_monitor();
         let context = unsafe { device.GetImmediateContext()? };
         let unknown: IUnknown = device.cast()?;
         let required = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0
@@ -251,15 +311,19 @@ impl Desktop {
         // The DXGI output can cache logical coordinates from the factory's DPI context.
         let monitor = monitor_rect(output.Monitor)?;
         let (width, height) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
-        ensure!(
-            rotation < 4 && width > 0 && height > 0 && output.Rotation == dup.Rotation,
-            "Desktop Duplication output changed"
-        );
+        if !(rotation < 4 && width > 0 && height > 0 && output.Rotation == dup.Rotation) {
+            return Err(GeometryChanged.into());
+        }
         let size = if rotation & 1 == 0 {
             (width as u32, height as u32)
         } else {
             (height as u32, width as u32)
         };
+        if let Some((expected_size, expected_rotation)) = expected {
+            if size != expected_size || rotation != expected_rotation {
+                return Err(GeometryChanged.into());
+            }
+        }
         Ok(Self {
             duplication,
             device,

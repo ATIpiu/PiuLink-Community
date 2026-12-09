@@ -52,8 +52,10 @@ import com.limelight.nvstream.jni.MoonBridge;
 import okhttp3.ConnectionPool;
 import okhttp3.ConnectionSpec;
 import okhttp3.HttpUrl;
+import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
+import okhttp3.RequestBody;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
 import okhttp3.TlsVersion;
@@ -774,5 +776,52 @@ public class NvHTTP {
         }
 
         return true;
+    }
+
+    public void triggerAutoUnlock(String credential) {
+        if (credential == null || credential.isEmpty() || serverCert == null) {
+            return;
+        }
+        try {
+            org.json.JSONObject json = new org.json.JSONObject();
+            json.put("credential", credential);
+            HttpUrl baseHttpsUrl = getHttpsUrl(true);
+            HttpUrl url = baseHttpsUrl.newBuilder()
+                    .addPathSegment("piulink")
+                    .addPathSegment("auto-unlock")
+                    .build();
+            RequestBody body = RequestBody.create(
+                    MediaType.parse("application/json; charset=utf-8"),
+                    json.toString());
+            Request request = new Request.Builder()
+                    .url(url)
+                    .post(body)
+                    .build();
+            OkHttpClient client = performAndroidTlsHack(httpClientShortConnectTimeout)
+                    .newBuilder()
+                    .callTimeout(2, TimeUnit.SECONDS)
+                    .build();
+            try (Response resp = client.newCall(request).execute()) {
+                if (resp.code() == 404 && httpsPort != 48011) {
+                    HttpUrl companionUrl = baseHttpsUrl.newBuilder()
+                            .port(48011)
+                            .addPathSegment("piulink")
+                            .addPathSegment("auto-unlock")
+                            .build();
+                    RequestBody fallbackBody = RequestBody.create(
+                            MediaType.parse("application/json; charset=utf-8"),
+                            json.toString());
+                    Request fallbackReq = new Request.Builder()
+                            .url(companionUrl)
+                            .post(fallbackBody)
+                            .build();
+                    try (Response ignored = client.newCall(fallbackReq).execute()) {
+                        // Best-effort Companion fallback for Sunshine-backed Linux hosts.
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Best-effort only; never log unlock credentials.
+        }
     }
 }

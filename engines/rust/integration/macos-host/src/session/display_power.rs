@@ -131,6 +131,13 @@ pub(super) fn display_can_stay_awake(display: u32) -> bool {
     }
 }
 
+pub(crate) fn screen_locked() -> bool {
+    let Some(session) = OwnedCf::new(unsafe { CGSessionCopyCurrentDictionary() }) else {
+        return false;
+    };
+    unsafe { session.get(c"CGSSessionScreenIsLocked") == Some(kCFBooleanTrue) }
+}
+
 pub(crate) fn wake_display() -> bool {
     let now = Instant::now();
     {

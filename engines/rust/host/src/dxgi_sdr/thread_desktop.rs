@@ -2,16 +2,18 @@ use std::{io, ptr};
 use windows_sys::Win32::System::{
     StationsAndDesktops::{
         CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
-        SetThreadDesktop, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, HDESK,
-        UOI_NAME,
+        SetThreadDesktop, DESKTOP_CREATEWINDOW, DESKTOP_JOURNALPLAYBACK, DESKTOP_READOBJECTS,
+        DESKTOP_WRITEOBJECTS, HDESK, UOI_NAME,
     },
     Threading::GetCurrentThreadId,
 };
 
 const CAPTURE_DESKTOP_ACCESS: u32 = DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW;
 #[allow(dead_code)]
-pub(crate) const INPUT_DESKTOP_ACCESS: u32 =
-    DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW;
+pub(crate) const INPUT_DESKTOP_ACCESS: u32 = DESKTOP_READOBJECTS
+    | DESKTOP_WRITEOBJECTS
+    | DESKTOP_CREATEWINDOW
+    | DESKTOP_JOURNALPLAYBACK;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,13 +79,13 @@ fn name(handle: HDESK) -> io::Result<Vec<u16>> {
 
 /// Holds a desktop assigned to the current user capture thread. The borrowed
 /// original handle comes from GetThreadDesktop and is never closed here.
-pub(super) struct Binding {
+pub(crate) struct Binding {
     original: HDESK,
     attached: Option<DesktopHandle>,
 }
 
 impl Binding {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             original: current(),
             attached: None,
@@ -91,8 +93,10 @@ impl Binding {
     }
 
     #[allow(dead_code)]
-    pub(super) fn follow_input(&mut self) {
-        let _ = self.follow_input_with_access(CAPTURE_DESKTOP_ACCESS);
+    pub(crate) fn follow_input(&mut self) {
+        if self.sync_input_with_access(CAPTURE_DESKTOP_ACCESS) == SyncStatus::AccessDenied {
+            let _ = self.sync_input_with_access(DESKTOP_READOBJECTS);
+        }
     }
 
     #[allow(dead_code)]
@@ -148,6 +152,47 @@ impl Drop for Binding {
                 io::Error::last_os_error()
             );
         }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_running_as_system() -> bool {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, IsWellKnownSid, TokenUser, WinLocalSystemSid, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut raw_token = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) == 0 || raw_token.is_null() {
+            return false;
+        }
+        let token = OwnedHandle::from_raw_handle(raw_token);
+        let mut needed = 0u32;
+        GetTokenInformation(
+            std::os::windows::io::AsRawHandle::as_raw_handle(&token),
+            TokenUser,
+            ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+        if needed == 0 {
+            return false;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(
+            std::os::windows::io::AsRawHandle::as_raw_handle(&token),
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        ) == 0
+        {
+            return false;
+        }
+        let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+        !user.User.Sid.is_null() && IsWellKnownSid(user.User.Sid, WinLocalSystemSid) != 0
     }
 }
 

@@ -146,37 +146,47 @@ fn run() -> Result<()> {
         "unsupported capture parameters"
     );
     let _apartment = wgc_mode.is_some().then(wgc::Apartment::initialize).transpose()?;
-    let capture_topology::CaptureOutput { factory, adapter, output, desc, .. } =
-        capture_topology::open_checked(index, monitor.parse()?)?;
+    let monitor_handle = monitor.parse::<usize>()?;
+    let mut current_output = capture_topology::open_checked(index, monitor_handle)?;
     let _display_awake = display_power::DisplayAwake::acquire();
     let scale = if scrgb && !pq {
-        white::white_scale(&desc.DeviceName).context("SDR white unavailable for selected output")?
+        white::white_scale(&current_output.desc.DeviceName)
+            .context("SDR white unavailable for selected output")?
     } else {
         1.0
     };
     let rotation = if wgc_mode.is_some() {
         0
     } else {
-        (4 - desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32
+        (4 - current_output.desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32
     };
     let desired_cursor = raw_cursor_control();
     let mut current_cursor = desired_cursor.load(Ordering::Relaxed);
-    let (mut desktop, first_frame) = capture::open_with_first(
+    let (desktop_initial, first_frame) = capture::open_with_first(
         || {
-            capture_topology::ensure_current(&factory)?;
+            capture_topology::ensure_current(&current_output.factory)?;
             if let Some(mode) = wgc_mode {
                 Ok(capture::Source::Graphics(wgc::Capture::open(
-                    &adapter, desc.Monitor, mode.captures_linear(), current_cursor,
+                    &current_output.adapter,
+                    current_output.desc.Monitor,
+                    mode.captures_linear(),
+                    current_cursor,
                 )?))
             } else {
-                let mut source = capture::Source::Duplication(capture::Desktop::open(&adapter, &output, scrgb, pq)?);
+                let mut source = capture::Source::Duplication(capture::Desktop::open(
+                    &current_output.adapter,
+                    &current_output.output,
+                    scrgb,
+                    pq,
+                )?);
                 source.set_cursor_visible(current_cursor);
                 Ok(source)
             }
         },
-        |source, start| source.first_frame(desc.Monitor, start),
+        |source, start| source.first_frame(current_output.desc.Monitor, start),
     )?;
     let (first, slice) = first_frame.texture()?;
+    let device = unsafe { first.GetDevice()? };
     let color = colorspace::Colorspace::from_client(csc, i32::from(main10), pq);
     let converter = gpu::Converter::raw(&first, width, height, color, scale, rotation, chroma444)?;
     let stdout_lock = std::io::stdout().lock();
@@ -185,21 +195,132 @@ fn run() -> Result<()> {
     converter.render(&first, slice)?;
     drop(first_frame);
     drop(first);
+    let running_as_system = capture::thread_desktop::is_running_as_system();
+    let expected_dup = match &desktop_initial {
+        capture::Source::Duplication(d) => Some((d.size(), d.rotation())),
+        capture::Source::Graphics(_) => None,
+    };
+    let mut desktop = Some(desktop_initial);
+    let mut lost_since: Option<Instant> = None;
+    let mut last_reopen: Option<Instant> = None;
+    let try_reopen_dup = |desktop: &mut Option<capture::Source>,
+                              lost_since: &mut Option<Instant>,
+                              last_reopen: &mut Option<Instant>,
+                              current_output: &mut capture_topology::CaptureOutput,
+                              cursor_visible: bool| -> Result<()> {
+        let Some((exp_size, exp_rot)) = expected_dup else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if lost_since.is_some()
+            && last_reopen
+                .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(250))
+        {
+            return Ok(());
+        }
+        let started = lost_since.get_or_insert(now);
+        *last_reopen = Some(now);
+        *desktop = None;
+        let fresh = capture_topology::open_checked(index, monitor_handle);
+        match fresh.and_then(|o| {
+            let d = capture::Desktop::reopen_on_device(
+                &device,
+                &o.output,
+                scrgb,
+                pq,
+                exp_size,
+                exp_rot,
+            )?;
+            let mut src = capture::Source::Duplication(d);
+            src.set_cursor_visible(cursor_visible);
+            Ok((o, src))
+        }) {
+            Ok((o, src)) => {
+                *current_output = o;
+                *desktop = Some(src);
+                *lost_since = None;
+            }
+            Err(err) if capture::is_geometry_changed(&err) => return Err(err),
+            Err(err) => {
+                let max_wait = if running_as_system {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_millis(1500)
+                };
+                if started.elapsed() >= max_wait {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    };
     let timer = windows_timer::Timer::open().context("creating capture deadline timer")?;
     let mut due = Instant::now();
     loop {
-        capture_topology::ensure_current(&factory)?;
+        if !unsafe { current_output.factory.IsCurrent().as_bool() } {
+            if let Some((exp_size, exp_rot)) = expected_dup {
+                if let Ok(fresh) = capture_topology::open_checked(index, monitor_handle) {
+                    let fresh_rot = (4 - fresh.desc.Rotation.0.saturating_sub(1)).rem_euclid(4) as u32;
+                    let bounds = capture::monitor_rect(fresh.desc.Monitor)?;
+                    let raw = (
+                        (bounds.right - bounds.left) as u32,
+                        (bounds.bottom - bounds.top) as u32,
+                    );
+                    let logical = if fresh.desc.Rotation.0.saturating_sub(1) & 1 == 0 {
+                        raw
+                    } else {
+                        (raw.1, raw.0)
+                    };
+                    ensure!(
+                        logical == exp_size
+                            && (fresh.desc.Rotation.0.saturating_sub(1) as u32) == exp_rot
+                            && fresh_rot == rotation,
+                        "capture geometry changed during desktop switch"
+                    );
+                    current_output = fresh;
+                }
+            } else {
+                capture_topology::ensure_current(&current_output.factory)?;
+            }
+        }
         converter.read(&mut out)?;
         out.flush()?;
         due += period;
         let desired = desired_cursor.load(Ordering::Relaxed);
         if desired != current_cursor {
-            desktop.set_cursor_visible(desired);
+            if let Some(src) = &mut desktop {
+                src.set_cursor_visible(desired);
+            }
             current_cursor = desired;
         }
-        if let Some(frame) = desktop.next_for_encode(due, &timer)? {
-            let (texture, slice) = frame.texture()?;
-            converter.render(&texture, slice)?;
+        if let Some(src) = &mut desktop {
+            match src.next_for_encode(due, &timer) {
+                Ok(Some(frame)) => {
+                    let (texture, slice) = frame.texture()?;
+                    converter.render(&texture, slice)?;
+                    lost_since = None;
+                }
+                Ok(None) => {}
+                Err(err) if expected_dup.is_some() && capture::is_duplication_lost(&err) => {
+                    eprintln!("Raw Desktop Duplication lost during desktop transition: {err}");
+                    try_reopen_dup(
+                        &mut desktop,
+                        &mut lost_since,
+                        &mut last_reopen,
+                        &mut current_output,
+                        current_cursor,
+                    )?;
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            try_reopen_dup(
+                &mut desktop,
+                &mut lost_since,
+                &mut last_reopen,
+                &mut current_output,
+                current_cursor,
+            )?;
         }
         let now = Instant::now();
         if now >= due + period {

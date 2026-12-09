@@ -117,22 +117,10 @@ impl InputSink for LinuxX11Input {
 
     fn key_event(&mut self, vk_code: u16, down: bool) {
         let action = if down { "keydown" } else { "keyup" };
-        let keysym = match vk_code {
-            0x08 => "BackSpace".to_owned(),
-            0x09 => "Tab".to_owned(),
-            0x0D => "Return".to_owned(),
-            0x1B => "Escape".to_owned(),
-            0x20 => "space".to_owned(),
-            0x25 => "Left".to_owned(),
-            0x26 => "Up".to_owned(),
-            0x27 => "Right".to_owned(),
-            0x28 => "Down".to_owned(),
-            c if (0x30..=0x39).contains(&c) || (0x41..=0x5A).contains(&c) => {
-                (c as u8 as char).to_ascii_lowercase().to_string()
-            }
-            _ => return,
+        let Some(keysym) = super::linux_keysym::vk_to_x11_keysym(vk_code) else {
+            return;
         };
-        self.send_cmd(&format!("{action} {keysym}"), &[action, &keysym]);
+        self.send_cmd(&format!("{action} {keysym}"), &[action, keysym]);
     }
 }
 
@@ -260,5 +248,13 @@ impl HostPlatformBackend for LinuxHostBackend {
     fn open_input_sink(&self) -> Box<dyn InputSink> {
         let display = env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
         Box::new(LinuxX11Input::new(display))
+    }
+
+    fn is_screen_locked(&self) -> bool {
+        super::linux_unlock::is_screen_locked()
+    }
+
+    fn trigger_auto_unlock(&self, credential: zeroize::Zeroizing<String>) -> &'static str {
+        super::linux_unlock::trigger(credential)
     }
 }

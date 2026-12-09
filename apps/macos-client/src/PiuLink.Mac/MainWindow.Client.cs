@@ -563,6 +563,8 @@ public sealed partial class MainWindow
         Item("打开应用列表", () => openLibrary(true));
         Item("授权并连接", () => _ = Run(AuthorizeHostAsync, "pair"));
         Item("编辑备注", () => _ = Run(EditMacDeviceRemarkAsync));
+        Item(PiuLink.Client.Core.Storage.UnlockCredentialStore.Has(hostId) ? "锁屏自动解锁密码（已保存）" : "锁屏自动解锁密码",
+            () => _ = Run(EditMacUnlockCredentialAsync));
         Item("主机屏幕", () =>
         {
             macClientRoutes["画面与输入"].IsChecked = true;
@@ -736,6 +738,61 @@ public sealed partial class MainWindow
         apps.ItemsSource = currentApps;
         apps.SelectedItem = selectedApp;
         status.Text = remark is null ? "已恢复设备原名称。" : "已保存设备备注。";
+    }
+
+    private async Task EditMacUnlockCredentialAsync()
+    {
+        var host = SelectedHost();
+        bool hasSaved = PiuLink.Client.Core.Storage.UnlockCredentialStore.Has(host.Id);
+        var dialog = new Window
+        {
+            Title = "锁屏自动解锁密码", Width = 440, SizeToContent = SizeToContent.Height,
+            CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+        };
+        var input = new TextBox
+        {
+            PasswordChar = '•',
+            MaxLength = 128,
+            Watermark = hasSaved ? "输入新密码以更新（当前已保存）" : "输入 Windows 锁屏 PIN 或密码",
+        };
+        AutomationProperties.SetName(input, "锁屏自动解锁密码");
+        bool clearRequested = false;
+        var save = ClientButton("保存密码", () => dialog.Close(true), primary: true);
+        save.IsDefault = true;
+        var clear = ClientButton("清除密码", () => { clearRequested = true; dialog.Close(true); });
+        clear.IsVisible = hasSaved;
+        var cancel = ClientButton("取消", () => dialog.Close(false));
+        cancel.IsCancel = true;
+        dialog.Content = new Border
+        {
+            Classes = { "dialog" },
+            Child = new StackPanel { Spacing = 14, Children =
+            {
+                new TextBlock { Text = host.DisplayName, Classes = { "dialog-title" } },
+                new TextBlock
+                {
+                    Text = hasSaved
+                        ? "已加密保存在本机钥匙串中。远控开始时若检测到主机锁屏，将自动输入密码并回车解锁；未锁屏时不会发送任何按键。"
+                        : "在本机钥匙串加密保存此电脑的 Windows 锁屏 PIN 或登录密码后，远控遇到锁屏将自动唤醒并解锁。密码不会上传到远端电脑。",
+                    Classes = { "hint" },
+                    TextWrapping = TextWrapping.Wrap,
+                },
+                Label("Windows 锁屏 PIN 或密码", input),
+                Flow(cancel, clear, save),
+            } },
+        };
+        dialog.Opened += (_, _) => input.Focus();
+        if (!await dialog.ShowDialog<bool>(this) || closed) return;
+        if (clearRequested)
+        {
+            PiuLink.Client.Core.Storage.UnlockCredentialStore.Remove(host.Id);
+            status.Text = "已清除该电脑的锁屏自动解锁密码。";
+            return;
+        }
+        var entered = input.Text ?? string.Empty;
+        if (entered.Length == 0) return;
+        PiuLink.Client.Core.Storage.UnlockCredentialStore.Save(host.Id, entered);
+        status.Text = "已加密保存锁屏自动解锁密码。";
     }
 
     private static void SetClientPageHeader(StackPanel page, params Control[] actions)

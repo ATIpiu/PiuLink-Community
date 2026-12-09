@@ -37,6 +37,8 @@ mod applications;
 #[cfg(target_os = "macos")]
 mod audio;
 #[cfg(target_os = "macos")]
+mod auto_unlock;
+#[cfg(target_os = "macos")]
 mod clipboard;
 #[cfg(target_os = "macos")]
 #[path = "../../../host/src/codec_support.rs"]

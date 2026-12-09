@@ -48,6 +48,8 @@ mod audio_format;
 #[cfg(windows)]
 mod audio_route;
 #[cfg(windows)]
+mod auto_unlock;
+#[cfg(windows)]
 mod colorspace;
 #[cfg(windows)]
 mod codec;
@@ -274,6 +276,11 @@ impl Host {
         let (current_app, _) = self.sessions.status();
         let codecs = self.video_support()?;
         let mac = adapter_mac::server_info_mac(authenticated, local);
+        let locked_tag = if authenticated {
+            format!("<PiuLinkLocked>{}</PiuLinkLocked>", u8::from(auto_unlock::can_auto_unlock()))
+        } else {
+            String::new()
+        };
         Ok(format!(
             concat!(
                 "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
@@ -282,7 +289,7 @@ impl Host {
                 "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>{}</mac>",
                 "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
                 "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport>",
-                "<MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC><piulink_control>1</piulink_control>"
+                "<MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC><piulink_control>1</piulink_control>{}"
             ),
             escape(&self.name),
             escape(&self.identity.id),
@@ -298,7 +305,7 @@ impl Host {
             } else {
                 "SUNSHINE_SERVER_FREE"
             },
-            codecs.flags(), codecs.max_hevc_luma()
+            codecs.flags(), codecs.max_hevc_luma(), locked_tag
         ))
     }
 
@@ -321,27 +328,82 @@ impl Host {
             ensure!(n > 0, "connection closed");
             header.extend_from_slice(&chunk[..n]);
         }
-        let mut fields = [httparse::EMPTY_HEADER; 48];
-        let mut req = httparse::Request::new(&mut fields);
-        ensure!(
-            req.parse(&header)?.is_complete() && req.method == Some("GET"),
-            "expected GET"
-        );
-        let target = req.path.context("missing request target")?;
-        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let method_is_post;
+        let path_owned: String;
         let mut q = Query::new();
-        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        let content_length;
+        let body_offset;
+        {
+            let mut fields = [httparse::EMPTY_HEADER; 48];
+            let mut req = httparse::Request::new(&mut fields);
+            let httparse::Status::Complete(offset) = req.parse(&header)? else {
+                anyhow::bail!("incomplete HTTP request");
+            };
+            body_offset = offset;
+            let method = req.method.context("missing HTTP method")?;
+            let target = req.path.context("missing request target")?;
+            let (p, query) = target.split_once('?').unwrap_or((target, ""));
             ensure!(
-                q.insert(key.to_ascii_lowercase(), value.into_owned())
-                    .is_none(),
-                "duplicate parameter"
+                method == "GET" || (method == "POST" && p == "/piulink/auto-unlock"),
+                "unexpected HTTP method"
             );
+            method_is_post = method == "POST";
+            path_owned = p.to_owned();
+            content_length = req
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case("content-length"))
+                .and_then(|h| std::str::from_utf8(h.value).ok())
+                .and_then(|s| s.trim().parse::<usize>().ok());
+            for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+                ensure!(
+                    q.insert(key.to_ascii_lowercase(), value.into_owned())
+                        .is_none(),
+                    "duplicate parameter"
+                );
+            }
         }
+        let path = path_owned.as_str();
         let authenticated = match owner {
             Some(owner) => self.identity.authorized(owner)?,
             None => false,
         };
         let (code, body) = match path {
+            "/piulink/auto-unlock" if method_is_post => {
+                if !authenticated {
+                    (403, String::new())
+                } else {
+                    const MAX_UNLOCK_BODY: usize = 512;
+                    let total_len = content_length.unwrap_or(0);
+                    if total_len == 0 || total_len > MAX_UNLOCK_BODY {
+                        (400, "<auto_unlock>invalid</auto_unlock>".into())
+                    } else {
+                        let mut raw_body = zeroize::Zeroizing::new(Vec::with_capacity(total_len));
+                        let already = &header[body_offset..];
+                        let take_now = already.len().min(total_len);
+                        raw_body.extend_from_slice(&already[..take_now]);
+                        if raw_body.len() < total_len {
+                            let start = raw_body.len();
+                            raw_body.resize(total_len, 0);
+                            stream.read_exact(&mut raw_body[start..])?;
+                        }
+                        header.fill(0);
+                        chunk.fill(0);
+                        #[derive(serde::Deserialize)]
+                        struct AutoUnlockBody {
+                            credential: String,
+                        }
+                        match serde_json::from_slice::<AutoUnlockBody>(&raw_body) {
+                            Ok(payload) if auto_unlock::valid_credential(&payload.credential) => {
+                                let outcome =
+                                    auto_unlock::trigger(zeroize::Zeroizing::new(payload.credential));
+                                (200, format!("<auto_unlock>{}</auto_unlock>", outcome.as_str()))
+                            }
+                            _ => (400, "<auto_unlock>invalid</auto_unlock>".into()),
+                        }
+                    }
+                }
+            }
             "/serverinfo" => (
                 200,
                 self.server_info(authenticated, q.contains_key("uniqueid"), local)?,

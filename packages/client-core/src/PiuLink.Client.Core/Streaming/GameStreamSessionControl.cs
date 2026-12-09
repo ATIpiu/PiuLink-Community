@@ -133,6 +133,45 @@ public sealed class GameStreamSessionControl : IDisposable
         }
     }
 
+    public async Task TriggerAutoUnlockBestEffortAsync(string credential, CancellationToken token)
+    {
+        if (string.IsNullOrEmpty(credential)) return;
+        int? port = _httpsPort ?? HostEndpoint.StandardHttpsPort(Endpoint.Port);
+        if (port is null) return;
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(TimeSpan.FromMilliseconds(2500));
+            var uri = new UriBuilder("https", Endpoint.Host, port.Value, "piulink/auto-unlock")
+            {
+                Query = $"uniqueid=0123456789ABCDEF&uuid={Guid.NewGuid():N}"
+            }.Uri;
+            var payload = System.Text.Json.JsonSerializer.Serialize(new { credential });
+            using var content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json");
+            using var request = new HttpRequestMessage(HttpMethod.Post, uri) { Content = content };
+            request.Headers.ConnectionClose = true;
+            using var _ = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Best-effort only; never surface or log unlock credentials.
+        }
+    }
+
+    public static async Task TriggerAutoUnlockForEndpointAsync(HostEndpoint endpoint, string credential, CancellationToken token)
+    {
+        if (string.IsNullOrEmpty(credential)) return;
+        try
+        {
+            using var control = await ConnectAsync(endpoint, token).ConfigureAwait(false);
+            await control.TriggerAutoUnlockBestEffortAsync(credential, token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Best-effort only.
+        }
+    }
+
     private async Task SendCancelAsync(int port, CancellationToken token)
     {
         using var response = await SendRequestAsync(port, "cancel", token).ConfigureAwait(false);

@@ -12,6 +12,7 @@ pub(crate) mod cli;
 mod network;
 mod repository;
 pub(crate) mod routes;
+pub(crate) mod unlock_store;
 
 pub(crate) use network::{is_local_approval_route, DirectInviteError, Invite};
 use repository::Repository;
@@ -391,6 +392,7 @@ fn handle_device_action(action: Action, cancelled: &AtomicBool) -> Result<Reply,
                     let _ = crate::stream::access::forget_host(host_id, address.as_deref());
                 }
             }
+            let _ = unlock_store::remove(id);
             Ok(reply)
         }
         Action::Wake(target) => {
@@ -558,6 +560,27 @@ fn edit_profile(
         !previous_address.host.eq_ignore_ascii_case(&endpoint.host),
     );
     profiles[index].device()
+}
+
+pub(crate) fn set_unlock_credential(
+    id: &str,
+    credential: Option<&str>,
+    cancelled: &AtomicBool,
+) -> Result<Reply, String> {
+    check_cancelled(cancelled)?;
+    let uuid = id
+        .parse::<Uuid>()
+        .map_err(|_| repository::MISSING.to_owned())?;
+    let profiles = Repository::local()?.load()?;
+    let profile = profiles
+        .iter()
+        .find(|profile| profile.id() == Some(uuid))
+        .ok_or(repository::MISSING)?;
+    match credential {
+        Some(value) => unlock_store::save(uuid, value)?,
+        None => unlock_store::remove(uuid)?,
+    }
+    profile.device().map(Reply::Saved)
 }
 
 fn ensure_address_available(

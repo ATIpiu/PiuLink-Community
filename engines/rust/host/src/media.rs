@@ -460,9 +460,47 @@ impl CaptureChild {
     }
 }
 
-fn secure_desktop_active() -> bool {
+pub(crate) fn session_locked() -> bool {
     #[cfg(windows)]
     unsafe {
+        use windows_sys::Win32::System::RemoteDesktop::{
+            WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
+            WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+        };
+        let mut buffer = std::ptr::null_mut();
+        let mut bytes = 0u32;
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut bytes,
+        ) == 0
+            || buffer.is_null()
+        {
+            return false;
+        }
+        let locked = if (bytes as usize) >= std::mem::size_of::<WTSINFOEXW>() {
+            let info = &*(buffer as *const WTSINFOEXW);
+            info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+        } else {
+            false
+        };
+        WTSFreeMemory(buffer.cast());
+        locked
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub(crate) fn secure_desktop_active() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        if session_locked() {
+            return true;
+        }
         use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
         use windows_sys::Win32::System::StationsAndDesktops::{
             CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_READOBJECTS,
@@ -806,6 +844,7 @@ impl Capture {
             }
             if !(m.main10 || m.chroma444)
                 || (m.encoder != Backend::Nvenc && !matches!(source, DesktopSource::Gdi { .. }))
+                || (secure_desktop && matches!(source, DesktopSource::Gdi { .. }))
             {
                 ordered.push(*source);
             }
@@ -850,11 +889,22 @@ impl Capture {
         let vendor = crate::codec::hardware_frames(
             m.encoder, m.codec, m.main10, m.chroma444, m.encoder_options,
         );
-        for &capture_source in sources {
-            // A live display change must preserve the client's confirmed encoder mode.
-            if m.adaptive && !matches!(capture_source, DesktopSource::Native { .. }) {
+        for (source_idx, &capture_source) in sources.iter().enumerate() {
+            // A live display change must preserve the client's confirmed encoder mode,
+            // except when falling back to GDI on a protected/secure desktop.
+            if m.adaptive
+                && !matches!(capture_source, DesktopSource::Native { .. })
+                && !(secure_desktop && matches!(capture_source, DesktopSource::Gdi { .. }))
+            {
                 continue;
             }
+            let spawn_mode = if matches!(capture_source, DesktopSource::Gdi { .. }) && m.adaptive {
+                let mut non_adaptive = m;
+                non_adaptive.adaptive = false;
+                non_adaptive
+            } else {
+                m
+            };
             let preferred = match capture_source {
                 DesktopSource::Native { .. } => (!secure_desktop)
                     .then_some(feeds)
@@ -865,13 +915,14 @@ impl Capture {
                 }
                 DesktopSource::Gdi { .. } => None,
             };
+            let has_later_source = source_idx + 1 < sources.len();
             for input in preferred.into_iter().chain([EncoderInput::Standard]) {
                 ensure!(
                     deadline.is_none_or(|end| Instant::now() < end),
                     "capture request expired"
                 );
                 let mut capture = match Self::spawn(
-                    m, executable, capture_source, wake_idle_desktop, secure_desktop, input, deadline,
+                    spawn_mode, executable, capture_source, wake_idle_desktop, secure_desktop, input, deadline,
                 ) {
                     Ok(capture) => capture,
                     Err(error) => {
@@ -881,9 +932,17 @@ impl Capture {
                 };
                 let timeout = deadline.map_or(CAPTURE_START_TIMEOUT, |end| {
                     let remaining = end.saturating_duration_since(Instant::now());
+                    let per_source = if secure_desktop && has_later_source {
+                        remaining
+                            .saturating_sub(Duration::from_millis(1200))
+                            .max(Duration::from_millis(800))
+                            .min(Duration::from_millis(2200))
+                    } else {
+                        CAPTURE_START_TIMEOUT
+                    };
                     // Leave time to open the same source with legacy input if
                     // this resolution fails despite a successful hardware probe.
-                    CAPTURE_START_TIMEOUT.min(if matches!(input, EncoderInput::Hardware(_)) {
+                    per_source.min(if matches!(input, EncoderInput::Hardware(_)) {
                         remaining / 2
                     } else {
                         remaining
@@ -1027,11 +1086,12 @@ impl Capture {
         if let EncoderInput::Hardware(vendor) = input {
             vendor.upload(&mut command);
         } else if matches!(source, DesktopSource::Gdi { .. }) {
+            let pix_fmt = crate::codec::pixel_format(m.main10, m.chroma444);
             let filter = format!(
-                "scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range={range}:out_color_matrix={matrix},format=yuv420p,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                "scale={w}:{h}:flags=fast_bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range={range}:out_color_matrix={matrix},format={pix_fmt},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
                 w=m.width, h=m.height
             );
-            command.args(["-vf", &filter, "-pix_fmt", "yuv420p"]);
+            command.args(["-vf", &filter, "-pix_fmt", pix_fmt]);
         } else if m.encoder == Backend::Software && m.codec == Codec::Av1 {
             let format = if m.main10 { "yuv420p10le" } else { "yuv420p" };
             command.args(["-pix_fmt", format]);
@@ -1485,7 +1545,13 @@ impl CaptureRecovery {
         {
             self.last_attempt = Some(now);
             let live = live.clone();
-            let attempt_deadline = deadline.min(now + Duration::from_secs(2));
+            let attempt_deadline = deadline.min(
+                now + Duration::from_secs(if display_changed || secure_desktop_active() {
+                    4
+                } else {
+                    2
+                }),
+            );
             match thread::Builder::new()
                 .name("capture-recovery".into())
                 .spawn(move || match live.recover(attempt_deadline, display_changed) {
@@ -1808,7 +1874,8 @@ pub fn stream(
                     continue;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    let deadline = received_frame + Duration::from_secs(8);
+                    let wait = Duration::from_secs(if secure_desktop_active() { 15 } else { 8 });
+                    let deadline = received_frame + wait;
                     if !first_sent || capture.output_id.is_none() {
                         ensure!(Instant::now() < deadline, "desktop capture did not recover");
                         refresh.request(mode, capture);
@@ -1824,8 +1891,9 @@ pub fn stream(
                     {
                         refresh.request(mode, capture);
                     }
+                    let timeout = Duration::from_secs(if secure_desktop_active() { 15 } else { 10 });
                     ensure!(
-                        received_frame.elapsed() < Duration::from_secs(10),
+                        received_frame.elapsed() < timeout,
                         "desktop capture timed out"
                     );
                 }

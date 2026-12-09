@@ -288,4 +288,13 @@
     <string name="stream_launch_timeout">主機未及時回應啟動請求。</string>
     <string name="stream_launch_tls">無法驗證與主機的安全連線。請檢查配對與主機身分。</string>
     <string name="stream_launch_unconfirmed">主機未確認桌面已啟動。請先查看電腦上的串流狀態再試。</string>
+    <string name="pcview_menu_auto_unlock">鎖屏自動解鎖密碼</string>
+    <string name="pcview_auto_unlock_hint_empty">輸入 Windows 鎖屏 PIN 或密碼</string>
+    <string name="pcview_auto_unlock_hint_saved">輸入新密碼以覆蓋（目前已儲存）</string>
+    <string name="pcview_auto_unlock_desc_empty">使用 Android KeyStore 在本機加密儲存 Windows 鎖屏 PIN 或密碼。遠控開始時若偵測到主機鎖屏，將自動輸入密碼並按 Enter 解鎖；未鎖屏時不會傳送任何按鍵。</string>
+    <string name="pcview_auto_unlock_desc_saved">已為此電腦在本機加密儲存解鎖密碼。輸入新密碼可更新，或點擊「清除」移除。</string>
+    <string name="pcview_auto_unlock_clear">清除</string>
+    <string name="pcview_auto_unlock_saved">已加密儲存鎖屏自動解鎖密碼。</string>
+    <string name="pcview_auto_unlock_cleared">已清除鎖屏自動解鎖密碼。</string>
+    <string name="pcview_auto_unlock_save_failed">儲存解鎖密碼失敗。</string>
 </resources>

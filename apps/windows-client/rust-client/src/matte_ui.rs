@@ -99,6 +99,7 @@ enum ModalKind {
     HistoryRoutes { profile_filter: Option<Uuid>, retry_reason: Option<String> },
     DeviceRoutes,
     EditDevice,
+    UnlockCredential,
     AuthPrompt,
     Apps,
     Displays,
@@ -273,6 +274,7 @@ struct MatteUiState {
     invite_copied: bool,
     edit_name_input: String,
     edit_addr_input: String,
+    edit_unlock_input: String,
     edit_error: String,
 
     // Modal & Menu
@@ -399,6 +401,7 @@ impl MatteUiState {
             invite_copied: false,
             edit_name_input: String::new(),
             edit_addr_input: String::new(),
+            edit_unlock_input: String::new(),
             edit_error: String::new(),
             modal: if open_host_on_start {
                 ModalKind::Settings
@@ -754,6 +757,7 @@ fn qr_svg_markup_sized(text: &str, px: u32) -> Option<String> {
 fn clear_host_passwords(s: &mut MatteUiState) {
     s.host_new_pwd_input.zeroize();
     s.host_action_pwd_input.zeroize();
+    s.edit_unlock_input.zeroize();
     s.host_pwd_revealed = false;
     if let Some(p) = s.pending_prompt.as_mut() {
         p.password_input.zeroize();
@@ -1311,6 +1315,7 @@ fn App() -> Element {
                                         s.new_addr_input.clear();
                                         s.new_addr_error.clear();
                                         s.edit_error.clear();
+                                        clear_host_passwords(&mut s);
                                         s.modal = ModalKind::None;
                                         refresh_devices = true;
                                         toast_msg = Some("设备已保存".to_string());
@@ -1371,7 +1376,9 @@ fn App() -> Element {
                                     Err(err) => {
                                         match s.modal {
                                             ModalKind::NewConnection => s.new_addr_error = err,
-                                            ModalKind::EditDevice => s.edit_error = err,
+                                            ModalKind::EditDevice | ModalKind::UnlockCredential => {
+                                                s.edit_error = err;
+                                            }
                                             _ => {
                                                 s.error = err.clone();
                                                 toast_msg = Some(err);
@@ -2616,6 +2623,28 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                 Icon { kind: IconKind::Pencil, size: 16 }
                 span { "编辑名称与地址" }
             }
+            if dev_id_opt.is_some() {
+                button {
+                    r#type: "button",
+                    role: "menuitem",
+                    class: "p-menu-item",
+                    onclick: move |_| {
+                        let mut st = state.write();
+                        st.menu_open = false;
+                        st.edit_unlock_input.zeroize();
+                        st.edit_error.clear();
+                        st.modal = ModalKind::UnlockCredential;
+                    },
+                    Icon { kind: IconKind::KeyRound, size: 16 }
+                    span {
+                        if dev.has_unlock_credential {
+                            "锁屏自动解锁密码（已保存）"
+                        } else {
+                            "锁屏自动解锁密码"
+                        }
+                    }
+                }
+            }
             button {
                 r#type: "button",
                 role: "menuitem",
@@ -2762,6 +2791,7 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
         ModalKind::HistoryRoutes { .. } => "连接历史路线".to_string(),
         ModalKind::DeviceRoutes => format!("{dev_name} · 连接线路"),
         ModalKind::EditDevice => "编辑名称与地址".to_string(),
+        ModalKind::UnlockCredential => format!("{dev_name} · 锁屏自动解锁"),
         ModalKind::AuthPrompt => "连接授权".to_string(),
         ModalKind::Apps => format!("{dev_name} · 应用工作台"),
         ModalKind::Displays => format!("{dev_name} · 显示器"),
@@ -2786,7 +2816,7 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
                     if st.modal == ModalKind::AuthPrompt {
                         st.pending_prompt = None;
                     }
-                    if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt) {
+                    if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt | ModalKind::UnlockCredential) {
                         clear_host_passwords(&mut st);
                     }
                     st.modal = ModalKind::None;
@@ -2816,7 +2846,7 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
                                     if st.modal == ModalKind::AuthPrompt {
                                         st.pending_prompt = None;
                                     }
-                                    if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt) {
+                                    if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt | ModalKind::UnlockCredential) {
                                         clear_host_passwords(&mut st);
                                     }
                                     st.modal = ModalKind::None;
@@ -2846,6 +2876,7 @@ fn ModalBody(mut state: Signal<MatteUiState>, modal: ModalKind) -> Element {
         } => render_history_routes_modal(state, profile_filter, retry_reason),
         ModalKind::DeviceRoutes => render_device_routes_modal(state),
         ModalKind::EditDevice => render_edit_device_modal(state),
+        ModalKind::UnlockCredential => render_unlock_credential_modal(state),
         ModalKind::AuthPrompt => render_auth_prompt_modal(state),
         ModalKind::Apps => render_apps_modal(state),
         ModalKind::Displays => render_displays_modal(state),
@@ -3631,6 +3662,105 @@ fn render_edit_device_modal(mut state: Signal<MatteUiState>) -> Element {
                     spawn_action(state, Action::Edit(target.clone(), name, addr), "正在保存设备修改…");
                 },
                 "保存修改"
+            }
+        }
+    }
+}
+
+fn render_unlock_credential_modal(mut state: Signal<MatteUiState>) -> Element {
+    let s = state.read();
+    let target = s.selected_device().and_then(|d| d.id.clone()).unwrap_or_default();
+    let has_saved = s
+        .selected_device()
+        .is_some_and(|d| d.has_unlock_credential);
+    let unlock_val = s.edit_unlock_input.clone();
+    let err = s.edit_error.clone();
+    let busy = s.busy;
+    drop(s);
+    let target_clear = target.clone();
+
+    rsx! {
+        div { class: "p-modal-body",
+            p { class: "p-note", style: "margin-top: 0;",
+                if has_saved {
+                    "已为此设备在本机加密保存 Windows 锁屏 PIN 或登录密码。发起远控时若检测到电脑处于锁屏状态，将自动输入并回车解锁；电脑未锁屏时不会发送任何按键。"
+                } else {
+                    "保存此电脑的 Windows 锁屏 PIN 或登录密码后，远控遇到锁屏将自动唤醒并输入密码回车解锁。密码仅使用当前系统用户 DPAPI 加密存储在本地，不会上传到远端电脑。"
+                }
+            }
+            label { class: "p-form-field", "Windows 锁屏 PIN 或密码" }
+            input {
+                r#type: "password",
+                class: "p-field",
+                placeholder: if has_saved { "输入新密码以更新（当前已保存）" } else { "输入 Windows 锁屏 PIN 或密码" },
+                value: "{unlock_val}",
+                oninput: move |e| {
+                    let mut st = state.write();
+                    st.edit_unlock_input = e.value();
+                    st.edit_error.clear();
+                },
+            }
+            if !err.is_empty() {
+                p { class: "p-form-error", "{err}" }
+            }
+        }
+        div { class: "p-modal-foot",
+            button {
+                r#type: "button",
+                class: "p-btn p-ghost",
+                onclick: move |_| {
+                    let mut st = state.write();
+                    clear_host_passwords(&mut st);
+                    st.modal = ModalKind::None;
+                },
+                "取消"
+            }
+            if has_saved {
+                button {
+                    r#type: "button",
+                    class: "p-btn p-danger",
+                    disabled: busy || target.is_empty(),
+                    onclick: move |_| {
+                        let mut st = state.write();
+                        clear_host_passwords(&mut st);
+                        drop(st);
+                        spawn_action(
+                            state,
+                            Action::SetUnlockCredential {
+                                id: target_clear.clone(),
+                                credential: None,
+                            },
+                            "正在清除解锁密码…",
+                        );
+                    },
+                    "清除密码"
+                }
+            }
+            button {
+                r#type: "button",
+                class: "p-btn p-primary",
+                disabled: busy || target.is_empty() || unlock_val.is_empty(),
+                onclick: move |_| {
+                    let cred = {
+                        let mut st = state.write();
+                        let val = Zeroizing::new(st.edit_unlock_input.clone());
+                        clear_host_passwords(&mut st);
+                        val
+                    };
+                    if cred.is_empty() {
+                        state.write().edit_error = "请输入 Windows 锁屏 PIN 或密码。".to_string();
+                        return;
+                    }
+                    spawn_action(
+                        state,
+                        Action::SetUnlockCredential {
+                            id: target.clone(),
+                            credential: Some(cred),
+                        },
+                        "正在保存解锁密码…",
+                    );
+                },
+                "保存密码"
             }
         }
     }

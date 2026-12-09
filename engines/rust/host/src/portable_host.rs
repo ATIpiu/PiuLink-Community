@@ -153,29 +153,48 @@ impl PortableHost {
         let (dw, dh) = displays
             .first()
             .map_or((1920, 1080), |d| (d.width, d.height));
+        let locked_tag = if authenticated {
+            format!(
+                "<PiuLinkLocked>{}</PiuLinkLocked>",
+                u8::from(self.platform.is_screen_locked())
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-            <root status_code=\"200\">\
-            <hostname>{}</hostname>\
-            <appversion>7.1.431.-1</appversion>\
-            <GfeVersion>3.23.0.74</GfeVersion>\
-            <uniqueid>{}</uniqueid>\
-            <HttpsPort>{https_port}</HttpsPort>\
-            <ExternalPort>{}</ExternalPort>\
-            <MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>\
-            <mac>00:00:00:00:00:00</mac>\
-            <LocalIP>{local_ip}</LocalIP>\
-            <ServerCodecModeSupport>{}</ServerCodecModeSupport>\
-            <PairStatus>{pair_status}</PairStatus>\
-            <currentgame>{current}</currentgame>\
-            <state>{state}</state>\
-            <SupportedDisplayMode><DisplayMode><Width>{dw}</Width><Height>{dh}</Height><RefreshRate>60</RefreshRate></DisplayMode></SupportedDisplayMode>\
-            </root>",
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+                "<root status_code=\"200\">",
+                "<hostname>{}</hostname>",
+                "<appversion>7.1.431.-1</appversion>",
+                "<GfeVersion>3.23.0.74</GfeVersion>",
+                "<uniqueid>{}</uniqueid>",
+                "<HttpsPort>{}</HttpsPort>",
+                "<ExternalPort>{}</ExternalPort>",
+                "<MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>",
+                "<mac>00:00:00:00:00:00</mac>",
+                "<LocalIP>{}</LocalIP>",
+                "<ServerCodecModeSupport>{}</ServerCodecModeSupport>",
+                "<PairStatus>{}</PairStatus>",
+                "<currentgame>{}</currentgame>",
+                "<state>{}</state>",
+                "<SupportedDisplayMode><DisplayMode><Width>{}</Width><Height>{}</Height><RefreshRate>60</RefreshRate></DisplayMode></SupportedDisplayMode>",
+                "{}",
+                "</root>"
+            ),
             escape_xml(&self.name),
             escape_xml(&self.identity.id),
+            https_port,
             self.port,
             codecs.max_hevc_luma(),
+            local_ip,
             codecs.flags(),
+            pair_status,
+            current,
+            state,
+            dw,
+            dh,
+            locked_tag,
         )
     }
 
@@ -205,14 +224,80 @@ impl PortableHost {
         let mut headers = [httparse::EMPTY_HEADER; 32];
         let mut req = httparse::Request::new(&mut headers);
         req.parse(&buf[..header_end])?;
+        let method = req.method.unwrap_or("GET");
         let uri = req.path.unwrap_or("/");
         let (path, q) = parse_query(uri);
+        let content_length = req
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("content-length"))
+            .and_then(|h| std::str::from_utf8(h.value).ok())
+            .and_then(|s| s.trim().parse::<usize>().ok());
         let authenticated = match owner_der {
             Some(der) => self.identity.authorized(der).unwrap_or(false),
             None => false,
         };
 
         let (code, xml) = match path {
+            "/piulink/auto-unlock" if method == "POST" => {
+                if !authenticated {
+                    buf.fill(0);
+                    (
+                        403,
+                        "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"403\"/>"
+                            .into(),
+                    )
+                } else {
+                    const MAX_UNLOCK_BODY: usize = 512;
+                    let total_len = content_length.unwrap_or(0);
+                    if total_len == 0 || total_len > MAX_UNLOCK_BODY {
+                        buf.fill(0);
+                        (
+                            400,
+                            "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"400\"><auto_unlock>invalid</auto_unlock></root>"
+                                .into(),
+                        )
+                    } else {
+                        let mut raw_body =
+                            zeroize::Zeroizing::new(Vec::with_capacity(total_len));
+                        let already = &buf[header_end..used];
+                        let take_now = already.len().min(total_len);
+                        raw_body.extend_from_slice(&already[..take_now]);
+                        if raw_body.len() < total_len {
+                            let start = raw_body.len();
+                            raw_body.resize(total_len, 0);
+                            stream.read_exact(&mut raw_body[start..])?;
+                        }
+                        buf.fill(0);
+                        #[derive(serde::Deserialize)]
+                        struct AutoUnlockBody {
+                            credential: String,
+                        }
+                        match serde_json::from_slice::<AutoUnlockBody>(&raw_body) {
+                            Ok(payload)
+                                if !payload.credential.is_empty()
+                                    && payload.credential.chars().count() <= 128
+                                    && !payload.credential.contains('\0') =>
+                            {
+                                let outcome = self.platform.trigger_auto_unlock(
+                                    zeroize::Zeroizing::new(payload.credential),
+                                );
+                                (
+                                    200,
+                                    format!(
+                                        "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><auto_unlock>{outcome}</auto_unlock></root>"
+                                    ),
+                                )
+                            }
+                            _ => (
+                                400,
+                                "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"400\"><auto_unlock>invalid</auto_unlock></root>"
+                                    .into(),
+                            ),
+                        }
+                    }
+                }
+            }
             "/serverinfo" => (200, self.server_info(local.ip(), authenticated)),
             "/pair" if authenticated && q.get("phrase").map(String::as_str) == Some("pairchallenge") => {
                 (200, "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><paired>1</paired></root>".into())

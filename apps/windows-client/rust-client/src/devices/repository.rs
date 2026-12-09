@@ -63,8 +63,10 @@ impl Profile {
     pub(super) fn device(&self) -> Result<Device, String> {
         // Deserialize only the public device fields. Invite credentials are never returned to the UI.
         let fields = self.0.iter().map(|(key, value)| (key.as_str(), value));
-        Device::deserialize(serde::de::value::MapDeserializer::new(fields))
-            .map_err(|_| INVALID.to_owned())
+        let mut device = Device::deserialize(serde::de::value::MapDeserializer::new(fields))
+            .map_err(|_| INVALID.to_owned())?;
+        device.has_unlock_credential = self.id().is_some_and(super::unlock_store::has);
+        Ok(device)
     }
 
     pub(super) fn target_metadata(&self) -> Result<TargetMetadata, String> {

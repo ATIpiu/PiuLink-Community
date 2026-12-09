@@ -506,6 +506,16 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "全端同步更新（Windows 0.2.284 / Android 0.3.381 / macOS & Linux ARM64 0.1.30）：锁屏无感自动解锁、修复「忘记了我的 PIN」断连、macOS/Linux 锁屏输入增强",
+    tag: "windows-0.2.284",
+    date: "2026-12-09",
+    changes: [
+      "修复 Windows 11 锁屏点击「忘记了我的 PIN」或触发 Winlogon / Default / CloudExperienceHost 桌面切换时导致软控崩溃/断连问题：DXGI 复制会话失效后保持 NVENC 保活并自动重开设备采集、GDI 安全桌面捕获无视编码档位常驻兜底，并放宽安全桌面恢复超时至 15s。",
+      "全端新增「锁屏无感唤醒（自动解锁）」功能：控制端使用系统原生安全存储（Windows DPAPI / Android Keystore AES-GCM / macOS Keychain / Linux 0600 密钥）按设备独立加密保存解锁密码，远控锁屏电脑时通过配对 mTLS 自动唤醒并输入密码回车解锁，未锁屏桌面零输入。",
+      "macOS 与 Linux 被控端同步支持锁屏密码输入与无感唤醒（参考 CrossDesk）：macOS 通过 CGSSessionScreenIsLocked 与硬件键码 + Shift 唤醒实现安全输入；Linux 补全 X11 交互按键映射，新增 GNOME/GDM sd-bus 原生 PAM 解锁与非 GNOME X11 xdotool stdin 回退，并兼容 Linux Companion 48011 端口。",
+    ],
+  },
+  {
     title: "全端同步更新（Windows 0.2.283 / Android 0.3.380 / macOS & Linux ARM64 0.1.29 / iOS 0.1.19）：锁屏唤醒与安全桌面串流、开机预登录串流、主页 AI 诊断与反馈入口",
     tag: "windows-0.2.283",
     date: "2026-12-09",

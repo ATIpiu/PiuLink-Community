@@ -272,6 +272,44 @@ impl PairedHost {
         let path = Zeroizing::new(game_path(action));
         self.request_cancellable(port, "GET", &path, &[], &[], XML_LIMIT, deadline, cancel)
     }
+
+    pub(crate) fn trigger_auto_unlock(&self, credential: &str, cancel: Option<&AtomicBool>) {
+        if credential.is_empty() {
+            return;
+        }
+        let Some(port) = self.status.https_port else {
+            return;
+        };
+        let Ok(payload) = serde_json::to_vec(&serde_json::json!({ "credential": credential })) else {
+            return;
+        };
+        let payload = Zeroizing::new(payload);
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let response = self.request_cancellable(
+            port,
+            "POST",
+            "/piulink/auto-unlock",
+            &[("Content-Type", "application/json")],
+            &payload,
+            XML_LIMIT,
+            deadline,
+            cancel,
+        );
+        if let Ok(resp) = response {
+            if resp.status == 404 && port != 48011 {
+                let _ = self.request_cancellable(
+                    48011,
+                    "POST",
+                    "/piulink/auto-unlock",
+                    &[("Content-Type", "application/json")],
+                    &payload,
+                    XML_LIMIT,
+                    Instant::now() + Duration::from_millis(1500),
+                    cancel,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

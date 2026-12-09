@@ -39,7 +39,8 @@ impl InputDesktop {
         let status = self
             .binding
             .sync_input_with_access(thread_desktop::INPUT_DESKTOP_ACCESS);
-        self.secure_desktop = status == thread_desktop::SyncStatus::AccessDenied;
+        self.secure_desktop =
+            status == thread_desktop::SyncStatus::AccessDenied || crate::media::session_locked();
         self.last_probe = Some(Instant::now());
         status
     }
@@ -139,6 +140,7 @@ pub struct SessionInput {
     absolute: Option<([i32; 2], [i32; 2])>,
     relative_pointer: bool,
     pointers: Option<native_pointer::Pointers>,
+    secure_touch_id: Option<u32>,
     needs_recovery: bool,
     last_rejection: Option<Instant>,
     desktop: InputDesktop,
@@ -501,6 +503,35 @@ fn send_unicode(bytes: &[u8], prefer_scancode: bool) -> Result<()> {
     submit_unicode(&events, inject)
 }
 
+pub(crate) fn send_secure_text(text: &str) -> Result<()> {
+    with_broker_preference(true, || send_unicode(text.as_bytes(), true))
+}
+
+pub(crate) fn send_secure_vk(vk: u8) -> Result<()> {
+    with_broker_preference(true, || {
+        let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 };
+        let mut flags = KEYBD_EVENT_FLAGS::default();
+        if key_scan::extended(vk) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        let down = if scan != 0 {
+            keyboard_input(0, scan, flags | KEYEVENTF_SCANCODE)
+        } else {
+            keyboard_input(u16::from(vk), 0, flags)
+        };
+        let up = if scan != 0 {
+            keyboard_input(0, scan, flags | KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP)
+        } else {
+            keyboard_input(u16::from(vk), 0, flags | KEYEVENTF_KEYUP)
+        };
+        if inject(&[down, up]) == 2 {
+            Ok(())
+        } else {
+            Err(InputRejected.into())
+        }
+    })
+}
+
 fn submit_unicode(events: &[INPUT], mut submit: impl FnMut(&[INPUT]) -> usize) -> Result<()> {
     if events.is_empty() {
         return Ok(());
@@ -688,6 +719,9 @@ impl SessionInput {
     }
 
     fn release_held_input(&mut self) -> Result<()> {
+        if self.secure_touch_id.take().is_some() {
+            send_button(1, true)?;
+        }
         self.keys.release_held(send_keyboard)?;
         self.buttons.release_all(send_button)
     }
@@ -699,6 +733,7 @@ impl SessionInput {
                 if !self.needs_recovery {
                     self.keys.cancel_repeat();
                     self.buttons.cancel_pending();
+                    self.secure_touch_id = None;
                     self.absolute = None;
                     self.policy.clear_wheel_remainders();
                     if let Some(pointers) = &mut self.pointers {
@@ -786,9 +821,19 @@ impl SessionInput {
                 send_unicode(&body[8..], prefer_scancode)?;
             }
             pointer_packet::TOUCH | pointer_packet::PEN => {
-                if let (Some(pointers), Some(packet)) = (&mut self.pointers, pointer_packet::Packet::decode(body)) {
-                    if let Some(target) = &self.target {
-                        target.with_screen_viewport(|viewport| pointers.update_screen(packet, viewport));
+                if let Some(packet) = pointer_packet::Packet::decode(body) {
+                    if self.desktop.is_secure() {
+                        if let Some(pointers) = &mut self.pointers {
+                            pointers.cancel();
+                        }
+                        self.send_secure_touch(packet)?;
+                    } else {
+                        if self.secure_touch_id.take().is_some() {
+                            send_button(1, true)?;
+                        }
+                        if let (Some(pointers), Some(target)) = (&mut self.pointers, &self.target) {
+                            target.with_screen_viewport(|viewport| pointers.update_screen(packet, viewport));
+                        }
                     }
                 }
             }
@@ -800,9 +845,56 @@ impl SessionInput {
         }
         Ok(())
     }
+
+    fn send_secure_touch(&mut self, packet: pointer_packet::Packet) -> Result<()> {
+        const EXTENT: [i32; 2] = [10_000, 10_000];
+        let id = match packet.tool {
+            pointer_packet::Tool::Touch { id, .. } => id,
+            pointer_packet::Tool::Pen { .. } => u32::MAX,
+        };
+        let point = [
+            (packet.point[0] * EXTENT[0] as f32).round() as i32,
+            (packet.point[1] * EXTENT[1] as f32).round() as i32,
+        ];
+        match packet.event {
+            pointer_packet::Event::Down if self.secure_touch_id.is_none() => {
+                if let Some(target) = &self.target {
+                    target.send_absolute(point, EXTENT)?;
+                }
+                self.secure_touch_id = Some(id);
+                send_button(1, false)?;
+            }
+            pointer_packet::Event::Hover if self.secure_touch_id.is_none() => {
+                if let Some(target) = &self.target {
+                    target.send_absolute(point, EXTENT)?;
+                }
+            }
+            pointer_packet::Event::Move if self.secure_touch_id == Some(id) => {
+                if let Some(target) = &self.target {
+                    target.send_absolute(point, EXTENT)?;
+                }
+            }
+            pointer_packet::Event::Up | pointer_packet::Event::Cancel | pointer_packet::Event::Leave
+                if self.secure_touch_id == Some(id) =>
+            {
+                self.secure_touch_id = None;
+                send_button(1, true)?;
+            }
+            pointer_packet::Event::CancelAll => {
+                if self.secure_touch_id.take().is_some() {
+                    send_button(1, true)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 impl Drop for SessionInput {
     fn drop(&mut self) {
+        if self.secure_touch_id.take().is_some() {
+            let _ = send_button(1, true);
+        }
         for stroke in self.keys.releases() {
             let _ = send_keyboard(stroke);
         }

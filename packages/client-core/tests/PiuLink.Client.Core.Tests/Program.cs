@@ -109,6 +109,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ,("Auto codec policy separates efficiency and latency routes", AutoCodecSelection)
     ,("Parses Host Wake-on-LAN and PiuLink capabilities", ParseHostCapabilities)
     ,("Builds a valid Wake-on-LAN magic packet", WakeOnLanPacket)
+    ,("Stores and removes per-host auto-unlock credentials safely", UnlockCredentialStoreRoundTrip)
 };
 
 var failures = 0;
@@ -822,5 +823,31 @@ static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
     {
         if (timer.Elapsed >= timeout) throw new TimeoutException("Condition did not become true before the test deadline.");
         await Task.Delay(10);
+    }
+}
+
+static Task UnlockCredentialStoreRoundTrip()
+{
+    var dir = Path.Combine(Path.GetTempPath(), $"piulink-unlock-cs-{Guid.NewGuid():N}");
+    try
+    {
+        var id = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        True(!UnlockCredentialStore.HasInDirectory(dir, id));
+        UnlockCredentialStore.SaveToDirectory(dir, id, "042001");
+        True(UnlockCredentialStore.HasInDirectory(dir, id));
+        True(!UnlockCredentialStore.HasInDirectory(dir, other));
+        True(UnlockCredentialStore.TryLoadFromDirectory(dir, id, out var loaded));
+        Equal("042001", loaded);
+        Throws<ArgumentException>(() => UnlockCredentialStore.SaveToDirectory(dir, Guid.Empty, "042001"));
+        Throws<ArgumentException>(() => UnlockCredentialStore.SaveToDirectory(dir, id, ""));
+        UnlockCredentialStore.RemoveFromDirectory(dir, id);
+        True(!UnlockCredentialStore.HasInDirectory(dir, id));
+        True(!UnlockCredentialStore.TryLoadFromDirectory(dir, id, out _));
+        return Task.CompletedTask;
+    }
+    finally
+    {
+        try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
     }
 }

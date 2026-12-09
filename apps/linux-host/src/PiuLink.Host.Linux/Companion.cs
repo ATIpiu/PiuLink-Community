@@ -176,6 +176,34 @@ internal sealed class Companion(HostState state)
                     await ReplyAsync(stream, 200, pair, token);
                     break;
                 }
+                case "GET /v1/lock-state":
+                {
+                    await ReplyAsync(stream, 200, new { locked = LinuxAutoUnlock.IsScreenLocked() }, token);
+                    break;
+                }
+                case "POST /piulink/auto-unlock":
+                {
+                    if (headers.TryGetValue("Content-Length", out var lenText) && int.TryParse(lenText, out var cl) && cl > 512)
+                    {
+                        await ReplyAsync(stream, 400, new { status = "invalid" }, token);
+                        break;
+                    }
+                    var bodyBytes = await ReadRawBodyAsync(stream, headers, 512, token);
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(bodyBytes);
+                        var credential = ReadString(doc.RootElement, "credential");
+                        if (!LinuxAutoUnlock.IsValidCredential(credential))
+                            await ReplyAsync(stream, 400, new { status = "invalid" }, token);
+                        else
+                            await ReplyAsync(stream, 200, new { status = LinuxAutoUnlock.Trigger(credential!) }, token);
+                    }
+                    finally
+                    {
+                        System.Security.Cryptography.CryptographicOperations.ZeroMemory(bodyBytes);
+                    }
+                    break;
+                }
                 case "GET /v1/microphone":
                 case "POST /v1/displays/session":
                 case "POST /v1/displays/input-status":
@@ -210,12 +238,18 @@ internal sealed class Companion(HostState state)
         throw new InvalidDataException();
     }
 
-    private static async Task<JsonDocument> ReadBodyAsync(Stream stream, Dictionary<string, string> headers, CancellationToken token)
+    private static async Task<byte[]> ReadRawBodyAsync(Stream stream, Dictionary<string, string> headers, int maxLength, CancellationToken token)
     {
-        if (!headers.TryGetValue("Content-Length", out var text) || !int.TryParse(text, out var length) || length is < 2 or > 8192)
+        if (!headers.TryGetValue("Content-Length", out var text) || !int.TryParse(text, out var length) || length < 2 || length > maxLength)
             throw new InvalidDataException();
         var bytes = new byte[length];
         await stream.ReadExactlyAsync(bytes, token);
+        return bytes;
+    }
+
+    private static async Task<JsonDocument> ReadBodyAsync(Stream stream, Dictionary<string, string> headers, CancellationToken token)
+    {
+        var bytes = await ReadRawBodyAsync(stream, headers, 8192, token);
         return JsonDocument.Parse(bytes);
     }
 

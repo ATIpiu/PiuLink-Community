@@ -3154,14 +3154,38 @@ impl Host {
             ensure!(size != 0, "HTTP peer closed");
             header.extend_from_slice(&buffer[..size]);
         }
-        let mut fields = [httparse::EMPTY_HEADER; 48];
-        let mut request = httparse::Request::new(&mut fields);
-        ensure!(
-            request.parse(&header)?.is_complete() && request.method == Some("GET"),
-            "expected complete GET request"
-        );
-        let target = request.path.context("missing path")?;
-        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let body_offset = header
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .map(|pos| pos + 4)
+            .context("missing HTTP header terminator")?;
+        let (method_is_post, path_owned, content_length) = {
+            let mut fields = [httparse::EMPTY_HEADER; 48];
+            let mut request = httparse::Request::new(&mut fields);
+            ensure!(
+                request.parse(&header)?.is_complete(),
+                "expected complete HTTP request"
+            );
+            let target = request.path.context("missing path")?;
+            let (p, _) = target.split_once('?').unwrap_or((target, ""));
+            ensure!(
+                request.method == Some("GET")
+                    || (request.method == Some("POST") && p == "/piulink/auto-unlock"),
+                "expected GET request"
+            );
+            let content_length = request
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case("content-length"))
+                .and_then(|h| std::str::from_utf8(h.value).ok())
+                .and_then(|s| s.trim().parse::<usize>().ok());
+            (
+                request.method == Some("POST"),
+                target.to_owned(),
+                content_length,
+            )
+        };
+        let (path, query) = path_owned.split_once('?').unwrap_or((&path_owned, ""));
         let mut args = Query::new();
         for (key, value) in form_urlencoded::parse(query.as_bytes()) {
             ensure!(
@@ -3172,6 +3196,54 @@ impl Host {
         }
         let paired = owner.filter(|cert| self.admitted(cert).unwrap_or(false));
         let (code, body) = match (path, paired) {
+            ("/piulink/auto-unlock", Some(cert)) if method_is_post => {
+                let admitted = {
+                    let _access = self.access.lock().unwrap();
+                    self.admitted(cert)?
+                };
+                if !admitted {
+                    header.fill(0);
+                    buffer.fill(0);
+                    (403, String::new())
+                } else {
+                    const MAX_UNLOCK_BODY: usize = 512;
+                    let total_len = content_length.unwrap_or(0);
+                    if total_len == 0 || total_len > MAX_UNLOCK_BODY {
+                        header.fill(0);
+                        buffer.fill(0);
+                        (400, "<auto_unlock>invalid</auto_unlock>".into())
+                    } else {
+                        let mut raw_body = Zeroizing::new(Vec::with_capacity(total_len));
+                        let already = &header[body_offset..];
+                        let take_now = already.len().min(total_len);
+                        raw_body.extend_from_slice(&already[..take_now]);
+                        if raw_body.len() < total_len {
+                            let start = raw_body.len();
+                            raw_body.resize(total_len, 0);
+                            stream.read_exact(&mut raw_body[start..])?;
+                        }
+                        header.fill(0);
+                        buffer.fill(0);
+                        #[derive(Deserialize)]
+                        struct AutoUnlockBody {
+                            credential: String,
+                        }
+                        match serde_json::from_slice::<AutoUnlockBody>(&raw_body) {
+                            Ok(payload) if crate::auto_unlock::valid_credential(&payload.credential) => {
+                                let outcome =
+                                    crate::auto_unlock::trigger(Zeroizing::new(payload.credential));
+                                (200, format!("<auto_unlock>{}</auto_unlock>", outcome.as_str()))
+                            }
+                            _ => (400, "<auto_unlock>invalid</auto_unlock>".into()),
+                        }
+                    }
+                }
+            }
+            ("/piulink/auto-unlock", None) if method_is_post => {
+                header.fill(0);
+                buffer.fill(0);
+                (403, String::new())
+            }
             ("/serverinfo", paired) => {
                 let _access = self.access.lock().unwrap();
                 let paired = args.contains_key("uniqueid")
@@ -3355,6 +3427,14 @@ impl Host {
         } else {
             "SUNSHINE_SERVER_BUSY"
         };
+        let locked_tag = if paired {
+            format!(
+                "<PiuLinkLocked>{}</PiuLinkLocked>",
+                u8::from(crate::auto_unlock::can_auto_unlock())
+            )
+        } else {
+            String::new()
+        };
         format!(
             concat!(
                 "<hostname>{}</hostname><uniqueid>{}</uniqueid>",
@@ -3363,7 +3443,7 @@ impl Host {
                 "<LocalIP>{}</LocalIP><PiuLinkDeviceAccess>{}</PiuLinkDeviceAccess><mac>{}</mac>",
                 "<PiuLinkSessionClipboard>{}</PiuLinkSessionClipboard>",
                 "<PairStatus>{}</PairStatus><currentgame>{}</currentgame>",
-                "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport><MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>"
+                "<state>{}</state><ServerCodecModeSupport>{}</ServerCodecModeSupport><MaxLumaPixelsHEVC>{}</MaxLumaPixelsHEVC>{}"
             ),
             escape(&self.name),
             escape(&self.identity.id),
@@ -3378,7 +3458,8 @@ impl Host {
             app,
             state,
             codecs.flags(),
-            codecs.max_hevc_luma()
+            codecs.max_hevc_luma(),
+            locked_tag
         )
     }
 }

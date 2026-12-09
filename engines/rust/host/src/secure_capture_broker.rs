@@ -38,6 +38,10 @@ use windows_sys::Win32::{
             PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
             PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
         },
+        StationsAndDesktops::{
+            CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_READOBJECTS,
+            UOI_NAME,
+        },
         Threading::{
             CreateEventW, CreateProcessW, GetCurrentProcess, OpenProcess, ResetEvent,
             ResumeThread, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
@@ -328,11 +332,50 @@ impl Drop for BrokeredChild {
     }
 }
 
+fn resolve_capture_helper(current_exe: &Path) -> std::path::PathBuf {
+    let packaged = current_exe
+        .with_file_name("codecs")
+        .join("piulink-dxgi-sdr.exe");
+    if packaged.is_file() {
+        packaged
+    } else {
+        current_exe.with_file_name("piulink-dxgi-sdr.exe")
+    }
+}
+
+fn active_input_desktop_name() -> Option<String> {
+    unsafe {
+        let hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if hdesk.is_null() {
+            return None;
+        }
+        let mut bytes = 0u32;
+        GetUserObjectInformationW(hdesk, UOI_NAME, null_mut(), 0, &mut bytes);
+        let mut name = None;
+        if bytes > 0 {
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+            if GetUserObjectInformationW(
+                hdesk,
+                UOI_NAME,
+                buf.as_mut_ptr().cast(),
+                bytes,
+                &mut bytes,
+            ) != 0
+            {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                name = Some(String::from_utf16_lossy(&buf[..len]));
+            }
+        }
+        CloseDesktop(hdesk);
+        name
+    }
+}
+
 fn spawn_capture_helper(
     worker_dup_handle: &OwnedHandle,
     req: &CaptureSpawnRequest,
 ) -> io::Result<BrokeredChild> {
-    let helper = std::env::current_exe()?.with_file_name("piulink-dxgi-sdr.exe");
+    let helper = resolve_capture_helper(&std::env::current_exe()?);
     let helper_wide: Vec<u16> = helper.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut cmd_wide = quote_command_line(&helper, &req.args);
     let env_block = if req.env.is_empty() {
@@ -412,8 +455,13 @@ fn spawn_capture_helper(
             ))
         };
 
-        let (process, thread) =
-            launch_on("winsta0\\Winlogon").or_else(|_| launch_on("winsta0\\default"))?;
+        let prefer_default = active_input_desktop_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("Default"));
+        let (process, thread) = if prefer_default {
+            launch_on("winsta0\\default").or_else(|_| launch_on("winsta0\\Winlogon"))?
+        } else {
+            launch_on("winsta0\\Winlogon").or_else(|_| launch_on("winsta0\\default"))?
+        };
         drop(stdin_read);
         drop(stdout_write);
         drop(stderr_write);

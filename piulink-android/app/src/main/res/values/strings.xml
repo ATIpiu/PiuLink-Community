@@ -612,5 +612,14 @@
     <string name="stream_launch_timeout">The PC did not respond to the launch request in time.</string>
     <string name="stream_launch_tls">The secure connection to the PC could not be verified. Check pairing and the identity of the PC.</string>
     <string name="stream_launch_unconfirmed">The PC did not confirm that the desktop started. Check the running session on the PC before retrying.</string>
+    <string name="pcview_menu_auto_unlock">Auto-unlock password</string>
+    <string name="pcview_auto_unlock_hint_empty">Windows PIN or password</string>
+    <string name="pcview_auto_unlock_hint_saved">Enter new PIN or password</string>
+    <string name="pcview_auto_unlock_desc_empty">Encrypt and save the Windows lock-screen PIN or password in Android KeyStore. When streaming starts against a locked PC, it will automatically type and press Enter.</string>
+    <string name="pcview_auto_unlock_desc_saved">An unlock credential is saved locally for this PC. Leave blank and cancel to keep it unchanged, or enter a new password to replace it.</string>
+    <string name="pcview_auto_unlock_clear">Clear</string>
+    <string name="pcview_auto_unlock_saved">Auto-unlock password saved.</string>
+    <string name="pcview_auto_unlock_cleared">Auto-unlock password cleared.</string>
+    <string name="pcview_auto_unlock_save_failed">Could not save auto-unlock password.</string>
 </resources>
 

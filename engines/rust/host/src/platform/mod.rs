@@ -3,6 +3,10 @@ use std::process::Child;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod linux_keysym;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_unlock;
 
 #[derive(Clone, Debug)]
 pub struct DisplayInfo {
@@ -42,6 +46,12 @@ pub trait HostPlatformBackend: Send + Sync {
     fn enumerate_displays(&self) -> Vec<DisplayInfo>;
     fn spawn_ffmpeg_annexb(&self, req: &VideoCaptureRequest) -> Result<Child>;
     fn open_input_sink(&self) -> Box<dyn InputSink>;
+    fn is_screen_locked(&self) -> bool {
+        false
+    }
+    fn trigger_auto_unlock(&self, _credential: zeroize::Zeroizing<String>) -> &'static str {
+        "unavailable"
+    }
 }
 
 #[cfg(target_os = "linux")]
