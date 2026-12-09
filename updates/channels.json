@@ -128,12 +128,12 @@
     "mapSha256": "89cded4c7872fa4652451fe6c8464b58e051de436f925b8313fbdb11b7034867"
   },
   "harmony-client": {
-    "version": "0.1.21",
-    "tag": "harmony-0.1.21",
-    "name": "PiuLink-HarmonyOS-0.1.21-unsigned.hap",
+    "version": "0.1.22",
+    "tag": "harmony-0.1.22",
+    "name": "PiuLink-HarmonyOS-0.1.22-unsigned.hap",
     "bytes": 33118678,
-    "sha256": "bcca9cf8db419ac04a1c15f8d99210366bcfa7a879cf0a3e243b7d87fe09db6b",
-    "mapSha256": "a30ec9c58a2b8db2226071254054c2a623bb7aac96200d240703d548d04a3637"
+    "sha256": "5e45547bba5028188211dade92bb1ab910c430b1c8522d313236bbdcca44ad28",
+    "mapSha256": "5955b6e615b25d986d554dd062644b54706f2cc5210d23c95713345431d54628"
   },
   "linux-suite": {
     "version": "0.1.8",
