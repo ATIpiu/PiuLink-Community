@@ -211,6 +211,11 @@ public partial class MainWindow
             password.IsEnabled = reveal.IsEnabled = save.IsEnabled = false;
             try
             {
+                if (await EnsureHostReadyForInviteAsync(CancellationToken.None) is { } readyError)
+                {
+                    passwordStatus.Text = readyError;
+                    return;
+                }
                 // Setting or resetting the connection password locally must never lock out the local host user.
                 var access = GetDeviceAccess();
                 await access.SetPasswordAsync(candidate, CancellationToken.None);
@@ -220,7 +225,18 @@ public partial class MainWindow
                 passwordStatus.Text = "连接密码已保存。";
             }
             catch (ArgumentException) { passwordStatus.Text = "请输入 8 到 128 个字符的密码。"; }
-            catch (Exception error) { passwordStatus.Text = "保存密码失败，请稍后重试。"; _ = _log.WriteAsync(error.GetType().Name); }
+            catch (InvalidOperationException error)
+            {
+                passwordStatus.Text = error.Message;
+                PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("host", error, port: RustHostPortConfig.HttpPort);
+                _ = _log.WriteAsync("SetPassword failed: " + error.GetType().Name);
+            }
+            catch (Exception error)
+            {
+                passwordStatus.Text = "保存密码失败，请稍后重试。";
+                PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("host", error, port: RustHostPortConfig.HttpPort);
+                _ = _log.WriteAsync(error.GetType().Name);
+            }
             finally {
                 saving = false;
                 password.IsEnabled = reveal.IsEnabled = true;

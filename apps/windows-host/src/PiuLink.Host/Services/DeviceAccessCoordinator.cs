@@ -42,8 +42,13 @@ internal sealed class DeviceAccessCoordinator
         await _changes.WaitAsync(token);
         try
         {
-            if (!enabled && !await EngineAsync("revoke", "", token))
-                throw new IOException("The engine could not revoke pending public connections.");
+            if (!enabled)
+            {
+                if (_credentials() is null)
+                    throw new InvalidOperationException("本机管理凭据尚未就绪，请重启 PiuLink 被控端或检查 PiuLinkRustStream 服务后重试。");
+                if (!await EngineAsync("revoke", "", token))
+                    throw new InvalidOperationException("无法通知本机串流引擎撤销待处理连接，请确认 PiuLinkRustStream 服务已启动并重试。");
+            }
             Authority.SetPublicEnabled(enabled);
         }
         finally { _changes.Release(); }
@@ -101,7 +106,10 @@ internal sealed class DeviceAccessCoordinator
         await _changes.WaitAsync(token);
         try
         {
-            if (!await EngineAsync("revoke", "", token)) throw new IOException("Could not revoke pending invitations.");
+            if (_credentials() is null)
+                throw new InvalidOperationException("本机管理凭据尚未就绪，请重启 PiuLink 被控端或检查 PiuLinkRustStream 服务后重试。");
+            if (!await EngineAsync("revoke", "", token))
+                throw new InvalidOperationException("无法通知本机串流引擎重置旧授权，请确认 PiuLinkRustStream 服务已启动并重试。");
             Authority.SetPassword(password);
         }
         finally { _changes.Release(); }

@@ -121,6 +121,10 @@ public final class DiagnosticReport {
                             milestones.put(code, recent.size());
                         }
                         JSONObject event = entry(iso.parse(local.getString("ts")).getTime() / 1000, code);
+                        if (code.equals("transfer.android.pair_refresh_failed") &&
+                                "INFO".equals(local.optString("level"))) {
+                            event.put("level", "warning");
+                        }
                         if (code.equals("stream.android.video_stalled")) {
                             JSONObject fields = local.optJSONObject("fields");
                             if (fields != null && fields.opt("receive_stalled") instanceof Boolean &&
@@ -162,7 +166,31 @@ public final class DiagnosticReport {
             if (cause instanceof java.net.ProtocolException || cause instanceof org.json.JSONException ||
                     cause instanceof org.xmlpull.v1.XmlPullParserException) return "protocol";
         }
+        if (failure instanceof com.limelight.computers.DirectInviteTunnel.PunchUnsuccessful) {
+            for (Throwable cause = failure.getCause(); cause != null; cause = cause.getCause()) {
+                String mapped = tunnelMessageReason(cause.getMessage());
+                if (mapped != null) return mapped;
+            }
+        }
         return "unknown";
+    }
+
+    private static String tunnelMessageReason(String message) {
+        if (message == null || message.isEmpty()) return null;
+        String lower = message.toLowerCase(Locale.ROOT);
+        if (lower.contains("timed out") || lower.contains("timeout")) return "timeout";
+        if (lower.contains("http 404") || lower.contains("offline")) return "offline";
+        if (lower.contains("authentication failed") || lower.contains("http 401") || lower.contains("http 403")
+                || lower.contains("rejected") || lower.contains("signature") || lower.contains("ticket"))
+            return "rejected";
+        if (lower.contains("dns") || lower.contains("unknown host")) return "dns";
+        if (lower.contains("tls") || lower.contains("ssl") || lower.contains("certificate")) return "tls";
+        if (lower.contains("no direct udp candidates") || lower.contains("no usable remote udp candidates")
+                || lower.contains("ice signaling unavailable") || lower.contains("direct ice checks failed")
+                || lower.contains("unreachable") || lower.contains("network") || lower.contains("bind socket"))
+            return "unreachable";
+        if (lower.contains("invalid") || lower.contains("http ") || lower.contains("protocol")) return "protocol";
+        return null;
     }
 
     // Keep the last eight failures separately so routine polling cannot bury a failed attempt.

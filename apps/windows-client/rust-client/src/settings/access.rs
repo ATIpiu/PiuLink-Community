@@ -58,6 +58,7 @@ impl Target {
         let budget = match &command {
             Command::Status | Command::Language => Duration::from_secs(3),
             Command::ChangeDevice { .. } | Command::HostAction { .. } => Duration::from_secs(105),
+            Command::Enable | Command::Rotate => Duration::from_secs(22),
             _ => Duration::from_secs(12),
         };
         let deadline = Instant::now() + budget;
@@ -501,8 +502,12 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
             current_password,
             new_password,
         } => {
-            if new_password.len() < 8 || new_password.len() > 128 {
-                return Err("请输入 8 到 128 个字符的连接密码。".into());
+            let len = new_password.chars().count();
+            if !(8..=128).contains(&len)
+                || new_password.chars().all(char::is_whitespace)
+                || new_password.chars().any(char::is_control)
+            {
+                return Err("请输入 8 到 128 个字符的连接密码，不能全为空白或包含控制字符。".into());
             }
             request.password = current_password
                 .as_ref()

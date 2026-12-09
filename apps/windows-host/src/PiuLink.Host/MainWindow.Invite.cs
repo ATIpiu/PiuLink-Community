@@ -13,6 +13,8 @@ public partial class MainWindow
     private InviteQrWindow? _inviteQrWindow;
     private bool _inviteAddressRegistered;
     private bool _invitePunchRegistered;
+    private string? _lastInviteError;
+    internal string? LastInviteError => _lastInviteError;
 
     private string InviteRouteStatus() => _deviceAccess?.PublicEnabled == false
         ? "可在同一局域网扫码。跨网使用需在电脑上开启「允许公网直连」。"
@@ -166,8 +168,14 @@ public partial class MainWindow
         {
             InviteStatus.Text = "正在生成二维码与邀请链接…";
             UpdateMatteHomeSummary();
+            if (await EnsureHostReadyForInviteAsync(CancellationToken.None) is { } readyError)
+            {
+                InviteStatus.Text = readyError;
+                UpdateMatteHomeSummary();
+                return;
+            }
             var ok = await EnableInvitationAndWaitAsync(CancellationToken.None);
-            if (!ok) InviteStatus.Text = "正在启动本机服务，请稍候片刻再试。";
+            if (!ok) InviteStatus.Text = _lastInviteError ?? "正在启动本机服务，请稍候片刻再试。";
             UpdateMatteHomeSummary();
         }
         catch (Exception error)
@@ -189,8 +197,14 @@ public partial class MainWindow
         {
             InviteStatus.Text = "正在更换全新的二维码与邀请链接…";
             UpdateMatteHomeSummary();
+            if (await EnsureHostReadyForInviteAsync(CancellationToken.None) is { } readyError)
+            {
+                InviteStatus.Text = readyError;
+                UpdateMatteHomeSummary();
+                return;
+            }
             var ok = await RotateInvitationAndWaitAsync(CancellationToken.None);
-            if (!ok) InviteStatus.Text = "暂时未能生成新邀请，请稍后重试。";
+            if (!ok) InviteStatus.Text = _lastInviteError ?? "暂时未能生成新邀请，请稍后重试。";
             UpdateMatteHomeSummary();
         }
         catch (Exception error)
@@ -245,6 +259,7 @@ public partial class MainWindow
         var token = session.Token;
         Task? punch = null;
         _inviteAddressRegistered = _invitePunchRegistered = false;
+        _lastInviteError = null;
 
         StopInviteButton.Visibility = Visibility.Visible;
         InviteButton.IsEnabled = false;
@@ -260,7 +275,7 @@ public partial class MainWindow
                     if (access is not null)
                     {
                         var configuredPort = PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort;
-                        var id = await HostInvite.ReadHostIdAsync(System.Net.IPAddress.Loopback, configuredPort, token);
+                        var id = await HostInvite.ReadHostIdAsync(System.Net.IPAddress.Loopback, (int?)configuredPort, token);
                         invite = HostInvite.FromOwner(owner, id, service)
                             .WithDeviceAccess(owner, access.HostKey, InvitePublisher.LocalCandidates(), configuredPort);
                         token.ThrowIfCancellationRequested();
@@ -302,6 +317,7 @@ public partial class MainWindow
                         InviteStatus.Text = access is null ? "邀请已开启。首次连接仍需在本机确认配对。" : "邀请已开启。仅向认识的人分享。";
                     }
                     _publishedInvite = invite;
+                    _lastInviteError = null;
                     UpdateOverviewQr(invite);
                     SetInviteButtonText("复制连接邀请");
                     RefreshInviteRoute();
@@ -311,6 +327,9 @@ public partial class MainWindow
                 {
                     PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("signal", error);
                     _publishedInvite = null;
+                    _lastInviteError = error is System.IO.InvalidDataException
+                        ? "未检测到本机串流引擎监听，请确认 PiuLinkRustStream 服务已启动。"
+                        : "登记失败，请检查本机串流服务和网络后重试。";
                     UpdateOverviewQr(null);
                     HideInviteLink();
                     InviteButton.IsEnabled = false;
@@ -324,6 +343,9 @@ public partial class MainWindow
         {
             if (!token.IsCancellationRequested)
             {
+                PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("host", error,
+                    port: PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort);
+                _lastInviteError = "连接设置暂不可用，请检查本机串流服务。";
                 InviteButton.IsEnabled = true;
                 InviteStatus.Text = "连接设置暂不可用，请检查本机串流服务。";
                 await _log.WriteAsync("Device access initialization failed: " + error.GetType().Name);
@@ -387,6 +409,7 @@ public partial class MainWindow
             _inviteSession?.Cancel();
             _inviteSession = null;
             _publishedInvite = null;
+            _lastInviteError = null;
             UpdateOverviewQr(null);
             HideInviteLink();
             StopInviteButton.Visibility = Visibility.Collapsed;

@@ -97,7 +97,8 @@ public partial class MainWindow
         }
         var (enabled, link, label) = InvitationState;
         var pending = request != null && !request.Task.IsCompleted ? _nativeNetworkRequestId : (Guid?)null;
-        return (ReadSunshineCredential() != null, enabled, link, pending, pending != null ? label : null, _nativeInvitationPresentations);
+        return (ReadSunshineCredential() != null && PairedDisplaySecurity.HasServerCertificate(),
+            enabled, link, pending, pending != null ? label : null, _nativeInvitationPresentations);
     }
 
     internal bool ApproveNativeNetworkRequest(Guid id)
@@ -115,8 +116,67 @@ public partial class MainWindow
         new WindowsCredentialStore().Write(InviteCredential, new(service == HostInvite.Base ? "enabled" : service, owner));
         _ = MaintainInviteAsync(owner, service);
     }
+    internal async Task<string?> EnsureHostReadyForInviteAsync(CancellationToken token)
+    {
+        async Task<(bool Ready, PiuLink.Host.Core.Diagnostics.LocalStreamingResponse Probe)> CheckReadyAsync()
+        {
+            var probe = await PiuLink.Host.Core.Diagnostics.LocalStreamingProbe.CheckAsync();
+            var ready = ReadSunshineCredential() is not null
+                && PairedDisplaySecurity.HasServerCertificate()
+                && probe == PiuLink.Host.Core.Diagnostics.LocalStreamingResponse.Ready;
+            return (ready, probe);
+        }
+
+        var (initialReady, probe) = await CheckReadyAsync();
+        if (initialReady)
+        {
+            return null;
+        }
+        await Task.Run(EnsureRustStreamStartedIfStopped, token);
+        var restartedForCredential = false;
+        for (var attempt = 0; attempt < 16; attempt++)
+        {
+            var (ready, attemptProbe) = await CheckReadyAsync();
+            probe = attemptProbe;
+            if (ready)
+            {
+                return null;
+            }
+            if (!restartedForCredential && attempt == 3 && ReadSunshineCredential() is null &&
+                probe == PiuLink.Host.Core.Diagnostics.LocalStreamingResponse.Ready)
+            {
+                restartedForCredential = true;
+                await Task.Run(RestartRustStreamService, token);
+                continue;
+            }
+            await Task.Delay(500, token);
+        }
+        var reason = probe switch
+        {
+            PiuLink.Host.Core.Diagnostics.LocalStreamingResponse.NoListener => "refused",
+            PiuLink.Host.Core.Diagnostics.LocalStreamingResponse.TimedOut => "timeout",
+            PiuLink.Host.Core.Diagnostics.LocalStreamingResponse.UnexpectedResponse => "protocol",
+            PiuLink.Host.Core.Diagnostics.LocalStreamingResponse.Unreachable => "unreachable",
+            _ => "offline",
+        };
+        PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("host", reason: reason,
+            port: PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort);
+        if (!PairedDisplaySecurity.HasServerCertificate())
+        {
+            return "本机串流引擎证书尚未就绪，请确认 PiuLinkRustStream 服务已启动或修复安装。";
+        }
+        if (ReadSunshineCredential() is null)
+        {
+            return "本机串流服务（PiuLinkRustStream）未就绪，请检查服务是否已启动或修复安装。";
+        }
+        return $"未检测到本机串流引擎监听（端口 {PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort}），请确认 PiuLinkRustStream 服务已启动且未被安全软件拦截。";
+    }
     internal async Task<bool> EnableInvitationAndWaitAsync(CancellationToken token)
     {
+        if (_inviteSession != null && _publishedInvite is null && _lastInviteError is not null)
+        {
+            DisableInvitation();
+        }
         EnableInvitation();
         return await WaitForPublishedInviteAsync(token);
     }
@@ -128,10 +188,12 @@ public partial class MainWindow
     }
     private async Task<bool> WaitForPublishedInviteAsync(CancellationToken token)
     {
-        for (var attempt = 0; attempt < 60; attempt++)
+        for (var attempt = 0; attempt < 160; attempt++)
         {
             if (_publishedInvite is not null)
                 return true;
+            if (_lastInviteError is not null)
+                return false;
             if (_inviteSession is null || _inviteSession.IsCancellationRequested || token.IsCancellationRequested)
                 return false;
             await Task.Delay(50, token);

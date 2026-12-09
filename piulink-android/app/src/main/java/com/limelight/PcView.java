@@ -1337,9 +1337,11 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     }
 
     private void removeComputer(ComputerDetails details) {
+        if (details == null || details.uuid == null) return;
         managerBinder.removeComputer(details);
         com.limelight.piulink.DesktopCover.remove(this, details.uuid);
         com.limelight.piulink.DeviceRemarks.remove(this, details.uuid);
+        warmedDisplayRoutes.entrySet().removeIf(entry -> details.uuid.equalsIgnoreCase(entry.getKey()));
 
         new DiskAssetLoader(this).deleteAssetsForComputer(details.uuid);
 
@@ -1353,7 +1355,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             ComputerObject computer = (ComputerObject) pcGridAdapter.getItem(i);
 
             if (details.equals(computer.details) ||
-                    (details.uuid != null && details.uuid.equals(computer.details.uuid))) {
+                    (details.uuid != null && details.uuid.equalsIgnoreCase(computer.details.uuid))) {
                 // Disable or delete shortcuts referencing this PC
                 shortcutHelper.disableComputerShortcut(details,
                         getResources().getString(R.string.scut_deleted_pc));
@@ -1374,6 +1376,14 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             }
         }
         syncMatteComputers();
+        if (matteHome != null) {
+            if (details.uuid.equalsIgnoreCase(matteHome.getConnectingUuid())) {
+                matteHome.setConnectingState(false, "", "");
+            }
+            matteHome.showToast("已移除设备");
+        } else {
+            Toast.makeText(this, "已移除设备", Toast.LENGTH_SHORT).show();
+        }
     }
     
     private void updateComputer(ComputerDetails details) {
@@ -1394,7 +1404,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             ComputerObject computer = (ComputerObject) pcGridAdapter.getItem(i);
 
             // Check if this is the same computer
-            if (details.uuid.equals(computer.details.uuid)) {
+            if (details.uuid != null && details.uuid.equalsIgnoreCase(computer.details.uuid)) {
                 existingEntry = computer;
                 break;
             }
@@ -1592,6 +1602,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
             @Override
             public void refreshDiscovery() {
+                if (managerBinder != null) managerBinder.clearDismissedMdnsHosts();
                 startComputerUpdates();
                 syncMatteComputers();
             }
@@ -1700,7 +1711,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         if (pcGridAdapter != null) {
             for (int i = 0; i < pcGridAdapter.getCount(); i++) {
                 ComputerDetails details = ((ComputerObject) pcGridAdapter.getItem(i)).details;
-                if (uuid.equals(details.uuid)) return details;
+                if (uuid.equalsIgnoreCase(details.uuid)) return details;
             }
         }
         return managerBinder != null ? managerBinder.getComputer(uuid) : null;

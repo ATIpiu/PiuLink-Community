@@ -79,12 +79,16 @@ public final class FileTransferClient implements AutoCloseable {
                                 client.pair(false, tokenForComputer(application, computer), computer);
                             }
                         } catch (Exception error) {
-                            LimeLog.errEvent("transfer.android.pair_refresh_failed", "file-transfer", "file receiver address refresh failed", error, null, LimeLog.fields("host_identity_known", true));
+                            LimeLog.infoEvent("transfer.android.pair_refresh_failed", "file-transfer",
+                                    "file receiver address refresh skipped: " + error.getClass().getSimpleName(),
+                                    null, LimeLog.fields("host_identity_known", true));
                         }
                     }
                 } finally { database.close(); }
             } catch (Exception error) {
-                LimeLog.errEvent("transfer.android.pair_refresh_failed", "file-transfer", "file receiver address refresh failed", error, null, null);
+                LimeLog.infoEvent("transfer.android.pair_refresh_failed", "file-transfer",
+                        "file receiver address refresh skipped: " + error.getClass().getSimpleName(),
+                        null, null);
             } finally { pairingRefreshRunning.set(false); }
         });
     }

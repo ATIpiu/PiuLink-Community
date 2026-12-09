@@ -54,6 +54,39 @@ public class DiagnosticReportTest {
         assertEquals("unreachable", DiagnosticReport.connectionReason(new java.net.SocketException("Connection reset")));
         assertEquals("rejected", DiagnosticReport.connectionReason(
                 new com.limelight.nvstream.http.HostHttpResponseException(403, null)));
+        assertEquals("timeout", DiagnosticReport.connectionReason(
+                punchFailure("direct ICE checks timed out (local 2, remote 1)")));
+        assertEquals("offline", DiagnosticReport.connectionReason(
+                punchFailure("ICE signaling HTTP 404")));
+        assertEquals("rejected", DiagnosticReport.connectionReason(
+                punchFailure("peer description authentication failed")));
+        assertEquals("unreachable", DiagnosticReport.connectionReason(
+                punchFailure("no usable remote UDP candidates (local 2, remote 0)")));
+        assertEquals("protocol", DiagnosticReport.connectionReason(
+                punchFailure("invalid signaling response: EOF")));
+    }
+
+    private static com.limelight.computers.DirectInviteTunnel.PunchUnsuccessful punchFailure(String message) {
+        try {
+            java.lang.reflect.Constructor<com.limelight.computers.DirectInviteTunnel.PunchUnsuccessful> ctor =
+                    com.limelight.computers.DirectInviteTunnel.PunchUnsuccessful.class
+                            .getDeclaredConstructor(boolean.class, Exception.class);
+            ctor.setAccessible(true);
+            return ctor.newInstance(true, new java.io.IOException(message));
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test public void infoPairRefreshFailureProjectsAsWarning() throws Exception {
+        File file = logs.newFile("piulink-android-20261126-00.jsonl");
+        String infoRefresh = new JSONObject(line("transfer.android.pair_refresh_failed", 1))
+                .put("level", "INFO").toString();
+        Files.write(file.toPath(), java.util.Collections.singletonList(infoRefresh), StandardCharsets.UTF_8);
+        JSONArray rows = new JSONArray();
+        DiagnosticReport.recentEvents(new File[]{file}, rows);
+        assertEquals(1, rows.length());
+        assertEquals("warning", rows.getJSONObject(0).getString("level"));
     }
 
     @Test public void playbackReportKeepsOnlyBoundedStateValues() throws Exception {

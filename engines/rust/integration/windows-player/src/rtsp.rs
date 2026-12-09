@@ -457,8 +457,7 @@ impl Rtsp<'_> {
         stream.set_read_timeout(Some(POLL))?;
         stream.set_write_timeout(Some(POLL))?;
         for chunk in message.chunks(536) {
-            check_deadline(self.stopped, deadline)?;
-            stream.write_all(chunk)?;
+            write_all_before(&mut stream, chunk, deadline, self.stopped)?;
         }
         let mut reply = Vec::new();
         let mut block = [0; 4096];
@@ -506,7 +505,8 @@ impl Rtsp<'_> {
     fn connect(&self, deadline: Instant) -> io::Result<TcpStream> {
         loop {
             check_deadline(self.stopped, deadline)?;
-            match TcpStream::connect_timeout(&self.peer, POLL) {
+            let attempt_timeout = tcp_connect_attempt_timeout(deadline, Instant::now());
+            match TcpStream::connect_timeout(&self.peer, attempt_timeout) {
                 Ok(stream) => {
                     let _ = stream.set_nodelay(true);
                     return Ok(stream);
@@ -720,6 +720,36 @@ fn retryable(error: &io::Error) -> bool {
     )
 }
 
+fn tcp_connect_attempt_timeout(deadline: Instant, now: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(now)
+        .min(Duration::from_secs(3))
+        .max(POLL)
+}
+
+fn write_all_before<W: Write>(
+    writer: &mut W,
+    mut data: &[u8],
+    deadline: Instant,
+    stopped: &AtomicBool,
+) -> io::Result<()> {
+    while !data.is_empty() {
+        check_deadline(stopped, deadline)?;
+        match writer.write(data) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "RTSP socket closed during write",
+                ))
+            }
+            Ok(n) => data = &data[n..],
+            Err(error) if retryable(&error) => thread::sleep(Duration::from_millis(5)),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -795,6 +825,44 @@ mod tests {
             Some(Codec::Av1)
         );
         assert_eq!(VideoProfile::preferred_444_codec(0x280000, true), None);
+    }
+
+    #[test]
+    fn high_rtt_connect_timeout_and_retryable_writes_work() {
+        let now = Instant::now();
+        assert_eq!(
+            tcp_connect_attempt_timeout(now + Duration::from_secs(10), now),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            tcp_connect_attempt_timeout(now + Duration::from_millis(750), now),
+            Duration::from_millis(750)
+        );
+
+        struct FlakyWriter(usize, Vec<u8>);
+        impl Write for FlakyWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.0 > 0 {
+                    self.0 -= 1;
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                let n = buf.len().min(4);
+                self.1.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = FlakyWriter(2, Vec::new());
+        write_all_before(
+            &mut writer,
+            b"DESCRIBE rtspenc://127.0.0.1:48998 RTSP/1.0",
+            Instant::now() + Duration::from_secs(2),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(writer.1, b"DESCRIBE rtspenc://127.0.0.1:48998 RTSP/1.0");
     }
 
     fn fixture_request<'a>(

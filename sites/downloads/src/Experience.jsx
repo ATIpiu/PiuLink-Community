@@ -506,6 +506,16 @@ function Downloads({ selected, setSystem }) {
 
 const updates = [
   {
+    title: "全端同步更新（Windows 0.2.282 / Android 0.3.379 / macOS & Linux ARM64 0.1.28 / iOS 0.1.18 / 鸿蒙 0.1.22）：v3 NAT 打洞、凭据自愈与设置密码修复、Android 移除设备修复",
+    tag: "windows-0.2.282",
+    date: "2026-12-09",
+    changes: [
+      "全原生平台升级 v3 NAT 打洞引擎：支持 1 RTT NAT 类型精判、UPnP/PCP/NAT-PMP 端口映射、IPv6 双栈竞速、零 RTT 端口预测、DualPredict 与受限生日攻击，并与旧版 v2 服务端/客户端无缝向后兼容。",
+      "修复 Windows 被控端管理凭据缺失或与 state.json 不匹配导致「设置连接密码一直报错」与「开启邀请卡死」问题：引擎启动时自动对账恢复凭据，服务异常停摆或端口未监听时自动拉起自愈并修正 piulink-host 诊断版本号。",
+      "修复弱网及 EasyTier 等虚拟组网（CGNAT 100.64.0.0/10）下 RTSP 握手超时与 MTU 问题（#23）；修复 Android 移除设备后被 mDNS 与后台轮询重新拉回问题，补全 Android/iOS 崩溃与断线诊断信息。",
+    ],
+  },
+  {
     title: "全端同步更新（Windows 0.2.281 / Android 0.3.378 / macOS & Linux ARM64 0.1.27 / iOS 0.1.17 / 鸿蒙 0.1.21）：支持重启未登录前远程解锁、修复 Win10/D 盘安装与双显卡 503",
     tag: "windows-0.2.281",
     date: "2026-12-08",

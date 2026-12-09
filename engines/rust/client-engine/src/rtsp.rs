@@ -72,12 +72,7 @@ pub struct AndroidMediaSetup {
 
 fn is_private_ip(ip: std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
-        }
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
         std::net::IpAddr::V6(v6) => {
             v6.is_loopback() || v6.is_unique_local() || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
@@ -548,8 +543,7 @@ impl RtspClient<'_> {
         stream.set_read_timeout(Some(POLL))?;
         stream.set_write_timeout(Some(POLL))?;
         for chunk in message.chunks(536) {
-            check_deadline(self.stopped, deadline)?;
-            stream.write_all(chunk)?;
+            write_all_before(&mut stream, chunk, deadline, self.stopped)?;
         }
         let mut reply = Vec::new();
         let mut buf = [0u8; 4096];
@@ -620,9 +614,10 @@ impl RtspClient<'_> {
         };
         loop {
             check_deadline(self.stopped, deadline)?;
+            let attempt_timeout = tcp_connect_attempt_timeout(deadline, Instant::now());
             let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
             let _ = crate::bind_socket_to_network(&sock, self.network_handle);
-            match sock.connect_timeout(&self.peer.into(), POLL) {
+            match sock.connect_timeout(&self.peer.into(), attempt_timeout) {
                 Ok(()) => {
                     let stream: TcpStream = sock.into();
                     let _ = stream.set_nodelay(true);
@@ -881,4 +876,105 @@ fn sdp_value(sdp: &str, name: &str) -> Option<u32> {
         .filter_map(|l| l.strip_prefix("a=")?.split_once(':'))
         .find(|(k, _)| *k == name)
         .and_then(|(_, v)| v.trim().parse().ok())
+}
+
+fn tcp_connect_attempt_timeout(deadline: Instant, now: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(now)
+        .min(Duration::from_secs(3))
+        .max(POLL)
+}
+
+fn write_all_before<W: Write>(
+    writer: &mut W,
+    mut data: &[u8],
+    deadline: Instant,
+    stopped: &AtomicBool,
+) -> io::Result<()> {
+    while !data.is_empty() {
+        check_deadline(stopped, deadline)?;
+        match writer.write(data) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "RTSP socket closed during write",
+                ))
+            }
+            Ok(n) => data = &data[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    struct FlakyWriter {
+        remaining_would_block: usize,
+        written: Vec<u8>,
+    }
+
+    impl Write for FlakyWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.remaining_would_block > 0 {
+                self.remaining_would_block -= 1;
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            let n = buf.len().min(3);
+            self.written.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cgnat_100_64_addresses_are_not_treated_as_local_lan() {
+        assert!(!is_private_ip(IpAddr::V4(Ipv4Addr::new(100, 69, 75, 127))));
+        assert!(!is_private_ip(IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254))));
+        assert!(is_private_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
+        assert!(is_private_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+    }
+
+    #[test]
+    fn write_all_before_retries_transient_timeouts() {
+        let mut writer = FlakyWriter {
+            remaining_would_block: 3,
+            written: Vec::new(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        write_all_before(&mut writer, b"OPTIONS / RTSP/1.0", deadline, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(writer.written, b"OPTIONS / RTSP/1.0");
+    }
+
+    #[test]
+    fn connect_attempt_timeout_allows_high_rtt_without_exceeding_3s() {
+        let now = Instant::now();
+        assert_eq!(
+            tcp_connect_attempt_timeout(now + Duration::from_secs(10), now),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            tcp_connect_attempt_timeout(now + Duration::from_millis(800), now),
+            Duration::from_millis(800)
+        );
+        assert_eq!(
+            tcp_connect_attempt_timeout(now + Duration::from_millis(50), now),
+            POLL
+        );
+    }
 }

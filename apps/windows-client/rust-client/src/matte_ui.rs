@@ -1436,15 +1436,19 @@ fn App() -> Element {
                             s.local_host_busy = false;
                             match result {
                                 Ok(summary) => {
+                                    let active = summary.enabled || summary.link.is_some();
                                     s.local_host_gen += 1;
                                     s.local_host_gen_atomic
                                         .store(s.local_host_gen, Ordering::Release);
                                     s.local_host = summary;
                                     s.local_host_error.clear();
                                     drop(s);
-                                    announce(state, notice);
+                                    if active || notice == "已关闭本机邀请链接" {
+                                        announce(state, notice);
+                                    }
                                 }
                                 Err(err) => {
+                                    std::thread::spawn(|| settings::record_event("app.error"));
                                     s.local_host_error = err.clone();
                                     drop(s);
                                     announce(state, err);
@@ -1484,6 +1488,7 @@ fn App() -> Element {
                                     announce(state, notice);
                                 }
                                 Err(err) => {
+                                    std::thread::spawn(|| settings::record_event("app.error"));
                                     match kind {
                                         HostUpdateKind::Password => s.host_pwd_error = err.clone(),
                                         HostUpdateKind::Public | HostUpdateKind::Port => {
@@ -5740,11 +5745,15 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                         button {
                             r#type: "button",
                             class: "p-btn p-primary",
-                            disabled: busy || !host.ready,
+                            disabled: busy,
                             onclick: move |_| {
                                 let next = Zeroizing::new(state.read().host_new_pwd_input.clone());
-                                if next.len() < 8 || next.len() > 128 {
-                                    state.write().host_pwd_error = "请输入 8 到 128 个字符的连接密码。".to_string();
+                                let len = next.chars().count();
+                                if !(8..=128).contains(&len)
+                                    || next.chars().all(char::is_whitespace)
+                                    || next.chars().any(char::is_control)
+                                {
+                                    state.write().host_pwd_error = "请输入 8 到 128 个字符的连接密码，不能全为空白或包含控制字符。".to_string();
                                     return;
                                 }
                                 state.write().local_host_busy = true;

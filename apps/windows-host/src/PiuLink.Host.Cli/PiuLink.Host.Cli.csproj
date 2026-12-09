@@ -6,13 +6,14 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AssemblyName>piulink-host</AssemblyName>
+    <Version>0.2.282</Version>
     <SatelliteResourceLanguages>en;zh-Hans;zh-Hant</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../PiuLink.Host/Services/HostPreferences.cs" Link="HostPreferences.cs" />
     <Compile Include="../PiuLink.Host/Services/SunshineManagedIdentity.cs" Link="SunshineManagedIdentity.cs" />
     <Compile Include="../PiuLink.Host/Services/WindowsCredentialStore.cs" Link="WindowsCredentialStore.cs" />
-    <ProjectReference Include="..\PiuLink.Host.Core\PiuLink.Host.Core.csproj" />
+    <ProjectReference Include="..\PiuLink.Host.Core\PiuLink.Host.Core.csproj" GlobalPropertiesToRemove="Version" />
   </ItemGroup>
   <Import Project="..\..\..\..\packages\diagnostics\Diagnostics.targets" />
 </Project>

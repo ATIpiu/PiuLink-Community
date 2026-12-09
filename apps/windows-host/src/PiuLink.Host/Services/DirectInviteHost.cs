@@ -18,10 +18,36 @@ internal static class DirectInviteHost
     private sealed record SidecarEvent(string Type, string? Reason, int FileTransferPort);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
+    private sealed class ActivePunch
+    {
+        public string? Fingerprint { get; }
+        public CancellationTokenSource Cancel { get; }
+        public bool Ready { get; set; }
+        public Task Task { get; set; } = Task.CompletedTask;
+
+        public ActivePunch(string? fingerprint, CancellationToken parent)
+        {
+            Fingerprint = fingerprint;
+            Cancel = CancellationTokenSource.CreateLinkedTokenSource(parent);
+        }
+    }
+
+    private static string? TryOfferFingerprint(string certBase64)
+    {
+        try
+        {
+            return Convert.ToHexString(SHA256.HashData(Convert.FromBase64String(certBase64)));
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+    }
+
     public static async Task RunAsync(string owner, HostInvite invite, Func<string, CancellationToken, Task<bool>> approve,
         Func<string,Task> log, CancellationToken token, Func<bool>? allowDeviceAccess = null, Action<bool>? registrationChanged = null)
     {
-        var running = new List<Task>();
+        var running = new List<ActivePunch>();
         var seen = new Dictionary<string,long>();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         using var identity = PairedDisplaySecurity.LoadServerCertificate();
@@ -31,7 +57,14 @@ internal static class DirectInviteHost
             while (!token.IsCancellationRequested)
             {
                 bool waited = false;
-                running.RemoveAll(task => task.IsCompleted);
+                for (int i = running.Count - 1; i >= 0; i--)
+                {
+                    if (running[i].Task.IsCompleted)
+                    {
+                        running[i].Cancel.Dispose();
+                        running.RemoveAt(i);
+                    }
+                }
                 bool atCapacity = running.Count >= 4;
                 try
                 {
@@ -53,7 +86,22 @@ internal static class DirectInviteHost
                         foreach(var id in seen.Where(p=>p.Value < now-120).Select(p=>p.Key).ToArray()) seen.Remove(id);
                         if (job != null && job.Offer.Id.Length == 32 && job.Offer.Id.All(char.IsAsciiHexDigit) &&
                             job.Offer.Time >= now-65 && job.Offer.Time <= now+45 && seen.TryAdd(job.Offer.Id,now))
-                            running.Add(ServeAsync(job,invite,identity,approve,log,lifetime.Token,allowDeviceAccess));
+                        {
+                            var offerFingerprint = TryOfferFingerprint(job.Offer.Cert);
+                            if (offerFingerprint is not null)
+                            {
+                                foreach (var existing in running)
+                                {
+                                    if (!existing.Ready && string.Equals(existing.Fingerprint, offerFingerprint, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        existing.Cancel.Cancel();
+                                    }
+                                }
+                            }
+                            var slot = new ActivePunch(offerFingerprint, lifetime.Token);
+                            slot.Task = ServeAsync(job, invite, identity, approve, log, slot, allowDeviceAccess);
+                            running.Add(slot);
+                        }
                     }
                     else if (!response.IsSuccessStatusCode) await Task.Delay(2500,token);
                 }
@@ -66,12 +114,19 @@ internal static class DirectInviteHost
             }
         }
         catch(OperationCanceledException) when(token.IsCancellationRequested) { }
-        finally { registrationChanged?.Invoke(false); lifetime.Cancel(); await Task.WhenAll(running); }
+        finally
+        {
+            registrationChanged?.Invoke(false);
+            lifetime.Cancel();
+            await Task.WhenAll(running.Select(slot => slot.Task));
+            foreach (var slot in running) slot.Cancel.Dispose();
+        }
     }
 
     private static async Task ServeAsync(Pending pending,HostInvite invite,X509Certificate2 identity,
-        Func<string,CancellationToken,Task<bool>> approve,Func<string,Task> log,CancellationToken token,Func<bool>? allowDeviceAccess)
+        Func<string,CancellationToken,Task<bool>> approve,Func<string,Task> log,ActivePunch slot,Func<bool>? allowDeviceAccess)
     {
+        var token = slot.Cancel.Token;
         try
         {
             var offer=pending.Offer;
@@ -113,6 +168,7 @@ internal static class DirectInviteHost
                     SidecarEvent? output;
                     try { output = JsonSerializer.Deserialize<SidecarEvent>(line, Json); }
                     catch (JsonException) { continue; }
+                    if (output is { Type: "ready" }) slot.Ready = true;
                     if (fileTransferPort == 0 && output is { Type: "ready", FileTransferPort: > 0 and <= 65535 })
                     {
                         fileTransferPort = output.FileTransferPort;

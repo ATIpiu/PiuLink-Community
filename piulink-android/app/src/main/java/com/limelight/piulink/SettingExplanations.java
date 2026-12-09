@@ -4,6 +4,7 @@ import com.limelight.R;
 
 final class SettingExplanations {
     static int forKey(String key) {
+        if (key == null) return 0;
         switch (key) {
             case "checkbox_smart_display": return R.string.why_checkbox_smart_display;
             case "list_resolution": return R.string.why_list_resolution;

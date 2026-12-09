@@ -58,15 +58,101 @@ static void appendEvents(NSArray *events) {
 }
 @end
 
+static NSString *sanitizeSymbol(NSString *raw, NSString *fallback) {
+    if (!raw.length) return fallback;
+    NSMutableString *out = [NSMutableString stringWithCapacity:MIN(raw.length, (NSUInteger)159)];
+    BOOL lastDot = NO;
+    for (NSUInteger i = 0; i < raw.length && out.length < 159; i++) {
+        unichar ch = [raw characterAtIndex:i];
+        BOOL validBody = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') || ch == '_' || ch == '$' || ch == '.';
+        if (!validBody) {
+            if (out.length > 0 && !lastDot && out.length < 159) {
+                [out appendString:@"."];
+                lastDot = YES;
+            }
+            continue;
+        }
+        if (out.length == 0 && ((ch >= '0' && ch <= '9') || ch == '.')) continue;
+        [out appendFormat:@"%C", ch];
+        lastDot = (ch == '.');
+    }
+    while (out.length > 0 && [out characterAtIndex:out.length - 1] == '.') {
+        [out deleteCharactersInRange:NSMakeRange(out.length - 1, 1)];
+    }
+    return out.length > 0 ? out : fallback;
+}
+
+static BOOL isValidVersionString(NSString *version) {
+    return version.length > 0 &&
+        [version rangeOfString:@"^[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,5}$" options:NSRegularExpressionSearch].location != NSNotFound;
+}
+
+static NSUncaughtExceptionHandler *previousExceptionHandler = NULL;
+
+static void PLUncaughtExceptionHandler(NSException *exception) {
+    @try {
+        long long time = nowSeconds();
+        NSMutableArray *rows = [NSMutableArray array];
+        NSMutableDictionary *entry = [@{
+            @"time": @(time),
+            @"code": @"crash.exception",
+            @"symbol": sanitizeSymbol(exception.name, @"NSException")
+        } mutableCopy];
+        NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        if (isValidVersionString(version)) entry[@"build"] = version;
+        [rows addObject:entry];
+        NSArray<NSString *> *frames = exception.callStackSymbols;
+        for (NSUInteger i = 0; i < frames.count && rows.count < 11; i++) {
+            NSString *sym = sanitizeSymbol(frames[i], nil);
+            if (sym.length > 0) {
+                [rows addObject:@{@"time": @(time), @"code": @"crash.frame", @"symbol": sym, @"value": @0}];
+            }
+        }
+        appendEvents(rows);
+        [NSUserDefaults.standardUserDefaults synchronize];
+    } @catch (__unused NSException *ignored) { }
+    if (previousExceptionHandler) previousExceptionHandler(exception);
+}
+
+static NSString *reasonForErrorCode(int errorCode) {
+    switch (errorCode) {
+        case -400:
+        case -1:
+            return @"protocol";
+        case 401:
+        case 403:
+            return @"rejected";
+        case 404:
+            return @"offline";
+        case 60:
+        case 110:
+            return @"timeout";
+        case 61:
+        case 111:
+            return @"refused";
+        case 51:
+        case 65:
+            return @"unreachable";
+        default:
+            return @"unknown";
+    }
+}
+
 void PLConnectionFailed(NSString *stage, int errorCode) {
     appendEvents(@[@{@"time":@(nowSeconds()), @"code":[@"connect." stringByAppendingString:stage],
-        @"reason":@"unknown", @"value":@(errorCode)}]);
+        @"reason":reasonForErrorCode(errorCode), @"value":@(errorCode)}]);
 }
 
 static PLReporter *reporter;
 void PLStartDiagnostics(void) {
-    reporter = [PLReporter new];
-    [MXMetricManager.sharedManager addSubscriber:reporter];
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        previousExceptionHandler = NSGetUncaughtExceptionHandler();
+        NSSetUncaughtExceptionHandler(&PLUncaughtExceptionHandler);
+        reporter = [PLReporter new];
+        [MXMetricManager.sharedManager addSubscriber:reporter];
+    });
     appendEvents(@[@{@"time":@(nowSeconds()), @"code":@"app.start"}]);
 }
 

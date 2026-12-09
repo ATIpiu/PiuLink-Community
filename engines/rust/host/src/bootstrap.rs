@@ -37,6 +37,75 @@ pub fn installed(profile: &Path, engine: &Path) -> Result<()> {
     )
 }
 
+pub fn ensure_managed_credential(profile: &Path) -> Result<()> {
+    let vault = WindowsVault::canonical();
+    reconcile_managed_credential(
+        profile,
+        || vault.read_if_present(),
+        |account| vault.write(&account.username, &account.password),
+    )
+}
+
+fn reconcile_managed_credential(
+    profile: &Path,
+    read_account: impl FnOnce() -> Result<Option<Account>>,
+    write_account: impl FnOnce(&Account) -> Result<()>,
+) -> Result<()> {
+    let parent = profile.parent().context("missing Host profile parent")?;
+    fs::create_dir_all(parent)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join("RustHost-bootstrap.lock"))?;
+    FileExt::lock_exclusive(&lock).context("lock Host profile initialization")?;
+
+    let state_path = profile.join("state.json");
+    let bytes = Zeroizing::new(
+        fs::read(&state_path).with_context(|| format!("read {}", state_path.display()))?,
+    );
+    let mut state: Value = serde_json::from_slice(&bytes).context("invalid Host state")?;
+    ensure!(state.is_object(), "invalid Host state");
+
+    match read_account()? {
+        Some(account) => {
+            ensure!(
+                !account.username.trim().is_empty()
+                    && !account.username.contains([':', '\0'])
+                    && !account.password.is_empty(),
+                "invalid Windows Host credential"
+            );
+            if admin_password::matches(&state, &account.username, &account.password) {
+                return Ok(());
+            }
+            if state.get("piulink_pending_admin_verifier_v1").is_some() {
+                return Ok(());
+            }
+            let salt = random_hex::<16>()?;
+            let verifier = admin_password::verifier(&account.username, &account.password, &salt);
+            admin_password::apply(&mut state, &verifier);
+            identity::save(&state_path, &state)?;
+        }
+        None => {
+            let account = Account {
+                username: "piulink".to_owned(),
+                password: random_hex::<32>()?,
+            };
+            let salt = random_hex::<16>()?;
+            let verifier = admin_password::verifier(&account.username, &account.password, &salt);
+            admin_password::apply(&mut state, &verifier);
+            if let Some(obj) = state.as_object_mut() {
+                obj.remove("piulink_pending_admin_verifier_v1");
+            }
+            // Write vault first as the durable commit point so any retry adopts the same secret.
+            write_account(&account)?;
+            identity::save(&state_path, &state)?;
+        }
+    }
+    Ok(())
+}
+
 fn path_present(path: &Path, is_directory: bool) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(info) => {
@@ -460,6 +529,111 @@ mod tests {
             .is_err());
         assert!(!fixture.profile.exists());
         assert_eq!(fs::read(legacy.join(LEGACY_FILES[2]))?, b"{broken state");
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_restores_missing_vault_credential_and_preserves_identity() -> Result<()> {
+        let fixture = Fixture::new(true)?;
+        fs::create_dir_all(&fixture.profile)?;
+        let (cert, key) = windows::new_identity()?;
+        let (client_cert, _) = windows::new_identity()?;
+        let client_pem = String::from_utf8(client_cert)?;
+        let host_id = Uuid::new_v4();
+        let initial_state = json!({
+            "root": {"uniqueid": host_id.to_string(), "named_devices": [{"uuid": "dev-1", "cert": client_pem}]},
+            "username": "legacy-manager",
+            "salt": "fixture",
+            "password": "0".repeat(64),
+        });
+        fs::write(fixture.profile.join("host.pem"), &cert)?;
+        fs::write(fixture.profile.join("host-key.pem"), key.as_bytes())?;
+        fs::write(fixture.profile.join("state.json"), serde_json::to_vec(&initial_state)?)?;
+
+        let written = RefCell::new(None::<Account>);
+        reconcile_managed_credential(
+            &fixture.profile,
+            || Ok(None),
+            |account| {
+                written.replace(Some(Account {
+                    username: account.username.clone(),
+                    password: account.password.clone(),
+                }));
+                Ok(())
+            },
+        )?;
+
+        let saved = written.borrow();
+        let saved = saved.as_ref().expect("new account written to vault");
+        let id = identity::Identity::open(&fixture.profile)?;
+        let updated = id.state()?;
+        assert_eq!(updated["root"]["uniqueid"], host_id.to_string());
+        assert_eq!(updated["root"]["named_devices"][0]["uuid"], "dev-1");
+        assert!(admin_password::matches(&updated, &saved.username, &saved.password));
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_is_noop_when_vault_matches_state() -> Result<()> {
+        let fixture = Fixture::new(true)?;
+        let vault = RefCell::new(None::<Account>);
+        fixture.initialize(
+            || Ok(None),
+            |account| {
+                vault.replace(Some(Account {
+                    username: account.username.clone(),
+                    password: account.password.clone(),
+                }));
+                Ok(())
+            },
+        )?;
+        let before = fs::read(fixture.profile.join("state.json"))?;
+        let existing = vault.into_inner().unwrap();
+        reconcile_managed_credential(
+            &fixture.profile,
+            || {
+                Ok(Some(Account {
+                    username: existing.username.clone(),
+                    password: existing.password.clone(),
+                }))
+            },
+            |_| panic!("vault should not be rewritten when state already matches"),
+        )?;
+        assert_eq!(fs::read(fixture.profile.join("state.json"))?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_adopts_existing_vault_credential_into_mismatched_state() -> Result<()> {
+        let fixture = Fixture::new(true)?;
+        fs::create_dir_all(&fixture.profile)?;
+        let (cert, key) = windows::new_identity()?;
+        let host_id = Uuid::new_v4();
+        let initial_state = json!({
+            "root": {"uniqueid": host_id.to_string(), "named_devices": []},
+            "username": "legacy-manager",
+            "salt": "fixture",
+            "password": "0".repeat(64),
+        });
+        fs::write(fixture.profile.join("host.pem"), &cert)?;
+        fs::write(fixture.profile.join("host-key.pem"), key.as_bytes())?;
+        fs::write(fixture.profile.join("state.json"), serde_json::to_vec(&initial_state)?)?;
+
+        reconcile_managed_credential(
+            &fixture.profile,
+            || {
+                Ok(Some(Account {
+                    username: "piulink".to_owned(),
+                    password: Zeroizing::new("durable-vault-secret".to_owned()),
+                }))
+            },
+            |_| panic!("existing durable vault account should not be overwritten"),
+        )?;
+
+        let id = identity::Identity::open(&fixture.profile)?;
+        let updated = id.state()?;
+        assert_eq!(updated["root"]["uniqueid"], host_id.to_string());
+        assert!(admin_password::matches(&updated, "piulink", "durable-vault-secret"));
         Ok(())
     }
 }

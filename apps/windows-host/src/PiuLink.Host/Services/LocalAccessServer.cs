@@ -92,6 +92,7 @@ internal sealed class LocalAccessServer : IDisposable
                 var mutation = request.Command is "trustDevice" or "revokeDeviceTrust" or "removeDevice";
                 if (mutation || request.Command == "hostAction") deadline.CancelAfter(TimeSpan.FromSeconds(100));
                 else if (request.Command is "setHostPort" or "setPassword" or "setPublic") deadline.CancelAfter(TimeSpan.FromSeconds(25));
+                else if (request.Command is "enableInvite" or "rotateInvite") deadline.CancelAfter(TimeSpan.FromSeconds(20));
                 using var watchStop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
                 Task monitor = mutation ? WatchRequesterAsync(pipe, deadline, watchStop.Token) : Task.CompletedTask;
                 Reply reply;
@@ -212,24 +213,33 @@ internal sealed class LocalAccessServer : IDisposable
                     Addresses: snap.Addresses, HostFingerprint: snap.HostFingerprint,
                     AuthorizedDeviceCount: snap.AuthorizedDeviceCount), null);
             }
-            var initial = _window.NativeAccessState();
             switch (request.Command)
             {
                 case "status":
                     break;
-                case "enableInvite" when initial.Ready:
-                    await _window.EnableInvitationAndWaitAsync(stop);
+                case "enableInvite":
+                    if (await _window.EnsureHostReadyForInviteAsync(stop) is { } enableReadyError)
+                        return new(1, null, enableReadyError);
+                    if (!await _window.EnableInvitationAndWaitAsync(stop) && _window.NativeAccessState().Link is null)
+                        return new(1, null, _window.LastInviteError ?? "邀请链接生成失败，请检查本机串流服务是否正常运行后重试。");
                     break;
-                case "rotateInvite" when initial.Ready:
-                    await _window.RotateInvitationAndWaitAsync(stop);
+                case "rotateInvite":
+                    if (await _window.EnsureHostReadyForInviteAsync(stop) is { } rotateReadyError)
+                        return new(1, null, rotateReadyError);
+                    if (!await _window.RotateInvitationAndWaitAsync(stop) && _window.NativeAccessState().Link is null)
+                        return new(1, null, _window.LastInviteError ?? "邀请链接生成失败，请检查本机串流服务是否正常运行后重试。");
                     break;
                 case "disableInvite":
                     _window.DisableInvitation();
                     break;
                 case "setPublic":
+                    if (await _window.EnsureHostReadyForInviteAsync(stop) is { } publicReadyError)
+                        return new(1, null, publicReadyError);
                     await _window.SetNativePublicAsync(request.PublicEnabled == true, request.Password, stop);
                     break;
                 case "setPassword":
+                    if (await _window.EnsureHostReadyForInviteAsync(stop) is { } passwordReadyError)
+                        return new(1, null, passwordReadyError);
                     await _window.SetNativePasswordAsync(request.Password, request.NewPassword ?? "", stop);
                     break;
                 case "setHostPort":

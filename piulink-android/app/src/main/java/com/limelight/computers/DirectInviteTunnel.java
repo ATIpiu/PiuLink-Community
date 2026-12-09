@@ -400,6 +400,10 @@ public final class DirectInviteTunnel {
                     route = Route.BOUND;
                 } catch (Exception unavailable) {
                     if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                    if (unavailable instanceof java.io.FileNotFoundException) throw unavailable;
+                    if (isFatalPunchFailure(unavailable)) {
+                        throw new PunchUnsuccessful("enabled".equals(publicDirect), unavailable);
+                    }
                     LimeLog.info("PiuLink direct bearer unavailable (" + unavailable.getMessage() + "); retrying the system route");
                     network = null;
                     route = Route.DIRECT_FAILED;
@@ -410,10 +414,11 @@ public final class DirectInviteTunnel {
                 session = startTransport(config, invite, cert, publicDirect);
             }
             if (Thread.currentThread().isInterrupted()) { session.stop(); throw new InterruptedException(); }
-            Path path = new Path(session, invite.uuid, address, defaultNetwork, network, preferPhysical, route,
+            String normalizedHostId = invite.uuid.toLowerCase(java.util.Locale.ROOT);
+            Path path = new Path(session, normalizedHostId, address, defaultNetwork, network, preferPhysical, route,
                     inviteKey, invite, cert);
             sessions.put(inviteKey, path);
-            preferredPaths.put(invite.uuid, path);
+            preferredPaths.put(normalizedHostId, path);
             reserved = false; // The registered path now owns the slot.
             monitor(inviteKey, path);
             LimeLog.info("PiuLink P2P media route " + route.name());
@@ -429,6 +434,16 @@ public final class DirectInviteTunnel {
             Arrays.fill(key, (byte) 0);
             lock.unlock();
         }
+    }
+
+    private static boolean isFatalPunchFailure(Exception failure) {
+        String message = failure.getMessage();
+        if (message == null) return false;
+        String lower = message.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("authentication failed")
+                || lower.contains("ice signaling http 4")
+                || lower.contains("lease has expired")
+                || lower.contains("disabled");
     }
 
     private static Session startTransport(String config, HostInvite invite, X509Certificate cert, String publicDirect)

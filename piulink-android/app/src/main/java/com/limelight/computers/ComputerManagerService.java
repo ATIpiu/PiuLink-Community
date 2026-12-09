@@ -86,6 +86,9 @@ public class ComputerManagerService extends Service {
     private static final int BACKGROUND_GRACE_MS = 120_000;
     private static final int POLL_DATA_TTL_MS = 30000;
     private static final String PREF_PRECHECK_SAVED_HOSTS = "precheck_saved_hosts";
+    private static final String PREFS_DISMISSED_MDNS = "dismissed-mdns-hosts";
+    private static final String KEY_DISMISSED_MDNS_UUIDS = "uuids";
+    private final Object dismissedMdnsLock = new Object();
     // Give a real Wi-Fi/Ethernet route a bounded chance to answer before an
     // overlay route wins. All candidates are probed concurrently.
     private static final int DIRECT_LAN_PREFERENCE_WINDOW_MS = 750;
@@ -193,6 +196,11 @@ public class ComputerManagerService extends Service {
             throw e;
         } finally {
             activePolls.decrementAndGet();
+        }
+
+        if (!newPc && (details.uuid == null || dbManager.getComputerByUUID(details.uuid) == null)) {
+            releaseLocalDatabaseReference();
+            return false;
         }
 
         // If it's online, update our persistent state
@@ -772,6 +780,10 @@ public class ComputerManagerService extends Service {
             ComputerManagerService.this.removeComputer(computer);
         }
 
+        public void clearDismissedMdnsHosts() {
+            clearAllMdnsDismissed();
+        }
+
         public void pauseHomePolling() {
             if (!pollingActive || homeInBackground) return;
             listener = null;
@@ -976,7 +988,7 @@ public class ComputerManagerService extends Service {
                 // The interface may already be ready. Only delay after a failed first attempt.
                 for (int attempt = 1; attempt <= MDNS_MAX_POLL_ATTEMPTS && pollingActive; attempt++) {
                     ComputerDetails attemptDetails = new ComputerDetails(discoveredDetails);
-                    if (addComputerBlocking(attemptDetails)) {
+                    if (addComputerBlocking(attemptDetails, false, true)) {
                         return;
                     }
 
@@ -1032,15 +1044,22 @@ public class ComputerManagerService extends Service {
     }
 
     public boolean addComputerBlocking(ComputerDetails fakeDetails) throws InterruptedException {
-        return addComputerBlocking(fakeDetails, false);
+        return addComputerBlocking(fakeDetails, false, false);
     }
 
     private boolean addComputerBlocking(ComputerDetails fakeDetails, boolean alreadyDiscovered) throws InterruptedException {
+        return addComputerBlocking(fakeDetails, alreadyDiscovered, false);
+    }
+
+    private boolean addComputerBlocking(ComputerDetails fakeDetails, boolean alreadyDiscovered, boolean fromAutoDiscovery) throws InterruptedException {
         boolean reservedNewHost = false;
         try {
             // We cannot use runPoll() here because it will attempt to persist the state of the
             // machine before we have loaded a pinned certificate.
             if (alreadyDiscovered || pollComputer(fakeDetails)) {
+                if (!fromAutoDiscovery && fakeDetails.uuid != null) {
+                    clearMdnsDismissed(fakeDetails.uuid);
+                }
                 // See if we have record of this PC to pull its pinned cert. New-host capacity is
                 // reserved until addTuple() completes, closing the race between concurrent mDNS
                 // and manual additions on the one-host Free tier.
@@ -1057,6 +1076,9 @@ public class ComputerManagerService extends Service {
                     }
 
                     if (!existingHost) {
+                        if (fromAutoDiscovery && isMdnsDismissed(fakeDetails.uuid)) {
+                            return false;
+                        }
                         if (!hasCapacityForNewHostLocked()) {
                             LimeLog.info("Free tier host limit reached; ignoring new PC " + fakeDetails.uuid);
                             return false;
@@ -1102,7 +1124,54 @@ public class ComputerManagerService extends Service {
         return true;
     }
 
+    private void markMdnsDismissed(String uuid) {
+        if (uuid == null || uuid.trim().isEmpty()) return;
+        String normalized = uuid.trim().toLowerCase(java.util.Locale.ROOT);
+        synchronized (dismissedMdnsLock) {
+            android.content.SharedPreferences prefs = getSharedPreferences(PREFS_DISMISSED_MDNS, MODE_PRIVATE);
+            java.util.Set<String> existing = prefs.getStringSet(KEY_DISMISSED_MDNS_UUIDS, java.util.Collections.emptySet());
+            HashSet<String> updated = new HashSet<>(existing);
+            if (updated.add(normalized)) {
+                prefs.edit().putStringSet(KEY_DISMISSED_MDNS_UUIDS, updated).apply();
+            }
+        }
+    }
+
+    private void clearMdnsDismissed(String uuid) {
+        if (uuid == null || uuid.trim().isEmpty()) return;
+        String normalized = uuid.trim().toLowerCase(java.util.Locale.ROOT);
+        synchronized (dismissedMdnsLock) {
+            android.content.SharedPreferences prefs = getSharedPreferences(PREFS_DISMISSED_MDNS, MODE_PRIVATE);
+            java.util.Set<String> existing = prefs.getStringSet(KEY_DISMISSED_MDNS_UUIDS, java.util.Collections.emptySet());
+            if (existing.contains(normalized)) {
+                HashSet<String> updated = new HashSet<>(existing);
+                updated.remove(normalized);
+                prefs.edit().putStringSet(KEY_DISMISSED_MDNS_UUIDS, updated).apply();
+            }
+        }
+    }
+
+    private void clearAllMdnsDismissed() {
+        synchronized (dismissedMdnsLock) {
+            getSharedPreferences(PREFS_DISMISSED_MDNS, MODE_PRIVATE).edit().remove(KEY_DISMISSED_MDNS_UUIDS).apply();
+        }
+    }
+
+    private boolean isMdnsDismissed(String uuid) {
+        if (uuid == null || uuid.trim().isEmpty()) return false;
+        String normalized = uuid.trim().toLowerCase(java.util.Locale.ROOT);
+        synchronized (dismissedMdnsLock) {
+            return getSharedPreferences(PREFS_DISMISSED_MDNS, MODE_PRIVATE)
+                    .getStringSet(KEY_DISMISSED_MDNS_UUIDS, java.util.Collections.emptySet())
+                    .contains(normalized);
+        }
+    }
+
     public void removeComputer(ComputerDetails computer) {
+        if (computer == null || computer.uuid == null) {
+            return;
+        }
+        markMdnsDismissed(computer.uuid);
         if (!getLocalDatabaseReference()) {
             return;
         }

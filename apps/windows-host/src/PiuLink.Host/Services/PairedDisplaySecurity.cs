@@ -20,6 +20,20 @@ internal static class PairedDisplaySecurity
         : Path.Combine(EngineDirectory, "config");
     private static string StateFile => Path.Combine(Profile, IsRustHost ? "state.json" : "sunshine_state.json");
 
+    public static bool HasServerCertificate()
+    {
+        try
+        {
+            var profile = Profile;
+            return File.Exists(Path.Combine(profile, IsRustHost ? "host.pem" : @"credentials\cacert.pem")) &&
+                   File.Exists(Path.Combine(profile, IsRustHost ? "host-key.pem" : @"credentials\cakey.pem"));
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
     public static X509Certificate2 LoadServerCertificate()
     {
         using var pem = X509Certificate2.CreateFromPemFile(

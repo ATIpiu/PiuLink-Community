@@ -645,6 +645,9 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
     let (profile, port, name, standalone_bind, gated) = if installed {
         let profile = managed_profile.clone().context("missing Windows user profile")?;
         bootstrap::installed(&profile, &env::current_exe()?)?;
+        if env::var_os("PIULINK_PROFILE_LOCALAPPDATA").is_none() {
+            bootstrap::ensure_managed_credential(&profile)?;
+        }
         let port = configured_installed_port(&profile);
         (
             profile,

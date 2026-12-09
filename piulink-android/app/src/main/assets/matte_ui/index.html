@@ -1679,7 +1679,7 @@ function renderModal() {
             ${ico('power', 19)}<span><strong>退出正在运行的应用</strong><small>结束当前远端挂起会话</small></span>${ico('chevronRight', 17)}
           </button>` : ''}
         </div>
-        <button class="p-list-item is-danger" type="button" onclick="openModal('confirm_remove')">
+        <button class="p-list-item is-danger" type="button" data-act="open-confirm-remove" data-uuid="${esc(d.uuid)}">
           ${ico('trash', 19)}<span><strong>移除设备</strong><small>从本地列表删除该主机及配对记录</small></span>
         </button>
       </div>`;
@@ -2032,7 +2032,20 @@ document.addEventListener('click', function (e) {
   else if (act === 'send-file') { closeModal(); if (native()) native().sendFile(uuid); }
   else if (act === 'assistant') { closeModal(); if (native()) native().openAssistant(uuid); }
   else if (act === 'quit-app') { closeModal(); if (native()) native().quitRunningApp(uuid); }
-  else if (act === 'confirm-remove') { closeModal(); if (native()) native().removeComputer(uuid); }
+  else if (act === 'open-confirm-remove') { state.actionUuid = uuid; openModal('confirm_remove'); }
+  else if (act === 'confirm-remove') {
+    const targetLower = (uuid || '').toLowerCase();
+    state.devices = state.devices.filter(x => !x.uuid || x.uuid.toLowerCase() !== targetLower);
+    if ((state.selectedUuid || '').toLowerCase() === targetLower) {
+      state.selectedUuid = state.devices.length ? state.devices[0].uuid : '';
+    }
+    if ((state.actionUuid || '').toLowerCase() === targetLower) {
+      state.actionUuid = '';
+    }
+    closeModal();
+    renderHome();
+    if (native()) native().removeComputer(uuid);
+  }
   else if (act === 'launch-app') {
     const idx = parseInt(el.getAttribute('data-app-idx') || '-1', 10);
     const app = idx >= 0 ? state.apps.items[idx] : null;

@@ -936,14 +936,18 @@ impl Transport {
                 break;
             }
             socket.set_nonblocking(false)?;
-            socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+            let request_timeout = deadline.remaining().min(Duration::from_secs(8));
+            if request_timeout.is_zero() {
+                break;
+            }
+            socket.set_write_timeout(Some(request_timeout))?;
             let Some(first_byte) = await_first_byte(&mut socket, wait_first, stop)? else {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
                 continue;
             };
-            let read_timeout = deadline.remaining().min(Duration::from_secs(2));
+            let read_timeout = deadline.remaining().min(Duration::from_secs(8));
             if read_timeout.is_zero() {
                 break;
             }

@@ -202,6 +202,10 @@ public final class MatteHomeController {
         pushConnectingState(connectingActive, connectingText, connectingUuid);
     }
 
+    public String getConnectingUuid() {
+        return connectingUuid;
+    }
+
     public void showAccessPrompt(String title, String message, String error, String expectedUuid, boolean busy) {
         try {
             JSONObject obj = new JSONObject();
