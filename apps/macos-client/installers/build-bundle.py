@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -305,6 +306,17 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
                 raise RuntimeError("The virtual display helper returned an invalid availability result.")
 
 
+def run_hdiutil_with_retry(*args, attempts=6):
+    cmd = ["hdiutil", *[str(a) for a in args]]
+    for attempt in range(1, attempts + 1):
+        res = subprocess.run(cmd)
+        if res.returncode == 0:
+            return
+        if attempt == attempts:
+            raise subprocess.CalledProcessError(res.returncode, cmd)
+        time.sleep(3 * attempt)
+
+
 def create_dmg(bundle, dmg_path):
     """Build a compressed drag-and-drop disk image preserving .app symlinks and signatures."""
     dmg_path.unlink(missing_ok=True)
@@ -315,8 +327,12 @@ def create_dmg(bundle, dmg_path):
         run("ditto", bundle, volume / bundle.name)
         (volume / "Applications").symlink_to("/Applications")
         temp_dmg = stage / dmg_path.name
-        run("hdiutil", "create", "-volname", "PiuLink", "-srcfolder", str(volume), "-ov", "-format", "ULMO", str(temp_dmg))
-        run("hdiutil", "verify", str(temp_dmg))
+        run_hdiutil_with_retry(
+            "create", "-volname", "PiuLink", "-srcfolder", str(volume),
+            "-ov", "-format", "ULMO", str(temp_dmg),
+        )
+        time.sleep(2)
+        run_hdiutil_with_retry("verify", str(temp_dmg))
         temp_dmg.replace(dmg_path)
 
 

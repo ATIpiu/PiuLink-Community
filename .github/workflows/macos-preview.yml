@@ -70,7 +70,15 @@ jobs:
             codesign --verify --strict "$host"
             for dmg in "$RUNNER_TEMP"/piulink-mac/*-"$rid"-unsigned.dmg; do
               test -s "$dmg"
-              hdiutil verify "$dmg"
+              for attempt in 1 2 3 4 5; do
+                if hdiutil verify "$dmg"; then
+                  break
+                fi
+                if [ "$attempt" -eq 5 ]; then
+                  exit 1
+                fi
+                sleep $((attempt * 3))
+              done
             done
             if [ "$arch" = "$(uname -m)" ]; then
               python3 apps/macos-client/tests/host-loopback.py "$app" --headless \
