@@ -2,13 +2,40 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestPublicStatusRoutesExposeTheSameEndpointsAsStandalone(t *testing.T) {
+	paths := func(filename string) map[string]bool {
+		t.Helper()
+		source, err := os.ReadFile(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := make(map[string]bool)
+		for _, line := range strings.Split(string(source), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 3 || !strings.HasPrefix(fields[0], "@piulink_") || fields[1] != "path" {
+				continue
+			}
+			for _, path := range fields[2:] {
+				result[path] = true
+			}
+		}
+		return result
+	}
+	standalone, proxy := paths("routes.caddy"), paths("routes-with-public-status.caddy")
+	if !standalone[prefix+"v3/signal"] || !standalone[prefix+"v3/poll"] || !maps.Equal(standalone, proxy) {
+		t.Fatalf("standalone and public-status templates must expose all signaling routes")
+	}
+}
 
 func TestPublicStatusProxyPreservesLegacyRegistration(t *testing.T) {
 	owner := strings.Repeat("a", 64)

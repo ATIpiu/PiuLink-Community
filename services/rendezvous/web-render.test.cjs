@@ -59,6 +59,47 @@ test("slow image decode paints the current frame then the newest queued frame", 
   assert.deepEqual(closed, [1, 3, 4]);
 });
 
+test("pagehide cancels a pending offer even when the offer arrives last", async () => {
+  const elements = new Map(), events = {}, cancellations = [];
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, {addEventListener() {}});
+    return elements.get(id);
+  };
+  let notifyOffer, completeOffer;
+  const posted = new Promise(resolve => { notifyOffer = resolve; });
+  class Peer {
+    createDataChannel() { return {}; }
+    async createOffer() { return {type: "offer", sdp: "v=0"}; }
+    async setLocalDescription(offer) { this.localDescription = offer; this.iceGatheringState = "complete"; }
+    close() {}
+  }
+  vm.runInNewContext(readFileSync(join(__dirname, "web.js"), "utf8"), {
+    window: {isSecureContext: true, RTCPeerConnection: Peer, crypto: webcrypto,
+      addEventListener(name, callback) { events[name] = callback; }},
+    document: {getElementById: element}, history: {replaceState() {}},
+    location: {hash: "#" + "0".repeat(64) + "." + "1".repeat(64), pathname: "/", hostname: "localhost"},
+    crypto: webcrypto, RTCPeerConnection: Peer, TextEncoder, AbortSignal,
+    fetch: async (_, options) => {
+      const body = JSON.parse(options.body);
+      if (body.action === "cancel") {
+        assert.equal(options.keepalive, true);
+        cancellations.push(body.id);
+        return {};
+      }
+      assert.equal(body.action, "offer");
+      notifyOffer(body.id);
+      return new Promise(resolve => { completeOffer = resolve; });
+    },
+  });
+  const connecting = element("connect").onclick();
+  const id = await posted;
+  events.pagehide();
+  assert.deepEqual(cancellations, [id]);
+  completeOffer({ok: true, json: async () => ({action: "waiting", id})});
+  await connecting;
+  assert.deepEqual(cancellations, [id, id]);
+});
+
 test("congestion preserves unsent text and releases previously held input", async () => {
   const elements = new Map(), sent = [];
   let screenFocus = 0;

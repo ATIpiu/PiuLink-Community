@@ -67,6 +67,8 @@
     if (stopped) return;
     sendInput({type:"release"});
     stopped = true;
+    cancelOffer?.();
+    cancelOffer = undefined;
     if (presentation) leaveCall();
     pc?.close(); frame = null; pendingImage = null;
     screen.width = 1; el("session").hidden = true; el("lobby").hidden = false;
@@ -151,11 +153,12 @@
     const sdp=pc.localDescription.sdp, mac=hex(await crypto.subtle.sign("HMAC",key,payload("offer",sdp)));
     if (stopped) return;
     status("WebRTC 直连 · 正在向主机提交连接请求…");
-    cancelOffer = () => fetch("./web/v1/connect", {method:"POST", cache:"no-store", redirect:"error",
+    const cancelRequest = () => fetch("./web/v1/connect", {method:"POST", cache:"no-store", redirect:"error",
       referrerPolicy:"no-referrer", keepalive:true, headers:{"Authorization":"Bearer "+room,"Content-Type":"application/json"},
       body:JSON.stringify({action:"cancel",id})}).catch(()=>{});
+    cancelOffer = cancelRequest;
     let response=await signal({action:"offer",id,description:{sdp,mac}});
-    if (stopped) { cancelOffer(); return; }
+    if (stopped) { cancelRequest(); return; }
     el("code").textContent=id.slice(0,6).toUpperCase();
     status(presentation ? "等待主机核对确认码并允许观看…" : "等待 Host 确认此码并允许键鼠控制…");
     const deadline=Date.now()+65000;
@@ -166,6 +169,7 @@
     if (stopped) return;
     if (response.action==="reject") throw Error("Host 已拒绝或取消本次请求。");
     if (response.id!==id || response.action!=="answer") throw Error("等待确认超时，请让 Host 重新生成邀请。");
+    cancelOffer = undefined;
     const answer=response.description;
     if (!/^[a-f0-9]{64}$/.test(answer.mac) || !await crypto.subtle.verify("HMAC",key,bytes(answer.mac),payload("answer",answer.sdp)))
       throw Error("Host 身份校验失败。");
@@ -222,7 +226,6 @@
   };
   el("cancelConnect").onclick=()=>{
     end("已取消连接。要再次连接，请向主机索取新链接。");
-    cancelOffer?.();
   };
   el("disconnect").onclick=()=>end("你已断开连接。");window.addEventListener("pagehide",()=>end("已断开。"));
   if (!match || !window.isSecureContext || !window.RTCPeerConnection || !window.crypto?.subtle) {
