@@ -32,7 +32,14 @@ def video_receive(text):
                 Limelog("Terminating connection due to lack of video traffic\\n");
                 ListenerCallbacks.connectionTerminated(ML_ERROR_NO_VIDEO_TRAFFIC);
                 break;
-            }""")
+            }
+#ifndef LC_FUZZING
+            if (pl_video_receive_no_frame_expired(videoReceiveState, PltGetMillis)) {
+                Limelog("Terminating connection due to lack of a successful video frame\\n");
+                ListenerCallbacks.connectionTerminated(ML_ERROR_NO_VIDEO_FRAME);
+                break;
+            }
+#endif""")
     text = once(text, """        if (!receivedDataFromPeer) {
             receivedDataFromPeer = true;
             Limelog("Received first video packet after %d ms\\n", waitingForVideoMs);

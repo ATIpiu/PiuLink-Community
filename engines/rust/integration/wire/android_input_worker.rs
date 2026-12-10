@@ -110,13 +110,13 @@ impl Worker<'_> {
         }
     }
 
-    unsafe fn batch_pen(&self, mut holder: Holder, event: u8, buttons: u8) -> Holder {
+    unsafe fn batch_pen(&self, mut holder: Holder, state: [u8; 3]) -> Holder {
         while let Some(next) = self.packet((self.ops.peek)()) {
             if next.len < 11 || next.magic() != PEN {
                 break;
             }
             let prefix = next.prefix(11);
-            if prefix[8] != event || prefix[10] != buttons {
+            if prefix[8..11] != state {
                 break;
             }
             let replacement = (self.ops.poll)();
@@ -166,8 +166,8 @@ impl Worker<'_> {
                 (self.ops.invalid_text)(first);
                 break;
             };
-            // Match the existing ENet flush hint for a final multibyte code point.
-            if !(self.ops.text)(holder, unit.as_ptr(), width, offset + 1 < text.len()) {
+            // The final scalar must flush even when it spans several UTF-8 bytes.
+            if !(self.ops.text)(holder, unit.as_ptr(), width, offset + width < text.len()) {
                 return false;
             }
             offset += width;
@@ -207,7 +207,7 @@ impl Worker<'_> {
             PEN if packet.len >= 11 && matches!(packet.prefix(11)[8], 0 | 3) => {
                 let bytes = packet.prefix(11);
                 let now = paced_time(self.ops, self.last_pen);
-                holder = self.batch_pen(holder, bytes[8], bytes[10]);
+                holder = self.batch_pen(holder, [bytes[8], bytes[9], bytes[10]]);
                 self.last_pen = now;
             }
             CONTROLLER_MOTION if packet.len == 24 => {

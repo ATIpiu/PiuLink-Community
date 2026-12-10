@@ -232,12 +232,39 @@ unsafe fn decode_wide_cstr(ptr: *const u16) -> String {
 }
 
 #[cfg(windows)]
+type Adapter = windows_sys::Win32::NetworkManagement::IpHelper::IP_ADAPTER_ADDRESSES_LH;
+
+#[cfg(windows)]
+fn query_adapter_buffer(mut query: impl FnMut(*mut Adapter, &mut u32) -> u32) -> Option<Vec<u64>> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    const { assert!(std::mem::align_of::<Adapter>() <= std::mem::align_of::<u64>()); }
+    let mut size = 32 * 1024u32;
+    for _ in 0..4 {
+        let capacity = size;
+        let mut storage = vec![0u64; (capacity as usize).div_ceil(std::mem::size_of::<u64>())];
+        match query(storage.as_mut_ptr().cast(), &mut size) {
+            NO_ERROR => return Some(storage),
+            ERROR_BUFFER_OVERFLOW if size > capacity => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn adapter_buffer(family: u32, flags: u32) -> Option<Vec<u64>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::GetAdaptersAddresses;
+    query_adapter_buffer(|head, size| unsafe {
+        GetAdaptersAddresses(family, flags, std::ptr::null_mut(), head, size)
+    })
+}
+
+#[cfg(windows)]
 pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
     use windows_sys::Win32::{
-        Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR},
         NetworkManagement::{
             IpHelper::{
-                GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+                GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
                 GAA_FLAG_SKIP_MULTICAST, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
                 IP_ADAPTER_ADDRESSES_LH,
             },
@@ -249,31 +276,9 @@ pub(crate) fn windows_physical_addresses() -> WindowsPhysicalAddresses {
     };
 
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut size: u32 = 32 * 1024;
-    let mut buf = vec![0u8; size as usize];
-
-    for _ in 0..4 {
-        let rc = unsafe {
-            GetAdaptersAddresses(
-                AF_UNSPEC as u32,
-                flags,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
-                &mut size,
-            )
-        };
-        if rc == NO_ERROR {
-            break;
-        }
-        if rc == ERROR_BUFFER_OVERFLOW {
-            buf.resize(size as usize, 0);
-            continue;
-        }
-        return WindowsPhysicalAddresses {
-            ipv4: Vec::new(),
-            ipv6: Vec::new(),
-        };
-    }
+    let Some(buf) = adapter_buffer(AF_UNSPEC as u32, flags) else {
+        return WindowsPhysicalAddresses { ipv4: Vec::new(), ipv6: Vec::new() };
+    };
 
     let mut primary_v4 = Vec::new();
     let mut secondary_v4 = Vec::new();
@@ -431,10 +436,9 @@ pub(crate) fn default_ipv4_gateway() -> Option<Ipv4Addr> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::{
-            Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR},
-            NetworkManagement::{
+                NetworkManagement::{
                 IpHelper::{
-                    GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
+                    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
                     GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IF_TYPE_SOFTWARE_LOOPBACK,
                     IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
                 },
@@ -447,27 +451,7 @@ pub(crate) fn default_ipv4_gateway() -> Option<Ipv4Addr> {
             | GAA_FLAG_SKIP_ANYCAST
             | GAA_FLAG_SKIP_MULTICAST
             | GAA_FLAG_SKIP_DNS_SERVER;
-        let mut size: u32 = 32 * 1024;
-        let mut buf = vec![0u8; size as usize];
-        for _ in 0..4 {
-            let rc = unsafe {
-                GetAdaptersAddresses(
-                    AF_INET as u32,
-                    flags,
-                    std::ptr::null_mut(),
-                    buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
-                    &mut size,
-                )
-            };
-            if rc == NO_ERROR {
-                break;
-            }
-            if rc == ERROR_BUFFER_OVERFLOW {
-                buf.resize(size as usize, 0);
-                continue;
-            }
-            return None;
-        }
+        let buf = adapter_buffer(AF_INET as u32, flags)?;
         let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         while !adapter.is_null() {
             let entry = unsafe { &*adapter };
@@ -628,6 +612,13 @@ pub(crate) fn parse_dns_a_response(pkt: &[u8], txid: u16) -> Option<Ipv4Addr> {
     None
 }
 
+fn matches_dns_request(packet: &[u8], query: &[u8], peer: SocketAddr, servers: &[Ipv4Addr]) -> bool {
+    let SocketAddr::V4(peer) = peer else { return false };
+    peer.port() == 53 && servers.contains(peer.ip()) &&
+        packet.get(4..6) == Some(&[0, 1]) &&
+        packet.get(12..query.len()).is_some_and(|question| question.eq_ignore_ascii_case(&query[12..]))
+}
+
 pub(crate) async fn resolve_ipv4_via_direct_dns(
     sock: &tokio::net::UdpSocket,
     host: &str,
@@ -655,7 +646,8 @@ pub(crate) async fn resolve_ipv4_via_direct_dns(
                 break;
             }
             match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
-                Ok(Ok((n, _))) => {
+                Ok(Ok((n, peer))) => {
+                    if !matches_dns_request(&buf[..n], &query, peer, servers) { continue; }
                     if let Some(ip) = parse_dns_a_response(&buf[..n], txid) {
                         return Some(SocketAddr::new(IpAddr::V4(ip), port));
                     }
@@ -666,4 +658,52 @@ pub(crate) async fn resolve_ipv4_via_direct_dns(
         }
     }
     None
+}
+
+#[cfg(all(test, windows))]
+mod adapter_tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+
+    #[test]
+    fn reads_only_a_complete_adapter_snapshot() {
+        let mut attempts = 0;
+        assert!(query_adapter_buffer(|_, size| {
+            attempts += 1;
+            *size += 1024;
+            ERROR_BUFFER_OVERFLOW
+        }).is_none());
+        assert_eq!(attempts, 4);
+
+        let mut attempts = 0;
+        let storage = query_adapter_buffer(|head, size| {
+            attempts += 1;
+            assert!(head.is_aligned());
+            if attempts == 1 {
+                *size += 1024;
+                return ERROR_BUFFER_OVERFLOW;
+            }
+            NO_ERROR
+        });
+        assert!(storage.is_some());
+        assert_eq!(attempts, 2);
+    }
+}
+
+#[cfg(test)]
+mod dns_request_tests {
+    use super::*;
+
+    #[test]
+    fn selected_server_and_question_match_the_outstanding_lookup() {
+        let servers = [Ipv4Addr::LOCALHOST];
+        let peer = SocketAddr::from((servers[0], 53));
+        let query = encode_dns_a_query("local.example", 1).unwrap();
+        let answer = encode_dns_a_query("LOCAL.example", 1).unwrap();
+        assert!(matches_dns_request(&answer, &query, peer, &servers));
+        assert!(!matches_dns_request(&answer, &query, SocketAddr::from((servers[0], 54)), &servers));
+        assert!(!matches_dns_request(&answer, &query, peer, &[]));
+        let other = encode_dns_a_query("other.example", 1).unwrap();
+        assert!(!matches_dns_request(&other, &query, peer, &servers));
+    }
 }
