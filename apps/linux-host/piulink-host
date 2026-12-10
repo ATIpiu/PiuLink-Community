@@ -233,19 +233,21 @@ EOF
     auth="$base/engine-auth"
     verifier_file="$PIULINK_ENGINE_CONFIG/piulink-control-credentials.json"
     if [[ ! -s "$auth" ]]; then
-        password=$(openssl rand -hex 32)
+        # An inherited exported variable must not carry the new credential into child environments.
+        unset piulink_engine_secret
+        piulink_engine_secret=$(openssl rand -hex 32)
         salt=$(openssl rand -hex 16)
         # The shell builtin writes the password only to stdin. Sunshine serializes SHA-256 in reverse byte order.
-        digest=$(printf '%s%s' "$password" "$salt" | openssl dgst -sha256 -r)
+        digest=$(printf '%s%s' "$piulink_engine_secret" "$salt" | openssl dgst -sha256 -r)
         digest=${digest%% *}
         [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]] || { echo 'Could not prepare engine credentials.' >&2; exit 1; }
         verifier=
         for ((i=62; i>=0; i-=2)); do verifier+=${digest:i:2}; done
         printf '{"username":"piulink","salt":"%s","password":"%s"}\n' "$salt" "${verifier^^}" > "$verifier_file.new"
         mv -f "$verifier_file.new" "$verifier_file"
-        printf 'piulink\n%s\n' "$password" > "$auth.new"
+        printf 'piulink\n%s\n' "$piulink_engine_secret" > "$auth.new"
         mv -f "$auth.new" "$auth"
-        unset password
+        unset piulink_engine_secret
     fi
     # Resolve once so Sunshine and Companion use the same output for this service lifetime.
     capture_output=$("${host[@]}" capture-output)

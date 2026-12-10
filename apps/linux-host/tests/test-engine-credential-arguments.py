@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory() as temp:
         "xrandr": "exit 0",
         "fixture-host": "printf '0\\n'",
         "fixture-sender": 'printf "%s\\n" "$@" >> "$TRACE"; exit 1',
-        "openssl": 'printf "%s\\n" "$@" >> "$TRACE"; exec /usr/bin/openssl "$@"',
+        "openssl": 'printf "%s\\n" "$@" "${piulink_engine_secret:-}" >> "$TRACE"; exec /usr/bin/openssl "$@"',
     }.items():
         target = root / name
         target.write_text("#!/bin/sh\n" + body + "\n")
@@ -40,7 +40,8 @@ with tempfile.TemporaryDirectory() as temp:
         trace = data / "fixture-arguments"
         env = dict(os.environ, PIULINK_DATA=str(data), HOME=str(root), DISPLAY=":fixture",
             PIULINK_DOTNET=str(root/"fixture-host"), PIULINK_SUNSHINE=str(root/"fixture-sender"),
-            TRACE=str(trace), PATH=str(root)+":"+os.environ["PATH"])
+            TRACE=str(trace), piulink_engine_secret="inherited-fixture",
+            PATH=str(root)+":"+os.environ["PATH"])
         previous = None
         for _ in range(2):
             trace.write_text("")
