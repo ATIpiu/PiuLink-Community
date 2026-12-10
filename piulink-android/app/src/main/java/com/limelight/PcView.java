@@ -114,6 +114,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
+        state.putString("pendingSendFileUuid", pendingSendFileUuid);
         if (homeTabs != null) {
             state.putBoolean("home_settings_open", homeTabs.selected() == 1);
             state.putInt("home_section", homeTabs.settings.getSection());
@@ -490,6 +491,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         if (savedInstanceState != null) {
             savedHomeTab = ACTION_SHOW_COMPUTERS.equals(getIntent().getAction()) ? 0 : (savedInstanceState.getBoolean("home_settings_open", savedInstanceState.getInt("home_tab", 0) == 2) ? 1 : 0);
             savedSettingsSection = savedInstanceState.getInt("home_section", -1);
+            pendingSendFileUuid = savedInstanceState.getString("pendingSendFileUuid");
         }
         if (ACTION_SHOW_COMPUTERS.equals(getIntent().getAction())) getIntent().setAction(null);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1172,6 +1174,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         new Thread(() -> {
             com.limelight.nvstream.http.NvApp target = null;
             String errorText = null;
+            boolean choosePublishedApp = false;
             try {
                 com.limelight.nvstream.http.ComputerDetails.AddressTuple endpoint =
                         ServerHelper.getCurrentAddressFromComputer(computer);
@@ -1230,16 +1233,9 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                         }
                     }
                 }
-                if (target == null && apps != null) {
-                    for (com.limelight.nvstream.http.NvApp app : apps) {
-                        if (app.hasDesktopName()) {
-                            target = app;
-                            break;
-                        }
-                    }
-                }
                 if (target == null && apps != null && !apps.isEmpty()) {
-                    target = apps.get(0);
+                    target = AppView.findPublishedDesktop(apps, AppView.readHiddenAppIds(this, computer.uuid));
+                    choosePublishedApp = target == null;
                 }
                 if (target == null) {
                     errorText = getString(R.string.pc_desktop_unavailable);
@@ -1252,12 +1248,18 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             }
             final com.limelight.nvstream.http.NvApp launchTarget = target;
             final String failure = errorText;
+            final boolean showLibrary = choosePublishedApp;
             runOnUiThread(() -> {
                 openingLibrary = false;
                 if (matteHome != null && matteHome.isPageLoaded()) {
                     matteHome.setConnectingState(false, "", computer.uuid);
                 }
                 if (isFinishing() || isDestroyed()) return;
+                if (showLibrary) {
+                    Toast.makeText(PcView.this, R.string.pc_choose_desktop, Toast.LENGTH_LONG).show();
+                    doAppList(computer, false, false);
+                    return;
+                }
                 if (launchTarget == null) {
                     Toast.makeText(PcView.this, failure != null ? failure : getString(R.string.pc_desktop_unavailable), Toast.LENGTH_LONG).show();
                     return;

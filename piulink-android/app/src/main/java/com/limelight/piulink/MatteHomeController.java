@@ -21,6 +21,7 @@ import androidx.core.view.WindowInsetsCompat;
 
 import com.journeyapps.barcodescanner.ScanOptions;
 import com.limelight.BuildConfig;
+import com.limelight.AppView;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.PlatformBinding;
@@ -145,6 +146,21 @@ public final class MatteHomeController {
 
         attachInsets();
         this.webView.loadUrl(ASSET_URL);
+    }
+
+    static JSONArray launcherItems(List<NvApp> apps, java.util.Set<Integer> hidden) throws org.json.JSONException {
+        JSONArray items = new JSONArray();
+        NvApp desktop = AppView.findPublishedDesktop(apps, hidden);
+        for (NvApp app : apps) {
+            if (app.getAppId() <= 0 || hidden.contains(app.getAppId())) continue;
+            JSONObject entry = new JSONObject();
+            entry.put("id", app.getAppId());
+            entry.put("name", app.getAppName());
+            entry.put("hdr", app.isHdrSupported());
+            entry.put("desktop", app == desktop);
+            items.put(entry);
+        }
+        return items;
     }
 
     public WebView getWebView() {
@@ -503,14 +519,7 @@ public final class MatteHomeController {
                         NetHelper.bindToDirectLocalNetwork(activity, http,
                                 ServerHelper.getCurrentAddressFromComputer(pc).address);
                         List<NvApp> apps = http.getAppList();
-                        for (NvApp app : apps) {
-                            JSONObject entry = new JSONObject();
-                            entry.put("id", app.getAppId());
-                            entry.put("name", app.getAppName());
-                            entry.put("hdr", app.isHdrSupported());
-                            entry.put("running", app.getAppId() == pc.runningGameId);
-                            items.put(entry);
-                        }
+                        items = launcherItems(apps, AppView.readHiddenAppIds(activity, pc.uuid));
                     }
                 } catch (Exception e) {
                     LimeLog.warning("MatteHomeController.loadApps failed: " + e.getMessage());

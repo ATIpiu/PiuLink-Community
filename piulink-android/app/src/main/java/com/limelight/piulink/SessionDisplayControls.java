@@ -350,7 +350,7 @@ public final class SessionDisplayControls {
         }
         if (match != null) shownKeys.add(match.optString("key"));
         boolean captured = match != null ? match.optBoolean("capture") : current;
-        String detail = activity.getString(R.string.monitor_physical);
+        String detail = activity.getString(display.virtual ? R.string.monitor_virtual : R.string.monitor_physical);
         if (display.isActive()) detail += "  ·  " + display.width + " × " + display.height;
         addScreenRow(display.name, detail, match, captured, R.string.screen_switch, captured ? null : select, manageOutputs);
     }

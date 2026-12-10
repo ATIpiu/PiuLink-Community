@@ -159,13 +159,10 @@ public final class Announcements extends LinearLayout {
         return "zh".equalsIgnoreCase(language) || "ja".equalsIgnoreCase(language) || "ko".equalsIgnoreCase(language);
     }
 
+    private static final java.util.regex.Pattern HAN_SCRIPT = java.util.regex.Pattern.compile("\\p{sc=Han}");
+
     private static boolean containsHan(String text) {
-        for (int i = 0; i < text.length(); ) {
-            int cp = text.codePointAt(i);
-            if (Character.UnicodeScript.of(cp) == Character.UnicodeScript.HAN) return true;
-            i += Character.charCount(cp);
-        }
-        return false;
+        return HAN_SCRIPT.matcher(text).find();
     }
 
     private void showItems(List<Item> items) {

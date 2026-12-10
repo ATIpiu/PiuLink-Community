@@ -22,7 +22,7 @@ final class DesktopLayout {
         double bestDistance = Double.POSITIVE_INFINITY;
         for (int i = 0; i < displays.size(); i++) {
             Bounds to = displays.get(i).bounds;
-            if (!displays.get(i).isActive() || i == current) continue;
+            if (to == null || !displays.get(i).isActive() || i == current) continue;
             double dx = (double)to.x - from.x + (to.width - from.width) * 0.5;
             double dy = (double)to.y - from.y + (to.height - from.height) * 0.5;
             double along = sign * (horizontal ? dx : dy);

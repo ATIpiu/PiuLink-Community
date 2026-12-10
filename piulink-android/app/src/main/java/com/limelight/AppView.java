@@ -383,11 +383,7 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
         showHiddenApps = getIntent().getBooleanExtra(SHOW_HIDDEN_APPS_EXTRA, false);
         uuidString = getIntent().getStringExtra(UUID_EXTRA);
 
-        SharedPreferences hiddenAppsPrefs = getSharedPreferences(HIDDEN_APPS_PREF_FILENAME, MODE_PRIVATE);
-        for (String hiddenAppIdStr : hiddenAppsPrefs.getStringSet(uuidString, new HashSet<String>())) {
-            try { hiddenAppIds.add(Integer.parseInt(hiddenAppIdStr)); }
-            catch (NumberFormatException ignored) { /* Ignore a malformed entry in an older preference. */ }
-        }
+        hiddenAppIds = readHiddenAppIds(this, uuidString);
 
         SharedPreferences favoriteAppsPrefs = getSharedPreferences(FAVORITE_APPS_PREF_FILENAME, MODE_PRIVATE);
         for (String favoriteAppIdStr : favoriteAppsPrefs.getStringSet(uuidString, new HashSet<String>())) {
@@ -603,6 +599,16 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
         refreshLibraryUi();
     }
 
+    public static HashSet<Integer> readHiddenAppIds(Context context, String host) {
+        HashSet<Integer> hidden = new HashSet<>();
+        for (String value : context.getSharedPreferences(HIDDEN_APPS_PREF_FILENAME, MODE_PRIVATE)
+                .getStringSet(host, java.util.Collections.emptySet())) {
+            try { hidden.add(Integer.parseInt(value)); }
+            catch (NumberFormatException ignored) { /* Ignore malformed legacy IDs. */ }
+        }
+        return hidden;
+    }
+
     static ArrayList<Integer> readRecentApps(Context context, String host) {
         String value = context.getSharedPreferences(RECENT_APPS_PREF_FILENAME, MODE_PRIVATE).getString(host, "");
         ArrayList<Integer> result = new ArrayList<>();
@@ -755,7 +761,7 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
             Toast.makeText(this, R.string.tv_app_unavailable, Toast.LENGTH_LONG).show();
             return;
         }
-        NvApp target = findPublishedDesktop(apps);
+        NvApp target = findPublishedDesktop(apps, hiddenAppIds);
         if (target == null) {
             desktopRecoveryMessage = R.string.pc_choose_desktop;
             updateDesktopRecovery();
@@ -766,7 +772,7 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
                 com.limelight.piulink.MonitorSelection.isSuperScreenPreferred(this, uuidString)));
     }
 
-    private NvApp findPublishedDesktop(List<NvApp> apps) {
+    public static NvApp findPublishedDesktop(List<NvApp> apps, java.util.Set<Integer> hiddenAppIds) {
         NvApp desktop = null;
         for (NvApp app : apps) {
             if (app.getAppId() <= 0 || hiddenAppIds.contains(app.getAppId()) || !app.hasDesktopName()) continue;
@@ -963,6 +969,8 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
             hideAppItem.setChecked(selectedApp.isHidden);
         }
 
+        menu.add(Menu.NONE, FAVORITE_APP_ID, 3, favoriteAppIds.contains(selectedApp.app.getAppId())
+                ? R.string.applist_menu_remove_favorite : R.string.applist_menu_add_favorite);
         menu.add(Menu.NONE, VIEW_DETAILS_ID, 5, getResources().getString(R.string.applist_menu_details));
 
         ImageView image = anchor.findViewById(R.id.grid_image);

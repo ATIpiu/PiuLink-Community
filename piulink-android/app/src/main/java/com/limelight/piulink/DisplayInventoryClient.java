@@ -62,7 +62,10 @@ final class DisplayInventoryClient {
         final int scalePercent;
         final List<Integer> scaleOptions;
         final List<Mode> modes = new ArrayList<>();
-        boolean isActive() { return bounds != null && width > 0 && height > 0; }
+        boolean supportsExclusiveCapture = true;
+        boolean activeWithoutBounds;
+        boolean isActive() { return (bounds != null || activeWithoutBounds) && width > 0 && height > 0; }
+        boolean isSuperScreenTarget() { return virtual && supportsExclusiveCapture; }
 
         Display(int captureIndex, String deviceId, String name, boolean primary,
                 boolean virtual, int width, int height, boolean selected) {
@@ -129,19 +132,19 @@ final class DisplayInventoryClient {
     static Display defaultDisplay(Inventory inventory, String saved, boolean virtualApp) {
         if (virtualApp && !inventory.managedVirtualDisplayId.isEmpty()) {
             for (Display display : inventory.displays)
-                if (display.virtual && display.deviceId.equalsIgnoreCase(inventory.managedVirtualDisplayId))
+                if (display.isSuperScreenTarget() && display.deviceId.equalsIgnoreCase(inventory.managedVirtualDisplayId))
                     return display;
         }
         if (!saved.isEmpty()) {
             for (Display display : inventory.displays)
-                if (display.deviceId.equalsIgnoreCase(saved) && (!virtualApp || display.virtual)) {
+                if (display.deviceId.equalsIgnoreCase(saved) && (!virtualApp || display.isSuperScreenTarget())) {
                     if (virtualApp || display.width > 0 && display.height > 0) return display;
                     if (display.virtual) return activeDesktop(inventory);
                 }
             if (!virtualApp) return null;
         }
         if (virtualApp) {
-            for (Display display : inventory.displays) if (display.virtual) return display;
+            for (Display display : inventory.displays) if (display.isSuperScreenTarget()) return display;
             return null;
         }
         return activeDesktop(inventory);
@@ -299,6 +302,11 @@ final class DisplayInventoryClient {
                         value.optBoolean("isPrimary"), value.optBoolean("isVirtual"),
                         value.optInt("width", 0), value.optInt("height", 0),
                         value.optBoolean("isSelected"), scalePercent, scaleOptions));
+                Display display = displays.get(displays.size() - 1);
+                display.supportsExclusiveCapture = value.optBoolean("supportsExclusiveCapture", true);
+                // Earlier macOS Hosts list only active Quartz displays and omit desktop coordinates.
+                display.activeWithoutBounds = value.optBoolean("isActive",
+                        deviceId.startsWith("macos:") && !display.supportsExclusiveCapture && !value.has("bounds"));
                 JSONObject rect = value.optJSONObject("bounds");
                 if (rect != null && rect.has("x") && rect.has("y") && rect.optInt("width") > 0 && rect.optInt("height") > 0)
                     displays.get(displays.size() - 1).bounds = new DesktopLayout.Bounds(

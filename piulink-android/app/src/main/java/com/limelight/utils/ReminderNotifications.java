@@ -117,8 +117,17 @@ public final class ReminderNotifications {
     }
 
     public static void openSystemSettings(Activity activity) {
-        activity.startActivity(new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, activity.getPackageName()));
+        if (Build.VERSION.SDK_INT >= 26) {
+            try {
+                activity.startActivity(new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, activity.getPackageName()));
+                return;
+            } catch (android.content.ActivityNotFoundException ignored) {
+                // Some system images only expose per-app settings.
+            }
+        }
+        activity.startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                android.net.Uri.fromParts("package", activity.getPackageName(), null)));
     }
 
     public static final class Actions extends BroadcastReceiver {

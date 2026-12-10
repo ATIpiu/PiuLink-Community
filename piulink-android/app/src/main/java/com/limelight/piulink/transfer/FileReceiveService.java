@@ -42,6 +42,10 @@ public final class FileReceiveService extends Service {
         }
         catch (RuntimeException e) { LimeLog.errEvent("transfer.android.receiver_start_failed", "file-transfer", "file receiver service start failed", e, null, null); }
     }
+    private NotificationManager notifications() {
+        return (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+    }
+
     private Notification notification(String text) {
         Notification.Builder builder = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
         builder.setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle("PiuLink 文件传输").setContentText(text);
@@ -53,7 +57,7 @@ public final class FileReceiveService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         if (Build.VERSION.SDK_INT >= 26)
-            getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(CHANNEL, "文件传输", NotificationManager.IMPORTANCE_LOW));
+            notifications().createNotificationChannel(new NotificationChannel(CHANNEL, "文件传输", NotificationManager.IMPORTANCE_LOW));
         Notification starting = notification(getString(R.string.file_receiver_starting));
         if (Build.VERSION.SDK_INT >= 29) startForeground(PORT, starting, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
         else startForeground(PORT, starting);
@@ -94,9 +98,9 @@ public final class FileReceiveService extends Service {
                     server.setReuseAddress(true);
                     server.bind(new InetSocketAddress(PORT));
                     listener = server;
-                    NotificationManager notifications = getSystemService(NotificationManager.class);
-                    notifications.cancel(LISTENER_ERROR_NOTIFICATION);
-                    notifications.notify(PORT, notification(getString(R.string.file_receiver_ready)));
+                    NotificationManager manager = notifications();
+                    manager.cancel(LISTENER_ERROR_NOTIFICATION);
+                    manager.notify(PORT, notification(getString(R.string.file_receiver_ready)));
                     main.post(refreshAddress);
                 }
                 while (!stopping) {
@@ -120,7 +124,7 @@ public final class FileReceiveService extends Service {
                     listener = null;
                     LimeLog.errEvent("transfer.android.listener_failed", "file-transfer", "file receiver cannot listen or accept", error, null, LimeLog.fields("port", PORT));
                     int message = bindFailed ? R.string.file_receiver_port_busy : R.string.file_receiver_unavailable;
-                    getSystemService(NotificationManager.class).notify(LISTENER_ERROR_NOTIFICATION, notification(getString(message)));
+                    notifications().notify(LISTENER_ERROR_NOTIFICATION, notification(getString(message)));
                     stopSelf();
                 }
                 return;
@@ -153,7 +157,7 @@ public final class FileReceiveService extends Service {
                 builder.setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle(name)
                         .setContentText(getString(acknowledged ? R.string.received_file_open : R.string.received_file_ack_lost))
                         .setOnlyAlertOnce(true).setAutoCancel(true);
-                getSystemService(NotificationManager.class).notify(legacyFile.getAbsolutePath(), 48013, builder.build());
+                notifications().notify(legacyFile.getAbsolutePath(), 48013, builder.build());
                 return;
             }
             DownloadManager manager = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
@@ -170,7 +174,7 @@ public final class FileReceiveService extends Service {
         builder.setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle(name)
                 .setContentText(getString(acknowledged ? R.string.received_file_open : R.string.received_file_ack_lost))
                 .setContentIntent(action).setOnlyAlertOnce(true).setAutoCancel(true);
-        getSystemService(NotificationManager.class).notify(uri.toString(), 48013, builder.build());
+        notifications().notify(uri.toString(), 48013, builder.build());
     }
 
     private void receive(Socket socket) {
@@ -298,7 +302,7 @@ public final class FileReceiveService extends Service {
             if (authorized && !committed) {
                 // Once committed, never claim a storage failure. A lost ACK means an unknown outcome to the sender.
                 try { connection.getOutputStream().write(0); connection.getOutputStream().flush(); } catch (IOException ignored) { }
-                getSystemService(NotificationManager.class).notify(48013, notification("文件接收失败（" + stage + "），请检查空间、权限和网络后重试。"));
+                notifications().notify(48013, notification("文件接收失败（" + stage + "），请检查空间、权限和网络后重试。"));
             }
         }
         finally {

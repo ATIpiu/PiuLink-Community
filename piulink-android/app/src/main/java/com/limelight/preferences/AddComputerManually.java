@@ -547,7 +547,11 @@ public class AddComputerManually extends ThemedActivity {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             public void afterTextChanged(android.text.Editable s) {}
             public void onTextChanged(CharSequence s, int start, int before, int count) {
+                cancelAdd();
                 confirmedPin = null;
+                pendingHostId = null;
+                forcePunch = false;
+                connectionPassword.setText("");
                 showAddressError(0);
                 requestOwnerButton.setVisibility(View.GONE);
                 showPasswordHelp(0);
@@ -605,6 +609,7 @@ public class AddComputerManually extends ThemedActivity {
     }
 
     private void connectRoute(com.limelight.computers.ConnectionHistory host, com.limelight.computers.ConnectionHistory.Route route) {
+        hostText.setText(route.value);
         submitAddress(route.value, com.limelight.computers.HostInvite.parseUri(route.value) != null, host.uuid);
     }
 
@@ -616,8 +621,7 @@ public class AddComputerManually extends ThemedActivity {
     // Returns true if the event should be eaten
     private boolean handleDoneEvent() {
         if (!serviceBound) showAddressError(R.string.error_manager_not_running);
-        else if (connectionPassword.length() > 0) submitAddress(hostText.getText().toString(), forcePunch, pendingHostId);
-        else submitAddress(hostText.getText().toString());
+        else submitAddress(hostText.getText().toString(), forcePunch, pendingHostId);
         return true;
     }
 

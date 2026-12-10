@@ -63,13 +63,23 @@ public final class FluidMotion {
         return Math.round(context.getResources().getDisplayMetrics().density * value);
     }
 
+    static boolean deferLegacyDialogDecor(Dialog dialog, Runnable apply) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M || dialog.isShowing()) return false;
+        // On Lollipop getDecorView() before AlertController.installContent() prevents
+        // AlertDialog from requesting its window features during show().
+        new android.os.Handler(Looper.getMainLooper()).post(() -> {
+            if (dialog.isShowing()) apply.run();
+        });
+        return true;
+    }
+
     /**
      * Enables real frosted backdrop blur (API 31+) and attaches an interruptible
      * 120Hz Apple-style modal spring entrance (scale 0.92 -> 1.0, translationY 14dp -> 0, alpha 0 -> 1)
      * plus tactile press springs on dialog action buttons.
      */
     public static void attachDialog(Dialog dialog) {
-        if (dialog == null) return;
+        if (dialog == null || deferLegacyDialogDecor(dialog, () -> attachDialog(dialog))) return;
         Context context = dialog.getContext();
         Window window = dialog.getWindow();
         if (window == null) return;

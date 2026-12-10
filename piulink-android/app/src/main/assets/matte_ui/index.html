@@ -1061,6 +1061,7 @@ window.onComputersUpdated = function(jsonStr) {
       renderHome();
       prefetchAppsForPrimary();
       if (state.modal === 'discovering') renderModal();
+      if (state.modal === 'apps') updateMatteAppResults();
     }
   } catch (e) {}
 };
@@ -1096,12 +1097,11 @@ window.onPairingEvent = function(jsonStr) {
 };
 
 function isDesktopApp(app) {
-  const n = String((app && app.name) || '').trim().toLowerCase();
-  return n === 'desktop' || n === '桌面' || n === 'full desktop' || n === '远程桌面';
+  return !!(app && app.desktop);
 }
 
-function appIconName(app) {
-  if (app && app.running) return 'play';
+function appIconName(app, running) {
+  if (running) return 'play';
   const n = String((app && app.name) || '').toLowerCase();
   if (n.includes('ssh') || n.includes('terminal') || n.includes('shell')) return 'terminal';
   if (n.includes('steam') || n.includes('game') || n.includes('playnite') || n.includes('epic')) return 'gamepad';
@@ -1115,15 +1115,10 @@ function otherAppsFor(uuid) {
 }
 
 function runningAppFor(d) {
-  if (!d) return null;
+  if (!d || !d.runningGameId) return null;
   const cached = state.appsCache[d.uuid];
   const items = cached && Array.isArray(cached.items) ? cached.items : [];
-  const byFlag = items.find(a => a.running);
-  if (byFlag) return byFlag;
-  if (d.runningGameId && d.runningGameId !== 0) {
-    return items.find(a => a.id === d.runningGameId) || { id: d.runningGameId, name: '正在运行的会话', running: true };
-  }
-  return null;
+  return items.find(a => a.id === d.runningGameId) || { id: d.runningGameId, name: '正在运行的会话' };
 }
 
 let matteAppsPrefetchSeq = 0;
@@ -1472,7 +1467,7 @@ function matteAppResults() {
   const q = state.apps.search.trim().toLowerCase();
   const others = state.apps.items.filter(a => !isDesktopApp(a));
   const list = others.filter(a => !q || (a.name || '').toLowerCase().includes(q));
-  const running = state.apps.items.find(a => a.running) || (d ? runningAppFor(d) : null);
+  const running = runningAppFor(d);
   const runningIdx = running ? state.apps.items.findIndex(a => a.id === running.id) : -1;
   const runningHtml = running ? `
     <div class="p-launcher-running">
@@ -1490,14 +1485,15 @@ function matteAppResults() {
         <button class="p-btn p-danger p-mini-pill" type="button" data-act="quit-app" data-uuid="${esc(state.apps.uuid)}">结束</button>
       </div>
     </div>` : '';
-  const desktopHtml = `
+  const hasDesktop = state.apps.items.some(isDesktopApp);
+  const desktopHtml = hasDesktop ? `
     <div class="p-modal-group">
       <button class="p-list-item" type="button" data-act="modal-primary" data-uuid="${esc(state.apps.uuid)}">
         ${ico('monitor', 19)}
         <span><strong>完整桌面</strong><small>${esc(d && cleanRoute(d.activeAddress) ? cleanRoute(d.activeAddress) + ' · 直接进入电脑桌面' : '直接进入电脑完整桌面')}</small></span>
         <span class="p-launcher-tag">推荐</span>
       </button>
-    </div>`;
+    </div>` : '';
   return `
     ${runningHtml}
     ${desktopHtml}
@@ -1509,16 +1505,17 @@ function matteAppResults() {
         <div class="p-app-grid">
           ${list.map(a => {
             const idx = state.apps.items.indexOf(a);
+            const isRunning = !!running && running.id === a.id;
             return `
-              <button class="p-app-chip ${a.running ? 'is-running' : ''}" type="button" data-act="launch-app" data-app-idx="${idx}">
-                <span class="p-app-chip-ico">${ico(appIconName(a), 17)}</span>
+              <button class="p-app-chip ${isRunning ? 'is-running' : ''}" type="button" data-act="launch-app" data-app-idx="${idx}">
+                <span class="p-app-chip-ico">${ico(appIconName(a, isRunning), 17)}</span>
                 <span class="p-app-chip-text">
                   <strong>${esc(a.name)}</strong>
-                  <small>${a.running ? '正在运行 · 恢复' : '直接启动'}</small>
+                  <small>${isRunning ? '正在运行 · 恢复' : '直接启动'}</small>
                 </span>
               </button>`;
           }).join('')}
-        </div>` : '<p class="p-note">没有匹配的应用。</p>'}` : (!state.apps.loading && !state.apps.error ? '<p class="p-note" style="margin-top:12px;">当前主机仅配置了桌面，点击上方「完整桌面」即可直接连接。</p>' : '')}
+        </div>` : '<p class="p-note">没有匹配的应用。</p>'}` : (!state.apps.loading && !state.apps.error ? (hasDesktop ? '<p class="p-note">当前仅显示完整桌面。</p>' : '<p class="p-note">当前没有可显示的已发布应用。</p>') : '')}
   `;
 }
 

@@ -148,7 +148,7 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
         for (AppView.AppObject app : allApps) {
             int appId = app.app.getAppId();
             app.isHidden = hiddenAppIds.contains(appId);
-            app.isFavorite = false;
+            app.isFavorite = favoriteAppIds.contains(appId);
             app.recentRank = recentAppIds.indexOf(appId);
 
             if (!showHiddenApps && app.isHidden) {
@@ -255,7 +255,7 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
     public void addApp(AppView.AppObject app) {
         // Update hidden state
         app.isHidden = hiddenAppIds.contains(app.app.getAppId());
-        app.isFavorite = false;
+        app.isFavorite = favoriteAppIds.contains(app.app.getAppId());
         app.recentRank = recentAppIds.indexOf(app.app.getAppId());
 
         // Always add the app to the all apps list

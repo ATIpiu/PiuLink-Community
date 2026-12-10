@@ -16,7 +16,7 @@ import org.junit.runner.RunWith;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
+import android.util.AtomicFile;
 import java.security.Signature;
 import java.util.UUID;
 import java.security.cert.X509Certificate;
@@ -24,14 +24,24 @@ import java.security.interfaces.RSAPublicKey;
 
 @RunWith(AndroidJUnit4.class)
 public class AndroidCryptoProviderDeviceTest {
+    private static File temporaryDirectory(Context context) {
+        File directory = new File(context.getCacheDir(), "identity-test-" + UUID.randomUUID());
+        assertTrue(directory.mkdir());
+        return directory;
+    }
+
+    private static void deleteIfPresent(File file) {
+        assertTrue(!file.exists() || file.delete());
+    }
+
     private X509Certificate temporaryCertificate(Context context) throws Exception {
-        File dir = Files.createTempDirectory(context.getCacheDir().toPath(), "test-certificate-").toFile();
+        File dir = temporaryDirectory(context);
         try {
             return new AndroidCryptoProvider(dir).getClientCertificate();
         } finally {
-            Files.deleteIfExists(new File(dir, "client.key").toPath());
-            Files.deleteIfExists(new File(dir, "client.crt").toPath());
-            Files.deleteIfExists(dir.toPath());
+            deleteIfPresent(new File(dir, "client.key"));
+            deleteIfPresent(new File(dir, "client.crt"));
+            deleteIfPresent(dir);
         }
     }
 
@@ -58,6 +68,11 @@ public class AndroidCryptoProviderDeviceTest {
         X509Certificate paired = temporaryCertificate(context);
         X509Certificate replacement = temporaryCertificate(context);
         try {
+            if (android.os.Build.VERSION.SDK_INT < 23) {
+                org.junit.Assert.assertFalse(UnlockCredentialStore.save(context, uuid, paired, "test-only-value"));
+                org.junit.Assert.assertNull(UnlockCredentialStore.load(context, uuid, paired));
+                return;
+            }
             assertTrue(UnlockCredentialStore.save(context, uuid, paired, "test-only-value"));
             assertEquals("test-only-value", UnlockCredentialStore.load(context,
                     uuid.toUpperCase(java.util.Locale.ROOT), paired));
@@ -70,8 +85,7 @@ public class AndroidCryptoProviderDeviceTest {
     }
 
     @Test public void freshIdentityMatchesGameStreamAndReloadPreservesItsBytes() throws Exception {
-        File dir = Files.createTempDirectory(InstrumentationRegistry.getInstrumentation()
-                .getTargetContext().getCacheDir().toPath(), "client-identity-").toFile();
+        File dir = temporaryDirectory(InstrumentationRegistry.getInstrumentation().getTargetContext());
         File pem = new File(dir, "client.crt");
         File key = new File(dir, "client.key");
         try {
@@ -86,8 +100,8 @@ public class AndroidCryptoProviderDeviceTest {
             cert.checkValidity();
             cert.verify(cert.getPublicKey());
 
-            byte[] originalPem = Files.readAllBytes(pem.toPath());
-            byte[] originalKey = Files.readAllBytes(key.toPath());
+            byte[] originalPem = new AtomicFile(pem).readFully();
+            byte[] originalKey = new AtomicFile(key).readFully();
             String pemText = new String(originalPem, StandardCharsets.US_ASCII);
             assertTrue(pemText.startsWith("-----BEGIN CERTIFICATE-----\n"));
             assertTrue(pemText.endsWith("-----END CERTIFICATE-----\n"));
@@ -95,8 +109,8 @@ public class AndroidCryptoProviderDeviceTest {
             AndroidCryptoProvider reopened = new AndroidCryptoProvider(dir);
             assertArrayEquals(cert.getEncoded(), reopened.getClientCertificate().getEncoded());
             assertArrayEquals(originalPem, reopened.getPemEncodedClientCertificate());
-            assertArrayEquals(originalPem, Files.readAllBytes(pem.toPath()));
-            assertArrayEquals(originalKey, Files.readAllBytes(key.toPath()));
+            assertArrayEquals(originalPem, new AtomicFile(pem).readFully());
+            assertArrayEquals(originalKey, new AtomicFile(key).readFully());
 
             byte[] message = "GameStream pairing".getBytes(StandardCharsets.US_ASCII);
             Signature rsa = Signature.getInstance("SHA256withRSA");
@@ -107,9 +121,9 @@ public class AndroidCryptoProviderDeviceTest {
             rsa.update(message);
             assertTrue(rsa.verify(signature));
         } finally {
-            Files.deleteIfExists(pem.toPath());
-            Files.deleteIfExists(key.toPath());
-            Files.deleteIfExists(dir.toPath());
+            deleteIfPresent(pem);
+            deleteIfPresent(key);
+            deleteIfPresent(dir);
         }
     }
 }

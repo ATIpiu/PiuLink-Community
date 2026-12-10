@@ -250,7 +250,8 @@ public final class MonitorSelection {
                     DisplayInventoryClient.Mode mode = physicalMode(activity, host, address, target);
                     width = mode.width; height = mode.height; fps = mode.fps;
                 }
-                boolean exclusive = target.virtual ? effectiveVirtualApp : !isVirtualSelected(activity, host) && usesPhysicalDisplayExclusively(activity, host);
+                boolean exclusive = target.supportsExclusiveCapture && (target.virtual ? effectiveVirtualApp :
+                        !isVirtualSelected(activity, host) && usesPhysicalDisplayExclusively(activity, host));
                 int scalePercent = preferredScale(activity, host, target);
                 prepareAndAccept(activity, host, address, selected, target, exclusive,
                         width, height, fps, scalePercent);
@@ -581,7 +582,7 @@ public final class MonitorSelection {
         }
         List<DisplayInventoryClient.Display> screens = new ArrayList<>();
         for (DisplayInventoryClient.Display display : inventory.displays)
-            if (!display.virtual && display.isActive()) screens.add(display);
+            if (!display.isSuperScreenTarget() && display.isActive()) screens.add(display);
         int current = currentScreen(activity, host, screens);
         if (direction != null && current >= 0 && screens.get(current).bounds != null) {
             int next = DesktopLayout.neighbor(screens, current, direction);
@@ -727,7 +728,7 @@ public final class MonitorSelection {
             panel.addVirtualExtension(inventory, target -> switchTo(activity, activeProfile, selection, target, panel::refresh, false));
 
             for (DisplayInventoryClient.Display display : inventory.displays) {
-                if (display.virtual) continue;
+                if (display.isSuperScreenTarget()) continue;
                 boolean captured = display == current;
                 int action = MoonBridge.rustDisplayRouteAction(false, captured, inventory.exclusive,
                         superScreen, display.isActive(), inventory.supportsSessionDisplays, canPrepare);
@@ -752,7 +753,7 @@ public final class MonitorSelection {
                     default -> null;
                 };
                 panel.addTarget(display, captured, select, !inventory.exclusive);
-                if (action == TOGGLE_EXCLUSIVE) {
+                if (action == TOGGLE_EXCLUSIVE && display.supportsExclusiveCapture) {
                     panel.addSingleDisplayOption(inventory.exclusive, () -> panel.trackConfirmation(
                             changeStreamTopology(activity, physicalProfile, selection, display, !inventory.exclusive)));
                 }
@@ -891,7 +892,7 @@ public final class MonitorSelection {
         List<DisplayInventoryClient.Display> choices = new ArrayList<>();
         boolean superScreen = isSuperScreenProfile(hostId);
         for (DisplayInventoryClient.Display display : displays) {
-            if (superScreen ? display.virtual : !display.virtual || display.isActive()) choices.add(display);
+            if (superScreen ? display.isSuperScreenTarget() : !display.virtual || display.isActive()) choices.add(display);
         }
         if (choices.isEmpty()) {
             showUnavailable(activity, hostId, hostAddress, beforeConnection, selected);
@@ -1055,7 +1056,7 @@ public final class MonitorSelection {
             boolean exclusive = physicalExclusive.isChecked();
             virtualOptions.setVisibility(display.virtual ? View.GONE : View.VISIBLE);
             virtualGatherHint.setVisibility(display.virtual && superScreen ? View.VISIBLE : View.GONE);
-            physicalExclusive.setVisibility(display.virtual ? View.GONE : View.VISIBLE);
+            physicalExclusive.setVisibility(!display.virtual && display.supportsExclusiveCapture ? View.VISIBLE : View.GONE);
             gather.setVisibility(!display.virtual && !exclusive ? View.VISIBLE : View.GONE);
             boolean canScale = !display.scaleOptions.isEmpty();
             scaleLabel.setVisibility(canScale ? View.VISIBLE : View.GONE);
@@ -1082,7 +1083,7 @@ public final class MonitorSelection {
                 showVirtualResolution(activity, hostId, hostAddress, selected, display,
                     virtualResolutions, virtualRefreshRates, beforeConnection); return;
             }
-            boolean exclusive = !display.virtual && physicalExclusive.isChecked();
+            boolean exclusive = !display.virtual && display.supportsExclusiveCapture && physicalExclusive.isChecked();
             if (selected instanceof GuardedSelection)
                 ((GuardedSelection) selected).gatherDraft = gather.isChecked();
             DisplayInventoryClient.Mode mode = physicalMode(activity, hostId, hostAddress, display);
@@ -1575,21 +1576,23 @@ public final class MonitorSelection {
         activity.runOnUiThread(() -> progress.setMessage(activity.getText(R.string.monitor_preparing)));
     }
 
-    private static void promptConnectionPassword(Activity activity, int prompt,
+    static AlertDialog promptConnectionPassword(Activity activity, int prompt,
                                                  java.util.function.Consumer<String> submit, Runnable askOwner) {
         android.widget.EditText input = new android.widget.EditText(activity);
         input.setSingleLine();
         input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
         input.setFilters(new android.text.InputFilter[] { new android.text.InputFilter.LengthFilter(128) });
         input.setSaveEnabled(false);
-        input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        }
         input.setHint(R.string.device_access_password);
         if (prompt == R.string.device_access_password_wrong) input.setError(activity.getText(prompt));
         android.app.AlertDialog.Builder dialog = new TouchDialog(activity).setTitle(R.string.device_access_password).setView(input);
         if (prompt == R.string.device_approval_timeout || prompt == R.string.device_approval_no_reply) {
             dialog.setMessage(prompt);
         }
-        dialog.setNeutralButton(R.string.device_request_owner, (d, which) -> askOwner.run())
+        return dialog.setNeutralButton(R.string.device_request_owner, (d, which) -> askOwner.run())
                 .setNegativeButton(android.R.string.cancel, (d, which) -> cancelReconnect(activity))
                 .setPositiveButton(android.R.string.ok, (d, which) -> {
                     String password = input.getText().toString();
@@ -1599,8 +1602,8 @@ public final class MonitorSelection {
     }
 
     private static String format(Activity activity, DisplayInventoryClient.Display display) {
-        if (display.virtual) return formatMerge(activity, display);
-        String kind = activity.getString(R.string.monitor_physical);
+        if (display.isSuperScreenTarget()) return formatMerge(activity, display);
+        String kind = activity.getString(display.virtual ? R.string.monitor_virtual : R.string.monitor_physical);
         String badges = display.primary
                 ? kind + " · " + activity.getString(R.string.monitor_primary)
                 : kind;
@@ -1655,7 +1658,7 @@ public final class MonitorSelection {
                      fps == preferences(activity).getInt(key(host) + REFRESH_RATE_SUFFIX, 60));
             boolean sameGather = display.virtual || exclusive || desiredGather(activity, host, selected) == gathersWindows(activity, host);
             boolean wasExclusive = preferences(activity).getBoolean(key(host) + EXCLUSIVE_SUFFIX, false);
-            if (routeChanged && !wasExclusive && display.isActive() && !display.virtual && !exclusive &&
+            if (routeChanged && !wasExclusive && display.isActive() && !display.isSuperScreenTarget() && !exclusive &&
                     !desiredGather(activity, host, selected) && (scalePercent == 0 || scalePercent == display.scalePercent)) {
                 switchTo(activity, host, guarded, display, null);
                 return;
@@ -1688,7 +1691,7 @@ public final class MonitorSelection {
         }
         SharedPreferences.Editor editor = preferences(activity).edit();
         editor.putBoolean(key(host) + ":gather_windows", desiredGather(activity, host, selected));
-        if (display != null && display.virtual && width > 0 && height > 0 && fps > 0) {
+        if (display != null && display.isSuperScreenTarget() && width > 0 && height > 0 && fps > 0) {
             String superProfile = displayProfile(baseDisplayProfile(host), true);
             editor.putString(key(host) + RESOLUTION_SUFFIX, width + "x" + height)
                     .putInt(key(host) + REFRESH_RATE_SUFFIX, fps)

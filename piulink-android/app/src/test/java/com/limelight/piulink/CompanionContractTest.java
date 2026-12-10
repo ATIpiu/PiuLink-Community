@@ -95,6 +95,23 @@ public class CompanionContractTest {
         assertSame(virtual, DisplayInventoryClient.defaultDisplay(inventory, "reinstalled", true));
         assertNull(DisplayInventoryClient.defaultDisplay(inventory, "old", false));
     }
+    @Test public void macVirtualDesktopCanSwitchWithoutExclusiveTopologyOrDesktopBounds() throws Exception {
+        JSONArray rows = new JSONArray();
+        for (int index = 0; index < 2; index++) {
+            JSONObject row = new JSONObject().put("deviceId", "macos:" + index)
+                    .put("captureIndex", index).put("width", 1600).put("height", 900)
+                    .put("supportsExclusiveCapture", false).put("isVirtual", index == 1);
+            rows.put(row);
+        }
+        DisplayInventoryClient.Inventory inventory = DisplayInventoryClient.parseInventory(
+                new JSONObject().put("displays", rows).toString());
+        DisplayInventoryClient.Display display = DisplayInventoryClient.defaultDisplay(inventory, "macos:1", false);
+        assertTrue(display.virtual && display.isActive());
+        assertNull(DisplayInventoryClient.defaultDisplay(inventory, "macos:1", true));
+        assertEquals(1, DesktopLayout.onlyOtherActive(inventory.displays, 0));
+        inventory.displays.get(0).bounds = new DesktopLayout.Bounds(0, 0, 1600, 900);
+        assertEquals(-1, DesktopLayout.neighbor(inventory.displays, 0, DesktopLayout.Direction.RIGHT));
+    }
     @Test public void managedSuperScreenIsSelectableWhileWindowsHasNoModeForIt() throws Exception {
         final String logical = "2be77985-808d-4ab4-8d1a-4428aa45642c";
         JSONObject wire = fixture().getJSONObject("inventory");

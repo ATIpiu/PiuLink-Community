@@ -87,6 +87,7 @@ public final class TouchDialog extends AlertDialog.Builder {
     }
 
     public static void fitOnShow(AlertDialog dialog) {
+        if (FluidMotion.deferLegacyDialogDecor(dialog, () -> fitOnShow(dialog))) return;
         FluidMotion.attachDialog(dialog);
         Window window = dialog.getWindow();
         if (window == null) return;
