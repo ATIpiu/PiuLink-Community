@@ -38,22 +38,20 @@ public class ReleaseInteractionTest {
     @Test public void dismissedAnnouncementsStayHiddenUntilTheContentChanges() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         context.getSharedPreferences("official_announcements", Context.MODE_PRIVATE).edit().clear().commit();
-        Method parse = Announcements.class.getDeclaredMethod("readItems", JSONObject.class);
         Method render = Announcements.class.getDeclaredMethod("showItems", List.class);
-        parse.setAccessible(true);
         render.setAccessible(true);
         JSONObject item = new JSONObject().put("title", "Update").put("body", "First version");
         JSONObject feed = new JSONObject().put("version", 1).put("items", new JSONArray().put(item));
         Announcements first = (Announcements) LayoutInflater.from(context).inflate(R.layout.view_announcements, null);
-        render.invoke(first, parse.invoke(null, feed));
+        render.invoke(first, Announcements.readItems(feed, java.util.Locale.ENGLISH));
         assertEquals(View.VISIBLE, first.getVisibility());
         first.findViewById(R.id.announcementDismiss).performClick();
         assertEquals(View.GONE, first.getVisibility());
         Announcements reopened = (Announcements) LayoutInflater.from(context).inflate(R.layout.view_announcements, null);
-        render.invoke(reopened, parse.invoke(null, feed));
+        render.invoke(reopened, Announcements.readItems(feed, java.util.Locale.ENGLISH));
         assertEquals(View.GONE, reopened.getVisibility());
         item.put("body", "Changed content");
-        render.invoke(reopened, parse.invoke(null, feed));
+        render.invoke(reopened, Announcements.readItems(feed, java.util.Locale.ENGLISH));
         assertEquals(View.VISIBLE, reopened.getVisibility());
     }
 }
