@@ -9,6 +9,49 @@ import java.nio.file.Paths;
 import static org.junit.Assert.*;
 
 public class CompanionContractTest {
+    @Test public void liveCaptureRequiresTheHostToAcknowledgeTheRequestedOutput() throws Exception {
+        DisplayInventoryClient.Display main = new DisplayInventoryClient.Display(0, "macos:1", "Studio", true, false, 1920, 1080, true);
+        DisplayInventoryClient.Display side = new DisplayInventoryClient.Display(1, "macos:2", "Studio", false, false, 1440, 900, false);
+        main.activeWithoutBounds = side.activeWithoutBounds = true;
+        main.sessionOutputKey = "111";
+        side.sessionOutputKey = "222";
+        DisplayInventoryClient.Inventory inventory = new DisplayInventoryClient.Inventory(false,
+                java.util.Arrays.asList(main, side), java.util.Collections.emptyList(), java.util.Collections.emptyList());
+        inventory.supportsSessionOutputKeys = true;
+        JSONObject before = sessionFixture("111", true), after = sessionFixture("222", true);
+        java.util.List<String> calls = new java.util.ArrayList<>();
+        assertSame(side, DisplayInventoryClient.confirmSessionCapture(inventory, side, device -> {
+            calls.add(device); return device == null ? before : after;
+        }));
+        assertEquals(java.util.Arrays.asList(null, "macos:2"), calls);
+        assertSame(side, DisplayInventoryClient.confirmSessionCapture(inventory, side, device -> {
+            assertNull(device); return after;
+        }));
+        for (JSONObject invalid : java.util.Arrays.asList(before, new JSONObject(), sessionFixture("", true))) {
+            try {
+                DisplayInventoryClient.confirmSessionCapture(inventory, side, device -> device == null ? before : invalid);
+                fail("Unconfirmed target was accepted");
+            } catch (DisplayInventoryClient.SessionError expected) { assertEquals("outputs_changed", expected.reason); }
+        }
+        JSONObject denied = sessionFixture("111", false);
+        try {
+            DisplayInventoryClient.confirmSessionCapture(inventory, side, device -> { assertNull(device); return denied; });
+            fail("Protected target was offered");
+        } catch (DisplayInventoryClient.SessionError expected) { assertEquals("outputs_changed", expected.reason); }
+        JSONObject missing = new JSONObject();
+        missing.put("deviceId", "macos:2").put("captureIndex", 0).put("sessionOutputKey", JSONObject.NULL);
+        assertEquals("", DisplayInventoryClient.parseInventory(new JSONObject()
+                .put("displays", new JSONArray().put(missing)).toString()).displays.get(0).sessionOutputKey);
+    }
+
+    private static JSONObject sessionFixture(String captured, boolean sideAllowed) throws Exception {
+        JSONArray outputs = new JSONArray();
+        for (String key : java.util.Arrays.asList("111", "222"))
+            outputs.put(new JSONObject().put("name", "Studio").put("key", key).put("active", true)
+                    .put("capture", key.equals(captured)).put("captureAllowed", !"222".equals(key) || sideAllowed));
+        return new JSONObject().put("outputs", outputs);
+    }
+
     @Test public void sameNamedMacDisplaysUseTheirOwnPermissionsAndSessionKeys() throws Exception {
         JSONObject root = fixture().getJSONObject("inventory");
         JSONArray screens = root.getJSONArray("displays");
@@ -21,19 +64,19 @@ public class CompanionContractTest {
         JSONObject protectedScreen = new JSONObject().put("key", "aaa").put("name", "Studio")
                 .put("active", true).put("captureAllowed", false).put("removeAllowed", false);
         JSONArray outputs = new JSONArray().put(allowed).put(protectedScreen);
-        assertSame(protectedScreen, SessionDisplayControls.findSessionOutput(inventory, first, outputs));
-        assertSame(allowed, SessionDisplayControls.findSessionOutput(inventory, second, outputs));
-        assertFalse(SessionDisplayControls.canCapture(first, null, outputs));
-        assertFalse(SessionDisplayControls.canCapture(first, protectedScreen, outputs));
+        assertSame(protectedScreen, DisplayInventoryClient.findSessionOutput(inventory, first, outputs));
+        assertSame(allowed, DisplayInventoryClient.findSessionOutput(inventory, second, outputs));
+        assertFalse(SessionDisplayControls.canCapture(inventory, first, null, outputs));
+        assertFalse(SessionDisplayControls.canCapture(inventory, first, protectedScreen, outputs));
         assertFalse(SessionDisplayControls.canToggleOutput(protectedScreen));
-        assertTrue(SessionDisplayControls.canCapture(second, allowed, outputs));
+        assertTrue(SessionDisplayControls.canCapture(inventory, second, allowed, outputs));
         assertTrue(SessionDisplayControls.canToggleOutput(allowed));
         first.sessionOutputKey = "";
-        assertNull(SessionDisplayControls.findSessionOutput(inventory, first, outputs));
-        assertFalse(SessionDisplayControls.canCapture(first, null, outputs));
+        assertNull(DisplayInventoryClient.findSessionOutput(inventory, first, outputs));
+        assertFalse(SessionDisplayControls.canCapture(inventory, first, null, outputs));
         protectedScreen.remove("captureAllowed");
         protectedScreen.remove("removeAllowed");
-        assertTrue(SessionDisplayControls.canCapture(first, null, outputs));
+        assertTrue(SessionDisplayControls.canCapture(inventory, first, null, outputs));
         assertTrue(SessionDisplayControls.canToggleOutput(protectedScreen));
     }
 

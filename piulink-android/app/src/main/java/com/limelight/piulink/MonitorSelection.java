@@ -621,12 +621,17 @@ public final class MonitorSelection {
         liveChanges.add(activity);
         new Thread(() -> {
             String failure = null;
+            DisplayInventoryClient.Display confirmed = null;
             try {
-                DisplayInventoryClient.sessionDisplays(activity, selection.address, selection.session,
-                        "capture", target.deviceId, -1, false);
+                String uuid = baseDisplayProfile(host);
+                DisplayInventoryClient.Inventory inventory = DisplayInventoryClient.fetch(activity, uuid, selection.address);
+                confirmed = DisplayInventoryClient.confirmSessionCapture(inventory, target,
+                        device -> DisplayInventoryClient.sessionDisplays(activity, selection.address, selection.session,
+                                device == null ? "list" : "capture", device, -1, false));
             } catch (DisplayInventoryClient.SessionError error) { failure = error.reason; }
             catch (Exception error) { failure = "unavailable"; }
             String result = failure;
+            DisplayInventoryClient.Display acknowledged = confirmed;
             activity.runOnUiThread(() -> {
                 liveChanges.remove(activity);
                 if (activity.isFinishing() || activity.isDestroyed() || !isCurrent(activity, selection)) return;
@@ -636,16 +641,16 @@ public final class MonitorSelection {
                     android.widget.Toast.makeText(activity, message, android.widget.Toast.LENGTH_LONG).show();
                     return;
                 }
-                selection.captureChanged.move(target.width, target.height);
+                selection.captureChanged.move(acknowledged.width, acknowledged.height);
                 if (remember) {
-                    preferences(activity).edit().putString(key(host) + DEVICE_SUFFIX, target.deviceId)
-                            .putBoolean(key(host) + ":virtual", target.virtual)
+                    preferences(activity).edit().putString(key(host) + DEVICE_SUFFIX, acknowledged.deviceId)
+                            .putBoolean(key(host) + ":virtual", acknowledged.virtual)
                             .putBoolean(key(host) + EXCLUSIVE_SUFFIX, false)
                             .putBoolean(key(baseDisplayProfile(host)) + PREFER_SUPER_SCREEN_SUFFIX,
-                                    target.virtual && isSuperScreenProfile(host))
+                                    acknowledged.virtual && isSuperScreenProfile(host))
                             .apply();
                 }
-                android.widget.Toast.makeText(activity, target.name, android.widget.Toast.LENGTH_SHORT).show();
+                android.widget.Toast.makeText(activity, acknowledged.name, android.widget.Toast.LENGTH_SHORT).show();
                 if (onCaptured != null) onCaptured.run();
             });
         }, "PiuLink live capture").start();

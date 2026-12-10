@@ -302,7 +302,7 @@ public final class SessionDisplayControls {
         if (deviceId.isEmpty()) return;
         for (DisplayInventoryClient.Display display : inventory.displays) {
             if (!display.virtual || !display.isActive() || !display.deviceId.equalsIgnoreCase(deviceId)) continue;
-            if (!canCapture(display, findSessionOutput(inventory, display, liveOutputs), liveOutputs)) break;
+            if (!canCapture(inventory, display, DisplayInventoryClient.findSessionOutput(inventory, display, liveOutputs), liveOutputs)) break;
             Button captureButton = new Button(activity);
             styleAction(captureButton, R.drawable.ic_computer);
             captureButton.setText(R.string.stream_virtual_extension_switch);
@@ -337,37 +337,18 @@ public final class SessionDisplayControls {
     }
 
     void addTarget(DisplayInventoryClient.Display display, boolean current, Runnable select, boolean manageOutputs) {
-        JSONObject match = findSessionOutput(inventory, display, liveOutputs);
+        JSONObject match = DisplayInventoryClient.findSessionOutput(inventory, display, liveOutputs);
         if (match != null) shownKeys.add(match.optString("key"));
         boolean captured = match != null ? match.optBoolean("capture") : current;
         String detail = activity.getString(display.virtual ? R.string.monitor_virtual : R.string.monitor_physical);
         if (display.isActive()) detail += "  ·  " + display.width + " × " + display.height;
         addScreenRow(display.name, detail, match, captured, R.string.screen_switch,
-                captured || !canCapture(display, match, liveOutputs) ? null : select, manageOutputs);
+                captured || !canCapture(inventory, display, match, liveOutputs) ? null : select, manageOutputs);
     }
 
-    static JSONObject findSessionOutput(DisplayInventoryClient.Inventory inventory,
-            DisplayInventoryClient.Display display, JSONArray outputs) {
-        if (outputs == null) return null;
-        boolean keyed = !display.sessionOutputKey.isEmpty();
-        if (!keyed && inventory.displays.stream().filter(d -> d.name.equals(display.name)
-                && d.virtual == display.virtual).count() != 1) return null;
-        JSONObject match = null;
-        for (int i = 0; i < outputs.length(); i++) {
-            JSONObject output = outputs.optJSONObject(i);
-            if (output == null) continue;
-            boolean same = keyed ? display.sessionOutputKey.equalsIgnoreCase(output.optString("key"))
-                    : display.name.equals(output.optString("name")) && display.virtual == output.optBoolean("virtual");
-            if (!same) continue;
-            if (match != null) return null;
-            match = output;
-        }
-        return match;
-    }
-
-    static boolean canCapture(DisplayInventoryClient.Display display, JSONObject output, JSONArray outputs) {
+    static boolean canCapture(DisplayInventoryClient.Inventory inventory, DisplayInventoryClient.Display display, JSONObject output, JSONArray outputs) {
         if (output != null) return output.optBoolean("captureAllowed", true);
-        if (!display.sessionOutputKey.isEmpty()) return false;
+        if (inventory.supportsSessionOutputKeys || !display.sessionOutputKey.isEmpty()) return false;
         // Some older hosts have no stable session key. An ambiguous name cannot grant a denied action.
         if (outputs != null) for (int i = 0; i < outputs.length(); i++) {
             JSONObject candidate = outputs.optJSONObject(i);

@@ -96,6 +96,7 @@ final class DisplayInventoryClient {
         final List<Resolution> virtualResolutions;
         final List<Integer> virtualRefreshRates;
         boolean supportsSessionDisplays;
+        boolean supportsSessionOutputKeys;
         boolean supportsWindowGathering;
         boolean supportsDisplayScaling;
         String managedVirtualDisplayId = "";
@@ -304,7 +305,7 @@ final class DisplayInventoryClient {
                         value.optInt("width", 0), value.optInt("height", 0),
                         value.optBoolean("isSelected"), scalePercent, scaleOptions));
                 Display display = displays.get(displays.size() - 1);
-                display.sessionOutputKey = value.optString("sessionOutputKey", "").trim();
+                display.sessionOutputKey = value.isNull("sessionOutputKey") ? "" : value.optString("sessionOutputKey").trim();
                 display.supportsExclusiveCapture = value.optBoolean("supportsExclusiveCapture", true);
                 // Earlier macOS Hosts list only active Quartz displays and omit desktop coordinates.
                 display.activeWithoutBounds = value.optBoolean("isActive",
@@ -345,6 +346,7 @@ final class DisplayInventoryClient {
             }
             Inventory inventory = new Inventory(root.optBoolean("exclusiveDisplay"), displays,
                     virtualResolutions, virtualRefreshRates);
+            inventory.supportsSessionOutputKeys = root.optBoolean("supportsSessionOutputKeys");
             inventory.supportsSessionDisplays = root.optBoolean("supportsSessionDisplays");
             inventory.supportsWindowGathering = root.optBoolean("supportsWindowGathering", false);
             inventory.supportsDisplayScaling = root.optBoolean("supportsDisplayScaling", false);
@@ -552,6 +554,74 @@ final class DisplayInventoryClient {
         JSONObject result = postSession(context, host, "/v1/displays/session", request, timeout, null, null);
         invalidate(host);
         return result;
+    }
+
+    static JSONObject findSessionOutput(DisplayInventoryClient.Inventory inventory,
+            DisplayInventoryClient.Display display, JSONArray outputs) {
+        if (outputs == null) return null;
+        boolean keyed = !display.sessionOutputKey.isEmpty();
+        if (keyed && inventory.displays.stream().filter(d ->
+                display.sessionOutputKey.equalsIgnoreCase(d.sessionOutputKey)).count() != 1) return null;
+        if (!keyed && inventory.supportsSessionOutputKeys) return null;
+        if (!keyed && inventory.displays.stream().filter(d -> d.name.equals(display.name)
+                && d.virtual == display.virtual).count() != 1) return null;
+        JSONObject match = null;
+        for (int i = 0; i < outputs.length(); i++) {
+            JSONObject output = outputs.optJSONObject(i);
+            if (output == null) continue;
+            boolean same = keyed ? display.sessionOutputKey.equalsIgnoreCase(output.optString("key"))
+                    : display.name.equals(output.optString("name")) && display.virtual == output.optBoolean("virtual");
+            if (!same || display.virtual != output.optBoolean("virtual")) continue;
+            if (match != null) return null;
+            match = output;
+        }
+        return match;
+    }
+
+    interface CaptureRequest {
+        JSONObject send(String deviceId) throws Exception;
+    }
+
+    static Display confirmSessionCapture(Inventory inventory, Display requested, CaptureRequest command) throws Exception {
+        Display target = null;
+        for (Display display : inventory.displays) {
+            if (!display.deviceId.equalsIgnoreCase(requested.deviceId) || display.virtual != requested.virtual) continue;
+            if (target != null) throw new SessionError("outputs_changed");
+            target = display;
+        }
+        if (target == null || !target.isActive() || (!requested.sessionOutputKey.isEmpty()
+                && !requested.sessionOutputKey.equalsIgnoreCase(target.sessionOutputKey))) throw new SessionError("outputs_changed");
+
+        JSONArray outputs = command.send(null).optJSONArray("outputs");
+        JSONObject row = findSessionOutput(inventory, target, outputs);
+        String current = capturedOutputKey(outputs);
+        if (row == null || row.isNull("key") || row.optString("key").trim().isEmpty() || !row.optBoolean("active")
+                || !row.optBoolean("captureAllowed", true)) throw new SessionError("outputs_changed");
+        String expected = row.optString("key");
+        if (!expected.equalsIgnoreCase(current)) {
+            JSONObject reply = command.send(target.deviceId);
+            if (!expected.equalsIgnoreCase(capturedOutputKey(reply.optJSONArray("outputs"))))
+                throw new SessionError("outputs_changed");
+        }
+        return target;
+    }
+
+    private static String capturedOutputKey(JSONArray outputs) throws SessionError {
+        if (outputs == null) throw new SessionError("outputs_changed");
+        String active = null;
+        java.util.Set<String> keys = new java.util.HashSet<>();
+        for (int i = 0; i < outputs.length(); i++) {
+            JSONObject row = outputs.optJSONObject(i);
+            if (row == null || row.isNull("key")) throw new SessionError("outputs_changed");
+            String key = row.optString("key").trim();
+            if (key.isEmpty() || !keys.add(key.toLowerCase(java.util.Locale.ROOT))) throw new SessionError("outputs_changed");
+            if (row.optBoolean("capture")) {
+                if (active != null || !row.optBoolean("active")) throw new SessionError("outputs_changed");
+                active = key;
+            }
+        }
+        if (active == null) throw new SessionError("outputs_changed");
+        return active;
     }
 
     static JSONObject inputGeometry(Context context, String host, String sessionId, String action, com.limelight.nvstream.http.NvHTTP paired, String hostId) throws Exception {
