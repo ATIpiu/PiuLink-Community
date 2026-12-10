@@ -647,6 +647,27 @@ pub unsafe extern "C" fn pl_file_transfer_directory_unpack(
     saved_length: usize,
     alive: Option<Continue>,
 ) -> usize {
+    unsafe extern "C" fn allow_commit() -> i32 { 1 }
+    pl_file_transfer_directory_unpack_authorized(
+        input, input_length, inbox, inbox_length, name, name_length, saved, saved_length,
+        alive, Some(allow_commit),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_file_transfer_directory_unpack_authorized(
+    input: *const u16,
+    input_length: usize,
+    inbox: *const u16,
+    inbox_length: usize,
+    name: *const u8,
+    name_length: usize,
+    saved: *mut u8,
+    saved_length: usize,
+    alive: Option<Continue>,
+    can_commit: Option<Continue>,
+) -> usize {
+    let Some(can_commit) = can_commit else { return 0; };
     if name.is_null()
         || !(1..=MAX_ROOT_NAME).contains(&name_length)
         || saved.is_null()
@@ -664,7 +685,9 @@ pub unsafe extern "C" fn pl_file_transfer_directory_unpack(
     let Ok(name) = std::str::from_utf8(std::slice::from_raw_parts(name, name_length)) else {
         return 0;
     };
-    let Ok(path) = unpack_directory(&input, &inbox, name, || alive() != 0) else {
+    let Ok(path) = unpack_directory_with_commit(
+        &input, &inbox, name, || alive() != 0, || can_commit() != 0,
+    ) else {
         return 0;
     };
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {

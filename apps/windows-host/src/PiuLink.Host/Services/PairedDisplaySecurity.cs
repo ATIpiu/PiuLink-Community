@@ -11,7 +11,7 @@ internal static class PairedDisplaySecurity
 {
     internal static bool IsRustHost => ExecutableLocator.FindBundledRustHost() is not null;
     internal static string EngineDirectory => Path.GetDirectoryName(ExecutableLocator.FindBundledRustHost() ??
-        ExecutableLocator.FindSunshine() ?? throw new IOException("Streaming engine is missing."))!;
+        ExecutableLocator.FindBundledSunshine() ?? throw new IOException("The bundled PiuLink streaming engine is missing."))!;
     private static string ProfileLocalAppData =>
         Environment.GetEnvironmentVariable("PIULINK_PROFILE_LOCALAPPDATA") is { Length: > 0 } overridden
             ? overridden

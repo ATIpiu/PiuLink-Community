@@ -55,6 +55,50 @@ fn client_config(path: &Path, name: &str) -> Arc<rustls::ClientConfig> {
 }
 
 #[test]
+#[ignore = "requires OpenSSL with req -x509v1 to generate a legacy paired certificate"]
+fn legacy_pinned_client_completes_tls13_with_its_original_certificate() {
+    let openssl = std::path::PathBuf::from(env::var_os("PIULINK_TEST_OPENSSL").unwrap());
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    fs::write(dir.join("openssl.cnf"), "[req]\ndistinguished_name=dn\n[dn]\n").unwrap();
+    certificate(&openssl, dir, "host", true);
+    let result = Command::new(openssl).current_dir(dir).args([
+        "req", "-new", "-x509", "-x509v1", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-config", "openssl.cnf", "-subj", "/CN=Legacy", "-keyout", "legacy-key.pem", "-out", "legacy.pem",
+    ]).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let pem = fs::read_to_string(dir.join("legacy.pem")).unwrap();
+    let cert = identity::certificate(pem.as_bytes()).unwrap();
+    assert_eq!(x509_parser::parse_x509_certificate(&cert).unwrap().1.version().0, 0);
+    let host = Identity::open(dir).unwrap();
+    host.authorize(&pem).unwrap();
+
+    let key_pem = fs::read(dir.join("legacy-key.pem")).unwrap();
+    let key = rustls_pemfile::private_key(&mut &key_pem[..]).unwrap().unwrap();
+    let provider = rustls::crypto::ring::default_provider();
+    let legacy = rustls::sign::CertifiedKey::new(vec![cert], provider.key_provider.load_private_key(key).unwrap());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(identity::certificate(&host.public_pem).unwrap()).unwrap();
+    let cfg = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_root_certificates(roots)
+        .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(legacy)));
+    let mut client = rustls::ClientConnection::new(Arc::new(cfg), ServerName::IpAddress(Ipv4Addr::LOCALHOST.into())).unwrap();
+    let mut server = rustls::ServerConnection::new(host.tls().unwrap().0).unwrap();
+    for _ in 0..8 {
+        let mut bytes = Vec::new();
+        client.write_tls(&mut bytes).unwrap();
+        server.read_tls(&mut &bytes[..]).unwrap();
+        server.process_new_packets().unwrap();
+        bytes.clear();
+        server.write_tls(&mut bytes).unwrap();
+        client.read_tls(&mut &bytes[..]).unwrap();
+        client.process_new_packets().unwrap();
+        if !client.is_handshaking() && !server.is_handshaking() { return; }
+    }
+    panic!("legacy TLS 1.3 handshake did not complete");
+}
+
+#[test]
 #[ignore = "requires OpenSSL to generate disposable Host and client identities"]
 fn paired_and_unpaired_https_over_both_families() {
     let openssl = std::path::PathBuf::from(

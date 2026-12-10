@@ -14,6 +14,7 @@ pub(crate) const WIRE_EVENT_BYTES: usize = 24;
 #[allow(dead_code)]
 pub(crate) const MAX_REQUEST_BYTES: usize = 9 + 2 + MAX_BATCH_EVENTS * WIRE_EVENT_BYTES;
 const SEQUENCED: u8 = 5;
+pub(crate) const OP_QUERY_SEQUENCED: u8 = 6;
 
 pub(crate) fn sequenced(id: u64, message: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(9 + message.len());
@@ -28,6 +29,7 @@ pub(crate) struct LastReply(Option<(u64, [u8; REPLY_BYTES])>);
 
 impl LastReply {
     pub(crate) fn dispatch(&mut self, bytes: &[u8], handle: impl FnOnce(Request) -> [u8; REPLY_BYTES]) -> [u8; REPLY_BYTES] {
+        if bytes == [OP_QUERY_SEQUENCED] { return [STATUS_OK, 1]; }
         let (sequence, payload) = if bytes.first() == Some(&SEQUENCED) {
             let Some(header) = bytes.get(1..9) else { return [STATUS_ERROR, 0] };
             let id = u64::from_le_bytes(header.try_into().unwrap());
@@ -217,6 +219,20 @@ pub(crate) fn to_win32_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_reuses_the_reply_without_repeating_the_input() {
+        let mut last = LastReply::default();
+        assert_eq!(last.dispatch(&[OP_QUERY_SEQUENCED], |_| panic!("query is read-only")), [STATUS_OK, 1]);
+        assert_eq!(last.dispatch(&[OP_WAKE_DISPLAY], |_| [STATUS_OK, 1]), [STATUS_OK, 1]);
+        let first = sequenced(1, &[OP_WAKE_DISPLAY]);
+        assert_eq!(last.dispatch(&first, |_| [STATUS_OK, 1]), [STATUS_OK, 1]);
+        assert_eq!(last.dispatch(&first, |_| panic!("already dispatched")), [STATUS_OK, 1]);
+        let next = sequenced(2, &[OP_WAKE_DISPLAY]);
+        assert_eq!(last.dispatch(&next, |_| [STATUS_ERROR, 0]), [STATUS_ERROR, 0]);
+        assert_eq!(last.dispatch(&next, |_| panic!("already rejected")), [STATUS_ERROR, 0]);
+        assert_eq!(last.dispatch(&first, |_| panic!("stale request")), [STATUS_ERROR, 0]);
+    }
 
     #[test]
     fn round_trips_mouse_and_keyboard_batches() {

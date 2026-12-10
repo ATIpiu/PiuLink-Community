@@ -5,6 +5,10 @@ using static PiuLink.Host.Services.DisplayTopologyService;
 if (ManagedVirtualDisplayAcceptance.TryRun(args)) return;
 if (args is ["--driver-ownership", ..])
 {
+    Require(VirtualDisplayControlService.OwnsSharedDriverSettings([VirtualDisplaySetup.InstanceId])
+        && !VirtualDisplayControlService.OwnsSharedDriverSettings([VirtualDisplaySetup.InstanceId, @"ROOT\DISPLAY\0001"])
+        && !VirtualDisplayControlService.OwnsSharedDriverSettings([@"ROOT\DISPLAY\0001"]),
+        "Shared driver configuration may be changed only for the exclusively owned adapter.");
     var control = VirtualDisplayControlService.CreateDeviceControlRequest(@"ROOT\DISPLAY\1234", true, true);
     Require(control.FileName == System.IO.Path.Combine(Environment.SystemDirectory, "pnputil.exe") &&
             control.Arguments == "/restart-device \"ROOT\\DISPLAY\\1234\"", "Unexpected adapter scope");
@@ -283,6 +287,10 @@ Require(fitted.Right == 640 && fitted.Bottom == 480 && fitted.Left == 0 && fitte
     "DPI adaptation must fit the virtual work area");
 var unchanged = WindowPlacementService.ScaleAndClamp(originalWindow, largeArea, streamArea, 96, 96);
 Require(unchanged.Equals(originalWindow), "Same-DPI connection must not shrink a fitting window");
+var beforeMove = WindowPlacementService.ScaleAndClamp(originalWindow, largeArea, streamArea, 144, 144);
+Require(!WindowPlacementService.PlacementMatches(beforeMove, scaled, 3)
+    && WindowPlacementService.PlacementMatches(scaled, scaled, 3),
+    "An acknowledged first move at the original DPI must still require destination DPI correction.");
 Require(WindowPlacementService.PlacementMatches(originalWindow,
     new WindowPlacementService.NativeRect(102, 98, 1301, 1002), 3),
     "Restore verification must tolerate harmless window-manager rounding");

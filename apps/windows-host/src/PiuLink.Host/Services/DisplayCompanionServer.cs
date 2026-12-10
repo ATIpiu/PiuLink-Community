@@ -270,6 +270,17 @@ public sealed class DisplayCompanionServer : IDisposable
                 return;
             }
 
+            if (requestLine is "GET /v1/ssh HTTP/1.1" or "GET /v1/ssh HTTP/1.0" or
+                "POST /v1/ssh/authorize HTTP/1.1" or "POST /v1/ssh/authorize HTTP/1.0")
+            {
+                var paired = tls?.RemoteCertificate is { } sshPeer && AuthenticatePeer(sshPeer);
+                if (client.Client.RemoteEndPoint is not IPEndPoint sshRemote || !CanAccessSsh(sshRemote.Address, paired))
+                {
+                    await WriteResponseAsync(stream, 403, new { error = "paired_tls_required" }, readTimeout.Token);
+                    return;
+                }
+            }
+
             if (requestLine is "GET /v1/ssh HTTP/1.1" or "GET /v1/ssh HTTP/1.0")
             {
                 var defaults = SshDefaults.Read();
@@ -281,7 +292,7 @@ public sealed class DisplayCompanionServer : IDisposable
 
             if (requestLine is "POST /v1/ssh/authorize HTTP/1.1" or "POST /v1/ssh/authorize HTTP/1.0")
             {
-                if (_authorizeSsh is null || client.Client.RemoteEndPoint is not IPEndPoint remote || !IsPrivatePeer(remote.Address))
+                if (_authorizeSsh is null || client.Client.RemoteEndPoint is not IPEndPoint remote)
                 {
                     await WriteResponseAsync(stream, 403, new { error = "authorization_unavailable" }, cancellationToken);
                     return;
@@ -817,6 +828,8 @@ public sealed class DisplayCompanionServer : IDisposable
         return headers.TryGetValue("Content-Length", out var text) && int.TryParse(text, out length) &&
                length >= minimum && length <= maximum;
     }
+
+    internal static bool CanAccessSsh(IPAddress address, bool paired) => paired || IsPrivatePeer(address);
 
     private static bool IsPrivatePeer(IPAddress address)
     {

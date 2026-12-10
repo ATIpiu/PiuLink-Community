@@ -123,8 +123,10 @@ internal static class TransferSecurityTests
             var secret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
             using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var ct = stop.Token;
+            int remainingApprovals = int.MaxValue;
             using var server = new FileTransferServer(
-                (id, token, pin) => id == device && token == secret && pin == senderPin,
+                (id, token, pin) => id == device && token == secret && pin == senderPin &&
+                    Interlocked.Decrement(ref remainingApprovals) >= 0,
                 log, cert => cert is not null && FileTransferTls.Fingerprint(cert) == senderPin,
                 () => new X509Certificate2(receiver), inbox.FullName, useIpv6: false);
             Check(server.Start(IPAddress.Loopback, 0) && server.BoundEndpoint is not null, "Failed to bind an isolated receiver.");
@@ -149,6 +151,18 @@ internal static class TransferSecurityTests
             await Send(archiveStream, "普通归档.pdir", false);
             Check(File.Exists(Path.Combine(inbox.FullName, "普通归档.pdir")) && !Directory.Exists(Path.Combine(inbox.FullName, "普通归档.pdir")),
                 "A legacy ordinary file must never be unpacked as a directory.");
+            foreach (bool directory in new[] { false, true })
+            {
+                // Initial transfer approval remains valid; final commit approval has been revoked.
+                Interlocked.Exchange(ref remainingApprovals, 1);
+                archiveStream.Position = 0;
+                var name = directory ? "撤销的目录" : "撤销的文件";
+                await Rejected(() => Send(archiveStream, name, directory));
+                Check(!File.Exists(Path.Combine(inbox.FullName, name)) && !Directory.Exists(Path.Combine(inbox.FullName, name)),
+                    "Revoked authorization published a transfer.");
+            }
+            Interlocked.Exchange(ref remainingApprovals, int.MaxValue);
+            Console.WriteLine("PASS revoked file and directory commit permissions leave no destination and return no success ACK.");
             await using var malformed = new MemoryStream([1, 2, 3, 4]);
             await Rejected(() => Send(malformed, "拒绝无效目录", true));
             archiveStream.Position = 0;

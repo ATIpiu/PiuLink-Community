@@ -132,7 +132,7 @@ try
                 ssh = new { username = Environment.UserName, port = state.SshPort },
                 network = state.NetworkStatus(), inbox = state.Inbox,
                 tailscale = File.Exists("/sys/class/net/tailscale0/operstate"),
-                allowPublicDirect = state.AllowPublicDirect,
+                allowPublicDirect = state.AllowPublicDirect, inviteEnabled = invitations.IsEnabled,
                 dataDirectory = state.DirectoryPath
             });
             return webReady && display is not null && inputBackend != "unavailable" ? 0 : 1;
@@ -171,8 +171,7 @@ try
         case ["public-direct", var flag] when flag is "on" or "off" or "true" or "false":
         {
             var enabled = flag is "on" or "true";
-            state.SaveAllowPublicDirect(enabled);
-            if (!enabled) invitations.Disable();
+            invitations.SetPublicDirect(enabled);
             Print(new { allowPublicDirect = state.AllowPublicDirect });
             break;
         }

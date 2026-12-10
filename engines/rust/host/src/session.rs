@@ -1835,7 +1835,8 @@ mod tests {
                 result.unwrap().unwrap()
             });
 
-            let mut body = format!("a=x-ss-general.featureFlags:{}\n", if gamepads { 2 } else { 0 });
+            let touch_available = gamepads && vigem_rust::Client::connect().is_ok();
+            let mut body = format!("a=x-ss-general.featureFlags:{}\n", if touch_available { 2 } else { 0 });
             body.push_str("a=x-ss-general.encryptionSupported:7\na=x-ss-general.encryptionRequested:7\n");
             if invalidate { body.push_str("a=x-nv-video[0].refPicInvalidation:1\n"); }
             if hevc != 1 { body.push_str("sprop-parameter-sets=AAAAAU\n"); }

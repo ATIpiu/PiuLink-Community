@@ -341,27 +341,27 @@ fn with_broker_preference<T>(prefer: bool, f: impl FnOnce() -> T) -> T {
     result
 }
 
-fn inject(events: &[INPUT]) -> usize {
+fn inject(events: &[INPUT]) -> Result<usize> {
     #[cfg(test)]
     if REJECT_INPUT.get() {
-        return 0;
+        return Ok(0);
     }
     if PREFER_SECURE_BROKER.get() && crate::secure_input_client::configured() {
-        if let Some(delivered) = crate::secure_input_client::inject_events(events) {
-            return delivered;
+        if let Some(delivered) = crate::secure_input_client::inject_events(events)? {
+            return Ok(delivered);
         }
     }
     let delivered = unsafe { SendInput(events, size_of::<INPUT>() as i32) as usize };
     if delivered < events.len() && crate::secure_input_client::configured() {
-        if let Some(extra) = crate::secure_input_client::inject_events(&events[delivered..]) {
-            return delivered + extra;
+        if let Some(extra) = crate::secure_input_client::inject_events(&events[delivered..])? {
+            return Ok(delivered + extra);
         }
     }
-    delivered
+    Ok(delivered)
 }
 
 fn send(event: INPUT) -> Result<()> {
-    if inject(&[event]) == 1 {
+    if inject(&[event])? == 1 {
         Ok(())
     } else {
         Err(InputRejected.into())
@@ -386,7 +386,7 @@ fn send_keyboard(stroke: key_state::Stroke) -> Result<()> {
         events[count + 1 + i] = key(code, true, stroke);
     }
     let batch = &events[..count * 2 + 1];
-    let delivered = inject(batch);
+    let delivered = inject(batch)?;
     if delivered != batch.len() {
         for i in 0..count.min(delivered) {
             let release = count + 1 + i;
@@ -473,12 +473,12 @@ fn ascii_char_events(ch: char) -> Option<Vec<INPUT>> {
     Some(events)
 }
 
-fn send_unicode(bytes: &[u8], prefer_scancode: bool, inject: fn(&[INPUT]) -> usize) -> Result<()> {
+fn send_unicode(bytes: &[u8], prefer_scancode: bool, inject: fn(&[INPUT]) -> Result<usize>) -> Result<()> {
     if prefer_scancode {
         let text = std::str::from_utf8(bytes).unwrap_or_default();
         for ch in text.chars() {
             if let Some(events) = ascii_char_events(ch) {
-                let delivered = inject(&events);
+                let delivered = inject(&events)?;
                 if delivered != events.len() {
                     if events.len() == 4 && delivered > 0 && delivered < 4 {
                         let _ = inject(&events[3..4]);
@@ -533,18 +533,18 @@ pub(crate) fn send_secure_vk(vk: u8) -> Result<()> {
         } else {
             keyboard_input(u16::from(vk), 0, flags | KEYEVENTF_KEYUP)
         };
-        if crate::secure_input_client::inject_winlogon(&[down, up]) == 2 {
+        if crate::secure_input_client::inject_winlogon(&[down, up])? == 2 {
             Ok(())
         } else {
             Err(InputRejected.into())
         }
 }
 
-fn submit_unicode(events: &[INPUT], mut submit: impl FnMut(&[INPUT]) -> usize) -> Result<()> {
+fn submit_unicode(events: &[INPUT], mut submit: impl FnMut(&[INPUT]) -> Result<usize>) -> Result<()> {
     if events.is_empty() {
         return Ok(());
     }
-    let delivered = submit(events);
+    let delivered = submit(events)?;
     if delivered == events.len() {
         return Ok(());
     }
@@ -1000,10 +1000,10 @@ mod tests {
                 attempt += 1;
                 if attempt == 1 {
                     assert_eq!(batch.len(), events.len());
-                    delivered
+                    Ok(delivered)
                 } else {
                     recovery = released(batch);
-                    batch.len()
+                    Ok(batch.len())
                 }
             });
             assert_eq!(result.is_ok(), delivered == events.len());
@@ -1071,7 +1071,6 @@ mod tests {
     #[test]
     #[ignore = "moves the physical cursor; requires an interactive secondary monitor"]
     fn absolute_input_stays_on_the_selected_monitor_including_letterbox_edges() {
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
         use windows_sys::Win32::{
             Foundation::POINT,
             UI::WindowsAndMessaging::{GetPhysicalCursorPos, SetPhysicalCursorPos},
@@ -1094,17 +1093,9 @@ mod tests {
             .into_iter()
             .find(|row| row["info"]["primary"] == false)
             .expect("requires a secondary monitor");
-        let index = crate::display::output_index(display["device_id"].as_str().unwrap()).unwrap();
-        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
-        let desc = unsafe {
-            factory
-                .EnumAdapters1(0)
-                .unwrap()
-                .EnumOutputs(index)
-                .unwrap()
-                .GetDesc()
-        }
-        .unwrap();
+        let (_, selected) = crate::display::capture_target(display["device_id"].as_str(), None)
+            .unwrap().unwrap();
+        let desc = selected.desc;
         let mode = crate::display::current_mode(&desc.DeviceName).unwrap();
         let origin = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
         let (w, h) = (mode.dmPelsWidth as i32, mode.dmPelsHeight as i32);

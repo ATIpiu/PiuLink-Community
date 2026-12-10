@@ -90,11 +90,11 @@ impl Settings {
     }
 
     pub fn feature_flags(self) -> u8 {
-        if self.enabled && self.model != Model::Xbox {
-            2
-        } else {
-            0
-        }
+        self.touch_feature_flags(|| Client::connect().is_ok())
+    }
+
+    fn touch_feature_flags(self, driver_available: impl FnOnce() -> bool) -> u8 {
+        if self.enabled && self.model != Model::Xbox && driver_available() { 2 } else { 0 }
     }
     fn dualshock(self, kind: u8, caps: u16) -> bool {
         match (self.model, kind) {
@@ -446,6 +446,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn touch_capability_requires_a_reachable_virtual_controller_driver() {
+        let auto = Settings::read("gamepad=auto");
+        assert_eq!(auto.touch_feature_flags(|| false), 0);
+        assert_eq!(auto.touch_feature_flags(|| true), 2);
+        for config in ["gamepad=x360", "controller=disabled"] {
+            assert_eq!(Settings::read(config).touch_feature_flags(|| panic!("probe unnecessary")), 0);
+        }
+    }
+
+    #[test]
+    fn failed_allocation_preserves_the_reported_controller_for_the_next_state() {
+        let settings = Settings::default();
+        let mut slot = Arrival::default();
+        assert!(slot.observe(Event::Arrive { kind: 2, capabilities: 0x0438 }));
+        // A failed first allocation leaves no Pad. A State message carries no type.
+        assert!(slot.observe(Event::State(State::default())));
+        assert!(settings.dualshock(slot.kind, slot.capabilities));
+        assert!(!slot.observe(Event::Remove));
+        assert!(slot.observe(Event::State(State::default())));
+        assert!(!settings.dualshock(slot.kind, slot.capabilities));
+    }
+
+    #[test]
     fn rumble_trigger_feedback_matches_sunshine_wire_data() {
         let (kind, bytes, len) = Feedback::RumbleTriggers {
             index: 0x1234,
@@ -625,6 +648,29 @@ mod tests {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Arrival {
+    kind: u8,
+    capabilities: u16,
+}
+
+impl Arrival {
+    fn observe(&mut self, event: Event) -> bool {
+        match event {
+            Event::Arrive { kind, capabilities } => {
+                *self = Self { kind, capabilities };
+                true
+            }
+            Event::State(_) => true,
+            Event::Remove => {
+                *self = Self::default();
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
 fn run(
     settings: Settings,
     queue: mpsc::Receiver<(usize, Event)>,
@@ -633,27 +679,28 @@ fn run(
     stop: Arc<AtomicBool>,
 ) {
     let mut pads: [Option<Pad>; MAX_PADS] = std::array::from_fn(|_| None);
+    let mut arrivals = [Arrival::default(); MAX_PADS];
     let mut connection = None;
     let mut failed_until = None;
     while !stop.load(Ordering::Acquire) {
         if overflow.swap(false, Ordering::AcqRel) {
             pads.fill_with(|| None);
+            // The dropped event may have detached or replaced a slot.
+            arrivals.fill(Arrival::default());
             while queue.try_recv().is_ok() {}
         }
         match queue.recv_timeout(Duration::from_millis(8)) {
             Ok((index, Event::Remove)) => {
                 pads[index].take();
+                arrivals[index].observe(Event::Remove);
             }
             Ok((index, event)) => {
-                let (attach, kind, capabilities) = match event {
-                    Event::Arrive { kind, capabilities } => (true, kind, capabilities),
-                    Event::State(_) => (true, 0, 0),
-                    _ => (false, 0, 0),
-                };
+                let arrival = &mut arrivals[index];
+                let attach = arrival.observe(event);
                 let now = Instant::now();
                 if attach && pads[index].is_none() && failed_until.is_none_or(|until| now >= until)
                 {
-                    let ds4 = settings.dualshock(kind, capabilities);
+                    let ds4 = settings.dualshock(arrival.kind, arrival.capabilities);
                     let opened = (|| -> Result<Pad> {
                         if connection.is_none() {
                             connection = Some(Client::connect()?);

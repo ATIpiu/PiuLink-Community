@@ -126,8 +126,13 @@ impl Mode {
             offer.hdr == 0 || (offer.hdr == 1 && offer.control == 13 && main10),
             "unsupported 10-bit video mode"
         );
+        let yuv444 = if offer.hdr == 1 {
+            encoder.support.yuv444_10[codec.index()]
+        } else {
+            encoder.support.yuv444[codec.index()]
+        };
         ensure!(
-            offer.chroma == 0 || (offer.chroma == 1 && encoder.support.yuv444[codec.index()]),
+            offer.chroma == 0 || (offer.chroma == 1 && yuv444),
             "unsupported chroma sampling mode"
         );
         let encryption = offer.encryption | if offer.nv_flags & 0x20 != 0 { 4 } else { 0 };
@@ -2643,6 +2648,34 @@ mod tests {
             ("maxFPS", "missing"),
         ] {
             assert!(Mode::from_sdp(&SDP.replace(from, to), None, None).is_err());
+        }
+    }
+
+    #[test]
+    fn announce_checks_444_at_the_requested_bit_depth() {
+        let mut probe = crate::encoder_policy::Probe {
+            avc: true, hevc: 3, av1: 3,
+            yuv444: [true; 3], ..Default::default()
+        };
+        let select = |probe| crate::encoder_policy::select(Some("nvenc"), 0, 0, |_| probe).unwrap();
+        for (codec, sdr_flag, hdr_flag) in [(1, 0x80000, 0x100000), (2, 0x200000, 0x400000)] {
+            let encoder = select(probe);
+            assert_ne!(encoder.support.flags() & sdr_flag, 0);
+            assert_eq!(encoder.support.flags() & hdr_flag, 0);
+            let base = SDP.replace("Format:0", &format!("Format:{codec}"));
+            let hdr = "a=x-nv-general.useReliableUdp:13\r\na=x-nv-video[0].dynamicRangeMode:1\r\n";
+            let chroma = "a=x-ss-video[0].chromaSamplingType:1\r\n";
+            let negotiate = |offer: &str, selection| {
+                Mode::negotiate(offer, None, None, selection, crate::stream_budget::DEFAULT_FEC_PERCENT)
+            };
+            assert!(negotiate(&format!("{base}{chroma}"), encoder).is_ok());
+            assert!(negotiate(&format!("{base}{hdr}"), encoder).is_ok());
+            let combined = format!("{base}{hdr}{chroma}");
+            assert!(negotiate(&combined, encoder).is_err());
+            probe.yuv444_10[codec] = true;
+            let encoder = select(probe);
+            assert_ne!(encoder.support.flags() & hdr_flag, 0);
+            assert!(negotiate(&combined, encoder).is_ok());
         }
     }
 

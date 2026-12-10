@@ -158,7 +158,8 @@ internal sealed class FileTransferServer : IDisposable
                 var token = Utf8.GetString(fields, deviceLength, tokenLength);
                 var name = Utf8.GetString(fields, deviceLength + tokenLength, nameLength);
                 stage = "authorize";
-                if (!_isPaired(stream.RemoteCertificate) || !_validate(deviceId, token, certificateFingerprint))
+                bool CanCommit() => _isPaired(stream.RemoteCertificate) && _validate(deviceId, token, certificateFingerprint);
+                if (!CanCommit())
                     throw new UnauthorizedAccessException();
                 _ = _log.InfoAsync("transfer.host.authorized", "file-transfer", "incoming file transfer authorized", operationId,
                     fields: new Dictionary<string, object?> { ["size_bytes"] = size, ["name_length"] = nameLength });
@@ -189,11 +190,11 @@ internal sealed class FileTransferServer : IDisposable
                 if (directory)
                 {
                     idle.CancelAfter(DirectoryFileTransfer.SaveTimeout);
-                    savedName = DirectoryFileTransfer.Unpack(temporary, _inbox, name, idle.Token);
+                    savedName = DirectoryFileTransfer.Unpack(temporary, _inbox, name, idle.Token, CanCommit);
                 }
                 else
                 {
-                    savedName = Path.GetFileName(CommitUnique(temporary, _inbox, SafeName(name)));
+                    savedName = Path.GetFileName(CommitUnique(temporary, _inbox, SafeName(name), CanCommit));
                     temporary = null;
                 }
                 committed = true;
@@ -257,7 +258,7 @@ internal sealed class FileTransferServer : IDisposable
         return string.IsNullOrEmpty(name) ? "shared-file" : name;
     }
 
-    internal static string CommitUnique(string temporary, string folder, string name)
+    internal static string CommitUnique(string temporary, string folder, string name, Func<bool>? canCommit = null)
     {
         byte[]? incomingHash = null;
         var stem = Path.GetFileNameWithoutExtension(name);
@@ -265,6 +266,7 @@ internal sealed class FileTransferServer : IDisposable
         for (var index = 1; index < 10000; index++)
         {
             var target = Path.Combine(folder, index == 1 ? name : $"{stem} ({index}){extension}");
+            if (canCommit?.Invoke() == false) throw new UnauthorizedAccessException();
             try { File.Move(temporary, target, overwrite: false); return target; }
             catch (IOException) when (File.Exists(target) || Directory.Exists(target))
             {
@@ -280,6 +282,7 @@ internal sealed class FileTransferServer : IDisposable
                     if (!incomingHash.AsSpan().SequenceEqual(Hash(target))) continue;
                 } catch (FileNotFoundException) { index--; continue; }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+                if (canCommit?.Invoke() == false) throw new UnauthorizedAccessException();
                 File.Delete(temporary);
                 return target;
             }
@@ -312,7 +315,7 @@ internal static class DirectoryFileTransfer
     private const int MaximumSavedName = 1024;
     private const string Library = "piulink_file_transfer.dll";
     private const string PackEntry = "pl_file_transfer_directory_pack";
-    private const string UnpackEntry = "pl_file_transfer_directory_unpack";
+    private const string UnpackEntry = "pl_file_transfer_directory_unpack_authorized";
     private const DllImportSearchPath Search = DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32;
     private static readonly Lazy<bool> Available = new(Probe);
 
@@ -338,7 +341,7 @@ internal static class DirectoryFileTransfer
     [DefaultDllImportSearchPaths(Search)]
     private static extern nuint UnpackArchive([MarshalAs(UnmanagedType.LPWStr)] string input, nuint inputLength,
         [MarshalAs(UnmanagedType.LPWStr)] string inbox, nuint inboxLength, byte[] name, nuint nameLength,
-        [Out] byte[] saved, nuint savedLength, ContinueTransfer alive);
+        [Out] byte[] saved, nuint savedLength, ContinueTransfer alive, ContinueTransfer canCommit);
 
     internal static long Pack(string source, string output, CancellationToken token)
     {
@@ -350,13 +353,19 @@ internal static class DirectoryFileTransfer
         throw new IOException("无法准备文件夹。请检查文件夹内容、可用磁盘空间和 16 GiB 单目录上限。");
     }
 
-    internal static string Unpack(string input, string inbox, string name, CancellationToken token)
+    internal static string Unpack(string input, string inbox, string name, CancellationToken token, Func<bool> canCommit)
     {
         token.ThrowIfCancellationRequested();
         var encoded = Encoding.UTF8.GetBytes(name);
         var saved = new byte[MaximumSavedName];
+        int CheckCommit()
+        {
+            // Managed exceptions must not cross a native callback boundary.
+            try { return !token.IsCancellationRequested && canCommit() ? 1 : 0; }
+            catch (Exception) { return 0; }
+        }
         if (IsAvailable && UnpackArchive(input, (nuint)input.Length, inbox, (nuint)inbox.Length,
-                encoded, (nuint)encoded.Length, saved, (nuint)saved.Length, () => token.IsCancellationRequested ? 0 : 1) is > 0 and <= MaximumSavedName and var size)
+                encoded, (nuint)encoded.Length, saved, (nuint)saved.Length, () => token.IsCancellationRequested ? 0 : 1, CheckCommit) is > 0 and <= MaximumSavedName and var size)
             return Encoding.UTF8.GetString(saved, 0, checked((int)size));
         token.ThrowIfCancellationRequested();
         throw new IOException("无法保存接收的文件夹。请检查目录和可用磁盘空间。");

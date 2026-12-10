@@ -9,6 +9,12 @@ public static class ExecutableLocator
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tailscale", "tailscale.exe"),
         FindOnPath("tailscale.exe"));
 
+    public static string? FindBundledSunshine(string? hostDirectory = null)
+    {
+        var engine = Path.Combine(hostDirectory ?? AppContext.BaseDirectory, "engine");
+        return FindFirst(Path.Combine(engine, "PiuLink.Engine.exe"), Path.Combine(engine, "sunshine.exe"));
+    }
+
     public static string? FindSunshine() => FindFirst(
         Path.Combine(AppContext.BaseDirectory, "engine", "PiuLink.Engine.exe"),
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ATIPiu Labs", "PiuLink Host", "engine", "PiuLink.Engine.exe"),

@@ -108,6 +108,8 @@ public sealed class LocalizationService : INotifyPropertyChanged
         ("Session.ManageDevices", "Devices"),
         ("Devices.AuthorizedTitle", "Paired & trusted devices"),
         ("Devices.AuthorizedHint", "Devices listed below can reconnect to this PC."),
+        ("Devices.CountUnavailable", "Device count unavailable"),
+        ("Devices.Incomplete", "The full device list is unavailable. Reconnect to the host engine and refresh."),
         ("Devices.Empty", "No paired devices yet. Scan the QR code or use an invite link to connect."),
         ("Devices.Revoke", "Remove"),
         ("Devices.RevokeAll", "Clear all"),
@@ -216,6 +218,8 @@ public sealed class LocalizationService : INotifyPropertyChanged
                 ("Session.ManageDevices", "管理设备"),
                 ("Devices.AuthorizedTitle", "已配对与授信设备"),
                 ("Devices.AuthorizedHint", "以下设备已获准连接此电脑，可随时移除不再使用的设备。"),
+                ("Devices.CountUnavailable", "授权设备数未知"),
+                ("Devices.Incomplete", "暂时无法读取完整授权设备列表。请检查本机引擎连接后刷新。"),
                 ("Devices.Empty", "暂无已配对设备。用手机 PiuLink 扫描首页二维码或粘贴邀请链接即可连接。"),
                 ("Devices.Revoke", "移除"),
                 ("Devices.RevokeAll", "清空全部"),
@@ -316,7 +320,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
                 ("Page.Displays.Subtitle", "選擇遠端工作階段使用的實體或虛擬螢幕。"),
                 ("Page.VirtualDisplay.Subtitle", "建立串流螢幕或安裝受信任的虛擬顯示驅動程式。"),
                 ("Page.WakeOnLan.Subtitle", "查看 MAC 位址，確認 Windows 是否允許喚醒這台電腦。"),
-                ("Page.Diagnostics.Subtitle", "檢視主機詳細的唯讀健康檢查。")),
+                ("Page.Diagnostics.Subtitle", "設定開機啟動、介面語言與遠端終端機，並檢查主機狀態。")),
             ["ru-RU"] = Dictionary(
                 ("Engine.AuthDenied", "Движок отклонил учётные данные устройства. Настройте защищённое управление заново."),
                 ("Engine.Forbidden", "Доступ запрещён. Проверьте права администратора."),
@@ -402,7 +406,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
                 ("Page.StreamingHost.Subtitle", "Управляйте движком трансляции и сопряжёнными клиентами."),
                 ("Page.Displays.Subtitle", "Выберите физический или виртуальный экран для удалённых сеансов."),
                 ("Page.VirtualDisplay.Subtitle", "Создайте экран для трансляции или установите доверенный драйвер."),
-                ("Page.Diagnostics.Subtitle", "Подробная проверка состояния хоста без внесения изменений.")),
+                ("Page.Diagnostics.Subtitle", "Настройте автозапуск, язык интерфейса и удалённый терминал или проверьте состояние хоста.")),
             ["es-419"] = Dictionary(
                 ("Engine.AuthDenied", "El motor rechazó la credencial del dispositivo. Vuelve a configurar el control seguro."),
                 ("Engine.Forbidden", "El motor denegó la solicitud. Revisa los permisos de administrador."),
@@ -488,7 +492,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
                 ("Page.StreamingHost.Subtitle", "Administra el motor de este equipo y los clientes vinculados."),
                 ("Page.Displays.Subtitle", "Elige una pantalla física o virtual para las sesiones remotas."),
                 ("Page.VirtualDisplay.Subtitle", "Crea una pantalla de streaming o instala su controlador de confianza."),
-                ("Page.Diagnostics.Subtitle", "Una comprobación detallada y de solo lectura del host.")),
+                ("Page.Diagnostics.Subtitle", "Configura el inicio, el idioma y la terminal remota, y comprueba el estado del host.")),
             ["pt-BR"] = Dictionary(
                 ("Engine.AuthDenied", "O motor recusou a credencial do dispositivo. Configure o controle seguro novamente."),
                 ("Engine.Forbidden", "O motor negou a solicitação. Verifique as permissões de administrador."),
@@ -574,7 +578,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
                 ("Page.StreamingHost.Subtitle", "Gerencie o motor deste PC e os clientes pareados."),
                 ("Page.Displays.Subtitle", "Escolha uma tela física ou virtual para sessões remotas."),
                 ("Page.VirtualDisplay.Subtitle", "Crie uma tela de streaming ou instale seu driver confiável."),
-                ("Page.Diagnostics.Subtitle", "Uma verificação detalhada e somente leitura do host.")),
+                ("Page.Diagnostics.Subtitle", "Configure a inicialização, o idioma e o terminal remoto e verifique o estado do host.")),
             ["de-DE"] = Dictionary(
                 ("Engine.AuthDenied", "Die Engine hat die Geräteanmeldung abgelehnt. Richten Sie die sichere Steuerung erneut ein."),
                 ("Engine.Forbidden", "Die Anfrage wurde abgelehnt. Prüfen Sie die Administratorrechte."),
@@ -660,7 +664,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
                 ("Page.StreamingHost.Subtitle", "Streaming-Engine und gekoppelte Clients dieses PCs verwalten."),
                 ("Page.Displays.Subtitle", "Einen physischen oder virtuellen Bildschirm für Remotesitzungen wählen."),
                 ("Page.VirtualDisplay.Subtitle", "Einen Streaming-Bildschirm erstellen oder den vertrauenswürdigen Treiber installieren."),
-                ("Page.Diagnostics.Subtitle", "Eine detaillierte, schreibgeschützte Zustandsprüfung des Hosts.")),
+                ("Page.Diagnostics.Subtitle", "Autostart, Sprache und Remote-Terminal konfigurieren und den Hoststatus prüfen.")),
             ["ja-JP"] = Dictionary(
                 ("Engine.AuthDenied", "デバイス資格情報が拒否されました。安全な制御を設定し直してください。"),
                 ("Engine.Forbidden", "要求が拒否されました。管理者権限を確認してください。"),
@@ -746,7 +750,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
                 ("Page.StreamingHost.Subtitle", "この PC のエンジンとペアリング済みクライアントを管理します。"),
                 ("Page.Displays.Subtitle", "リモートセッションで使用する物理または仮想画面を選びます。"),
                 ("Page.VirtualDisplay.Subtitle", "ストリーミング画面を作成するか、信頼済みドライバーをインストールします。"),
-                ("Page.Diagnostics.Subtitle", "ホストの詳細な読み取り専用ヘルスチェックです。")),
+                ("Page.Diagnostics.Subtitle", "自動起動、表示言語、リモート端末を設定し、ホストの状態を確認します。")),
             ["fr-FR"] = Dictionary(
                 ("Engine.AuthDenied", "Le moteur a refusé les identifiants de l’appareil. Reconfigurez le contrôle sécurisé."),
                 ("Engine.Forbidden", "Le moteur a refusé la demande. Vérifiez les droits d’administrateur."),
@@ -832,7 +836,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
                 ("Page.StreamingHost.Subtitle", "Gérez le moteur local et les clients associés."),
                 ("Page.Displays.Subtitle", "Choisissez un écran physique ou virtuel pour les sessions à distance."),
                 ("Page.VirtualDisplay.Subtitle", "Créez un écran de streaming ou installez son pilote approuvé."),
-                ("Page.Diagnostics.Subtitle", "Un contrôle détaillé et en lecture seule de l’état de l’hôte.")),
+                ("Page.Diagnostics.Subtitle", "Configurez le démarrage, la langue et le terminal distant, puis vérifiez l’état de l’hôte.")),
             ["pl-PL"] = Dictionary(
                 ("Engine.AuthDenied", "Silnik odrzucił poświadczenia urządzenia. Ponownie skonfiguruj bezpieczne sterowanie."),
                 ("Engine.Forbidden", "Silnik odrzucił żądanie. Sprawdź uprawnienia administratora."),
@@ -918,7 +922,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
                 ("Page.StreamingHost.Subtitle", "Zarządzaj silnikiem tego komputera i sparowanymi klientami."),
                 ("Page.Displays.Subtitle", "Wybierz ekran fizyczny lub wirtualny dla sesji zdalnych."),
                 ("Page.VirtualDisplay.Subtitle", "Utwórz ekran do strumieniowania lub zainstaluj zaufany sterownik."),
-                ("Page.Diagnostics.Subtitle", "Szczegółowa kontrola stanu hosta tylko do odczytu.")),
+                ("Page.Diagnostics.Subtitle", "Skonfiguruj autostart, język i zdalny terminal oraz sprawdź stan hosta.")),
             ["ko-KR"] = Dictionary(
                 ("Engine.AuthDenied", "장치 자격 증명이 거부되었습니다. 보안 제어를 다시 설정하세요."),
                 ("Engine.Forbidden", "엔진이 요청을 거부했습니다. 관리자 권한을 확인하세요."),
@@ -1004,7 +1008,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
                 ("Page.StreamingHost.Subtitle", "이 PC의 스트리밍 엔진과 페어링된 클라이언트를 관리합니다."),
                 ("Page.Displays.Subtitle", "원격 세션에 사용할 물리 또는 가상 화면을 선택하세요."),
                 ("Page.VirtualDisplay.Subtitle", "스트리밍 화면을 만들거나 신뢰할 수 있는 드라이버를 설치하세요."),
-                ("Page.Diagnostics.Subtitle", "호스트의 상세한 읽기 전용 상태 검사입니다.")),
+                ("Page.Diagnostics.Subtitle", "자동 시작, 언어, 원격 터미널을 설정하고 호스트 상태를 확인하세요.")),
             ["tr-TR"] = Dictionary(
                 ("Engine.AuthDenied", "Motor cihaz kimlik bilgilerini reddetti. Güvenli denetimi yeniden ayarlayın."),
                 ("Engine.Forbidden", "Motor isteği reddetti. Yönetici izinlerini denetleyin."),
@@ -1090,7 +1094,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
                 ("Page.StreamingHost.Subtitle", "Bu bilgisayarın yayın motorunu ve eşleştirilmiş istemcileri yönetin."),
                 ("Page.Displays.Subtitle", "Uzak oturumlar için fiziksel veya sanal bir ekran seçin."),
                 ("Page.VirtualDisplay.Subtitle", "Bir yayın ekranı oluşturun veya güvenilir sürücüsünü kurun."),
-                ("Page.Diagnostics.Subtitle", "Ana makinenin ayrıntılı, salt okunur sistem denetimi."))
+                ("Page.Diagnostics.Subtitle", "Başlangıcı, dili ve uzak terminali yapılandırın ve ana makinenin durumunu denetleyin."))
         };
 
     private string _selectedCode = string.Empty;

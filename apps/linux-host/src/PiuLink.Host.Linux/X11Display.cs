@@ -21,7 +21,15 @@ internal static class X11Display
         }
         var start = new ProcessStartInfo("xrandr", "--query") { RedirectStandardOutput = true, RedirectStandardError = true };
         start.Environment["LC_ALL"] = "C";
-        using var process = Process.Start(start) ?? throw new IOException("Could not run xrandr.");
+        using var process = new Process { StartInfo = start };
+        try
+        {
+            if (!process.Start()) return null;
+        }
+        catch (System.ComponentModel.Win32Exception error) when (error.NativeErrorCode == 2)
+        {
+            return null;
+        }
         try
         {
             var stdout = process.StandardOutput.ReadToEndAsync(token);

@@ -175,13 +175,8 @@ impl ClientCertVerifier for PinnedClientVerifier {
             Err(rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)) => Err(
                 rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature),
             ),
-            Err(_) => {
-                const PREFIX: &[u8] = b"                                                                TLS 1.3, client CertificateVerify\0";
-                let mut signed = Vec::with_capacity(PREFIX.len() + message.len());
-                signed.extend_from_slice(PREFIX);
-                signed.extend_from_slice(message);
-                self.verify_spki_fallback(cert, dss, &signed)
-            }
+            // rustls has already constructed the complete TLS 1.3 CertificateVerify message.
+            Err(_) => self.verify_spki_fallback(cert, dss, message),
         }
     }
 
@@ -211,6 +206,7 @@ pub struct Identity {
 impl Identity {
     pub fn open_or_create(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir)?;
+        let lock = Self::lock_profile(dir)?;
         let cert_path = dir.join("host.pem");
         let key_path = dir.join("host-key.pem");
         let state_path = dir.join("state.json");
@@ -222,10 +218,14 @@ impl Identity {
             write_atomic(dir, &cert_path, &generated.cert_pem)?;
             write_atomic(dir, &key_path, &generated.pkcs8_pem)?;
         }
-        Self::open(dir)
+        Self::open_locked(dir, lock)
     }
 
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_locked(dir, Self::lock_profile(dir)?)
+    }
+
+    fn lock_profile(dir: &Path) -> Result<fs::File> {
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -234,6 +234,10 @@ impl Identity {
             .open(dir.join("stream-host.lock"))?;
         lock.try_lock_exclusive()
             .context("another Rust Host owns this profile")?;
+        Ok(lock)
+    }
+
+    fn open_locked(dir: &Path, lock: fs::File) -> Result<Self> {
         let public_pem = fs::read(dir.join("host.pem"))?;
         let cert = certificate(&public_pem)?;
         let (_, x509) = parse_x509_certificate(cert.as_ref())
@@ -664,6 +668,21 @@ pub(crate) fn save(path: &Path, value: &Value) -> Result<()> {
 #[cfg(test)]
 mod portable_tests {
     use super::*;
+
+    #[test]
+    fn concurrent_first_start_cannot_publish_identity_before_owning_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = Identity::lock_profile(dir.path()).unwrap();
+        assert!(Identity::open_or_create(dir.path()).is_err());
+        for name in ["host.pem", "host-key.pem", "state.json"] {
+            assert!(!dir.path().join(name).exists());
+        }
+        drop(lock);
+        let first = Identity::open_or_create(dir.path()).unwrap();
+        let original = first.public_pem.clone();
+        drop(first);
+        assert_eq!(Identity::open_or_create(dir.path()).unwrap().public_pem, original);
+    }
 
     #[test]
     fn open_or_create_recovers_partial_or_empty_identity_without_state() {

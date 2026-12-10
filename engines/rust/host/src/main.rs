@@ -587,7 +587,10 @@ impl Host {
         Ok(())
     }
 
-    fn shutdown(&self) -> ! {
+    fn shutdown(&self, mut status: i32) -> ! {
+        // Service-stop, management restart, and listener failure can arrive together.
+        static SHUTDOWN: Mutex<()> = Mutex::new(());
+        let _shutdown = SHUTDOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for upnp in &self.upnp {
             upnp.request_stop();
         }
@@ -598,13 +601,11 @@ impl Host {
             upnp.stop();
         }
         let display = display_modes::recover_pending();
-        let mut status = if let Err(error) = audio_route::recover_on_start()
+        if let Err(error) = audio_route::recover_on_start()
             .and(audio_route::recover_display_context()) {
             eprintln!("Audio restoration at service stop: {error}");
-            1
-        } else {
-            0
-        };
+            status = 1;
+        }
         if let Err(error) = stream_mouse_keys::recover() {
             eprintln!("Mouse Keys restoration at service stop: {error:#}");
             status = 1;
@@ -639,9 +640,22 @@ fn escape(s: &str) -> String {
 }
 
 #[cfg(windows)]
+fn next_connection<T>(incoming: &mut impl Iterator<Item = io::Result<T>>) -> io::Result<Option<T>> {
+    for result in incoming {
+        match result {
+            Ok(socket) => return Ok(Some(socket)),
+            Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionReset | io::ErrorKind::TimedOut) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
 fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()> {
-    for socket in listener.incoming() {
-        let socket = socket?;
+    let mut incoming = listener.incoming();
+    while let Some(socket) = next_connection(&mut incoming)? {
         if host.connections.fetch_add(1, Ordering::Relaxed) >= 32 {
             host.connections.fetch_sub(1, Ordering::Relaxed);
             continue;
@@ -864,7 +878,12 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
         admin::start(host.clone(), management, credentials)?;
     }
     let secure = host.clone();
-    thread::spawn(move || listen(secure, https, true));
+    thread::Builder::new().name("piulink-https".into()).spawn(move || {
+        if let Err(error) = listen(secure.clone(), https, true) {
+            eprintln!("HTTPS listener failed: {error}");
+            secure.shutdown(1);
+        }
+    })?;
     let startup = host.clone();
     thread::spawn(move || {
         let event = match startup.video_selection() {
@@ -889,24 +908,14 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
             if unsafe { WaitForSingleObject(event.event.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
                 std::process::exit(1);
             }
-            managed.shutdown();
+            managed.shutdown(0);
         })?;
     }
-    let result = listen(host.clone(), http, false);
-    for upnp in &host.upnp {
-        upnp.request_stop();
+    if let Err(error) = listen(host.clone(), http, false) {
+        eprintln!("HTTP listener failed: {error}");
+        host.shutdown(1);
     }
-    let discovery = host.begin_discovery_shutdown();
-    host.sessions.shutdown();
-    drop(discovery);
-    for upnp in &host.upnp {
-        upnp.stop();
-    }
-    let restored = host.sessions.restore_nvidia();
-    let mouse_keys = stream_mouse_keys::recover();
-    let display_mode = display_modes::recover_pending();
-    result?;
-    restored.and(mouse_keys).and(display_mode)
+    host.shutdown(0)
 }
 
 #[cfg(all(test, windows))]
@@ -914,6 +923,18 @@ mod engine_benchmarks {
     use super::*;
     use std::hint::black_box;
     use std::time::Instant;
+
+    #[test]
+    fn listener_continues_after_a_client_disconnects_before_accept() {
+        let mut accepts = [
+            Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+            Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+            Ok(3),
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        ].into_iter();
+        assert_eq!(next_connection(&mut accepts).unwrap(), Some(3));
+        assert_eq!(next_connection(&mut accepts).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
 
     fn median_us(loops: usize, mut f: impl FnMut()) -> f64 {
         for _ in 0..(loops / 4).max(1) {

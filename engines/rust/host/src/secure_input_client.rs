@@ -45,38 +45,86 @@ pub(crate) fn configured() -> bool {
     CLIENT.get().is_some()
 }
 
-pub(crate) fn inject_winlogon(events: &[INPUT]) -> usize {
-    inject_batch(events, true).unwrap_or(0)
+pub(crate) fn inject_winlogon(events: &[INPUT]) -> anyhow::Result<usize> {
+    Ok(inject_batch(events, true)?.unwrap_or(0))
 }
 
-pub(crate) fn inject_events(events: &[INPUT]) -> Option<usize> {
+pub(crate) fn inject_events(events: &[INPUT]) -> anyhow::Result<Option<usize>> {
     inject_batch(events, false)
 }
 
-fn inject_batch(events: &[INPUT], winlogon_only: bool) -> Option<usize> {
+fn inject_batch(events: &[INPUT], winlogon_only: bool) -> anyhow::Result<Option<usize>> {
     if events.is_empty() {
-        return Some(0);
+        return Ok(Some(0));
     }
-    let client = CLIENT.get()?;
-    let mut guard = client.lock().ok()?;
+    let Some(client) = CLIENT.get() else { return Ok(None) };
+    let mut guard = client.lock().map_err(|_| anyhow::anyhow!("Input broker lock unavailable"))?;
+    if guard.connect().is_err() {
+        return Ok(None);
+    }
     let mut total_delivered = 0usize;
     for chunk in events.chunks(MAX_BATCH_EVENTS) {
         let mut wire = Vec::with_capacity(chunk.len());
         for input in chunk {
-            wire.push(from_win32_input(input)?);
+            wire.push(from_win32_input(input).ok_or_else(|| anyhow::anyhow!("Unsupported Windows input"))?);
         }
-        let payload = encode_batch(&wire, winlogon_only)?;
-        let reply = guard.exchange(&payload).ok()?;
+        let payload = encode_batch(&wire, winlogon_only).ok_or_else(|| anyhow::anyhow!("Invalid Windows input batch"))?;
+        // Once dispatched, an unconfirmed operation must never fall back to a second injection path.
+        let reply = match guard.exchange(&payload) {
+            Ok(reply) => reply,
+            Err(_) => {
+                // Previously acknowledged downs and this chunk may be active. Only send releases.
+                release_unconfirmed(&mut guard, &events[..total_delivered + chunk.len()], winlogon_only);
+                anyhow::bail!("Windows input broker did not acknowledge the request");
+            }
+        };
         if reply[0] != STATUS_OK {
-            return None;
+            return Ok((total_delivered > 0).then_some(total_delivered));
         }
-        let delivered = usize::from(reply[1]);
+        let delivered = usize::from(reply[1]).min(chunk.len());
         total_delivered += delivered;
         if delivered != chunk.len() {
-            return Some(total_delivered);
+            return Ok(Some(total_delivered));
         }
     }
-    Some(total_delivered)
+    Ok(Some(total_delivered))
+}
+
+fn release_unconfirmed(client: &mut Client, events: &[INPUT], winlogon_only: bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    use crate::secure_input_wire::{KIND_KEYBOARD, KIND_MOUSE};
+    let mut releases = Vec::new();
+    for event in events {
+        let Some(mut release) = from_win32_input(event) else { continue };
+        match release.kind {
+            KIND_KEYBOARD if release.flags & KEYEVENTF_KEYUP.0 == 0 => {
+                release.flags |= KEYEVENTF_KEYUP.0;
+            }
+            KIND_MOUSE => {
+                let mut flags = 0;
+                for (down, up) in [
+                    (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+                    (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                    (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+                    (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP),
+                ] {
+                    if release.flags & down.0 != 0 { flags |= up.0; }
+                }
+                if flags == 0 { continue; }
+                release.flags = flags;
+                release.dx = 0;
+                release.dy = 0;
+            }
+            _ => continue,
+        }
+        releases.push(release);
+    }
+    for chunk in releases.chunks(MAX_BATCH_EVENTS) {
+        let Some(message) = encode_batch(chunk, winlogon_only) else { break };
+        if !matches!(client.exchange(&message), Ok([STATUS_OK, count]) if usize::from(count) == chunk.len()) {
+            break;
+        }
+    }
 }
 
 pub(crate) fn send_sas() -> bool {
@@ -103,6 +151,7 @@ struct Client {
     name: Vec<u16>,
     pipe: Option<OwnedHandle>,
     sequence: u64,
+    supports_sequence: bool,
 }
 
 impl Client {
@@ -114,6 +163,7 @@ impl Client {
                 .collect(),
             pipe: None,
             sequence: 0,
+            supports_sequence: false,
         }
     }
 
@@ -143,16 +193,26 @@ impl Client {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
         self.pipe = Some(pipe);
+        // A preceding service version rejects this harmless query and then accepts the old wire format.
+        match self.exchange_connected(&[crate::secure_input_wire::OP_QUERY_SEQUENCED]) {
+            Ok(reply) => self.supports_sequence = reply == [STATUS_OK, 1],
+            Err(error) => {
+                self.pipe = None;
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
     fn exchange(&mut self, request: &[u8]) -> io::Result<[u8; REPLY_BYTES]> {
         self.sequence = self.sequence.checked_add(1).ok_or_else(|| io::Error::other("input request counter exhausted"))?;
-        let message = crate::secure_input_wire::sequenced(self.sequence, request);
+        self.connect()?;
+        let sequenced = self.supports_sequence.then(|| crate::secure_input_wire::sequenced(self.sequence, request));
+        let message = sequenced.as_deref().unwrap_or(request);
         for attempt in 0..2 {
             self.connect()?;
-            let result = self.exchange_connected(&message);
-            if result.is_ok() || attempt == 1 || request.first() == Some(&crate::secure_input_wire::OP_INJECT_WINLOGON) {
+            let result = self.exchange_connected(message);
+            if result.is_ok() || attempt == 1 || sequenced.is_none() || request.first() == Some(&crate::secure_input_wire::OP_INJECT_WINLOGON) {
                 if result.is_err() {
                     self.pipe = None;
                 }

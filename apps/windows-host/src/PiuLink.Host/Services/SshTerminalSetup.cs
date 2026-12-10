@@ -8,6 +8,7 @@ internal sealed record SshTerminalStatus(string OpenSsh);
 
 internal static class SshTerminalSetup
 {
+    internal static string PowerShellPath => Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
     internal const string EnableScript = "try { $ErrorActionPreference='Stop'; " +
         "$capability=Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'; " +
         "if ($capability.State -eq 'InstallPending') { exit 10 }; " +
@@ -22,7 +23,7 @@ internal static class SshTerminalSetup
     internal const string DisableScript = "try { $ErrorActionPreference='Stop'; Stop-Service sshd; Set-Service sshd -StartupType Disabled; exit 0 } catch { exit 1 }";
     public static async Task<SshTerminalStatus> ProbeAsync()
     {
-        var ssh = await ReadAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        var ssh = await ReadAsync(PowerShellPath, ["-NoProfile", "-NonInteractive", "-Command",
             "$s=Get-Service sshd -ErrorAction SilentlyContinue; if (!$s) {'NotInstalled'} else {$s.Status.ToString()}"]);
         string sshStatus = ssh.Output.Trim() switch {
             "Running" => "已启动", "Stopped" => "已安装，未启动", "NotInstalled" => "未安装", _ => "检测失败"
@@ -32,7 +33,8 @@ internal static class SshTerminalSetup
 
     public static async Task SetOpenSshAsync(bool enabled)
     {
-        var start = new ProcessStartInfo("powershell.exe") {
+        var start = new ProcessStartInfo(PowerShellPath) {
+            WorkingDirectory = Environment.SystemDirectory,
             UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden,
             Arguments = "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(enabled ? EnableScript : DisableScript))
         };

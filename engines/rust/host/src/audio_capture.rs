@@ -389,6 +389,15 @@ mod tests {
     }
 
     #[test]
+    fn failed_output_restore_keeps_other_audio_out_of_the_stream() {
+        let mut capture = Loopback::new(2, 240, true);
+        let mut pcm = [1.; 480];
+        assert!(capture.read(&mut pcm, || anyhow::bail!("test output unavailable")));
+        assert!(capture.route_pending && capture.capture.is_none() && capture.monitor.is_none());
+        assert_eq!(pcm, [0.; 480]);
+    }
+
+    #[test]
     fn unavailable_endpoint_supplies_silence_during_retry() {
         let mut capture = Loopback::new(2, 240, true);
         capture.invalidate();
@@ -436,25 +445,20 @@ impl Loopback {
         }
     }
     fn refresh(&mut self) -> Result<()> {
-        let excluded_targets = crate::audio_exclude::configured_excluded_processes();
-        let target_pid = crate::audio_exclude::resolve_excluded_pid(&excluded_targets);
+        let targets = crate::audio_exclude::configured_excluded_processes();
+        let target = crate::audio_exclude::resolve_excluded_pid(&targets)?;
+        self.refresh_for(target)
+    }
+
+    fn refresh_for(&mut self, target_pid: Option<u32>) -> Result<()> {
         self.exclude_check_at = Instant::now() + EXCLUDE_POLL_INTERVAL;
         if let Some(pid) = target_pid {
-            if self.capture.as_ref().is_some_and(|c| c.excluded_pid == Some(pid)) {
-                return Ok(());
+            if self.capture.as_ref().is_none_or(|c| c.excluded_pid != Some(pid)) {
+                self.capture = None;
+                self.capture = Some(Capture::open_excluding_pid(pid, self.channels, self.samples)?);
             }
-            match Capture::open_excluding_pid(pid, self.channels, self.samples) {
-                Ok(capture) => {
-                    self.capture = Some(capture);
-                    self.unavailable = false;
-                    return Ok(());
-                }
-                Err(error) => {
-                    eprintln!(
-                        "Audio: process-excluded loopback for PID {pid} failed ({error:#}), falling back to default endpoint"
-                    );
-                }
-            }
+            self.unavailable = false;
+            return Ok(());
         }
         if self.monitor.is_none() {
             self.monitor = Some(Monitor::new()?);
@@ -488,13 +492,15 @@ impl Loopback {
             .as_ref()
             .is_some_and(|m| m.changed.swap(false, Ordering::AcqRel));
         let exclude_due = self.capture.is_some() && Instant::now() >= self.exclude_check_at;
-        if exclude_due {
-            let excluded_targets = crate::audio_exclude::configured_excluded_processes();
-            let desired_pid = crate::audio_exclude::resolve_excluded_pid(&excluded_targets);
+        if exclude_due && !self.route_pending {
+            let targets = crate::audio_exclude::configured_excluded_processes();
             let current_pid = self.capture.as_ref().and_then(|c| c.excluded_pid);
             self.exclude_check_at = Instant::now() + EXCLUDE_POLL_INTERVAL;
-            if desired_pid != current_pid {
-                let _ = self.refresh();
+            let result = crate::audio_exclude::resolve_excluded_pid(&targets).and_then(|desired| {
+                if desired == current_pid { Ok(()) } else { self.refresh_for(desired) }
+            });
+            if result.is_err() {
+                self.invalidate();
             }
         }
         if (changed && !self.route_pending)
@@ -516,7 +522,7 @@ impl Loopback {
                     self.retry_at = Instant::now() + RETRY_DELAY;
                 }
             }
-            if self.refresh().is_err() {
+            if !self.route_pending && self.refresh().is_err() {
                 self.invalidate();
             }
         }

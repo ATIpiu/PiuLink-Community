@@ -874,7 +874,7 @@ pub fn start(host: Arc<Host>, listener: TcpListener, credentials: CredentialMode
             let result = serve_connection(&host, socket, tls, &tokens, &credentials, &mut restart);
             if result.is_err() {eprintln!("Local management connection closed");}
             workers.fetch_sub(1, Ordering::Relaxed);
-            if restart { host.shutdown(); }
+            if restart { host.shutdown(0); }
             });
         }
     })?;

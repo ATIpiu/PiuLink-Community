@@ -34,7 +34,7 @@ public partial class MainWindow
         bool IsDeviceAccessRecord,
         bool IsEnginePairing);
 
-    private int _knownAuthorizedDeviceCount = -1;
+    private int? _knownAuthorizedDeviceCount;
     private bool _syncingBentoTiles;
     private bool _syncingInviteToggle;
 
@@ -186,7 +186,7 @@ public partial class MainWindow
             MatteHostNameText.Text = string.IsNullOrWhiteSpace(hostName) ? Environment.MachineName : hostName;
         }
 
-        var count = EstimateAuthorizedDeviceCount();
+        var count = _knownAuthorizedDeviceCount;
         var streaming = _sunshineOverview is { HasActiveStreams: true, ActiveStreamCount: > 0 };
         if (streaming)
         {
@@ -249,7 +249,7 @@ public partial class MainWindow
         if (MatteSecuritySubtitleText is not null)
         {
             var pwdText = DeviceAccessRequested() && _deviceAccess?.Authority.HasPassword == true ? "已设连接密码" : "未设连接密码";
-            MatteSecuritySubtitleText.Text = $"安全密码（{pwdText}）· 状态信息 · 已授权 {count} 台";
+            MatteSecuritySubtitleText.Text = $"安全密码（{pwdText}）· {FormatAuthorizedCount(count)}";
         }
 
         if (MatteLiveSessionBanner is not null && MatteLiveSessionText is not null)
@@ -334,6 +334,9 @@ public partial class MainWindow
             if (active) matchedPrimary = true;
             if (active)
             {
+                pill.ClearValue(System.Windows.Controls.Control.BackgroundProperty);
+                pill.ClearValue(System.Windows.Controls.Control.BorderBrushProperty);
+                pill.ClearValue(System.Windows.Controls.Control.ForegroundProperty);
                 pill.SetResourceReference(FrameworkElement.StyleProperty, "PrimaryCompactPillStyle");
                 pill.MinHeight = 27;
                 pill.Padding = new Thickness(12, 3, 12, 3);
@@ -360,24 +363,15 @@ public partial class MainWindow
         StreamingNavButton.IsChecked = true;
     }
 
-    private int EstimateAuthorizedDeviceCount()
-    {
-        if (_knownAuthorizedDeviceCount >= 0) return _knownAuthorizedDeviceCount;
-        var count = Math.Max(0, _sunshineOverview?.PairedClientCount ?? 0);
-        if (DeviceAccessRequested())
-        {
-            try { count += GetDeviceAccess().Authority.GetDevices().Length; }
-            catch { }
-        }
-        return count;
-    }
+    private static string FormatAuthorizedCount(int? count) => count.HasValue
+        ? $"已授权 {count} 台设备" : LocalizationService.Instance.Translate("Devices.CountUnavailable");
 
     internal void UpdateHeroConnectionClarity()
     {
         if (OverallStatus is null || OverallStatusDot is null || HeroAuthorizedDevicesText is null) return;
 
-        var count = EstimateAuthorizedDeviceCount();
-        HeroAuthorizedDevicesText.Text = $"已授权 {count} 台设备";
+        var count = _knownAuthorizedDeviceCount;
+        HeroAuthorizedDevicesText.Text = FormatAuthorizedCount(count);
         HeroAuthorizedDevicesText.Foreground = ResourceBrush(count > 0 ? "TextBrush" : "MutedBrush");
 
         var streaming = _sunshineOverview is { HasActiveStreams: true, ActiveStreamCount: > 0 };
@@ -743,6 +737,8 @@ public partial class MainWindow
         try
         {
             var entries = new List<AuthorizedDeviceEntry>();
+            bool engineComplete = false;
+            bool accessComplete = !DeviceAccessRequested();
 
             if (ReadSunshineCredential() is { } credential && _sunshineAuthenticated)
             {
@@ -760,6 +756,7 @@ public partial class MainWindow
                             IsDeviceAccessRecord: false,
                             IsEnginePairing: true));
                     }
+                    engineComplete = true;
                 }
                 catch (Exception ex)
                 {
@@ -767,7 +764,7 @@ public partial class MainWindow
                 }
             }
 
-            if (DeviceAccessRequested())
+            if (!accessComplete)
             {
                 try
                 {
@@ -784,6 +781,7 @@ public partial class MainWindow
                             IsDeviceAccessRecord: true,
                             IsEnginePairing: false));
                     }
+                    accessComplete = true;
                 }
                 catch (Exception ex)
                 {
@@ -791,12 +789,7 @@ public partial class MainWindow
                 }
             }
 
-            _knownAuthorizedDeviceCount = entries.Count;
-            PairedDevicesItemsControl.ItemsSource = entries;
-            SunshineClientsCountText.Text = entries.Count.ToString();
-            PairedDevicesEmptyPanel.Visibility = entries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            PairedDevicesItemsControl.Visibility = entries.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            RevokeAllDevicesButton.Visibility = entries.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+            RenderAuthorizedDeviceInventory(entries, engineComplete && accessComplete);
             UpdateHeroConnectionClarity();
             _trayFlyout?.RefreshFromHost();
         }
@@ -805,6 +798,17 @@ public partial class MainWindow
             RefreshPairedDevicesButton.IsEnabled = true;
             _pairedDevicesLoading = false;
         }
+    }
+
+    private void RenderAuthorizedDeviceInventory(IReadOnlyList<AuthorizedDeviceEntry> entries, bool complete)
+    {
+        _knownAuthorizedDeviceCount = complete ? entries.Count : null;
+        PairedDevicesUnavailableText.Visibility = complete ? Visibility.Collapsed : Visibility.Visible;
+        PairedDevicesItemsControl.ItemsSource = entries;
+        SunshineClientsCountText.Text = complete ? entries.Count.ToString() : "—";
+        PairedDevicesEmptyPanel.Visibility = complete && entries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        PairedDevicesItemsControl.Visibility = entries.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        RevokeAllDevicesButton.Visibility = complete && entries.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async void RevokeSingleDevice_Click(object sender, RoutedEventArgs e)
@@ -833,7 +837,7 @@ public partial class MainWindow
 
     private async void RevokeAllDevices_Click(object sender, RoutedEventArgs e)
     {
-        if (PairedDevicesItemsControl.ItemsSource is not IReadOnlyList<AuthorizedDeviceEntry> entries || entries.Count == 0)
+        if (!_knownAuthorizedDeviceCount.HasValue || PairedDevicesItemsControl.ItemsSource is not IReadOnlyList<AuthorizedDeviceEntry> entries || entries.Count == 0)
             return;
 
         var confirm = DesktopDialog.Show(
@@ -927,10 +931,10 @@ public partial class MainWindow
                 : _snapshot is null
                     ? "正在检查服务…"
                     : "连接服务待就绪";
-        var count = EstimateAuthorizedDeviceCount();
+        var count = _knownAuthorizedDeviceCount;
         var network = _snapshot?.Tailscale.State == Core.Models.ComponentState.Ready
-            ? $"已授权 {count} 台设备 · Tailscale {_snapshot.TailscaleIp ?? "已连接"}"
-            : $"已授权 {count} 台设备 · 局域网与直连就绪";
+            ? $"{FormatAuthorizedCount(count)} · Tailscale {_snapshot.TailscaleIp ?? "已连接"}"
+            : $"{FormatAuthorizedCount(count)} · 局域网与直连就绪";
         return (title, ready, streaming, network, _publishedInvite is not null);
     }
 

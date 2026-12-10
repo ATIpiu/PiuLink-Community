@@ -114,7 +114,7 @@ internal static class WindowPlacementService
     private static long _streamLayoutSince;
     private static bool _streamLayoutApplied;
     private static readonly HashSet<IntPtr> VerifiedStreamWindows = new();
-    private static readonly Dictionary<IntPtr, NativeRect> PendingStreamWindows = new();
+    private static readonly HashSet<IntPtr> PendingStreamWindows = new();
     private static int _streamLayoutAttempts;
     private static readonly DesktopRecoveryTracker Recovery = new();
     public static bool SessionRestorePending => Recovery.Pending || Recovery.Waiting || PendingRestores.Count > 0;
@@ -300,12 +300,14 @@ internal static class WindowPlacementService
             if (current.ShowCommand != 1) continue;
             var rect = ScaleAndClamp(saved.ScreenPosition, saved.Monitor.WorkArea, target.WorkingArea,
                 saved.Dpi, GetDpiForWindow(saved.Handle));
-            if (PendingStreamWindows.TryGetValue(saved.Handle, out var expected) && GetWindowRect(saved.Handle, out var observed)
-                && PlacementMatches(observed, expected, 3)) {
+            // Moving a window can change its effective DPI. Verify against the geometry
+            // computed on this pass, after Windows has assigned the destination monitor.
+            if (PendingStreamWindows.Contains(saved.Handle) && GetWindowRect(saved.Handle, out var observed)
+                && PlacementMatches(observed, rect, 3)) {
                 VerifiedStreamWindows.Add(saved.Handle); PendingStreamWindows.Remove(saved.Handle); continue;
             }
             if (_streamLayoutAttempts > 5) { failed++; continue; }
-            PendingStreamWindows[saved.Handle] = rect;
+            PendingStreamWindows.Add(saved.Handle);
             if (SetWindowPos(saved.Handle, IntPtr.Zero, rect.Left, rect.Top,
                 rect.Right - rect.Left, rect.Bottom - rect.Top,
                 SwpNoZOrder | SwpNoActivate | SwpAsyncWindowPos)) moved++;

@@ -117,11 +117,7 @@ pub fn select(
         support: CodecSupport {
             hevc,
             av1,
-            yuv444: [
-                caps.yuv444[0],
-                caps.yuv444[1] && (hevc < 3 || caps.yuv444_10[1]),
-                caps.yuv444[2] && (av1 < 3 || caps.yuv444_10[2]),
-            ],
+            yuv444: caps.yuv444,
             yuv444_10: [
                 false,
                 caps.yuv444[1] && caps.yuv444_10[1],

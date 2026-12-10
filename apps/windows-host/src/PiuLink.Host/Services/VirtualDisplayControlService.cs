@@ -491,7 +491,25 @@ internal sealed partial class VirtualDisplayControlService
             using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\MikeTheTech\VirtualDisplayDriver");
             var directory = key?.GetValue("VDDPATH") as string ?? @"C:\VirtualDisplayDriver";
             if (!IsBundledAdapter()) return false;
-            return UpgradeVddSettingsFile(Path.Combine(directory, "vdd_settings.xml"));
+            using var devices = Registry.LocalMachine.OpenSubKey(EnumRoot);
+            if (devices is null) return false;
+            var adapters = new List<string>();
+            foreach (var name in devices.GetSubKeyNames())
+            {
+                using var device = devices.OpenSubKey(name);
+                if (device != null && HasAllowedHardwareId(device)) adapters.Add($@"ROOT\DISPLAY\{name}");
+            }
+            if (!OwnsSharedDriverSettings(adapters)) return false;
+
+            var xmlPath = Path.Combine(directory, "vdd_settings.xml");
+            if (!File.Exists(xmlPath))
+            {
+                var packaged = Path.Combine(AppContext.BaseDirectory, "drivers", "display", "vdd_settings.xml");
+                if (!File.Exists(packaged)) return false;
+                Directory.CreateDirectory(directory);
+                File.Copy(packaged, xmlPath, overwrite: false);
+            }
+            return UpgradeVddSettingsFile(xmlPath);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -499,13 +517,18 @@ internal sealed partial class VirtualDisplayControlService
         }
     }
 
+    internal static bool OwnsSharedDriverSettings(IReadOnlyList<string> adapters) =>
+        adapters.Count == 1 && string.Equals(adapters[0], VirtualDisplaySetup.InstanceId, StringComparison.OrdinalIgnoreCase);
+
     internal static bool UpgradeVddSettingsFile(string xmlPath)
     {
         try
         {
             if (!File.Exists(xmlPath)) return false;
 
-            var document = System.Xml.Linq.XDocument.Load(xmlPath);
+            var rawBytes = File.ReadAllBytes(xmlPath);
+            using var source = new MemoryStream(rawBytes, writable: false);
+            var document = System.Xml.Linq.XDocument.Load(source);
             var root = document.Root;
             if (root is null) return false;
             var customEdid = (string?)root.Element("options")?.Element("CustomEdid");
@@ -513,7 +536,6 @@ internal sealed partial class VirtualDisplayControlService
                 return false;
 
             var changed = false;
-            var rawBytes = File.ReadAllBytes(xmlPath);
             if (rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF)
                 changed = true;
 
@@ -545,7 +567,8 @@ internal sealed partial class VirtualDisplayControlService
                 [
                     (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160),
                     (1920, 1200), (2560, 1600), (2880, 1800),
-                    (2160, 1440), (2048, 1536), (3440, 1440)
+                    (2160, 1440), (2048, 1536), (3440, 1440),
+                    (2880, 1920), (3408, 2272), (2732, 2048), (1366, 768), (800, 600)
                 ];
 
                 // MttVDD's IddCxMonitorArrival buffer rejects > ~90 target modes with STATUS_NOT_SUPPORTED (0xC00000BB).
@@ -575,14 +598,17 @@ internal sealed partial class VirtualDisplayControlService
 
             if (!changed) return false;
 
-            var tempPath = xmlPath + ".piulink.tmp";
-            using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
-            using (var writer = new StreamWriter(fs, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+            var tempPath = xmlPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
             {
-                document.Save(writer);
+                using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(fs, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+                    document.Save(writer);
+                if (!File.ReadAllBytes(xmlPath).AsSpan().SequenceEqual(rawBytes)) return false;
+                File.Move(tempPath, xmlPath, overwrite: true);
+                return true;
             }
-            File.Move(tempPath, xmlPath, overwrite: true);
-            return true;
+            finally { File.Delete(tempPath); }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException)
         {

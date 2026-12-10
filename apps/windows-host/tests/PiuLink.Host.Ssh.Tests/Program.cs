@@ -34,6 +34,24 @@ void CheckFaultArchive()
 CheckFaultArchive();
 if (args is ["--journal-only"]) { Console.WriteLine("PASS display recovery journal ownership and durable archive"); return; }
 
+var legacyRoot = Directory.CreateTempSubdirectory("piulink-legacy-scope-");
+try {
+    var own = legacyRoot.CreateSubdirectory("host");
+    var unrelated = legacyRoot.CreateSubdirectory("sunshine");
+    File.WriteAllText(Path.Combine(unrelated.FullName, "sunshine.exe"), "fixture");
+    if (PiuLink.Host.Core.Diagnostics.ExecutableLocator.FindBundledSunshine(own.FullName) != null)
+        throw new Exception("An unrelated installation was selected as the PiuLink legacy engine.");
+    var legacy = Path.Combine(own.CreateSubdirectory("engine").FullName, "sunshine.exe");
+    File.WriteAllText(legacy, "fixture");
+    if (PiuLink.Host.Core.Diagnostics.ExecutableLocator.FindBundledSunshine(own.FullName) != legacy)
+        throw new Exception("The PiuLink-owned legacy engine was not selected.");
+} finally { legacyRoot.Delete(true); }
+var publicPeer = IPAddress.Parse("203.0.113.10");
+if (DisplayCompanionServer.CanAccessSsh(publicPeer, false) || !DisplayCompanionServer.CanAccessSsh(publicPeer, true)
+    || !DisplayCompanionServer.CanAccessSsh(IPAddress.Loopback, false) || !File.Exists(SshTerminalSetup.PowerShellPath)
+    || !Path.IsPathFullyQualified(SshTerminalSetup.PowerShellPath))
+    throw new Exception("SSH access scope or Windows configuration tool resolution is incorrect.");
+if (args is ["--ssh-policy-only"]) { Console.WriteLine("PASS SSH remote pairing policy and system PowerShell path"); return; }
 if (args.Contains("--probe-ssh")) {
     Console.WriteLine(JsonSerializer.Serialize(await SshTerminalSetup.ProbeAsync()));
     return;

@@ -147,7 +147,7 @@ unsafe extern "system" fn unhandled_exception_filter(info: *const EXCEPTION_POIN
 }
 
 #[cfg(windows)]
-struct ProcThreadAttrList(Vec<u8>);
+struct ProcThreadAttrList(Vec<usize>);
 
 #[cfg(windows)]
 impl ProcThreadAttrList {
@@ -157,18 +157,19 @@ impl ProcThreadAttrList {
         if size == 0 {
             return None;
         }
-        let mut buf = vec![0u8; size];
+        let mut buf = vec![0usize; size.div_ceil(size_of::<usize>())];
         let list = buf.as_mut_ptr().cast();
         if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
             return None;
         }
-        let mut policy: u32 = 0x01 | 0x04; // DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE | OVERRIDE
+        // Win32 retains this pointer until DeleteProcThreadAttributeList.
+        static POLICY: u32 = 0x01 | 0x04; // DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE | OVERRIDE
         if unsafe {
             UpdateProcThreadAttribute(
                 list,
                 0,
                 PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY as usize,
-                (&mut policy as *mut u32).cast(),
+                std::ptr::from_ref(&POLICY).cast_mut().cast(),
                 size_of::<u32>(),
                 null_mut(),
                 null_mut(),
@@ -998,6 +999,30 @@ mod tests {
             SessionId: id,
             pWinStationName: null_mut(),
             State: state,
+        }
+    }
+
+    #[test]
+    fn desktop_policy_list_can_launch_a_child_after_the_builder_returns() {
+        let mut attributes = ProcThreadAttrList::desktop_app_breakaway().expect("desktop policy");
+        let app = std::env::current_exe().unwrap();
+        let app_name = wide(app.as_os_str());
+        let mut args = wide(OsStr::new(&format!("\"{}\" --help", app.display())));
+        let startup = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW { cb: size_of::<STARTUPINFOEXW>() as u32, ..Default::default() },
+            lpAttributeList: attributes.as_mut_ptr(),
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        unsafe {
+            checked(CreateProcessW(app_name.as_ptr(), args.as_mut_ptr(), null(), null(), 0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, null(), null(),
+                (&startup as *const STARTUPINFOEXW).cast(), &mut info)).unwrap();
+            let process = OwnedHandle::from_raw_handle(info.hProcess);
+            let _thread = OwnedHandle::from_raw_handle(info.hThread);
+            assert_eq!(WaitForSingleObject(process.as_raw_handle(), 5000), WAIT_OBJECT_0);
+            let mut code = 1;
+            checked(GetExitCodeProcess(process.as_raw_handle(), &mut code)).unwrap();
+            assert_eq!(code, 0);
         }
     }
 

@@ -246,7 +246,12 @@ impl TimerRequest {
             return None;
         }
         let period = fastest_period(minimum, maximum)?;
-        (unsafe { set(period, 1, &mut current) } >= 0).then_some(Self::Nt { set, period })
+        Self::request_native_period(set, period)
+    }
+
+    fn request_native_period(set: SetTimer, period: u32) -> Option<Self> {
+        let status = unsafe { set(period, 1, &mut 0) };
+        (status >= 0).then(|| Self::Nt { set, period })
     }
 
     fn start() -> Option<Self> {
@@ -255,7 +260,7 @@ impl TimerRequest {
             if result != 0 {
                 eprintln!("Requesting 1 ms session timer resolution: {result}");
             }
-            (result == 0).then_some(Self::Winmm)
+            (result == 0).then(|| Self::Winmm)
         })
     }
 }
@@ -411,6 +416,18 @@ mod tests {
         assert!(users.acquire().unwrap());
         assert!(users.release());
         assert!(!users.release());
+    }
+
+    #[test]
+    fn failed_timer_request_does_not_release_a_timer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RELEASES: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn decline(_: u32, enable: u8, _: *mut u32) -> i32 {
+            if enable == 0 { RELEASES.fetch_add(1, Ordering::Relaxed); }
+            -1
+        }
+        assert!(TimerRequest::request_native_period(decline, 5000).is_none());
+        assert_eq!(RELEASES.load(Ordering::Relaxed), 0);
     }
 
     #[test]

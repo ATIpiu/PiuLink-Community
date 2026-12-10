@@ -440,7 +440,7 @@ public partial class MainWindow
         {
             Text = $"监听端口 :{statusSnap.HostPort} · 局域网 {string.Join(" / ", statusSnap.Addresses.Take(2))} · " +
                    $"{(statusSnap.VddEnabled ? "超级屏开" : statusSnap.VddInstalled ? "超级屏就绪" : "物理屏")} · " +
-                   $"{(statusSnap.SshRunning ? "OpenSSH开" : "OpenSSH关")} · 已授权 {statusSnap.AuthorizedDeviceCount} 台 · " +
+                   $"{(statusSnap.SshRunning ? "OpenSSH开" : "OpenSSH关")} · {FormatAuthorizedCount(statusSnap.AuthorizedDeviceCount)} · " +
                    $"串流 {statusSnap.ActiveStreamCount}",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 2, 0, 8)
@@ -478,7 +478,7 @@ public partial class MainWindow
         int HostPort,
         string[] Addresses,
         string? HostFingerprint,
-        int AuthorizedDeviceCount,
+        int? AuthorizedDeviceCount,
         bool AutoStart,
         bool SilentStart,
         bool RecoverWindows,
@@ -606,7 +606,7 @@ public partial class MainWindow
             port,
             addresses,
             hostFingerprint,
-            EstimateAuthorizedDeviceCount(),
+            _knownAuthorizedDeviceCount,
             autoStart,
             silentStart,
             recoverWindows,

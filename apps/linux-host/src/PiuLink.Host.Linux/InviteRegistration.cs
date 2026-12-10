@@ -2,10 +2,19 @@ using PiuLink.Rendezvous;
 
 namespace PiuLink.Host.Linux;
 
-internal sealed class InviteRegistration(string directory, HostState? state = null)
+internal sealed class InviteRegistration(string directory, HostState state)
 {
     private string SecretPath => Path.Combine(directory, "invite.key");
     private string ServicePath => Path.Combine(directory, "invite-service");
+
+    internal bool IsEnabled => state.AllowPublicDirect && File.Exists(SecretPath);
+
+    internal void SetPublicDirect(bool enabled)
+    {
+        using var gate = LockSettings();
+        state.SaveAllowPublicDirect(enabled);
+        if (!enabled) File.Delete(SecretPath);
+    }
 
     internal string GetService()
     {
@@ -48,11 +57,13 @@ internal sealed class InviteRegistration(string directory, HostState? state = nu
         string service;
         using (LockSettings())
         {
+            if (!state.AllowPublicDirect)
+                throw new InvalidOperationException("Public direct connections are disabled. Enable public-direct before creating an invitation.");
             service = GetService();
             if (!File.Exists(SecretPath)) WriteSettingsFile(SecretPath, InvitePublisher.NewOwner());
             owner = File.ReadAllText(SecretPath);
         }
-        return (await InvitePublisher.PublishAsync(owner, token, service, state?.ActiveHttpPort)).Link;
+        return (await InvitePublisher.PublishAsync(owner, token, service, state.ActiveHttpPort)).Link;
     }
 
     public void Disable()
@@ -91,7 +102,7 @@ internal sealed class InviteRegistration(string directory, HostState? state = nu
     {
         while (!token.IsCancellationRequested)
         {
-            if (File.Exists(SecretPath) && state?.AllowPublicDirect != false)
+            if (IsEnabled)
             {
                 try
                 {
@@ -99,11 +110,11 @@ internal sealed class InviteRegistration(string directory, HostState? state = nu
                     string service;
                     using (LockSettings())
                     {
-                        if (!File.Exists(SecretPath)) continue;
+                        if (!IsEnabled) continue;
                         owner = File.ReadAllText(SecretPath);
                         service = GetService();
                     }
-                    await InvitePublisher.PublishAsync(owner, token, service, state?.ActiveHttpPort);
+                    await InvitePublisher.PublishAsync(owner, token, service, state.ActiveHttpPort);
                 }
                 catch (Exception) when (!token.IsCancellationRequested)
                 { Console.Error.WriteLine("Invite registration failed. Retrying in 30 seconds."); }

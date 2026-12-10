@@ -193,28 +193,23 @@ static async Task<int> SetCustomPortAsync(string raw)
     return 1;
 }
 
-static string QueryServiceState(string name)
+static async Task<string> QueryServiceStateAsync(string name, CancellationToken token)
 {
     try
     {
-        using var process = Process.Start(new ProcessStartInfo("sc.exe", $"query \"{name}\"")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        });
-        if (process is null) return "Unknown";
-        var output = process.StandardOutput.ReadToEnd();
-        process.WaitForExit(3000);
-        if (process.ExitCode == 1060) return "NotInstalled";
+        var result = await new ProcessRunner().RunAsync(Path.Combine(Environment.SystemDirectory, "sc.exe"),
+            ["query", name], TimeSpan.FromSeconds(3), token);
+        if (result.TimedOut) return "TimedOut";
+        if (result.ExitCode == 1060) return "NotInstalled";
+        var output = result.StandardOutput;
         if (output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase)) return "Running";
         if (output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase)) return "Stopped";
         if (output.Contains("START_PENDING", StringComparison.OrdinalIgnoreCase)) return "StartPending";
         if (output.Contains("STOP_PENDING", StringComparison.OrdinalIgnoreCase)) return "StopPending";
-        return process.ExitCode == 0 ? "Present" : $"Exit({process.ExitCode})";
+        return result.ExitCode == 0 ? "Present" : $"Exit({result.ExitCode})";
     }
-    catch (Exception ex) { return $"Error({ex.GetType().Name})"; }
+    catch (Exception ex) when (ex is IOException or Win32Exception or InvalidOperationException)
+    { return $"Error({ex.GetType().Name})"; }
 }
 
 static async Task<(bool Confirmed, bool RequireInteractiveError)> ConfirmHostUploadAsync(string previewJson, bool assumeYes)
@@ -323,8 +318,8 @@ static async Task<int> RunSelfCheckAsync(bool asJson, bool upload, bool dryRun, 
         [$"TCP/{RustHostPortConfig.FileTransferPort}(FileTransfer)"] = ListenerScope(RustHostPortConfig.FileTransferPort),
     };
 
-    var rustService = QueryServiceState("PiuLinkRustStream");
-    var sunshineService = QueryServiceState("SunshineService");
+    var rustService = await QueryServiceStateAsync("PiuLinkRustStream", token);
+    var sunshineService = await QueryServiceStateAsync("SunshineService", token);
     var credentialPresent = new SunshineManagedIdentity().TryRead() is not null;
     var device = DiagnosticUpload.CollectDeviceSummary();
 
@@ -404,7 +399,7 @@ static async Task<int> RunSelfCheckAsync(bool asJson, bool upload, bool dryRun, 
         else
         {
             var receipt = await DiagnosticUpload.SendPreparedAsync(prepared);
-            Console.WriteLine($"Uploaded self-check report. Receipt ID: {receipt}");
+            (asJson ? Console.Error : Console.Out).WriteLine($"Uploaded self-check report. Receipt ID: {receipt}");
         }
         return report.Ready ? 0 : 2;
     }

@@ -67,7 +67,8 @@ internal static class SshKeyAuthorization
             "$acl.SetOwner((New-Object Security.Principal.SecurityIdentifier(" + (admin ? "'S-1-5-32-544'" : Quote(identity.User!.Value)) + "))); " +
             "Set-Acl -LiteralPath $p -AclObject $acl; " +
             "exit 0 } catch { exit 1 }";
-        var start = new ProcessStartInfo("powershell.exe") {
+        var start = new ProcessStartInfo(SshTerminalSetup.PowerShellPath) {
+            WorkingDirectory = Environment.SystemDirectory,
             UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden,
             Arguments = "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script))
         };

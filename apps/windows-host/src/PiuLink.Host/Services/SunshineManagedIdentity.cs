@@ -50,13 +50,13 @@ internal sealed class SunshineManagedIdentity
                 : new SunshineProvisionResult(true, false, "PiuLink will use this Windows account's current management credential.", existing);
         }
 
-        var sunshinePath = ExecutableLocator.FindSunshine();
+        var sunshinePath = ExecutableLocator.FindBundledSunshine();
         if (sunshinePath is null)
         {
             return new SunshineProvisionResult(
                 false,
                 false,
-                "Install Sunshine before setting up PiuLink-managed control.");
+                "Repair this PiuLink Host installation before setting up managed control.");
         }
 
         // The Windows credential is the durable identity. An application/engine reinstall
