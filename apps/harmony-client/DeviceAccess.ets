@@ -8,6 +8,7 @@ import { UI } from '../common/UI';
 import { StringUtil } from '../utils/StringUtil';
 import { CryptoUtil } from '../utils/CryptoUtil';
 import { PreferencesUtil } from '../utils/PreferencesUtil';
+import { parseAddressAndPort } from '../utils/NetHelper';
 import { HttpClient } from '../utils/HttpClient';
 import { chooseAccess } from '../components/AccessPrompt';
 
@@ -22,7 +23,9 @@ export class Grant {
   permit: string;
   cert: string;
   method: string;
-  constructor(permit: string, cert: string, method: string) {
+  companionPort: number;
+  constructor(permit: string, cert: string, method: string, companionPort: number) {
+    this.companionPort = companionPort;
     this.permit = permit;
     this.cert = cert;
     this.method = method;
@@ -35,8 +38,8 @@ async function certPin(der: Uint8Array): Promise<string> {
   if (!pub) throw new Error('主机证书无法读取。');
   return await digest(pub);
 }
-function addressOf(host: string): socket.NetAddress {
-  return { address: host, port: 48011, family: host.includes(':') ? 2 : 1 };
+function addressOf(host: string, port: number): socket.NetAddress {
+  return { address: host, port: port, family: host.includes(':') ? 2 : 1 };
 }
 
 // A TLS record can split either the length or the payload of an access message.
@@ -100,16 +103,16 @@ async function localApprovalRoute(tcp: socket.TCPSocket): Promise<boolean> {
   return false;
 }
 
-async function connectTcp(host: string): Promise<socket.TCPSocket> {
+async function connectTcp(host: string, port: number): Promise<socket.TCPSocket> {
   const tcp = socket.constructTCPSocketInstance();
   try {
     await tcp.bind({ address: host.includes(':') ? '::' : '0.0.0.0', family: host.includes(':') ? 2 : 1, port: 0 });
-    await tcp.connect({ address: addressOf(host), timeout: 4000 });
+    await tcp.connect({ address: addressOf(host, port), timeout: 4000 });
     return tcp;
   } catch (error) { await tcp.close().catch(() => {}); throw error as Error; }
 }
-async function firstContact(host: string): Promise<string> {
-  const tcp = await connectTcp(host);
+async function firstContact(host: string, port: number): Promise<string> {
+  const tcp = await connectTcp(host, port);
   const queue = new Inbox();
   try {
     tcp.on('message', (info: socket.SocketMessageInfo) => queue.append(info.message));
@@ -186,11 +189,19 @@ export class DeviceAccess {
       Date.now() - DeviceAccess.cachedAt < 25000 ? grant : null;
   }
   static parseInvite(input: string): LocalAccessInvite | null {
-    const parts = /^https:\/\/[^\s\/?#@\\]+\/piulink\/join#[0-9a-f]{64}\.([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.([A-F0-9]{64})\.([A-F0-9]{64})\.([0-9a-fA-F:.~]{0,192})$/.exec(input);
+    const parts = /^https:\/\/[^\s\/?#@\\]+\/piulink\/join#[0-9a-f]{64}\.([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.([A-F0-9]{64})\.([A-F0-9]{64})\.([0-9a-fA-F:.~\[\]]{0,192})$/.exec(input);
     if (!parts) return null;
     const hints = parts[4].split('~').filter((h: string) => h.length > 0);
     if (hints.length > 4) return null;
-    for (const h of hints) {
+    for (const hint of hints) {
+      const parsed = parseAddressAndPort(hint);
+      const h = parsed.host;
+      const bracketed = hint.startsWith('[');
+      const explicit = bracketed || h !== hint;
+      if (explicit) {
+        const base = h.includes(':') ? '[' + h + ']' : h;
+        if (!parsed.port || hint !== base + ':' + parsed.port) return null;
+      }
       if (h.includes(':')) {
         if (!/^f[cd][0-9a-f]{2}:[0-9a-f:]+$/i.test(h)) return null;
       } else {
@@ -211,7 +222,9 @@ export class DeviceAccess {
   static async enabled(uuid: string): Promise<boolean> {
     return DeviceAccess.invites.has(uuid.toLowerCase()) || !!(await PreferencesUtil.get<string>('PiuLink.AccessPin.' + uuid, ''));
   }
-  static async authorize(host: string, uuid: string, knownCert: string, context: common.UIAbilityContext): Promise<Grant> {
+  static async authorize(host: string, uuid: string, knownCert: string, context: common.UIAbilityContext,
+    companionPort: number = 48011): Promise<Grant> {
+    if (!Number.isInteger(companionPort) || companionPort < 1 || companionPort > 65535) throw new Error('主机辅助服务端口无效。');
     const pinKey = 'PiuLink.AccessPin.' + uuid;
     const saved = await PreferencesUtil.get<string>(pinKey, '');
     const pinned = knownCert ? await certPin(CryptoUtil.base64Decode(knownCert)) : '';
@@ -219,7 +232,7 @@ export class DeviceAccess {
     const invite = DeviceAccess.invites.get(uuid.toLowerCase());
     const invitationPin = invite?.pin || '';
     if (invitationPin && ((saved && saved !== invitationPin) || (pinned && pinned !== invitationPin))) throw new Error('邀请与原配对身份不符。');
-    const pin = saved || pinned || invitationPin || await firstContact(host);
+    const pin = saved || pinned || invitationPin || await firstContact(host, companionPort);
     const secret = invite?.secret || '';
     const cert = fileIo.readTextSync(context.filesDir + '/client_cert.pem');
     const key = fileIo.readTextSync(context.filesDir + '/client_key.pem');
@@ -228,7 +241,7 @@ export class DeviceAccess {
     let once: boolean = false;
     let proofRetried: boolean = false;
     while (true) {
-      const tcp = await connectTcp(host);
+      const tcp = await connectTcp(host, companionPort);
       let tls: socket.TLSSocket | undefined = undefined;
       let reply: AccessReply = { status: '' };
       try {
@@ -238,7 +251,7 @@ export class DeviceAccess {
         const queue = new Inbox();
         tls.on('message', (info: socket.SocketMessageInfo) => queue.append(info.message));
         tls.on('close', () => queue.fail()); tls.on('error', () => queue.fail());
-        await tls.connect({ address: addressOf(host), secureOptions: { cert: cert, key: key }, skipRemoteValidation: true });
+        await tls.connect({ address: addressOf(host, companionPort), secureOptions: { cert: cert, key: key }, skipRemoteValidation: true });
         // Self-signed Host. Check the confirmed SPKI before sending any proof or password.
         const remote = await tls.getRemoteCertificate();
         const der = remote.encodingFormat === 1 ? CryptoUtil.pemToDer(StringUtil.uint8ArrayToString(remote.data)) : remote.data;
@@ -257,15 +270,15 @@ export class DeviceAccess {
         await tls.send(frame.buffer);
         const waitStart = Date.now();
         try {
-          reply = JSON.parse(await queue.message(waitStart + (requestApproval ? 32000 : 8000))) as AccessReply;
+          reply = JSON.parse(await queue.message(waitStart + (requestApproval ? 70000 : 8000))) as AccessReply;
         } catch (error) {
           if (!requestApproval || (error as Error).message !== '主机授权连接已关闭或超时。') throw error as Error;
-          reply = { status: Date.now() - waitStart >= 27000 ? 'ApprovalTimedOut' : 'ApprovalInterrupted' };
+          reply = { status: Date.now() - waitStart >= 60000 ? 'ApprovalTimedOut' : 'ApprovalInterrupted' };
         }
         if (reply.status === 'Authorized' && reply.launchPermit && isPin(reply.launchPermit)) {
           await PreferencesUtil.put(pinKey, pin);
           DeviceAccess.invites.delete(uuid.toLowerCase());
-          return new Grant(reply.launchPermit, encodedCert, reply.method || '');
+          return new Grant(reply.launchPermit, encodedCert, reply.method || '', companionPort);
         }
       } finally {
         if (tls) await tls.close().catch(() => {}); else await tcp.close().catch(() => {});
@@ -288,7 +301,7 @@ export class DeviceAccess {
   static async prepare(host: string, grant: Grant, context: common.UIAbilityContext): Promise<string> {
     const id = StringUtil.generateUUID();
     const urlHost = host.includes(':') ? '[' + host + ']' : host;
-    const response = await HttpClient.postWithClientCert('https://' + urlHost + ':48011/v1/displays/select',
+    const response = await HttpClient.postWithClientCert('https://' + urlHost + ':' + grant.companionPort + '/v1/displays/select',
       JSON.stringify({ exclusive: false, requestId: id, accessPermit: grant.permit }),
       context.filesDir + '/client_cert.pem', context.filesDir + '/client_key.pem',
       { pinnedCert: grant.cert, headers: { 'Content-Type': 'application/json' } });

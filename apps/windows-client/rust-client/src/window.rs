@@ -135,7 +135,7 @@ const ALL_RESOLUTION_SPECS: [(&str, &str); 18] = [
     ("3840 × 2160  ·  4K UHD (16:9)", "3840x2160"),
 ];
 const FPS_PRESETS: [&str; 5] = ["60", "90", "120", "144", "165"];
-const ACTIVATE: u32 = WM_APP + 2;
+pub(super) const ACTIVATE: u32 = WM_APP + 2;
 const OPEN_LOCAL_ACCESS: u32 = WM_APP + 3;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -441,6 +441,9 @@ unsafe extern "system" fn window_proc(
                         || (wparam as u16 == IDCANCEL as u16 && state.connection_banner) =>
                 {
                     state.command(wparam as u16, (wparam >> 16) as u16);
+                    // A modal dialog may have dispatched COMPLETE while this model was borrowed.
+                    // Revisit the receive queue after the command returns to the outer message loop.
+                    PostMessageW(hwnd, COMPLETE, 0, 0);
                     return 0;
                 }
                 OPEN_LOCAL_ACCESS => {
@@ -2828,6 +2831,24 @@ mod layout_tests {
                 assert!(is_vis(tile));
             }
 
+            // A modal dialog can receive a worker notification while its parent command owns the model.
+            win.local_host_polling = true;
+            win.sender.send(WorkerMessage::LocalHostState(settings::LocalHostPoll::Offline(
+                LocalHostSummary::default(),
+            ))).unwrap();
+            let data = WindowData { brushes: win.brushes.clone(), model: RefCell::new(win) };
+            SetWindowLongPtrW(root, GWLP_USERDATA, (&data as *const WindowData) as isize);
+            {
+                let borrowed = data.model.borrow_mut();
+                complete_worker(root, &data.model);
+                assert!(borrowed.local_host_polling);
+            }
+            window_proc(root, WM_COMMAND, 0, 1);
+            let mut wake = MSG::default();
+            assert_ne!(PeekMessageW(&mut wake, root, COMPLETE, COMPLETE, PM_REMOVE), 0);
+            window_proc(root, wake.message, wake.wParam, wake.lParam);
+            assert!(!data.model.borrow().local_host_polling);
+            SetWindowLongPtrW(root, GWLP_USERDATA, 0);
             DestroyWindow(root);
         }
     }

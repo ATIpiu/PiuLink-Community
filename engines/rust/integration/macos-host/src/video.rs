@@ -1,6 +1,12 @@
 //! Frame packetization for a negotiated GameStream video session.
 use std::io;
 
+pub(crate) const MAX_ACCESS_UNIT_BYTES: u32 = 32 * 1024 * 1024;
+
+pub(crate) fn has_nal(data: &[u8]) -> bool {
+    matches!(data, [0, 0, 1, _, ..] | [0, 0, 0, 1, _, ..])
+}
+
 use crate::{
     annexb::pl_nal_idr, video_block::Block, video_cipher::VideoCipher, video_fec::FrameLayout,
     video_header::pl_write_header,
@@ -164,13 +170,13 @@ impl Packetizer {
     /// Packetizes a complete access unit from the capture backend.
     /// Timestamp is in 90 kHz RTP clock units.
     pub fn packetize(&mut self, access_unit: &[u8], timestamp: u32) -> io::Result<Vec<Vec<u8>>> {
-        if access_unit.len() > crate::MAX_ACCESS_UNIT_BYTES as usize {
+        if access_unit.len() > MAX_ACCESS_UNIT_BYTES as usize {
             return Err(invalid("video access unit exceeds size limit"));
         }
         let keyframe = if self.codec == Codec::Av1 {
             av1_random_access(access_unit)?
         } else {
-            if !crate::has_nal(access_unit) {
+            if !has_nal(access_unit) {
                 return Err(invalid("invalid Annex-B access unit"));
             }
             // AV1 has its own picture header. H.26x uses the parameter NALs

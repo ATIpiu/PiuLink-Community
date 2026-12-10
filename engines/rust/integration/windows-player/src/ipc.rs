@@ -107,8 +107,8 @@ impl Bridge {
         self.telemetry(fps, first, display, request, Some(rate))
     }
 
-    pub fn request_microphone(&mut self, enabled: bool) -> io::Result<()> {
-        self.send(serde_json::json!({ "protocolVersion": 1, "microphoneRequested": enabled }))
+    pub fn request_microphone(&mut self, enabled: bool, port: u16) -> io::Result<()> {
+        self.send(serde_json::json!({ "protocolVersion": 1, "microphoneRequested": enabled, "microphonePort": port }))
     }
 
     pub fn poll(

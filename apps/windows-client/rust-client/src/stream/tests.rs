@@ -102,6 +102,49 @@ fn reconfiguring_a_retained_display_requires_consent_and_the_same_remote_app() {
 }
 
 #[test]
+fn paired_foundation_host_negotiates_its_privacy_mode_without_companion_lease() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let peer = listener.local_addr().unwrap();
+    let (host, tls) = crate::native_session::paired_fixture(peer, HOST_ID);
+    let server = thread::spawn(move || {
+        for phase in 0..4 {
+            response(&listener, &tls, |method, url, _| {
+                assert_eq!(method, "GET");
+                match phase {
+                    0 | 2 => {
+                        assert!(url.starts_with("/serverinfo?"));
+                        (200, format!("<root status_code=\"200\"><uniqueid>{HOST_ID}</uniqueid><PairStatus>1</PairStatus><currentgame>0</currentgame><state>SUNSHINE_SERVER_FREE</state><FoundationPhysicalScreenModes>1</FoundationPhysicalScreenModes><VddCapabilityVersion>1</VddCapabilityVersion><PiuLinkGamepadModes>auto,x360,ds4</PiuLinkGamepadModes></root>"))
+                    }
+                    1 => {
+                        assert!(url.starts_with("/applist?"));
+                        (200, "<root status_code=\"200\"><App><AppTitle>Desktop</AppTitle><ID>7</ID></App></root>".into())
+                    }
+                    _ => {
+                        assert!(url.starts_with("/launch?"));
+                        assert!(url.contains("&physicalScreenMode=off&"));
+                        assert!(url.contains("&gamepad=ds4&"));
+                        assert!(!url.contains("piulinkPrepared"));
+                        (200, format!("<root status_code=\"200\"><gamesession>1</gamesession><sessionUrl0>{RTSP}</sessionUrl0></root>"))
+                    }
+                }
+            });
+        }
+    });
+    let cancel = AtomicBool::new(false);
+    assert_eq!(launch::foundation_display_support(&host, &cancel).unwrap(), Some(true));
+    let lease = Lease::foundation(&host, peer.port(), true);
+    let mut settings = StreamSettings::default();
+    settings.extras.host_gamepad = "ds4".into();
+    let prompts = PromptBridge { send: &|_, _| panic!("unexpected prompt"), sequence: AtomicU64::new(1) };
+    let launch = launch::negotiate(&lease, "localhost", "Desktop", &settings, Mode::parse(&settings).unwrap(),
+        "Desktop", &prompts, &cancel, None, None).unwrap();
+    assert_eq!(launch.rtsp_url, RTSP);
+    drop(launch);
+    lease.finish().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn reconnect_requires_the_original_host_id_and_pinned_certificate() {
     let address = "127.0.0.1:47989".parse().unwrap();
     let (original, _) = crate::native_session::paired_fixture(address, HOST_ID);
@@ -214,7 +257,7 @@ fn private_display_lease_and_native_game_stream_launch_use_one_pinned_session() 
         }
     });
     let cancel = AtomicBool::new(false);
-    let profile = StreamSettings::default();
+    let profile = StreamSettings { resolution: "1280x720".into(), ..StreamSettings::default() };
     let mode = Mode::parse(&profile).unwrap();
     let inventory = Inventory::read(
         &host,

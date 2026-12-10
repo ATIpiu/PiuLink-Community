@@ -404,6 +404,8 @@ struct Controls {
     focused: AtomicBool,
     microphone: Option<Mutex<MicrophoneStatus>>,
     microphone_intent: AtomicI32,
+    foundation_microphone: bool,
+    microphone_port: std::sync::atomic::AtomicU16,
 }
 
 struct Hooks {
@@ -434,6 +436,12 @@ impl PlaybackHooks for Hooks {
         unsafe {
             PostMessageW(self.window as HWND, STARTUP_PHASE, phase as usize, 0);
         }
+    }
+
+    fn wants_foundation_microphone(&self) -> bool { self.controls.foundation_microphone }
+
+    fn negotiated_microphone(&mut self, port: Option<u16>) {
+        self.controls.microphone_port.store(port.unwrap_or(0), Ordering::Release);
     }
 
     fn negotiated_video(&mut self, profile: VideoProfile) {
@@ -504,7 +512,7 @@ impl PlaybackHooks for Hooks {
         {
             let microphone = self.controls.microphone_intent.swap(0, Ordering::AcqRel);
             let sent = if microphone != 0 {
-                pipe.request_microphone(microphone > 0)
+                pipe.request_microphone(microphone > 0, self.controls.microphone_port.load(Ordering::Acquire))
             } else {
                 Ok(())
             };
@@ -743,9 +751,11 @@ fn new_state(
         fps_milli: AtomicI32::new(0),
         focused: AtomicBool::new(false),
         microphone: (has_bridge
-            && std::env::var_os("PIULINK_SESSION_MICROPHONE").is_some_and(|value| value == "1"))
+            && std::env::var_os("PIULINK_SESSION_MICROPHONE").is_some_and(|value| value == "1" || value == "foundation"))
         .then(Mutex::default),
         microphone_intent: AtomicI32::new(0),
+        foundation_microphone: std::env::var_os("PIULINK_SESSION_MICROPHONE").is_some_and(|value| value == "foundation"),
+        microphone_port: std::sync::atomic::AtomicU16::new(0),
     });
     Box::new(State {
         stop: Arc::new(AtomicBool::new(false)),
@@ -1142,7 +1152,7 @@ unsafe extern "system" fn wndproc(
             state.playing.set(false);
             state.stats_hud.borrow_mut().hide();
             state.update_system_keys(window);
-            state.release();
+            state.release(window);
             state.surface.borrow_mut().take();
             state.last_gpu_present.set(None);
             state.last_chrome_layout.set(None);
@@ -1183,7 +1193,7 @@ unsafe extern "system" fn wndproc(
             state.surface.borrow_mut().take();
             state.last_gpu_present.set(None);
             state.last_chrome_layout.set(None);
-            state.release();
+            state.release(window);
             InvalidateRect(window, null(), 0);
         }
         SESSION_ENDED | WM_CLOSE => {
@@ -1192,7 +1202,7 @@ unsafe extern "system" fn wndproc(
             }
             state.stop.store(true, Ordering::Release);
             state.update_system_keys(window);
-            state.release();
+            state.release(window);
             state.surface.borrow_mut().take();
             state.last_gpu_present.set(None);
             state.last_chrome_layout.set(None);
@@ -1209,10 +1219,11 @@ unsafe extern "system" fn wndproc(
         WM_KILLFOCUS => {
             state.controls.focused.store(false, Ordering::Relaxed);
             state.update_system_keys(window);
-            state.release();
+            state.release(window);
             state.shortcut_keys.borrow_mut().clear();
         }
         WM_CAPTURECHANGED => {
+            state.release_buttons();
             if state.pressed.replace(Button::None) != Button::None {
                 InvalidateRect(window, null(), 0);
             }
@@ -1245,7 +1256,7 @@ unsafe extern "system" fn wndproc(
             {
                 return 0;
             }
-            let code = wparam as u8;
+            let code = physical_virtual_key(wparam as u8, lparam);
             let released = if message == SYSTEM_KEY {
                 lparam & (1isize << 31) != 0
             } else {
@@ -1288,7 +1299,7 @@ unsafe extern "system" fn wndproc(
                 && !state.absolute.get()
             {
                 if released {
-                    state.release();
+                    state.release(window);
                 }
             } else if code == b'O' && modifiers & 7 == 7 && state.playing.get() {
                 if released {
@@ -1341,13 +1352,14 @@ unsafe extern "system" fn wndproc(
                 state.mouse.set(None);
             }
         }
-        WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONUP
+        WM_LBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_XBUTTONDBLCLK
+        | WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONUP
         | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP => {
             let point = coordinates(lparam);
             if message == WM_LBUTTONUP && state.release_local(window, point) {
                 return 0;
             }
-            if message == WM_LBUTTONDOWN {
+            if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
                 let local = state.local_button(window, point);
                 if local != Button::None {
                     state.press_local(window, local);
@@ -1358,9 +1370,9 @@ unsafe extern "system" fn wndproc(
                 return 0;
             }
             let button = match message {
-                WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
-                WM_MBUTTONDOWN | WM_MBUTTONUP => 2,
-                WM_RBUTTONDOWN | WM_RBUTTONUP => 3,
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP => 1,
+                WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_MBUTTONUP => 2,
+                WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP => 3,
                 _ => 3 + ((wparam >> 16) as u8).clamp(1, 2),
             };
             let released = matches!(
@@ -1387,9 +1399,13 @@ unsafe extern "system" fn wndproc(
                         state.mouse.set(Some(point));
                     }
                 }
+                if state.absolute.get() && state.buttons.borrow().is_empty() { SetCapture(window); }
                 state.buttons.borrow_mut().insert(button);
             }
             state.enqueue(Input::Button { button, released });
+            if released && state.buttons.borrow().is_empty() && GetCapture() == window {
+                ReleaseCapture();
+            }
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL if state.playing.get() && !state.view_only() => {
             let (x, y) = coordinates(lparam);
@@ -1528,7 +1544,7 @@ impl State {
 
     unsafe fn open_menu(&self, window: HWND) {
         self.pointer_lock_suspended.set(true);
-        self.release();
+        self.release(window);
         self.suspend_system_keys();
         let controls = &self.controls;
         let bitrate_supported = controls.rate_supported.load(Ordering::Acquire);
@@ -1552,6 +1568,7 @@ impl State {
         let mic = controls
             .microphone
             .as_ref()
+            .filter(|_| !controls.foundation_microphone || controls.microphone_port.load(Ordering::Acquire) != 0)
             .and_then(|mic| mic.lock().ok())
             .map(|mic| mic.clone());
         let microphone = mic.as_ref().map(|mic| stream_bar::MicrophoneMenu {
@@ -1619,6 +1636,9 @@ impl State {
     }
 
     fn change_microphone(&self, enable: bool) {
+        if self.controls.foundation_microphone && self.controls.microphone_port.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let Some(Ok(mut mic)) = self.controls.microphone.as_ref().map(Mutex::lock) else {
             return;
         };
@@ -1705,7 +1725,7 @@ impl State {
     }
 
     unsafe fn toggle_mouse_mode(&self, window: HWND) {
-        self.release();
+        self.release(window);
         let absolute = !self.absolute.get();
         self.absolute.set(absolute);
         if absolute {
@@ -1742,7 +1762,7 @@ impl State {
     unsafe fn toggle_view_only(&self, window: HWND) {
         let now_view_only = !self.controls.view_only.fetch_xor(true, Ordering::Relaxed);
         if now_view_only {
-            self.release();
+            self.release(window);
         }
         self.update_system_keys(window);
         self.update_pointer_lock(window);
@@ -1808,20 +1828,25 @@ impl State {
         self.mapping.borrow_mut().clear();
     }
 
-    fn release(&self) {
+    fn release(&self, window: HWND) {
         unsafe {
+            if GetCapture() == window { ReleaseCapture(); }
             self.relative_mouse.release();
             self.absolute_clip.release();
         }
         self.release_keys();
         self.pointer_video_size.set(None);
+        self.release_buttons();
+        self.mouse.set(None);
+    }
+
+    fn release_buttons(&self) {
         for button in std::mem::take(&mut *self.buttons.borrow_mut()) {
             self.enqueue(Input::Button {
                 button,
                 released: true,
             });
         }
-        self.mouse.set(None);
     }
 
     unsafe fn move_mouse(&self, window: HWND, (x, y): (i32, i32)) {
@@ -1886,7 +1911,7 @@ impl State {
             }
             return;
         };
-        self.release();
+        self.release(window);
         self.compact.set(Some(previous));
         self.update_system_keys(window);
         let shown = CompactWindow::show(window, bounds);
@@ -1902,7 +1927,7 @@ impl State {
 
     unsafe fn restore_compact(&self, window: HWND) -> Option<bool> {
         let previous = self.compact.take()?;
-        self.release();
+        self.release(window);
         previous.restore(window);
         self.update_system_keys(window);
         self.update_pointer_lock(window);
@@ -1911,7 +1936,7 @@ impl State {
 
     unsafe fn toggle_fullscreen(&self, window: HWND) {
         self.restore_compact(window);
-        self.release();
+        self.release(window);
         self.show_toolbar.set(false);
         if let Some(placement) = self.windowed.take() {
             Chrome::set_fullscreen(window, false);
@@ -2360,6 +2385,17 @@ unsafe fn modifiers() -> u8 {
         | u8::from(pressed(VK_CONTROL)) << 1
         | u8::from(pressed(VK_MENU)) << 2
         | u8::from(pressed(VK_LWIN) || pressed(VK_RWIN)) << 3
+}
+
+fn physical_virtual_key(code: u8, data: LPARAM) -> u8 {
+    if (data >> 16) & 0xff == 0 { return code; }
+    let extended = data & (1 << 24) != 0;
+    match u16::from(code) {
+        VK_SHIFT => (if (data >> 16) & 0xff == 0x36 { VK_RSHIFT } else { VK_LSHIFT }) as u8,
+        VK_MENU => (if extended { VK_RMENU } else { VK_LMENU }) as u8,
+        VK_CONTROL => (if extended { VK_RCONTROL } else { VK_LCONTROL }) as u8,
+        _ => code,
+    }
 }
 
 fn tracked_modifier(code: u8) -> u8 {

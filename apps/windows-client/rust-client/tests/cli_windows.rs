@@ -197,6 +197,11 @@ fn diagnose_returns_app_only_json_and_upload_requires_confirmation() {
     assert!(!desc.contains("192.168.55.99"));
     assert!(desc.contains("[ip]"));
 
+    let combined = json_output(local.run(&["diagnose", "--json", "--dry-run", "--description", "password: demo-value"], None), 0);
+    assert_eq!(combined["report"]["savedHostCount"], 1);
+    assert_eq!(combined["dryRun"], true);
+    assert!(!combined.to_string().contains("demo-value"));
+
     let upload_refused = local.run(
         &["upload-logs", "--json", "--description", "error connecting 192.168.55.99"],
         None,

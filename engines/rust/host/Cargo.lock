@@ -709,6 +709,7 @@ dependencies = [
  "fs2",
  "hex",
  "httparse",
+ "libc",
  "mini-nvcodec",
  "piulink-client-core",
  "piulink-macos-capture",

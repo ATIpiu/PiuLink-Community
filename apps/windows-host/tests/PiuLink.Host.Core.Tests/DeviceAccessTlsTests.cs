@@ -37,12 +37,17 @@ internal static class DeviceAccessTlsTests
             var allow = false;
             var approved = OwnerDecision.AllowOnce;
             var engineReady = true;
+            string? certificateToRevoke = null;
             Action? beforeDecision = null;
             TaskCompletionSource? waitingForOwner = null;
             TaskCompletionSource? canceledOnHost = null;
             string? notifiedInvite = null;
             var endpoint = new DeviceAccessEndpoint(authority, onAuthorized: (_, channel, _, result, _) =>
             {
+                var durable = new DeviceAccessAuthority(hostKey, Path.Combine(folder, "devices.json"), clock);
+                Require(durable.GetDevices().Any(d => d.StreamCertificate == channel.StreamCertificate),
+                    "Engine enrollment ran before its authenticated owner was durable.");
+                certificateToRevoke = result.PreviousStreamCertificate;
                 Require(!authority.ConsumeLaunchPermit(result.LaunchPermit, channel.StreamCertificate, channel.RouteId),
                     "The launch permit became usable before engine enrollment.");
                 return Task.FromResult(engineReady);
@@ -173,6 +178,7 @@ internal static class DeviceAccessTlsTests
             Require((await ConnectWithCert(deviceKey, rotatedCertificate, hostKey, null, null)).Status == "ProofRejected",
                 "Silent passwordless connect with a rotated certificate was not rejected.");
             var reboundByPassword = await ConnectWithCert(deviceKey, rotatedCertificate, hostKey, password, null);
+            Require(certificateToRevoke == streamCertificate, "Rotation must revoke the previous engine pairing before committing the replacement.");
             Require(reboundByPassword.Status == "Authorized" &&
                 authority.ConsumeLaunchPermit(reboundByPassword.LaunchPermit, rotatedCertThumb, route),
                 "Valid password could not rebind the same device key to a new certificate.");

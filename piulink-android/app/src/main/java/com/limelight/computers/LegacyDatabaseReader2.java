@@ -3,7 +3,6 @@ package com.limelight.computers;
 import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
-import android.database.sqlite.SQLiteException;
 
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvHTTP;
@@ -16,7 +15,7 @@ import java.util.LinkedList;
 import java.util.List;
 
 public class LegacyDatabaseReader2 {
-    private static final String COMPUTER_DB_NAME = "computers2.db";
+    static final String COMPUTER_DB_NAME = "computers2.db";
     private static final String COMPUTER_TABLE_NAME = "Computers";
 
     private static ComputerDetails getComputerFromCursor(Cursor c) {
@@ -24,9 +23,9 @@ public class LegacyDatabaseReader2 {
 
         details.uuid = c.getString(0);
         details.name = c.getString(1);
-        details.localAddress = new ComputerDetails.AddressTuple(c.getString(2), NvHTTP.DEFAULT_HTTP_PORT);
-        details.remoteAddress = new ComputerDetails.AddressTuple(c.getString(3), NvHTTP.DEFAULT_HTTP_PORT);
-        details.manualAddress = new ComputerDetails.AddressTuple(c.getString(4), NvHTTP.DEFAULT_HTTP_PORT);
+        details.localAddress = c.isNull(2) ? null : new ComputerDetails.AddressTuple(c.getString(2), NvHTTP.DEFAULT_HTTP_PORT);
+        details.remoteAddress = c.isNull(3) ? null : new ComputerDetails.AddressTuple(c.getString(3), NvHTTP.DEFAULT_HTTP_PORT);
+        details.manualAddress = c.isNull(4) ? null : new ComputerDetails.AddressTuple(c.getString(4), NvHTTP.DEFAULT_HTTP_PORT);
         details.macAddress = c.getString(5);
 
         // This column wasn't always present in the old schema
@@ -67,18 +66,14 @@ public class LegacyDatabaseReader2 {
         }
     }
 
-    public static List<ComputerDetails> migrateAllComputers(Context c) {
+    static List<ComputerDetails> readLegacy(Context c) {
         try (final SQLiteDatabase computerDb = SQLiteDatabase.openDatabase(
                 c.getDatabasePath(COMPUTER_DB_NAME).getPath(),
-                null, SQLiteDatabase.OPEN_READONLY)
+                null, SQLiteDatabase.OPEN_READONLY,
+                db -> com.limelight.LimeLog.warning("Unreadable legacy host database: " + COMPUTER_DB_NAME))
         ) {
             // Open the existing database
             return getAllComputers(computerDb);
-        } catch (SQLiteException e) {
-            return new LinkedList<ComputerDetails>();
-        } finally {
-            // Close and delete the old DB
-            c.deleteDatabase(COMPUTER_DB_NAME);
         }
     }
 }

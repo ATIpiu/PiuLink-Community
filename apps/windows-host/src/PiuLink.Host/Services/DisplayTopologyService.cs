@@ -849,6 +849,7 @@ internal static partial class DisplayTopologyService
     }
 
     internal static bool IsVirtualIdentity(string? targetFriendlyName, string? adapterName, string? adapterDeviceId) =>
+        PiuLink.Host.Core.Sunshine.FoundationVirtualDisplay.IsMonitor(targetFriendlyName) ||
         IsVirtualName(targetFriendlyName) ||
         IsVirtualName(adapterName) ||
         IsVirtualName(adapterDeviceId) ||

@@ -58,7 +58,7 @@ fn encrypted_stream_reaches_the_packed_callback_at_each_negotiated_depth() {
         let video = bind();
         let control = bind();
         let ports = [&audio, &video, &control].map(|socket| socket.local_addr().unwrap().port());
-        let rtsp = encrypted_host(listener, KEY, ports, profile, [codec, hdr, csc, 640]);
+        let rtsp = encrypted_host(listener, KEY, ports, profile, [codec, hdr, csc, 640], None);
         let media = thread::spawn(move || send_fixture(audio, video, control, clip, hdr == 1));
 
         let mut request = fixture_request(address, &url, &KEY, profile);

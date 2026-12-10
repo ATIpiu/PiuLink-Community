@@ -204,11 +204,10 @@ impl Journal {
             // Live resolution/refresh changes during a stream alter mode metadata while keeping
             // the same active display group (e.g. an exclusive virtual display). Treat matching
             // active groups as still owned by this lease so physical monitors are always restored.
-            let owned = same_groups(&current.groups(), &pending.desired)
-                || pending
-                    .applied
-                    .as_ref()
-                    .is_some_and(|applied| applied.same_layout(&current));
+            let owned = match &pending.applied {
+                Some(applied) => applied.same_positions(&current),
+                None => same_groups(&current.groups(), &pending.desired),
+            };
             if !owned {
                 ensure!(
                     pending.before.available()?,

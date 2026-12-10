@@ -201,8 +201,12 @@
     _plDesktopHostID = host.uuid;
     [_plMatteWeb updateConnecting:YES message:@"正在连接…" hostID:host.uuid];
     BOOL hostBusy = host.currentGame.length && ![host.currentGame isEqualToString:@"0"];
-    if (!hostBusy && [NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.MatteSmartDisplay"] &&
-        [self plCanChooseDisplayForHost:host]) {
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.MatteSmartDisplay"]) {
+        if (hostBusy || ![self plCanChooseDisplayForHost:host]) {
+            [self plFinishWebConnection];
+            [_plMatteWeb toast:@"当前无法开启隔离隐私桌面。请检查主机能力或结束现有串流。"];
+            return;
+        }
         [self plShowPrivacyScreenForHost:host source:_plMatteWeb];
         return;
     }
@@ -284,7 +288,8 @@
 
 - (void)plWebLoadApps:(TemporaryHost *)host request:(id)request {
     if (![request isKindOfClass:NSString.class] || ![request length] || [request length] > 80) return;
-    _plWebAppsRequest = [request copy];
+    if (!_plWebAppsRequests) _plWebAppsRequests = [NSMutableDictionary dictionary];
+    _plWebAppsRequests[host.uuid] = [request copy];
     if (host.state != StateOnline || host.pairState != PairStatePaired || !host.serverCert.length) {
         [_plMatteWeb updateApps:@{@"uuid":host.uuid, @"request":request, @"error":@"请先配对并连接这台电脑。"}];
         return;
@@ -294,8 +299,12 @@
         AppListResponse *response = [ConnectionHelper getAppListForHost:host];
         dispatch_async(dispatch_get_main_queue(), ^{
             MainFrameViewController *owner = weakSelf;
-            if (!owner || ![owner->_plWebAppsRequest isEqualToString:request] ||
-                [owner plWebHost:host.uuid] != host) return;
+            if (!owner || ![owner->_plWebAppsRequests[host.uuid] isEqualToString:request]) return;
+            [owner->_plWebAppsRequests removeObjectForKey:host.uuid];
+            if ([owner plWebHost:host.uuid] != host) {
+                [owner->_plMatteWeb updateApps:@{@"uuid":host.uuid, @"request":request, @"error":@"主机已更新，请重试。"}];
+                return;
+            }
             if (![response isStatusOk] || ![response getAppList]) {
                 [owner->_plMatteWeb updateApps:@{@"uuid":host.uuid, @"request":request, @"error":response.statusMessage ?: @"无法读取应用列表。"}];
                 return;

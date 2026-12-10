@@ -7,8 +7,19 @@ import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertFalse;
 
 public class HostXmlTest {
+    @Test
+    public void limitsGamepadOverridesToAdvertisedModes() {
+        assertTrue(NvHTTP.supportsRequestedGamepad("ds4", "auto, x360, ds4"));
+        assertFalse(NvHTTP.supportsRequestedGamepad("x360", "auto"));
+        assertFalse(NvHTTP.supportsRequestedGamepad("ds4", "none"));
+        assertFalse(NvHTTP.supportsRequestedGamepad("auto", null));
+        assertFalse(NvHTTP.supportsRequestedGamepad("invalid", "invalid"));
+    }
+
     @Test
     public void acceptsExactLimitWithUnknownLength() throws IOException {
         try (ResponseBody body = ResponseBody.create(null, -1, new Buffer().writeUtf8("1234"))) {

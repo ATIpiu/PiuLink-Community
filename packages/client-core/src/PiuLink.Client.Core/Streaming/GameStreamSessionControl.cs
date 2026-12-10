@@ -16,11 +16,13 @@ public sealed class GameStreamSessionControl : IDisposable
 {
     private readonly string _hostId;
     private readonly int? _httpsPort;
+    private readonly string? _pinnedFingerprint;
     private string? _preparedRequest;
 
     internal GameStreamSessionControl(HostEndpoint endpoint, string hostId, int? httpsPort, HttpClient client,
-        int companionPort = HostCompanionClient.DefaultPort)
+        int companionPort = HostCompanionClient.DefaultPort, string? pinnedFingerprint = null)
     {
+        _pinnedFingerprint = pinnedFingerprint;
         Endpoint = endpoint;
         _hostId = hostId;
         _httpsPort = httpsPort;
@@ -39,7 +41,8 @@ public sealed class GameStreamSessionControl : IDisposable
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
         var advertised = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, timeout.Token).ConfigureAwait(false);
-        return new(endpoint, advertised.Id, advertised.HttpsPort, QtCompanionIdentity.CreateClient(advertised.Id), advertised.CompanionPort);
+        var client = QtCompanionIdentity.CreateClient(advertised.Id, out var fingerprint);
+        return new(endpoint, advertised.Id, advertised.HttpsPort, client, advertised.CompanionPort, fingerprint);
     }
 
     public static Task<Guid?> FindMacPairedHostAsync(HostEndpoint endpoint, CancellationToken token) =>
@@ -131,6 +134,40 @@ public sealed class GameStreamSessionControl : IDisposable
             }
             await Task.Delay(150, deadline.Token).ConfigureAwait(false);
         }
+    }
+
+    private async Task<bool> ConfirmsPairedHostAsync(Guid id, CancellationToken token)
+    {
+        if (!Guid.TryParse(_hostId, out var advertised) || advertised != id || _pinnedFingerprint == null) return false;
+        var root = await ReadServerInfoAsync(token).ConfigureAwait(false);
+        return Guid.TryParse(root.Element("uniqueid")?.Value, out var authenticated) && authenticated == id &&
+            root.Element("PairStatus")?.Value == "1";
+    }
+
+    public async Task SaveMacUnlockCredentialAsync(Guid profile, Guid host, string credential, CancellationToken token)
+    {
+        if (!await ConfirmsPairedHostAsync(host, token).ConfigureAwait(false))
+            throw new AuthenticationException("当前线路未能验证原配对主机。");
+        Storage.UnlockCredentialStore.SaveBoundMac(profile, host, _pinnedFingerprint!, credential);
+    }
+
+    public static async Task TriggerSavedMacUnlockAsync(HostEndpoint endpoint, Guid profile, CancellationToken token)
+    {
+        try
+        {
+            var saved = Storage.UnlockCredentialStore.ReadBoundMac(profile);
+            if (saved == null) return;
+            using var control = await ConnectAsync(endpoint, token).ConfigureAwait(false);
+            await control.TriggerBoundUnlockAsync(saved, token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is IOException or HttpRequestException or AuthenticationException or OperationCanceledException or TimeoutException or FormatException or XmlException or System.Security.Cryptography.CryptographicException) { }
+    }
+
+    internal async Task TriggerBoundUnlockAsync(Storage.UnlockCredentialStore.BoundCredential saved, CancellationToken token)
+    {
+        if (!string.Equals(saved.Fingerprint, _pinnedFingerprint, StringComparison.OrdinalIgnoreCase) ||
+            !await ConfirmsPairedHostAsync(saved.HostId, token).ConfigureAwait(false)) return;
+        await TriggerAutoUnlockBestEffortAsync(saved.Value, token).ConfigureAwait(false);
     }
 
     public async Task TriggerAutoUnlockBestEffortAsync(string credential, CancellationToken token)

@@ -20,6 +20,7 @@ pub(crate) struct Audio {
     pending: Option<Block>,
     codec: OpusMultistreamDecoder,
     output: Option<Output>,
+    next_output_attempt: std::time::Instant,
     key: Option<(Zeroizing<[u8; 16]>, u32)>,
     samples: Vec<f32>,
     channels: usize,
@@ -39,6 +40,7 @@ impl Audio {
         // Headless sessions and machines with no default render device can still display video.
         let output = Output::open(channels as u16).ok();
         Ok(Self {
+            next_output_attempt: std::time::Instant::now() + std::time::Duration::from_secs(1),
             pending: None, codec, output, key: key.map(|(key, id)| (Zeroizing::new(*key), id)),
             samples: vec![0.0; 5760 * channels], channels, started: false,
         })
@@ -90,6 +92,10 @@ impl Audio {
             let Ok(frames) = self.codec.decode_float(clear, &mut self.samples, false) else { continue };
             self.started |= !clear.is_empty();
             if muted { continue; }
+            if self.output.is_none() && std::time::Instant::now() >= self.next_output_attempt {
+                self.output = Output::open(self.channels as u16).ok();
+                self.next_output_attempt = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            }
             if let Some(output) = &self.output {
                 if output.write(&self.samples[..frames * self.channels]).is_err() {
                     self.output = None;

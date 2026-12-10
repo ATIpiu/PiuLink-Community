@@ -563,7 +563,7 @@ public sealed partial class MainWindow
         Item("打开应用列表", () => openLibrary(true));
         Item("授权并连接", () => _ = Run(AuthorizeHostAsync, "pair"));
         Item("编辑备注", () => _ = Run(EditMacDeviceRemarkAsync));
-        Item(PiuLink.Client.Core.Storage.UnlockCredentialStore.Has(hostId) ? "锁屏自动解锁密码（已保存）" : "锁屏自动解锁密码",
+        Item(PiuLink.Client.Core.Storage.UnlockCredentialStore.HasBoundMac(hostId) ? "锁屏自动解锁密码（已保存）" : "锁屏自动解锁密码",
             () => _ = Run(EditMacUnlockCredentialAsync));
         Item("主机屏幕", () =>
         {
@@ -743,7 +743,7 @@ public sealed partial class MainWindow
     private async Task EditMacUnlockCredentialAsync()
     {
         var host = SelectedHost();
-        bool hasSaved = PiuLink.Client.Core.Storage.UnlockCredentialStore.Has(host.Id);
+        bool hasSaved = PiuLink.Client.Core.Storage.UnlockCredentialStore.HasBoundMac(host.Id);
         var dialog = new Window
         {
             Title = "锁屏自动解锁密码", Width = 440, SizeToContent = SizeToContent.Height,
@@ -760,7 +760,7 @@ public sealed partial class MainWindow
         var save = ClientButton("保存密码", () => dialog.Close(true), primary: true);
         save.IsDefault = true;
         var clear = ClientButton("清除密码", () => { clearRequested = true; dialog.Close(true); });
-        clear.IsVisible = hasSaved;
+        clear.IsVisible = hasSaved || PiuLink.Client.Core.Storage.UnlockCredentialStore.Has(host.Id);
         var cancel = ClientButton("取消", () => dialog.Close(false));
         cancel.IsCancel = true;
         dialog.Content = new Border
@@ -772,8 +772,8 @@ public sealed partial class MainWindow
                 new TextBlock
                 {
                     Text = hasSaved
-                        ? "已加密保存在本机钥匙串中。远控开始时若检测到主机锁屏，将自动输入密码并回车解锁；未锁屏时不会发送任何按键。"
-                        : "在本机钥匙串加密保存此电脑的 Windows 锁屏 PIN 或登录密码后，远控遇到锁屏将自动唤醒并解锁。密码不会上传到远端电脑。",
+                        ? "密码已保存在本机钥匙串。开始串流时，客户端会通过配对的加密连接将密码发送给这台主机，由主机判断是否需要解锁。"
+                        : "保存后，每次连接此电脑时都会通过配对的加密连接将 Windows PIN 或登录密码发送给主机，主机在锁屏时使用它解锁。",
                     Classes = { "hint" },
                     TextWrapping = TextWrapping.Wrap,
                 },
@@ -791,7 +791,12 @@ public sealed partial class MainWindow
         }
         var entered = input.Text ?? string.Empty;
         if (entered.Length == 0) return;
-        PiuLink.Client.Core.Storage.UnlockCredentialStore.Save(host.Id, entered);
+        var endpoint = await ResolveHostAsync(host, lifetime.Token);
+        var expected = host.PairedHostId ?? (ActiveInviteLink(host) is { } invite ? PiuLink.Rendezvous.HostInvite.Parse(invite)?.HostId : null)
+            ?? await PiuLink.Client.Core.Streaming.GameStreamSessionControl.FindMacPairedHostAsync(endpoint, lifetime.Token);
+        if (expected is null) throw new InvalidOperationException("请先配对并确认这台主机，再保存自动解锁密码。");
+        using var control = await PiuLink.Client.Core.Streaming.GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token);
+        await control.SaveMacUnlockCredentialAsync(host.Id, expected.Value, entered, lifetime.Token);
         status.Text = "已加密保存锁屏自动解锁密码。";
     }
 

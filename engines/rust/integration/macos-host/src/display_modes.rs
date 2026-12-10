@@ -163,6 +163,10 @@ pub(crate) struct DesktopChange {
 }
 
 impl DesktopChange {
+    pub(crate) fn target_fps(self) -> u32 {
+        self.target.wire_mode().fps
+    }
+
     pub(crate) fn changes_display(self) -> bool {
         self.previous != self.target
     }

@@ -12,11 +12,13 @@ internal sealed class Companion(HostState state)
 {
     private const int Port = 48011;
     private readonly SemaphoreSlim _connections = new(24, 24);
+    private readonly LinuxMicrophone _microphone = new(state);
     private readonly SshApproval _ssh = new(state);
 
     internal async Task RunAsync(CancellationToken shutdown)
     {
-        var listener = new TcpListener(IPAddress.Any, Port);
+        var listener = new TcpListener(Socket.OSSupportsIPv6 ? IPAddress.IPv6Any : IPAddress.Any, Port);
+        if (Socket.OSSupportsIPv6) listener.Server.DualMode = true;
         listener.Start();
         try
         {
@@ -150,16 +152,18 @@ internal sealed class Companion(HostState state)
                         await ReplyAsync(stream, 409, new { error = "display_mode_unavailable" }, token);
                         break;
                     }
-                    // The fixed capture target never changes desktop topology and leases no resources.
+                    if (Guid.TryParseExact(requestId, "D", out var lease)) _microphone.Selected(owner, lease);
                     await ReplyAsync(stream, 200, new { status = "ready", requestId }, token);
                     break;
                 }
                 case "POST /v1/displays/lease":
                 {
                     using var requestBody = await ReadBodyAsync(stream, headers, token);
-                    if (!Guid.TryParseExact(ReadString(requestBody.RootElement, "requestId"), "D", out _) ||
-                        ReadString(requestBody.RootElement, "action") is not ("keepalive" or "release" or "renew" or "abort" or "switch"))
+                    var action = ReadString(requestBody.RootElement, "action");
+                    if (!Guid.TryParseExact(ReadString(requestBody.RootElement, "requestId"), "D", out var lease) ||
+                        action is not ("keepalive" or "release" or "renew" or "abort" or "switch"))
                         throw new InvalidDataException();
+                    if (action is "release" or "abort") _microphone.Released(owner, lease);
                     await ReplyAsync(stream, 200, new { status = "accepted" }, token);
                     break;
                 }
@@ -183,12 +187,13 @@ internal sealed class Companion(HostState state)
                 }
                 case "POST /piulink/auto-unlock":
                 {
-                    if (headers.TryGetValue("Content-Length", out var lenText) && int.TryParse(lenText, out var cl) && cl > 512)
+                    const int maxUnlockBody = 1024;
+                    if (headers.TryGetValue("Content-Length", out var lenText) && int.TryParse(lenText, out var cl) && cl > maxUnlockBody)
                     {
                         await ReplyAsync(stream, 400, new { status = "invalid" }, token);
                         break;
                     }
-                    var bodyBytes = await ReadRawBodyAsync(stream, headers, 512, token);
+                    var bodyBytes = await ReadRawBodyAsync(stream, headers, maxUnlockBody, token);
                     try
                     {
                         using var doc = JsonDocument.Parse(bodyBytes);
@@ -204,9 +209,29 @@ internal sealed class Companion(HostState state)
                     }
                     break;
                 }
-                case "GET /v1/microphone":
-                case "POST /v1/displays/session":
                 case "POST /v1/displays/input-status":
+                {
+                    using var input = await ReadBodyAsync(stream, headers, token);
+                    if (ReadString(input.RootElement, "action") == "virtualMicrophoneUse" &&
+                        Guid.TryParseExact(ReadString(input.RootElement, "sessionId"), "D", out var lease))
+                    {
+                        var capability = await _microphone.StatusAsync(owner, lease, token);
+                        await ReplyAsync(stream, 200, new { supported = capability.Supported, active = capability.InUse }, token);
+                    }
+                    else
+                        await ReplyAsync(stream, 501, new { error = "feature_unavailable" }, token);
+                    break;
+                }
+                case "GET /v1/microphone":
+                {
+                    if (bodyLength != 0 || headers.GetValueOrDefault("Upgrade") != "piulink-microphone-v1" ||
+                        !string.Equals(headers.GetValueOrDefault("Connection"), "Upgrade", StringComparison.OrdinalIgnoreCase) ||
+                        !Guid.TryParseExact(headers.GetValueOrDefault("X-PiuLink-Session"), "D", out var lease))
+                        throw new InvalidDataException();
+                    await _microphone.ServeAsync(owner, lease, stream, token, shutdown);
+                    break;
+                }
+                case "POST /v1/displays/session":
                     if (bodyLength > 0) await stream.ReadExactlyAsync(new byte[bodyLength], token);
                     await ReplyAsync(stream, 501, new { error = "feature_unavailable" }, token);
                     break;
@@ -253,7 +278,7 @@ internal sealed class Companion(HostState state)
         return JsonDocument.Parse(bytes);
     }
 
-    private static async Task ReplyAsync(Stream stream, int status, object response, CancellationToken token)
+    internal static async Task ReplyAsync(Stream stream, int status, object response, CancellationToken token)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(response, HostState.Json);
         var reason = status switch

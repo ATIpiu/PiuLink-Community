@@ -387,6 +387,7 @@ public partial class MainWindow
                 UpdateMatteHomeSummary();
                 if (RustHostPortConfig.AdminPort != previousAdmin && ReadSunshineCredential() is { } cred)
                     _ = RestartEngineOnPortAsync(previousAdmin, cred, CancellationToken.None);
+                portStatus.Text += await FirewallStatusAsync();
             }
         };
         applyPortButton.Click += async (_, _) =>
@@ -412,7 +413,15 @@ public partial class MainWindow
             UpdateMatteHomeSummary();
             if (RustHostPortConfig.AdminPort != previousAdmin && ReadSunshineCredential() is { } cred)
                 _ = RestartEngineOnPortAsync(previousAdmin, cred, CancellationToken.None);
+            portStatus.Text += await FirewallStatusAsync();
         };
+        static async Task<string> FirewallStatusAsync()
+        {
+            var health = await new FirewallProbe(new ProcessRunner()).ApplyConfiguredPortsAsync();
+            return health.IsReady
+                ? " 防火墙规则已就绪。"
+                : $" 防火墙需要检查：{health.Summary}。{health.Detail} 请使用管理员权限运行 Host 的 set-port 命令，或按新端口调整此程序的入站规则。";
+        }
         var portRow = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 6) };
         portRow.Children.Add(customPortInput);
         applyPortButton.Margin = new Thickness(8, 0, 0, 0);
@@ -547,6 +556,14 @@ public partial class MainWindow
             : vddInstalled
                 ? (vddEnabled ? "超级隐私屏已启用" : "虚拟屏驱动已安装（当前关闭）")
                 : "尚未安装虚拟显示驱动 (MttVDD)";
+
+        var foundationDisplay = PiuLink.Host.Core.Sunshine.FoundationVirtualDisplay.Probe();
+        if (foundationDisplay == PiuLink.Host.Core.Sunshine.FoundationVirtualDisplay.ControlStatus.Ready)
+            vddStatus += " · ZakoVDD 已就绪，可选择已启用的 Zako HDR 屏幕";
+        else if (foundationDisplay == PiuLink.Host.Core.Sunshine.FoundationVirtualDisplay.ControlStatus.AccessDenied)
+            vddStatus += " · ZakoVDD 控制接口需要额外权限";
+        else if (foundationDisplay == PiuLink.Host.Core.Sunshine.FoundationVirtualDisplay.ControlStatus.Unreachable)
+            vddStatus += " · ZakoVDD 控制接口不可访问";
 
         bool micHasPackage = VirtualMicrophoneDevice.HasPackage;
         bool micReady = VirtualMicrophoneDevice.HasNativeDriver &&

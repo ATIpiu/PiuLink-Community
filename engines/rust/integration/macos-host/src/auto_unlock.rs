@@ -74,7 +74,7 @@ impl Drop for ActiveGuard {
 
 pub(crate) fn valid_credential(credential: &str) -> bool {
     !credential.is_empty()
-        && credential.chars().count() <= MAX_CREDENTIAL_CHARS
+        && credential.encode_utf16().count() <= MAX_CREDENTIAL_CHARS
         && !credential.contains('\0')
 }
 
@@ -127,6 +127,7 @@ fn run_sequence(credential: Zeroizing<String>) {
         // Shift wakes the lock screen UI without typing a character or re-sleeping like Escape.
         if let Err(err) = crate::input::Input::send_auto_unlock_key(KVK_SHIFT, 0) {
             eprintln!("Auto-unlock wake key could not be delivered: {err}");
+            return;
         }
         thread::sleep(Duration::from_millis(350));
         if !can_auto_unlock() {
@@ -143,8 +144,7 @@ fn run_sequence(credential: Zeroizing<String>) {
         }
         if let Err(err) = crate::input::Input::send_auto_unlock_text(&credential) {
             eprintln!("Auto-unlock credential input rejected: {err}");
-            thread::sleep(Duration::from_millis(250));
-            continue;
+            return;
         }
         thread::sleep(Duration::from_millis(120));
         if !can_auto_unlock() {
@@ -173,6 +173,8 @@ mod tests {
         assert!(valid_credential(&max_len));
         let over_len = "a".repeat(MAX_CREDENTIAL_CHARS + 1);
         assert!(!valid_credential(&over_len));
+        assert!(valid_credential(&"💬".repeat(64)));
+        assert!(!valid_credential(&"💬".repeat(65)));
     }
 
     #[test]

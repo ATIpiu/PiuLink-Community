@@ -91,7 +91,7 @@ try
             using (var identity = state.LoadCertificate()) { }
             using (var log = new LocalLog(Path.Combine(data, "logs")))
             using (var transfers = new FileTransferServer(state.ValidateTransfer, log, state.IsPaired,
-                state.LoadCertificate, state.Inbox, useIpv6: false))
+                state.LoadCertificate, state.Inbox))
             {
                 if (!transfers.Start()) throw new IOException($"Cannot listen on TCP {FileTransferServer.Port}.");
                 using var registration = CancellationTokenSource.CreateLinkedTokenSource(token);

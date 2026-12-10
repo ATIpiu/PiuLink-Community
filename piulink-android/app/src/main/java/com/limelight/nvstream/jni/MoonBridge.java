@@ -113,6 +113,7 @@ public class MoonBridge {
     public static final short LI_CCAP_GYRO            = 0x20;
     public static final short LI_CCAP_BATTERY_STATE   = 0x40;
     public static final short LI_CCAP_RGB_LED         = 0x80;
+    public static final short LI_CCAP_DUALSENSE_IDENTITY = 0x0400;
 
     public static final byte LI_MOTION_TYPE_ACCEL = 0x01;
     public static final byte LI_MOTION_TYPE_GYRO  = 0x02;
@@ -438,6 +439,7 @@ public class MoonBridge {
     public static native int getPendingAudioDuration();
 
     public static native int getPendingVideoFrames();
+    public static native boolean readVideoFrameProgress(long[] counts);
 
     public static native int testClientConnectivity(String testServerHostName, int referencePort, int testFlags);
 

@@ -180,8 +180,9 @@ fn execute(args: &[String], cancel: &AtomicBool) -> Result<u8, Error> {
             })?;
         }
         ["displays", target] => {
-            let (address, _route) = resolve(profiles::target(target)?, cancel)?;
-            let inventory = stream::display_inventory(&address, cancel)?;
+            let (address, route) = resolve(profiles::target(target)?, cancel)?;
+            let forwarded = route.as_ref().and_then(invite::Route::forwarded_companion_port);
+            let inventory = stream::display_inventory(&address, forwarded, cancel)?;
             if json_output {
                 print_json(&inventory.cli_json())?;
             } else {
@@ -392,12 +393,12 @@ fn play(
         devices::routes::StreamRoute {
             address,
             tunnel,
+            expected_host: None,
             paired_peer: None,
             route_id: None,
         }
     };
     let address = &route.address;
-    let unlock_credential = profile.and_then(|id| crate::devices::unlock_store::load(id).ok().flatten());
     let one_time_requested = AtomicBool::new(false);
     eprintln!("Streaming {app} from {address}. Close the window or press Ctrl+C to disconnect.");
     match stream::run(
@@ -409,11 +410,12 @@ fn play(
             settings: &settings,
             privacy,
             label: label.as_deref(),
-            unlock_credential: unlock_credential.as_deref().map(String::as_str),
+            unlock_profile: profile,
             invite: route.tunnel.as_ref().map(stream::InviteAccess::from_route),
             auto_reconnect: false,
             report_route_failure: false,
             reconnect_to: None,
+            expected_host: route.expected_host,
             paired_route: route.paired_peer.as_ref(),
             reconfigure: None,
             reconfigure_app_id: None,
@@ -616,7 +618,7 @@ fn confirm_log_upload(preview_json: &str, assume_yes: bool) -> Result<bool, Erro
     let mut err = io::stderr().lock();
     writeln!(
         err,
-        "Privacy notice: The upload contains ONLY app metadata (version, coarse environment, and sanitized event codes). No usernames, hostnames, IP addresses, passwords, keys, invite links, or file paths are included."
+        "The upload includes app metadata, allowlisted events and your description. Review your description for private information."
     )
     .map_err(output_error)?;
     writeln!(err, "--- Sanitized Diagnostic Payload Preview ---").map_err(output_error)?;
@@ -687,7 +689,7 @@ fn diagnose(options: &[&str], trailing_json: bool, cancel: &AtomicBool) -> Resul
         "recentEvents": events,
     });
     if flags.json {
-        print_json(&report)?;
+        if !flags.upload && !flags.dry_run { print_json(&report)?; }
     } else {
         outln(format_args!("=== PiuLink Client App-Only Diagnostics ==="))?;
         outln(format_args!("Version: {} | {}", report["version"].as_str().unwrap_or(""), env))?;
@@ -704,14 +706,14 @@ fn diagnose(options: &[&str], trailing_json: bool, cancel: &AtomicBool) -> Resul
         outln(format_args!("Recent sanitized events: {}", events.len()))?;
     }
     if flags.upload || flags.dry_run {
-        return execute_consent_upload(&exe, flags.description, flags.yes, flags.dry_run, flags.json);
+        return execute_consent_upload(&exe, flags.description, flags.yes, flags.dry_run, flags.json, Some(&report));
     }
     Ok(0)
 }
 
 fn upload_logs(options: &[&str], trailing_json: bool) -> Result<u8, Error> {
     let flags = parse_diag_flags(options, trailing_json, false)?;
-    execute_consent_upload(&exe_path(), flags.description, flags.yes, flags.dry_run, flags.json)
+    execute_consent_upload(&exe_path(), flags.description, flags.yes, flags.dry_run, flags.json, None)
 }
 
 fn execute_consent_upload(
@@ -720,20 +722,25 @@ fn execute_consent_upload(
     assume_yes: bool,
     dry_run: bool,
     json_output: bool,
+    report: Option<&serde_json::Value>,
 ) -> Result<u8, Error> {
+    let write_result = |mut result: serde_json::Value| {
+        if let Some(report) = report { result["report"] = report.clone(); }
+        print_json(&result)
+    };
     let preview = settings::preview_diagnostics_json(exe, description)?;
     if dry_run {
         if json_output {
             let payload: serde_json::Value = serde_json::from_str(&preview)
                 .map_err(|e| Error::Operation(format!("Could not parse diagnostic preview ({e}).")))?;
-            print_json(&json!({
+            write_result(json!({
                 "dryRun": true,
                 "scope": "app-only",
-                "privacyGuarantee": "Contains only app metadata (version, coarse environment summary, and allowlisted sanitized event codes). No usernames, hostnames, IP addresses, passwords, keys, invite links, or file paths.",
+                "privacyGuarantee": "Includes app metadata, allowlisted events and the description you provided. Review the description for private information before uploading.",
                 "payload": payload,
             }))?;
         } else {
-            outln(format_args!("Privacy notice: Dry run only; nothing uploaded. Contains ONLY app metadata and sanitized events."))?;
+            outln(format_args!("Local preview. Review the description before uploading."))?;
             outln(format_args!("{preview}"))?;
         }
         return Ok(0);
@@ -749,13 +756,13 @@ fn execute_consent_upload(
     if !confirmed {
         eprintln!("Diagnostic upload cancelled by user.");
         if json_output {
-            print_json(&json!({ "uploaded": false, "cancelled": true }))?;
+            write_result(json!({ "uploaded": false, "cancelled": true }))?;
         }
         return Ok(0);
     }
-    let receipt = settings::upload_diagnostics(exe, description)?;
+    let receipt = settings::upload_diagnostics(&preview)?;
     if json_output {
-        print_json(&json!({ "uploaded": true, "receipt": receipt }))?;
+        write_result(json!({ "uploaded": true, "receipt": receipt }))?;
     } else {
         outln(format_args!("Uploaded app-only diagnostic report. Receipt ID: {receipt}"))?;
     }

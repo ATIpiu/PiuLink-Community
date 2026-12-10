@@ -434,8 +434,32 @@ pub async fn rendezvous_v3_with_deps(
         return Ok(RendezvousOutcome::FallbackToV2);
     }
 
-    // If VPS advertised extra STUN servers and we had none or wanted secondary verification,
-    // we could probe here; for now keep initial candidates and start punching.
+    // The server's alternate list arrives after the initial hello. Probe before handing
+    // this socket to the packet reader so they cannot consume each other's replies.
+    if probe.v4_srflx.is_empty() && !ack.extra_stun.is_empty() {
+        if let Some(sock) = probe.v4_sock.as_deref() {
+            let primary = probe.primary_stun_v4.map(|addr| addr.ip())
+                .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+            let extra = async {
+                let server = crate::stun::resolve_extra_stun_v4(&ack.extra_stun, primary).await?;
+                crate::stun::probe_binding(sock, server, &[150, 250]).await
+            };
+            if let Ok(Some(addr)) = tokio::time::timeout(Duration::from_millis(800), extra).await {
+                let candidate = SignalCandidate {
+                    id: local_cands.iter().map(|candidate| candidate.id).max().unwrap_or(0) + 1,
+                    kind: CandidateKind::SrflxV4,
+                    addr,
+                    pri: 120,
+                };
+                local_cands.push(candidate.clone());
+                probe.v4_srflx.push(addr);
+                let signal = sig.clone();
+                tokio::spawn(async move {
+                    let _ = signal.send_candidates(&CandidatesPayload { candidates: vec![candidate] }).await;
+                });
+            }
+        }
+    }
     let (pkt_tx, mut pkt_rx) = mpsc::unbounded_channel::<IncomingPacket>();
     let mut pool = SocketPool::new(crypto.clone(), pkt_tx);
 
@@ -486,6 +510,11 @@ pub async fn rendezvous_v3_with_deps(
                 .close_all_except(Some(sock_idx))
                 .await
                 .ok_or_else(|| "missing winning socket".to_string())?;
+            // A nomination can finish during a low-TTL discovery wave. All probing
+            // tasks have stopped, so subsequent traffic must use the data-plane TTL.
+            if local.is_ipv4() {
+                sock.set_ttl_v4(64).map_err(|e| format!("restore data socket TTL: {e}"))?;
+            }
             let conn = Arc::new(PunchedConn {
                 sock,
                 local,
@@ -705,13 +734,13 @@ async fn run_punch_loop(
 
     loop {
         if stopping.load(Ordering::Acquire) {
-            abort_all(&mut stage0_tasks);
-            abort_all(&mut spray_tasks);
+            abort_all(&mut stage0_tasks).await;
+            abort_all(&mut spray_tasks).await;
             return Err("cancelled".into());
         }
         if tokio::time::Instant::now() >= deadline {
-            abort_all(&mut stage0_tasks);
-            abort_all(&mut spray_tasks);
+            abort_all(&mut stage0_tasks).await;
+            abort_all(&mut spray_tasks).await;
             return Err(format!(
                 "direct punch v3 timed out (local={:?}, remote={:?})",
                 probe.profile.v4_kind,
@@ -944,7 +973,7 @@ async fn run_punch_loop(
                 } else if stage == 1 && now >= stage_timer && !opts.disable_sym_birthday && !stage2_done {
                     stage = 2;
                     stage2_done = true;
-                    abort_all(&mut spray_tasks);
+                    abort_all(&mut spray_tasks).await;
                     if probe.profile.v4_kind.is_easy_sym() && r_hello.nat.v4_kind.is_easy_sym() {
                         let anchor = refresh_for_kind(factory.as_ref(), probe)
                             .await
@@ -1041,14 +1070,14 @@ async fn run_punch_loop(
             ev = sig_rx.recv() => {
                 match ev {
                     Some(PeerSignalEvent::PeerFallbackV2) | Some(PeerSignalEvent::V3Unsupported) => {
-                        abort_all(&mut stage0_tasks);
-                        abort_all(&mut spray_tasks);
+                        abort_all(&mut stage0_tasks).await;
+                        abort_all(&mut spray_tasks).await;
                         return Ok(WinResult::FallbackToV2);
                     }
                     Some(PeerSignalEvent::Closed(msg)) => {
                         if remote_hello.is_none() {
-                            abort_all(&mut stage0_tasks);
-                            abort_all(&mut spray_tasks);
+                            abort_all(&mut stage0_tasks).await;
+                            abort_all(&mut spray_tasks).await;
                             return Err(msg);
                         }
                     }
@@ -1385,8 +1414,8 @@ async fn run_punch_loop(
                         if role == Role::Source {
                             if let Some((win_idx, win_peer, _, _)) = confirming {
                                 if sock_idx == win_idx && src == win_peer {
-                                    abort_all(&mut stage0_tasks);
-                                    abort_all(&mut spray_tasks);
+                                    abort_all(&mut stage0_tasks).await;
+                                    abort_all(&mut spray_tasks).await;
                                     let fp = remote_hello
                                         .as_ref()
                                         .map(|h| h.fingerprint.clone())
@@ -1404,8 +1433,8 @@ async fn run_punch_loop(
 
                 if role == Role::Host {
                     if let Some((win_idx, win_peer)) = host_acked {
-                        abort_all(&mut stage0_tasks);
-                        abort_all(&mut spray_tasks);
+                        abort_all(&mut stage0_tasks).await;
+                        abort_all(&mut spray_tasks).await;
                         return Ok(WinResult::Won {
                             sock_idx: win_idx,
                             peer: win_peer,
@@ -1418,9 +1447,12 @@ async fn run_punch_loop(
     }
 }
 
-fn abort_all(tasks: &mut Vec<JoinHandle<()>>) {
-    for t in tasks.drain(..) {
-        t.abort();
+async fn abort_all(tasks: &mut Vec<JoinHandle<()>>) {
+    for task in tasks.iter() {
+        task.abort();
+    }
+    for task in tasks.drain(..) {
+        let _ = task.await;
     }
 }
 

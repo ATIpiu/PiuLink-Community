@@ -60,12 +60,6 @@ inline bool CurrentAdminUserSid(PSID sid) {
     return match;
 }
 
-inline bool IsSystemDrivePath(const std::wstring& path) {
-    wchar_t winDir[MAX_PATH]{};
-    const UINT len = GetWindowsDirectoryW(winDir, ARRAYSIZE(winDir));
-    return len >= 2 && path.size() >= 2 && towupper(path[0]) == towupper(winDir[0]);
-}
-
 inline bool TrustedInstallerPrincipal(PSID sid, bool inheritedCreator = false) {
     if (IsWellKnownSid(sid, WinBuiltinAdministratorsSid) || IsWellKnownSid(sid, WinLocalSystemSid) ||
         (inheritedCreator && IsWellKnownSid(sid, WinCreatorOwnerSid)) ||
@@ -78,7 +72,7 @@ inline bool TrustedInstallerPrincipal(PSID sid, bool inheritedCreator = false) {
     return trusted;
 }
 
-inline bool ProtectedDirectory(HANDLE directory, bool installParent, bool allowInheritedNonSystemAcl = false) {
+inline bool ProtectedDirectory(HANDLE directory, bool installParent) {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     PSID owner = nullptr;
     PACL acl = nullptr;
@@ -97,14 +91,9 @@ inline bool ProtectedDirectory(HANDLE directory, bool installParent, bool allowI
         }
         const auto& header = *static_cast<ACE_HEADER*>(raw);
         const bool inheritOnly = (header.AceFlags & INHERIT_ONLY_ACE) != 0;
-        const bool inherited = (header.AceFlags & INHERITED_ACE) != 0;
         if (inheritOnly && (!installParent || !(header.AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)))) continue;
         if (header.AceType == ACCESS_ALLOWED_ACE_TYPE) {
             auto& ace = *static_cast<ACCESS_ALLOWED_ACE*>(raw);
-            // Non-system Windows NTFS drives (e.g. D:\) grant Authenticated Users:(OI)(CI)(M) by default.
-            // The elevated MSI breaks inheritance (/inheritance:r) and locks down the installed directory.
-            if (allowInheritedNonSystemAcl && inherited && IsWellKnownSid(&ace.SidStart, WinAuthenticatedUserSid))
-                continue;
             const DWORD mask = installParent ? write : replace;
             if ((ace.Mask & mask) && !TrustedInstallerPrincipal(&ace.SidStart, inheritOnly))
                 protectedDirectory = false;
@@ -134,8 +123,6 @@ inline bool SafeInstallFolder(std::wstring& path) {
         !GetVolumeInformationW(drive.c_str(), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) ||
         !(flags & FILE_PERSISTENT_ACLS)) return false;
 
-    const bool nonSystemDrive = !IsSystemDrivePath(path);
-
     // Walk from the drive down. Ancestors may allow creating unrelated folders,
     // but no unprivileged user may replace a component of the chosen path.
     size_t end = 3;
@@ -147,9 +134,9 @@ inline bool SafeInstallFolder(std::wstring& path) {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (directory == INVALID_HANDLE_VALUE) {
-            // The existing parent already passed checks.
-            // The elevated MSI locks down the newly created folder with a protected DACL.
-            safe = GetLastError() == ERROR_FILE_NOT_FOUND && parent != INVALID_HANDLE_VALUE;
+            // The parent must pass the inheritance check for children the installer creates.
+            safe = GetLastError() == ERROR_FILE_NOT_FOUND && parent != INVALID_HANDLE_VALUE &&
+                   ProtectedDirectory(parent, true);
             break;
         }
         if (parent != INVALID_HANDLE_VALUE) CloseHandle(parent);
@@ -158,11 +145,7 @@ inline bool SafeInstallFolder(std::wstring& path) {
         if (!GetFileInformationByHandle(directory, &info) ||
             !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
             (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) break;
-        // A drive root (e.g. D:\) cannot be renamed/replaced, and non-system NTFS roots
-        // ship with Authenticated Users:(OI)(CI)(M) by default on Windows.
-        const bool isDriveRoot = (end == 3);
-        if (!(isDriveRoot && nonSystemDrive) &&
-            !ProtectedDirectory(directory, end == path.size(), nonSystemDrive)) break;
+        if (!ProtectedDirectory(directory, end == path.size())) break;
         if (end == path.size()) {
             safe = true;
             break;

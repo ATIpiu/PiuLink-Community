@@ -21,7 +21,10 @@ static size_t frameCount;
 static Frame *assembling;
 static bool needsKeyframe;
 static bool hasFirstFrame;
-static uint32_t firstFrameNumber;
+static uint32_t timelineFrameNumber;
+static uint64_t timelinePositionUs;
+static uint32_t lastPresentedFrameNumber;
+static uint64_t lastPresentationUs;
 static unsigned frameRate;
 static uint8_t colorSpace;
 static CONNECTION_LISTENER_CALLBACKS connectionCallbacks;
@@ -78,11 +81,14 @@ static int submitFragment(void *context, const uint8_t *bytes, size_t size, int3
     if (type == BUFFER_TYPE_PICDATA) {
         if ((needsKeyframe && kind != FRAME_TYPE_IDR) || frameCount == maxFrames) goto needKeyframe;
         if (!hasFirstFrame) {
-            firstFrameNumber = (uint32_t)number;
+            timelineFrameNumber = (uint32_t)number;
+            timelinePositionUs = 0;
             hasFirstFrame = true;
         }
-        uint32_t offset = (uint32_t)number - firstFrameNumber;
-        assembling->unit.presentationTimeUs = (uint64_t)offset * 1000000 / frameRate;
+        uint32_t offset = (uint32_t)number - timelineFrameNumber;
+        assembling->unit.presentationTimeUs = timelinePositionUs + (uint64_t)offset * 1000000 / frameRate;
+        lastPresentedFrameNumber = (uint32_t)number;
+        lastPresentationUs = assembling->unit.presentationTimeUs;
         assembling->unit.bufferList = assembling->entries;
         for (size_t i = 1; i < assembling->entryCount; i++) {
             assembling->entries[i - 1].next = &assembling->entries[i];
@@ -239,6 +245,10 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
 void PLUpdateRustFrameRate(int fps) {
     if (fps <= 0) return;
     pthread_mutex_lock(&frameLock);
+    if (hasFirstFrame && frameRate != (unsigned)fps) {
+        timelinePositionUs = lastPresentationUs;
+        timelineFrameNumber = lastPresentedFrameNumber;
+    }
     frameRate = (unsigned)fps;
     pthread_mutex_unlock(&frameLock);
 }

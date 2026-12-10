@@ -163,15 +163,16 @@ enum HostUpdateKind {
 }
 
 enum UiEvent {
+    OpenHostAccess,
     DevicesLoaded(Result<Vec<Device>, String>),
-    Prompt(Prompt, std_mpsc::Sender<Answer>),
-    Status(String),
+    Prompt(u64, Prompt, std_mpsc::Sender<Answer>),
+    Status(u64, String),
     Activity(Device),
     StreamFinished {
         serial: u64,
         result: Result<Reply, String>,
     },
-    ActionFinished(Result<Reply, String>),
+    ActionFinished(u64, Result<Reply, String>),
     QrImported(Result<qr_import::Import, &'static str>),
     LocalHost {
         gen: u64,
@@ -195,7 +196,7 @@ enum UiEvent {
         notice: &'static str,
         clear_passwords: bool,
     },
-    FileStatus(String),
+    FileStatus(Arc<AtomicBool>, String),
     FileProgress {
         id: u64,
         progress: f64,
@@ -203,19 +204,21 @@ enum UiEvent {
         status: TransferStatus,
     },
     ReceiverStarted {
+        request: Arc<AtomicBool>,
         device_name: String,
         receiver: ActiveFileReceiver,
     },
-    ReceiverError(String),
-    SshOutput(String),
+    ReceiverError(Arc<AtomicBool>, String),
+    SshOutput(u64, String),
     SshStatus {
+        session: u64,
         connected: bool,
         message: String,
         trust_required: Option<(SshProfile, HostKeyPin)>,
     },
     SshPublicKey(Result<String, String>),
     LogsLoaded(Result<String, String>),
-    DiagnosticsPreviewReady(Result<String, String>),
+    DiagnosticsPreviewReady(String, Result<String, String>),
     DiagnosticsUploaded(Result<String, String>),
     SkillExported(Result<Option<String>, String>),
     TransferFilesPicked {
@@ -223,10 +226,12 @@ enum UiEvent {
         paths: Result<Vec<PathBuf>, String>,
     },
     UpdateChecked(Result<Option<UpdateRelease>, String>),
-    UpdatePrepared(Result<(String, PathBuf), String>),
+    UpdatePrepared(Result<(String, settings::PreparedUpdate), String>),
+    UpdateOpened(Result<(), String>),
     HostCodecModesLoaded {
         device_key: String,
         codec_modes: Option<u32>,
+        gamepad_modes: Vec<&'static str>,
     },
 }
 
@@ -307,11 +312,14 @@ struct MatteUiState {
     transfer_serial: u64,
     file_picker_busy: bool,
     qr_import_busy: bool,
-    receiver: Arc<Mutex<Option<ActiveFileReceiver>>>,
+    receiver: Option<ActiveFileReceiver>,
+    receiver_request: Option<Arc<AtomicBool>>,
     receiver_port: Option<u16>,
     receiver_device: String,
 
     // SSH
+    ssh_device: String,
+    ssh_serial: u64,
     ssh_host: String,
     ssh_port: String,
     ssh_user: String,
@@ -332,7 +340,9 @@ struct MatteUiState {
     host_audio_exclude_input: String,
     draft_settings: StreamSettings,
     draft_display: Option<String>,
+    privacy_target: Option<String>,
     host_codec_modes: std::collections::HashMap<String, u32>,
+    host_gamepad_modes: std::collections::HashMap<String, Vec<&'static str>>,
     custom_port_enabled: bool,
     custom_port_input: String,
     custom_port_error: String,
@@ -350,7 +360,7 @@ struct MatteUiState {
     update_busy: bool,
     update_status: String,
     update_release: Option<UpdateRelease>,
-    update_prepared_path: Option<PathBuf>,
+    prepared_update: Option<settings::PreparedUpdate>,
 
     // Toast
     toast: String,
@@ -436,9 +446,12 @@ impl MatteUiState {
             transfer_serial: 0,
             file_picker_busy: false,
             qr_import_busy: false,
-            receiver: Arc::new(Mutex::new(None)),
+            receiver: None,
+            receiver_request: None,
             receiver_port: None,
             receiver_device: String::new(),
+            ssh_device: String::new(),
+            ssh_serial: 0,
             ssh_host: String::new(),
             ssh_port: "22".to_string(),
             ssh_user: String::new(),
@@ -464,7 +477,9 @@ impl MatteUiState {
             host_audio_exclude_input: load_audio_exclude_processes(),
             draft_settings: crate::devices::load_default_stream_settings(),
             draft_display: None,
+            privacy_target: None,
             host_codec_modes: std::collections::HashMap::new(),
+            host_gamepad_modes: std::collections::HashMap::new(),
             custom_port_enabled: crate::devices::custom_port().is_some(),
             custom_port_input: crate::devices::configured_default_port().to_string(),
             custom_port_error: String::new(),
@@ -482,7 +497,7 @@ impl MatteUiState {
             update_busy: false,
             update_status: String::new(),
             update_release: None,
-            update_prepared_path: None,
+            prepared_update: None,
             toast: String::new(),
             toast_visible: false,
             toast_serial: 0,
@@ -509,7 +524,62 @@ impl MatteUiState {
         }
     }
 
+    fn pending_for_current_work(&self, serial: u64, prompt: Prompt, tx: std_mpsc::Sender<Answer>) -> Option<PendingPrompt> {
+        let mut pending = PendingPrompt { prompt, reply: Some(tx), password_input: Zeroizing::default() };
+        if self.busy && serial == self.connect_serial {
+            return Some(pending);
+        }
+        pending.prompt.text.zeroize();
+        None
+    }
+
+    fn disconnect_ssh(&mut self) {
+        self.ssh_serial = self.ssh_serial.wrapping_add(1);
+        if let Some(cancel) = self.ssh_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.ssh_input_tx = None;
+        self.ssh_pending_trust = None;
+        self.ssh_connected = false;
+        self.ssh_connecting = false;
+    }
+
+    fn open_ssh_device(&mut self, target: &str) -> bool {
+        self.modal = ModalKind::Ssh;
+        if self.ssh_device == target {
+            return false;
+        }
+        self.disconnect_ssh();
+        self.ssh_device = target.to_owned();
+        self.ssh_lines.clear();
+        self.ssh_status.clear();
+        self.ssh_cmd.clear();
+        true
+    }
+
+    fn stop_receiver(&mut self) {
+        if let Some(request) = self.receiver_request.take() {
+            request.store(true, Ordering::Release);
+        }
+        self.receiver = None;
+        self.receiver_port = None;
+        self.receiver_device.clear();
+    }
+
+    fn begin_receiver(&mut self, device_name: &str) -> Arc<AtomicBool> {
+        self.stop_receiver();
+        let request = Arc::new(AtomicBool::new(false));
+        self.receiver_request = Some(Arc::clone(&request));
+        self.receiver_device = device_name.to_owned();
+        request
+    }
+
+    fn is_current_receiver(&self, request: &Arc<AtomicBool>) -> bool {
+        self.receiver_request.as_ref().is_some_and(|current| Arc::ptr_eq(current, request))
+    }
+
     fn cancel_active_work(&mut self) {
+        self.connect_serial = self.connect_serial.wrapping_add(1);
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -533,6 +603,127 @@ impl Drop for InstanceMutex {
     }
 }
 
+unsafe extern "system" fn activation_proc(
+    hwnd: HWND, message: u32, wparam: usize, lparam: isize, id: usize, data: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
+    let sender = data as *mut tokio_mpsc::UnboundedSender<UiEvent>;
+    if message == crate::window::ACTIVATE {
+        if wparam == 1 { let _ = (*sender).send(UiEvent::OpenHostAccess); }
+        return 0;
+    }
+    if message == WM_NCDESTROY {
+        windows_sys::Win32::UI::WindowsAndMessaging::RemovePropW(hwnd, WINDOW_MARKER);
+        RemoveWindowSubclass(hwnd, Some(activation_proc), id);
+        drop(Box::from_raw(sender));
+    }
+    DefSubclassProc(hwnd, message, wparam, lparam)
+}
+
+const WINDOW_MARKER: windows_sys::core::PCWSTR = windows_sys::w!("PiuLink.NativeController.Window");
+
+unsafe extern "system" fn find_controller(hwnd: HWND, result: isize) -> i32 {
+    if !windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(hwnd, WINDOW_MARKER).is_null() {
+        *(result as *mut HWND) = hwnd;
+        return 0;
+    }
+    1
+}
+
+fn install_activation_handler(hwnd: HWND, tx: tokio_mpsc::UnboundedSender<UiEvent>) {
+    let sender = Box::into_raw(Box::new(tx));
+    unsafe {
+        if windows_sys::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(activation_proc), 1, sender as usize) == 0 {
+            drop(Box::from_raw(sender));
+        } else {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(hwnd, WINDOW_MARKER, 1usize as _);
+        }
+    }
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+
+    #[test]
+    fn opening_another_ssh_device_retires_the_prior_terminal() {
+        let (event_tx, _) = tokio_mpsc::unbounded_channel();
+        let mut state = MatteUiState::new(PathBuf::new(), event_tx, false);
+        assert!(state.open_ssh_device("device-A"));
+        let (stdin, mut input) = tokio_mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.ssh_cancel = Some(cancel.clone());
+        state.ssh_input_tx = Some(SshInputChannel(stdin));
+        state.ssh_connected = true;
+        state.ssh_lines.push("A terminal".into());
+        let first = state.ssh_serial;
+        assert!(!state.open_ssh_device("device-A"));
+        assert!(state.ssh_connected);
+        assert!(state.open_ssh_device("device-B"));
+        assert_ne!(state.ssh_serial, first);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(!state.ssh_connected);
+        assert_eq!(input.blocking_recv(), None);
+        assert!(state.ssh_lines.is_empty());
+        assert_eq!(derive_device_name("", "[2001:db8::1]:47989"), "2001:db8::1");
+    }
+
+    #[test]
+    fn receiver_switch_and_stop_invalidate_queued_callbacks() {
+        let (ui, _) = tokio_mpsc::unbounded_channel();
+        let mut state = MatteUiState::new(PathBuf::new(), ui, false);
+        let first = state.begin_receiver("A");
+        let second = state.begin_receiver("B");
+        assert!(first.load(Ordering::Acquire));
+        assert!(!state.is_current_receiver(&first));
+        assert!(state.is_current_receiver(&second));
+        assert_eq!(state.receiver_device, "B");
+        state.stop_receiver();
+        assert!(second.load(Ordering::Acquire));
+        assert!(!state.is_current_receiver(&second));
+        assert!(state.receiver_port.is_none());
+    }
+
+    #[test]
+    fn cancelled_operation_cannot_display_a_prompt_in_the_next_connection() {
+        let (ui, _) = tokio_mpsc::unbounded_channel();
+        let mut state = MatteUiState::new(PathBuf::new(), ui, false);
+        state.busy = true;
+        let old = state.connect_serial;
+        state.cancel_active_work();
+        state.busy = true;
+        let prompt = || Prompt { id: 1, kind: "authorize".into(), host: "fixture".into(), fingerprint: String::new(),
+            status: String::new(), sequence: None, text: None };
+        let (tx, rx) = std_mpsc::channel();
+        assert!(state.pending_for_current_work(old, prompt(), tx).is_none());
+        assert_eq!(rx.recv().unwrap().decision, "cancel");
+        let (tx, rx) = std_mpsc::channel();
+        let current = state.pending_for_current_work(state.connect_serial, prompt(), tx);
+        assert!(current.is_some());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn running_controller_receives_local_access_navigation() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SendMessageW};
+        unsafe {
+            let hwnd = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), 0, 0, 0, 1, 1,
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), null());
+            assert!(!hwnd.is_null());
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            install_activation_handler(hwnd, tx);
+            let mut found: HWND = std::ptr::null_mut();
+            assert_eq!(find_controller(hwnd, (&mut found as *mut HWND) as isize), 0);
+            assert_eq!(found, hwnd);
+            SendMessageW(hwnd, crate::window::ACTIVATE, 1, 0);
+            assert!(matches!(rx.try_recv(), Ok(UiEvent::OpenHostAccess)));
+            DestroyWindow(hwnd);
+            assert!(rx.is_closed());
+        }
+    }
+}
+
 pub fn run_matte_window() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -541,15 +732,22 @@ pub fn run_matte_window() {
     let mutex = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
     if !mutex.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         unsafe { CloseHandle(mutex) };
-        let title = wide("PiuLink");
-        for _ in 0..15 {
-            let existing = unsafe { FindWindowW(null(), title.as_ptr()) };
+        let classic_name = wide("PiuLinkRustClient");
+        let open_host = std::env::args_os().any(|arg| arg == "--local-access" || arg == "--host");
+        for _ in 0..60 {
+            let mut existing = unsafe { FindWindowW(classic_name.as_ptr(), null()) };
+            if existing.is_null() {
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows(Some(find_controller), (&mut existing as *mut HWND) as isize) };
+            }
             if !existing.is_null() {
                 unsafe {
                     if IsIconic(existing) != 0 {
                         ShowWindow(existing, SW_RESTORE);
                     }
                     SetForegroundWindow(existing);
+                    if open_host {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(existing, crate::window::ACTIVATE, 1, 0);
+                    }
                 }
                 return;
             }
@@ -715,14 +913,6 @@ fn open_external_url(url: &str) {
     spawn_open_url(url.to_owned());
 }
 
-fn spawn_open_local_path(path: PathBuf) {
-    let target = path.to_string_lossy().into_owned();
-    if target.is_empty() {
-        return;
-    }
-    spawn_open_url(target);
-}
-
 fn host_executable(exe_path: &Path) -> Option<PathBuf> {
     Some(
         exe_path
@@ -845,16 +1035,9 @@ fn spawn_load_devices(state: Signal<MatteUiState>) {
 }
 
 fn spawn_background_receiver(mut state: Signal<MatteUiState>, target: String, device_name: String) {
-    let (tx, existing) = {
-        let s = state.read();
-        (s.tx.clone(), Arc::clone(&s.receiver))
-    };
-    if let Ok(mut guard) = existing.lock() {
-        *guard = None;
-    }
-    state.write().receiver_port = None;
+    let tx = state.read().tx.clone();
+    let cancel = state.write().begin_receiver(&device_name);
     std::thread::spawn(move || {
-        let cancel = AtomicBool::new(false);
         let result = (|| -> Result<ActiveFileReceiver, String> {
             let inbox = files::inbox()?;
             let resolved = crate::devices::routes::resolve_for_stream(&target, &cancel)?;
@@ -865,25 +1048,30 @@ fn spawn_background_receiver(mut state: Signal<MatteUiState>, target: String, de
                 None => FileSession::open(&resolved.address, tunnel, &cancel)?,
             };
             let saved_tx = tx.clone();
+            let saved_request = Arc::clone(&cancel);
             let listener = session.start_receiver(&inbox, &cancel, move |path| {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let kind = if path.is_dir() { "文件夹" } else { "文件" };
-                let _ = saved_tx.send(UiEvent::FileStatus(format!("已接收{kind}: {name}")));
+                let _ = saved_tx.send(UiEvent::FileStatus(Arc::clone(&saved_request), format!("已接收{kind}: {name}")));
             })?;
             Ok(ActiveFileReceiver {
                 listener,
                 _route: route,
             })
         })();
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
         match result {
             Ok(receiver) => {
                 let _ = tx.send(UiEvent::ReceiverStarted {
+                    request: cancel,
                     device_name,
                     receiver,
                 });
             }
             Err(err) => {
-                let _ = tx.send(UiEvent::ReceiverError(err));
+                let _ = tx.send(UiEvent::ReceiverError(cancel, err));
             }
         }
     });
@@ -917,9 +1105,18 @@ fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
     }
     std::thread::spawn(move || {
         let cancel = AtomicBool::new(false);
-        let codec_modes = crate::devices::routes::resolve_for_stream(&device_key, &cancel)
-            .ok()
-            .and_then(|route| {
+        let route = crate::devices::routes::resolve_for_stream(&device_key, &cancel).ok();
+        let gamepad_modes = route.as_ref().and_then(|route| {
+            let discovered;
+            let peer = if let Some(peer) = &route.paired_peer { peer } else {
+                discovered = crate::native_session::PairedHost::discover_expected_cancellable(
+                    &route.address, route.expected_host, Some(&cancel), "主机身份已变化。",
+                ).ok()?;
+                &discovered
+            };
+            crate::stream::launch::gamepad_modes(peer, &cancel).ok()
+        }).unwrap_or_default();
+        let codec_modes = route.and_then(|route| {
                 route
                     .paired_peer
                     .as_ref()
@@ -941,6 +1138,7 @@ fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
         let _ = tx.send(UiEvent::HostCodecModesLoaded {
             device_key,
             codec_modes,
+            gamepad_modes,
         });
     });
 }
@@ -959,7 +1157,9 @@ fn persist_draft_settings(mut state: Signal<MatteUiState>) {
         }
         (id, stgs, disp)
     };
-    let _ = crate::devices::save_default_stream_settings(&stgs);
+    let mut defaults = stgs.clone();
+    defaults.extras.host_gamepad.clear();
+    let _ = crate::devices::save_default_stream_settings(&defaults);
     let Some(dev_id) = dev_id else {
         return;
     };
@@ -991,13 +1191,14 @@ fn start_stream(
         .and_then(|d| d.stream_settings.clone())
         .unwrap_or_else(crate::devices::load_default_stream_settings);
     let display = dev.and_then(|d| d.display_id);
+    let privacy = s.privacy_target.as_deref() == Some(target.as_str());
     let cancel = Arc::new(AtomicBool::new(false));
     let reconfigure = Arc::new(ReconfigureControl::default());
     s.active_cancel = Some(cancel.clone());
     s.active_reconfigure = Some(reconfigure.clone());
     s.busy = true;
     s.connecting = true;
-    s.connect_serial += 1;
+    s.connect_serial = s.connect_serial.wrapping_add(1);
     s.progress = 0.16;
     s.connection_text = "正在查找可用连接线路…".to_string();
     s.error.clear();
@@ -1018,16 +1219,16 @@ fn start_stream(
                 route_id,
                 display,
                 settings,
-                privacy: false,
+                privacy,
                 reconfigure_from: None,
                 reconfigure,
             },
             &cancel,
             move |prompt, answer| {
-                let _ = prompt_tx.send(UiEvent::Prompt(prompt, answer));
+                let _ = prompt_tx.send(UiEvent::Prompt(serial, prompt, answer));
             },
             move |msg| {
-                let _ = status_tx.send(UiEvent::Status(msg));
+                let _ = status_tx.send(UiEvent::Status(serial, msg));
             },
             move |device| {
                 let _ = activity_tx.send(UiEvent::Activity(device));
@@ -1039,7 +1240,7 @@ fn start_stream(
 }
 
 fn spawn_action(mut state: Signal<MatteUiState>, action: Action, status_msg: &str) {
-    let (tx, cancel) = {
+    let (tx, cancel, serial) = {
         let mut s = state.write();
         if s.busy {
             return;
@@ -1053,14 +1254,15 @@ fn spawn_action(mut state: Signal<MatteUiState>, action: Action, status_msg: &st
         s.displays_loading = is_displays;
         s.error.clear();
         s.connection_text = status_msg.to_string();
-        (s.tx.clone(), cancel)
+        s.connect_serial = s.connect_serial.wrapping_add(1);
+        (s.tx.clone(), cancel, s.connect_serial)
     };
     std::thread::spawn(move || {
         let prompt_tx = tx.clone();
         let res = Backend::call(action, &cancel, move |prompt, answer| {
-            let _ = prompt_tx.send(UiEvent::Prompt(prompt, answer));
+            let _ = prompt_tx.send(UiEvent::Prompt(serial, prompt, answer));
         });
-        let _ = tx.send(UiEvent::ActionFinished(res));
+        let _ = tx.send(UiEvent::ActionFinished(serial, res));
     });
 }
 
@@ -1097,6 +1299,7 @@ fn App() -> Element {
         if startup_once.swap(true, Ordering::SeqCst) {
             return;
         }
+        install_activation_handler(current_hwnd(), tx_hook.clone());
         spawn_load_devices(state);
         if open_host_on_start {
             spawn_load_authorized_devices(state);
@@ -1133,6 +1336,19 @@ fn App() -> Element {
                 let mut auto_receiver_attempted = false;
                 while let Some(ev) = rx.recv().await {
                     match ev {
+                        UiEvent::OpenHostAccess => {
+                            let mut s = state.write();
+                            // A pending authentication choice must stay visible until the user answers it.
+                            if s.pending_prompt.is_none() {
+                                s.settings_scope = SettingsScope::Host;
+                                s.host_tab = HostSettingsTab::Security;
+                                s.modal = ModalKind::Settings;
+                                s.menu_open = false;
+                                drop(s);
+                                spawn_load_authorized_devices(state);
+                                spawn_load_host_languages(state);
+                            }
+                        }
                         UiEvent::DevicesLoaded(res) => match res {
                             Ok(devices) => {
                                 let first_target = devices
@@ -1163,9 +1379,11 @@ fn App() -> Element {
                                 state.write().error = err;
                             }
                         },
-                        UiEvent::Prompt(mut prompt, tx) => {
-                            if prompt.kind == "clipboard" {
-                                let incoming = prompt.text.take();
+                        UiEvent::Prompt(serial, prompt, tx) => {
+                            let Some(mut pending) = state.read().pending_for_current_work(serial, prompt, tx) else { continue; };
+                            if pending.prompt.kind == "clipboard" {
+                                let prompt = &mut pending.prompt;
+                                let incoming = Zeroizing::new(prompt.text.take());
                                 let hwnd = current_hwnd();
                                 let mut answer = Answer {
                                     id: prompt.id,
@@ -1186,20 +1404,16 @@ fn App() -> Element {
                                     answer.text = snap.text;
                                     answer.applied = snap.applied;
                                 }
-                                let _ = tx.send(answer);
+                                if let Some(reply) = pending.reply.take() { let _ = reply.send(answer); }
                             } else {
                                 let mut s = state.write();
-                                s.pending_prompt = Some(PendingPrompt {
-                                    prompt,
-                                    reply: Some(tx),
-                                    password_input: Zeroizing::new(String::new()),
-                                });
+                                s.pending_prompt = Some(pending);
                                 s.modal = ModalKind::AuthPrompt;
                             }
                         }
-                        UiEvent::Status(msg) => {
+                        UiEvent::Status(serial, msg) => {
                             let mut s = state.write();
-                            if s.connecting {
+                            if s.connect_serial == serial && s.connecting {
                                 s.connection_text = msg;
                                 s.progress = (s.progress + 0.14).min(0.9);
                             }
@@ -1279,7 +1493,8 @@ fn App() -> Element {
                             }
                             spawn_load_devices(state);
                         }
-                        UiEvent::ActionFinished(res) => {
+                        UiEvent::ActionFinished(serial, res) => {
+                            if state.read().connect_serial != serial { continue; }
                             let mut toast_msg: Option<String> = None;
                             let mut refresh_devices = false;
                             {
@@ -1540,8 +1755,10 @@ fn App() -> Element {
                                 announce(state, err);
                             }
                         },
-                        UiEvent::FileStatus(msg) => {
-                            announce(state, msg);
+                        UiEvent::FileStatus(request, msg) => {
+                            if state.read().is_current_receiver(&request) {
+                                announce(state, msg);
+                            }
                         }
                         UiEvent::FileProgress {
                             id,
@@ -1557,39 +1774,42 @@ fn App() -> Element {
                             }
                         }
                         UiEvent::ReceiverStarted {
+                            request,
                             device_name,
                             receiver,
                         } => {
-                            let port = receiver.listener.port();
-                            let slot = Arc::clone(&state.read().receiver);
-                            if let Ok(mut guard) = slot.lock() {
-                                *guard = Some(receiver);
-                            }
                             let mut s = state.write();
-                            s.receiver_port = Some(port);
-                            s.receiver_device = device_name;
+                            if s.is_current_receiver(&request) {
+                                s.receiver_port = Some(receiver.listener.port());
+                                s.receiver = Some(receiver);
+                                s.receiver_device = device_name;
+                            }
                         }
-                        UiEvent::ReceiverError(err) => {
+                        UiEvent::ReceiverError(request, err) => {
+                            if !state.read().is_current_receiver(&request) {
+                                continue;
+                            }
+                            state.write().stop_receiver();
                             if state.read().modal == ModalKind::Transfer {
                                 announce(state, err);
                             }
                         }
-                        UiEvent::SshOutput(text) => {
+                        UiEvent::SshOutput(session, text) => {
                             let mut s = state.write();
-                            for line in text.lines() {
-                                s.ssh_lines.push(line.to_string());
-                            }
-                            if s.ssh_lines.len() > 250 {
-                                let drain = s.ssh_lines.len() - 250;
-                                s.ssh_lines.drain(0..drain);
+                            if session == s.ssh_serial {
+                                s.ssh_lines = text.lines().map(str::to_owned).collect();
                             }
                         }
                         UiEvent::SshStatus {
+                            session,
                             connected,
                             message,
                             trust_required,
                         } => {
                             let mut s = state.write();
+                            if session != s.ssh_serial {
+                                continue;
+                            }
                             s.ssh_connecting = false;
                             s.ssh_connected = connected;
                             s.ssh_status = message;
@@ -1617,9 +1837,12 @@ fn App() -> Element {
                                 Err(err) => err,
                             };
                         }
-                        UiEvent::DiagnosticsPreviewReady(res) => {
+                        UiEvent::DiagnosticsPreviewReady(description, res) => {
                             let mut s = state.write();
                             s.diag_busy = false;
+                            if s.diag_desc != description {
+                                continue;
+                            }
                             match res {
                                 Ok(preview) => {
                                     s.diag_preview = preview;
@@ -1643,10 +1866,12 @@ fn App() -> Element {
                         UiEvent::HostCodecModesLoaded {
                             device_key,
                             codec_modes,
+                            gamepad_modes,
                         } => {
                             let mut should_persist = false;
                             {
                                 let mut s = state.write();
+                                s.host_gamepad_modes.insert(device_key.clone(), gamepad_modes);
                                 if let Some(modes) = codec_modes {
                                     s.host_codec_modes.insert(device_key.clone(), modes);
                                     let is_selected = s
@@ -1685,7 +1910,7 @@ fn App() -> Element {
                         UiEvent::UpdateChecked(res) => {
                             let mut s = state.write();
                             s.update_busy = false;
-                            s.update_prepared_path = None;
+                            s.prepared_update = None;
                             match res {
                                 Ok(Some(rel)) => {
                                     s.update_status = format!(
@@ -1704,17 +1929,28 @@ fn App() -> Element {
                                 }
                             }
                         }
+                        UiEvent::UpdateOpened(result) => {
+                            let mut s = state.write();
+                            s.update_busy = false;
+                            s.update_status = match result {
+                                Ok(()) => "已打开安装程序，请按向导完成升级。".into(),
+                                Err(err) => {
+                                    s.prepared_update = None;
+                                    err
+                                }
+                            };
+                        }
                         UiEvent::UpdatePrepared(res) => {
                             let mut s = state.write();
                             s.update_busy = false;
                             match res {
                                 Ok((msg, path)) => {
                                     s.update_status = msg;
-                                    s.update_prepared_path = Some(path);
+                                    s.prepared_update = Some(path);
                                 }
                                 Err(err) => {
                                     s.update_status = err;
-                                    s.update_prepared_path = None;
+                                    s.prepared_update = None;
                                 }
                             }
                         }
@@ -1946,9 +2182,8 @@ fn App() -> Element {
                                     "aria-label": "关闭",
                                     onclick: move |_| {
                                         state.write().cancel_active_work();
-                                        if let Ok(mut guard) = state.read().receiver.lock() {
-                                            *guard = None;
-                                        }
+                                        state.write().stop_receiver();
+                                        state.write().disconnect_ssh();
                                         window().close();
                                     },
                                     Icon { kind: IconKind::X, size: 16 }
@@ -2582,6 +2817,7 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
     let edit_name = dev.name.clone();
     let edit_addr = dev.address.clone();
     let ssh_addr = dev.address.clone();
+    let ssh_target = target.clone();
 
     rsx! {
         div {
@@ -2701,11 +2937,12 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                 onclick: move |_| {
                     let mut st = state.write();
                     st.menu_open = false;
-                    let host_fallback = ssh_addr
-                        .split(':')
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
+                    if !st.open_ssh_device(&ssh_target) {
+                        return;
+                    }
+                    let host_fallback = crate::devices::Endpoint::parse_persisted(&ssh_addr)
+                        .map(|endpoint| endpoint.host)
+                        .unwrap_or_default();
                     if let Some(uid) = dev_id_ssh.as_deref().and_then(|v| Uuid::parse_str(v).ok()) {
                         if let Ok(Some(prof)) = ssh_store().and_then(|store| store.profile(uid)) {
                             st.ssh_host = prof.host().to_string();
@@ -2719,9 +2956,8 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                     } else {
                         st.ssh_host = host_fallback;
                         st.ssh_port = "22".to_string();
+                        st.ssh_user = std::env::var("USERNAME").unwrap_or_default();
                     }
-                    st.ssh_pending_trust = None;
-                    st.modal = ModalKind::Ssh;
                 },
                 Icon { kind: IconKind::Terminal, size: 16 }
                 span { "SSH 终端" }
@@ -2980,7 +3216,9 @@ fn derive_device_name(name_input: &str, addr: &str) -> String {
     if addr.contains("://") {
         "受邀电脑".to_string()
     } else {
-        addr.split(':').next().unwrap_or("新电脑").to_string()
+        crate::devices::Endpoint::parse_persisted(addr)
+            .map(|endpoint| endpoint.host)
+            .unwrap_or_else(|_| "新电脑".to_owned())
     }
 }
 
@@ -4225,18 +4463,22 @@ fn start_ssh_worker(mut state: Signal<MatteUiState>, profile: SshProfile, dev_uu
     let tx = state.read().tx.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let (in_tx, mut in_rx) = tokio_mpsc::unbounded_channel::<Vec<u8>>();
-    {
+    let session_id = {
         let mut s = state.write();
+        s.disconnect_ssh();
+        s.ssh_lines.clear();
         s.ssh_connecting = true;
         s.ssh_connected = false;
         s.ssh_pending_trust = None;
         s.ssh_status = "正在建立加密 SSH 会话…".to_string();
         s.ssh_input_tx = Some(SshInputChannel(in_tx));
         s.ssh_cancel = Some(cancel.clone());
-    }
+        s.ssh_serial
+    };
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
             let _ = tx.send(UiEvent::SshStatus {
+                session: session_id,
                 connected: false,
                 message: "无法创建 SSH 运行时。".to_string(),
                 trust_required: None,
@@ -4248,6 +4490,7 @@ fn start_ssh_worker(mut state: Signal<MatteUiState>, profile: SshProfile, dev_uu
                 Ok(s) => s,
                 Err(e) => {
                     let _ = tx.send(UiEvent::SshStatus {
+                        session: session_id,
                         connected: false,
                         message: e.to_string(),
                         trust_required: None,
@@ -4262,6 +4505,7 @@ fn start_ssh_worker(mut state: Signal<MatteUiState>, profile: SshProfile, dev_uu
                 Ok(p) => p,
                 Err(e) => {
                     let _ = tx.send(UiEvent::SshStatus {
+                        session: session_id,
                         connected: false,
                         message: e.to_string(),
                         trust_required: None,
@@ -4273,6 +4517,7 @@ fn start_ssh_worker(mut state: Signal<MatteUiState>, profile: SshProfile, dev_uu
                 Ok(i) => i,
                 Err(e) => {
                     let _ = tx.send(UiEvent::SshStatus {
+                        session: session_id,
                         connected: false,
                         message: e.to_string(),
                         trust_required: None,
@@ -4284,6 +4529,7 @@ fn start_ssh_worker(mut state: Signal<MatteUiState>, profile: SshProfile, dev_uu
                 Ok(s) => s,
                 Err(ssh::Error::TrustRequired(new_pin)) => {
                     let _ = tx.send(UiEvent::SshStatus {
+                        session: session_id,
                         connected: false,
                         message: format!("请核对主机密钥指纹：{}", new_pin.fingerprint()),
                         trust_required: Some((profile, new_pin)),
@@ -4292,6 +4538,7 @@ fn start_ssh_worker(mut state: Signal<MatteUiState>, profile: SshProfile, dev_uu
                 }
                 Err(e) => {
                     let _ = tx.send(UiEvent::SshStatus {
+                        session: session_id,
                         connected: false,
                         message: e.to_string(),
                         trust_required: None,
@@ -4304,6 +4551,7 @@ fn start_ssh_worker(mut state: Signal<MatteUiState>, profile: SshProfile, dev_uu
                 Err(e) => {
                     let _ = session.close(&AtomicBool::new(false)).await;
                     let _ = tx.send(UiEvent::SshStatus {
+                        session: session_id,
                         connected: false,
                         message: e.to_string(),
                         trust_required: None,
@@ -4312,6 +4560,7 @@ fn start_ssh_worker(mut state: Signal<MatteUiState>, profile: SshProfile, dev_uu
                 }
             };
             let _ = tx.send(UiEvent::SshStatus {
+                session: session_id,
                 connected: true,
                 message: format!("已连接 {}@{}", profile.user(), profile.endpoint()),
                 trust_required: None,
@@ -4335,7 +4584,7 @@ fn start_ssh_worker(mut state: Signal<MatteUiState>, profile: SshProfile, dev_uu
                         Ok(ssh::TerminalEvent::Output(bytes)) | Ok(ssh::TerminalEvent::ErrorOutput(bytes)) => {
                             parser.process(&bytes);
                             let screen = parser.screen().contents();
-                            let _ = tx.send(UiEvent::SshOutput(screen));
+                            let _ = tx.send(UiEvent::SshOutput(session_id, screen));
                         }
                         Ok(ssh::TerminalEvent::Exit(_)) | Ok(ssh::TerminalEvent::Closed) | Err(_) => break,
                     }
@@ -4344,6 +4593,7 @@ fn start_ssh_worker(mut state: Signal<MatteUiState>, profile: SshProfile, dev_uu
             let _ = terminal.close(&AtomicBool::new(false)).await;
             let _ = session.close(&AtomicBool::new(false)).await;
             let _ = tx.send(UiEvent::SshStatus {
+                session: session_id,
                 connected: false,
                 message: "SSH 会话已断开".to_string(),
                 trust_required: None,
@@ -4441,7 +4691,8 @@ fn render_ssh_modal(mut state: Signal<MatteUiState>) -> Element {
                             st.ssh_cmd.clear();
                             c
                         };
-                        if let Some(ch) = state.read().ssh_input_tx.clone() {
+                        let channel = { let s = state.read(); s.ssh_input_tx.clone().filter(|_| s.ssh_connected) };
+                        if let Some(ch) = channel {
                             let mut bytes = cmd.into_bytes();
                             bytes.push(b'\r');
                             let _ = ch.0.send(bytes);
@@ -4452,6 +4703,7 @@ fn render_ssh_modal(mut state: Signal<MatteUiState>) -> Element {
                     label { "$" }
                     input {
                         autocomplete: "off",
+                        disabled: !connected,
                         placeholder: if connected { "输入命令并回车…" } else { "连接后输入命令…" },
                         value: "{cmd_val}",
                         oninput: move |e| { state.write().ssh_cmd = e.value(); },
@@ -4492,12 +4744,8 @@ fn render_ssh_modal(mut state: Signal<MatteUiState>) -> Element {
                     class: "p-btn p-danger",
                     onclick: move |_| {
                         let mut st = state.write();
-                        if let Some(c) = st.ssh_cancel.take() {
-                            c.store(true, Ordering::Release);
-                        }
-                        st.ssh_input_tx = None;
-                        st.ssh_connected = false;
-                        st.ssh_connecting = false;
+                        st.disconnect_ssh();
+                        st.ssh_status = "SSH 会话已断开".into();
                     },
                     "断开连接"
                 }
@@ -4510,12 +4758,16 @@ fn render_ssh_modal(mut state: Signal<MatteUiState>) -> Element {
                             let st = state.read();
                             (
                                 st.ssh_host.clone(),
-                                st.ssh_port.trim().parse::<u16>().unwrap_or(22),
+                                st.ssh_port.trim().parse::<u16>().ok().filter(|port| *port != 0),
                                 st.ssh_user.clone(),
                                 st.selected_device()
                                     .and_then(|d| d.id.as_deref())
                                     .and_then(|v| Uuid::parse_str(v).ok()),
                             )
+                        };
+                        let Some(p) = p else {
+                            announce(state, "请输入 1–65535 之间的 SSH 端口");
+                            return;
                         };
                         match SshProfile::new(&h, p, &u) {
                             Ok(profile) => start_ssh_worker(state, profile, uid),
@@ -4612,6 +4864,7 @@ fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element {
     let dev_name = dev.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "设备".to_string());
     let transfers = s.transfers.clone();
     let recv_port = s.receiver_port;
+    let recv_requested = s.receiver_request.is_some();
     let recv_dev = s.receiver_device.clone();
     let picker_busy = s.file_picker_busy;
     drop(s);
@@ -4627,19 +4880,18 @@ fn render_transfer_modal(mut state: Signal<MatteUiState>) -> Element {
                 span {
                     if let Some(port) = recv_port {
                         "本机接收监听中 · 端口 {port} ({recv_dev})"
+                    } else if recv_requested {
+                        "正在开启本机文件接收 ({recv_dev})"
                     } else {
                         "本机文件接收未启动"
                     }
                 }
-                if recv_port.is_some() {
+                if recv_requested {
                     button {
                         r#type: "button",
                         class: "p-text-button",
                         onclick: move |_| {
-                            if let Ok(mut guard) = state.read().receiver.lock() {
-                                *guard = None;
-                            }
-                            state.write().receiver_port = None;
+                            state.write().stop_receiver();
                             announce(state, "已停止接收服务");
                         },
                         "停止接收"
@@ -4872,11 +5124,15 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
     let exe_path = s.exe_path.clone();
     let dev = s.selected_device().cloned();
     let dev_id = dev.as_ref().and_then(|d| d.id.clone()).unwrap_or_default();
+    let privacy_device = dev.as_ref().map(|d| d.target().to_owned());
+    let privacy_enabled = privacy_device.is_some() && s.privacy_target == privacy_device;
     let dev_codec_modes = dev
         .as_ref()
         .and_then(|d| s.host_codec_modes.get(d.target()).copied());
     let codec_options = available_video_codecs(dev_codec_modes);
+    let gamepad_modes = dev.as_ref().and_then(|d| s.host_gamepad_modes.get(d.target())).cloned().unwrap_or_default();
     let stgs = s.draft_settings.clone();
+    let selected_gamepad = if gamepad_modes.contains(&stgs.extras.host_gamepad.as_str()) { stgs.extras.host_gamepad.clone() } else { String::new() };
     let custom_port_enabled = s.custom_port_enabled;
     let custom_port_input = s.custom_port_input.clone();
     let custom_port_error = s.custom_port_error.clone();
@@ -4893,12 +5149,11 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
     let upd_busy = s.update_busy;
     let upd_status = s.update_status.clone();
     let upd_rel = s.update_release.clone();
-    let upd_prepared_path = s.update_prepared_path.clone();
+    let prepared_update = s.prepared_update.clone();
     let busy = s.busy;
     drop(s);
 
     let ver_label = settings::installed_version_label(&exe_path);
-    let exe_diag = exe_path.clone();
     let exe_upd = exe_path.clone();
     let exe_dl = exe_path.clone();
 
@@ -5095,6 +5350,19 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                         label { class: "p-setting-row",
+                            span { "隐私屏 · 本次打开客户端期间" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: privacy_enabled,
+                                disabled: privacy_device.is_none(),
+                                title: "连接时要求主机使用虚拟屏幕并关闭物理屏幕，无法满足时停止连接",
+                                onchange: move |e| {
+                                    state.write().privacy_target = if e.checked() { privacy_device.clone() } else { None };
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
                             span { "高动态范围画面（HDR）" }
                             input {
                                 class: "p-switch",
@@ -5208,6 +5476,22 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                     state.write().draft_settings.desktop_mouse_mode = e.checked();
                                     persist_draft_settings(state);
                                 },
+                            }
+                        }
+                        if !gamepad_modes.is_empty() {
+                            label { class: "p-setting-row",
+                                span { "主机模拟手柄类型" }
+                                select {
+                                    value: selected_gamepad.clone(),
+                                    onchange: move |e| {
+                                        state.write().draft_settings.extras.host_gamepad = e.value();
+                                        persist_draft_settings(state);
+                                    },
+                                    option { value: "", "沿用主机设置" }
+                                    for mode in gamepad_modes {
+                                        option { value: mode, {match mode { "x360" => "Xbox 360", "ds4" => "DualShock 4", _ => "自动识别" }} }
+                                    }
+                                }
                             }
                         }
                         label { class: "p-setting-row",
@@ -5485,7 +5769,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                         };
                                         std::thread::spawn(move || {
                                             let res = settings::preview_diagnostics_json(&exe, &desc);
-                                            let _ = tx.send(UiEvent::DiagnosticsPreviewReady(res));
+                                            let _ = tx.send(UiEvent::DiagnosticsPreviewReady(desc, res));
                                         });
                                     },
                                     Icon { kind: IconKind::Upload, size: 15 }
@@ -5495,7 +5779,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                         } else {
                             div { class: "p-banner", style: "margin-top: 10px;",
                                 Icon { kind: IconKind::Shield, size: 16 }
-                                span { "上传前确认：仅包含应用版本、系统架构/分辨率与脱敏事件码，不包含用户名、电脑名、IP 地址、密码、邀请链接或文件路径。" }
+                                span { "请核对下面的报告。报告包含应用版本、系统信息、诊断事件和你填写的描述。请确认描述中没有私人信息。" }
                             }
                             pre { class: "p-log-box", "{diag_preview}" }
                             div { class: "p-inline-actions",
@@ -5515,16 +5799,17 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                     class: "p-btn p-primary",
                                     disabled: diag_busy,
                                     onclick: move |_| {
-                                        let desc = state.read().diag_desc.clone();
-                                        let exe = exe_diag.clone();
-                                        let tx = state.read().tx.clone();
-                                        {
+                                        let (preview, tx) = {
                                             let mut st = state.write();
+                                            if !st.diag_confirm_open || st.diag_busy {
+                                                return;
+                                            }
                                             st.diag_confirm_open = false;
                                             st.diag_busy = true;
-                                        }
+                                            (std::mem::take(&mut st.diag_preview), st.tx.clone())
+                                        };
                                         std::thread::spawn(move || {
-                                            let res = settings::upload_diagnostics(&exe, &desc);
+                                            let res = settings::upload_diagnostics(&preview);
                                             let _ = tx.send(UiEvent::DiagnosticsUploaded(res));
                                         });
                                     },
@@ -5553,22 +5838,29 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                         div { class: "p-inline-actions",
-                            if let Some(installer_path) = upd_prepared_path.clone() {
+                            if let Some(installer) = prepared_update.clone() {
                                 button {
                                     r#type: "button",
                                     class: "p-btn p-primary",
                                     disabled: upd_busy,
                                     onclick: move |_| {
-                                        let p = installer_path.clone();
-                                        spawn_open_local_path(p);
-                                        state.write().update_status = "已启动安装程序，请按向导完成升级。".to_string();
+                                        let installer = installer.clone();
+                                        let tx = state.read().tx.clone();
+                                        state.write().update_busy = true;
+                                        state.write().update_status = "正在重新校验安装包…".into();
+                                        std::thread::spawn(move || {
+                                            let _sta = UrlShellSta(unsafe {
+                                                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok()
+                                            });
+                                            let _ = tx.send(UiEvent::UpdateOpened(installer.open_verified()));
+                                        });
                                     },
                                     "立即安装"
                                 }
                             }
                             button {
                                 r#type: "button",
-                                class: if upd_prepared_path.is_some() { "p-btn p-secondary" } else { "p-btn p-primary" },
+                                class: if prepared_update.is_some() { "p-btn p-secondary" } else { "p-btn p-primary" },
                                 disabled: upd_busy,
                                 onclick: move |_| {
                                     state.write().update_busy = true;
@@ -5583,7 +5875,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 if upd_busy { "检查中…" } else { "检查更新" }
                             }
                             if let Some(rel) = upd_rel {
-                                if upd_prepared_path.is_none() {
+                                if prepared_update.is_none() {
                                     button {
                                         r#type: "button",
                                         class: "p-btn p-secondary",
@@ -5595,14 +5887,13 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                             let tx = state.read().tx.clone();
                                             std::thread::spawn(move || {
                                                 let cancel = AtomicBool::new(false);
-                                                let res = settings::prepare_update(&exe, &rel_c, &cancel).and_then(|prep| {
-                                                    prep.verify(&cancel)?;
+                                                let res = settings::prepare_update(&exe, &rel_c, &cancel).map(|prep| {
                                                     let msg = format!(
                                                         "更新包已校验就绪（复用 {:.1} MB / 下载 {:.1} MB），点击「立即安装」开始升级。",
                                                         prep.reused as f64 / 1_048_576.0,
                                                         prep.downloaded as f64 / 1_048_576.0,
                                                     );
-                                                    Ok((msg, prep.path))
+                                                    (msg, prep)
                                                 });
                                                 let _ = tx.send(UiEvent::UpdatePrepared(res));
                                             });

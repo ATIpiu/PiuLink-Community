@@ -175,7 +175,7 @@ public class TvListPreference extends ListPreference {
                     FluidMotion.installPressSpring(view, 0.98f);
                     return view;
                 }
-                view.setTextColor(getContext().getColor(R.color.piulink_text_primary));
+                view.setTextColor(ContextCompat.getColor(getContext(), R.color.piulink_text_primary));
                 view.setTextSize(18);
                 view.setMinHeight(dp(64));
                 view.setPadding(dp(24), 0, dp(24), 0);

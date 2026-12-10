@@ -102,4 +102,5 @@ BOOL MobilePrepareDesktopOnDisplay(NSString *host, uint16_t companionPort, NSStr
     NSString *permit, NSString *requestID, NSString *displayID, BOOL exclusive, NSError **error);
 BOOL MobileAbortDesktop(NSString *host, uint16_t companionPort, NSString *pin, NSData *certificate, NSData *key, NSString *requestID, NSError **error);
 NSString *MobileCheckUpdate(NSString *channel, NSString *installed, NSError **error);
-NSString *MobilePrepareUpdate(NSString *channel, NSString *installed, NSString *cache, NSString *seed, NSError **error);
+NSString *MobilePrepareConfirmedUpdate(NSString *channel, NSString *installed, NSString *cache, NSString *seed,
+    NSString *version, NSString *sha256, NSError **error);

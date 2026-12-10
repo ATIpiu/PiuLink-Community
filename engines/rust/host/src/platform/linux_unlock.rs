@@ -1,7 +1,6 @@
 use std::{
     env,
     ffi::{c_char, c_int, c_void, CStr, CString},
-    io::Write,
     mem::transmute,
     process::{Command, Stdio},
     ptr::{null, null_mut},
@@ -373,7 +372,7 @@ impl Drop for ActiveGuard {
 
 pub(crate) fn valid_credential(credential: &str) -> bool {
     !credential.is_empty()
-        && credential.chars().count() <= MAX_CREDENTIAL_CHARS
+        && credential.encode_utf16().count() <= MAX_CREDENTIAL_CHARS
         && !credential.contains('\0')
 }
 
@@ -384,6 +383,8 @@ pub(crate) fn trigger(credential: Zeroizing<String>) -> &'static str {
     if !is_screen_locked() {
         return "already_unlocked";
     }
+    let Some(lib) = libsystemd() else { return "unavailable" };
+    let Some(console) = detect_gnome_locked_console(lib) else { return "unavailable" };
     {
         let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.try_begin(Instant::now()) {
@@ -394,7 +395,8 @@ pub(crate) fn trigger(credential: Zeroizing<String>) -> &'static str {
         .name("piulink-auto-unlock".into())
         .spawn(move || {
             let _guard = ActiveGuard;
-            run_unlock_sequence(credential);
+            // Bind the credential to the verified GDM authentication transaction.
+            let _ = gdm_reauthenticate(lib, &console, &credential);
         })
         .is_err()
     {
@@ -648,7 +650,8 @@ fn gdm_reauthenticate(
                 {
                     break;
                 }
-                let Ok(secret_c) = CString::new(credential.as_str()).map(Zeroizing::new) else {
+                let Ok(secret_c) = CString::new(credential.as_str())
+                    .map(|text| Zeroizing::new(text.into_bytes_with_nul())) else {
                     break;
                 };
                 let mut ans_raw = null_mut();
@@ -721,93 +724,4 @@ fn gdm_reauthenticate(
         }
     }
     GdmOutcome::Unavailable
-}
-
-fn x11_unlock_sequence(credential: &Zeroizing<String>) {
-    let Ok(display) = env::var("DISPLAY") else {
-        return;
-    };
-    if display.is_empty() {
-        return;
-    }
-    for attempt in 0..2 {
-        if !is_screen_locked() {
-            return;
-        }
-        let _ = Command::new("xset")
-            .env("DISPLAY", &display)
-            .args(["dpms", "force", "on"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = Command::new("xset")
-            .env("DISPLAY", &display)
-            .args(["s", "reset"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        thread::sleep(Duration::from_millis(if attempt == 0 { 300 } else { 350 }));
-        if !is_screen_locked() {
-            return;
-        }
-        let Ok(mut child) = Command::new("xdotool")
-            .env("DISPLAY", &display)
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = writeln!(stdin, "key Shift_L");
-            let _ = stdin.flush();
-            thread::sleep(Duration::from_millis(400));
-            if is_screen_locked() {
-                let _ = writeln!(stdin, "key BackSpace");
-                let _ = writeln!(stdin, "key BackSpace");
-                let _ = stdin.flush();
-                thread::sleep(Duration::from_millis(60));
-                for (i, ch) in credential.chars().enumerate() {
-                    if i > 0 {
-                        thread::sleep(Duration::from_millis(15));
-                    }
-                    if let Some(sym) = super::linux_keysym::char_to_x11_keysym(ch) {
-                        let _ = writeln!(stdin, "key {sym}");
-                        let _ = stdin.flush();
-                    }
-                }
-                thread::sleep(Duration::from_millis(120));
-                if is_screen_locked() {
-                    let _ = writeln!(stdin, "key Return");
-                    let _ = stdin.flush();
-                }
-            }
-        }
-        let _ = child.wait();
-        for _ in 0..12 {
-            thread::sleep(Duration::from_millis(200));
-            if !is_screen_locked() {
-                return;
-            }
-        }
-    }
-}
-
-fn run_unlock_sequence(credential: Zeroizing<String>) {
-    if !is_screen_locked() {
-        return;
-    }
-    if let Some(lib) = libsystemd() {
-        if let Some(console) = detect_gnome_locked_console(lib) {
-            match gdm_reauthenticate(lib, &console, &credential) {
-                GdmOutcome::Accepted | GdmOutcome::Rejected => return,
-                GdmOutcome::Unavailable => {}
-            }
-        }
-    }
-    x11_unlock_sequence(&credential);
 }

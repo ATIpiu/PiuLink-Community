@@ -304,7 +304,8 @@ private struct MicrophoneHelper {
                 let devices = Loopback.find(loopbackUID).map { _ in [["id": loopbackUID, "name": "BlackHole 2ch"]] } ?? []
                 try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(devices))
             } else if arguments.count == 2, arguments[0] == "--in-use" {
-                print(Loopback.find(arguments[1])?.inputIsInUse() ?? false)
+                guard let device = Loopback.find(arguments[1]) else { throw HelperError.unavailable }
+                print(device.inputIsInUse())
             } else if arguments.count == 2, arguments[0] == "--device" {
                 try sendToLoopback(arguments[1])
             } else if arguments.count == 4, arguments[0] == "--device", arguments[2] == "--default-input-route" {

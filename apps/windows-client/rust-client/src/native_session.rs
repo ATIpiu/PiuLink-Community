@@ -30,7 +30,7 @@ const TLS_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(25);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 const XML_LIMIT: usize = 32 * 1024;
-const COMPANION_PORT: u16 = 48011;
+pub(crate) const COMPANION_PORT: u16 = 48011;
 
 pub(crate) fn probe_port(address: &str, timeout: Duration) -> Result<Duration, String> {
     let endpoint = Endpoint::parse(address)?;
@@ -42,6 +42,7 @@ pub(crate) fn probe_port(address: &str, timeout: Duration) -> Result<Duration, S
 struct HostStatus {
     id: String,
     https_port: Option<u16>,
+    companion_port: u16,
     device_access: bool,
     server_codec_modes: Option<u32>,
 }
@@ -53,6 +54,7 @@ pub(crate) struct StreamAdvertisement {
     pub(crate) endpoint_port: u16,
     pub(crate) device_access: bool,
     pub(crate) https_port: Option<u16>,
+    pub(crate) companion_port: u16,
     pub(crate) server_codec_modes: Option<u32>,
 }
 
@@ -68,6 +70,7 @@ pub(crate) fn stream_advertisement_cancellable(
         endpoint_port: endpoint.port,
         device_access: status.device_access,
         https_port: status.https_port,
+        companion_port: status.companion_port,
         server_codec_modes: status.server_codec_modes,
     })
 }
@@ -94,6 +97,7 @@ impl PairedHost {
             endpoint_port: self.endpoint.port,
             device_access: self.status.device_access,
             https_port: self.status.https_port,
+            companion_port: self.status.companion_port,
             server_codec_modes: self.status.server_codec_modes,
         }
     }
@@ -142,12 +146,17 @@ impl PairedHost {
             status: HostStatus {
                 id: advertisement.host_id.clone(),
                 https_port: advertisement.https_port,
+                companion_port: advertisement.companion_port,
                 device_access: advertisement.device_access,
                 server_codec_modes: advertisement.server_codec_modes,
             },
             identity,
             config,
         })
+    }
+
+    pub(crate) fn companion_port(&self) -> u16 {
+        self.status.companion_port
     }
 
     pub(crate) fn host(&self) -> &str {
@@ -393,6 +402,7 @@ fn paired_fixture_identities(peer: SocketAddr, id: &str) -> (PairedHost, Identit
             status: HostStatus {
                 id: id.to_owned(),
                 https_port: Some(peer.port()),
+                companion_port: peer.port(),
                 device_access: true,
                 server_codec_modes: None,
             },
@@ -442,9 +452,9 @@ pub(crate) fn parse_app_list(
         .collect()
 }
 
-pub(crate) fn displays(address: &str) -> Result<Vec<NativeDisplay>, String> {
+pub(crate) fn displays(address: &str, forwarded_port: Option<u16>) -> Result<Vec<NativeDisplay>, String> {
     let host = PairedHost::discover(address)?;
-    let response = host.request(COMPANION_PORT, "GET", "/v1/displays", &[], &[], 128 * 1024)?;
+    let response = host.request(forwarded_port.unwrap_or(host.companion_port()), "GET", "/v1/displays", &[], &[], 128 * 1024)?;
     require_success(&response)?;
     parse_displays(&response.body)
 }
@@ -516,6 +526,10 @@ fn discover_endpoint(
         https_port: child_text(root, "HttpsPort")
             .and_then(|port| port.parse().ok())
             .filter(|port| *port != 0),
+        companion_port: child_text(root, "PiuLinkCompanionPort")
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|port| *port != 0)
+            .unwrap_or(COMPANION_PORT),
         device_access: child_text(root, "PiuLinkDeviceAccess") == Some("1"),
         server_codec_modes: child_text(root, "ServerCodecModeSupport")
             .and_then(|modes| modes.parse().ok()),
@@ -639,6 +653,39 @@ fn parse_displays(bytes: &[u8]) -> Result<Vec<NativeDisplay>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovers_the_companion_port_with_legacy_fallback() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        for (field, expected) in [
+            ("<PiuLinkCompanionPort>45711</PiuLinkCompanionPort>", 45711),
+            ("", COMPANION_PORT),
+            ("<PiuLinkCompanionPort>0</PiuLinkCompanionPort>", COMPANION_PORT),
+        ] {
+            let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = server.local_addr().unwrap();
+            let fixture = thread::spawn(move || {
+                let (mut tcp, _) = server.accept().unwrap();
+                let mut request = BufReader::new(&tcp);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                assert!(line.starts_with("GET /serverinfo "));
+                loop {
+                    line.clear();
+                    if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let xml = format!("<root><uniqueid>fixture</uniqueid>{field}</root>");
+                write!(tcp, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}", xml.len()).unwrap();
+            });
+            let advertisement = stream_advertisement_cancellable(&address.to_string(), None).unwrap();
+            assert_eq!(advertisement.companion_port, expected);
+            fixture.join().unwrap();
+        }
+    }
 
     #[test]
     fn waits_only_for_confirmed_free_status() {

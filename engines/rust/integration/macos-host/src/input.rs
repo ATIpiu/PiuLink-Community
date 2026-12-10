@@ -91,6 +91,8 @@ extern "C" {
     fn CGEventSetFlags(event: EventRef, flags: u64);
     fn CGEventSetIntegerValueField(event: EventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: EventRef);
+    fn CGEventPostToPid(pid: i32, event: EventRef);
+    fn pl_macos_visible_loginwindow() -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -126,6 +128,21 @@ impl Event {
             CGEventSetFlags(self.0.as_ptr(), flags);
             CGEventPost(0, self.0.as_ptr()); // kCGHIDEventTap
         }
+    }
+
+    fn post_to_loginwindow(&self, flags: u64) -> io::Result<()> {
+        if !crate::auto_unlock::can_auto_unlock() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "desktop is unlocked"));
+        }
+        let pid = unsafe { pl_macos_visible_loginwindow() };
+        if pid <= 0 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "loginwindow is not visible"));
+        }
+        unsafe {
+            CGEventSetFlags(self.0.as_ptr(), flags);
+            CGEventPostToPid(pid, self.0.as_ptr());
+        }
+        Ok(())
     }
 
     fn set_click_count(&self, count: i64) {
@@ -288,52 +305,6 @@ fn wheel_axes(remainder: &mut [i32; 2], horizontal: bool, distance: i16) -> [i32
     }
 }
 
-fn ascii_mac_key(ch: char) -> Option<(u16, bool)> {
-    const LETTERS: [u16; 26] = [
-        0x00, 0x0b, 0x08, 0x02, 0x0e, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2e, 0x2d, 0x1f,
-        0x23, 0x0c, 0x0f, 0x01, 0x11, 0x20, 0x09, 0x0d, 0x07, 0x10, 0x06,
-    ];
-    const NUMBERS: [u16; 10] = [0x1d, 0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19];
-    match ch {
-        'a'..='z' => Some((LETTERS[(ch as usize) - ('a' as usize)], false)),
-        'A'..='Z' => Some((LETTERS[(ch as usize) - ('A' as usize)], true)),
-        '0'..='9' => Some((NUMBERS[(ch as usize) - ('0' as usize)], false)),
-        ' ' => Some((0x31, false)),
-        '-' => Some((0x1b, false)),
-        '_' => Some((0x1b, true)),
-        '=' => Some((0x18, false)),
-        '+' => Some((0x18, true)),
-        '[' => Some((0x21, false)),
-        '{' => Some((0x21, true)),
-        ']' => Some((0x1e, false)),
-        '}' => Some((0x1e, true)),
-        '\\' => Some((0x2a, false)),
-        '|' => Some((0x2a, true)),
-        ';' => Some((0x29, false)),
-        ':' => Some((0x29, true)),
-        '\'' => Some((0x27, false)),
-        '"' => Some((0x27, true)),
-        ',' => Some((0x2b, false)),
-        '<' => Some((0x2b, true)),
-        '.' => Some((0x2f, false)),
-        '>' => Some((0x2f, true)),
-        '/' => Some((0x2c, false)),
-        '?' => Some((0x2c, true)),
-        '`' => Some((0x32, false)),
-        '~' => Some((0x32, true)),
-        '!' => Some((0x12, true)),
-        '@' => Some((0x13, true)),
-        '#' => Some((0x14, true)),
-        '$' => Some((0x15, true)),
-        '%' => Some((0x17, true)),
-        '^' => Some((0x16, true)),
-        '&' => Some((0x1a, true)),
-        '*' => Some((0x1c, true)),
-        '(' => Some((0x19, true)),
-        ')' => Some((0x1d, true)),
-        _ => None,
-    }
-}
 
 fn mac_key(code: u8) -> Option<u16> {
     // GameStream uses Windows virtual-key identifiers, not Windows scan codes.
@@ -627,9 +598,8 @@ impl Input {
         }
         let press = Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, true) })?;
         let release = Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, false) })?;
-        press.post(flags);
-        release.post(flags);
-        Ok(())
+        press.post_to_loginwindow(flags)?;
+        release.post_to_loginwindow(flags)
     }
 
     pub(crate) fn send_auto_unlock_text(text: &str) -> io::Result<()> {
@@ -639,21 +609,11 @@ impl Input {
                 "Allow Accessibility access for PiuLink in System Settings to enable remote input",
             ));
         }
-        const SHIFT_FLAG: u64 = 0x20000;
-        let mut units = [0u16; 2];
-        for (idx, ch) in text.chars().enumerate() {
-            if idx > 0 {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            if let Some((code, shift)) = ascii_mac_key(ch) {
-                Self::send_auto_unlock_key(code, if shift { SHIFT_FLAG } else { 0 })?;
-            } else {
-                let encoded = ch.encode_utf16(&mut units);
-                let press = unicode_event(encoded, true)?;
-                let release = unicode_event(encoded, false)?;
-                press.post(0);
-                release.post(0);
-            }
+        let mut units = zeroize::Zeroizing::new([0u16; 2]);
+        for ch in text.chars() {
+            let encoded = ch.encode_utf16(&mut *units);
+            unicode_event(encoded, true)?.post_to_loginwindow(0)?;
+            unicode_event(encoded, false)?.post_to_loginwindow(0)?;
         }
         Ok(())
     }
@@ -1159,16 +1119,10 @@ mod tests {
     }
 
     #[test]
-    fn maps_printable_ascii_to_mac_virtual_keys() {
-        assert_eq!(ascii_mac_key('a'), Some((0x00, false)));
-        assert_eq!(ascii_mac_key('Z'), Some((0x06, true)));
-        assert_eq!(ascii_mac_key('0'), Some((0x1d, false)));
-        assert_eq!(ascii_mac_key(' '), Some((0x31, false)));
-        assert_eq!(ascii_mac_key('-'), Some((0x1b, false)));
-        assert_eq!(ascii_mac_key('_'), Some((0x1b, true)));
-        assert_eq!(ascii_mac_key('@'), Some((0x13, true)));
-        assert_eq!(ascii_mac_key('~'), Some((0x32, true)));
-        assert_eq!(ascii_mac_key('中'), None);
-        assert_eq!(ascii_mac_key('\n'), None);
+    fn unlock_refuses_input_on_the_user_desktop() {
+        if !crate::auto_unlock::can_auto_unlock() {
+            let event = unicode_event(&[0x41], true).unwrap();
+            assert!(event.post_to_loginwindow(0).is_err());
+        }
     }
 }

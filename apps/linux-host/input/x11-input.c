@@ -16,6 +16,7 @@
 enum device_kind { keyboard = 1, mouse = 2, absolute = 4, touch = 8 };
 
 struct libevdev_uinput {
+    struct libevdev_uinput *next_adapter;
     enum device_kind kind;
     int dx, dy, x, y, max_x, max_y;
     int wheel, horizontal, wheel_remainder, horizontal_remainder;
@@ -28,6 +29,18 @@ static bool enabled;
 static Display *display;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned ready_devices;
+static struct libevdev_uinput *adapters;
+static bool gamepads_enabled;
+
+// libevdev owns native gamepad handles. Only dereference handles allocated here.
+static bool is_adapter(const struct libevdev_uinput *handle) {
+    if (!enabled || !handle) return false;
+    pthread_mutex_lock(&lock);
+    struct libevdev_uinput *item = adapters;
+    while (item && item != handle) item = item->next_adapter;
+    pthread_mutex_unlock(&lock);
+    return item != NULL;
+}
 
 static void __attribute__((constructor)) initialize(void) {
     const char *screen = getenv("PIULINK_X11_INPUT_DISPLAY");
@@ -42,6 +55,8 @@ static void __attribute__((constructor)) initialize(void) {
     const char *name = strrchr(executable, '/');
     if (!name || strcmp(name + 1, "sunshine")) return;
     enabled = XInitThreads() != 0;
+    const char *pad = getenv("PIULINK_X11_GAMEPAD");
+    gamepads_enabled = pad && strcmp(pad, "1") == 0;
 }
 
 static enum device_kind classify(const struct libevdev *dev) {
@@ -82,7 +97,7 @@ static void mark_ready(enum device_kind kind) {
 }
 
 int libevdev_uinput_create_from_device(const struct libevdev *dev, int fd, struct libevdev_uinput **result) {
-    if (!enabled) {
+    if (!enabled || (gamepads_enabled && libevdev_has_event_code(dev, EV_KEY, BTN_GAMEPAD))) {
         int (*next)(const struct libevdev *, int, struct libevdev_uinput **) =
             dlsym(RTLD_NEXT, "libevdev_uinput_create_from_device");
         return next ? next(dev, fd, result) : -ENOSYS;
@@ -98,7 +113,11 @@ int libevdev_uinput_create_from_device(const struct libevdev *dev, int fd, struc
 
     pthread_mutex_lock(&lock);
     bool available = open_display();
-    if (available) mark_ready(kind);
+    if (available) {
+        device->next_adapter = adapters;
+        adapters = device;
+        mark_ready(kind);
+    }
     pthread_mutex_unlock(&lock);
     if (!available) {
         free(device);
@@ -179,7 +198,7 @@ static void absolute_event(struct libevdev_uinput *device, unsigned code, int va
 }
 
 int libevdev_uinput_write_event(const struct libevdev_uinput *handle, unsigned type, unsigned code, int value) {
-    if (!enabled) {
+    if (!is_adapter(handle)) {
         int (*next)(const struct libevdev_uinput *, unsigned, unsigned, int) =
             dlsym(RTLD_NEXT, "libevdev_uinput_write_event");
         return next ? next(handle, type, code, value) : -ENOSYS;
@@ -211,13 +230,16 @@ int libevdev_uinput_write_event(const struct libevdev_uinput *handle, unsigned t
 }
 
 void libevdev_uinput_destroy(struct libevdev_uinput *device) {
-    if (!enabled) {
+    if (!device) return;
+    if (!is_adapter(device)) {
         void (*next)(struct libevdev_uinput *) = dlsym(RTLD_NEXT, "libevdev_uinput_destroy");
         if (next) next(device);
         return;
     }
-    if (!device) return;
     pthread_mutex_lock(&lock);
+    struct libevdev_uinput **slot = &adapters;
+    while (*slot && *slot != device) slot = &(*slot)->next_adapter;
+    if (*slot) *slot = device->next_adapter;
     for (unsigned i = 0; i < sizeof(device->keys); i++) {
         if (device->keys[i]) XTestFakeKeyEvent(display, i, False, CurrentTime);
     }
@@ -230,19 +252,19 @@ void libevdev_uinput_destroy(struct libevdev_uinput *device) {
 }
 
 int libevdev_uinput_get_fd(const struct libevdev_uinput *device) {
-    if (enabled) return -1;
+    if (is_adapter(device)) return -1;
     int (*next)(const struct libevdev_uinput *) = dlsym(RTLD_NEXT, "libevdev_uinput_get_fd");
     return next ? next(device) : -1;
 }
 
 const char *libevdev_uinput_get_devnode(struct libevdev_uinput *device) {
-    if (enabled) return "";
+    if (is_adapter(device)) return "";
     const char *(*next)(struct libevdev_uinput *) = dlsym(RTLD_NEXT, "libevdev_uinput_get_devnode");
     return next ? next(device) : NULL;
 }
 
 const char *libevdev_uinput_get_syspath(struct libevdev_uinput *device) {
-    if (enabled) return "";
+    if (is_adapter(device)) return "";
     const char *(*next)(struct libevdev_uinput *) = dlsym(RTLD_NEXT, "libevdev_uinput_get_syspath");
     return next ? next(device) : NULL;
 }

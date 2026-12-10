@@ -279,25 +279,33 @@ fn save_prelogin_local_app_data(token: &OwnedHandle) {
         return;
     };
     let path = std::path::PathBuf::from(&local_app_data);
-    if !path.is_absolute() || !path.join("PiuLink").join("RustHost").is_dir() {
+    if !path.is_absolute() {
         return;
     }
     let record = prelogin_profile_record_path();
     if let Some(parent) = record.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(&record, path.to_string_lossy().as_bytes());
+    if let Ok(sid) = owned_vdd_broker::user_sid(token) {
+        let _ = std::fs::write(&record, format!("{sid}\n{}", path.display()));
+    }
 }
 
 #[cfg(windows)]
-fn load_prelogin_local_app_data() -> Option<std::path::PathBuf> {
+fn load_prelogin_local_app_data() -> Option<(std::path::PathBuf, Option<String>)> {
     let raw = std::fs::read_to_string(prelogin_profile_record_path()).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let path = std::path::PathBuf::from(trimmed);
-    (path.is_absolute() && path.join("PiuLink").join("RustHost").is_dir()).then_some(path)
+    // Older installations recorded the path alone. They can still start on the
+    // lock screen, but must replace the worker at the next interactive sign-in.
+    let (path, owner) = match trimmed.split_once('\n') {
+        Some((sid, path)) => (path, Some(sid.trim().to_owned())),
+        None => (trimmed, None),
+    };
+    let path = std::path::PathBuf::from(path);
+    (path.is_absolute() && path.join("PiuLink").join("RustHost").is_dir()).then_some((path, owner))
 }
 
 #[cfg(windows)]
@@ -468,11 +476,19 @@ fn await_graceful_exit(signal: impl FnOnce() -> bool, wait: impl FnOnce(u32) -> 
 }
 
 #[cfg(windows)]
+enum SignIn {
+    Unchanged,
+    Adopted,
+    Restart,
+}
+
+#[cfg(windows)]
 struct Worker {
     session: u32,
     token: OwnedHandle,
     prelogin: bool,
     user_signed_in: bool,
+    prelogin_owner: Option<String>,
     stop_event: OwnedHandle,
     child: Option<Child>,
     display_broker: Option<OwnedDisplayBroker>,
@@ -628,6 +644,7 @@ impl Worker {
             token,
             prelogin: false,
             user_signed_in: true,
+            prelogin_owner: None,
             stop_event,
             child: Some(child),
             display_broker,
@@ -638,7 +655,7 @@ impl Worker {
     }
 
     fn start_prelogin(session: u32) -> io::Result<Self> {
-        let local_app_data = load_prelogin_local_app_data()
+        let (local_app_data, prelogin_owner) = load_prelogin_local_app_data()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no saved user profile for pre-login streaming"))?;
         let token = system_session_token(session)?;
         let id = uuid::Uuid::new_v4();
@@ -672,6 +689,7 @@ impl Worker {
             token,
             prelogin: true,
             user_signed_in: false,
+            prelogin_owner,
             stop_event,
             child: Some(child),
             display_broker,
@@ -781,15 +799,22 @@ impl Worker {
         Self::launch_tray_with_token(&self.token)
     }
 
-    fn check_prelogin_sign_in(&mut self) -> bool {
-        if !self.prelogin || self.user_signed_in {
-            return false;
+    fn check_prelogin_sign_in(&mut self) -> SignIn {
+        if !self.prelogin {
+            return SignIn::Unchanged;
         }
         let mut raw = null_mut();
         if unsafe { WTSQueryUserToken(self.session, &mut raw) } == 0 || raw.is_null() {
-            return false;
+            return if self.user_signed_in { SignIn::Restart } else { SignIn::Unchanged };
         }
         let user_token = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let owner = owned_vdd_broker::user_sid(&user_token);
+        if !owner.is_ok_and(|sid| self.prelogin_owner.as_ref() == Some(&sid)) {
+            return SignIn::Restart;
+        }
+        if self.user_signed_in {
+            return SignIn::Unchanged;
+        }
         save_prelogin_local_app_data(&user_token);
         // Signal the pre-login WAN invite bridge to release TCP 48011 and stop polling
         // rendezvous for new offers, while keeping any active P2P tunnel alive across
@@ -806,7 +831,7 @@ impl Worker {
         }
         let _ = Self::launch_tray_with_token(&user_token);
         self.user_signed_in = true;
-        true
+        SignIn::Adopted
     }
 
     fn reap_exited_prelogin_bridge(&mut self) {
@@ -903,14 +928,21 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
             worker = Worker::start(session).ok();
             retry = std::time::Instant::now() + Duration::from_secs(5);
         }
-        if let Some(worker) = worker.as_mut() {
-            worker.reap_exited_prelogin_bridge();
-            if worker.check_prelogin_sign_in() {
-                tray_session = Some(worker.session);
-            } else if !worker.prelogin && Some(worker.session) != tray_session {
-                // Worker recovery must never reopen a tray the user has closed.
-                tray_session = Some(worker.session);
-                let _ = worker.launch_tray();
+        if let Some(active) = worker.as_mut() {
+            active.reap_exited_prelogin_bridge();
+            match active.check_prelogin_sign_in() {
+                SignIn::Restart => {
+                    worker.take();
+                    tray_session = None;
+                    retry = std::time::Instant::now();
+                    continue;
+                }
+                SignIn::Adopted => tray_session = Some(active.session),
+                SignIn::Unchanged if !active.prelogin && Some(active.session) != tray_session => {
+                    tray_session = Some(active.session);
+                    let _ = active.launch_tray();
+                }
+                SignIn::Unchanged => {}
             }
         }
         thread::sleep(Duration::from_millis(250));

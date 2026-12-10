@@ -24,7 +24,7 @@ public sealed partial class MainWindow
         return new StackPanel { Spacing = 5, Children = { macStartupProgress, message } };
     }
 
-    private async Task StartMacConnectionAsync(string? app, HostProfile? connectionHost = null)
+    private async Task StartMacConnectionAsync(string? app, HostProfile? connectionHost = null, string? startupPassword = null)
     {
         using var startup = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         Func<Task>? releaseTunnel = null;
@@ -56,7 +56,7 @@ public sealed partial class MainWindow
         try
         {
             await Stream(app, startup.Token, progress, StopShowingStartup, connectionHost,
-                tunnelCreated: release => releaseTunnel = release, receiverReady: () => releaseTunnel = null);
+                tunnelCreated: release => releaseTunnel = release, receiverReady: () => releaseTunnel = null, startupPassword: startupPassword);
             if (macStartup == startup && !closed) status.Text = MacClientIdleStatus();
         }
         finally

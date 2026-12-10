@@ -33,6 +33,17 @@ pub struct ModeLease {
 
 type DisplayTarget = [u32; 3];
 
+#[derive(Debug)]
+struct MissingDisplay;
+
+impl std::fmt::Display for MissingDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("waiting for a recorded display to become available")
+    }
+}
+
+impl std::error::Error for MissingDisplay {}
+
 #[derive(Default)]
 pub(crate) struct ModeRetry(DisplayRetry<DisplayTarget>);
 
@@ -60,7 +71,9 @@ impl ModeRetry {
         match recovery.restore(&pending, before) {
             Ok(()) => Ok(true),
             Err(error) => {
-                self.0.wait_for_change(devices);
+                if error.is::<MissingDisplay>() {
+                    self.0.wait_for_change(devices);
+                }
                 Err(error)
             }
         }
@@ -333,7 +346,7 @@ impl ModeRecovery {
                     .baseline
                     .iter()
                     .all(|mode| available.contains(&[mode.route[3], mode.route[4], mode.route[5]])),
-                "waiting for a recorded display to become available"
+                MissingDisplay
             );
             return self.archive();
         }

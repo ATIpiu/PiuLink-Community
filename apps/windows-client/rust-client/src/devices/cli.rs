@@ -132,14 +132,9 @@ pub(crate) fn configure(
 }
 
 pub(crate) fn remove(id: Uuid, cancel: &AtomicBool) -> Result<(), Error> {
-    Repository::local()?.mutate_with(cancel, |profiles| {
-        let index = profiles
-            .iter()
-            .position(|profile| profile.id() == Some(id))
-            .ok_or_else(missing)?;
-        profiles.remove(index);
-        Ok(())
-    })
+    super::handle(crate::commands::Action::Remove(id.to_string()), cancel)
+        .map(|_| ())
+        .map_err(|error| if error == repository::MISSING { missing() } else { Error::Operation(error) })
 }
 
 fn missing() -> Error {

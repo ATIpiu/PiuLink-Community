@@ -173,6 +173,15 @@ impl Settings {
         }
     }
 
+    pub fn client_gamepad_modes(self) -> &'static str {
+        self.gamepads.client_modes()
+    }
+
+    pub fn with_client_gamepad(mut self, declared: Option<&str>) -> Self {
+        self.gamepads = self.gamepads.for_client(declared);
+        self
+    }
+
     pub fn feature_flags(self) -> u8 {
         self.gamepads.feature_flags() | u8::from(self.native_pointer)
     }
@@ -463,7 +472,7 @@ fn ascii_char_events(ch: char) -> Option<Vec<INPUT>> {
     Some(events)
 }
 
-fn send_unicode(bytes: &[u8], prefer_scancode: bool) -> Result<()> {
+fn send_unicode(bytes: &[u8], prefer_scancode: bool, inject: fn(&[INPUT]) -> usize) -> Result<()> {
     if prefer_scancode {
         let text = std::str::from_utf8(bytes).unwrap_or_default();
         for ch in text.chars() {
@@ -504,11 +513,10 @@ fn send_unicode(bytes: &[u8], prefer_scancode: bool) -> Result<()> {
 }
 
 pub(crate) fn send_secure_text(text: &str) -> Result<()> {
-    with_broker_preference(true, || send_unicode(text.as_bytes(), true))
+    send_unicode(text.as_bytes(), true, crate::secure_input_client::inject_winlogon)
 }
 
 pub(crate) fn send_secure_vk(vk: u8) -> Result<()> {
-    with_broker_preference(true, || {
         let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 };
         let mut flags = KEYBD_EVENT_FLAGS::default();
         if key_scan::extended(vk) {
@@ -524,12 +532,11 @@ pub(crate) fn send_secure_vk(vk: u8) -> Result<()> {
         } else {
             keyboard_input(u16::from(vk), 0, flags | KEYEVENTF_KEYUP)
         };
-        if inject(&[down, up]) == 2 {
+        if crate::secure_input_client::inject_winlogon(&[down, up]) == 2 {
             Ok(())
         } else {
             Err(InputRejected.into())
         }
-    })
 }
 
 fn submit_unicode(events: &[INPUT], mut submit: impl FnMut(&[INPUT]) -> usize) -> Result<()> {
@@ -818,7 +825,7 @@ impl SessionInput {
             }
             0x17 => {
                 let prefer_scancode = self.desktop.is_secure() || is_password_focus();
-                send_unicode(&body[8..], prefer_scancode)?;
+                send_unicode(&body[8..], prefer_scancode, inject)?;
             }
             pointer_packet::TOUCH | pointer_packet::PEN => {
                 if let Some(packet) = pointer_packet::Packet::decode(body) {

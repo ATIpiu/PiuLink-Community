@@ -1,5 +1,7 @@
 package com.limelight.piulink;
 
+import androidx.core.content.ContextCompat;
+
 import android.app.Activity;
 import android.os.Bundle;
 import android.view.KeyEvent;
@@ -48,7 +50,7 @@ public final class SettingsPanel extends LinearLayout {
         if (touch) {
             ImageButton arrow = new ImageButton(activity);
             arrow.setImageResource(R.drawable.ic_back);
-            arrow.setColorFilter(activity.getColor(R.color.piulink_text_primary));
+            arrow.setColorFilter(ContextCompat.getColor(activity, R.color.piulink_text_primary));
             arrow.setContentDescription(activity.getString(R.string.navigate_back));
             arrow.setBackgroundResource(R.drawable.bg_icon_button);
             int pad = dp(12);
@@ -83,7 +85,7 @@ public final class SettingsPanel extends LinearLayout {
         checkUpdates.setText(R.string.check_for_update);
         checkUpdates.setAllCaps(false);
         checkUpdates.setTextSize(14);
-        checkUpdates.setTextColor(activity.getColor(R.color.home_ink));
+        checkUpdates.setTextColor(ContextCompat.getColor(activity, R.color.home_ink));
         checkUpdates.setBackgroundResource(R.drawable.bg_home_add);
         checkUpdates.setMinHeight(dp(48));
         checkUpdates.setPaddingRelative(dp(14), 0, dp(14), 0);
@@ -122,7 +124,7 @@ public final class SettingsPanel extends LinearLayout {
                 int index = i;
                 TextView item = new TextView(activity);
                 item.setText(MobileSettingsSection.forKey(KEYS[i]).title);
-                item.setTextColor(activity.getColor(R.color.piulink_text_primary));
+                item.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
                 item.setTextSize(14.5f);
                 item.setSingleLine(true);
                 item.setEllipsize(android.text.TextUtils.TruncateAt.END);

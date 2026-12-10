@@ -341,14 +341,17 @@ fn symbol(text: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"_.$".contains(&byte))
 }
 
-fn clean_redacted_line(text: &str) -> String {
+fn clean_redacted_line(text: &str, redact_next: &mut bool) -> String {
     let mut out = String::with_capacity(text.len());
     for (idx, word) in text.split_whitespace().enumerate() {
         if idx > 0 {
             out.push(' ');
         }
         let lower = word.to_ascii_lowercase();
-        let redacted = if lower.starts_with("piulink://")
+        let redacted = if *redact_next {
+            *redact_next = false;
+            Some("[redacted]")
+        } else if lower.starts_with("piulink://")
             || lower.starts_with("http://")
             || lower.starts_with("https://")
         {
@@ -356,6 +359,7 @@ fn clean_redacted_line(text: &str) -> String {
         } else if is_user_path(word, &lower) {
             Some("[path]")
         } else if is_secret_kv(&lower) {
+            *redact_next = lower.ends_with(['=', ':']);
             Some("[redacted]")
         } else if is_ip_token(word) {
             Some("[ip]")
@@ -382,11 +386,10 @@ fn is_user_path(word: &str, lower: &str) -> bool {
 
 fn is_secret_kv(lower: &str) -> bool {
     const KEYS: [&str; 5] = ["password", "passwd", "secret", "token", "pin"];
-    let Some((k, v)) = lower.split_once(['=', ':']) else {
+    let Some((k, _)) = lower.split_once(['=', ':']) else {
         return false;
     };
-    !v.trim().is_empty()
-        && KEYS
+    KEYS
             .iter()
             .any(|needle| k == *needle || k.ends_with(needle))
 }
@@ -417,9 +420,10 @@ fn is_ip_token(word: &str) -> bool {
 }
 
 pub(super) fn sanitize_app_only_description(input: &str) -> String {
+    let mut redact_next = false;
     input
         .lines()
-        .map(clean_redacted_line)
+        .map(|line| clean_redacted_line(line, &mut redact_next))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -509,7 +513,16 @@ pub(super) fn preview_json(version: &str, input: &str) -> Result<String, String>
 
 pub(super) fn upload(version: &str, input: &str) -> Result<String, String> {
     let payload = build_report_value(version, input)?;
-    let data = serde_json::to_vec(&payload).map_err(|_| "无法生成诊断摘要。")?;
+    upload_value(&payload, ENDPOINT)
+}
+
+pub(super) fn upload_preview(preview: &str) -> Result<String, String> {
+    let payload: serde_json::Value = serde_json::from_str(preview).map_err(|_| "诊断预览已失效，请重新预览。")?;
+    upload_value(&payload, ENDPOINT)
+}
+
+fn upload_value(payload: &serde_json::Value, endpoint: &str) -> Result<String, String> {
+    let data = serde_json::to_vec(payload).map_err(|_| "无法生成诊断摘要。")?;
     if data.len() > 16384 {
         return Err("摘要超出上传大小限制。".into());
     }
@@ -520,7 +533,7 @@ pub(super) fn upload(version: &str, input: &str) -> Result<String, String> {
         .build();
     let http: ureq::Agent = config.into();
     let mut response = http
-        .post(ENDPOINT)
+        .post(endpoint)
         .header("Content-Type", "application/json")
         .send(data.as_slice())
         .map_err(|_| "无法连接诊断服务器。")?;
@@ -555,6 +568,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn confirmed_report_is_the_payload_on_the_wire() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let approved = serde_json::json!({"description":"reviewed", "events":[{"code":"app.event"}]});
+        let expected = approved.clone();
+        let fixture = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" { break; }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("Content-Length") { length = value.trim().parse::<usize>().ok(); }
+                }
+            }
+            let mut bytes = vec![0; length.unwrap()];
+            reader.read_exact(&mut bytes).unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), expected);
+            stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 20\r\n\r\n00112233445566778899").unwrap();
+        });
+        assert_eq!(upload_value(&approved, &endpoint).unwrap(), "00112233445566778899");
+        fixture.join().unwrap();
+    }
+
+    #[test]
     fn diagnostic_projection_does_not_copy_private_log_fields() {
         let event = project(r#"{"ts":"2026-11-20T14:22:41.9040000+08:00","event":"connect.auth","message":"private data","fields":{"ip":"192.0.2.12"}}"#).unwrap();
         assert_eq!(event.code, "connect.auth");
@@ -580,6 +622,7 @@ mod tests {
         assert!(!sanitized.contains("piulink://"));
         assert!(!sanitized.contains("Alice"));
         assert!(!sanitized.contains("abc123"));
+        assert_eq!(sanitize_app_only_description("password: example token=\nexample2"), "[redacted] [redacted] [redacted]\n[redacted]");
         assert!(!sanitized.contains("fe80::1"));
         assert!(sanitized.contains("[ip]"));
         assert!(sanitized.contains("[url]"));

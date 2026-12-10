@@ -237,23 +237,56 @@ fn virtual_sink_id(sink: &str) -> Option<&str> {
         .find_map(|format| encoded.strip_prefix(format))
 }
 
+pub(crate) const NO_SILENT_OUTPUT: &str = "Host audio playback is disabled and the configured virtual speakers are unavailable. Enable a virtual render endpoint on the Host or allow audio playback on the Host.";
+
+#[derive(Debug)]
+pub(crate) struct SilentOutputUnavailable;
+
+impl std::fmt::Display for SilentOutputUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(NO_SILENT_OUTPUT) }
+}
+impl std::error::Error for SilentOutputUnavailable {}
+
+fn virtual_endpoint<'a>(sinks: &AudioSinks, devices: &'a [[String; 4]]) -> Option<&'a str> {
+    match sinks.virtual_sink.as_deref() {
+        Some(name) => match virtual_sink_id(name) {
+            Some(id) => devices.iter().map(|device| device[0].as_str()).find(|value| *value == id),
+            None => matched(devices, name, false),
+        },
+        None => matched(devices, "Steam Streaming Speakers", true),
+    }
+}
+
+pub(crate) fn require_silent_output(sinks: &AudioSinks) -> Result<()> {
+    display_context::com(|| {
+        let devices = Devices::open()?;
+        if virtual_endpoint(sinks, &devices.endpoints()?).is_some() {
+            return Ok(());
+        }
+        #[cfg(target_arch = "x86_64")]
+        if sinks.install_steam_drivers && sinks.virtual_sink.is_none() {
+            let mut lease = OutputLease::lock()?;
+            lease.restore()?;
+            if let Err(error) = lease.try_install_speakers(&devices) {
+                eprintln!("Audio: optional virtual speaker setup: {error:#}");
+                lease.restore()?;
+            }
+            if virtual_endpoint(sinks, &devices.endpoints()?).is_some() {
+                return Ok(());
+            }
+        }
+        Err(SilentOutputUnavailable.into())
+    })
+}
+
 impl Route {
     fn select<'a>(&self, devices: &'a [[String; 4]], default: &'a str) -> Result<(&'a str, bool)> {
         let physical = self.sinks.physical.as_deref();
         if !self.local_playback || (physical.is_none() && default.is_empty()) {
-            let virtual_id = match self.sinks.virtual_sink.as_deref() {
-                Some(name) => match virtual_sink_id(name) {
-                    Some(id) => devices
-                        .iter()
-                        .map(|device| device[0].as_str())
-                        .find(|device_id| *device_id == id),
-                    None => matched(devices, name, false),
-                },
-                None => matched(devices, "Steam Streaming Speakers", true),
-            };
-            if let Some(id) = virtual_id {
+            if let Some(id) = virtual_endpoint(&self.sinks, devices) {
                 return Ok((id, true));
             }
+            ensure!(self.local_playback, NO_SILENT_OUTPUT);
         }
         let result = match physical {
             Some(name) => {
@@ -279,9 +312,25 @@ impl Route {
     }
 
     fn acquire_output(&self, channels: u8) -> Result<OutputLease> {
-        let mut lease = OutputLease::lock()?;
-        lease.restore()?;
+        self.acquire_locked(channels, OutputLease::lock()?)
+    }
+
+    fn acquire_locked(&self, channels: u8, mut lease: OutputLease) -> Result<OutputLease> {
         let devices = Devices::open()?;
+        if let Err(error) = lease.restore() {
+            // A disconnected endpoint can retain a format/role journal until it
+            // returns. Streaming the independent current default needs no write.
+            if self.local_playback && self.sinks.physical.is_none() {
+                if let (Some(pending), Ok(current)) = (lease.pending()?, devices.role(eConsole)) {
+                    if pending.can_use_independent_default(&current) {
+                        eprintln!("Audio: using current default while disconnected endpoint restoration is pending: {error}");
+                        lease.owned = true;
+                        return Ok(lease);
+                    }
+                }
+            }
+            return Err(error);
+        }
         #[cfg(target_arch = "x86_64")]
         if self.sinks.install_steam_drivers {
             if let Err(error) = lease.try_install_speakers(&devices) {
@@ -356,6 +405,76 @@ mod virtual_sink_tests {
             assert_eq!(virtual_sink_id(input), None, "{input}");
         }
         assert_eq!(virtual_sink_id("virtual-StereoX"), Some("X"));
+    }
+
+    #[test]
+    fn silent_playback_requires_an_available_virtual_endpoint() {
+        let physical = [["{physical}", "Speakers", "speaker", "Physical"].map(str::to_owned)];
+        let mut route = Route {
+            sinks: AudioSinks { install_steam_drivers: false, ..Default::default() },
+            local_playback: false, continuous: false, ownership: Default::default(),
+        };
+        assert!(route.select(&physical, "{physical}").is_err());
+        route.sinks.virtual_sink = Some("Missing endpoint".into());
+        assert!(route.select(&physical, "{physical}").is_err());
+        route.local_playback = true;
+        assert_eq!(route.select(&physical, "{physical}").unwrap(), ("{physical}", false));
+    }
+
+    #[test]
+    #[ignore = "queries real Windows audio endpoints without changing roles or installing drivers"]
+    fn unavailable_named_endpoint_does_not_change_windows_playback_roles() -> Result<()> {
+        let read = || display_context::com(|| display_context::read_defaults(&Devices::open()?));
+        let original = read()?;
+        let settings = AudioSinks {
+            physical: None, virtual_sink: Some(format!("PiuLink absent {}", uuid::Uuid::new_v4())),
+            install_steam_drivers: false,
+        };
+        let error = require_silent_output(&settings).unwrap_err();
+        assert!(error.is::<SilentOutputUnavailable>());
+        assert_eq!(read()?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_restore_requires_an_independent_default_and_no_driver_install() {
+        let mut pending = Pending {
+            generation: None, driver_wait_until_ms: None, previous: Default::default(),
+            target: "offline".into(), linked: [Some("linked".into()), None, None], format: None,
+        };
+        assert!(pending.can_use_independent_default("independent"));
+        for id in ["", "offline", "linked"] { assert!(!pending.can_use_independent_default(id)); }
+        pending.driver_wait_until_ms = Some(400);
+        assert!(!pending.can_use_independent_default("independent"));
+    }
+
+    #[test]
+    #[ignore = "reads real Windows endpoints using an isolated fake offline-route journal"]
+    fn offline_virtual_format_does_not_disable_current_default_capture() -> Result<()> {
+        display_context::com(|| {
+            let original = display_context::read_defaults(&Devices::open()?)?;
+            let directory = std::env::temp_dir().join(format!("piulink-audio-test-{}", uuid::Uuid::new_v4()));
+            let path = directory.join("route.json");
+            let mut lease = OutputLease::lock_path(path.clone())?;
+            let pending = Pending {
+                generation: Some(uuid::Uuid::new_v4().to_string()), driver_wait_until_ms: None,
+                previous: Default::default(), linked: Default::default(),
+                target: format!("missing-{}", uuid::Uuid::new_v4()),
+                format: Some(FormatChange { original: vec![1], selected: vec![2], before_apply: None }),
+            };
+            lease.write_pending(&pending, false)?;
+            let route = Route { sinks: AudioSinks { install_steam_drivers: false, ..Default::default() },
+                local_playback: true, continuous: false, ownership: Default::default() };
+            let lease = route.acquire_locked(2, lease)?;
+            assert_eq!(lease.pending()?.unwrap().generation, pending.generation);
+            assert!(!lease.managed_virtual);
+            assert_eq!(display_context::read_defaults(&Devices::open()?)?, original);
+            // Remove only our synthetic journal before dropping the lease.
+            fs::remove_file(path)?;
+            drop(lease);
+            fs::remove_dir_all(directory)?;
+            Ok(())
+        })
     }
 
     #[test]
@@ -554,6 +673,11 @@ impl FormatChange {
 }
 
 impl Pending {
+    fn can_use_independent_default(&self, current: &str) -> bool {
+        self.driver_wait_until_ms.is_none() && !current.is_empty() && current != self.target
+            && self.linked[0].as_deref() != Some(current)
+    }
+
     fn find_installed_driver_target(
         &mut self,
         endpoints: &[[String; 4]],

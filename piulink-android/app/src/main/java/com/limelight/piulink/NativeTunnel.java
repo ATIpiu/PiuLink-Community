@@ -2,7 +2,6 @@ package com.limelight.piulink;
 
 import com.limelight.nvstream.jni.MoonBridge;
 import java.io.IOException;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Thin JNI facade over `engines/rust/tunnel` (replaces legacy Go `piulink-direct.aar`).
@@ -16,34 +15,31 @@ public final class NativeTunnel {
     private NativeTunnel() {}
 
     public static final class Session {
-        private final AtomicLong handle;
+        private long handle;
 
         private Session(long rawHandle) {
-            this.handle = new AtomicLong(rawHandle);
+            this.handle = rawHandle;
         }
 
-        public boolean alive() {
-            long h = handle.get();
-            return h != 0 && nativeAlive(h);
+        public synchronized boolean alive() {
+            return handle != 0 && nativeAlive(handle);
         }
 
-        public int fileTransferLocalPort() {
-            long h = handle.get();
-            return h == 0 ? 0 : nativeFileTransferLocalPort(h);
+        public synchronized int fileTransferLocalPort() {
+            return handle == 0 ? 0 : nativeFileTransferLocalPort(handle);
         }
 
-        public String peerAddress() {
-            long h = handle.get();
-            return h == 0 ? "" : nativePeerAddress(h);
+        public synchronized String peerAddress() {
+            return handle == 0 ? "" : nativePeerAddress(handle);
         }
 
-        public String statsJSON() {
-            long h = handle.get();
-            return h == 0 ? "{}" : nativeStatsJson(h);
+        public synchronized String statsJSON() {
+            return handle == 0 ? "{}" : nativeStatsJson(handle);
         }
 
-        public void stop() {
-            long h = handle.getAndSet(0);
+        public synchronized void stop() {
+            long h = handle;
+            handle = 0;
             if (h != 0) {
                 nativeDestroy(h);
             }

@@ -67,9 +67,12 @@ internal static class QtCompanionIdentity
         return System.Text.Encoding.UTF8.GetString(data.GetBuffer(), 0, (int)data.Length);
     }
 
-    internal static HttpClient CreateClient(string hostId)
+    internal static HttpClient CreateClient(string hostId) => CreateClient(hostId, out _);
+
+    internal static HttpClient CreateClient(string hostId, out string? fingerprint)
     {
         var (certificate, pin) = ReadIdentity(hostId, true);
+        fingerprint = pin is null ? null : Convert.ToHexString(SHA256.HashData(pin));
         return new PairedClient(CreateHandler(certificate, pin), certificate) { Timeout = TimeSpan.FromSeconds(25) };
     }
 

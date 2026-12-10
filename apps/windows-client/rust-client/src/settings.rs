@@ -486,9 +486,8 @@ pub(crate) fn diagnostic_events_json() -> Vec<serde_json::Value> {
     logs::recent_events_json()
 }
 
-pub(crate) fn upload_diagnostics(executable: &Path, description: &str) -> Result<String, String> {
-    let version = installed_version_label(executable);
-    logs::upload(&version, description)
+pub(crate) fn upload_diagnostics(preview: &str) -> Result<String, String> {
+    logs::upload_preview(preview)
 }
 
 #[derive(Clone, Debug)]
@@ -507,8 +506,9 @@ pub(crate) struct PreparedUpdate {
 }
 
 impl PreparedUpdate {
-    pub(crate) fn verify(&self, cancelled: &AtomicBool) -> Result<(), String> {
-        self.inner.verify(cancelled)
+    pub(crate) fn open_verified(&self) -> Result<(), String> {
+        let _file = self.inner.verified_handle(&AtomicBool::new(false))?;
+        system::open(null_mut(), self.path.as_os_str())
     }
 }
 
@@ -890,7 +890,7 @@ impl Drop for Palette {
 enum Work {
     Checked(Option<update::Release>),
     Downloaded(update::Prepared),
-    Verified(PathBuf),
+    Verified(PathBuf, std::fs::File),
     Logs(String),
     Uploaded(String),
     AccessUpdated(access::State, AccessReply),
@@ -1816,8 +1816,8 @@ impl Dialog {
             UpdateStage::Downloaded(installer) => {
                 let installer = installer.clone();
                 self.started("正在复核安装包…", move |flag| {
-                    installer.verify(flag)?;
-                    Ok(Work::Verified(installer.path))
+                    let file = installer.verified_handle(flag)?;
+                    Ok(Work::Verified(installer.path, file))
                 });
             }
         }
@@ -1858,7 +1858,7 @@ impl Dialog {
                 set_text(self.update_button, "打开整合安装包");
                 self.stage = UpdateStage::Downloaded(installer);
             }
-            Ok(Work::Verified(path)) => self.show_result(
+            Ok(Work::Verified(path, _file)) => self.show_result(
                 system::open(self.hwnd, path.as_os_str()),
                 "已打开整合安装程序。",
             ),

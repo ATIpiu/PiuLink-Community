@@ -831,7 +831,14 @@ public partial class MainWindow : Window
     internal Window? VisibleDialogOwner =>
         InteractionWindow is { IsVisible: true, WindowState: not WindowState.Minimized } w ? w : null;
 
-    internal void SendFilesToPhone(string[]? paths = null, bool pickFolders = false)
+    internal void SendQueuedFiles()
+    {
+        var batch = FileSendEntry.Drain();
+        try { SendFilesToPhone(batch.Paths.ToArray(), staged: batch); }
+        catch { batch.Dispose(); throw; }
+    }
+
+    internal void SendFilesToPhone(string[]? paths = null, bool pickFolders = false, IDisposable? staged = null)
     {
         ShowFromTray();
         if (paths is null && pickFolders)
@@ -846,7 +853,7 @@ public partial class MainWindow : Window
             if ((VisibleDialogOwner is { } owner ? picker.ShowDialog(owner) : picker.ShowDialog()) != true) return;
             paths = picker.FileNames;
         }
-        if (paths.Length == 0) return;
+        if (paths.Length == 0) { staged?.Dispose(); return; }
         var containsFolders = paths.Any(Directory.Exists);
         var kind = containsFolders ? "项目" : "文件";
         string Name(string path) => Path.GetFileName(Path.TrimEndingDirectorySeparator(path));
@@ -859,6 +866,7 @@ public partial class MainWindow : Window
             var message = containsFolders
                 ? "请在已配对的设备上更新 PiuLink 并开启目录接收。"
                 : "请在已配对的设备上打开 PiuLink 并启用文件接收，然后再发送文件。";
+            staged?.Dispose();
             PiuLink.Desktop.DesktopDialog.Show(InteractionWindow, message, "PiuLink 文件传输");
             return;
         }
@@ -872,7 +880,7 @@ public partial class MainWindow : Window
         {
             dialogClosed = true;
             dialogLifetime.Cancel();
-            if (!sendInFlight) dialogLifetime.Dispose();
+            if (!sendInFlight) { dialogLifetime.Dispose(); staged?.Dispose(); }
         };
         panel.Children.Add(new System.Windows.Controls.TextBlock
         {
@@ -939,7 +947,7 @@ public partial class MainWindow : Window
                 } finally {
                     sendInFlight = false;
                     sending = null; cancel.IsEnabled = false;
-                    if (dialogClosed) dialogLifetime.Dispose();
+                    if (dialogClosed) { dialogLifetime.Dispose(); staged?.Dispose(); }
                     else foreach (var choice in destinations) choice.IsEnabled = !Equals(choice.Content, "发送完成");
                 }
             };

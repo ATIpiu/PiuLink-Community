@@ -71,6 +71,7 @@ public class ComputerDetails {
     public State state;
     public AddressTuple activeAddress;
     public int httpsPort;
+    public int companionPort;
     public int externalPort;
     public PairingManager.PairState pairState;
     public int runningGameId;
@@ -143,6 +144,7 @@ public class ComputerDetails {
         }
         this.externalPort = details.externalPort;
         this.httpsPort = details.httpsPort;
+        this.companionPort = details.companionPort;
         this.pairState = details.pairState;
         this.runningGameId = details.runningGameId;
         this.nvidiaServer = details.nvidiaServer;

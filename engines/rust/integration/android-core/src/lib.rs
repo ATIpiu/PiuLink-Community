@@ -1,3 +1,6 @@
+#[cfg(target_os = "android")]
+mod legacy_interfaces;
+
 pub mod bridge;
 pub mod jni_exports;
 

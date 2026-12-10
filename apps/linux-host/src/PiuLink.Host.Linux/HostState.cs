@@ -100,9 +100,9 @@ internal sealed class HostState(string directory, string sunshineDirectory)
     internal bool IsPaired(X509Certificate? certificate) =>
         certificate is not null && IsPaired(FileTransferTls.Fingerprint(certificate));
 
-    private static Dictionary<string, string> PairedDevices(string sunshineDirectory)
+    private static Dictionary<string, (string Name, string? Uuid)> PairedDevices(string sunshineDirectory)
     {
-        var paired = new Dictionary<string, string>(StringComparer.Ordinal);
+        var paired = new Dictionary<string, (string Name, string? Uuid)>(StringComparer.Ordinal);
         try
         {
             using var state = JsonDocument.Parse(File.ReadAllText(Path.Combine(sunshineDirectory, "sunshine_state.json")));
@@ -115,8 +115,9 @@ internal sealed class HostState(string directory, string sunshineDirectory)
                 try
                 {
                     using var trusted = X509Certificate2.CreateFromPem(device.GetProperty("cert").GetString()!);
-                    paired[FileTransferTls.Fingerprint(trusted)] = device.TryGetProperty("name", out var name)
-                        ? name.GetString() ?? "PiuLink client" : "PiuLink client";
+                    var name = device.TryGetProperty("name", out var label) ? label.GetString() : null;
+                    var uuid = device.TryGetProperty("uuid", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null;
+                    paired[FileTransferTls.Fingerprint(trusted)] = (name ?? "PiuLink client", uuid);
                 }
                 catch (Exception error) when (error is CryptographicException or KeyNotFoundException or InvalidOperationException or ArgumentException)
                 {
@@ -131,13 +132,16 @@ internal sealed class HostState(string directory, string sunshineDirectory)
 
     internal bool IsPaired(string fingerprint) => PairedDevices(sunshineDirectory).ContainsKey(fingerprint);
 
+    internal string? PairedUuid(string fingerprint) =>
+        PairedDevices(sunshineDirectory).GetValueOrDefault(fingerprint).Uuid;
+
     internal Recipient[] Recipients()
     {
         var peers = ReadPeers().ToDictionary(peer => peer.Fingerprint);
         return PairedDevices(sunshineDirectory).Select(pair =>
         {
             peers.TryGetValue(pair.Key, out var peer);
-            return new Recipient(peer?.Name ?? pair.Value, pair.Key, peer?.Addresses ?? [],
+            return new Recipient(peer?.Name ?? pair.Value.Name, pair.Key, peer?.Addresses ?? [],
                 peer is { Token.Length: >= 32, Addresses.Length: > 0 });
         }).OrderBy(peer => peer.Name, StringComparer.OrdinalIgnoreCase).ToArray();
     }

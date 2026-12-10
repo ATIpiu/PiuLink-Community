@@ -44,6 +44,7 @@ public class NvConnection {
     // Context parameters
     private LimelightCryptoProvider cryptoProvider;
     private String uniqueId;
+    private final String pairedHostUuid;
     private volatile boolean piuLinkControlSupported;
     // The Host advertises these operations before the native control stream exists.
     private final Object nativeControlLock = new Object();
@@ -99,6 +100,7 @@ public class NvConnection {
     private volatile boolean stopRequested;
     private volatile boolean ownsConnectionPermit;
     private boolean ownsHostSession;
+    private int selectedHostAppId;
     private final boolean isMonkey;
     private final Context appContext;
     private final AppSwitchConfirmation switchConfirmation;
@@ -108,12 +110,13 @@ public class NvConnection {
     private java.util.concurrent.FutureTask<Boolean> prelaunchTask;
     private volatile Exception prelaunchError;
 
-    public NvConnection(Context appContext, ComputerDetails.AddressTuple host, int httpsPort, String uniqueId, StreamConfiguration config, LimelightCryptoProvider cryptoProvider, X509Certificate serverCert)
+    public NvConnection(Context appContext, ComputerDetails.AddressTuple host, int httpsPort, String uniqueId, StreamConfiguration config, LimelightCryptoProvider cryptoProvider, X509Certificate serverCert, String pairedHostUuid)
     {
         this.appContext = appContext;
         this.switchConfirmation = new AppSwitchConfirmation(config.getConfirmedSwitchFrom());
         this.cryptoProvider = cryptoProvider;
         this.uniqueId = uniqueId;
+        this.pairedHostUuid = pairedHostUuid;
 
         this.context = new ConnectionContext();
         this.context.serverAddress = host;
@@ -180,7 +183,7 @@ public class NvConnection {
                         if (directLanNetworkHandle != 0) {
                             NetHelper.bindToDirectLocalNetwork(appContext, http, context.serverAddress.address);
                         }
-                        http.quitAppIfCurrent(context.streamConfig.getApp().getAppId());
+                        http.quitAppIfCurrent(selectedHostAppId);
                     } catch (IOException | XmlPullParserException error) {
                         LimeLog.warning("Stream stopped; Host session cleanup failed: " + error.getMessage());
                     }
@@ -333,7 +336,8 @@ public class NvConnection {
         long preparationStarted = System.nanoTime();
         NvHTTP h = new NvHTTP(context.serverAddress, context.httpsPort, uniqueId, context.serverCert, cryptoProvider);
         Network directNetwork = NetHelper.bindToDirectLocalNetworkWithNetwork(appContext, h, context.serverAddress.address);
-        directLanNetworkHandle = directNetwork == null ? 0 : directNetwork.getNetworkHandle();
+        directLanNetworkHandle = directNetwork != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                ? directNetwork.getNetworkHandle() : 0;
 
         long requestStarted = System.nanoTime();
         // The discovery document is public and contains everything needed for
@@ -383,8 +387,9 @@ public class NvConnection {
             return false;
         }
 
-        if (details.uuid != null) {
-            final String autoUnlockCred = com.limelight.preferences.UnlockCredentialStore.load(appContext, details.uuid);
+        if (pairedHostUuid != null && pairedHostUuid.equalsIgnoreCase(details.uuid)) {
+            final String autoUnlockCred = com.limelight.preferences.UnlockCredentialStore.load(
+                    appContext, pairedHostUuid, context.serverCert);
             if (autoUnlockCred != null && !autoUnlockCred.isEmpty()) {
                 final int unlockHttpsPort = details.httpsPort != 0 ? details.httpsPort : context.httpsPort;
                 final long unlockNetHandle = directLanNetworkHandle;
@@ -401,6 +406,23 @@ public class NvConnection {
                 }, "PiuLinkAutoUnlock");
                 unlockThread.setDaemon(true);
                 unlockThread.start();
+            }
+        }
+
+        String requestedGamepad = context.streamConfig.getHostGamepadMode();
+        context.requestedGamepadMode = null;
+        if (!"host".equals(requestedGamepad)) {
+            String offeredModes = null;
+            try {
+                offeredModes = h.getPairedGamepadModes();
+            } catch (IOException | XmlPullParserException e) {
+                LimeLog.warning("Unable to read paired host gamepad modes: " + e.getMessage());
+            }
+            if (NvHTTP.supportsRequestedGamepad(requestedGamepad, offeredModes)) {
+                context.requestedGamepadMode = requestedGamepad;
+            } else {
+                context.connListener.displayTransientMessage(appContext.getString(
+                        com.limelight.R.string.gamepad_mode_unavailable));
             }
         }
 
@@ -472,6 +494,8 @@ public class NvConnection {
             }
         }
         
+        selectedHostAppId = app.getAppId();
+
         // If there's a game running, resume it
         int runningId = h.getCurrentGame(serverInfo);
         boolean confirmedSwitch = switchConfirmation.consume(runningId);
@@ -544,7 +568,7 @@ public class NvConnection {
             throws IOException, XmlPullParserException {
         // Launch the app since it's not running
         long requestStarted = System.nanoTime();
-        if (!h.launchApp(context, "launch", context.streamConfig.getApp().getAppId(), context.negotiatedHdr)) {
+        if (!h.launchApp(context, "launch", selectedHostAppId, context.negotiatedHdr)) {
             context.connListener.displayMessage("Failed to launch application");
             return false;
         }
@@ -569,28 +593,23 @@ public class NvConnection {
             context.connListener = connectionListener;
             task = new java.util.concurrent.FutureTask<>(() -> {
                 connectionAllowed.acquire();
-                boolean started = false;
-                try {
-                    synchronized (sessionControl) {
-                        if (stopRequested) {
-                            return false;
-                        }
-                        ownsConnectionPermit = true;
-                        try {
-                            started = startApp();
-                            if (started) {
-                                ownsHostSession = true;
-                            }
-                        } catch (XmlPullParserException | IOException e) {
-                            prelaunchError = e;
-                        }
-                    }
-                    return started;
-                } finally {
-                    boolean keepPermit = started || (stopRequested && ownsConnectionPermit);
-                    if (!keepPermit) {
-                        ownsConnectionPermit = false;
+                synchronized (sessionControl) {
+                    if (stopRequested) {
                         connectionAllowed.release();
+                        return false;
+                    }
+                    ownsConnectionPermit = true;
+                    try {
+                        ownsHostSession = startApp();
+                        return ownsHostSession;
+                    } catch (XmlPullParserException | IOException e) {
+                        prelaunchError = e;
+                        return false;
+                    } finally {
+                        if (!ownsHostSession) {
+                            ownsConnectionPermit = false;
+                            connectionAllowed.release();
+                        }
                     }
                 }
             });

@@ -148,6 +148,7 @@ pub async fn probe_nat_profile(
 
     // Bind primary v4 socket early so UPnP discovery can race concurrently with STUN probing.
     let mut prebound_first_v4: Option<(Arc<dyn UdpSocketLike>, V4IfaceAddr, SocketAddr)> = None;
+    let mut mapped_local = None;
     let mut upnp_rx: Option<oneshot::Receiver<Option<UpnpLease>>> = None;
     if let Some(first_iface) = v4_ifaces.first().cloned() {
         if let Ok(s1) = factory.bind_v4(first_iface.ip, 0, first_iface.if_index) {
@@ -160,6 +161,7 @@ pub async fn probe_nat_profile(
                     tokio::spawn(async move {
                         let _ = tx.send(try_map_port(f_clone.as_ref(), lip, lport).await);
                     });
+                    mapped_local = Some(local);
                     upnp_rx = Some(rx);
                 }
                 prebound_first_v4 = Some((s1, first_iface, local));
@@ -175,7 +177,6 @@ pub async fn probe_nat_profile(
             Vec<Option<SocketAddr>>,
             Option<SocketAddr>,
         )> = None;
-        let mut lan_v4: Vec<SocketAddr> = Vec::new();
         let mut bound_ifaces = Vec::new();
 
         for (idx, iface) in v4_ifaces.iter().enumerate() {
@@ -192,9 +193,6 @@ pub async fn probe_nat_profile(
             let Some((s1, local)) = bound_pair else {
                 continue;
             };
-            if !local.ip().is_unspecified() {
-                lan_v4.push(local);
-            }
             if stun_targets.is_empty() {
                 chosen_v4 = Some((s1, iface.clone(), local, Vec::new(), None));
                 break;
@@ -251,7 +249,7 @@ pub async fn probe_nat_profile(
                 }
             }
         }
-        (chosen_v4, lan_v4)
+        chosen_v4
     };
 
     // Concurrent fan-out IPv6 STUN reachability probing across candidate IPv6 addresses.
@@ -270,16 +268,23 @@ pub async fn probe_nat_profile(
                         let iface_c = v6_iface.clone();
                         set.spawn(async move {
                             let mapped = probe_binding(sock.as_ref(), stun6, &[200, 350]).await;
-                            mapped.map(|m| (idx, sock, iface_c, local, m))
+                            (idx, sock, iface_c, local, mapped)
                         });
                     }
                 }
             }
+            let mut best_index = usize::MAX;
             while let Some(res) = set.join_next().await {
-                if let Ok(Some((_, sock, iface, local, mapped))) = res {
-                    chosen_v6 = Some((sock, iface, local, Some(mapped)));
-                    set.abort_all();
-                    break;
+                if let Ok((idx, sock, iface, local, mapped)) = res {
+                    if mapped.is_some() {
+                        chosen_v6 = Some((sock, iface, local, mapped));
+                        set.abort_all();
+                        break;
+                    }
+                    if idx < best_index && matches!(local.ip(), IpAddr::V6(ip) if crate::net_iface::is_global_ipv6(ip)) {
+                        best_index = idx;
+                        chosen_v6 = Some((sock, iface, local, None));
+                    }
                 }
             }
         } else {
@@ -298,7 +303,12 @@ pub async fn probe_nat_profile(
         chosen_v6
     };
 
-    let ((chosen_v4, lan_v4), chosen_v6) = tokio::join!(v4_probe_fut, v6_probe_fut);
+    let (chosen_v4, chosen_v6) = tokio::join!(v4_probe_fut, v6_probe_fut);
+    let selected_local = chosen_v4.as_ref().map(|(_, _, local, _, _)| *local);
+    let lan_v4 = selected_local.filter(|addr| !addr.ip().is_unspecified()).into_iter().collect();
+    if mapped_local != selected_local {
+        upnp_rx = None;
+    }
 
     // Give UPnP a short 60ms inline budget; if still pending, let punch loop trickle it asynchronously.
     let mut v4_upnp: Option<UpnpLease> = None;

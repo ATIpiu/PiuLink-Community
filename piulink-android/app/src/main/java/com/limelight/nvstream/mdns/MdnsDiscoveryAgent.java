@@ -29,13 +29,7 @@ public abstract class MdnsDiscoveryAgent {
 
         // Add a computer object for each IPv4 address reported by the PC
         for (Inet4Address v4Addr : v4Addrs) {
-            synchronized (computers) {
-                MdnsComputer computer = new MdnsComputer(name, v4Addr, v6GlobalAddr, port);
-                if (computers.add(computer)) {
-                    // This was a new entry
-                    listener.notifyComputerAdded(computer);
-                }
-            }
+            report(new MdnsComputer(name, v4Addr, v6GlobalAddr, port));
         }
 
         // If there were no IPv4 addresses, use IPv6 for registration
@@ -43,13 +37,16 @@ public abstract class MdnsDiscoveryAgent {
             Inet6Address v6LocalAddr = getLocalAddress(v6Addrs);
 
             if (v6LocalAddr != null || v6GlobalAddr != null) {
-                MdnsComputer computer = new MdnsComputer(name, v6LocalAddr, v6GlobalAddr, port);
-                if (computers.add(computer)) {
-                    // This was a new entry
-                    listener.notifyComputerAdded(computer);
-                }
+                report(new MdnsComputer(name, v6LocalAddr, v6GlobalAddr, port));
             }
         }
+    }
+
+    private void report(MdnsComputer computer) {
+        synchronized (computers) {
+            if (!computers.add(computer)) return;
+        }
+        listener.notifyComputerAdded(computer);
     }
 
     public List<MdnsComputer> getComputerSet() {

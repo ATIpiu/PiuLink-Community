@@ -51,12 +51,16 @@ pub(super) fn forget(host_id: Option<Uuid>, host_address: Option<&str>) -> Resul
                 .string("uuid")?
                 .and_then(|value| value.parse::<Uuid>().ok());
             let matches_uuid = host_id.is_some_and(|expected| row_uuid == Some(expected));
-            let matches_endpoint = endpoint.as_ref().is_some_and(|ep| {
-                row.string("manualaddress")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|addr| addr.eq_ignore_ascii_case(&ep.host))
-            });
+            let matches_endpoint = if host_id.is_none() {
+                if let Some(ep) = &endpoint {
+                    let port = row.data("manualport")?.and_then(|(kind, data)| {
+                        if kind != REG_DWORD { return None; }
+                        Some(u32::from_le_bytes(data.try_into().ok()?))
+                    });
+                    port == Some(u32::from(ep.port)) && row.string("manualaddress")?
+                        .is_some_and(|addr| addr.eq_ignore_ascii_case(&ep.host))
+                } else { false }
+            } else { false };
             if matches_uuid || (host_id.is_none() && matches_endpoint) {
                 if let (Some(known), Some(id)) = (known.as_ref(), row_uuid) {
                     known.delete_value(&id.to_string());

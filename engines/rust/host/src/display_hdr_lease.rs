@@ -99,6 +99,12 @@ impl HdrLease {
             generation: uuid::Uuid::new_v4().to_string(),
             entries,
         };
+        if let Some(deferred) = recovery.read()? {
+            ensure!(deferred.entries.iter().all(|entry| !identities.contains(&entry.monitor_path.to_ascii_lowercase())),
+                "a selected HDR display still requires recovery");
+            // Keep unplugged targets in the durable journal through this lease.
+            record.entries.extend(deferred.entries);
+        }
         recovery.record(&record)?;
         let apply = (|| {
             for (target, original) in &baseline {
@@ -137,7 +143,7 @@ impl HdrLease {
             Ok::<(), anyhow::Error>(())
         })();
         if let Err(error) = apply {
-            return match recovery.restore_record(record, devices) {
+            return match recovery.restore_record(record, devices, true) {
                 Ok(()) => Err(error),
                 Err(recovery_error) => {
                     Err(error.context(format!("HDR rollback remains pending: {recovery_error:#}")))
@@ -206,12 +212,10 @@ impl Entry {
         }
     }
 
-    fn restore(&self, devices: &impl Display) -> Result<()> {
+    fn restore(&self, devices: &impl Display) -> Result<bool> {
         // CCD IDs and source names can change across restarts. Only rebind
         // through the unique saved monitor interface path.
-        let target = devices
-            .find(&self.monitor_path)?
-            .context("the recorded HDR display is unavailable")?;
+        let Some(target) = devices.find(&self.monitor_path)? else { return Ok(false); };
         ensure!(
             target.monitor_path.eq_ignore_ascii_case(&self.monitor_path),
             "the recorded HDR display was replaced"
@@ -224,7 +228,7 @@ impl Entry {
                 .set(&target, self.desired, self.original, || Ok(()))
                 .1?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -286,10 +290,10 @@ impl Recovery {
             owner.is_none_or(|expected| expected == record.generation),
             "the active HDR recovery generation changed"
         );
-        self.restore_record(record, devices)
+        self.restore_record(record, devices, owner.is_none())
     }
 
-    fn restore_record(&self, mut record: Journal, devices: &impl Display) -> Result<()> {
+    fn restore_record(&self, mut record: Journal, devices: &impl Display, defer_missing: bool) -> Result<()> {
         let mut unresolved = Vec::new();
         let mut failure = None;
         for entry in record
@@ -298,9 +302,13 @@ impl Recovery {
             .rev()
             .filter(|entry| entry.attempted)
         {
-            if let Err(error) = entry.restore(devices) {
-                failure.get_or_insert(error);
-                unresolved.push(entry);
+            match entry.restore(devices) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if !defer_missing { failure.get_or_insert_with(|| anyhow::anyhow!("the recorded HDR display is unavailable")); }
+                    unresolved.push(entry);
+                }
+                Err(error) => { failure.get_or_insert(error); unresolved.push(entry); }
             }
         }
         unresolved.reverse();
@@ -309,6 +317,7 @@ impl Recovery {
         if let Some(error) = failure {
             return Err(error).context("preserving unresolved HDR recovery");
         }
+        if !record.entries.is_empty() { return Ok(()); }
         // Storing an empty record before cleanup keeps the operation idempotent
         // if the deletion itself is interrupted.
         fs::remove_file(&self.path)?;
@@ -615,14 +624,17 @@ mod tests {
         assert_eq!(pending.entries.len(), 1);
         assert_eq!(pending.entries[0].monitor_path, "B");
         assert_eq!(pending.entries[0].target[2], 74);
+        let next = HdrLease::apply_with(display.lock(), vec![display.find("A").unwrap().unwrap()], true, &display)
+            .unwrap().unwrap();
+        assert!(next.still_applied_with(&display));
+        assert!(display.load().entries.iter().any(|e| e.monitor_path == "B"));
+        drop(next);
         display.attach("B", 41, Some(true)); // Same interface after the CCD IDs changed.
         display.lock().restore(None, &display).unwrap();
         assert_eq!(display.stored("B"), Some(false));
         assert_eq!(display.stored("B-replacement"), Some(true));
-        assert_eq!(
-            display.writes.borrow().last(),
-            Some(&("B".into(), false, 41))
-        );
+        assert!(display.writes.borrow().contains(&("B".into(), false, 41)));
+        assert_eq!(display.stored("A"), Some(false));
         assert!(!display.path.exists());
     }
 

@@ -23,6 +23,7 @@ public class ConnectionContext {
 
     // This is the sessionUrl0 tag from /resume and /launch
     public String rtspSessionUrl;
+    public String requestedGamepadMode;
     
     public int negotiatedWidth, negotiatedHeight;
     public boolean negotiatedHdr;

@@ -15,7 +15,17 @@ Linux Host 由用户级 systemd 服务、命令行和 Sunshine 组成。现有 P
 | `desktop` | 采集当前已登录 X11 会话的一个输出。检测到 niri 会话时改用 niri 后端。 | X11 需 `DISPLAY` 和可访问的 Xauthority；niri 需 Wayland 和 niri IPC 套接字。 |
 | `niri` | 通过 Sunshine 的 Wayland screencopy 采集 niri 的显示器，通过 `/dev/uinput` 控制桌面。 | 已登录的 niri 会话、支持 `wlr` 采集的 Sunshine、可访问的 DRM 渲染节点及可写的 `/dev/uinput`。 |
 
-各模式都在启动时确定采集输出。客户端能够读取该屏幕的名称、坐标和模式。Windows Host 的多屏热切换、独占显示、窗口集中、缩放恢复和虚拟麦克风暂未移植。HDR 取决于图形会话和编码器。
+各模式都在启动时确定采集输出。客户端能够读取该屏幕的名称、坐标和模式。Windows Host 的多屏热切换、独占显示、窗口集中、缩放恢复暂未移植。HDR 取决于图形会话和编码器。
+
+在下次启动 Host 前，可以用以下命令保存 Linux 虚拟设备设置。省略值时显示当前配置。
+
+| 命令 | 使用条件与效果 |
+| --- | --- |
+| `piulink-host headless-size 2560x1440` | 更改下次启动的 Xvfb 屏幕尺寸。默认 1920×1080，环境变量 `PIULINK_HEADLESS_MODE` 可覆盖。 |
+| `piulink-host gamepad auto` | 在 desktop 或 niri 模式由 Sunshine 为客户端选择手柄。可按引擎支持选择 `xone`、`ds5`、`switch`，或用 `off` 停用。需要桌面用户有权访问相应的 Linux 输入设备。 |
+| `piulink-host microphone on` | 在用户会话的 PulseAudio 或 pipewire-pulse 服务创建独立录音源。需要 `pactl`、`pacat` 和返回已配对设备 UUID 及实时 `streaming` 状态的 Sunshine 管理接口。在接收音频的应用里选择 `PiuLink_Remote_Microphone`，再在客户端开启麦克风。默认关闭，`off` 在下次服务启动生效。 |
+
+麦克风使用 PiuLink 已配对的 TLS 通道。Host 会核对显示会话的请求 ID、客户端配对证书和实际串流状态，并在会话结束时关闭音频连接。缺少可验证会话的旧引擎会向客户端返回不可用。接收格式为 16 kHz 单声道 PCM。
 
 服务启动时优先采集 X11 的活动主屏，未指定主屏时使用第一个有画面的输出。可用 `piulink-host capture-index` 检查选择，或用 `PIULINK_OUTPUT_INDEX` 指定 Sunshine 的输出编号。显式指定到断开的端口时，启动会报告原因。
 
@@ -80,6 +90,8 @@ Headless 模式通过私有 X11 连接接收已配对串流的键盘和鼠标事
 管理 API 由 Sunshine 的本机访问策略限制。Companion 的显示和传输接口用 Sunshine 的同一主机证书，并验证对端仍然是已启用的配对证书。Linux 版使用 IPv4/IPv6 双栈监听，关闭 UPnP，局域网按客户端能力协商串流加密。SSH 信息与待批准请求兼容当前 Android 客户端的局域网 HTTP 接口，写入 OpenSSH 公钥必须在 Host 本机批准。
 
 本版使用项目固定版本的上游 Sunshine AppImage。Windows 定制引擎的内容自适应码率、显示租约和活动串流遥测还需要 Linux 引擎构建及独立验证。 [本次使用的 Sunshine 版本](https://github.com/LizardByte/Sunshine/releases/tag/v2026.516.143833)
+
+在 headless 模式显式选择 `xone`、`switch` 或 `ds5` 时，键鼠继续送入私有 Xvfb，手柄通过内核设备供游戏读取。手柄对同一 Linux 系统中的其他应用也可见。当前服务账户须有相应 uinput 或 UHID 设备权限。无头模式的默认值 `auto` 保持手柄关闭。
 
 ## 停止和保留数据
 

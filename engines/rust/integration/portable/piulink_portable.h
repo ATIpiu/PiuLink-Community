@@ -3,6 +3,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 uint8_t pl_block_readiness(uint32_t total, uint32_t needed, uint32_t pending,
                            uint32_t missing, bool reported, bool reordered);
 int32_t pl_video_recover(uint8_t *const *shards, const uint8_t *marks,
@@ -21,34 +25,31 @@ bool pl_android_generate_client_identity(const char *not_before, const char *not
                                          PlIdentityBytes *output);
 
 /* Cross-platform P2P Direct Tunnel & Block-Delta Updater */
-uint64_t pl_tunnel_start(const char *invite, const char *local_ip, uint64_t network_handle,
-                         char **error_out);
-int32_t pl_tunnel_alive(uint64_t handle);
-char *pl_tunnel_peer_address(uint64_t handle);
-int32_t pl_tunnel_file_port(uint64_t handle);
-char *pl_tunnel_stats_json(uint64_t handle);
-void pl_tunnel_stop(uint64_t handle);
-char *pl_tunnel_check_update(const char *manifest_url, const char *installed_version,
-                             const char *channel, char **error_out);
-char *pl_tunnel_prepare_update(const char *manifest_url, const char *confirmed_version,
-                               const char *confirmed_sha256, const char *current_package_path,
-                               const char *output_path, char **error_out);
-uint64_t pl_tunnel_mobile_start(const char *invite, uint64_t network_handle, char **error_out);
-char *pl_tunnel_mobile_access_invite_json(const char *invite, char **error_out);
-char *pl_tunnel_mobile_access_device_id(const char *storage_dir, char **error_out);
-char *pl_tunnel_mobile_access_request(const char *storage_dir, const char *invite,
-                                      const char *client_name, const char *password,
-                                      int32_t remember_device, uint64_t network_handle,
-                                      char **error_out);
-int32_t pl_tunnel_mobile_access_has_grant(const char *storage_dir, const char *host_id);
-void pl_tunnel_mobile_access_forget_grant(const char *storage_dir, const char *host_id);
-int32_t pl_tunnel_mobile_prepare_desktop(const char *peer_host, int32_t https_port,
-                                         const uint8_t *server_cert_der, size_t server_cert_len,
-                                         const uint8_t *client_cert_pem, size_t client_cert_len,
-                                         const uint8_t *client_key_der, size_t client_key_len,
-                                         int32_t width, int32_t height, int32_t fps,
-                                         int32_t scale_percent, uint64_t network_handle,
-                                         char **error_out);
+typedef struct PLMobileSession PLMobileSession;
+
+PLMobileSession *pl_tunnel_start_json(const char *config_json, char **error_out);
+PLMobileSession *pl_tunnel_start_invite(const char *invite, const uint8_t *cert_pem,
+                                        size_t cert_len, const uint8_t *key_pem, size_t key_len,
+                                        const uint8_t *pinned_der, size_t pinned_len,
+                                        char **error_out);
+int32_t pl_tunnel_alive(const PLMobileSession *session);
+char *pl_tunnel_peer_address(const PLMobileSession *session);
+int32_t pl_tunnel_file_transfer_port(const PLMobileSession *session);
+char *pl_tunnel_stats_json(const PLMobileSession *session);
+void pl_tunnel_stop(PLMobileSession *session);
+
+char *pl_mobile_parse_access_invite(const char *invite, char **error_out);
+char *pl_mobile_read_access_pin(const char *host, char **error_out);
+int32_t pl_mobile_prepare_desktop(const char *host, const char *pin,
+                                  const uint8_t *cert_pem, size_t cert_len,
+                                  const uint8_t *key_pem, size_t key_len,
+                                  const char *permit, const char *request_id, char **error_out);
+char *pl_mobile_check_update(const char *channel, const char *installed, char **error_out);
+char *pl_mobile_prepare_update(const char *channel, const char *installed,
+                               const char *cache, const char *seed, char **error_out);
+char *pl_mobile_prepare_confirmed_update(const char *channel, const char *installed,
+                                         const char *cache, const char *seed, const char *version,
+                                         const char *sha256, char **error_out);
 void pl_tunnel_free_string(char *ptr);
 
 /* Unified Cross-Platform Client Streaming Engine C ABI */
@@ -143,3 +144,7 @@ int32_t pl_client_engine_send_controller_touch(uint8_t slot, uint8_t event, uint
 void pl_client_engine_send_multi_controller(int16_t slot, int16_t active_mask, int32_t buttons,
                                             uint8_t lt, uint8_t rt, int16_t lx, int16_t ly,
                                             int16_t rx, int16_t ry);
+
+#ifdef __cplusplus
+}
+#endif

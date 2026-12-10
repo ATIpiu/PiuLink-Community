@@ -16,15 +16,16 @@
  /*
   * Moonlight for HarmonyOS
   * Copyright (C) 2024-2025 Moonlight/AlkaidLab
-@@ -38,6 +39,7 @@
+@@ -38,6 +39,8 @@
    uniqueId: string;
    macAddress: string;
    paired: boolean;
 +  requiresDeviceAccess?: boolean;
++  companionPort?: number;
    currentGame: number;
    serverCodecModeSupport: number;
    gpuType: string;
-@@ -1122,10 +1124,21 @@
+@@ -1122,10 +1125,21 @@
    /**
     * 启动应用/游戏
     */
@@ -33,7 +34,7 @@
 +    if (!info.requiresDeviceAccess && !await DeviceAccess.enabled(info.uniqueId)) return '';
 +    if (!this.context || !this.serverCert) throw new Error('请先核对主机并完成配对。');
 +    const grant = DeviceAccess.takeGrant(info.uniqueId, this.address) ||
-+      await DeviceAccess.authorize(this.address, info.uniqueId, this.serverCert, this.context);
++      await DeviceAccess.authorize(this.address, info.uniqueId, this.serverCert, this.context, info.companionPort);
 +    if (grant.cert !== this.serverCert) throw new Error('目标电脑证书已改变。');
 +    const request = await DeviceAccess.prepare(this.address, grant, this.context);
 +    return '&piulinkPrepared=' + encodeURIComponent(request);
@@ -47,7 +48,7 @@
      const url = this.buildUrl(await this.getHttpsBaseUrl(), 'launch', query);
  
      // 启动可能需要较长时间，使用客户端证书
-@@ -1147,7 +1160,7 @@
+@@ -1147,7 +1161,7 @@
     */
    async resumeApp(config: LaunchConfig): Promise<string> {
      // 使用与 launch 相同的完整参数列表
@@ -56,11 +57,12 @@
      const url = this.buildUrl(await this.getHttpsBaseUrl(), 'resume', query);
  
      Logger.info('NvHttp', `NvHttp: resumeApp URL: ${url.split('?')[0]}`);
-@@ -1569,6 +1582,7 @@
+@@ -1569,6 +1583,8 @@
        uniqueId: XmlUtil.getValue(xml, 'uniqueid'),
        macAddress: XmlUtil.getValue(xml, 'mac'),
        paired: XmlUtil.getValue(xml, 'PairStatus') === '1',
 +      requiresDeviceAccess: XmlUtil.getValue(xml, 'PiuLinkDeviceAccess') === '1',
++      companionPort: XmlUtil.getIntValue(xml, 'PiuLinkCompanionPort', 48011),
        currentGame: XmlUtil.getIntValue(xml, 'currentgame', 0),
        serverCodecModeSupport: XmlUtil.getIntValue(xml, 'ServerCodecModeSupport', 0),
        gpuType: XmlUtil.getValue(xml, 'gputype'),
@@ -85,7 +87,7 @@
 +        const manager = new PairingManager(address, computer.uuid, context, computer.httpPort);
 +        await manager.initialize();
 +        const host = parseAddressAndPort(address).host;
-+        const grant = await DeviceAccess.authorize(host, computer.uuid, computer.serverCert || '', context);
++        const grant = await DeviceAccess.authorize(host, computer.uuid, computer.serverCert || '', context, info.companionPort);
 +        await this.computerManager.updateComputer(computer.uuid, {
 +          pairState: PairState.PAIRED, serverCert: grant.cert
 +        });

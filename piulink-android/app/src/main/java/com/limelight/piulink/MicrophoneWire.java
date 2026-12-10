@@ -5,7 +5,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.Base64;
+import okio.ByteString;
 import java.util.UUID;
 
 final class MicrophoneWire {
@@ -24,7 +24,10 @@ final class MicrophoneWire {
             if (session == null || !UUID.fromString(session).toString().equalsIgnoreCase(session))
                 throw new IOException("Missing stream session");
         } catch (IllegalArgumentException error) { throw new IOException("Invalid stream session", error); }
-        if (host == null || host.chars().anyMatch(c -> c <= 32 || c >= 127)) throw new IOException("Invalid host");
+        if (host == null || host.isEmpty()) throw new IOException("Invalid host");
+        for (int i = 0; i < host.length(); i++) {
+            if (host.charAt(i) <= 32 || host.charAt(i) >= 127) throw new IOException("Invalid host");
+        }
         String header = "GET /v1/microphone HTTP/1.1\r\nHost: " + host + "\r\nConnection: Upgrade\r\n" +
                 "Upgrade: " + PROTOCOL + "\r\nX-PiuLink-Session: " + session + "\r\n\r\n";
         output.write(header.getBytes(StandardCharsets.US_ASCII));
@@ -48,9 +51,13 @@ final class MicrophoneWire {
             if (key.equalsIgnoreCase("Upgrade")) upgraded = PROTOCOL.equals(value);
             if (key.equalsIgnoreCase("Connection")) connection = "Upgrade".equalsIgnoreCase(value);
             if (key.equalsIgnoreCase("X-PiuLink-Input")) {
-                try { name = new String(Base64.getDecoder().decode(value), StandardCharsets.UTF_8); }
-                catch (IllegalArgumentException e) { throw new IOException("Invalid device name", e); }
-                if (name.length() > 256 || name.chars().anyMatch(Character::isISOControl)) throw new IOException("Invalid device name");
+                ByteString decoded = ByteString.decodeBase64(value);
+                if (decoded == null) throw new IOException("Invalid device name");
+                name = decoded.utf8();
+                if (name.length() > 256) throw new IOException("Invalid device name");
+                for (int index = 0; index < name.length(); index++) {
+                    if (Character.isISOControl(name.charAt(index))) throw new IOException("Invalid device name");
+                }
             }
         }
         throw new IOException("Incomplete microphone response");

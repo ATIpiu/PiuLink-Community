@@ -3,7 +3,6 @@ package com.limelight.computers;
 import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
-import android.database.sqlite.SQLiteException;
 
 import com.limelight.LimeLog;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -15,7 +14,7 @@ import java.util.LinkedList;
 import java.util.List;
 
 public class LegacyDatabaseReader {
-    private static final String COMPUTER_DB_NAME = "computers.db";
+    static final String COMPUTER_DB_NAME = "computers.db";
     private static final String COMPUTER_TABLE_NAME = "Computers";
 
     private static final String ADDRESS_PREFIX = "ADDRESS_PREFIX__";
@@ -36,7 +35,7 @@ public class LegacyDatabaseReader {
         } catch (UnknownHostException e) {
             // This is probably a hostname/address with the prefix string
             String stringData = c.getString(2);
-            if (stringData.startsWith(ADDRESS_PREFIX)) {
+            if (stringData != null && stringData.startsWith(ADDRESS_PREFIX)) {
                 details.localAddress = new ComputerDetails.AddressTuple(c.getString(2).substring(ADDRESS_PREFIX.length()), NvHTTP.DEFAULT_HTTP_PORT);
             } else {
                 LimeLog.severe("DB: Corrupted local address for " + details.name);
@@ -49,7 +48,7 @@ public class LegacyDatabaseReader {
         } catch (UnknownHostException e) {
             // This is probably a hostname/address with the prefix string
             String stringData = c.getString(3);
-            if (stringData.startsWith(ADDRESS_PREFIX)) {
+            if (stringData != null && stringData.startsWith(ADDRESS_PREFIX)) {
                 details.remoteAddress = new ComputerDetails.AddressTuple(c.getString(3).substring(ADDRESS_PREFIX.length()), NvHTTP.DEFAULT_HTTP_PORT);
             } else {
                 LimeLog.severe("DB: Corrupted remote address for " + details.name);
@@ -86,18 +85,14 @@ public class LegacyDatabaseReader {
         }
     }
 
-    public static List<ComputerDetails> migrateAllComputers(Context c) {
+    static List<ComputerDetails> readLegacy(Context c) {
         try (final SQLiteDatabase computerDb = SQLiteDatabase.openDatabase(
                 c.getDatabasePath(COMPUTER_DB_NAME).getPath(),
-                null, SQLiteDatabase.OPEN_READONLY)
+                null, SQLiteDatabase.OPEN_READONLY,
+                db -> com.limelight.LimeLog.warning("Unreadable legacy host database: " + COMPUTER_DB_NAME))
         ) {
             // Open the existing database
             return getAllComputers(computerDb);
-        } catch (SQLiteException e) {
-            return new LinkedList<ComputerDetails>();
-        } finally {
-            // Close and delete the old DB
-            c.deleteDatabase(COMPUTER_DB_NAME);
         }
     }
 }

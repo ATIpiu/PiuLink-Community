@@ -31,6 +31,8 @@ internal static class LinuxAutoUnlock
             return "unavailable";
         if (!IsScreenLocked())
             return "already_unlocked";
+        if (!SystemdBus.CanAttemptReauthentication())
+            return "unavailable";
 
         var now = DateTime.UtcNow;
         lock (Gate)
@@ -48,7 +50,12 @@ internal static class LinuxAutoUnlock
             {
                 try
                 {
-                    RunSequence(secretUtf8);
+                    if (IsScreenLocked()) SystemdBus.TryGdmReauthenticate(secretUtf8);
+                }
+                catch (Exception error)
+                {
+                    // A missing authentication service must not terminate the management process.
+                    Console.Error.WriteLine($"GDM reauthentication unavailable ({error.GetType().Name}).");
                 }
                 finally
                 {
@@ -71,155 +78,7 @@ internal static class LinuxAutoUnlock
         }
     }
 
-    private static void RunSequence(byte[] secretUtf8)
-    {
-        if (!IsScreenLocked())
-            return;
 
-        var gdmResult = SystemdBus.TryGdmReauthenticate(secretUtf8);
-        if (gdmResult is SystemdBus.GdmOutcome.Accepted or SystemdBus.GdmOutcome.Rejected)
-            return;
-
-        RunX11Fallback(secretUtf8);
-    }
-
-    private static void RunX11Fallback(byte[] secretUtf8)
-    {
-        var display = Environment.GetEnvironmentVariable("DISPLAY");
-        if (string.IsNullOrWhiteSpace(display))
-            return;
-
-        var chars = Encoding.UTF8.GetChars(secretUtf8);
-        try
-        {
-            for (int attempt = 0; attempt < 2; attempt++)
-            {
-                if (!IsScreenLocked())
-                    return;
-
-                RunCommandQuiet("xset", ["dpms", "force", "on"], display);
-                RunCommandQuiet("xset", ["s", "reset"], display);
-                Thread.Sleep(attempt == 0 ? 300 : 350);
-                if (!IsScreenLocked())
-                    return;
-
-                var psi = new ProcessStartInfo("xdotool", "-")
-                {
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                };
-                psi.Environment["DISPLAY"] = display;
-                using var proc = Process.Start(psi);
-                if (proc is null)
-                    return;
-
-                using (var stdin = proc.StandardInput)
-                {
-                    stdin.WriteLine("key Shift_L");
-                    stdin.Flush();
-                    Thread.Sleep(400);
-                    if (IsScreenLocked())
-                    {
-                        stdin.WriteLine("key BackSpace");
-                        stdin.WriteLine("key BackSpace");
-                        stdin.Flush();
-                        Thread.Sleep(60);
-                        for (int i = 0; i < chars.Length; i++)
-                        {
-                            if (i > 0)
-                                Thread.Sleep(15);
-                            if (CharToX11Keysym(chars[i]) is { } sym)
-                            {
-                                stdin.Write("key ");
-                                stdin.WriteLine(sym);
-                                stdin.Flush();
-                            }
-                        }
-                        Thread.Sleep(120);
-                        if (IsScreenLocked())
-                        {
-                            stdin.WriteLine("key Return");
-                            stdin.Flush();
-                        }
-                    }
-                }
-
-                proc.WaitForExit(3000);
-                for (int i = 0; i < 12; i++)
-                {
-                    Thread.Sleep(200);
-                    if (!IsScreenLocked())
-                        return;
-                }
-            }
-        }
-        finally
-        {
-            Array.Clear(chars, 0, chars.Length);
-        }
-    }
-
-    private static string? CharToX11Keysym(char ch) => ch switch
-    {
-        ' ' => "space",
-        '!' => "exclam",
-        '"' => "quotedbl",
-        '#' => "numbersign",
-        '$' => "dollar",
-        '%' => "percent",
-        '&' => "ampersand",
-        '\'' => "apostrophe",
-        '(' => "parenleft",
-        ')' => "parenright",
-        '*' => "asterisk",
-        '+' => "plus",
-        ',' => "comma",
-        '-' => "minus",
-        '.' => "period",
-        '/' => "slash",
-        ':' => "colon",
-        ';' => "semicolon",
-        '<' => "less",
-        '=' => "equal",
-        '>' => "greater",
-        '?' => "question",
-        '@' => "at",
-        '[' => "bracketleft",
-        '\\' => "backslash",
-        ']' => "bracketright",
-        '^' => "asciicircum",
-        '_' => "underscore",
-        '`' => "grave",
-        '{' => "braceleft",
-        '|' => "bar",
-        '}' => "braceright",
-        '~' => "asciitilde",
-        _ when char.IsAsciiLetterOrDigit(ch) => ch.ToString(),
-        _ when !char.IsControl(ch) && ch >= 0x80 => $"U{(int)ch:X4}",
-        _ => null,
-    };
-
-    private static void RunCommandQuiet(string file, string[] args, string? display = null)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo(file)
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-            };
-            foreach (var a in args)
-                psi.ArgumentList.Add(a);
-            if (!string.IsNullOrEmpty(display))
-                psi.Environment["DISPLAY"] = display;
-            using var proc = Process.Start(psi);
-            proc?.WaitForExit(1000);
-        }
-        catch { }
-    }
 
     private static bool GdbusScreensaverLocked()
     {
@@ -462,6 +321,9 @@ internal static class LinuxAutoUnlock
             if (id is null) return false;
             return QuerySessionState(api, id, out locked, out _);
         }
+
+        internal static bool CanAttemptReauthentication() => s_api.Value is not null &&
+            ($":{Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP")}:").Contains(":GNOME:", StringComparison.Ordinal);
 
         internal static GdmOutcome TryGdmReauthenticate(byte[] secretUtf8)
         {

@@ -52,7 +52,7 @@ public final class TransferActivity extends ThemedActivity {
     private volatile FileTransferClient activeTransfer;
     private volatile TransferHostResolver activeResolver;
     private volatile InputStream activeInput;
-    private final java.util.Set<Uri> completedUris = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.Set<Uri> completedUris = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
     private volatile boolean textCompleted;
     private String completedDestination;
     private String destinationName;

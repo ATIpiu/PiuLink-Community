@@ -691,7 +691,8 @@ public sealed class SunshineApiClient : IDisposable
                     }
                 }
 
-                var isVirtual = friendlyName.Contains("virtual", StringComparison.OrdinalIgnoreCase) ||
+                var isVirtual = FoundationVirtualDisplay.IsMonitor(friendlyName) ||
+                                friendlyName.Contains("virtual", StringComparison.OrdinalIgnoreCase) ||
                                 friendlyName.Contains("VDD", StringComparison.OrdinalIgnoreCase) ||
                                 friendlyName.Contains("IDD", StringComparison.OrdinalIgnoreCase) ||
                                 string.Equals(manufacturer, "MTT", StringComparison.OrdinalIgnoreCase);

@@ -12,6 +12,7 @@ pub struct StreamExtras {
     pub mute_on_focus_loss: bool,
     pub auto_microphone_on_demand: bool,
     pub background_gamepad: bool,
+    pub host_gamepad: String,
     pub swap_gamepad_face_buttons: bool,
     #[serde(rename = "enableYuv444")]
     pub enable_yuv444: bool,
@@ -34,6 +35,7 @@ impl Default for StreamExtras {
             mute_on_focus_loss: false,
             auto_microphone_on_demand: false,
             background_gamepad: false,
+            host_gamepad: String::new(),
             swap_gamepad_face_buttons: false,
             enable_yuv444: false,
             capture_system_keys: "fullscreen".into(),
@@ -56,6 +58,7 @@ impl StreamExtras {
     pub fn validate(&self) -> Result<(), String> {
         if !Self::KEY_MODES.contains(&self.capture_system_keys.as_str())
             || !Self::COLOR_RANGES.contains(&self.color_range.as_str())
+            || !matches!(self.host_gamepad.as_str(), "" | "auto" | "x360" | "ds4")
             || self.gamepad_deadzone_percent > 20
             || !Self::SCALES.contains(&self.display_scale_percent)
         {

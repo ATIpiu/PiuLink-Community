@@ -30,6 +30,13 @@ public class UiHelper {
     private static final int TV_VERTICAL_PADDING_DP = 15;
     private static final int TV_HORIZONTAL_PADDING_DP = 15;
 
+    public static Locale currentLocale(Context context) {
+        Configuration configuration = context.getResources().getConfiguration();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !configuration.getLocales().isEmpty())
+            return configuration.getLocales().get(0);
+        return configuration.locale == null ? Locale.getDefault() : configuration.locale;
+    }
+
     public static boolean isTelevision(Context context) {
         PackageManager features = context.getPackageManager();
         return features.hasSystemFeature(PackageManager.FEATURE_LEANBACK)

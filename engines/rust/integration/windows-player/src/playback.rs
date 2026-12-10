@@ -2,7 +2,7 @@ use crate::{
     audio::Audio,
     control::{wildcard, Control, NegotiatedControl},
     input::TextTransfer,
-    negotiate, BitrateSample, Channel, Decoder, Decoder444, Input, Nv12Frame, P010Decoder,
+    BitrateSample, Channel, Decoder, Decoder444, Input, Nv12Frame, P010Decoder,
     P010Frame, Packed444Format, Packed444Frame, ReceiveEvent, SetupRequest, VideoProfile,
     VideoReceiver,
 };
@@ -54,6 +54,8 @@ pub trait PlaybackHooks {
 
     fn startup(&mut self, _phase: StartupPhase) {}
     fn negotiated_video(&mut self, _profile: VideoProfile) {}
+    fn wants_foundation_microphone(&self) -> bool { false }
+    fn negotiated_microphone(&mut self, _port: Option<u16>) {}
     fn service_presentation(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -101,7 +103,8 @@ pub fn play(
         }
     })?;
     hooks.startup(StartupPhase::Negotiating);
-    let setup = negotiate(request, stopped)?;
+    let setup = crate::rtsp::negotiate_with_microphone(request, stopped, hooks.wants_foundation_microphone())?;
+    hooks.negotiated_microphone(setup.microphone_port);
     hooks.negotiated_video(setup.video_profile);
     let hdr = setup.video_profile.bit_depth() == 10;
     let control_protocol = NegotiatedControl::select(request.version, setup.encryption)?;
@@ -239,10 +242,17 @@ pub fn play(
         }
         if let Some(first_size) = video.receive(&mut video_data)? {
             video.set_burst_nonblocking(true)?;
-            let mut next_size = Some(first_size);
+            let mut first = Some(first_size);
             let mut burst_err: Option<io::Error> = None;
             for _ in 0..96 {
-                let Some(size) = next_size else { break };
+                let size = match first.take() {
+                    Some(size) => size,
+                    None => match video.receive(&mut video_data) {
+                        Ok(Some(size)) => size,
+                        Ok(None) => break,
+                        Err(error) => { burst_err = Some(error); break; }
+                    },
+                };
                 let event = receiver.push(&mut video_data[..size]);
                 let complete = match &event {
                     ReceiveEvent::Frame(unit) => Some(unit.number),
@@ -312,13 +322,6 @@ pub fn play(
                 }
                 if completed_frame {
                     break;
-                }
-                match video.receive(&mut video_data) {
-                    Ok(sz) => next_size = sz,
-                    Err(err) => {
-                        burst_err = Some(err);
-                        break;
-                    }
                 }
             }
             let _ = video.set_burst_nonblocking(false);

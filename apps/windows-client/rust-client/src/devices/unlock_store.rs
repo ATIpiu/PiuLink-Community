@@ -16,7 +16,8 @@ use windows_sys::Win32::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-const VERSION: &[u8] = b"PIULINK-UNLOCK\0\x01";
+const LEGACY_VERSION: &[u8] = b"PIULINK-UNLOCK\0\x01";
+const VERSION: &[u8] = b"PIULINK-UNLOCK\0\x02";
 const ENTROPY: &[u8] = b"ATIPiu Labs/PiuLink Windows/Auto unlock/1";
 const SEALED_LIMIT: usize = 8 * 1024;
 const MAX_CREDENTIAL_CHARS: usize = 128;
@@ -51,19 +52,26 @@ impl UnlockStore {
     }
 
     pub(crate) fn has(&self, id: Uuid) -> bool {
-        self.path(id).is_ok_and(|path| path.is_file())
+        let mut version = [0_u8; VERSION.len()];
+        self.path(id).ok().and_then(|path| File::open(path).ok())
+            .is_some_and(|mut file| file.read_exact(&mut version).is_ok() && version == VERSION)
     }
 
-    pub(crate) fn load(&self, id: Uuid) -> Result<Option<Zeroizing<String>>, String> {
+    pub(crate) fn load(&self, id: Uuid, host: Uuid, pin: [u8; 32]) -> Result<Option<Zeroizing<String>>, String> {
         let path = self.path(id)?;
         let Some(bytes) = read_bounded(&path, SEALED_LIMIT)? else {
             return Ok(None);
         };
+        // Version 1 contains no peer identity. A new explicit save binds the credential.
+        if bytes.starts_with(LEGACY_VERSION) { return Ok(None); }
         let payload = bytes
             .strip_prefix(VERSION)
             .ok_or("已保存的解锁凭据格式无效。")?;
         let plain = dpapi(payload, false)?;
-        let text = String::from_utf8(plain.to_vec())
+        if plain.len() <= 64 || plain[..16] != *id.as_bytes() || plain[16..32] != *host.as_bytes() || plain[32..64] != pin {
+            return Ok(None);
+        }
+        let text = String::from_utf8(plain[64..].to_vec())
             .map_err(|_| "已保存的解锁凭据已损坏。".to_owned())?;
         let text = Zeroizing::new(text);
         if !valid_credential(&text) {
@@ -72,14 +80,19 @@ impl UnlockStore {
         Ok(Some(text))
     }
 
-    pub(crate) fn save(&self, id: Uuid, credential: &str) -> Result<(), String> {
+    pub(crate) fn save(&self, id: Uuid, host: Uuid, pin: [u8; 32], credential: &str) -> Result<(), String> {
         if !valid_credential(credential) {
             return Err("解锁密码不能为空、包含空字符或超过 128 个字符。".into());
         }
         let path = self.path(id)?;
         let parent = path.parent().ok_or("无法定位解锁凭据目录。")?;
         fs::create_dir_all(parent).map_err(|_| "无法创建解锁凭据目录。".to_owned())?;
-        let encrypted = dpapi(credential.as_bytes(), true)?;
+        let mut plain = Zeroizing::new(Vec::with_capacity(64 + credential.len()));
+        plain.extend_from_slice(id.as_bytes());
+        plain.extend_from_slice(host.as_bytes());
+        plain.extend_from_slice(&pin);
+        plain.extend_from_slice(credential.as_bytes());
+        let encrypted = dpapi(&plain, true)?;
         let mut framed = Vec::with_capacity(VERSION.len() + encrypted.len());
         framed.extend_from_slice(VERSION);
         framed.extend_from_slice(&encrypted);
@@ -128,12 +141,12 @@ pub(crate) fn has(id: Uuid) -> bool {
     UnlockStore::local().is_ok_and(|store| store.has(id))
 }
 
-pub(crate) fn load(id: Uuid) -> Result<Option<Zeroizing<String>>, String> {
-    UnlockStore::local()?.load(id)
+pub(crate) fn load(id: Uuid, host: Uuid, pin: [u8; 32]) -> Result<Option<Zeroizing<String>>, String> {
+    UnlockStore::local()?.load(id, host, pin)
 }
 
-pub(crate) fn save(id: Uuid, credential: &str) -> Result<(), String> {
-    UnlockStore::local()?.save(id, credential)
+pub(crate) fn save(id: Uuid, host: Uuid, pin: [u8; 32], credential: &str) -> Result<(), String> {
+    UnlockStore::local()?.save(id, host, pin, credential)
 }
 
 pub(crate) fn remove(id: Uuid) -> Result<(), String> {
@@ -250,20 +263,29 @@ mod tests {
         let other = Uuid::new_v4();
 
         assert!(!store.has(id));
-        assert_eq!(store.load(id).unwrap(), None);
+        assert_eq!(store.load(id, id, [2; 32]).unwrap(), None);
 
-        store.save(id, "042001").unwrap();
+        store.save(id, id, [2; 32], "042001").unwrap();
         assert!(store.has(id));
         assert!(!store.has(other));
-        assert_eq!(store.load(id).unwrap().as_deref().map(String::as_str), Some("042001"));
+        assert_eq!(store.load(id, id, [2; 32]).unwrap().as_deref().map(String::as_str), Some("042001"));
 
+        assert!(store.load(id, other, [2; 32]).unwrap().is_none());
+        assert!(store.load(id, id, [3; 32]).unwrap().is_none());
         let on_disk = fs::read(store.path(id).unwrap()).unwrap();
         assert!(on_disk.starts_with(VERSION));
         assert!(!on_disk.windows(6).any(|w| w == b"042001"));
 
+        fs::write(store.path(other).unwrap(), &on_disk).unwrap();
+        assert!(store.load(other, id, [2; 32]).unwrap().is_none());
+        let mut legacy = LEGACY_VERSION.to_vec();
+        legacy.extend_from_slice(&dpapi(b"042001", true).unwrap());
+        fs::write(store.path(other).unwrap(), legacy).unwrap();
+        assert!(!store.has(other));
+        assert!(store.load(other, id, [2; 32]).unwrap().is_none());
         store.remove(id).unwrap();
         assert!(!store.has(id));
-        assert_eq!(store.load(id).unwrap(), None);
+        assert_eq!(store.load(id, id, [2; 32]).unwrap(), None);
     }
 
     #[test]
@@ -272,15 +294,15 @@ mod tests {
         let store = UnlockStore::for_test(temp.0.clone());
         let id = Uuid::new_v4();
 
-        assert!(store.save(Uuid::nil(), "042001").is_err());
-        assert!(store.save(id, "").is_err());
+        assert!(store.save(Uuid::nil(), id, [2; 32], "042001").is_err());
+        assert!(store.save(id, id, [2; 32], "").is_err());
 
-        store.save(id, "042001").unwrap();
+        store.save(id, id, [2; 32], "042001").unwrap();
         let path = store.path(id).unwrap();
         let mut raw = fs::read(&path).unwrap();
         let mid = raw.len() / 2;
         raw[mid] ^= 0xff;
         fs::write(&path, &raw).unwrap();
-        assert!(store.load(id).is_err());
+        assert!(store.load(id, id, [2; 32]).is_err());
     }
 }

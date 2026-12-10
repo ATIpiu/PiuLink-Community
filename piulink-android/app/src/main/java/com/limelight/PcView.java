@@ -232,7 +232,14 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             getFragmentManager().executePendingTransactions();
         }
         boolean touchHome = UiHelper.isTouchscreenClient(this);
-        if (touchHome) {
+        if (touchHome && matteHome == null) {
+            try {
+                matteHome = new com.limelight.piulink.MatteHomeController(this, createMatteCallbacks());
+            } catch (android.content.res.Resources.NotFoundException | android.util.AndroidRuntimeException unavailable) {
+                LimeLog.warning("System WebView unavailable; using native device list");
+            }
+        }
+        if (touchHome && matteHome != null) {
             homeTabs = null;
             noPcFoundLayout = null;
             tvContinue = null;
@@ -242,9 +249,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             PreferenceManager.setDefaultValues(this, R.xml.preferences, false);
             pcGridAdapter.updateLayoutWithPreferences(this, PreferenceConfiguration.readPreferences(this));
             UiHelper.notifyStreamEnded(this);
-            if (matteHome == null) {
-                matteHome = new com.limelight.piulink.MatteHomeController(this, createMatteCallbacks());
-            } else if (matteHome.getWebView().getParent() instanceof ViewGroup) {
+            if (matteHome.getWebView().getParent() instanceof ViewGroup) {
                 ((ViewGroup) matteHome.getWebView().getParent()).removeView(matteHome.getWebView());
             }
             setContentView(matteHome.getWebView());
@@ -1386,7 +1391,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
     private void showAutoUnlockDialog(final ComputerDetails details) {
         if (details == null || details.uuid == null) return;
-        final boolean hasSaved = com.limelight.preferences.UnlockCredentialStore.has(this, details.uuid);
+        final boolean hasSaved = com.limelight.preferences.UnlockCredentialStore.has(this, details.uuid, details.serverCert);
         final android.widget.EditText input = new android.widget.EditText(this);
         input.setSingleLine(true);
         input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -1402,7 +1407,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 .setPositiveButton(android.R.string.ok, (d, w) -> {
                     String value = input.getText().toString();
                     if (com.limelight.preferences.UnlockCredentialStore.isValidCredential(value)) {
-                        boolean ok = com.limelight.preferences.UnlockCredentialStore.save(this, details.uuid, value);
+                        boolean ok = com.limelight.preferences.UnlockCredentialStore.save(this, details.uuid, details.serverCert, value);
                         Toast.makeText(this, ok ? R.string.pcview_auto_unlock_saved : R.string.pcview_auto_unlock_save_failed, Toast.LENGTH_SHORT).show();
                     }
                 })

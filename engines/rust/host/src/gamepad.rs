@@ -36,6 +36,7 @@ fn configured_model(name: Option<&str>) -> Model {
 #[derive(Clone, Copy)]
 pub struct Settings {
     enabled: bool,
+    client_override: bool,
     model: Model,
     motion_as_ds4: bool,
     touch_as_ds4: bool,
@@ -58,6 +59,7 @@ impl Settings {
         };
         Self {
             enabled: flag("controller"),
+            client_override: flag("client_gamepad_override"),
             model: configured_model(option(config, "gamepad").as_deref()),
             motion_as_ds4: flag("motion_as_ds4"),
             touch_as_ds4: flag("touchpad_as_ds4"),
@@ -67,6 +69,26 @@ impl Settings {
                 .map(Duration::from_millis),
         }
     }
+    pub fn client_modes(self) -> &'static str {
+        if self.enabled && self.client_override && Client::connect().is_ok() {
+            "auto,x360,ds4"
+        } else {
+            "none"
+        }
+    }
+
+    pub fn for_client(mut self, declared: Option<&str>) -> Self {
+        // Sunshine Foundation carries this session preference on /launch and /resume.
+        // ViGEm implements Xbox 360 and DS4. Preserve the configured backend for
+        // other values, including DS5, which requires a different device transport.
+        if self.client_override {
+            if let Some((_, model)) = SUPPORTED_MODELS.iter().find(|(name, _)| Some(*name) == declared) {
+                self.model = *model;
+            }
+        }
+        self
+    }
+
     pub fn feature_flags(self) -> u8 {
         if self.enabled && self.model != Model::Xbox {
             2
@@ -434,6 +456,16 @@ mod tests {
         assert_eq!(kind, 0x5500);
         assert_eq!(len, 6);
         assert_eq!(&bytes[..len], &[0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a]);
+    }
+
+    #[test]
+    fn client_gamepad_preference_is_local_to_each_session_and_respects_host_policy() {
+        let host = Settings::read("gamepad=x360");
+        assert!(host.for_client(Some("ds4")).dualshock(1, 0));
+        assert!(!host.for_client(Some("ds5")).dualshock(2, 0));
+        assert!(!host.for_client(None).dualshock(2, 0));
+        let fixed = Settings::read("gamepad=ds4\nclient_gamepad_override=disabled");
+        assert!(fixed.for_client(Some("x360")).dualshock(1, 0));
     }
 
     #[test]

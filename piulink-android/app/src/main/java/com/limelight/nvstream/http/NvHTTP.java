@@ -375,6 +375,11 @@ public class NvHTTP {
         details.uuid = getXmlString(serverInfo, "uniqueid", true);
 
         details.httpsPort = getHttpsPort(serverInfo);
+        String advertisedCompanion = getXmlString(serverInfo, "PiuLinkCompanionPort", false);
+        try {
+            int port = Integer.parseInt(advertisedCompanion);
+            if (port >= 1 && port <= 65535) details.companionPort = port;
+        } catch (NumberFormatException ignored) { /* Legacy Hosts use the default companion. */ }
 
         details.macAddress = getXmlString(serverInfo, "mac", false);
 
@@ -688,6 +693,21 @@ public class NvHTTP {
         return new String(hexChars);
     }
     
+    public String getPairedGamepadModes() throws IOException, XmlPullParserException {
+        if (serverCert == null) return null;
+        String info = openHttpConnectionToString(httpClientLongConnectTimeout, getHttpsUrl(true), "serverinfo");
+        return getXmlString(info, "PiuLinkGamepadModes", false);
+    }
+
+    public static boolean supportsRequestedGamepad(String requested, String advertised) {
+        if (!("auto".equals(requested) || "x360".equals(requested) || "ds4".equals(requested)) ||
+                advertised == null) return false;
+        for (String mode : advertised.split(",")) {
+            if (requested.equals(mode.trim())) return true;
+        }
+        return false;
+    }
+
     public boolean launchApp(ConnectionContext context, String verb, int appId, boolean enableHdr) throws IOException, XmlPullParserException {
         // Using an FPS value over 60 causes SOPS to default to 720p60,
         // so force it to 0 to ensure the correct resolution is set. We
@@ -722,6 +742,7 @@ public class NvHTTP {
             "&surroundAudioInfo=" + context.streamConfig.getAudioConfiguration().getSurroundAudioInfo() +
             "&remoteControllersBitmap=" + context.streamConfig.getAttachedGamepadMask() +
             "&gcmap=" + context.streamConfig.getAttachedGamepadMask() +
+            (context.requestedGamepadMode == null ? "" : "&gamepad=" + context.requestedGamepadMode) +
             "&gcpersist="+(context.streamConfig.getPersistGamepadsAfterDisconnect() ? 1 : 0) +
             "&piulinkPrepared=" + context.streamConfig.getDisplayPreparationId() +
             MoonBridge.getLaunchUrlQueryParameters());

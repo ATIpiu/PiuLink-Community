@@ -38,16 +38,19 @@ public final class RemoteMicrophone {
 
     private final Context context;
     private final String host, session;
+    private final int port;
     private final X509Certificate pinnedHost;
     private final Listener listener;
     private volatile Socket transport = new Socket();
     private final Thread worker = new Thread(this::run, "PiuLink microphone");
     private volatile boolean stopped;
+    private volatile AudioRecord activeRecorder;
     private final AtomicLong acknowledged = new AtomicLong();
 
-    public RemoteMicrophone(Context context, String host, String session, X509Certificate pinnedHost, Listener listener) {
+    public RemoteMicrophone(Context context, String host, int port, String session, X509Certificate pinnedHost, Listener listener) {
         this.context = context.getApplicationContext();
         this.host = host;
+        this.port = port;
         this.session = session;
         this.pinnedHost = pinnedHost;
         this.listener = listener;
@@ -58,6 +61,10 @@ public final class RemoteMicrophone {
     public void stop() {
         stopped = true;
         closeTransport();
+        AudioRecord recorder = activeRecorder;
+        if (recorder != null) {
+            try { recorder.stop(); } catch (IllegalStateException ignored) {}
+        }
         worker.interrupt();
     }
 
@@ -85,7 +92,7 @@ public final class RemoteMicrophone {
                     keys.getClientCertificate(), keys.getClientPrivateKey())) {
                 tlsVerified = true;
                 String address = transport.getInetAddress().getHostAddress();
-                String authority = (address.contains(":") ? "[" + address + "]" : address) + ":48011";
+                String authority = (address.contains(":") ? "[" + address + "]" : address) + ":" + port;
                 InputStream input = tls.getInputStream();
                 OutputStream output = tls.getOutputStream();
                 String device = MicrophoneWire.open(input, output, session, authority);
@@ -96,7 +103,7 @@ public final class RemoteMicrophone {
             switch (rejected.status) {
                 case 404: message = R.string.mic_host_update; break;
                 case 409: message = R.string.mic_busy; break;
-                case 503: message = R.string.mic_no_windows_input; break;
+                case 503: message = R.string.mic_host_unavailable; break;
                 case 400: case 403: message = R.string.mic_session_required; break;
             }
         } catch (CaptureFailure | SecurityException e) {
@@ -117,7 +124,7 @@ public final class RemoteMicrophone {
         if (network != null) network.bindSocket(socket);
         socket.setTcpNoDelay(true);
         socket.setSendBufferSize(8192);
-        socket.connect(new InetSocketAddress(host, 48011), 5000);
+        socket.connect(new InetSocketAddress(host, port), 5000);
         socket.setSoTimeout(10000);
     }
 
@@ -126,7 +133,7 @@ public final class RemoteMicrophone {
     @SuppressLint("MissingPermission")
     private void capture(InputStream input, OutputStream output, String device) throws Exception {
         AudioManager audio = (AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
-        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
+        if (context.checkCallingOrSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
                 audio == null || audio.isMicrophoneMute()) throw new CaptureFailure();
         int min = AudioRecord.getMinBufferSize(MicrophoneWire.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (min <= 0) throw new CaptureFailure();
@@ -136,6 +143,7 @@ public final class RemoteMicrophone {
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, MicrophoneWire.FRAME_SAMPLES * 6));
         } catch (IllegalArgumentException | UnsupportedOperationException error) { throw new CaptureFailure(); }
         AcousticEchoCanceler echo = null;
+        activeRecorder = recorder;
         try {
             if (recorder.getState() != AudioRecord.STATE_INITIALIZED) throw new CaptureFailure();
             if (AcousticEchoCanceler.isAvailable()) {
@@ -154,7 +162,9 @@ public final class RemoteMicrophone {
             long sent = 0, lastSample = SystemClock.elapsedRealtime(), nextPrivacyCheck = 0;
             int used = 0;
             while (!stopped && !transport.isClosed()) {
-                int read = recorder.read(samples, used, samples.length - used, AudioRecord.READ_NON_BLOCKING);
+                int read = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                        ? recorder.read(samples, used, samples.length - used, AudioRecord.READ_NON_BLOCKING)
+                        : recorder.read(samples, used, samples.length - used);
                 long now = SystemClock.elapsedRealtime();
                 if (now >= nextPrivacyCheck) {
                     nextPrivacyCheck = now + 500;
@@ -181,6 +191,7 @@ public final class RemoteMicrophone {
             try {
                 if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) recorder.stop();
             } finally {
+                activeRecorder = null;
                 if (echo != null) echo.release();
                 recorder.release();
             }

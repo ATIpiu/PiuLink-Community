@@ -1,3 +1,4 @@
+using PiuLink.Sharing;
 using System.IO;
 using System.Text.Json;
 using Microsoft.Win32;
@@ -6,7 +7,7 @@ namespace PiuLink.Host.Services;
 
 internal static class FileSendEntry
 {
-    private static string QueuePath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiuLink", "send-queue");
+    private static string QueuePath => Path.Combine(SharedTextFile.LocalData, "PiuLink", "send-queue");
     public static void RemoveLegacyRegistration()
     {
         const string verb = @"Software\Classes\*\shell\PiuLink.Send";
@@ -28,28 +29,82 @@ internal static class FileSendEntry
             // The installed verb is still present if the user registry is read-only.
         }
     }
-    public static void Enqueue(string[] paths)
+    public static string Enqueue(string[] paths, Guid? stagedText = null)
     {
         Directory.CreateDirectory(QueuePath);
         var target = Path.Combine(QueuePath, Guid.NewGuid().ToString("N") + ".json");
         var temporary = target + ".tmp";
         try
         {
-            File.WriteAllText(temporary, JsonSerializer.Serialize(paths));
+            File.WriteAllText(temporary, stagedText is Guid id ? JsonSerializer.Serialize(id) : JsonSerializer.Serialize(paths));
             File.Move(temporary, target);
+            return target;
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
-    public static string[] Drain()
+    public static void Cancel(string? ticket, Guid? staged)
     {
-        if (!Directory.Exists(QueuePath)) return [];
-        var result = new List<string>();
+        if (ticket is null) return;
+        try
+        {
+            // A primary instance may already have claimed the ticket.
+            var canceled = ticket + ".canceled";
+            File.Move(ticket, canceled);
+            if (staged is Guid id) SharedTextFile.Delete(id);
+            File.Delete(canceled);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    internal sealed class Batch : IDisposable
+    {
+        public List<string> Paths { get; } = [];
+        private readonly List<(Guid Id, FileStream Lease)> _owned = [];
+
+        internal void AddSharedText(Guid id)
+        {
+            var path = SharedTextFile.PathFor(id);
+            var lease = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            _owned.Add((id, lease));
+            Paths.Add(path);
+        }
+
+        public void Dispose()
+        {
+            foreach (var (id, lease) in _owned) { lease.Dispose(); SharedTextFile.Delete(id); }
+            _owned.Clear();
+        }
+    }
+
+    public static Batch Drain()
+    {
+        var batch = new Batch();
+        if (!Directory.Exists(QueuePath)) return batch;
         foreach (var file in Directory.GetFiles(QueuePath, "*.json"))
         {
-            try { result.AddRange((JsonSerializer.Deserialize<string[]>(File.ReadAllText(file)) ?? []).Where(File.Exists)); File.Delete(file); }
+            var claimed = file + ".claim";
+            try { File.Move(file, claimed); }
+            catch (IOException) { continue; }
+            try
+            {
+                using var entry = JsonDocument.Parse(File.ReadAllText(claimed));
+                if (entry.RootElement.ValueKind == JsonValueKind.Array)
+                    batch.Paths.AddRange((entry.RootElement.Deserialize<string[]>() ?? []).Where(File.Exists));
+                else if (entry.RootElement.ValueKind == JsonValueKind.String && entry.RootElement.TryGetGuid(out var id))
+                {
+                    if (File.Exists(SharedTextFile.PathFor(id))) batch.AddSharedText(id);
+                }
+            }
             catch (IOException) { }
             catch (JsonException) { }
+            finally
+            {
+                try { File.Delete(claimed); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
-        return result.ToArray();
+        return batch;
     }
 }

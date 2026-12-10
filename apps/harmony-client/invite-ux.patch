@@ -19,7 +19,7 @@ index 607f571..afd34be 100644
        }
        .width('100%')
      }
-@@ -622,12 +623,19 @@ struct AddPcPageV2 {
+@@ -622,12 +623,21 @@ struct AddPcPageV2 {
        if (invite) {
          address = '';
          const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -32,9 +32,11 @@ index 607f571..afd34be 100644
 -            const info = await new NvHttp(candidate, null, ctx).getServerInfo();
 -            if (info.uniqueId.toLowerCase() === invite.uuid) { address = candidate; break; }
 -          } catch { continue; }
-+          const base = hint.includes(':') ? '[' + hint + ']' : hint;
-+          for (const port of probePorts) {
-+            const candidate = port === this.getEffectivePort() ? base : `${base}:${port}`;
++          const endpoint = parseAddressAndPort(hint);
++          const base = endpoint.host.includes(':') ? '[' + endpoint.host + ']' : endpoint.host;
++          const ports = endpoint.port ? [endpoint.port] : probePorts;
++          for (const port of ports) {
++            const candidate = `${base}:${port}`;
 +            try {
 +              const info = await new NvHttp(candidate, null, ctx).getServerInfo();
 +              if (info.uniqueId.toLowerCase() === invite.uuid) { address = candidate; break; }

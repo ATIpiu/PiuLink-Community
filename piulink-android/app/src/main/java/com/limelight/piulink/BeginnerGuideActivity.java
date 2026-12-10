@@ -20,7 +20,7 @@ public final class BeginnerGuideActivity extends ThemedActivity {
         guide.getSettings().setAllowFileAccess(false);
         guide.getSettings().setAllowContentAccess(false);
         if (state != null && guide.restoreState(state) != null) return;
-        String language = getResources().getConfiguration().getLocales().get(0).getLanguage();
+        String language = UiHelper.currentLocale(this).getLanguage();
         String file = "zh".equals(language) ? "beginners.html" : "beginners-en.html";
         String section = getIntent().getBooleanExtra("troubleshooting", false) ? "#connection-help" : "";
         guide.loadUrl("file:///android_asset/" + file + section);

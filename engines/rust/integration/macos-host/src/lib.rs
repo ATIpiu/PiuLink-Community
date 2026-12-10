@@ -37,6 +37,12 @@ mod applications;
 #[cfg(target_os = "macos")]
 mod audio;
 #[cfg(target_os = "macos")]
+#[path = "../../../host/src/portable_audio_packet.rs"]
+mod portable_audio_packet;
+#[cfg(target_os = "macos")]
+#[path = "../../wire/audio_sender.rs"]
+mod audio_sender;
+#[cfg(target_os = "macos")]
 mod auto_unlock;
 #[cfg(target_os = "macos")]
 mod clipboard;
@@ -45,6 +51,9 @@ mod clipboard;
 mod codec_support;
 #[cfg(target_os = "macos")]
 mod control;
+#[cfg(target_os = "macos")]
+#[path = "../../wire/media_crypto.rs"]
+pub(crate) mod media_crypto;
 #[cfg(target_os = "macos")]
 mod device_access;
 #[cfg(target_os = "macos")]
@@ -136,7 +145,7 @@ pub fn host_exit_status(error: &anyhow::Error) -> u8 {
     }
 }
 
-const MAX_ACCESS_UNIT_BYTES: u32 = 32 * 1024 * 1024;
+use video::{has_nal, MAX_ACCESS_UNIT_BYTES};
 
 pub struct Capture {
     child: Child,
@@ -224,9 +233,6 @@ pub fn read_access_unit_for_codec(
     Ok(Some(frame))
 }
 
-fn has_nal(data: &[u8]) -> bool {
-    matches!(data, [0, 0, 1, _, ..] | [0, 0, 0, 1, _, ..])
-}
 
 #[cfg(test)]
 mod tests {

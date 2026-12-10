@@ -607,7 +607,11 @@ pub(crate) fn set_unlock_credential(
         .find(|profile| profile.id() == Some(uuid))
         .ok_or(repository::MISSING)?;
     match credential {
-        Some(value) => unlock_store::save(uuid, value)?,
+        Some(value) => {
+            let host = profile.target_metadata()?.expected_host.ok_or("请先成功串流一次，再保存这台电脑的解锁密码。")?;
+            let pin = crate::native_session::identity::paired_host_fingerprint(&host.to_string())?;
+            unlock_store::save(uuid, host, pin, value)?;
+        }
         None => unlock_store::remove(uuid)?,
     }
     profile.device().map(Reply::Saved)

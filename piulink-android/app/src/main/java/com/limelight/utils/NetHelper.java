@@ -24,9 +24,26 @@ public class NetHelper {
                 .getBoolean(DIRECT_INVITE_NETWORK, true);
     }
 
+    public static ConnectivityManager connectivity(Context context) {
+        return (ConnectivityManager)context.getSystemService(Context.CONNECTIVITY_SERVICE);
+    }
+
+    public static Network activeNetwork(ConnectivityManager manager) {
+        if (manager == null) return null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) return manager.getActiveNetwork();
+        NetworkInfo active = manager.getActiveNetworkInfo();
+        if (active == null || !active.isConnected()) return null;
+        for (Network network : manager.getAllNetworks()) {
+            NetworkInfo info = manager.getNetworkInfo(network);
+            if (info != null && info.isConnected() && info.getType() == active.getType()) return network;
+        }
+        return null;
+    }
+
     /** Choose an already active Internet bearer only when Android permits binding to it. */
     public static Network allowedInviteNetwork(Context context) {
-        ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null;
+        ConnectivityManager cm = connectivity(context);
         if (cm == null || !preferPhysicalInviteNetwork(context) || !isActiveNetworkVpn(context)) return null;
         Network[] networks = cm.getAllNetworks();
         for (int transport : new int[]{NetworkCapabilities.TRANSPORT_ETHERNET, NetworkCapabilities.TRANSPORT_WIFI,

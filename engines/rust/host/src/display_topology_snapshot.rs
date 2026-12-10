@@ -155,6 +155,13 @@ impl Snapshot {
             })
     }
 
+    pub(super) fn same_positions(&self, other: &Self) -> bool {
+        self.paths.len() == other.paths.len() && self.paths.iter().all(|expected| {
+            other.paths.iter().any(|path| path.device == expected.device
+                && path.geometry.position == expected.geometry.position)
+        })
+    }
+
     pub(super) fn available(&self) -> Result<bool> {
         let all = ccd::query(QDC_ALL_PATHS)?.0;
         Ok(self.paths.iter().all(|saved| {

@@ -127,9 +127,25 @@ pub(super) fn negotiate<'a>(
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>(),
     );
+    let display_query = if !lease.id.is_empty() {
+        format!("&piulinkPrepared={}", lease.id)
+    } else if lease.exclusive {
+        if !status.foundation_physical_modes || status.vdd_version == 0 {
+            return Err("Sunshine 主机当前无法使用虚拟隐私屏。".into());
+        }
+        "&physicalScreenMode=off".into()
+    } else {
+        String::new()
+    };
+    let requested_gamepad = settings.extras.host_gamepad.as_str();
+    let gamepad_query = if status.gamepad_modes.contains(&requested_gamepad) {
+        format!("&gamepad={requested_gamepad}")
+    } else {
+        String::new()
+    };
     let request = Zeroizing::new(format!(
-        "{verb}?appid={app_id}&mode={}x{}x{}&additionalStates=1&sops=1&rikey={}&rikeyid={}{}&localAudioPlayMode={audio_mode}&continuousAudio=1&surroundAudioInfo={surround}&remoteControllersBitmap=1&gcmap=1&gcpersist=1&piulinkPrepared={}&corever=1",
-        mode.width, mode.height, mode.fps, *key_hex, *key_id, hdr, lease.id,
+        "{verb}?appid={app_id}&mode={}x{}x{}&additionalStates=1&sops=1&rikey={}&rikeyid={}{}&localAudioPlayMode={audio_mode}&continuousAudio=1&surroundAudioInfo={surround}&remoteControllersBitmap=1&gcmap=1&gcpersist=1{gamepad_query}{display_query}&corever=1",
+        mode.width, mode.height, mode.fps, *key_hex, *key_id, hdr,
     ));
     let response = host.game_request_cancellable(
         &request,
@@ -242,6 +258,9 @@ fn startup_bitrate(settings: &StreamSettings, mode: Mode, peer: IpAddr) -> u32 {
 
 struct ServerInfo {
     current: u32,
+    foundation_physical_modes: bool,
+    gamepad_modes: Vec<&'static str>,
+    vdd_version: u32,
     app_version: Option<String>,
     gfe_version: Option<String>,
     codec_modes: Option<u32>,
@@ -249,6 +268,15 @@ struct ServerInfo {
 
 fn server_info(host: &PairedHost, cancel: &AtomicBool) -> Result<ServerInfo, String> {
     server_info_until(host, Instant::now() + Duration::from_secs(8), cancel)
+}
+
+pub(crate) fn gamepad_modes(host: &PairedHost, cancel: &AtomicBool) -> Result<Vec<&'static str>, String> {
+    Ok(server_info(host, cancel)?.gamepad_modes)
+}
+
+pub(super) fn foundation_display_support(host: &PairedHost, cancel: &AtomicBool) -> Result<Option<bool>, String> {
+    let status = server_info(host, cancel)?;
+    Ok(status.foundation_physical_modes.then_some(status.vdd_version > 0))
 }
 
 fn server_info_until(
@@ -277,6 +305,11 @@ fn server_info_until(
     };
     Ok(ServerInfo {
         current,
+        gamepad_modes: ["auto", "x360", "ds4"].into_iter().filter(|mode| {
+            node(root, "PiuLinkGamepadModes").is_some_and(|list| list.split(',').any(|item| item.trim() == *mode))
+        }).collect(),
+        foundation_physical_modes: node(root, "FoundationPhysicalScreenModes") == Some("1"),
+        vdd_version: node(root, "VddCapabilityVersion").and_then(|value| value.parse().ok()).unwrap_or(0),
         app_version: node(root, "appversion").map(str::to_owned),
         gfe_version: node(root, "GfeVersion").map(str::to_owned),
         codec_modes: node(root, "ServerCodecModeSupport").and_then(|modes| modes.parse().ok()),
@@ -481,15 +514,15 @@ mod tests {
         };
         assert_eq!(
             startup_bitrate(&settings, mode, "192.168.0.2".parse().unwrap()),
-            12_000
+            18_000
         );
         assert_eq!(
             startup_bitrate(&settings, mode, "::ffff:100.64.0.2".parse().unwrap()),
-            14_000
+            20_000
         );
         assert_eq!(
             startup_bitrate(&settings, mode, "2001:db8::2".parse().unwrap()),
-            8_000
+            18_000
         );
         settings.bitrate_kbps = 6_000;
         assert_eq!(

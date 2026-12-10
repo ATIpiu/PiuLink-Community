@@ -58,6 +58,10 @@ impl Route {
         self.access_secret.as_deref().map(String::as_str)
     }
 
+    pub(crate) fn forwarded_companion_port(&self) -> Option<u16> {
+        self.tunnel.as_ref().map(|_| crate::native_session::COMPANION_PORT)
+    }
+
     pub(crate) fn file_route(&self) -> Option<FileRoute> {
         self.tunnel.as_ref().and_then(|tunnel| tunnel.file_route())
     }

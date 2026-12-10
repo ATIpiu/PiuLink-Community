@@ -358,11 +358,7 @@ async fn serve_peer(
     if dir.base == "https://atipiu.org:8443/piulink/" {
         host = "172.245.182.117".to_string();
     }
-    let stun_addr = if host.contains(':') {
-        format!("stun:[{host}]:3478")
-    } else {
-        format!("stun:{host}:3478")
-    };
+    let stun_addr = format!("stun:{host}:3478");
 
     let mut settings = SettingEngine::default();
     let ephemeral = EphemeralUDP::new(52620, 52635).map_err(|e| e.to_string())?;

@@ -367,6 +367,9 @@ impl Dialog {
                     self.status(&format!("传输完成 · {bytes} 字节。"));
                 }
                 Notice::OperationFailed(error) => {
+                    if let Some(path) = self.ssh.as_ref().and_then(|panel| panel.last_directory.as_ref()).map(|dir| &dir.path) {
+                        set_text(self.ssh_control(FOLDER), path);
+                    }
                     if let Some(panel) = &mut self.ssh {
                         panel.file_busy = false;
                     }
@@ -530,6 +533,10 @@ impl Dialog {
         else {
             return;
         };
+        if read_path(self.ssh_control(FOLDER)) != directory.path {
+            self.status("请先打开并确认目标目录，再上传文件。");
+            return;
+        }
         let Some(source) = file_picker(self.hwnd, None) else {
             return;
         };

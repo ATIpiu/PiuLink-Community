@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn physical_key_distinguishes_modifier_sides_and_preserves_synthetic_codes() {
+    assert_eq!(physical_virtual_key(VK_SHIFT as u8, 0x36 << 16), VK_RSHIFT as u8);
+    assert_eq!(physical_virtual_key(VK_SHIFT as u8, 0x2a << 16), VK_LSHIFT as u8);
+    assert_eq!(physical_virtual_key(VK_CONTROL as u8, 0x11d << 16), VK_RCONTROL as u8);
+    assert_eq!(physical_virtual_key(VK_MENU as u8, 0x38 << 16), VK_LMENU as u8);
+    assert_eq!(physical_virtual_key(VK_MENU as u8, 1), VK_MENU as u8);
+}
+
+#[test]
 fn legacy_mouse_mode_chord_runs_through_the_win32_player_window() {
     let config: Config = serde_json::from_value(serde_json::json!({
         "endpoint": "127.0.0.1",

@@ -12,37 +12,40 @@ public final class SessionInputHints {
     public interface Listener {
         boolean canShowKeyboard();
         void showKeyboard();
-        void microphoneUse(boolean active);
+        void microphoneUse(boolean active, Boolean supported, boolean checked);
         void viewportPosition(float x, float y, boolean caret, long requestedAt);
     }
     private final Context context;
-    private final String host, session;
+    private final String host, session, hostId;
     private final Listener listener;
     private final java.security.cert.X509Certificate certificate;
     private com.limelight.nvstream.http.NvHTTP paired;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private int click, generation;
-    private boolean running, unsupported, checkingText;
+    private boolean running, textUnsupported, microphonePollUnsupported, checkingText;
     private long clickedAt;
     private boolean trackCaret, trackPointer, geometryUnsupported;
     private int geometryGeneration;
 
-    public SessionInputHints(Context context, String host, String session, java.security.cert.X509Certificate certificate, Listener listener) {
+    public SessionInputHints(Context context, String host, String session, String hostId, java.security.cert.X509Certificate certificate, Listener listener) {
         this.context = context.getApplicationContext();
         this.certificate = certificate;
+        this.hostId = hostId;
         this.host = host; this.session = session; this.listener = listener;
     }
 
     public void setRunning(boolean active) {
-        if (running == active || unsupported) return;
+        if (running == active) return;
         running = active;
         generation++;
         resetViewportPoll();
         cancelTap();
         ui.removeCallbacks(poll);
-        if (active) ui.post(poll);
-        else listener.microphoneUse(false);
+        if (active) {
+            if (!microphonePollUnsupported) ui.post(poll);
+            else listener.microphoneUse(false, null, true);
+        } else listener.microphoneUse(false, null, false);
     }
 
     public void close() {
@@ -55,7 +58,7 @@ public final class SessionInputHints {
 
     public void tapped() {
         cancelTap();
-        if (!running || unsupported || !listener.canShowKeyboard()) return;
+        if (!running || textUnsupported || !listener.canShowKeyboard()) return;
         pendingTap = true;
         clickedAt = SystemClock.elapsedRealtime();
         ui.postDelayed(textProbe, 150);
@@ -91,9 +94,9 @@ public final class SessionInputHints {
                 boolean unsupported = false;
                 try {
                     point = DisplayInventoryClient.inputGeometry(context, host, session,
-                            caret ? "viewportCaret" : "viewportPointer", paired()).optJSONObject(caret ? "caret" : "pointer");
+                            caret ? "viewportCaret" : "viewportPointer", paired(), hostId).optJSONObject(caret ? "caret" : "pointer");
                 } catch (DisplayInventoryClient.SessionError ex) {
-                    unsupported = "invalid_request".equals(ex.reason) || "unsupported".equals(ex.reason);
+                    unsupported = unavailable(ex.reason);
                 } catch (Exception ignored) { }
                 final boolean unavailable = unsupported;
                 final float x = point == null ? Float.NaN : (float)point.optDouble("x");
@@ -108,14 +111,18 @@ public final class SessionInputHints {
         }
     };
 
-    private Boolean read(String action) {
+    private static boolean unavailable(String reason) {
+        return "unsupported".equals(reason) || "feature_unavailable".equals(reason) || "invalid_request".equals(reason);
+    }
+
+    private org.json.JSONObject read(String action) {
         try {
-            return DisplayInventoryClient.inputStatus(context, host, session, action, paired());
+            return DisplayInventoryClient.inputGeometry(context, host, session, action, paired(), hostId);
         }
         catch (DisplayInventoryClient.SessionError error) {
-            if ("unsupported".equals(error.reason)) ui.post(() -> {
-                setRunning(false);
-                unsupported = true;
+            if (unavailable(error.reason)) ui.post(() -> {
+                if ("textFocus".equals(action)) textUnsupported = true;
+                else microphonePollUnsupported = true;
             });
         } catch (Exception ignored) { /* Transient loss: manual controls remain available. */ }
         return null;
@@ -127,13 +134,14 @@ public final class SessionInputHints {
             final int request = click;
             checkingText = true;
             worker.execute(() -> {
-                Boolean editable = read("textFocus");
+                org.json.JSONObject status = read("textFocus");
+                boolean editable = status != null && status.optBoolean("active");
                 ui.post(() -> {
                     checkingText = false;
                     if (!running || SystemClock.elapsedRealtime() - clickedAt > 1500) return;
                     if (click != request) {
                         if (pendingTap) { ui.removeCallbacks(this); ui.post(this); }
-                    } else if (Boolean.TRUE.equals(editable) && listener.canShowKeyboard()) {
+                    } else if (editable && listener.canShowKeyboard()) {
                         listener.showKeyboard();
                     }
                 });
@@ -147,11 +155,13 @@ public final class SessionInputHints {
             if (!running) return;
             int epoch = generation;
             worker.execute(() -> {
-                Boolean active = read("virtualMicrophoneUse");
+                org.json.JSONObject status = read("virtualMicrophoneUse");
+                Boolean supported = status != null && status.opt("supported") instanceof Boolean
+                        ? (Boolean)status.opt("supported") : null;
                 ui.post(() -> {
                     if (!running || generation != epoch) return;
-                    listener.microphoneUse(Boolean.TRUE.equals(active));
-                    ui.postDelayed(this, active == null ? 3000 : 1200);
+                    listener.microphoneUse(status != null && status.optBoolean("active"), supported, true);
+                    if (!microphonePollUnsupported) ui.postDelayed(this, status == null ? 3000 : 1200);
                 });
             });
         }

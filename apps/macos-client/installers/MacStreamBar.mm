@@ -2,6 +2,10 @@
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 
+#if defined(__aarch64__)
+#include <arm_acle.h>
+#endif
+
 #include "receiver-client-engine.h"
 
 #include "backend/computermanager.h"
@@ -75,6 +79,7 @@ struct MacStreamUiState {
     std::string waitDetail = "正在准备远程桌面…";
     std::string failureDetail;
     bool muted = false;
+    bool micAvailable = false;
     std::string mic = "off";
     std::string micDetail;
     bool hud = false;
@@ -871,15 +876,9 @@ void applyCommandFromParent(NSString* cmd, id value) {
         }
         applyEngineAudioMute(muted);
         wakeCocoaEventLoop();
-    } else if (c == "set-mic" && [value isKindOfClass:[NSNumber class]]) {
-        bool on = [value boolValue];
-        {
-            std::lock_guard<std::mutex> lock(gStateMutex);
-            gUiState.mic = on ? "on" : "off";
-            gUiState.micDetail = on ? "麦克风正在共享" : "";
-            syncRustStateLocked();
-        }
-        wakeCocoaEventLoop();
+    } else if (c == "set-mic") {
+        // This receiver has no capture or microphone uplink.
+        return;
     } else if (c == "set-hud" && [value isKindOfClass:[NSNumber class]]) {
         {
             std::lock_guard<std::mutex> lock(gStateMutex);
@@ -939,6 +938,7 @@ void handleIncomingJsonLine(NSData* lineData) {
                     hasMuted = true;
                     gUiState.muted = mutedValue;
                 }
+                gUiState.micAvailable = [dict[@"micAvailable"] boolValue];
                 if ([dict[@"mic"] isKindOfClass:[NSString class]])
                     gUiState.mic = [dict[@"mic"] UTF8String];
                 if ([dict[@"micDetail"] isKindOfClass:[NSString class]])
@@ -2364,13 +2364,11 @@ void ipcLoop() {
     muteItem.state = snapshot.muted ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:muteItem];
 
-    bool micEnabled = (snapshot.mic == "starting" || snapshot.mic == "on");
-    NSMenuItem* micItem = [[[NSMenuItem alloc] initWithTitle:(micEnabled ? @"停止共享麦克风" : @"共享本机麦克风")
-                                                      action:@selector(onToggleMic:)
+    bool sharing = snapshot.mic == "starting" || snapshot.mic == "on";
+    NSMenuItem* micItem = [[[NSMenuItem alloc] initWithTitle:(snapshot.micAvailable ? (sharing ? @"停止共享麦克风" : @"共享本机麦克风") : @"麦克风回传不可用")
+                                                      action:(snapshot.micAvailable && snapshot.mic != "stopping" ? @selector(onToggleMic:) : NULL)
                                                keyEquivalent:@""] autorelease];
     micItem.target = self;
-    micItem.state = micEnabled ? NSControlStateValueOn : NSControlStateValueOff;
-    micItem.enabled = (snapshot.mic != "stopping");
     [menu addItem:micItem];
 
     NSMenuItem* cursorItem = [[[NSMenuItem alloc] initWithTitle:@"显示本机鼠标指针"
@@ -2464,6 +2462,10 @@ void piulinkMacNotifyFirstFrame(int width, int height, int fps, const char* code
         if (height > 0) gUiState.currentH = height;
         if (fps > 0) gUiState.currentFps = fps;
         if (codecName && codecName[0] != '\0') gUiState.codecName = codecName;
+    }
+    if (wasFirst && qgetenv("PIULINK_REPORT_LIVE_STREAM_MODE") == "1") {
+        std::fputs("PIULINK_FIRST_FRAME\n", stdout);
+        std::fflush(stdout);
     }
     if (wasFirst && showLocal) {
         applyEngineLocalCursor(true);
@@ -2575,7 +2577,16 @@ int piulinkMacRunNativeStreamCli(QGuiApplication& app, const QString& host,
                                                                 isFailure:NO];
     });
 
-    QObject::connect(launcher, &CliStartStream::Launcher::appQuitRequired, &app, [launcher](QString runningApp) {
+    QObject::connect(launcher, &CliStartStream::Launcher::appQuitRequired, &app, [launcher, &app, appName](QString runningApp) {
+        NSAlert* confirmation = [[NSAlert alloc] init];
+        confirmation.messageText = @"切换远程应用？";
+        confirmation.informativeText = [NSString stringWithFormat:@"切换到「%@」会退出主机上正在运行的「%@」。未保存的进度可能会丢失。", appName.toNSString(), runningApp.toNSString()];
+        [confirmation addButtonWithTitle:@"保留当前应用"];
+        [confirmation addButtonWithTitle:@"退出并切换"];
+        if ([confirmation runModal] != NSAlertSecondButtonReturn) {
+            app.exit(1);
+            return;
+        }
         NSString* detail = [NSString stringWithFormat:@"正在切换主机上的运行应用（%@）…", runningApp.toNSString()];
         [[PiuLinkMacStreamBarController shared] updateConnectStageHeading:@"正在切换会话"
                                                                    detail:detail

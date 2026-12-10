@@ -401,7 +401,7 @@ fn live_captures<'a>(state: &'a State, inventory: &'a Inventory) -> Vec<Capture<
         if let (Some(display), None) = (matching.next(), matching.next()) {
             if display.width.is_some_and(|width| width > 0)
                 && display.height.is_some_and(|height| height > 0)
-                && Uuid::parse_str(&display.device_id).is_ok()
+                && selectable_device_id(&display.device_id)
             {
                 candidates.push(Capture {
                     id: &display.device_id,
@@ -456,6 +456,12 @@ fn modes(desktop: &Desktop) -> Vec<Mode> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+fn selectable_device_id(value: &str) -> bool {
+    Uuid::parse_str(value).is_ok() || value.strip_prefix("macos:").is_some_and(|id| {
+        id.parse::<u32>().is_ok_and(|number| number != 0 && number.to_string() == id)
+    })
 }
 
 fn capture_key(value: &str) -> bool {

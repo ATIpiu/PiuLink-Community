@@ -6,21 +6,21 @@ pub(crate) fn reverts_at_app_exit(app_id: i32, launched_name: &str) -> bool {
     app_id > 0 && !launched_name.is_empty()
 }
 
-pub struct DisplayRetry<Device>(BTreeSet<Device>);
+pub struct DisplayRetry<Device>(Option<BTreeSet<Device>>);
 
 impl<Device: Ord> Default for DisplayRetry<Device> {
     fn default() -> Self {
-        Self(BTreeSet::new())
+        Self(None)
     }
 }
 
 impl<Device: Ord> DisplayRetry<Device> {
     pub fn should_attempt(&self, available: &BTreeSet<Device>) -> bool {
-        self.0 != *available
+        self.0.as_ref() != Some(available)
     }
 
     pub fn wait_for_change(&mut self, attempted: BTreeSet<Device>) {
-        self.0 = attempted;
+        self.0 = Some(attempted);
     }
 }
 

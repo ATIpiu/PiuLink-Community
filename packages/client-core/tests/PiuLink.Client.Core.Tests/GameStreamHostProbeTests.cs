@@ -154,6 +154,70 @@ internal static class GameStreamHostProbeTests
         await Task.WhenAll(publicServer, pairedServer);
     }
 
+    public static Task MicrophoneLoopback() => MicrophoneLoopback(null);
+
+    public static async Task MicrophoneLoopback(Stream? recorded)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        using var clientKey = RSA.Create(2048);
+        using var serverKey = RSA.Create(2048);
+        using var clientCert = Certificate("Fixture mic client", clientKey);
+        using var serverCert = Certificate("Fixture mic host", serverKey);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        string lease = Guid.NewGuid().ToString("D");
+        const string device = "Fixture microphone";
+        byte[] samples = new byte[6 * 640];
+        for (int i = 0; i < samples.Length; i++) samples[i] = (byte)(i % 127);
+        int acceptedFrames = 0;
+        async Task Host()
+        {
+            using var socket = await listener.AcceptTcpClientAsync(token);
+            using var tls = new SslStream(socket.GetStream(), false, (_, peer, _, _) =>
+                peer?.GetRawCertData().AsSpan().SequenceEqual(clientCert.RawData) == true);
+            await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = serverCert, ClientCertificateRequired = true,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+            }, token);
+            using var reader = new StreamReader(tls, Encoding.ASCII, leaveOpen: true);
+            if (await reader.ReadLineAsync(token) != "GET /v1/microphone HTTP/1.1") throw new Exception("Missing microphone upgrade.");
+            var headers = new List<string>();
+            while (await reader.ReadLineAsync(token) is { Length: > 0 } line) headers.Add(line);
+            if (!headers.Contains("X-PiuLink-Session: " + lease) || !headers.Contains("Upgrade: piulink-microphone-v1"))
+                throw new Exception("Missing active lease or protocol.");
+            await tls.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: piulink-microphone-v1\r\nX-PiuLink-Input: " +
+                Convert.ToBase64String(Encoding.UTF8.GetBytes(device)) + "\r\n\r\n"), token);
+            byte[] incoming = new byte[640];
+            for (int i = 0; i < 6; i++)
+            {
+                await tls.ReadExactlyAsync(incoming, token);
+                if (!incoming.AsSpan().SequenceEqual(samples.AsSpan(i * 640, 640))) throw new Exception("Changed microphone frame.");
+                Volatile.Write(ref acceptedFrames, i + 1);
+                if (i is 0 or 5) await tls.WriteAsync(new byte[] { 1 }, token);
+            }
+        }
+        var host = Host();
+        using var control = new GameStreamSessionControl(new HostEndpoint("127.0.0.1", 47989), Guid.NewGuid().ToString(), null,
+            new HttpClient(QtCompanionIdentity.CreateHandler(clientCert, serverCert.RawData)), port);
+        using var companion = new HostCompanionClient();
+        using var capture = recorded ?? new MemoryStream(samples);
+        int acks = 0;
+        try
+        {
+            await companion.StreamMicrophoneAsync(control, lease, capture, name =>
+            {
+                if (name != device || Volatile.Read(ref acceptedFrames) != 1) throw new Exception("Reported sharing before the Host acknowledged.");
+                acks++;
+            }, token);
+        }
+        catch (EndOfStreamException) { }
+        await host;
+        if (acks != 1 || acceptedFrames != 6) throw new Exception("Missing acknowledged PCM frames.");
+    }
+
     private static X509Certificate2 Certificate(string name, RSA key)
     {
         var request = new CertificateRequest($"CN={name}", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);

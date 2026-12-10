@@ -4,8 +4,12 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
+import android.content.Context;
+
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
+
+import com.limelight.preferences.UnlockCredentialStore;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -14,11 +18,57 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.Signature;
+import java.util.UUID;
 import java.security.cert.X509Certificate;
 import java.security.interfaces.RSAPublicKey;
 
 @RunWith(AndroidJUnit4.class)
 public class AndroidCryptoProviderDeviceTest {
+    private X509Certificate temporaryCertificate(Context context) throws Exception {
+        File dir = Files.createTempDirectory(context.getCacheDir().toPath(), "test-certificate-").toFile();
+        try {
+            return new AndroidCryptoProvider(dir).getClientCertificate();
+        } finally {
+            Files.deleteIfExists(new File(dir, "client.key").toPath());
+            Files.deleteIfExists(new File(dir, "client.crt").toPath());
+            Files.deleteIfExists(dir.toPath());
+        }
+    }
+
+    @Test public void deviceAccessKeySignsAndReloadsTheSamePublicIdentity() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        com.limelight.piulink.access.DeviceAccessKey first =
+                com.limelight.piulink.access.DeviceAccessKey.openOrCreate(context);
+        com.limelight.piulink.access.DeviceAccessKey second =
+                com.limelight.piulink.access.DeviceAccessKey.openOrCreate(context);
+        assertArrayEquals(first.getPublicKey(), second.getPublicKey());
+        String value = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        byte[] signature = first.signChallenge(value, value, value);
+        Signature verifier = Signature.getInstance("SHA256withECDSA");
+        verifier.initVerify(java.security.KeyFactory.getInstance("EC").generatePublic(
+                new java.security.spec.X509EncodedKeySpec(second.getPublicKey())));
+        verifier.update(("piulink-device-access-v1\n" + value + "\n" + value + "\n" + value)
+                .getBytes(StandardCharsets.US_ASCII));
+        assertTrue(verifier.verify(signature));
+    }
+
+    @Test public void savedUnlockRequiresItsPairedCertificate() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        String uuid = UUID.randomUUID().toString();
+        X509Certificate paired = temporaryCertificate(context);
+        X509Certificate replacement = temporaryCertificate(context);
+        try {
+            assertTrue(UnlockCredentialStore.save(context, uuid, paired, "test-only-value"));
+            assertEquals("test-only-value", UnlockCredentialStore.load(context,
+                    uuid.toUpperCase(java.util.Locale.ROOT), paired));
+            org.junit.Assert.assertNull(UnlockCredentialStore.load(context, uuid, replacement));
+            org.junit.Assert.assertNull(UnlockCredentialStore.load(context, uuid, null));
+            org.junit.Assert.assertNull(UnlockCredentialStore.load(context, UUID.randomUUID().toString(), paired));
+        } finally {
+            UnlockCredentialStore.clear(context, uuid);
+        }
+    }
+
     @Test public void freshIdentityMatchesGameStreamAndReloadPreservesItsBytes() throws Exception {
         File dir = Files.createTempDirectory(InstrumentationRegistry.getInstrumentation()
                 .getTargetContext().getCacheDir().toPath(), "client-identity-").toFile();

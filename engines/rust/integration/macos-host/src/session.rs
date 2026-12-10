@@ -636,7 +636,7 @@ impl Sessions {
             "Selected display is unavailable"
         );
         let mode = Mode::parse(query.get("mode").context("missing video mode")?)?;
-        let hdr = match query.get("hdrMode").map(String::as_str) {
+        let hdr = match query.get("hdrmode").map(String::as_str) {
             None => None,
             Some("0") => Some(false),
             Some("1") if self.codecs.hevc >= 3 => Some(true),
@@ -720,11 +720,17 @@ impl Sessions {
                 Default::default(),
                 || {
                     let mut observed = false;
+                    let mut primary_click = false;
                     Ok(move |_: u32, packet: &[u8]| {
                         use crate::input::{decode_packet, InputReport};
+                        let report = decode_packet(packet);
+                        if !primary_click && matches!(report, Some(InputReport::Button { index: 0, pressed: true })) {
+                            println!("PIULINK_TEST_HEADLESS_PRIMARY_CLICK");
+                            primary_click = true;
+                        }
                         if !observed
                             && matches!(
-                                decode_packet(packet),
+                                report,
                                 Some(InputReport::Relative { delta: [3, -2] })
                             )
                         {
@@ -962,7 +968,7 @@ impl Mode {
         let codec = match (offer.codec, offer.hdr, offer.chroma) {
             (0, 0, 0) => Codec::Avc,
             (1, 0, 0) if codecs.hevc >= 2 => Codec::Hevc,
-            (2, 0, 0) if codecs.av1 >= 2 => Codec::Av1,
+            (2, 0, 0) if codecs.av1 >= 2 && self.fps <= 120 => Codec::Av1,
             (1, 1, 0) if codecs.hevc >= 3 => Codec::HevcMain10,
             (1, 0, 1) if codecs.hevc >= 2 && codecs.yuv444[1] => Codec::Hevc444,
             (1, 1, 1) if codecs.hevc >= 3 && codecs.yuv444_10[1] => Codec::Hevc444Main10,
@@ -1365,6 +1371,9 @@ impl Session {
             }
             if let Some(hidden) = self.control.take_cursor_change() {
                 capture.set_cursor_visible(!hidden);
+                if let Some(staged) = candidate.as_mut() {
+                    staged.capture.set_cursor_visible(!hidden);
+                }
             }
             match capture.frames.recv_timeout(Duration::from_millis(1)) {
                 Ok(Ok(frame)) => {
@@ -1421,6 +1430,10 @@ impl Session {
         display_active: &impl Fn(u32) -> bool,
         desktop_modes: &mut display_modes::Leases,
     ) -> Option<CaptureSwitch> {
+        if offer.codec == Codec::Av1 && request.target.fps > 120 {
+            request.finish(Err(DisplaySwitchError::OutputUnavailable));
+            return None;
+        }
         if self.stop.load(Ordering::Acquire) || Instant::now() >= request.deadline {
             request.finish(Err(DisplaySwitchError::OutputUnavailable));
             return None;
@@ -1816,12 +1829,13 @@ impl CaptureWorker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
+        let (send, frames) = mpsc::sync_channel(2);
         let stdin = child.stdin.take();
+        let mut worker = Self { child, stdin, frames };
         let mut output = BufReader::with_capacity(
             256 * 1024,
-            child.stdout.take().context("missing capture output")?,
+            worker.child.stdout.take().context("missing capture output")?,
         );
-        let (send, frames) = mpsc::sync_channel(2);
         thread::Builder::new()
             .name("piulink-macos-capture-rx".into())
             .spawn(move || {
@@ -1842,11 +1856,7 @@ impl CaptureWorker {
                 }
             })
             .context("spawning macOS capture reader")?;
-        Ok(Self {
-            child,
-            stdin,
-            frames,
-        })
+        Ok(worker)
     }
 
     fn set_cursor_visible(&mut self, visible: bool) {
@@ -2169,6 +2179,10 @@ pub(crate) mod tests {
             mode.negotiate(&av1_offer, av1_support).unwrap().codec,
             Codec::Av1
         );
+        let fast_mode = Mode { fps: 144, ..mode };
+        let fast_offer = av1_offer.replace(&format!("maxFPS:{}", mode.fps), "maxFPS:144");
+        assert_ne!(fast_offer, av1_offer);
+        assert_eq!(fast_mode.negotiate(&fast_offer, av1_support).err(), Some(461));
         for option in ["a=x-nv-video[0].dynamicRangeMode:1\n", chroma] {
             assert_eq!(
                 mode.negotiate(&format!("{av1_offer}{option}"), av1_support)

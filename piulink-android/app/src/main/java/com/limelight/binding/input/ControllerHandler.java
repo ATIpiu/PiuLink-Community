@@ -3184,6 +3184,11 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                 }
             }
 
+            if (reportedType == MoonBridge.LI_CTYPE_PS && inputDevice.getVendorId() == 0x054c &&
+                    (inputDevice.getProductId() == 0x0ce6 || inputDevice.getProductId() == 0x0df2)) {
+                // Foundation Sunshine distinguishes DualSense and Edge identity from PCM haptics support.
+                capabilities |= MoonBridge.LI_CCAP_DUALSENSE_IDENTITY;
+            }
             conn.sendControllerArrivalEvent((byte)controllerNumber, getActiveControllerMask(),
                     reportedType, supportedButtonFlags, capabilities);
 

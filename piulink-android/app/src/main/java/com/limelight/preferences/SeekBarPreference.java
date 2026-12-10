@@ -1,5 +1,7 @@
 package com.limelight.preferences;
 
+import androidx.core.content.ContextCompat;
+
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
@@ -95,7 +97,7 @@ public class SeekBarPreference extends DialogPreference
             if (touch) {
                 splashText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
                 splashText.setLineSpacing(2 * density, 1f);
-                splashText.setTextColor(context.getColor(R.color.piulink_text_secondary));
+                splashText.setTextColor(ContextCompat.getColor(context, R.color.piulink_text_secondary));
                 splashText.setPadding(0, 0, 0, Math.round(12 * density));
             } else {
                 splashText.setPadding(30, 10, 30, 10);
@@ -108,9 +110,9 @@ public class SeekBarPreference extends DialogPreference
         if (touch) {
             sliderContainer.setOrientation(LinearLayout.VERTICAL);
             GradientDrawable cardBg = new GradientDrawable();
-            cardBg.setColor(context.getColor(R.color.airbuddy_input_fill));
+            cardBg.setColor(ContextCompat.getColor(context, R.color.airbuddy_input_fill));
             cardBg.setCornerRadius(Math.round(18 * density));
-            cardBg.setStroke(Math.max(1, Math.round(density)), context.getColor(R.color.airbuddy_input_rim));
+            cardBg.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(context, R.color.airbuddy_input_rim));
             sliderContainer.setBackground(cardBg);
             int pad = Math.round(16 * density);
             sliderContainer.setPadding(pad, Math.round(14 * density), pad, Math.round(14 * density));
@@ -123,7 +125,7 @@ public class SeekBarPreference extends DialogPreference
         valueText.setTextSize(TypedValue.COMPLEX_UNIT_SP, touch ? 34f : 32f);
         valueText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         valueText.setFontFeatureSettings("tnum");
-        valueText.setTextColor(context.getColor(R.color.piulink_text_primary));
+        valueText.setTextColor(ContextCompat.getColor(context, R.color.piulink_text_primary));
         if (touch) valueText.setPadding(0, 0, 0, Math.round(8 * density));
         valueText.setText(formatted(currentValue));
         sliderContainer.addView(valueText, new LinearLayout.LayoutParams(
@@ -131,9 +133,9 @@ public class SeekBarPreference extends DialogPreference
 
         seekBar = new SeekBar(context);
         if (touch) {
-            seekBar.setProgressTintList(ColorStateList.valueOf(context.getColor(R.color.piulink_success)));
-            seekBar.setThumbTintList(ColorStateList.valueOf(context.getColor(R.color.piulink_blue)));
-            seekBar.setProgressBackgroundTintList(ColorStateList.valueOf(context.getColor(R.color.piulink_surface_pressed)));
+            seekBar.setProgressTintList(ColorStateList.valueOf(ContextCompat.getColor(context, R.color.piulink_success)));
+            seekBar.setThumbTintList(ColorStateList.valueOf(ContextCompat.getColor(context, R.color.piulink_blue)));
+            seekBar.setProgressBackgroundTintList(ColorStateList.valueOf(ContextCompat.getColor(context, R.color.piulink_surface_pressed)));
             seekBar.setSplitTrack(false);
         }
 
@@ -187,13 +189,13 @@ public class SeekBarPreference extends DialogPreference
                         GradientDrawable bg = new GradientDrawable();
                         bg.setCornerRadius(999 * density);
                         if (active) {
-                            bg.setColor(context.getColor(R.color.piulink_blue));
+                            bg.setColor(ContextCompat.getColor(context, R.color.piulink_blue));
                         } else {
-                            bg.setColor(context.getColor(R.color.piulink_surface_secondary));
-                            bg.setStroke(Math.max(1, Math.round(density)), context.getColor(R.color.airbuddy_input_rim));
+                            bg.setColor(ContextCompat.getColor(context, R.color.piulink_surface_secondary));
+                            bg.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(context, R.color.airbuddy_input_rim));
                         }
                         chips[i].setBackground(bg);
-                        chips[i].setTextColor(context.getColor(active ? R.color.piulink_on_accent : R.color.piulink_text_primary));
+                        chips[i].setTextColor(ContextCompat.getColor(context, active ? R.color.piulink_on_accent : R.color.piulink_text_primary));
                     }
                 };
 

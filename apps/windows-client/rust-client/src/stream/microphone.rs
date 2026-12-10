@@ -1,6 +1,7 @@
 mod capture;
 pub(super) mod demand;
 mod wire;
+pub(super) mod foundation;
 
 use super::display::Lease;
 use std::{
@@ -45,13 +46,14 @@ pub(super) fn run(
     lease: &Lease<'_>,
     cancel: &AtomicBool,
     demand: Option<&AtomicBool>,
+    foundation: Option<(&foundation::Session, u16)>,
     ready: impl FnOnce(String),
 ) -> Result<(), Failure> {
     let stopped = || {
         cancel.load(Ordering::Acquire)
             || demand.is_some_and(|active| !active.load(Ordering::Acquire))
     };
-    let result = share(lease, cancel, stopped, ready);
+    let result = share(lease, cancel, foundation, stopped, ready);
     if stopped() {
         return Ok(());
     }
@@ -61,13 +63,21 @@ pub(super) fn run(
 fn share(
     lease: &Lease<'_>,
     cancel: &AtomicBool,
+    foundation: Option<(&foundation::Session, u16)>,
     stopped: impl Fn() -> bool,
     ready: impl FnOnce(String),
 ) -> Result<(), Failure> {
     if stopped() {
         return Ok(());
     }
-    let mut transport = wire::Transport::open(lease.host, lease.port, &lease.id, cancel)?;
+    let mut transport: Box<dyn Transport + '_> = match foundation {
+        Some((session, port)) => {
+            let mut peer = lease.host.peer_addr();
+            peer.set_port(port);
+            Box::new(foundation::Sender::open(session, peer)?)
+        }
+        None => Box::new(wire::Transport::open(lease.host, lease.port, &lease.id, cancel)?),
+    };
     if stopped() {
         return Ok(());
     }
@@ -113,6 +123,20 @@ fn share(
         thread::sleep(PACKET_POLL);
     }
     Ok(())
+}
+
+trait Transport {
+    fn pump(&mut self) -> Result<(), Failure>;
+    fn started(&self) -> bool;
+    fn take_device_name(&mut self) -> String;
+    fn send(&mut self, frame: &[u8]) -> Result<(), Failure>;
+}
+
+impl Transport for wire::Transport {
+    fn pump(&mut self) -> Result<(), Failure> { self.pump() }
+    fn started(&self) -> bool { self.started() }
+    fn take_device_name(&mut self) -> String { self.take_device_name() }
+    fn send(&mut self, frame: &[u8]) -> Result<(), Failure> { self.send(frame) }
 }
 
 struct FrameBuilder {

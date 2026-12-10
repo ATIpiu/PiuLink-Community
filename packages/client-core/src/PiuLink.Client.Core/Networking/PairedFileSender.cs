@@ -53,7 +53,7 @@ public sealed class PairedFileSender : IDisposable
         }
 
         public Task<PairedFileSender> ConnectAsync(string deviceName, CancellationToken token) =>
-            ConnectCoreAsync(endpoint, deviceName, localPort, hostId.ToString("D"), hostCertificate, closed, token);
+            ConnectCoreAsync(endpoint, deviceName, localPort, HostCompanionClient.DefaultPort, hostId.ToString("D"), hostCertificate, closed, token);
     }
 
     public static Task<InviteRoute> GetInviteRouteAsync(HostEndpoint endpoint, string inviteLink, CancellationToken token)
@@ -65,12 +65,12 @@ public sealed class PairedFileSender : IDisposable
 
     public static async Task<PairedFileSender> ConnectAsync(HostEndpoint endpoint, string deviceName, CancellationToken token)
     {
-        var hostId = await QtCompanionIdentity.ReadHostIdAsync(endpoint, token).ConfigureAwait(false);
-        return await ConnectCoreAsync(endpoint, deviceName, FileTransferSender.TransferPort, hostId, null, default, token)
+        var advertisement = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token).ConfigureAwait(false);
+        return await ConnectCoreAsync(endpoint, deviceName, null, advertisement.CompanionPort, advertisement.Id, null, default, token)
             .ConfigureAwait(false);
     }
 
-    private static async Task<PairedFileSender> ConnectCoreAsync(HostEndpoint endpoint, string deviceName, int port,
+    private static async Task<PairedFileSender> ConnectCoreAsync(HostEndpoint endpoint, string deviceName, int? tunnelPort, int companionPort,
         string hostId, byte[]? expectedHostCertificate, CancellationToken routeClosed, CancellationToken token)
     {
         ThrowIfRouteClosed(routeClosed);
@@ -83,10 +83,10 @@ public sealed class PairedFileSender : IDisposable
                 throw new IOException("邀请主机与本机保存的配对证书不符。");
             string deviceId = FileTransferTls.Fingerprint(identity);
             using var companion = new HttpClient(QtCompanionIdentity.CreateHandler(identity, hostPin));
-            var grant = await RegisterWithCapabilityAsync(companion, endpoint, deviceId, deviceName, operation.Token)
-                .ConfigureAwait(false);
+            var grant = await RegisterWithCapabilityAsync(companion, endpoint, deviceId, deviceName, operation.Token,
+                companionPort, requireStandardPort: tunnelPort.HasValue).ConfigureAwait(false);
             ThrowIfRouteClosed(routeClosed);
-            return new PairedFileSender(endpoint, identity, hostPin, deviceId, grant.Token, port, routeClosed, grant.DirectoryV1);
+            return new PairedFileSender(endpoint, identity, hostPin, deviceId, grant.Token, tunnelPort ?? grant.Port, routeClosed, grant.DirectoryV1);
         }
         catch
         {
@@ -102,20 +102,20 @@ public sealed class PairedFileSender : IDisposable
             throw new IOException("邀请连接已断开。请重新连接后再发送。");
     }
 
-    internal sealed record TransferGrant(string Token, bool DirectoryV1);
+    internal sealed record TransferGrant(string Token, bool DirectoryV1, int Port);
 
     internal static async Task<string> RegisterAsync(HttpClient companion, HostEndpoint endpoint, string deviceId,
         string deviceName, CancellationToken token) =>
         (await RegisterWithCapabilityAsync(companion, endpoint, deviceId, deviceName, token).ConfigureAwait(false)).Token;
 
     internal static async Task<TransferGrant> RegisterWithCapabilityAsync(HttpClient companion, HostEndpoint endpoint, string deviceId,
-        string deviceName, CancellationToken token)
+        string deviceName, CancellationToken token, int companionPort = HostCompanionClient.DefaultPort, bool requireStandardPort = true)
     {
         var name = string.Concat(deviceName.Where(character => !char.IsControl(character))).Trim();
         if (name.Length > 80) name = name[..(char.IsHighSurrogate(name[79]) ? 79 : 80)];
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(10));
-        var uri = new UriBuilder("https", endpoint.Host, 48011, "/v1/transfer/pair").Uri;
+        var uri = new UriBuilder("https", endpoint.Host, companionPort, "/v1/transfer/pair").Uri;
         var body = JsonSerializer.Serialize(new { deviceId, deviceName = name.Length > 0 ? name : "PiuLink", transport = "tls-v2" });
         using var request = new HttpRequestMessage(HttpMethod.Post, uri)
         {
@@ -137,13 +137,14 @@ public sealed class PairedFileSender : IDisposable
         {
             using var json = JsonDocument.Parse(buffer.AsMemory(0, bytes));
             var root = json.RootElement;
+            var transferPort = root.GetProperty("port").GetInt32();
             if (root.GetProperty("status").GetString() == "ready" &&
                 root.GetProperty("transport").GetString() == "tls-v2" &&
-                root.GetProperty("port").GetInt32() == FileTransferSender.TransferPort &&
+                transferPort is >= 1 and <= 65535 && (!requireStandardPort || transferPort == FileTransferSender.TransferPort) &&
                 root.GetProperty("token").GetString() is { Length: >= 32 and <= 128 } secret &&
                 secret.All(character => character is >= '!' and <= '~'))
                 return new(secret, root.TryGetProperty("directoryV1", out var directories) &&
-                    directories.ValueKind == JsonValueKind.True);
+                    directories.ValueKind == JsonValueKind.True, transferPort);
         }
         catch (Exception error) when (error is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
         {

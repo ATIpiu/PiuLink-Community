@@ -71,8 +71,7 @@ final class ClientChecks: XCTestCase {
 
     func testMatteReferenceScreens() {
         XCTAssertTrue(matte.staticTexts["示例主机 A"].waitForExistence(timeout: 10), matte.debugDescription)
-        XCTAssertFalse(matteAction("示例主机 B").exists)
-        XCTAssertTrue(matte.buttons["设备列表"].exists)
+        XCTAssertTrue(matteAction("示例主机 B").waitForExistence(timeout: 5))
         XCTAssertTrue(matte.buttons["局域网发现"].exists)
         XCTAssertFalse(matteAction("GitHub 开源").exists)
         XCTAssertLessThan(app.frame.width, app.frame.height)
@@ -92,12 +91,10 @@ final class ClientChecks: XCTestCase {
         matte.buttons["关闭"].tap()
         matte.buttons["设备操作"].tap()
         XCTAssertTrue(matteAction("连接路线选择").waitForExistence(timeout: 5))
-        XCTAssertTrue(matteAction("打开应用列表").exists)
+        XCTAssertTrue(matteAction("选择启动目标").exists)
         saveScreenshot("Matte iPhone fixture device")
-        tapMatteAction("其他设备")
+        matte.buttons["关闭"].tap()
         XCTAssertTrue(matteAction("示例主机 B").waitForExistence(timeout: 5))
-        tapMatteAction("示例主机 B")
-        XCTAssertTrue(matte.staticTexts["示例主机 B"].waitForExistence(timeout: 5))
         matte.buttons["局域网发现"].tap()
         XCTAssertTrue(matteAction("示例主机 C").waitForExistence(timeout: 5))
         XCTAssertTrue(matte.staticTexts["找到 2 台在线电脑"].waitForExistence(timeout: 12))
@@ -161,16 +158,16 @@ final class ClientChecks: XCTestCase {
         let size = app.buttons["piulink.videoSize"]
         XCTAssertTrue(size.waitForExistence(timeout: 10))
         size.tap()
-        let dialog = app.alerts["Custom Video Resolution"]
+        let dialog = app.alerts["自定义分辨率"]
         XCTAssertTrue(dialog.waitForExistence(timeout: 5))
         XCTAssertEqual(dialog.textFields.element(boundBy: 0).value as? String, "1280")
         XCTAssertEqual(dialog.textFields.element(boundBy: 1).value as? String, "720")
-        dialog.buttons["Cancel"].tap()
+        dialog.buttons["取消"].tap()
         XCTAssertTrue(app.buttons["720p"].isSelected)
         size.tap()
-        dialog.buttons["OK"].tap()
+        dialog.buttons["确定"].tap()
         XCTAssertFalse(dialog.exists)
-        XCTAssertTrue(app.buttons["Custom"].isSelected)
+        XCTAssertTrue(app.buttons["自定"].isSelected)
         XCTAssertEqual(size.value as? String, "1280 x 720")
     }
 
@@ -254,10 +251,12 @@ final class ClientChecks: XCTestCase {
                     choice.tap()
                     let alert = app.alerts.firstMatch
                     if alert.exists {
-                        if alert.buttons["Cancel"].exists { alert.buttons["Cancel"].tap() }
-                        else if alert.buttons["OK"].exists { alert.buttons["OK"].tap() }
+                        let cancel = alert.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel"])).firstMatch
+                        let ok = alert.buttons.matching(NSPredicate(format: "label IN %@", ["确定", "OK"])).firstMatch
+                        if cancel.exists { cancel.tap() } else if ok.exists { ok.tap() }
+                    } else {
+                        XCTAssertTrue(choice.isSelected, "Setting: " + name)
                     }
-                    if name != "Custom" { XCTAssertTrue(choice.isSelected, "Setting: " + name) }
                     checked.append("\(section):\(name)")
                 }
                 if original.isHittable && !original.isSelected { original.tap() }
@@ -433,7 +432,9 @@ final class InviteScannerChecks: XCTestCase {
         let webAdd = app.webViews.firstMatch.buttons["新连接"].firstMatch
         if webAdd.waitForExistence(timeout: 5) {
             webAdd.tap()
-            app.webViews.firstMatch.buttons["扫码"].tap()
+            let scanner = app.webViews.firstMatch.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "扫描二维码")).firstMatch
+            XCTAssertTrue(scanner.waitForExistence(timeout: 5))
+            scanner.tap()
         } else {
             let add = app.buttons["piulink.home.add"].firstMatch
             XCTAssertTrue(add.waitForExistence(timeout: 10), app.debugDescription)

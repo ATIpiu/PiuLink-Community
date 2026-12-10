@@ -15,6 +15,8 @@ void PLCheckUpdate(UIViewController *owner) {
 @interface PLReleaseUpdate : NSObject <UIDocumentPickerDelegate>
 @property(nonatomic, weak) UIViewController *owner;
 @property(nonatomic, copy) NSString *version;
+@property(nonatomic, copy) NSString *confirmedVersion;
+@property(nonatomic, copy) NSString *confirmedSha256;
 @end
 
 @implementation PLReleaseUpdate
@@ -29,7 +31,8 @@ void PLCheckUpdate(UIViewController *owner) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         BOOL scoped = [seed startAccessingSecurityScopedResource];
         NSError *error = nil;
-        NSString *json = MobilePrepareUpdate(@"ios-client", self.version, cache.path, seed.path ?: @"", &error);
+        NSString *json = MobilePrepareConfirmedUpdate(@"ios-client", self.version, cache.path, seed.path ?: @"",
+            self.confirmedVersion, self.confirmedSha256, &error);
         if (scoped) [seed stopAccessingSecurityScopedResource];
         NSDictionary *result = json ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -54,7 +57,14 @@ void PLCheckUpdate(UIViewController *owner) {
         NSDictionary *release = json && ![json isEqualToString:@"null"] ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!release) { [self message:error.localizedDescription ?: @"当前已是最新版本。"]; return; }
-            UIAlertController *a = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"更新到 %@",release[@"version"]] message:@"选择以前下载的官方 IPA 可以节省流量。校验完成后，用现有签名工具安装。" preferredStyle:UIAlertControllerStyleAlert];
+            self.confirmedVersion = release[@"version"];
+            self.confirmedSha256 = release[@"sha256"];
+            if (![self.confirmedVersion isKindOfClass:NSString.class] || !self.confirmedVersion.length ||
+                ![self.confirmedSha256 isKindOfClass:NSString.class] || self.confirmedSha256.length != 64) {
+                [self message:@"更新清单缺少版本或文件校验值。"];
+                return;
+            }
+            UIAlertController *a = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"更新到 %@", self.confirmedVersion] message:@"选择以前下载的官方 IPA 可以节省流量。校验完成后，用现有签名工具安装。" preferredStyle:UIAlertControllerStyleAlert];
             [a addAction:[UIAlertAction actionWithTitle:@"选择旧 IPA" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
                 UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:NO];
                 picker.delegate = self;

@@ -277,7 +277,7 @@ public partial class MainWindow
                     if (access is not null)
                     {
                         var configuredPort = PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort;
-                        var id = await HostInvite.ReadHostIdAsync(System.Net.IPAddress.Loopback, (int?)configuredPort, token);
+                        var id = await HostInvite.ReadHostIdAsync(System.Net.IPAddress.Loopback, configuredPort, token);
                         invite = HostInvite.FromOwner(owner, id, service)
                             .WithDeviceAccess(owner, access.HostKey, InvitePublisher.LocalCandidates(), configuredPort);
                         token.ThrowIfCancellationRequested();
@@ -301,7 +301,7 @@ public partial class MainWindow
                                     _invitePunchRegistered = ready;
                                     RefreshInviteRoute();
                                 });
-                        try { await InvitePublisher.PublishAsync(owner, token, service, configuredPort); }
+                        try { await InvitePublisher.PublishPresenceAsync(owner, invite, token); }
                         catch (Exception failure) when (!token.IsCancellationRequested)
                         {
                             _inviteAddressRegistered = false;

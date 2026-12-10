@@ -103,6 +103,38 @@ internal static class CompanionTests
         throw new Exception("A different Host identity must not update the wake address.");
     }
 
+    public static async Task VerifyBoundUnlock()
+    {
+        var expected = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        string pin = new('A', 64);
+        var saved = new UnlockCredentialStore.BoundCredential(expected, pin, "sample-credential");
+        async Task<(int Probes, int Unlocks)> Execute(Guid advertised, Guid authenticated, string currentPin, bool paired)
+        {
+            int probes = 0, unlocks = 0;
+            using var client = new HttpClient(new Handler(async request => {
+                if (request.Method == HttpMethod.Post)
+                {
+                    unlocks++;
+                    Check((await request.Content!.ReadAsStringAsync()).Contains("sample-credential"), "bound payload");
+                    return new(HttpStatusCode.OK);
+                }
+                probes++;
+                return new(HttpStatusCode.OK) { Content = new StringContent(
+                    $"<root status_code=\"200\"><uniqueid>{authenticated:D}</uniqueid><PairStatus>{(paired ? 1 : 0)}</PairStatus></root>") };
+            }));
+            using var control = new GameStreamSessionControl(HostEndpoint.Parse("fixture.invalid"), advertised.ToString(),
+                47984, client, pinnedFingerprint: currentPin);
+            await control.TriggerBoundUnlockAsync(saved, default);
+            return (probes, unlocks);
+        }
+        Check(await Execute(expected, expected, pin, true) == (1, 1), "expected pinned and paired host");
+        Check(await Execute(other, other, pin, true) == (0, 0), "another advertised host");
+        Check(await Execute(expected, expected, new string('B', 64), true) == (0, 0), "replacement certificate");
+        Check(await Execute(expected, other, pin, true) == (1, 0), "inconsistent authenticated identity");
+        Check(await Execute(expected, expected, pin, false) == (1, 0), "unpaired host");
+    }
+
     public static async Task VerifyFileTransferRegistration()
     {
         var endpoint = HostEndpoint.Parse("127.0.0.1");
@@ -133,6 +165,17 @@ internal static class CompanionTests
                 _ => new(HttpStatusCode.Forbidden)
             };
         }));
+        using var directCompanion = new HttpClient(new Handler(request =>
+        {
+            Check(request.RequestUri?.Port == 49202, "direct transfer registration uses the authenticated Companion port");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($$"""{"status":"ready","transport":"tls-v2","port":49203,"token":"{{secret}}"}""")
+            });
+        }));
+        var direct = await PairedFileSender.RegisterWithCapabilityAsync(directCompanion, endpoint, device, "Mac", default,
+            companionPort: 49202, requireStandardPort: false);
+        Check(direct.Port == 49203, "direct transfer connects to the port in the Host grant");
         var legacy = await PairedFileSender.RegisterWithCapabilityAsync(companion, endpoint, device, "Mac\n", default);
         Check(legacy.Token == secret && !legacy.DirectoryV1, "legacy tls-v2 authorization keeps file-only sending available");
         var folders = await PairedFileSender.RegisterWithCapabilityAsync(companion, endpoint, device, "Mac", default);

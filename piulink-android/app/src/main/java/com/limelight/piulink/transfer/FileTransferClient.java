@@ -172,7 +172,8 @@ public final class FileTransferClient implements AutoCloseable {
                     LimeLog.fields("device_fingerprint", fingerprint(deviceId), "token_fingerprint", token == null ? "none" : fingerprint(token)));
             String cleanHost = NetHelper.stripIpv6Zone(host);
             String address = NetHelper.formatAuthorityHost(cleanHost);
-            URL url = new URL("https://" + address + ":48011/v1/transfer/pair");
+            int companionPort = com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, computer.uuid, cleanHost);
+            URL url = new URL("https://" + address + ":" + companionPort + "/v1/transfer/pair");
             Network network = NetHelper.getBindableLocalNetworkForAddress(context, cleanHost);
             for (;;) {
                 HttpsURLConnection connection = (HttpsURLConnection)(network == null ? url.openConnection() : network.openConnection(url));
@@ -180,7 +181,7 @@ public final class FileTransferClient implements AutoCloseable {
                 boolean writing = false;
                 try {
                     ensureOpen();
-                    new NvHTTP(new ComputerDetails.AddressTuple(cleanHost, 48011), 0, "",
+                    new NvHTTP(new ComputerDetails.AddressTuple(cleanHost, companionPort), 0, "",
                             computer.serverCert, PlatformBinding.getCryptoProvider(context))
                             .configurePairedCompanion(connection);
                     connection.setInstanceFollowRedirects(false);

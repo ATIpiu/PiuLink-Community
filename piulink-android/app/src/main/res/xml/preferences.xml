@@ -214,6 +214,13 @@
     <!-- 5. 键鼠与手柄 (Controllers & On-screen Controls) -->
     <PreferenceCategory android:title="@string/settings_hardware_pad"
         android:key="category_gamepad_settings">
+        <com.limelight.preferences.TvListPreference
+            android:key="host_gamepad_mode"
+            android:title="@string/gamepad_mode_title"
+            android:summary="%s"
+            android:entries="@array/host_gamepad_names"
+            android:entryValues="@array/host_gamepad_values"
+            android:defaultValue="host" />
         <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_multi_controller"
             android:title="@string/title_checkbox_multi_controller"

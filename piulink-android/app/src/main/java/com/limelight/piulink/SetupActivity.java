@@ -1,5 +1,7 @@
 package com.limelight.piulink;
 
+import androidx.core.content.ContextCompat;
+
 import com.limelight.utils.ThemedActivity;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -25,8 +27,8 @@ public final class SetupActivity extends ThemedActivity {
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         UiHelper.setLocale(this);
-        getWindow().setStatusBarColor(getColor(R.color.piulink_background));
-        getWindow().setNavigationBarColor(getColor(R.color.piulink_background));
+        getWindow().setStatusBarColor(ContextCompat.getColor(SetupActivity.this, R.color.piulink_background));
+        getWindow().setNavigationBarColor(ContextCompat.getColor(SetupActivity.this, R.color.piulink_background));
         View decor = getWindow().getDecorView();
         int lightBars = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         decor.setSystemUiVisibility(UiHelper.isTouchscreenClient(this) ? decor.getSystemUiVisibility() & ~lightBars
@@ -49,7 +51,7 @@ public final class SetupActivity extends ThemedActivity {
     private void render() {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(getColor(R.color.piulink_background));
+        scroll.setBackgroundColor(ContextCompat.getColor(SetupActivity.this, R.color.piulink_background));
         LinearLayout body = new FormColumn(this, null);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(24), dp(26), dp(24), dp(20));
@@ -113,7 +115,7 @@ public final class SetupActivity extends ThemedActivity {
         view.setText(value);
         view.setTextSize(size);
         boolean title = size == 28;
-        view.setTextColor(getColor(size == 14 ? R.color.piulink_text_secondary : R.color.piulink_text_primary));
+        view.setTextColor(ContextCompat.getColor(SetupActivity.this, size == 14 ? R.color.piulink_text_secondary : R.color.piulink_text_primary));
         if (title) view.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         view.setLineSpacing(dp(2), 1f);
         view.setPadding(0, 0, 0, dp(title ? 14 : size == 14 ? 12 : 22));
@@ -137,7 +139,7 @@ public final class SetupActivity extends ThemedActivity {
         button.setBackgroundTintList(null);
         boolean touchPrimary = primary && !UiHelper.isTelevision(this);
         button.setBackgroundResource(touchPrimary ? R.drawable.bg_dialog_primary : R.drawable.bg_dialog_choice);
-        button.setTextColor(getColor(touchPrimary ? R.color.piulink_on_accent : R.color.piulink_text_primary));
+        button.setTextColor(ContextCompat.getColor(SetupActivity.this, touchPrimary ? R.color.piulink_on_accent : R.color.piulink_text_primary));
         button.setStateListAnimator(null);
         button.setPadding(dp(14), dp(10), dp(14), dp(10));
         button.setOnClickListener(action);

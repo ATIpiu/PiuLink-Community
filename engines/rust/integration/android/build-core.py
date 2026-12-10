@@ -7,10 +7,10 @@ import subprocess
 import sys
 
 TARGETS = {
-    "arm64-v8a": ("aarch64-linux-android", "aarch64-linux-android26-clang"),
-    "armeabi-v7a": ("armv7-linux-androideabi", "armv7a-linux-androideabi26-clang"),
-    "x86": ("i686-linux-android", "i686-linux-android26-clang"),
-    "x86_64": ("x86_64-linux-android", "x86_64-linux-android26-clang"),
+    "arm64-v8a": ("aarch64-linux-android", "aarch64-linux-android21-clang"),
+    "armeabi-v7a": ("armv7-linux-androideabi", "armv7a-linux-androideabi21-clang"),
+    "x86": ("i686-linux-android", "i686-linux-android21-clang"),
+    "x86_64": ("x86_64-linux-android", "x86_64-linux-android21-clang"),
 }
 
 NDK_VERSION = "27.0.12077973"
@@ -102,13 +102,6 @@ def main() -> None:
         env[f"CC_{triple_under}"] = clang_bin
         env[f"AR_{triple_under}"] = ar_bin
         env[f"CARGO_TARGET_{triple_upper}_LINKER"] = clang_bin
-        if abi == "arm64-v8a":
-            existing_flags = env.get(f"CARGO_TARGET_{triple_upper}_RUSTFLAGS", "").strip()
-            crypto_flags = "-C target-feature=+aes"
-            if crypto_flags not in existing_flags:
-                env[f"CARGO_TARGET_{triple_upper}_RUSTFLAGS"] = (
-                    f"{existing_flags} {crypto_flags}".strip()
-                )
 
         cmd = [
             str(cargo),

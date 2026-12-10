@@ -59,12 +59,12 @@ test("slow image decode paints the current frame then the newest queued frame", 
   assert.deepEqual(closed, [1, 3, 4]);
 });
 
-test("remote text stays in the field until the channel accepts it", async () => {
+test("congestion preserves unsent text and releases previously held input", async () => {
   const elements = new Map(), sent = [];
   let screenFocus = 0;
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
-      addEventListener() {},
+      addEventListener(name, listener) { this[name] = listener; },
       focus() { if (id === "screen") screenFocus++; },
     });
     return elements.get(id);
@@ -103,6 +103,16 @@ test("remote text stays in the field until the channel accepts it", async () => 
   assert.deepEqual(sent, [{type: "text", text: "keep this draft"}]);
   assert.equal(input.value, "");
   assert.equal(screenFocus, 1);
+  const screen = element("screen");
+  const key = {code:"ShiftLeft", preventDefault() {}};
+  screen.keydown(key);
+  channel.bufferedAmount = 65536;
+  screen.keyup(key);
+  screen.onblur();
+  channel.bufferedAmount = 0;
+  channel.onbufferedamountlow();
+  channel.onbufferedamountlow();
+  assert.deepEqual(sent.slice(1), [{type:"keydown", code:"ShiftLeft"}, {type:"release"}]);
 });
 
 test("joining and leaving a call handles denial and stops a late microphone track", async () => {

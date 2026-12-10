@@ -11,7 +11,9 @@ public sealed class DeviceAccessEndpoint(DeviceAccessAuthority authority,
     Func<X509Certificate2, DeviceAccessChannel, string?, DeviceAccessResult, CancellationToken, Task<bool>>? onAuthorized = null,
     Func<string, string, CancellationToken, Task<OwnerDecision>>? confirmOwner = null,
     Action<string, string>? notify = null, Action<string>? invitationPresented = null,
-    SemaphoreSlim? enrollmentGate = null)
+    SemaphoreSlim? enrollmentGate = null,
+    Func<DeviceAccessResult, CancellationToken, Task<bool>>? beforePersist = null,
+    Func<string, bool?>? isCertificatePaired = null)
 {
     public async Task HandleAsync(Stream transport, X509Certificate2 hostCertificate, Guid routeId, bool isPublic,
         CancellationToken cancellationToken = default)
@@ -110,10 +112,29 @@ public sealed class DeviceAccessEndpoint(DeviceAccessAuthority authority,
                         gateHeld = true;
                     }
                     using var clientCertificate = new X509Certificate2(peer);
-                    if (!authority.CanEnroll(permit) ||
-                        !await onAuthorized(clientCertificate, channel, proof.Name, result, token).ConfigureAwait(false) ||
-                        !authority.CompleteEnrollment(permit))
+                    var device = authority.PendingEnrollment(permit);
+                    if (device is null || (beforePersist is not null && !await beforePersist(result, token).ConfigureAwait(false)) ||
+                        !authority.PersistEnrollment(permit, out var previous))
+                    {
                         result = new(DeviceAccessStatus.Unavailable);
+                    }
+                    else
+                    {
+                        // A durable owner exists before the engine can store the certificate.
+                        // The launch permit stays unusable until the engine has acknowledged it.
+                        bool paired;
+                        try { paired = await onAuthorized(clientCertificate, channel, proof.Name, result, token).ConfigureAwait(false); }
+                        catch
+                        {
+                            // A lost acknowledgement can follow a successful engine write. Retain the
+                            // authorized owner in that case, including when the engine store is unreadable.
+                            if (isCertificatePaired?.Invoke(channel.StreamCertificate) == false)
+                                authority.UndoEnrollment(device, previous);
+                            throw;
+                        }
+                        if (!paired) authority.UndoEnrollment(device, previous);
+                        if (!paired || !authority.CompleteEnrollment(permit)) result = new(DeviceAccessStatus.Unavailable);
+                    }
                 }
                 finally
                 {

@@ -16,7 +16,7 @@ use windows_sys::Win32::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             SDDL_REVISION_1,
         },
-        GetTokenInformation, TokenLogonSid, SECURITY_ATTRIBUTES, TOKEN_GROUPS,
+        GetTokenInformation, TokenLogonSid, TokenUser, SECURITY_ATTRIBUTES, TOKEN_GROUPS, TOKEN_USER,
     },
     Storage::FileSystem::{
         ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -185,6 +185,20 @@ impl Drop for LocalAllocation {
     }
 }
 
+pub(crate) fn user_sid(token: &OwnedHandle) -> io::Result<String> {
+    let mut bytes = 0;
+    unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut bytes) };
+    if bytes < size_of::<TOKEN_USER>() as u32 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut storage = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+    win_check(unsafe {
+        GetTokenInformation(token.as_raw_handle(), TokenUser, storage.as_mut_ptr().cast(), bytes, &mut bytes)
+    })?;
+    let user = unsafe { &*storage.as_ptr().cast::<TOKEN_USER>() };
+    sid_string(user.User.Sid)
+}
+
 pub(crate) fn logon_sid(token: &OwnedHandle) -> io::Result<String> {
     let mut bytes = 0;
     unsafe {
@@ -220,8 +234,12 @@ pub(crate) fn logon_sid(token: &OwnedHandle) -> io::Result<String> {
             "invalid worker logon SID",
         ));
     }
+    sid_string(groups.Groups[0].Sid)
+}
+
+fn sid_string(value: *mut c_void) -> io::Result<String> {
     let mut sid = null_mut();
-    win_check(unsafe { ConvertSidToStringSidW(groups.Groups[0].Sid, &mut sid) })?;
+    win_check(unsafe { ConvertSidToStringSidW(value, &mut sid) })?;
     let _allocation = LocalAllocation(sid.cast());
     let length = (0..)
         .find(|&index| unsafe { *sid.add(index) } == 0)

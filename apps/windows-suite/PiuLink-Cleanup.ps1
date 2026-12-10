@@ -11,13 +11,36 @@ function Get-RoleRoot($role) {
 $hostRoot = Get-RoleRoot 'Host'
 $clientRoot = Get-RoleRoot 'Client'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$serviceName = 'SunshineService'
-$ownedServiceFiles = @("$hostRoot\engine\tools\PiuLink.Engine.Service.exe","$hostRoot\engine\tools\sunshinesvc.exe")
+$serviceFiles = @{
+    PiuLinkRustStream = @("$hostRoot\engine\piulink-stream-service.exe")
+    SunshineService = @("$hostRoot\engine\tools\PiuLink.Engine.Service.exe","$hostRoot\engine\tools\sunshinesvc.exe")
+}
 $keys = @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
 
-function Get-OwnedService {
-    $service = Get-CimInstance Win32_Service -Filter "Name='SunshineService'"
-    if ($service -and ($service.PathName.Trim('"') -in $ownedServiceFiles)) { return $service }
+function Get-OwnedService([string]$Name) {
+    foreach ($key in $serviceFiles.Keys) {
+        if ($Name -and $key -ne $Name) { continue }
+        $service = Get-CimInstance Win32_Service -Filter "Name='$key'"
+        if ($service -and $service.PathName.Trim().Trim('"') -in $serviceFiles[$key]) { $service }
+    }
+}
+function Assert-HostServiceOwnership {
+    $modern = Get-CimInstance Win32_Service -Filter "Name='PiuLinkRustStream'"
+    if ($modern -and !(Get-OwnedService 'PiuLinkRustStream')) {
+        throw 'PiuLinkRustStream 指向其他安装位置，已停止清理。'
+    }
+    $legacy = Get-CimInstance Win32_Service -Filter "Name='SunshineService'"
+    if (!$legacy -or (Get-OwnedService 'SunshineService')) { return }
+    # Check the registered MSI component, including after the service itself was removed.
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    foreach ($item in $installer.ProductsEx('','',4)) {
+        if ($item.InstallProperty('ProductName') -ne 'PiuLink Host' -or
+            $item.InstallProperty('Publisher') -ne 'ATIPiu Labs') { continue }
+        $component = $installer.ComponentPath($item.ProductCode(),'{39360C2C-30A1-4AE7-A9CD-D2EA4C2764B3}')
+        if ($component -ne $serviceFiles.PiuLinkRustStream[0]) {
+            throw '旧版 Host 与其他 SunshineService 共存，请先修复 Host 安装记录。'
+        }
+    }
 }
 function Get-OwnedProcesses {
     Get-CimInstance Win32_Process | Where-Object {
@@ -69,7 +92,7 @@ $receiverFirewallRules = {
         $Root = (Get-ItemProperty -LiteralPath 'HKLM:\Software\ATIPiu Labs\PiuLink Client' -ErrorAction SilentlyContinue).InstallLocation
         if (!$Root) { $Root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ATIPiu Labs\PiuLink Client' }
     }
-    $programs = @('moonlight-qt\PiuLink-Stream.exe','moonlight-qt\PiuLink-Moonlight.exe',
+    $programs = @('PiuLink.Client.Rust.exe','PiuLink-Stream-Rust.exe','moonlight-qt\PiuLink-Stream.exe','moonlight-qt\PiuLink-Moonlight.exe',
                   'third_party\moonlight\PiuLink-Moonlight.exe') | ForEach-Object { Join-Path $root $_ }
     foreach ($rule in Get-NetFirewallRule -PolicyStore PersistentStore) {
         if ($rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow' -or
@@ -99,7 +122,7 @@ function Get-Inventory {
     [pscustomobject]@{ Suite = @(Get-Suite).Count; Processes = @(Get-OwnedProcesses).Count
         Service = [bool](Get-OwnedService); Startup = [bool](Get-Startup)
         ReceiverFirewallRules = @(& $receiverFirewallRules -Root $clientRoot).Count
-        EngineProgram = Test-Path -LiteralPath "$hostRoot\engine\PiuLink.Engine.exe"
+        EngineProgram = [bool]@('piulink-stream-host.exe','PiuLink.Engine.exe' | Where-Object { Test-Path -LiteralPath (Join-Path "$hostRoot\engine" $_) })
         HostProgram = Test-Path -LiteralPath "$hostRoot\PiuLink.Host.exe"
         ClientProgram = [bool]@('PiuLink.Client.Rust.exe','PiuLink-Stream-Rust.exe','PiuLink.Client.exe' |
             Where-Object { Test-Path -LiteralPath (Join-Path $clientRoot $_) }) }
@@ -111,9 +134,7 @@ function Remove-RegisteredRoles {
         $name = $item.InstallProperty('ProductName')
         if ($name -notin 'PiuLink Host','PiuLink Client') { continue }
         if ($item.InstallProperty('Publisher') -ne 'ATIPiu Labs') { continue }
-        if ($name -eq 'PiuLink Host' -and (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) -and !(Get-OwnedService)) {
-            throw '同名服务属于其他串流软件。已保留该服务，请先修复 PiuLink 安装记录。'
-        }
+        if ($name -eq 'PiuLink Host') { Assert-HostServiceOwnership }
         $id = $item.ProductCode()
         $msi = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
         $result = Start-Process -FilePath $msi -ArgumentList '/x',$id,'/quiet','/norestart','MSIDISABLERMRESTART=1' -Wait -PassThru -WindowStyle Hidden
@@ -122,9 +143,7 @@ function Remove-RegisteredRoles {
     }
 }
 function Remove-Product {
-    if ((Get-Service -Name $serviceName -ErrorAction SilentlyContinue) -and !(Get-OwnedService) -and (Test-Path -LiteralPath "$hostRoot\PiuLink.Host.exe")) {
-        throw '同名服务属于其他软件，不能用旧主机卸载程序处理它。请先修复安装记录。'
-    }
+    Assert-HostServiceOwnership
     $suites = @(Get-Suite)
     if ($suites.Count -gt 1) { throw '检测到多条安装记录，请先修复安装。' }
     Remove-ReceiverFirewallRules
@@ -141,9 +160,10 @@ function Remove-Product {
         if ($exitCode -eq 3010) { throw 'Windows 要求重新启动。重启后请再次检查。' }
     }
     Remove-RegisteredRoles
-    if (Get-OwnedService) {
+    foreach ($service in Get-OwnedService) {
+        $serviceName = $service.Name
         foreach ($action in 'stop','delete') {
-            if (!(Get-OwnedService)) { break }
+            if (!(Get-OwnedService $serviceName)) { break }
             $p = Start-Process -FilePath "$env:SystemRoot\System32\sc.exe" -Verb RunAs -ArgumentList $action,$serviceName -WindowStyle Hidden -PassThru -Wait
             if ($p.ExitCode -ne 0 -and !($action -eq 'stop' -and $p.ExitCode -eq 1062)) { throw "Windows 服务清理失败（$($p.ExitCode)）。" }
         }

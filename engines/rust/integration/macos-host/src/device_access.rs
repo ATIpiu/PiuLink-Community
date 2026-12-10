@@ -553,7 +553,9 @@ impl Authority {
         let path = profile.join("device-access.json");
         let secret_path = profile.join("device-access.secret");
         let settings = Settings::load(&path, &host_pin)?;
-        let current_password = load_saved_password(&secret_path, &host_pin, settings.password.as_ref());
+        let pending = secret_path.with_extension("secret.next");
+        let current_password = load_saved_password(&secret_path, &host_pin, settings.password.as_ref())
+            .or_else(|| load_saved_password(&pending, &host_pin, settings.password.as_ref()));
         Ok(Self {
             path,
             secret_path,
@@ -628,9 +630,22 @@ impl Authority {
         if let Some(derived) = derived {
             settings.password = Some(derived);
         }
-        self.save_settings(&settings)?;
+        let pending = self.secret_path.with_extension("secret.next");
         if let Some(raw) = password {
-            save_saved_password(&self.secret_path, &self.host_pin, raw)?;
+            // Finish a previously committed rotation before reusing its staging slot.
+            if load_saved_password(&pending, &self.host_pin, state.settings.password.as_ref()).is_some() {
+                fs::rename(&pending, &self.secret_path)?;
+            }
+            save_saved_password(&pending, &self.host_pin, raw)?;
+        }
+        if let Err(error) = self.save_settings(&settings) {
+            if password.is_some() { let _ = fs::remove_file(&pending); }
+            return Err(error);
+        }
+        if let Some(raw) = password {
+            // The verifier is the commit point. Startup also reads the staged file if
+            // a crash or filesystem error precedes this final rename.
+            let _ = fs::rename(&pending, &self.secret_path);
             state.current_password = Some(Zeroizing::new(raw.to_owned()));
         }
         state.settings = settings;
@@ -1887,6 +1902,25 @@ mod tests {
             .expires = now;
         assert!(host.begin(tunnel, true).is_none());
         assert!(!host.renew_tunnel_invitation());
+    }
+
+    #[test]
+    fn password_rotation_preserves_verified_secret_across_staging_failures() {
+        let profile = tempfile::tempdir().unwrap();
+        let open = || Authority::open(profile.path(), b"rotation-fixture").unwrap();
+        let host = open();
+        host.configure(true, Some("FixtureOld-1")).unwrap();
+        let staging = profile.path().join("device-access.secret.next");
+        fs::create_dir(&staging).unwrap();
+        assert!(host.configure(true, Some("FixtureNew-2")).is_err());
+        assert_eq!(open().current_password().as_deref(), Some("FixtureOld-1"));
+        fs::remove_dir(&staging).unwrap();
+        let primary = profile.path().join("device-access.secret");
+        fs::remove_file(&primary).unwrap();
+        fs::create_dir(&primary).unwrap();
+        host.configure(true, Some("FixtureNew-2")).unwrap();
+        assert!(host.verify_local_password("FixtureNew-2").is_ok());
+        assert_eq!(open().current_password().as_deref(), Some("FixtureNew-2"));
     }
 
     #[test]

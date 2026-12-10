@@ -57,7 +57,7 @@ try
             PrintPortTable();
             return 0;
         case ["set-port", var portArg]:
-            return SetCustomPort(portArg);
+            return await SetCustomPortAsync(portArg);
         case ["check", .. var checkFlags] when checkFlags.All(f => f is "--json" or "--upload" or "--dry-run" or "--yes"):
             return await RunSelfCheckAsync(checkFlags.Contains("--json"), checkFlags.Contains("--upload"), checkFlags.Contains("--dry-run"), checkFlags.Contains("--yes"), token);
         case ["upload-logs", .. var uploadFlags]:
@@ -172,25 +172,25 @@ static void PrintPortTable()
     Console.WriteLine($"  TCP {RustHostPortConfig.FileTransferPort,-5}  File transfer");
 }
 
-static int SetCustomPort(string raw)
+static async Task<int> SetCustomPortAsync(string raw)
 {
-    if (string.Equals(raw, "default", StringComparison.OrdinalIgnoreCase))
+    int? port = null;
+    if (!string.Equals(raw, "default", StringComparison.OrdinalIgnoreCase))
     {
-        RustHostPortConfig.SetConfiguredHttpPort(null);
-        Console.WriteLine($"Reset PiuLink base port to default ({RustHostPortConfig.DefaultHttpPort}).");
-        Console.WriteLine("Restart the PiuLinkRustStream service (or reboot) and update firewall rules if needed.");
-        return 0;
-    }
-    if (!int.TryParse(raw, out var port) || !RustHostPortConfig.IsValidBasePort(port))
-    {
-        Console.Error.WriteLine($"Port must be an integer between {RustHostPortConfig.MinPort} and {RustHostPortConfig.MaxPort}, or 'default'.");
-        return 64;
+        if (!int.TryParse(raw, out var value) || !RustHostPortConfig.IsValidBasePort(value))
+        {
+            Console.Error.WriteLine($"Port must be an integer between {RustHostPortConfig.MinPort} and {RustHostPortConfig.MaxPort}, or 'default'.");
+            return 64;
+        }
+        port = value;
     }
     RustHostPortConfig.SetConfiguredHttpPort(port);
-    Console.WriteLine($"Saved custom base port {port} to {RustHostPortConfig.ConfigPath}.");
-    PrintPortTable();
-    Console.WriteLine("Restart the PiuLinkRustStream service (e.g. 'Restart-Service PiuLinkRustStream' as Administrator) to apply.");
-    return 0;
+    Console.WriteLine($"Saved base port {port ?? RustHostPortConfig.DefaultHttpPort}. Restart the PiuLinkRustStream service to apply.");
+    var health = await new FirewallProbe(new ProcessRunner()).ApplyConfiguredPortsAsync();
+    Console.WriteLine($"{health.Summary} {health.Detail}");
+    if (health.IsReady) return 0;
+    Console.Error.WriteLine("Verify the installed Host firewall rules and retry with administrative permissions.");
+    return 1;
 }
 
 static string QueryServiceState(string name)

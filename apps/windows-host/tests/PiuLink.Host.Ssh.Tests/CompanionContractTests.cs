@@ -259,6 +259,7 @@ internal static class CompanionContractTests
         physicalOnly.OwnsActiveSession = (peer, id, _) => Task.FromResult(
             peer == Convert.ToHexString(SHA256.HashData(ClientCertificate.RawData)) && id == session);
         physicalOnly.TextInputAtPointer = () => { probes++; return true; };
+        physicalOnly.MicrophoneSupported = () => true;
         physicalOnly.MicrophoneInUse = (_, _) => { probes++; return false; };
         foreach (var action in new[] { "viewportCaret", "viewportPointer" }) {
             if ((await Request(physicalOnly, "POST", inputPath, Body(action), false)).Code != 403 ||
@@ -274,6 +275,11 @@ internal static class CompanionContractTests
             (await Request(physicalOnly, "POST", inputPath, Body("textFocus"))).Body["active"]?.GetValue<bool>() != true ||
             (await Request(physicalOnly, "POST", inputPath, Body("virtualMicrophoneUse"))).Body["active"]?.GetValue<bool>() != false || probes != 2)
             throw new Exception("Input status must be read only by the current paired stream.");
+        physicalOnly.MicrophoneSupported = () => false;
+        var noEndpoint = await Request(physicalOnly, "POST", inputPath, Body("virtualMicrophoneUse"));
+        if (noEndpoint.Code != 200 || noEndpoint.Body["supported"]?.GetValue<bool>() != false ||
+            noEndpoint.Body["active"]?.GetValue<bool>() != false || probes != 2)
+            throw new Exception("Missing microphone endpoint must suppress the demand probe.");
         Console.WriteLine("PASS paired stream input hints");
         const string clipboardPath = "/v1/displays/clipboard";
         uint revision = 42;

@@ -802,6 +802,7 @@ fn receive_file(
         hash.finalize().into(),
         stopped,
         total,
+        || authorize(cert, device, token),
     )
 }
 
@@ -856,6 +857,7 @@ fn commit_unique(
     digest: [u8; 32],
     canceled: &AtomicBool,
     deadline: Instant,
+    authorized: impl Fn() -> bool,
 ) -> Result<()> {
     let (stem, ext) = name.rsplit_once('.').map_or((name, ""), |(stem, ext)| {
         (stem, &name[stem.len()..stem.len() + 1 + ext.len()])
@@ -867,6 +869,7 @@ fn commit_unique(
         } else {
             inbox.join(format!("{stem} ({index}){ext}"))
         };
+        ensure!(authorized(), "file transfer authorization revoked");
         match temporary.persist_noclobber(&target) {
             Ok(_) => return Ok(()),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
@@ -877,6 +880,7 @@ fn commit_unique(
         // After a lost acknowledgement a sender may retry identical bytes.
         // A symlink or another existing file is never opened as our commit target.
         if same_file(&target, size, digest, canceled, deadline).unwrap_or(false) {
+            ensure!(authorized(), "file transfer authorization revoked");
             return Ok(());
         }
     }

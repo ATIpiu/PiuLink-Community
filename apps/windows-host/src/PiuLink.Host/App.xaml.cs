@@ -143,8 +143,16 @@ public partial class App : System.Windows.Application
             System.Windows.Interop.RenderMode.SoftwareOnly;
 
         ShutdownMode = ShutdownMode.OnExplicitShutdown;
-        var sending = e.Args.Length > 1 && e.Args[0] == "--send";
-        if (sending) FileSendEntry.Enqueue(e.Args.Skip(1).ToArray());
+        PiuLink.Sharing.SharedTextFile.PruneExpired();
+        Guid sharedText = default;
+        var sendingText = e.Args.Length == 2 && e.Args[0] == "--send-shared-text" && Guid.TryParseExact(e.Args[1], "N", out sharedText);
+        var sending = sendingText || e.Args.Length > 1 && e.Args[0] == "--send";
+        string? sendTicket = null;
+        if (sending)
+        {
+            try { sendTicket = FileSendEntry.Enqueue(sendingText ? [] : e.Args.Skip(1).ToArray(), sendingText ? sharedText : null); }
+            catch { if (sendingText) PiuLink.Sharing.SharedTextFile.Delete(sharedText); throw; }
+        }
         byte launchCommand = sending ? (byte)3 : e.Args.Contains("--access") ? (byte)4 : e.Args.Contains("--settings") ? (byte)5 : (byte)1;
         try
         {
@@ -153,7 +161,10 @@ public partial class App : System.Windows.Application
             {
                 // A second sign-in trigger must not bring a window to the foreground.
                 if (!signIn && !silent && !await _instance.ActivateExistingAsync(launchCommand, 0))
+                {
+                    FileSendEntry.Cancel(sendTicket, sendingText ? sharedText : null);
                     System.Windows.MessageBox.Show("PiuLink 已在运行，但暂时无法唤回窗口。请从系统托盘打开；如果它运行在其他 Windows 会话，请切回该会话。", "PiuLink");
+                }
                 Shutdown();
                 return;
             }
@@ -172,13 +183,13 @@ public partial class App : System.Windows.Application
                 ActivateExistingWindow();
                 if (command == 3 && MainWindow is PiuLink.Host.MainWindow senderWindow)
                 {
-                    var files = FileSendEntry.Drain();
-                    if (files.Length > 0) senderWindow.SendFilesToPhone(files);
+                    senderWindow.SendQueuedFiles();
                 }
             })));
         }
         catch (UnauthorizedAccessException)
         {
+            FileSendEntry.Cancel(sendTicket, sendingText ? sharedText : null);
             if (!signIn && !silent)
                 System.Windows.MessageBox.Show("PiuLink 已在其他权限或 Windows 用户会话中运行，请返回原会话打开。", "PiuLink");
             Shutdown();
@@ -207,8 +218,7 @@ public partial class App : System.Windows.Application
 
         if (sending) {
             window.ShowFromTray();
-            var files = FileSendEntry.Drain();
-            if (files.Length > 0) window.SendFilesToPhone(files);
+            window.SendQueuedFiles();
         } else if (!silent) {
             if (launchCommand == 4) window.ShowAccessCenter();
             else if (launchCommand == 5) { if (!window.OpenIntegrated("Service")) window.ShowHostWindowFromTray(); }
@@ -233,7 +243,7 @@ public partial class App : System.Windows.Application
         _localAccess?.Dispose();
         _instance?.Dispose();
         base.OnExit(e);
-        Environment.Exit(0);
+        Environment.Exit(e.ApplicationExitCode);
     }
 
 }

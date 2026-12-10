@@ -45,7 +45,15 @@ pub(crate) fn configured() -> bool {
     CLIENT.get().is_some()
 }
 
+pub(crate) fn inject_winlogon(events: &[INPUT]) -> usize {
+    inject_batch(events, true).unwrap_or(0)
+}
+
 pub(crate) fn inject_events(events: &[INPUT]) -> Option<usize> {
+    inject_batch(events, false)
+}
+
+fn inject_batch(events: &[INPUT], winlogon_only: bool) -> Option<usize> {
     if events.is_empty() {
         return Some(0);
     }
@@ -57,7 +65,7 @@ pub(crate) fn inject_events(events: &[INPUT]) -> Option<usize> {
         for input in chunk {
             wire.push(from_win32_input(input)?);
         }
-        let payload = encode_batch(&wire)?;
+        let payload = encode_batch(&wire, winlogon_only)?;
         let reply = guard.exchange(&payload).ok()?;
         if reply[0] != STATUS_OK {
             return None;
@@ -140,7 +148,7 @@ impl Client {
         for attempt in 0..2 {
             self.connect()?;
             let result = self.exchange_connected(request);
-            if result.is_ok() || attempt == 1 {
+            if result.is_ok() || attempt == 1 || request.first() == Some(&crate::secure_input_wire::OP_INJECT_WINLOGON) {
                 if result.is_err() {
                     self.pipe = None;
                 }

@@ -30,17 +30,31 @@ public final class DeviceAccessKey {
         }
     }
 
-    public static synchronized DeviceAccessKey openOrCreate() throws GeneralSecurityException, IOException {
+    public static synchronized DeviceAccessKey openOrCreate(android.content.Context context) throws GeneralSecurityException, IOException {
         KeyStore store = KeyStore.getInstance(PROVIDER);
         store.load(null);
 
         if (!store.containsAlias(ALIAS)) {
-            KeyPairGenerator generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVIDER);
-            generator.initialize(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN)
-                    .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
-                    .setDigests(KeyProperties.DIGEST_SHA256)
-                    .build());
-            generator.generateKeyPair();
+            if (android.os.Build.VERSION.SDK_INT >= 23) {
+                KeyPairGenerator generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVIDER);
+                generator.initialize(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN)
+                        .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
+                        .setDigests(KeyProperties.DIGEST_SHA256)
+                        .build());
+                generator.generateKeyPair();
+            } else {
+                // Lollipop registers a single generic keystore generator under the RSA service.
+                // KeyPairGeneratorSpec chooses the actual algorithm sent to the keystore service.
+                KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA", PROVIDER);
+                java.util.Calendar end = java.util.Calendar.getInstance();
+                end.add(java.util.Calendar.YEAR, 30);
+                generator.initialize(new android.security.KeyPairGeneratorSpec.Builder(context)
+                        .setAlias(ALIAS).setKeyType(KeyProperties.KEY_ALGORITHM_EC).setKeySize(256)
+                        .setSubject(new javax.security.auth.x500.X500Principal("CN=PiuLink Device Access"))
+                        .setSerialNumber(java.math.BigInteger.ONE).setStartDate(new java.util.Date(0))
+                        .setEndDate(end.getTime()).build());
+                generator.generateKeyPair();
+            }
         }
 
         KeyStore.Entry entry = store.getEntry(ALIAS, null);

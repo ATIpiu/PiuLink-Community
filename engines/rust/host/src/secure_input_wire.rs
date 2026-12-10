@@ -6,6 +6,7 @@ pub(crate) const MAX_BATCH_EVENTS: usize = 64;
 pub(crate) const OP_INJECT_BATCH: u8 = 1;
 pub(crate) const OP_SEND_SAS: u8 = 2;
 pub(crate) const OP_WAKE_DISPLAY: u8 = 3;
+pub(crate) const OP_INJECT_WINLOGON: u8 = 4;
 
 pub(crate) const KIND_MOUSE: u8 = 1;
 pub(crate) const KIND_KEYBOARD: u8 = 2;
@@ -64,17 +65,17 @@ impl WireInput {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Request {
-    Inject(Vec<WireInput>),
+    Inject { events: Vec<WireInput>, winlogon_only: bool },
     SendSas,
     WakeDisplay,
 }
 
-pub(crate) fn encode_batch(events: &[WireInput]) -> Option<Vec<u8>> {
+pub(crate) fn encode_batch(events: &[WireInput], winlogon_only: bool) -> Option<Vec<u8>> {
     if events.is_empty() || events.len() > MAX_BATCH_EVENTS {
         return None;
     }
     let mut out = vec![0u8; 2 + events.len() * WIRE_EVENT_BYTES];
-    out[0] = OP_INJECT_BATCH;
+    out[0] = if winlogon_only { OP_INJECT_WINLOGON } else { OP_INJECT_BATCH };
     out[1] = events.len() as u8;
     for (idx, event) in events.iter().enumerate() {
         let start = 2 + idx * WIRE_EVENT_BYTES;
@@ -88,7 +89,7 @@ pub(crate) fn encode_batch(events: &[WireInput]) -> Option<Vec<u8>> {
 pub(crate) fn decode_request(bytes: &[u8]) -> Option<Request> {
     let (&op, rest) = bytes.split_first()?;
     match op {
-        OP_INJECT_BATCH => {
+        OP_INJECT_BATCH | OP_INJECT_WINLOGON => {
             let (&count, payload) = rest.split_first()?;
             let count = usize::from(count);
             if count == 0 || count > MAX_BATCH_EVENTS || payload.len() != count * WIRE_EVENT_BYTES {
@@ -98,7 +99,7 @@ pub(crate) fn decode_request(bytes: &[u8]) -> Option<Request> {
             for chunk in payload.chunks_exact(WIRE_EVENT_BYTES) {
                 events.push(WireInput::decode(chunk)?);
             }
-            Some(Request::Inject(events))
+            Some(Request::Inject { events, winlogon_only: op == OP_INJECT_WINLOGON })
         }
         OP_SEND_SAS if rest.is_empty() => Some(Request::SendSas),
         OP_WAKE_DISPLAY if rest.is_empty() => Some(Request::WakeDisplay),
@@ -207,15 +208,17 @@ mod tests {
                 data: 0,
             },
         ];
-        let encoded = encode_batch(&batch).unwrap();
-        assert_eq!(decode_request(&encoded), Some(Request::Inject(batch)));
+        for winlogon_only in [false, true] {
+            let encoded = encode_batch(&batch, winlogon_only).unwrap();
+            assert_eq!(decode_request(&encoded), Some(Request::Inject { events: batch.clone(), winlogon_only }));
+        }
         assert_eq!(decode_request(&[OP_SEND_SAS]), Some(Request::SendSas));
         assert_eq!(decode_request(&[OP_WAKE_DISPLAY]), Some(Request::WakeDisplay));
     }
 
     #[test]
     fn rejects_empty_oversized_or_malformed_requests() {
-        assert!(encode_batch(&[]).is_none());
+        assert!(encode_batch(&[], true).is_none());
         assert!(decode_request(&[]).is_none());
         assert!(decode_request(&[OP_INJECT_BATCH, 0]).is_none());
         assert!(decode_request(&[OP_INJECT_BATCH, 1, 0, 1, 2]).is_none());

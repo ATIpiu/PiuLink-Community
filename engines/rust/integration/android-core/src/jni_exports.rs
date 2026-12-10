@@ -416,6 +416,25 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_getPendingAudi
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_readVideoFrameProgress(
+    env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+    counts: JLongArray<'_>,
+) -> jboolean {
+    let Some((observed, complete)) = session::video_frame_progress() else {
+        return JNI_FALSE;
+    };
+    if env.get_array_length(&counts).ok() != Some(2) {
+        return JNI_FALSE;
+    }
+    if env.set_long_array_region(&counts, 0, &[observed as jlong, complete as jlong]).is_ok() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_getPendingVideoFrames(
     _env: JNIEnv<'_>,
     _clazz: JClass<'_>,

@@ -1,5 +1,7 @@
 package com.limelight.piulink;
 
+import androidx.core.content.ContextCompat;
+
 import android.content.Context;
 import android.graphics.Rect;
 import android.graphics.Typeface;
@@ -57,20 +59,20 @@ public final class SettingHelpButton extends TextView {
         caption.setText(title);
         caption.setTextSize(15);
         caption.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        caption.setTextColor(context.getColor(R.color.piulink_text_primary));
+        caption.setTextColor(ContextCompat.getColor(context, R.color.piulink_text_primary));
         content.addView(caption);
         TextView body = new TextView(context);
         body.setText(message);
         body.setTextSize(14);
         body.setLineSpacing(2 * density, 1);
         body.setPadding(0, Math.round(6 * density), 0, 0);
-        body.setTextColor(context.getColor(R.color.piulink_text_secondary));
+        body.setTextColor(ContextCompat.getColor(context, R.color.piulink_text_secondary));
         content.addView(body);
 
         GradientDrawable surface = new GradientDrawable();
-        surface.setColor(context.getColor(R.color.piulink_surface_secondary));
+        surface.setColor(ContextCompat.getColor(context, R.color.piulink_surface_secondary));
         surface.setCornerRadius(12 * density);
-        surface.setStroke(Math.max(1, Math.round(density)), context.getColor(R.color.piulink_divider));
+        surface.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(context, R.color.piulink_divider));
         ScrollView scroll = new ScrollView(context);
         scroll.addView(content);
         PopupWindow popup = new PopupWindow(scroll, width, ViewGroup.LayoutParams.WRAP_CONTENT, true);

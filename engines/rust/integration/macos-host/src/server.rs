@@ -806,7 +806,7 @@ struct RemoteMicrophone {
     default_input_route: Option<PathBuf>,
     claimed: AtomicBool,
     active: AtomicBool,
-    use_probe: Mutex<Option<(Instant, bool)>>,
+    use_probe: Mutex<Option<(Instant, Option<bool>)>>,
 }
 
 impl RemoteMicrophone {
@@ -814,14 +814,14 @@ impl RemoteMicrophone {
         (!self.claimed.swap(true, Ordering::AcqRel)).then(|| MicrophoneConnection(self))
     }
 
-    fn in_use(&self) -> bool {
+    fn supported_use(&self) -> Option<bool> {
         let mut cached = self.use_probe.lock().unwrap();
         if let Some((time, active)) = *cached {
             if time.elapsed() < MICROPHONE_USE_TTL {
                 return active;
             }
         }
-        let active = microphone::in_use(&self.helper, &self.uid).unwrap_or(false);
+        let active = microphone::in_use(&self.helper, &self.uid).ok();
         *cached = Some((Instant::now(), active));
         active
     }
@@ -2628,7 +2628,7 @@ impl Host {
                 }
             }
             ("GET", "/v1/displays") => match self.capture_inventory() {
-                Ok(inventory) => (200, inventory.response(fallback)),
+                Ok(inventory) => (200, inventory.response(&self.identity.id, fallback)),
                 Err(error) => {
                     eprintln!("Display inventory unavailable: {error}");
                     (503, json!({"error": "display_inventory_unavailable"}))
@@ -2711,15 +2711,12 @@ impl Host {
                 return (403, json!({"error": "session_required"}));
             };
             drop(access);
-            let active = self
-                .microphone
-                .as_ref()
-                .is_some_and(RemoteMicrophone::in_use);
+            let usage = self.microphone.as_ref().and_then(RemoteMicrophone::supported_use);
             return if self
                 .microphone_token(certificate, channel, id)
                 .is_some_and(|current| Arc::ptr_eq(&token, &current))
             {
-                (200, json!({"active": active}))
+                (200, json!({"supported": usage.is_some(), "active": usage.unwrap_or(false)}))
             } else {
                 (403, json!({"error": "session_required"}))
             };
@@ -2875,8 +2872,8 @@ impl Host {
             SessionAction::StreamMode { .. } => {
                 return Ok(error(409, "outputs_changed"));
             }
-            SessionAction::PhysicalMode { width, height, .. }
-            | SessionAction::VirtualMode { width, height, .. } => {
+            SessionAction::PhysicalMode { width, height, fps, .. }
+            | SessionAction::VirtualMode { width, height, fps, .. } => {
                 if !inventory.contains(current.display) {
                     return Ok(error(409, "outputs_changed"));
                 }
@@ -2888,7 +2885,8 @@ impl Host {
                 let Some(modes) = read_desktop(current.display) else {
                     return Ok(error(409, "output_protected"));
                 };
-                let Some(change) = modes.select(width, height, kind) else {
+                let Some(change) = modes.select(width, height, kind)
+                    .filter(|change| fps.is_none_or(|fps| fps == change.target_fps())) else {
                     return Ok(error(409, "display_mode_unavailable"));
                 };
                 let target = SessionDisplay {
@@ -3206,7 +3204,7 @@ impl Host {
                     buffer.fill(0);
                     (403, String::new())
                 } else {
-                    const MAX_UNLOCK_BODY: usize = 512;
+                    const MAX_UNLOCK_BODY: usize = 1024;
                     let total_len = content_length.unwrap_or(0);
                     if total_len == 0 || total_len > MAX_UNLOCK_BODY {
                         header.fill(0);
@@ -3427,10 +3425,11 @@ impl Host {
         } else {
             "SUNSHINE_SERVER_BUSY"
         };
-        let locked_tag = if paired {
+        let paired_tags = if paired {
             format!(
-                "<PiuLinkLocked>{}</PiuLinkLocked>",
-                u8::from(crate::auto_unlock::can_auto_unlock())
+                "<PiuLinkLocked>{}</PiuLinkLocked><PiuLinkGamepadModes>{}</PiuLinkGamepadModes>",
+                u8::from(crate::auto_unlock::can_auto_unlock()),
+                if crate::gamepad_native::authorized() { "auto" } else { "none" }
             )
         } else {
             String::new()
@@ -3459,7 +3458,7 @@ impl Host {
             state,
             codecs.flags(),
             codecs.max_hevc_luma(),
-            locked_tag
+            paired_tags
         )
     }
 }
@@ -4096,7 +4095,7 @@ mod tests {
         assert_eq!(
             host.companion_response(&use_status, channel, client_cert.as_ref())
                 .unwrap(),
-            (200, json!({"active":true}))
+            (200, json!({"supported":true, "active":true}))
         );
         let server_host = host.clone();
         let server = thread::spawn(move || {

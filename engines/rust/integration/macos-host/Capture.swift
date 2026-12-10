@@ -293,6 +293,13 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
     #if PIULINK_AV1
     private var av1Encoder: Av1Encoder?
     #endif
+    // Capture callbacks and the timer share the same serial queue.
+    private var idleTimer: DispatchSourceTimer?
+    private var lastImage: CVPixelBuffer?
+    private var lastSourceTime = CMTime.invalid
+    private var sourceArrival: UInt64 = 0
+    private var lastSubmission: UInt64 = 0
+    private var lastPresentation = CMTime.invalid
     private var submitted = 0
     private var failure: CaptureFailure?
     // A new source must begin with a decodable frame, including when the host
@@ -382,12 +389,43 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, let image = CMSampleBufferGetImageBuffer(sample),
-            let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
-                as? [[SCStreamFrameInfo: Any]],
-            let status = attachments.first?[.status] as? Int,
-            SCFrameStatus(rawValue: status) == .complete else { return }
+        guard type == .screen else { return }
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]], let raw = attachments.first?[.status] as? Int,
+              let status = SCFrameStatus(rawValue: raw) else { lastImage = nil; return }
+        if status == .idle { return }
+        guard status == .complete, let image = CMSampleBufferGetImageBuffer(sample) else {
+            lastImage = nil
+            return
+        }
+        submitSource(image, pts: CMSampleBufferGetPresentationTimeStamp(sample), duration: CMSampleBufferGetDuration(sample))
+    }
 
+    func submitSource(_ image: CVPixelBuffer, pts: CMTime, duration: CMTime) {
+        lastImage = image
+        sourceArrival = DispatchTime.now().uptimeNanoseconds
+        lastSourceTime = pts
+        encode(image, pts: pts, duration: duration)
+    }
+
+    func startIdleRefresh(on queue: DispatchQueue) {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2))
+        timer.setEventHandler { [weak self] in
+            guard let self, let image = self.lastImage, self.lastSourceTime.isNumeric else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now - self.lastSubmission >= 2_000_000_000 else { return }
+            let elapsed = CMTime(value: Int64(now - self.sourceArrival), timescale: 1_000_000_000)
+            self.encode(image, pts: CMTimeAdd(self.lastSourceTime, elapsed), duration: .invalid)
+        }
+        idleTimer = timer
+        timer.resume()
+    }
+
+    private func encode(_ image: CVPixelBuffer, pts: CMTime, duration: CMTime) {
+        guard pts.isNumeric, !lastPresentation.isNumeric || CMTimeCompare(pts, lastPresentation) > 0 else { return }
+        lastPresentation = pts
+        lastSubmission = DispatchTime.now().uptimeNanoseconds
         guard frameLimit.map({ submitted < $0 }) ?? true else { return }
         #if PIULINK_AV1
         if let av1Encoder {
@@ -413,8 +451,8 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             return
         }
         let statusCode = VTCompressionSessionEncodeFrame(
-            encoder, imageBuffer: encoderInput, presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sample),
-            duration: CMSampleBufferGetDuration(sample), frameProperties: nextFrameProperties(), sourceFrameRefcon: nil,
+            encoder, imageBuffer: encoderInput, presentationTimeStamp: pts,
+            duration: duration, frameProperties: nextFrameProperties(), sourceFrameRefcon: nil,
             infoFlagsOut: nil
         )
         guard statusCode == noErr else {
@@ -439,6 +477,9 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
 
     func finish() throws {
+        idleTimer?.cancel()
+        idleTimer = nil
+        lastImage = nil
         #if PIULINK_AV1
         if let encoder = av1Encoder {
             av1Encoder = nil
@@ -1061,6 +1102,7 @@ private struct Capture {
         }
 
         try await stream.startCapture()
+        captureQueue.sync { output.startIdleRefresh(on: captureQueue) }
         DispatchQueue(label: "org.piulink.macos-capture.stdin").async {
             while let line = readLine(strippingNewline: true) {
                 let command = line.trimmingCharacters(in: .whitespacesAndNewlines)

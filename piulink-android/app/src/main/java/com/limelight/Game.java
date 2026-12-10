@@ -1,5 +1,7 @@
 package com.limelight;
 
+import androidx.core.content.ContextCompat;
+
 
 import com.limelight.utils.TouchDialog;
 
@@ -216,6 +218,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private boolean softwareKeyboardVisible;
     private com.limelight.piulink.SessionInputHints inputHints;
     private boolean hostUsingMicrophone, demandMuted, demandCapture;
+    private Boolean hostMicrophoneSupported;
+    private boolean microphoneStatusChecked;
     private long mousePressedAt;
     private float mousePressedX, mousePressedY;
     private static final int REQUEST_REMOTE_MIC = 48013;
@@ -314,6 +318,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
     private long streamConnectedAtMs;
     private boolean videoStallReported;
+    private final VideoReceiveWindow videoReceiveWindow = new VideoReceiveWindow();
+    private final long[] videoFrameCounts = new long[2];
     private int contentAdaptiveAttempts;
     private boolean contentAdaptiveControlTimedOut;
     private final Runnable contentAdaptiveControlRetry = new Runnable() {
@@ -362,6 +368,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         (decodeAgeMs < 0 && connectedForMs >= 5_000);
                 boolean renderStalled = renderAgeMs >= 5_000 ||
                         (renderAgeMs < 0 && connectedForMs >= 5_000);
+                if (MoonBridge.readVideoFrameProgress(videoFrameCounts)) {
+                    int missing = videoReceiveWindow.sample(videoFrameCounts[0], videoFrameCounts[1]);
+                    if (receiveStalled && missing > 0 && !streamPageStopped) {
+                        applyBitrateFeedback(0, missing, missing, (int)(MoonBridge.getEstimatedRttInfo() >> 32), nowMs);
+                    }
+                }
                 if ((receiveStalled || renderStalled) && !videoStallReported) {
                     videoStallReported = true;
                     LimeLog.errEvent("stream.android.video_stalled", "stream",
@@ -803,6 +815,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 .setRemoteConfiguration(com.limelight.computers.DirectInviteTunnel.isEndpoint(host) ?
                         StreamConfiguration.STREAM_CFG_REMOTE : StreamConfiguration.STREAM_CFG_AUTO)
                 .setSupportedVideoFormats(supportedVideoFormats)
+                .setHostGamepadMode(prefConfig.hostGamepadMode)
                 .setAttachedGamepadMask(gamepadMask)
                 .setClientRefreshRateX100((int)(displayRefreshRate * 100))
                 .setAudioConfiguration(prefConfig.audioConfiguration)
@@ -815,7 +828,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         conn = new NvConnection(getApplicationContext(),
                 new ComputerDetails.AddressTuple(host, port),
                 httpsPort, uniqueId, config,
-                PlatformBinding.getCryptoProvider(this), serverCert);
+                PlatformBinding.getCryptoProvider(this), serverCert, pcUuid);
         conn.prelaunchApp(this);
         controllerHandler = new ControllerHandler(this, conn, this, prefConfig);
         keyboardTranslator = new KeyboardTranslator();
@@ -824,10 +837,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         inputManager.registerInputDeviceListener(keyboardTranslator, null);
 
         String sessionId = getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION);
-        if (sessionId != null && serverCert != null && UiHelper.isTouchscreenClient(this)) {
-            inputHints = new com.limelight.piulink.SessionInputHints(this, host, sessionId, serverCert,
+        if (sessionId != null && serverCert != null) {
+            inputHints = new com.limelight.piulink.SessionInputHints(this, host, sessionId, pcUuid, serverCert,
                     new com.limelight.piulink.SessionInputHints.Listener() {
-                        public boolean canShowKeyboard() { return canAutoShowKeyboard(); }
+                        public boolean canShowKeyboard() { return UiHelper.isTouchscreenClient(Game.this) && canAutoShowKeyboard(); }
                         public void showKeyboard() { openSoftwareKeyboard(true); }
                         public void viewportPosition(float x, float y, boolean caret, long requestedAt) {
                             if (!caret && touchCursorAck && !touchPointerKnown && Float.isFinite(x) && Float.isFinite(y)) {
@@ -844,7 +857,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                             if (caret) applyViewport();
                             else animatePointerPan(false);
                         }
-                        public void microphoneUse(boolean active) {
+                        public void microphoneUse(boolean active, Boolean supported, boolean checked) {
+                            boolean capabilityChanged = (checked && !microphoneStatusChecked) ||
+                                    (supported != null && !supported.equals(hostMicrophoneSupported));
+                            if (checked) microphoneStatusChecked = true;
+                            if (supported != null) hostMicrophoneSupported = supported;
+                            if (Boolean.FALSE.equals(hostMicrophoneSupported)) {
+                                hostUsingMicrophone = false;
+                                if (micPermissionPending || remoteMic != null) stopRemoteMicrophone();
+                                updateMicControls();
+                                return;
+                            }
                             boolean changed = hostUsingMicrophone != active;
                             hostUsingMicrophone = active;
                             if (changed && active && canSendRemoteText()) {
@@ -854,12 +877,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                                 demandMuted = false;
                                 if (demandCapture) stopRemoteMicrophone();
                             } else if (autoMicEnabled(Game.this, getIntent().getStringExtra(EXTRA_PC_UUID)) && !demandMuted && remoteMic == null && !micPermissionPending &&
-                                    canSendRemoteText() && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                                    canSendRemoteText() && checkCallingOrSelfPermission(android.Manifest.permission.RECORD_AUDIO)
                                     == PackageManager.PERMISSION_GRANTED) {
                                 demandCapture = true;
                                 toggleRemoteMicrophone();
                             }
-                            if (changed) updateMicControls();
+                            if (changed || capabilityChanged) updateMicControls();
                         }
                     });
         }
@@ -949,7 +972,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         // Hide on-screen overlays in PiP mode
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (isInPictureInPictureMode()) {
+            if (inPictureInPicture()) {
                 isHidingOverlays = true;
                 hidePcKeyboard();
                 updateBottomShortcuts();
@@ -1859,7 +1882,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     public boolean isSessionActive() {
         return connected && conn != null && grabbedInput && activityResumed && hasWindowFocus()
                 && !streamMenuOpen && !shortcutRailOpen && !leavingStream
-                && !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode());
+                && !(inPictureInPicture());
     }
 
     private final com.limelight.piulink.RemoteKeyboardState forwardedKeys = new com.limelight.piulink.RemoteKeyboardState();
@@ -1921,7 +1944,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private boolean streamInputAvailable() {
         return conn != null && connected && activityResumed && hasWindowFocus()
                 && !shortcutRailOpen && !leavingStream
-                && !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode());
+                && !(inPictureInPicture());
     }
 
     public boolean handleAccessibilityKeyEvent(KeyEvent event) {
@@ -2279,8 +2302,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void onRemoteTap() { if (inputHints != null) inputHints.tapped(); }
+    private boolean inPictureInPicture() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
+    }
+
     private void updateInputHints() {
-        if (inputHints != null) inputHints.setRunning(connected && activityResumed && !leavingStream && !isInPictureInPictureMode());
+        if (inputHints != null) inputHints.setRunning(connected && activityResumed && !leavingStream && !inPictureInPicture());
     }
     private boolean canAutoShowKeyboard() {
         return prefConfig.autoTextKeyboard && canSendRemoteText() && !softwareKeyboardVisible && !hasPhysicalKeyboard();
@@ -2778,7 +2805,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void updatePointerTracking() {
-        if (inputHints != null) inputHints.trackViewport(softwareKeyboardVisible,
+        if (inputHints != null && UiHelper.isTouchscreenClient(this)) inputHints.trackViewport(softwareKeyboardVisible,
                 viewport.isZoomed() || (touchCursorAck && !touchPointerKnown));
     }
 
@@ -3097,12 +3124,20 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             stopRemoteMicrophone();
             return;
         }
+        if (Boolean.FALSE.equals(hostMicrophoneSupported)) {
+            showMicMessage(R.string.mic_host_unavailable);
+            return;
+        }
         if (!connected || !activityResumed || leavingStream || serverCert == null ||
                 getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION) == null) {
             showMicMessage(R.string.mic_session_required);
             return;
         }
-        boolean hasMicPermission = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        if (!microphoneStatusChecked) {
+            showMicMessage(R.string.mic_checking_host);
+            return;
+        }
+        boolean hasMicPermission = checkCallingOrSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
         if (hasMicPermission && !hasWindowFocus()) {
             showMicMessage(R.string.mic_session_required);
             return;
@@ -3112,7 +3147,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (!hasMicPermission) {
             updateMicControls();
             updatePipAutoEnter();
-            requestPermissions(new String[] { android.Manifest.permission.RECORD_AUDIO }, REQUEST_REMOTE_MIC);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                requestPermissions(new String[] { android.Manifest.permission.RECORD_AUDIO }, REQUEST_REMOTE_MIC);
+            } else {
+                micPermissionPending = false;
+                showMicMessage(R.string.mic_permission);
+            }
             return;
         }
         micPermissionGranted = true;
@@ -3141,14 +3181,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void startGrantedMicrophone() {
-        if (!micPermissionPending || !micPermissionGranted || !activityResumed || !hasWindowFocus()) return;
+        if (!micPermissionPending || !micPermissionGranted || !activityResumed || !hasWindowFocus() ||
+                Boolean.FALSE.equals(hostMicrophoneSupported)) return;
         micPermissionPending = micPermissionGranted = false;
         updatePipAutoEnter();
-        if (!connected || leavingStream || isFinishing() || isInPictureInPictureMode()) {
+        if (!connected || leavingStream || isFinishing() || inPictureInPicture()) {
             updateMicControls();
             return;
         }
-        remoteMic = new RemoteMicrophone(this, getIntent().getStringExtra(EXTRA_HOST),
+        String micHost = getIntent().getStringExtra(EXTRA_HOST);
+        int micPort = com.limelight.piulink.access.DeviceAccessFlow.companionPort(this, getIntent().getStringExtra(EXTRA_PC_UUID), micHost);
+        remoteMic = new RemoteMicrophone(this, micHost, micPort,
                 getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION), serverCert, new RemoteMicrophone.Listener() {
             public void onReady(RemoteMicrophone source, String device) {
                 runOnUiThread(() -> {
@@ -3197,8 +3240,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         } else micButton.setText(label);
         micButton.setContentDescription(getString(label));
         micButton.setSelected(micDevice != null);
-        micDetail.setText(micMessage);
-        micDetail.setVisibility(micMessage == null ? View.GONE : View.VISIBLE);
+        boolean available = !Boolean.FALSE.equals(hostMicrophoneSupported);
+        micButton.setEnabled(available && connected && microphoneStatusChecked);
+        CharSequence detail = !available ? getString(R.string.mic_host_unavailable)
+                : connected && !microphoneStatusChecked ? getString(R.string.mic_checking_host) : micMessage;
+        micDetail.setText(detail);
+        micDetail.setVisibility(detail == null ? View.GONE : View.VISIBLE);
         boolean touch = UiHelper.isTouchscreenClient(this);
         int badgeLabel = remoteMic == null && !micPermissionPending ? R.string.mic_requested
                 : micDevice != null ? R.string.lunar_live_mic : label;
@@ -3216,8 +3263,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         streamMenuHandle = findViewById(R.id.streamMenuHandle);
 
         // The panel stays on the physical left while its content follows reading order.
-        Configuration configuration = getResources().getConfiguration();
-        Locale locale = Build.VERSION.SDK_INT >= 24 ? configuration.getLocales().get(0) : configuration.locale;
+        Locale locale = UiHelper.currentLocale(this);
         streamMenuPanel.setLayoutDirection(android.text.TextUtils.getLayoutDirectionFromLocale(locale));
         setupStreamMenuTabs(findViewById(R.id.streamMenuTabs));
 
@@ -3532,7 +3578,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         body.setOrientation(android.widget.LinearLayout.VERTICAL);
         body.setPadding(dpToPixels(20), dpToPixels(8), dpToPixels(20), dpToPixels(12));
         TextView value = new TextView(this);
-        value.setTextColor(getColor(R.color.home_ink));
+        value.setTextColor(ContextCompat.getColor(Game.this, R.color.home_ink));
         value.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         android.widget.SeekBar rate = new android.widget.SeekBar(this);
         rate.setMax(149);
@@ -3604,13 +3650,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         TextView button = new TextView(this);
         button.setText(textResource);
         android.graphics.drawable.Drawable icon = getDrawable(iconResource).mutate();
-        icon.setTint(getColor(R.color.home_device_action));
+        icon.setTint(ContextCompat.getColor(Game.this, R.color.home_device_action));
         button.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, null, null, null);
         button.setCompoundDrawablePadding(dpToPixels(12));
         button.setContentDescription(getString(textResource));
         button.setTextColor(0xFFFFFFFF);
         if (textResource == R.string.stream_tab_exit) {
-            int color = getColor(R.color.piulink_danger);
+            int color = ContextCompat.getColor(Game.this, R.color.piulink_danger);
             icon.setTint(color);
             button.setTextColor(color);
         }
@@ -5747,9 +5793,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                         connection + "\n" + getString(R.string.device_connection_warning), false);
 
                 if (television) TvLastSession.connected(Game.this, getIntent());
+                hostMicrophoneSupported = null;
+                microphoneStatusChecked = false;
                 updateInputHints();
                 updateMicControls();
                 streamConnectedAtMs = SystemClock.elapsedRealtime();
+                videoReceiveWindow.reset();
                 videoStallReported = false;
                 connecting = false;
                 contentAdaptiveAttempts = 0;
@@ -5929,7 +5978,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             decoderRenderer.prepareForStop();
 
             if (connecting || connected) {
-                stopConnection(null, !television && (isFinishing() || leavingStream || isInPictureInPictureMode()));
+                stopConnection(null, !television && (isFinishing() || leavingStream || inPictureInPicture()));
             }
         }
     }
@@ -6034,17 +6083,21 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         runOnUiThread(() -> {
             if (autoBitrateSession != null && connected && !streamPageStopped) {
                 autoBitrateSession.recordThroughputSample(receivedKbps, sampledAtMs);
-                if (conn == null || !conn.supportsPiuLinkControl() ||
-                        streamBitrateChangePending || manualStreamBitrateKbps > 0) return;
-                int applied = conn.getAppliedLiveBitrate();
-                int target = autoBitrateSession.nextEncoderTarget(applied, receivedKbps, lost, frames, rttMs, sampledAtMs);
-                if (target > 0 && conn.setLiveBitrate(target)) {
-                    lastRequestedNetworkBitrate = target;
-                    LimeLog.info("Adaptive bitrate request " + applied + " -> " + target +
-                            " Kbps, lost " + lost + "/" + frames + " frames, RTT " + rttMs + " ms");
-                }
+                applyBitrateFeedback(receivedKbps, lost, frames, rttMs, sampledAtMs);
             }
         });
+    }
+
+    private void applyBitrateFeedback(int receivedKbps, int lost, int frames, int rttMs, long sampledAtMs) {
+        if (conn == null || !conn.supportsPiuLinkControl() ||
+                streamBitrateChangePending || manualStreamBitrateKbps > 0) return;
+        int applied = conn.getAppliedLiveBitrate();
+        int target = autoBitrateSession.nextEncoderTarget(applied, receivedKbps, lost, frames, rttMs, sampledAtMs);
+        if (target > 0 && conn.setLiveBitrate(target)) {
+            lastRequestedNetworkBitrate = target;
+            LimeLog.info("Adaptive bitrate request " + applied + " -> " + target +
+                    " Kbps, lost " + lost + "/" + frames + " frames, RTT " + rttMs + " ms");
+        }
     }
 
     private String buildEnginePerformanceStatus() {

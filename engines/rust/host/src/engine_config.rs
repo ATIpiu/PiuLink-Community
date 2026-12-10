@@ -452,9 +452,9 @@ mod display_config_tests {
     }
 
     #[test]
-    fn ping_timeout_matches_sunshine_default_sentinel_and_bounds() {
-        assert_eq!(ping_timeout(""), Duration::from_secs(10));
-        assert_eq!(ping_timeout("ping_timeout=-1"), Duration::from_secs(10));
+    fn ping_timeout_uses_the_configured_default_sentinel_and_bounds() {
+        assert_eq!(ping_timeout(""), Duration::from_secs(20));
+        assert_eq!(ping_timeout("ping_timeout=-1"), Duration::from_secs(20));
         assert_eq!(ping_timeout("ping_timeout=0"), Duration::ZERO);
         assert_eq!(ping_timeout("ping_timeout=1"), Duration::from_millis(1));
         assert_eq!(
@@ -464,7 +464,7 @@ mod display_config_tests {
         for value in ["-2", "2147483648", "not-a-number", "x"] {
             assert_eq!(
                 ping_timeout(&format!("ping_timeout={value}")),
-                Duration::from_secs(10),
+                Duration::from_secs(20),
                 "{value}"
             );
         }

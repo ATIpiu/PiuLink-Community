@@ -19,6 +19,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
     private final boolean enableAudioFx;
 
     private AudioTrack track;
+    private java.nio.ByteBuffer legacyWriteBuffer;
 
     public AndroidAudioRenderer(Context context, boolean enableAudioFx) {
         this.context = context;
@@ -187,15 +188,18 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     @Override
     public void playDecodedAudio(short[] audioData) {
-        // Only queue up to 40 ms of pending audio data in addition to what AudioTrack is buffering for us.
-        if (MoonBridge.getPendingAudioDuration() < 40) {
-            // This will block until the write is completed. That can cause a backlog
-            // of pending audio data, so we do the above check to be able to bound
-            // latency at 40 ms in that situation.
-            track.write(audioData, 0, audioData.length);
-        }
-        else {
-            LimeLog.info("Too much pending audio data: " + MoonBridge.getPendingAudioDuration() +" ms");
+        // This callback runs on the native UDP receive worker. Leave excess audio behind
+        // when the device buffer is full so subsequent network packets remain current.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            track.write(audioData, 0, audioData.length, AudioTrack.WRITE_NON_BLOCKING);
+        } else {
+            int bytes = audioData.length * 2;
+            if (legacyWriteBuffer == null || legacyWriteBuffer.capacity() < bytes) {
+                legacyWriteBuffer = java.nio.ByteBuffer.allocateDirect(bytes).order(java.nio.ByteOrder.nativeOrder());
+            }
+            legacyWriteBuffer.clear();
+            legacyWriteBuffer.asShortBuffer().put(audioData);
+            track.write(legacyWriteBuffer, bytes, AudioTrack.WRITE_NON_BLOCKING);
         }
     }
 

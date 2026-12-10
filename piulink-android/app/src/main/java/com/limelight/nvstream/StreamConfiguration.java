@@ -28,6 +28,8 @@ public class StreamConfiguration {
     private MoonBridge.AudioConfiguration audioConfiguration;
     private int supportedVideoFormats;
     private int attachedGamepadMask;
+    private String hostGamepadMode = "host";
+    public String getHostGamepadMode() { return hostGamepadMode; }
     private int encryptionFlags;
     private int colorRange;
     private int colorSpace;
@@ -94,6 +96,11 @@ public class StreamConfiguration {
         
         public StreamConfiguration.Builder setMaxPacketSize(int maxPacketSize) {
             config.maxPacketSize = maxPacketSize;
+            return this;
+        }
+
+        public Builder setHostGamepadMode(String mode) {
+            config.hostGamepadMode = mode;
             return this;
         }
 

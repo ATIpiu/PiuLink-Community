@@ -662,7 +662,7 @@ function liveStreamModal() {
   const controlsSection = group('音频、麦克风与窗口控制',
     '<div class="p-inline-actions" style="flex-wrap:wrap">' +
       '<button type="button" class="p-btn ' + (ls.muted ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-mute">' + (ls.muted ? '取消静音' : '静音串流声音') + '</button>' +
-      '<button type="button" class="p-btn ' + (ls.micState === 'on' || ls.micState === 'starting' ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-mic">' + (ls.micState === 'on' || ls.micState === 'starting' ? '关闭麦克风' : '开启麦克风') + '</button>' +
+      '<button type="button" ' + (ls.micAvailable && ls.micState !== 'stopping' ? '' : 'disabled ') + 'class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="toggle-mic">' + (!ls.micAvailable ? '麦克风回传不可用' : ['on','starting','stopping'].includes(ls.micState) ? '停止共享麦克风' : '共享本机麦克风') + '</button>' +
       '<button type="button" class="p-btn ' + (ls.localCursor ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-cursor">' + (ls.localCursor ? '隐藏本地鼠标' : '显示本地鼠标') + '</button>' +
       '<button type="button" class="p-btn ' + (ls.hud ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-hud">' + (ls.hud ? '隐藏性能 HUD' : '显示性能 HUD') + '</button>' +
       '<button type="button" class="p-btn ' + (ls.compact ? 'p-primary' : 'p-secondary') + ' p-compact-pill" data-action="live-cmd" data-cmd="toggle-compact">' + (ls.compact ? '退出小窗' : '进入小窗') + '</button>' +

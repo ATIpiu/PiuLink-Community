@@ -192,14 +192,14 @@ pub async fn resolve_ipv6_addr(host: &str, port: u16) -> Option<SocketAddr> {
     None
 }
 
-pub async fn resolve_secondary_stun_v4(extra_stun: &[String], primary_ip: IpAddr) -> Option<SocketAddr> {
-    for entry in extra_stun {
+pub(crate) async fn resolve_extra_stun_v4(extra_stun: &[String], primary_ip: IpAddr) -> Option<SocketAddr> {
+    for entry in extra_stun.iter().take(8) {
         if let Ok(addr) = entry.parse::<SocketAddr>() {
-            if addr.is_ipv4() && addr.ip() != primary_ip && usable(addr.ip()) {
+            if addr.port() != 0 && addr.is_ipv4() && addr.ip() != primary_ip && usable(addr.ip()) {
                 return Some(addr);
             }
         } else if let Some((h, p_str)) = entry.rsplit_once(':') {
-            if let Ok(port) = p_str.parse::<u16>() {
+            if let Some(port) = p_str.parse::<u16>().ok().filter(|port| *port != 0) {
                 if let Some(addr) = resolve_ipv4_addr(h, port).await {
                     if addr.ip() != primary_ip {
                         return Some(addr);
@@ -207,6 +207,13 @@ pub async fn resolve_secondary_stun_v4(extra_stun: &[String], primary_ip: IpAddr
                 }
             }
         }
+    }
+    None
+}
+
+pub async fn resolve_secondary_stun_v4(extra_stun: &[String], primary_ip: IpAddr) -> Option<SocketAddr> {
+    if let Some(candidate) = resolve_extra_stun_v4(extra_stun, primary_ip).await {
+        return Some(candidate);
     }
     let mut set = tokio::task::JoinSet::new();
     for &(host, port) in DOMESTIC_STUN_FALLBACKS {

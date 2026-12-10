@@ -90,7 +90,8 @@ public class ComputerManagerService extends Service {
     private static final String KEY_DISMISSED_MDNS_UUIDS = "uuids";
     private final Object dismissedMdnsLock = new Object();
     private final Object computerDbLock = new Object();
-    private final java.util.Set<String> removedComputerUuids = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.Set<String> removedComputerUuids = java.util.Collections.newSetFromMap(
+            new java.util.concurrent.ConcurrentHashMap<>());
     // Give a real Wi-Fi/Ethernet route a bounded chance to answer before an
     // overlay route wins. All candidates are probed concurrently.
     private static final int DIRECT_LAN_PREFERENCE_WINDOW_MS = 750;
@@ -486,7 +487,8 @@ public class ComputerManagerService extends Service {
             String savedPin = com.limelight.piulink.access.DeviceAccessFlow.pinnedKey(ComputerManagerService.this, found.uuid);
             String pin = savedPin;
             if (pin == null) {
-                try { pin = com.limelight.piulink.access.DeviceAccessFlow.discoverKey(ComputerManagerService.this, address.address); }
+                try { pin = com.limelight.piulink.access.DeviceAccessFlow.discoverKey(ComputerManagerService.this, address.address,
+                        com.limelight.piulink.access.DeviceAccessFlow.companionPort(ComputerManagerService.this, found.uuid, address.address)); }
                 catch (IOException notAvailable) {
                     if (confirmedPin != null || askOwner || password != null) throw notAvailable;
                     if (expectedId != null) return addHistoricalAddress(expectedId, address) ? found.uuid : null;
@@ -513,9 +515,12 @@ public class ComputerManagerService extends Service {
             try {
                 if (progress != null) progress.accept(com.limelight.R.string.invite_authorizing);
                 LimeLog.info(askOwner ? "PiuLink requesting Host approval" : "PiuLink checking device access");
+                int companionPort = com.limelight.piulink.access.DeviceAccessFlow.companionPort(
+                        ComputerManagerService.this, found.uuid, found.activeAddress.address);
                 com.limelight.piulink.access.DeviceAccessClient.Result access =
                         com.limelight.piulink.access.DeviceAccessFlow.authorize(ComputerManagerService.this,
-                                found.activeAddress.address, pin, password, secret, askOwner, link == null, cancellation);
+                                found.activeAddress.address, companionPort,
+                                pin, password, secret, askOwner, link == null, cancellation);
                 if (Thread.currentThread().isInterrupted() || cancellation != null && cancellation.isCanceled()) throw new InterruptedException();
                 LimeLog.info("PiuLink device authorized; preparing desktop");
                 if (progress != null) progress.accept(com.limelight.R.string.invite_preparing);
@@ -529,7 +534,7 @@ public class ComputerManagerService extends Service {
                 ConnectionHistory.explicit(ComputerManagerService.this, found.uuid, route);
                 if (link != null) rememberAcceptedInvitation(found.uuid, link);
                 com.limelight.piulink.access.DeviceAccessFlow.remember(ComputerManagerService.this,
-                        found.uuid, pin, found.activeAddress.address, access.launchPermit, access.method);
+                        found.uuid, pin, found.activeAddress.address, companionPort, access.launchPermit, access.method);
                 DirectInviteTunnel.retainVerified(ComputerManagerService.this, found.uuid, found.activeAddress,
                         idManager.getUniqueId());
                 return true;
@@ -588,7 +593,11 @@ public class ComputerManagerService extends Service {
         private ComputerDetails probeDesktopRoute(ComputerDetails saved, java.util.function.IntConsumer progress,
                                                   long invitationTimeoutMs) throws InterruptedException {
             ConnectivityManager connectivity = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-            if (connectivity.getActiveNetwork() == null) return null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                if (connectivity.getActiveNetwork() == null) return null;
+            } else if (connectivity.getActiveNetworkInfo() == null) {
+                return null;
+            }
 
             String uuid = saved.uuid;
             ConnectionHistory history = ConnectionHistory.snapshot(ComputerManagerService.this, uuid, saved.name);
@@ -905,29 +914,29 @@ public class ComputerManagerService extends Service {
 
         // Check if we're currently connected to a VPN which may send our
         // STUN request from an unexpected interface
-        if (activeNetworkIsVpn) {
-            // Acquire the default network lock since we could be changing global process state
-            defaultNetworkLock.lock();
-
-            // On Lollipop or later, we can bind our process to the underlying interface
-            // to ensure our STUN request goes out on that interface or not at all (which is
-            // preferable to getting a VPN endpoint address back).
-            Network[] networks = connMgr.getAllNetworks();
-            for (Network net : networks) {
-                NetworkCapabilities netCaps = connMgr.getNetworkCapabilities(net);
-                if (netCaps != null) {
-                    if (!netCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                            !netCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                        // This network looks like an underlying multicast-capable transport,
-                        // so let's guess that it's probably where our mDNS response came from.
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            if (connMgr.bindProcessToNetwork(net)) {
+        if (activeNetworkIsVpn) defaultNetworkLock.lock();
+        try {
+            if (activeNetworkIsVpn) {
+                // On Lollipop or later, we can bind our process to the underlying interface
+                // to ensure our STUN request goes out on that interface or not at all (which is
+                // preferable to getting a VPN endpoint address back).
+                Network[] networks = connMgr.getAllNetworks();
+                for (Network net : networks) {
+                    NetworkCapabilities netCaps = connMgr.getNetworkCapabilities(net);
+                    if (netCaps != null) {
+                        if (!netCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                                !netCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            // This network looks like an underlying multicast-capable transport,
+                            // so let's guess that it's probably where our mDNS response came from.
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                if (connMgr.bindProcessToNetwork(net)) {
+                                    boundToNetwork = true;
+                                    break;
+                                }
+                            } else if (ConnectivityManager.setProcessDefaultNetwork(net)) {
                                 boundToNetwork = true;
                                 break;
                             }
-                        } else if (ConnectivityManager.setProcessDefaultNetwork(net)) {
-                            boundToNetwork = true;
-                            break;
                         }
                     }
                 }
@@ -943,18 +952,17 @@ public class ComputerManagerService extends Service {
                 }
             }
 
-            // Unbind from the network
-            if (boundToNetwork) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    connMgr.bindProcessToNetwork(null);
-                } else {
-                    ConnectivityManager.setProcessDefaultNetwork(null);
+        } finally {
+            try {
+                if (boundToNetwork) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        connMgr.bindProcessToNetwork(null);
+                    } else {
+                        ConnectivityManager.setProcessDefaultNetwork(null);
+                    }
                 }
-            }
-
-            // Unlock the network state
-            if (activeNetworkIsVpn) {
-                defaultNetworkLock.unlock();
+            } finally {
+                if (activeNetworkIsVpn) defaultNetworkLock.unlock();
             }
         }
     }
@@ -1325,6 +1333,7 @@ public class ComputerManagerService extends Service {
                 return null;
             }
 
+            com.limelight.piulink.access.DeviceAccessFlow.noteCompanionPort(newDetails.uuid, address.address, newDetails.companionPort);
             return newDetails;
         } catch (XmlPullParserException e) {
             e.printStackTrace();
@@ -1797,6 +1806,7 @@ public class ComputerManagerService extends Service {
                 @Override
                 public void run() {
                     int emptyAppListResponses = 0;
+                    boolean retryStatus = false;
                     do {
                         boolean opening = openDesktop.getAndSet(false);
                         if (opening && computer.state == ComputerDetails.State.UNKNOWN && computer.uuid != null
@@ -1824,7 +1834,8 @@ public class ComputerManagerService extends Service {
 
                         ConnectivityManager connectivityManager =
                                 (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-                        boolean checkRunning = refreshStatus.getAndSet(false);
+                        boolean checkRunning = refreshStatus.getAndSet(false) || retryStatus;
+                        retryStatus = false;
                         boolean useCache = !opening && receivedAppList && connectivityManager != null &&
                                 connectivityManager.isActiveNetworkMetered();
                         if (useCache && !checkRunning) {
@@ -1923,9 +1934,7 @@ public class ComputerManagerService extends Service {
                                 activeListener.notifyAppListUnavailable(computer);
                             e.printStackTrace();
                         } finally {
-                            if (checkRunning && verifiedRunningApp == null) {
-                                refreshStatus.set(true);
-                            }
+                            retryStatus = checkRunning && verifiedRunningApp == null;
                             if (runningApp != null) runningApp.cancel(true);
                         }
                     } while (waitPollingDelay());

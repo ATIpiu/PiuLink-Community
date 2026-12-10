@@ -34,6 +34,7 @@ const NO_ORIGINAL_PAIR: &str = "此设备缺少可用的原配对证书，请先
 pub(crate) struct StreamRoute {
     pub address: String,
     pub tunnel: Option<Route>,
+    pub expected_host: Option<Uuid>,
     pub paired_peer: Option<PairedHost>,
     pub route_id: Option<Uuid>,
 }
@@ -90,15 +91,7 @@ pub(crate) fn resolve_for_stream(
         // A first connection (or a profile whose local pairing record is missing)
         // can still use the existing authorization workflow on the selected
         // destination. It cannot authorize an alternate route.
-        let mut current = metadata;
-        let expected_host = history.expected_host();
-        current.expected_host = None;
-        if let (Some(expected), Some(link)) = (expected_host, current.invite_link.as_deref()) {
-            if crate::devices::Invite::parse(link)?.host_id != expected {
-                return Err(WRONG_HOST.into());
-            }
-        }
-        return resolve_current(current, Some(id), cancelled);
+        return resolve_current(metadata, Some(id), cancelled);
     };
 
     let primary = Candidate { id, metadata };
@@ -244,18 +237,31 @@ fn validate_selection(
 }
 
 fn resolve_current(
-    metadata: TargetMetadata,
+    mut metadata: TargetMetadata,
     route_id: Option<Uuid>,
     cancelled: &AtomicBool,
 ) -> Result<StreamRoute, String> {
+    // Pairing may need to be restored. Keep the saved identity for the stream's
+    // advertisement check, while allowing authorization to acquire a new pin.
+    let expected_host = original_host_for_unpaired_route(&metadata)?;
+    metadata.expected_host = None;
     let (address, tunnel) = resolve_metadata(metadata, cancelled)?;
     check_cancelled(cancelled)?;
     Ok(StreamRoute {
         address,
         tunnel,
+        expected_host,
         paired_peer: None,
         route_id,
     })
+}
+
+fn original_host_for_unpaired_route(metadata: &TargetMetadata) -> Result<Option<Uuid>, String> {
+    let invited = metadata.invite_link.as_deref().map(|link| crate::devices::Invite::parse(link).map(|invite| invite.host_id)).transpose()?;
+    if matches!((metadata.expected_host, invited), (Some(saved), Some(invite)) if saved != invite) {
+        return Err(WRONG_HOST.into());
+    }
+    Ok(metadata.expected_host.or(invited))
 }
 
 fn plan(history: &History, host_id: Uuid) -> Alternatives {
@@ -377,6 +383,7 @@ fn verify(
     Ok(StreamRoute {
         address,
         tunnel,
+        expected_host: Some(host_id),
         paired_peer: Some(host),
         route_id: Some(candidate.id),
     })

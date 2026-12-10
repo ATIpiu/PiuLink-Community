@@ -33,9 +33,9 @@ final class AutoBitratePolicy {
 
     static DisplayInventoryClient.Mode physicalMode(String route, int width, int height, int configuredFps,
                                                      boolean automatic, String preference, boolean saveData) {
-        int preferredHighFps = configuredFps > 60 ? configuredFps : 60;
+        int preferredFps = configuredFps > 0 ? configuredFps : 60;
         if (!automatic || "local".equals(route) || width <= 0 || height <= 0)
-            return new DisplayInventoryClient.Mode(width, height, preferredHighFps);
+            return new DisplayInventoryClient.Mode(width, height, preferredFps);
         boolean saving = "stable".equals(preference) || ("metered".equals(route) && saveData);
         boolean quality = !saving && "quality".equals(preference);
         int longEdge = saving ? 1280 : quality ? 2560 : 1920;
@@ -43,7 +43,7 @@ final class AutoBitratePolicy {
         double scale = Math.min(1d, Math.min((double) longEdge / Math.max(width, height),
                 (double) shortEdge / Math.min(width, height)));
         return new DisplayInventoryClient.Mode(Math.max(2, (int)(width * scale) & ~1),
-                Math.max(2, (int)(height * scale) & ~1), quality ? preferredHighFps : 30);
+                Math.max(2, (int)(height * scale) & ~1), quality ? preferredFps : Math.min(preferredFps, 30));
     }
 
 }

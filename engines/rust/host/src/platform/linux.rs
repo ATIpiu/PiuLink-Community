@@ -13,19 +13,39 @@ pub struct LinuxHostBackend;
 
 struct LinuxX11Input {
     display: String,
+    video: [u32; 2],
+    desktop: Option<[u32; 2]>,
     worker: Option<Child>,
     stdin: Option<ChildStdin>,
 }
 
 impl LinuxX11Input {
-    fn new(display: String) -> Self {
+    fn new(display: String, video: [u32; 2]) -> Self {
         let mut this = Self {
+            desktop: None,
             display,
+            video,
             worker: None,
             stdin: None,
         };
         this.ensure_worker();
         this
+    }
+
+    fn desktop_size(&mut self) -> Option<[u32; 2]> {
+        if self.desktop.is_none() {
+            let out = Command::new("xdotool")
+                .env("DISPLAY", &self.display)
+                .arg("getdisplaygeometry")
+                .output().ok()?;
+            if out.status.success() {
+                let text = std::str::from_utf8(&out.stdout).ok()?;
+                let (width, height) = text.trim().split_once(' ')?;
+                let size = [width.parse().ok()?, height.parse().ok()?];
+                self.desktop = size.iter().all(|&n| n > 0).then_some(size);
+            }
+        }
+        self.desktop
     }
 
     fn ensure_worker(&mut self) {
@@ -67,7 +87,7 @@ impl LinuxX11Input {
             .args(fallback_args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .status();
     }
 }
 
@@ -75,6 +95,11 @@ impl Drop for LinuxX11Input {
     fn drop(&mut self) {
         self.stdin = None;
         if let Some(mut child) = self.worker.take() {
+            // Closing stdin lets xdotool consume queued key/button releases before EOF.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -91,9 +116,21 @@ impl InputSink for LinuxX11Input {
         );
     }
 
-    fn mouse_move_abs(&mut self, x: i16, y: i16, _ref_w: i16, _ref_h: i16) {
-        let xs = x.max(0).to_string();
-        let ys = y.max(0).to_string();
+    fn mouse_move_abs(&mut self, x: i16, y: i16, ref_w: i16, ref_h: i16) {
+        let Some(desktop) = self.desktop_size() else { return };
+        if ref_w <= 0 || ref_h <= 0 { return; }
+        let video = self.video;
+        let scale = (f64::from(video[0]) / f64::from(desktop[0]))
+            .min(f64::from(video[1]) / f64::from(desktop[1]));
+        let axis = |axis: usize, value: i16, extent: i16| {
+            let source = f64::from(desktop[axis]);
+            let frame = f64::from(video[axis]);
+            let padding = (frame - source * scale).max(0.0) * 0.5;
+            let coordinate = f64::from(value) * frame / f64::from(extent);
+            (((coordinate - padding) / scale).round().clamp(0.0, source - 1.0) as u32).to_string()
+        };
+        let xs = axis(0, x, ref_w);
+        let ys = axis(1, y, ref_h);
         self.send_cmd(&format!("mousemove {xs} {ys}"), &["mousemove", &xs, &ys]);
     }
 
@@ -111,8 +148,11 @@ impl InputSink for LinuxX11Input {
     }
 
     fn mouse_scroll(&mut self, clicks: i16) {
-        let btn = if clicks >= 0 { "4" } else { "5" };
-        self.send_cmd(&format!("click {btn}"), &["click", btn]);
+        if clicks == 0 { return; }
+        let btn = if clicks > 0 { "4" } else { "5" };
+        let count = clicks.unsigned_abs().to_string();
+        self.send_cmd(&format!("click --repeat {count} --delay 0 {btn}"),
+            &["click", "--repeat", &count, "--delay", "0", btn]);
     }
 
     fn key_event(&mut self, vk_code: u16, down: bool) {
@@ -218,10 +258,10 @@ impl HostPlatformBackend for LinuxHostBackend {
             draw_mouse,
             "-framerate",
             &req.fps.max(1).to_string(),
-            "-video_size",
-            &format!("{}x{}", req.width, req.height),
             "-i",
             &display,
+            "-vf",
+            &format!("scale={0}:{1}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={0}:{1}:(ow-iw)/2:(oh-ih)/2", req.width, req.height),
             "-pix_fmt",
             "yuv420p",
             "-c:v",
@@ -254,14 +294,8 @@ impl HostPlatformBackend for LinuxHostBackend {
                 "-refs",
                 "1",
             ]);
-            if matches!(req.codec, VideoCodec::H264 | VideoCodec::Hevc) {
-                cmd.args(["-aud", "1"]);
-            }
         } else if encoder.ends_with("_vaapi") {
             cmd.args(["-bf", "0", "-rc_mode", "CBR"]);
-            if matches!(req.codec, VideoCodec::H264 | VideoCodec::Hevc) {
-                cmd.args(["-aud", "1"]);
-            }
         } else if encoder.ends_with("_qsv") {
             cmd.args([
                 "-preset",
@@ -282,7 +316,7 @@ impl HostPlatformBackend for LinuxHostBackend {
                 "-tune",
                 "zerolatency",
                 "-x264-params",
-                "aud=1:repeat-headers=1:scenecut=0",
+                "repeat-headers=1:scenecut=0",
             ]);
         } else if encoder == "libx265" {
             cmd.args([
@@ -291,19 +325,23 @@ impl HostPlatformBackend for LinuxHostBackend {
                 "-tune",
                 "zerolatency",
                 "-x265-params",
-                "info=0:aud=1:repeat-headers=1:scenecut=0:open-gop=0",
+                "info=0:repeat-headers=1:scenecut=0:open-gop=0",
             ]);
         }
-        cmd.args(["-f", muxer, "pipe:1"])
+        let delimiter = match req.codec {
+            VideoCodec::H264 => "h264_metadata=aud=insert",
+            VideoCodec::Hevc => "hevc_metadata=aud=insert",
+        };
+        cmd.args(["-bsf:v", delimiter, "-f", muxer, "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         cmd.spawn().context("failed to spawn Linux FFmpeg capture/encoder")
     }
 
-    fn open_input_sink(&self) -> Box<dyn InputSink> {
+    fn open_input_sink(&self, video: [u32; 2]) -> Box<dyn InputSink> {
         let display = env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
-        Box::new(LinuxX11Input::new(display))
+        Box::new(LinuxX11Input::new(display, video))
     }
 
     fn is_screen_locked(&self) -> bool {

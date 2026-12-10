@@ -9,6 +9,7 @@ import android.util.Base64;
 
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.cert.X509Certificate;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -33,22 +34,19 @@ public final class UnlockCredentialStore {
                 && credential.indexOf('\0') < 0;
     }
 
-    public static boolean has(Context context, String uuid) {
-        if (context == null || uuid == null || uuid.isEmpty()) {
-            return false;
-        }
-        SharedPreferences prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        return prefs.contains(key(uuid));
+    public static boolean has(Context context, String uuid, X509Certificate serverCert) {
+        return load(context, uuid, serverCert) != null;
     }
 
-    public static synchronized boolean save(Context context, String uuid, String credential) {
-        if (context == null || uuid == null || uuid.isEmpty() || !isValidCredential(credential)) {
+    public static synchronized boolean save(Context context, String uuid, X509Certificate serverCert, String credential) {
+        if (context == null || uuid == null || uuid.isEmpty() || serverCert == null || !isValidCredential(credential)) {
             return false;
         }
         try {
             SecretKey key = getOrCreateKey();
             Cipher cipher = Cipher.getInstance(TRANSFORMATION);
             cipher.init(Cipher.ENCRYPT_MODE, key);
+            bindHost(cipher, uuid, serverCert);
             byte[] iv = cipher.getIV();
             if (iv == null || iv.length != IV_BYTES) {
                 return false;
@@ -59,19 +57,19 @@ public final class UnlockCredentialStore {
             System.arraycopy(ciphertext, 0, combined, iv.length, ciphertext.length);
             String encoded = Base64.encodeToString(combined, Base64.NO_WRAP);
             SharedPreferences prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            prefs.edit().putString(key(uuid), encoded).apply();
+            prefs.edit().remove(key(uuid)).putString(boundKey(uuid), encoded).apply();
             return true;
         } catch (Exception ignored) {
             return false;
         }
     }
 
-    public static synchronized String load(Context context, String uuid) {
-        if (context == null || uuid == null || uuid.isEmpty()) {
+    public static synchronized String load(Context context, String uuid, X509Certificate serverCert) {
+        if (context == null || uuid == null || uuid.isEmpty() || serverCert == null) {
             return null;
         }
         SharedPreferences prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        String encoded = prefs.getString(key(uuid), null);
+        String encoded = prefs.getString(boundKey(uuid), null);
         if (encoded == null || encoded.isEmpty()) {
             return null;
         }
@@ -87,6 +85,7 @@ public final class UnlockCredentialStore {
             Cipher cipher = Cipher.getInstance(TRANSFORMATION);
             GCMParameterSpec spec = new GCMParameterSpec(TAG_BITS, combined, 0, IV_BYTES);
             cipher.init(Cipher.DECRYPT_MODE, key, spec);
+            bindHost(cipher, uuid, serverCert);
             byte[] plain = cipher.doFinal(combined, IV_BYTES, combined.length - IV_BYTES);
             String value = new String(plain, StandardCharsets.UTF_8);
             java.util.Arrays.fill(plain, (byte) 0);
@@ -101,11 +100,21 @@ public final class UnlockCredentialStore {
             return;
         }
         SharedPreferences prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        prefs.edit().remove(key(uuid)).apply();
+        prefs.edit().remove(key(uuid)).remove(boundKey(uuid)).apply();
     }
 
     private static String key(String uuid) {
         return uuid.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    private static String boundKey(String uuid) {
+        return "paired-v2:" + key(uuid);
+    }
+
+    static void bindHost(Cipher cipher, String uuid, X509Certificate serverCert)
+            throws java.security.cert.CertificateEncodingException {
+        cipher.updateAAD(key(uuid).getBytes(StandardCharsets.UTF_8));
+        cipher.updateAAD(serverCert.getEncoded());
     }
 
     private static SecretKey getExistingKey() throws Exception {

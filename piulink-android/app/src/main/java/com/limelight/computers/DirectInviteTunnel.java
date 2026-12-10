@@ -106,8 +106,8 @@ public final class DirectInviteTunnel {
         }
 
         boolean current(Context ctx) {
-            ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
-            Network visibleDefault = cm.getActiveNetwork();
+            ConnectivityManager cm = NetHelper.connectivity(ctx);
+            Network visibleDefault = NetHelper.activeNetwork(cm);
             // Android can withhold active-network information in the background.
             // Reuse a healthy tunnel unless a different bearer is actually observed.
             return session.alive() && preferPhysical == NetHelper.preferPhysicalInviteNetwork(ctx)
@@ -168,7 +168,9 @@ public final class DirectInviteTunnel {
     private static final ReentrantLock[] connectionLocks = new ReentrantLock[64];
 
     static {
-        Arrays.setAll(connectionLocks, index -> new ReentrantLock());
+        for (int index = 0; index < connectionLocks.length; index++) {
+            connectionLocks[index] = new ReentrantLock();
+        }
     }
 
     private static ReentrantLock connectionLock(String uuid) {
@@ -177,9 +179,9 @@ public final class DirectInviteTunnel {
     }
 
     public static boolean recoveryNetworkReady(Context context) {
-        ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+        ConnectivityManager manager = NetHelper.connectivity(context);
         if (manager == null) return false;
-        Network active = manager.getActiveNetwork();
+        Network active = NetHelper.activeNetwork(manager);
         if (active == null) return false;
         NetworkCapabilities capabilities = manager.getNetworkCapabilities(active);
         if (capabilities == null) return false;
@@ -383,8 +385,8 @@ public final class DirectInviteTunnel {
                 if ("disabled".equals(publicDirect)) throw new PublicDirectDisabled();
             }
 
-            ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
-            Network defaultNetwork = cm.getActiveNetwork();
+            ConnectivityManager cm = NetHelper.connectivity(ctx);
+            Network defaultNetwork = NetHelper.activeNetwork(cm);
             boolean preferPhysical = NetHelper.preferPhysicalInviteNetwork(ctx);
             Network network = NetHelper.allowedInviteNetwork(ctx);
             LinkProperties link = network == null ? null : cm.getLinkProperties(network);

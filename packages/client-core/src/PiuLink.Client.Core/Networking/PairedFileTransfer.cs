@@ -17,6 +17,7 @@ public sealed class PairedFileTransfer : IAsyncDisposable
     internal const int DesktopPort = 48013;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly HostEndpoint _endpoint;
+    private readonly int _companionPort;
     private readonly X509Certificate2 _identity;
     private readonly byte[] _hostPin;
     private readonly HttpClient _companion;
@@ -31,10 +32,11 @@ public sealed class PairedFileTransfer : IAsyncDisposable
     private sealed record BindReply(string? Token, int Port, string? Transport, int? ReceiverPort);
 
     internal PairedFileTransfer(HostEndpoint endpoint, X509Certificate2 identity, byte[] hostPin,
-        HttpClient? companion = null, DirectInviteClient.FileRoute? tunnel = null)
+        HttpClient? companion = null, DirectInviteClient.FileRoute? tunnel = null, int companionPort = HostCompanionClient.DefaultPort)
     {
         NativeFileTransfer.CheckAvailable();
         _endpoint = endpoint;
+        _companionPort = companionPort;
         _identity = identity;
         _hostPin = hostPin;
         _tunnel = tunnel;
@@ -52,7 +54,8 @@ public sealed class PairedFileTransfer : IAsyncDisposable
 
     public static async Task<PairedFileTransfer> OpenAsync(HostEndpoint endpoint, CancellationToken token)
     {
-        var hostId = await QtCompanionIdentity.ReadHostIdAsync(endpoint, token).ConfigureAwait(false);
+        var advertisement = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token).ConfigureAwait(false);
+        var hostId = advertisement.Id;
         DirectInviteClient.FileRoute? tunnel = null;
         if (IPAddress.TryParse(endpoint.Host, out var address) && IPAddress.IsLoopback(address))
         {
@@ -64,7 +67,8 @@ public sealed class PairedFileTransfer : IAsyncDisposable
         {
             if (pin is not { Length: > 0 } || !identity.HasPrivateKey)
                 throw new IOException("请先完成此主机的串流配对。");
-            return new PairedFileTransfer(endpoint, identity, pin, tunnel: tunnel);
+            return new PairedFileTransfer(endpoint, identity, pin, tunnel: tunnel,
+                companionPort: tunnel is null ? advertisement.CompanionPort : HostCompanionClient.DefaultPort);
         }
         catch
         {
@@ -179,7 +183,7 @@ public sealed class PairedFileTransfer : IAsyncDisposable
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(25));
-        var path = new UriBuilder("https", _endpoint.Host, 48011, "/v1/transfer/pair").Uri;
+        var path = new UriBuilder("https", _endpoint.Host, _companionPort, "/v1/transfer/pair").Uri;
         // The paired streaming certificate proves the authorization. No separate token or private
         // key is written to disk, and opening this dialog does not ask the Host for approval.
         var payload = new Dictionary<string, object> {

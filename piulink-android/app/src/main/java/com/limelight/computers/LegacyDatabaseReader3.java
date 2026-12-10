@@ -3,7 +3,6 @@ package com.limelight.computers;
 import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
-import android.database.sqlite.SQLiteException;
 
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvHTTP;
@@ -16,7 +15,7 @@ import java.util.LinkedList;
 import java.util.List;
 
 public class LegacyDatabaseReader3 {
-    private static final String COMPUTER_DB_NAME = "computers3.db";
+    static final String COMPUTER_DB_NAME = "computers3.db";
     private static final String COMPUTER_TABLE_NAME = "Computers";
 
     private static final char ADDRESS_DELIMITER = ';';
@@ -106,18 +105,14 @@ public class LegacyDatabaseReader3 {
         }
     }
 
-    public static List<ComputerDetails> migrateAllComputers(Context c) {
+    static List<ComputerDetails> readLegacy(Context c) {
         try (final SQLiteDatabase computerDb = SQLiteDatabase.openDatabase(
                 c.getDatabasePath(COMPUTER_DB_NAME).getPath(),
-                null, SQLiteDatabase.OPEN_READONLY)
+                null, SQLiteDatabase.OPEN_READONLY,
+                db -> com.limelight.LimeLog.warning("Unreadable legacy host database: " + COMPUTER_DB_NAME))
         ) {
             // Open the existing database
             return getAllComputers(computerDb);
-        } catch (SQLiteException e) {
-            return new LinkedList<ComputerDetails>();
-        } finally {
-            // Close and delete the old DB
-            c.deleteDatabase(COMPUTER_DB_NAME);
         }
     }
 }

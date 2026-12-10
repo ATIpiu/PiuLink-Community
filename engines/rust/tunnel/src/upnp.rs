@@ -218,7 +218,8 @@ fn try_upnp_igd(local_ip: Ipv4Addr, internal_port: u16) -> Option<UpnpLease> {
         .ok()?;
 
     let (service_type, control_path) = find_igd_control_url(&desc_xml)?;
-    let control_url = resolve_relative_url(&location, &control_path)?;
+    let base = extract_xml_tag(&desc_xml, "URLBase");
+    let control_url = resolve_relative_url(base.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&location), &control_path)?;
 
     let add_soap = format!(
         r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:AddPortMapping xmlns:u="{service_type}"><NewRemoteHost></NewRemoteHost><NewExternalPort>{internal_port}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{internal_port}</NewInternalPort><NewInternalClient>{local_ip}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>PiuLink</NewPortMappingDescription><NewLeaseDuration>300</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>"#
@@ -297,15 +298,22 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
 }
 
 fn resolve_relative_url(base: &str, rel: &str) -> Option<String> {
-    if rel.starts_with("http://") || rel.starts_with("https://") {
-        return Some(rel.to_owned());
-    }
-    let uri = ureq::http::Uri::try_from(base).ok()?;
-    let scheme = uri.scheme_str()?;
-    let authority = uri.authority()?.as_str();
-    if rel.starts_with('/') {
-        Some(format!("{scheme}://{authority}{rel}"))
-    } else {
-        Some(format!("{scheme}://{authority}/{rel}"))
+    let target = url::Url::parse(base).ok()?.join(rel).ok()?;
+    matches!(target.scheme(), "http" | "https").then(|| target.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_relative_url;
+
+    #[test]
+    fn control_endpoint_is_relative_to_its_description_or_base() {
+        for (base, path, expected) in [
+            ("http://192.0.2.1/igd/device.xml", "control", "http://192.0.2.1/igd/control"),
+            ("http://192.0.2.1/igd/device.xml", "/control", "http://192.0.2.1/control"),
+            ("http://192.0.2.1/igd/", "../wan/control", "http://192.0.2.1/wan/control"),
+        ] {
+            assert_eq!(resolve_relative_url(base, path).as_deref(), Some(expected));
+        }
     }
 }

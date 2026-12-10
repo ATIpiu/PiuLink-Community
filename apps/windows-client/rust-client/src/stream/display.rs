@@ -14,7 +14,6 @@ use super::{cancelled, wait};
 const STATE_LIMIT: usize = 128 * 1024;
 const ERROR_LIMIT: usize = 4096;
 const CONTENT: &[(&str, &str)] = &[("Content-Type", "application/json; charset=utf-8")];
-pub(super) const COMPANION_PORT: u16 = 48011;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Mode {
@@ -91,6 +90,7 @@ pub(crate) struct Display {
     pub capture_index: u32,
     pub is_primary: bool,
     pub is_virtual: bool,
+    supports_exclusive_capture: Option<bool>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub session_output_key: Option<String>,
@@ -232,7 +232,7 @@ impl Inventory {
             let mut displays = self
                 .displays
                 .iter()
-                .filter(|display| display.is_virtual)
+                .filter(|display| display.exclusive_virtual())
                 .peekable();
             if displays.peek().is_none() {
                 return Err("无法启用隐私屏。请先在对方电脑的屏幕设置中启用虚拟显示器。".into());
@@ -254,7 +254,7 @@ impl Inventory {
                 .or_else(|| self.displays.iter().find(|display| !display.is_virtual))
                 .unwrap_or(&self.displays[0]),
         };
-        if display.is_virtual && !supports(display) {
+        if display.exclusive_virtual() && !supports(display) {
             return Err("该虚拟屏幕不支持当前分辨率或帧率，请从 Host 提供的选项中选择。".into());
         }
         Ok(display)
@@ -262,6 +262,10 @@ impl Inventory {
 }
 
 impl Display {
+    fn exclusive_virtual(&self) -> bool {
+        self.is_virtual && self.supports_exclusive_capture.unwrap_or(true)
+    }
+
     fn cli_json(&self) -> Value {
         let kind = if self.is_virtual {
             "虚拟屏幕"
@@ -287,6 +291,7 @@ impl Display {
             "name": self.name,
             "isPrimary": self.is_primary,
             "isVirtual": self.is_virtual,
+            "supportsExclusiveCapture": self.supports_exclusive_capture.unwrap_or(true),
             "width": self.width,
             "height": self.height,
             "isSelected": self.is_selected,
@@ -338,6 +343,10 @@ impl From<&str> for PrepareError {
 }
 
 impl<'a> Lease<'a> {
+    pub(super) fn foundation(host: &'a PairedHost, port: u16, privacy: bool) -> Self {
+        Self { host, port, id: String::new(), display_id: String::new(), exclusive: privacy, armed: false }
+    }
+
     pub fn prepare(
         host: &'a PairedHost,
         port: u16,
@@ -359,7 +368,7 @@ impl<'a> Lease<'a> {
             port,
             id: Uuid::new_v4().to_string(),
             display_id: display.device_id.clone(),
-            exclusive: display.is_virtual,
+            exclusive: display.exclusive_virtual(),
             armed: true,
         };
         #[derive(Serialize)]

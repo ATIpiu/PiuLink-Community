@@ -23,7 +23,7 @@ mod automatic;
 mod socket_tests;
 pub(crate) use automatic::{resolve_explicit_for_stream, resolve_for_stream, StreamRoute};
 
-pub(super) const WRONG_HOST: &str = "这条连接方式指向另一台电脑，原设备的配对和设置已保留。";
+pub(crate) const WRONG_HOST: &str = "这条连接方式指向另一台电脑，原设备的配对和设置已保留。";
 const INVALID: &str = "已保存的连接方式无效。";
 const ROUTE_MISSING: &str = "找不到选中的连接方式。";
 const CHANGED: &str = "连接方式已经更改，请重新选择。";

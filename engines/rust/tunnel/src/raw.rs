@@ -110,6 +110,21 @@ fn direction(key: &Hkdf<Sha256>, tag: &[u8]) -> (Aes256Gcm, [u8; 4]) {
 }
 
 impl Sender {
+    pub fn enqueue(&self, queue: &tokio::sync::mpsc::Sender<Vec<u8>>, port: u16, data: &[u8]) {
+        let Some(fragments) = self.encode(port, data) else { return };
+        // Reserve the entire datagram before exposing any fragments to the writer.
+        let count = fragments.len();
+        let Ok(permits) = queue.try_reserve_many(count) else {
+            self.counters.dropped.fetch_add(count as u64, Ordering::Relaxed);
+            return;
+        };
+        for (permit, fragment) in permits.zip(fragments) {
+            permit.send(fragment);
+        }
+        self.counters.packets_sent.fetch_add(count as u64, Ordering::Relaxed);
+        self.counters.bytes_sent.fetch_add(data.len() as u64, Ordering::Relaxed);
+    }
+
     pub fn encode(&self, port: u16, data: &[u8]) -> Option<Vec<Vec<u8>>> {
         if !self.allowed.contains(&port) || data.len() > MAX_DATAGRAM {
             return None;
@@ -148,10 +163,6 @@ impl Sender {
                         },
                     )
                     .ok()?;
-                self.counters.packets_sent.fetch_add(1, Ordering::Relaxed);
-                self.counters
-                    .bytes_sent
-                    .fetch_add(slice.len() as u64, Ordering::Relaxed);
                 let mut wire = Vec::with_capacity(HEADER_LEN + payload.len());
                 wire.extend_from_slice(&header);
                 wire.extend_from_slice(&payload);
@@ -282,6 +293,21 @@ fn nonce(prefix: [u8; 4], seq: u64) -> [u8; 12] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_accounts_for_a_complete_datagram_or_drops_all_its_fragments() {
+        let counters = Arc::new(Counters::default());
+        let (sender, _) = pair(&[8; 32], "queue-test", Role::Source, &[49000], counters.clone());
+        let (queue, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender.enqueue(&queue, 49000, &vec![0; MAX_PART + 1]);
+        assert!(receiver.try_recv().is_err());
+        let stats = counters.snapshot(0);
+        assert_eq!((stats.udp_packets_sent, stats.udp_bytes_sent, stats.dropped_datagrams), (0, 0, 2));
+        sender.enqueue(&queue, 49000, &[0; 128]);
+        assert!(receiver.try_recv().is_ok());
+        let stats = counters.snapshot(0);
+        assert_eq!((stats.udp_packets_sent, stats.udp_bytes_sent, stats.dropped_datagrams), (1, 128, 2));
+    }
 
     #[test]
     fn bidirectional_source_and_host_protects_headers_and_reassembles() {

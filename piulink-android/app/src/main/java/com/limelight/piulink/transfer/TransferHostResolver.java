@@ -1,7 +1,6 @@
 package com.limelight.piulink.transfer;
 
 import android.content.Context;
-import android.net.ConnectivityManager;
 import android.net.Network;
 import android.os.SystemClock;
 import com.limelight.binding.PlatformBinding;
@@ -39,7 +38,7 @@ public final class TransferHostResolver implements AutoCloseable {
         LinkedHashMap<String, ComputerDetails.AddressTuple> candidates = new LinkedHashMap<>();
         // The library just authenticated this address. The saved database record lacks its live activeAddress.
         add(candidates, DirectInviteTunnel.preferred(context, computer.uuid));
-        Network networkAtStart = context.getSystemService(ConnectivityManager.class).getActiveNetwork();
+        Network networkAtStart = NetHelper.activeNetwork(NetHelper.connectivity(context));
         VerifiedRoute previous = computer.uuid != null ? recentRoutes.get(computer.uuid) : null;
         if (previous != null && computer.serverCert.equals(previous.certificate) && networkAtStart != null
                 && networkAtStart.equals(previous.network) && SystemClock.elapsedRealtime() - previous.time < 120000)
@@ -51,7 +50,8 @@ public final class TransferHostResolver implements AutoCloseable {
             ensureOpen();
             String cleanHost = NetHelper.stripIpv6Zone(candidate.address);
             String authority = NetHelper.formatAuthorityHost(cleanHost);
-            URL url = new URL("https://" + authority + ":48011/v1/ssh");
+            int companionPort = com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, computer.uuid, cleanHost);
+            URL url = new URL("https://" + authority + ":" + companionPort + "/v1/transfer/pair");
             Network network = NetHelper.getBindableLocalNetworkForAddress(context, cleanHost);
             for (;;) {
                 HttpsURLConnection connection = null;
@@ -63,14 +63,12 @@ public final class TransferHostResolver implements AutoCloseable {
                             .configurePairedCompanion(connection);
                     connection.setInstanceFollowRedirects(false);
                     connection.setConnectTimeout(3000); connection.setReadTimeout(3000);
-                    // The GET does not grant SSH access. A successful TLS handshake pins this host's identity.
-                    if (connection.getResponseCode() == 200) {
-                        if (computer.uuid != null && networkAtStart != null)
-                            recentRoutes.put(computer.uuid, new VerifiedRoute(computer, networkAtStart, candidate));
-                        return cleanHost;
-                    }
-                    last = new IOException("Host 辅助服务未就绪");
-                    break;
+                    // A pinned TLS handshake verifies the route. Pairing is performed by FileTransferClient.
+                    connection.connect();
+                    connection.getServerCertificates();
+                    if (computer.uuid != null && networkAtStart != null)
+                        recentRoutes.put(computer.uuid, new VerifiedRoute(computer, networkAtStart, candidate));
+                    return cleanHost;
                 } catch (IOException error) {
                     if (!closed && network != null && NetHelper.isNetworkBindingDenied(error)) {
                         NetHelper.noteDirectNetworkBindingDenied(network);

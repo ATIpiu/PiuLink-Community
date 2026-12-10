@@ -79,9 +79,23 @@
         if (error || (invite.hostKey.length && saved.length && ![saved isEqual:invite.hostKey])) {
             [request fail:@"主机身份与保存的配对记录不符。"]; return;
         }
-        if (invite.lanOnly && ![[PiuLinkInvite localAddresses:link] containsObject:request.gameStreamRoute]) {
-            [request fail:@"这台主机的邀请仅用于指定的局域网地址和端口。"];
-            return;
+        if (invite.lanOnly) {
+            NSArray<NSString *> *routes = [PiuLinkInvite localAddresses:link];
+            BOOL allowed = [routes containsObject:request.gameStreamRoute];
+            if (!allowed && saved.length && [saved isEqualToString:invite.hostKey]) {
+                // A paired host may publish a new port on the same invited LAN address.
+                // The subsequent connection still verifies the paired certificate and Host ID.
+                for (NSString *route in routes) {
+                    if ([request.address isEqualToString:[Utils addressPortStringToAddress:route]]) {
+                        allowed = YES;
+                        break;
+                    }
+                }
+            }
+            if (!allowed) {
+                [request fail:@"这台主机的邀请仅用于指定的局域网地址和端口。"];
+                return;
+            }
         }
         request.secret = invite.secret;
         request.pin = saved.length ? saved : invite.hostKey;

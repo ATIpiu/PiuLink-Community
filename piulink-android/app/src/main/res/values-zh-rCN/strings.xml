@@ -598,4 +598,10 @@
     <string name="pcview_auto_unlock_saved">已加密保存锁屏自动解锁密码。</string>
     <string name="pcview_auto_unlock_cleared">已清除锁屏自动解锁密码。</string>
     <string name="pcview_auto_unlock_save_failed">保存解锁密码失败。</string>
+    <string name="mic_host_unavailable">这台主机当前没有可用的虚拟麦克风。</string>
+    <string name="gamepad_mode_title">请求的主机手柄型号</string>
+    <string name="gamepad_mode_host">使用主机设置</string>
+    <string name="gamepad_mode_auto">按连接的手柄自动选择</string>
+    <string name="gamepad_mode_unavailable">主机未提供请求的手柄模式。本次使用主机设置。</string>
+    <string name="mic_checking_host">正在检查主机麦克风…</string>
 </resources>

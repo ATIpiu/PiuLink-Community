@@ -513,6 +513,11 @@ impl Sessions {
             registry: &self.registry,
             active: true,
         };
+        if !local_playback {
+            if let Some(sinks) = &self.audio_sinks {
+                crate::audio_route::require_silent_output(sinks)?;
+            }
+        }
         let stop = Arc::new(SessionStop::new(self.teardown_watchdog.as_ref()));
         let launch_app = launch.filter(|app| !app.desktop_only);
         let new_app = launch_app.map(|_| ApplicationSession::new(app_id, owner, &stop));
@@ -561,7 +566,7 @@ impl Sessions {
         transport.capture = capture.map(str::to_owned);
         transport.capture_adapter = video.adapter.clone();
         transport.encoder_options = video.encoder_options;
-        transport.input = self.input;
+        transport.input = self.input.with_client_gamepad(q.get("gamepad").map(String::as_str));
         transport.audio_route = self.audio_sinks.clone().map(|sinks| Route {
             sinks,
             local_playback,
@@ -768,7 +773,8 @@ impl Sessions {
         {
             thread::sleep(Duration::from_millis(20));
         }
-        true
+        streams.iter().all(|done| done.load(Ordering::Acquire)) &&
+            app.as_ref().is_none_or(|app| app.done.load(Ordering::Acquire))
     }
     pub fn with_live_capture<T>(
         &self,

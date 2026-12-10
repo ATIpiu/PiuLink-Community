@@ -26,7 +26,7 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use display::{Inventory, Lease, Mode, PrepareError, COMPANION_PORT};
+use display::{Inventory, Lease, Mode, PrepareError};
 use pipe::{EnginePipe, ReadStatus};
 pub(crate) use player::edit_key_mappings;
 use player::{Player, StartOutcome};
@@ -47,15 +47,16 @@ impl<'a> InviteAccess<'a> {
             host_id: route.host_id(),
             host_key: route.host_key(),
             secret: route.access_secret(),
-            companion_port: None,
+            companion_port: route.forwarded_companion_port(),
         }
     }
 }
 
-pub(crate) fn display_inventory(address: &str, cancel: &AtomicBool) -> Result<Inventory, String> {
+pub(crate) fn display_inventory(address: &str, forwarded_port: Option<u16>, cancel: &AtomicBool) -> Result<Inventory, String> {
+    let host = PairedHost::discover_cancellable(address, Some(cancel))?;
     Inventory::read(
-        &PairedHost::discover_cancellable(address, Some(cancel))?,
-        COMPANION_PORT,
+        &host,
+        forwarded_port.unwrap_or(host.companion_port()),
         Instant::now() + Duration::from_secs(15),
         cancel,
     )
@@ -69,11 +70,12 @@ pub(crate) struct StreamRequest<'a> {
     pub settings: &'a StreamSettings,
     pub privacy: bool,
     pub label: Option<&'a str>,
-    pub unlock_credential: Option<&'a str>,
+    pub unlock_profile: Option<Uuid>,
     pub invite: Option<InviteAccess<'a>>,
     pub auto_reconnect: bool,
     pub report_route_failure: bool,
     pub reconnect_to: Option<&'a RecoveryPeer>,
+    pub expected_host: Option<Uuid>,
     pub paired_route: Option<&'a PairedHost>,
     pub reconfigure: Option<&'a ReconfigureControl>,
     pub reconfigure_app_id: Option<u32>,
@@ -300,6 +302,9 @@ fn run_stream(
             Err(error) => return Err(error),
         },
     };
+    if request.expected_host.is_some_and(|expected| announcement.host_id.parse::<Uuid>().ok() != Some(expected)) {
+        return Err(crate::devices::routes::WRONG_HOST.into());
+    }
     let reconnected_host = if let Some(expected) = request
         .reconnect_to
         .filter(|_| request.paired_route.is_none())
@@ -320,7 +325,7 @@ fn run_stream(
     let port = request
         .invite
         .and_then(|invite| invite.companion_port)
-        .unwrap_or(COMPANION_PORT);
+        .unwrap_or(announcement.companion_port);
     let authorize = || {
         (request.on_progress)("正在验证主机授权…");
         access::authorize(
@@ -345,8 +350,24 @@ fn run_stream(
             &newly_paired
         }
     };
-    if let Some(credential) = request.unlock_credential {
-        host.trigger_auto_unlock(credential, Some(cancel));
+    if permit.is_none() && request.invite.is_none() && !announcement.device_access {
+        if let Some(has_vdd) = launch::foundation_display_support(host, cancel)? {
+            if request.display.is_some() || request.settings.extras.gather_windows || request.settings.extras.display_scale_percent != 0 {
+                return Err("该主机使用 Sunshine 显示策略。请在本机选择自动显示器并关闭 PiuLink 的窗口集中和缩放。".into());
+            }
+            if request.privacy && !has_vdd {
+                return Err("Sunshine 主机没有公布虚拟显示驱动支持，无法启动隐私屏。".into());
+            }
+            let lease = Lease::foundation(host, port, request.privacy);
+            return playback(&player, &lease, &address, app, &request, mode, label, false, prompts, cancel);
+        }
+    }
+    // Only a route already authenticated with the profile's original certificate
+    // can receive a saved login credential. Re-pairing can proceed without it.
+    if let (Some(profile), Some(verified), Some(peer_id)) = (request.unlock_profile, request.paired_route, request.expected_host) {
+        if let Ok(Some(credential)) = crate::devices::unlock_store::load(profile, peer_id, verified.pinned_host_fingerprint()) {
+            verified.trigger_auto_unlock(&credential, Some(cancel));
+        }
     }
     (request.on_progress)("正在准备主机显示器…");
     let inventory = Inventory::read(host, port, Instant::now() + Duration::from_secs(15), cancel)
@@ -452,6 +473,7 @@ fn playback(
     cancelled(cancel)?;
     (request.on_progress)("正在等待远端画面…");
     let mut session = player.launch(&parameters, &pipe, live, request.auto_reconnect)?;
+    let foundation = lease.id.is_empty().then(|| microphone::foundation::Session::new(parameters.ri_key, parameters.ri_key_id as u32));
     drop(parameters);
     let startup = session
         .startup(&mut pipe, cancel)
@@ -471,10 +493,9 @@ fn playback(
     let stopped = AtomicBool::new(false);
     thread::scope(|scope| {
         let stop = &stopped;
-        let clipboard_thread = settings
-            .share_clipboard
+        let clipboard_thread = (settings.share_clipboard && !lease.id.is_empty())
             .then(|| scope.spawn(|| clipboard::sync(lease, prompts, stop)));
-        let control_thread = scope.spawn(move || control(pipe, lease, live, settings, stop));
+        let control_thread = scope.spawn(move || control(pipe, lease, live, settings, foundation.as_ref(), stop));
         if let Ok(host_id) = Uuid::parse_str(lease.host.host_id()) {
             (request.on_frame)(application.clone(), host_id);
         }
@@ -518,6 +539,7 @@ fn control(
     lease: &Lease<'_>,
     live: bool,
     settings: &StreamSettings,
+    foundation: Option<&microphone::foundation::Session>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     pipe.send(
@@ -535,7 +557,7 @@ fn control(
             let stop = &stop_probing;
             scope.spawn(move || microphone::demand::poll(lease, demand_events, confirmed, stop));
         }
-        let start_microphone = |automatic: bool| {
+        let start_microphone = |automatic: bool, port: Option<u16>| {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_capture = Arc::clone(&stop);
             let events = events.clone();
@@ -544,8 +566,11 @@ fn control(
                     lease,
                     &stop_capture,
                     automatic.then_some(confirmed),
+                    foundation.zip(port),
                     |device| {
-                        let detail = if device.is_empty() {
+                        let detail = if foundation.is_some() {
+                            "正在发送麦克风音频（Sunshine 未提供接收回执）".into()
+                        } else if device.is_empty() {
                             "麦克风正在共享".into()
                         } else {
                             format!("麦克风正在共享 · {device}")
@@ -596,7 +621,7 @@ fn control(
                         && confirmed.load(Ordering::Acquire)
                     {
                         send_microphone_status(&mut pipe, "starting", "正在开启麦克风", cancel)?;
-                        active = Some(start_microphone(true));
+                        active = Some(start_microphone(true, None));
                     }
                     wait(cancel, Duration::from_millis(25))?;
                 }
@@ -609,8 +634,9 @@ fn control(
                         return Err("播放器的串流控制协议版本不受支持。".into());
                     }
                     match message.microphone_requested {
-                        Some(true) if active.is_none() && !lease.id.is_empty() => {
-                            active = Some(start_microphone(false));
+                        Some(true) if active.is_some() => {}
+                        Some(true) if !lease.id.is_empty() || (foundation.is_some() && message.microphone_port.is_some_and(|port| port != 0)) => {
+                            active = Some(start_microphone(false, message.microphone_port));
                         }
                         Some(true) if lease.id.is_empty() => send_microphone_status(
                             &mut pipe,
@@ -673,6 +699,7 @@ struct Telemetry {
     #[serde(default)]
     display_menu_supported: bool,
     microphone_requested: Option<bool>,
+    microphone_port: Option<u16>,
 }
 
 fn cancelled(cancel: &AtomicBool) -> Result<(), String> {

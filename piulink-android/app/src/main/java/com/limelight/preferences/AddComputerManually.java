@@ -1,5 +1,7 @@
 package com.limelight.preferences;
 
+import androidx.core.content.ContextCompat;
+
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InterfaceAddress;
@@ -626,6 +628,6 @@ public class AddComputerManually extends ThemedActivity {
 
     private void showPasswordHelp(int message) {
         passwordHelp.setText(message == 0 ? R.string.access_password_hint : message);
-        passwordHelp.setTextColor(getColor(message == 0 ? R.color.piulink_text_secondary : R.color.piulink_danger));
+        passwordHelp.setTextColor(ContextCompat.getColor(AddComputerManually.this, message == 0 ? R.color.piulink_text_secondary : R.color.piulink_danger));
     }
 }

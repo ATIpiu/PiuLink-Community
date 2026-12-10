@@ -27,7 +27,6 @@ use zeroize::Zeroizing;
 mod directory;
 use directory::{is_directory_header, Kind, TemporaryArchive};
 
-const COMPANION_PORT: u16 = 48011;
 const STANDARD_PORT: u16 = 48012;
 const DESKTOP_PORT: u16 = 48013;
 const GAMESTREAM_PORT: u16 = 48989;
@@ -149,6 +148,14 @@ impl FileSession {
         Self::from_paired(host, tunnel)
     }
 
+    fn companion_port(&self) -> u16 {
+        if self.tunnel.is_some() {
+            crate::native_session::COMPANION_PORT
+        } else {
+            self.host.companion_port()
+        }
+    }
+
     pub(crate) fn from_paired(host: PairedHost, tunnel: Option<FileRoute>) -> Result<Self, String> {
         let loopback = host
             .host()
@@ -223,7 +230,7 @@ impl FileSession {
         cancelled: &AtomicBool,
         progress: impl FnMut(FileSendProgress),
     ) -> Result<(), String> {
-        self.send_via(COMPANION_PORT, paths, cancelled, progress)
+        self.send_via(self.companion_port(), paths, cancelled, progress)
     }
 
     fn send_via(
@@ -333,14 +340,16 @@ impl FileSession {
             .local_addr()
             .map_err(|error| error.to_string())?
             .port();
-        let token = self.bind_receiver(COMPANION_PORT, port, cancelled)?;
+        let companion_port = self.companion_port();
+        let token = self.bind_receiver(companion_port, port, cancelled)?;
+        check_cancelled(cancelled)?;
         let stopping = Arc::new(AtomicBool::new(false));
         let worker = ReceiverWorker {
             tls,
             stopping: Arc::clone(&stopping),
             inbox,
             session: self,
-            companion_port: COMPANION_PORT,
+            companion_port,
             port,
             token: Mutex::new(token),
             saved,
@@ -972,7 +981,7 @@ mod tests {
         let live = AtomicBool::new(false);
         let mut final_event = None;
         client
-            .send_via(auth_addr.port(), &[input], &live, |event| {
+            .send(&[input], &live, |event| {
                 final_event = Some(event)
             })
             .unwrap();

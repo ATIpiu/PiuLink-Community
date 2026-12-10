@@ -146,9 +146,9 @@ public sealed partial class HostCompanionClient : IDisposable
         }
         return request;
     }
-    public async Task<string> PrepareAsync(HostEndpoint endpoint, HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit = null) {
+    public async Task<string> PrepareAsync(HostEndpoint endpoint, HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit = null, Guid? scopedRequest = null) {
         using var paired = await OpenPairedAsync(endpoint, token);
-        return await PrepareAsync(endpoint, paired?.CompanionPort ?? DefaultPort, paired?.Client ?? _http, null, display, profile, token, accessPermit, registerForEngine: true);
+        return await PrepareAsync(endpoint, paired?.CompanionPort ?? DefaultPort, paired?.Client ?? _http, null, display, profile, token, accessPermit, registerForEngine: scopedRequest == null, scopedRequest: scopedRequest);
     }
 
     public Task<string> PrepareAsync(Streaming.GameStreamSessionControl control, HostDisplay? display, StreamProfile profile,
@@ -156,9 +156,9 @@ public sealed partial class HostCompanionClient : IDisposable
         PrepareAsync(control.Endpoint, control.CompanionPort, control.Client, control, display, profile, token, accessPermit, registerForEngine);
 
     private static async Task<string> PrepareAsync(HostEndpoint endpoint, int port, HttpClient http, Streaming.GameStreamSessionControl? control,
-        HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit, bool registerForEngine) {
+        HostDisplay? display, StreamProfile profile, CancellationToken token, string? accessPermit, bool registerForEngine, Guid? scopedRequest = null) {
         var selection = Selection(display, profile);
-        string sessionId = Guid.NewGuid().ToString();
+        string sessionId = (scopedRequest ?? Guid.NewGuid()).ToString();
         selection["requestId"] = sessionId;
         if (accessPermit != null) selection["accessPermit"] = accessPermit;
         control?.RememberPreparedRequest(sessionId);
@@ -738,6 +738,10 @@ public sealed partial class HostCompanionClient : IDisposable
 
     public async Task AbortAsync(HostEndpoint endpoint) {
         if (!Streaming.GameStreamHttpClient.PreparedRequests.TryRemove(endpoint.Host, out var id)) return;
+        await AbortAsync(endpoint, id);
+    }
+
+    public async Task AbortAsync(HostEndpoint endpoint, string id) {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         using var paired = await OpenPairedAsync(endpoint, timeout.Token);
         await AbortRequestAsync(endpoint, paired?.CompanionPort ?? DefaultPort, id, paired?.Client ?? _http, timeout.Token);

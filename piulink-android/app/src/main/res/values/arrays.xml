@@ -170,4 +170,11 @@
         <item>50</item><item>75</item><item>100</item><item>150</item>
         <item>200</item><item>300</item><item>400</item>
     </string-array>
+    <string-array name="host_gamepad_names">
+        <item>@string/gamepad_mode_host</item><item>@string/gamepad_mode_auto</item>
+        <item>Xbox 360</item><item>DualShock 4</item>
+    </string-array>
+    <string-array name="host_gamepad_values" translatable="false">
+        <item>host</item><item>auto</item><item>x360</item><item>ds4</item>
+    </string-array>
 </resources>

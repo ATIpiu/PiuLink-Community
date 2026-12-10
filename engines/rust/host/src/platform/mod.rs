@@ -45,7 +45,7 @@ pub trait HostPlatformBackend: Send + Sync {
     fn os_name(&self) -> &'static str;
     fn enumerate_displays(&self) -> Vec<DisplayInfo>;
     fn spawn_ffmpeg_annexb(&self, req: &VideoCaptureRequest) -> Result<Child>;
-    fn open_input_sink(&self) -> Box<dyn InputSink>;
+    fn open_input_sink(&self, video: [u32; 2]) -> Box<dyn InputSink>;
     fn is_screen_locked(&self) -> bool {
         false
     }
@@ -129,7 +129,7 @@ pub fn active_backend() -> Box<dyn HostPlatformBackend> {
         fn spawn_ffmpeg_annexb(&self, _req: &VideoCaptureRequest) -> Result<Child> {
             anyhow::bail!("Unsupported host capture OS")
         }
-        fn open_input_sink(&self) -> Box<dyn InputSink> {
+        fn open_input_sink(&self, _: [u32; 2]) -> Box<dyn InputSink> {
             Box::new(NoopInput)
         }
     }

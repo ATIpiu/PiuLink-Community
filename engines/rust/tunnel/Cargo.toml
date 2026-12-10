@@ -38,6 +38,7 @@ socket2 = "0.6"
 subtle = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "io-util", "sync", "macros", "signal"] }
+url = "2"
 ureq = { version = "3.5", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 webrtc-ice = "0.17.3"

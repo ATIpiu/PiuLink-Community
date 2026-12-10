@@ -478,6 +478,8 @@ public sealed partial class MainWindow
         var stopServiceButton = new Button { Content = "停止服务" };
         var restartServiceButton = new Button { Content = "重启服务" };
         var viewDiagnosticsButton = new Button { Content = "日志与 Doctor" };
+        var virtualDevicesButton = new Button { Content = "虚拟屏、麦克风与手柄" };
+        virtualDevicesButton.Click += async (_, _) => await ShowLinuxVirtualDevicesAsync();
         var disconnectStreamButton = new Button { Content = "断开当前串流" };
         var transferButton = new Button { Content = "文件传输" };
         var inboxButton = new Button { Content = "打开收件目录" };
@@ -642,6 +644,7 @@ public sealed partial class MainWindow
             stopServiceButton.IsEnabled = isLinux && !state.Busy && state.ServiceState == "active";
             restartServiceButton.IsEnabled = isLinux && !state.Busy;
             viewDiagnosticsButton.IsEnabled = !state.Busy;
+            virtualDevicesButton.IsEnabled = state.Available && !state.Busy;
             disconnectStreamButton.IsEnabled = state.Available && state.EngineReady && !state.Busy;
             transferButton.IsEnabled = hasTool && !state.Busy;
             inboxButton.IsEnabled = !string.IsNullOrWhiteSpace(state.Inbox);
@@ -704,7 +707,7 @@ public sealed partial class MainWindow
                 Children =
                 {
                     LinuxButtonBar(3, startServiceButton, stopServiceButton, restartServiceButton),
-                    LinuxButtonBar(2, refreshStatusButton, viewDiagnosticsButton, disconnectStreamButton, transferButton, inboxButton, checkHostUpdateButton),
+                    LinuxButtonBar(2, refreshStatusButton, viewDiagnosticsButton, disconnectStreamButton, transferButton, inboxButton, checkHostUpdateButton, virtualDevicesButton),
                 }
             });
 
@@ -782,6 +785,94 @@ public sealed partial class MainWindow
 
         page.Children.Add(grid);
         return page;
+    }
+
+    private async Task ShowLinuxVirtualDevicesAsync()
+    {
+        var body = new StackPanel { Margin = new Thickness(20), Spacing = 10 };
+        var dialog = new Window {
+            Title = "本机虚拟设备", Width = 440, SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, Content = body,
+        };
+        body.Children.Add(new TextBlock {
+            Text = "修改会保存到本机，下次启动被控服务时生效。",
+            TextWrapping = TextWrapping.Wrap,
+        });
+        using var lifetimeDialog = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        dialog.Closed += (_, _) => lifetimeDialog.Cancel();
+        var token = lifetimeDialog.Token;
+
+        async Task AddSetting(string command, string label, string[]? modes)
+        {
+            Control editor;
+            Func<string> read;
+            Action<string> show;
+            if (modes is null)
+            {
+                var size = new TextBox { Watermark = "1920x1080", MaxLength = 9 };
+                editor = size;
+                read = () => size.Text?.Trim() ?? "";
+                show = value => size.Text = value;
+            }
+            else
+            {
+                var picker = new ComboBox { ItemsSource = modes };
+                editor = picker;
+                read = () => picker.SelectedItem as string ?? "";
+                show = value => picker.SelectedItem = value;
+            }
+            var result = new TextBlock { Text = "正在读取…", TextWrapping = TextWrapping.Wrap };
+            var save = new Button { Content = "保存", IsEnabled = false };
+            body.Children.Add(new TextBlock { Text = label });
+            body.Children.Add(Flow(editor, save));
+            body.Children.Add(result);
+
+            async Task<string> ReadBack()
+            {
+                var probe = await RunLinuxHostCliAsync([command], token);
+                string value = probe.Stdout.Trim();
+                bool valid = modes is null
+                    ? System.Text.RegularExpressions.Regex.IsMatch(value, @"^[1-9][0-9]{2,3}x[1-9][0-9]{2,3}$")
+                    : modes.Contains(value, StringComparer.Ordinal);
+                if (probe.ExitCode != 0 || !valid) throw new IOException("当前本机 Host 未提供此设置。");
+                return value;
+            }
+            save.Click += async (_, _) =>
+            {
+                string requested = read();
+                save.IsEnabled = false;
+                try
+                {
+                    var write = await RunLinuxHostCliAsync([command, requested], token);
+                    if (write.ExitCode != 0) throw new IOException(FirstMeaningfulLine(write.Stderr) ?? "Host 拒绝了此设置。");
+                    string saved = await ReadBack();
+                    show(saved);
+                    result.Text = saved == requested ? "已保存，下次启动被控服务时生效。" : "回读设置与请求不一致。";
+                }
+                catch (Exception error) when (error is IOException or Win32Exception or OperationCanceledException)
+                {
+                    if (!token.IsCancellationRequested) result.Text = error.Message;
+                }
+                finally { if (!token.IsCancellationRequested) save.IsEnabled = true; }
+            };
+            try
+            {
+                show(await ReadBack());
+                result.Text = "";
+                save.IsEnabled = true;
+            }
+            catch (Exception error) when (error is IOException or Win32Exception or OperationCanceledException)
+            {
+                if (!token.IsCancellationRequested) result.Text = error.Message;
+                editor.IsEnabled = false;
+            }
+        }
+
+        var shown = dialog.ShowDialog(this);
+        await Task.WhenAll(AddSetting("headless-size", "无屏桌面分辨率", null),
+            AddSetting("microphone", "接收串流麦克风", ["off", "on"]),
+            AddSetting("gamepad", "虚拟手柄类型", ["auto", "xone", "ds5", "switch", "off"]));
+        await shown;
     }
 
     private Control CreateLinuxClientPortCard()

@@ -1,5 +1,7 @@
 package com.limelight.piulink;
 
+import androidx.core.content.ContextCompat;
+
 import android.app.Activity;
 import android.graphics.drawable.GradientDrawable;
 import android.view.*;
@@ -28,7 +30,7 @@ public final class HomeTabs {
         boolean rail = touch && config.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
                 && config.screenWidthDp >= 600;
         shell.setOrientation(rail ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
-        shell.setBackgroundColor(activity.getColor(R.color.piulink_background));
+        shell.setBackgroundColor(ContextCompat.getColor(activity, R.color.piulink_background));
         FrameLayout deck = new FrameLayout(activity);
         settings = new SettingsPanel(activity);
         pages[1] = settings;
@@ -39,24 +41,24 @@ public final class HomeTabs {
             shell.addView(bar, new LinearLayout.LayoutParams(dp(96), -1));
             ImageView mark = new ImageView(activity);
             mark.setImageResource(R.drawable.ic_piulink_mark);
-            mark.setColorFilter(activity.getColor(R.color.home_ink));
+            mark.setColorFilter(ContextCompat.getColor(activity, R.color.home_ink));
             mark.setContentDescription(activity.getString(R.string.piulink_home_title));
             mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
             mark.setScaleType(ImageView.ScaleType.FIT_CENTER);
             mark.setPadding(dp(23), dp(16), dp(23), dp(16));
             bar.addView(mark, new LinearLayout.LayoutParams(-1, dp(78)));
             View edge = new View(activity);
-            edge.setBackgroundColor(activity.getColor(R.color.airbuddy_glass_rim_subtle));
+            edge.setBackgroundColor(ContextCompat.getColor(activity, R.color.airbuddy_glass_rim_subtle));
             shell.addView(edge, new LinearLayout.LayoutParams(dp(1), -1));
             shell.addView(deck, new LinearLayout.LayoutParams(0, -1, 1));
         } else {
             shell.addView(deck, new LinearLayout.LayoutParams(-1, 0, 1));
             View topEdge = new View(activity);
-            topEdge.setBackgroundColor(activity.getColor(R.color.airbuddy_glass_rim_subtle));
+            topEdge.setBackgroundColor(ContextCompat.getColor(activity, R.color.airbuddy_glass_rim_subtle));
             shell.addView(topEdge, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
             bar.setElevation(dp(4));
         }
-        bar.setBackgroundColor(activity.getColor(R.color.piulink_rail));
+        bar.setBackgroundColor(ContextCompat.getColor(activity, R.color.piulink_rail));
         int[] titles = {R.string.nav_computers, R.string.settings_label};
         int[] images = {R.drawable.ic_computer, R.drawable.ic_settings};
         android.util.TypedValue ripple = new android.util.TypedValue();

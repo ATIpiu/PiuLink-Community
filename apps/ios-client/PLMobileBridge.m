@@ -37,7 +37,7 @@ extern int pl_mobile_prepare_desktop_on_display_at(const char *, uint16_t, const
 extern int pl_mobile_abort_desktop_at(const char *, uint16_t, const char *, const uint8_t *, size_t,
     const uint8_t *, size_t, const char *, char **);
 extern char *pl_mobile_check_update(const char *, const char *, char **);
-extern char *pl_mobile_prepare_update(const char *, const char *, const char *, const char *, char **);
+extern char *pl_mobile_prepare_confirmed_update(const char *, const char *, const char *, const char *, const char *, const char *, char **);
 
 static NSString *PLTakeRustString(char *raw) {
     if (!raw) return nil;
@@ -471,8 +471,10 @@ NSString *MobileCheckUpdate(NSString *channel, NSString *installed, NSError **er
     return PLTakeReply(raw, rawError, error);
 }
 
-NSString *MobilePrepareUpdate(NSString *channel, NSString *installed, NSString *cache, NSString *seed, NSError **error) {
+NSString *MobilePrepareConfirmedUpdate(NSString *channel, NSString *installed, NSString *cache, NSString *seed,
+    NSString *version, NSString *sha256, NSError **error) {
     char *rawError = NULL;
-    char *raw = pl_mobile_prepare_update(channel.UTF8String, installed.UTF8String, cache.UTF8String, seed.UTF8String, &rawError);
+    char *raw = pl_mobile_prepare_confirmed_update(channel.UTF8String, installed.UTF8String, cache.UTF8String,
+        seed.UTF8String, version.UTF8String, sha256.UTF8String, &rawError);
     return PLTakeReply(raw, rawError, error);
 }

@@ -16,7 +16,7 @@ groups = ["视频", "音频", "振动", "手柄", "USB 驱动", "屏幕控制器
           "后处理", "性能与调试", "界面", "备份与恢复", "关于"]
 toggles = {
     "视频": ["启用远程串流设置", "开流前自动选码率", "串流中自动调节码率"],
-    "音频": ["主机同时播放音频", "空间音频", "音频兼容模式"],
+    "音频": ["两端同时播放声音", "空间音频", "音频兼容模式"],
     "振动": ["振动反馈", "音频振动"],
     "手柄": ["多手柄输入", "翻转 A/B X/Y", "手柄运动传感器", "设备运动传感器回退", "手柄触摸板作鼠标"],
     "屏幕控制器": ["显示屏幕控制器", "显示屏幕键盘"],
@@ -123,5 +123,6 @@ for name in groups:
     print(name, flush=True)
 
 
-if any(row.get("unchanged") for row in results.values()):
-    raise SystemExit("Some settings did not change; see the output JSON")
+if any(row.get("unchanged") for row in results.values()) or \
+        "两端同时播放声音" not in results["音频"].get("toggleRoundTrips", []):
+    raise SystemExit("Settings coverage or toggle round-trip failed; see the output JSON")

@@ -1531,6 +1531,7 @@ impl Sender {
 }
 
 struct VideoTxJob {
+    completion: Option<mpsc::Sender<()>>,
     to: SocketAddr,
     frame: EncodedFrame,
     captured: Option<Instant>,
@@ -1576,6 +1577,9 @@ impl VideoTx {
                         }
                         break;
                     }
+                    if let Some(completion) = job.completion {
+                        let _ = completion.send(());
+                    }
                 }
             })
             .context("spawning video transmit worker")?;
@@ -1601,6 +1605,7 @@ impl VideoTx {
         frame: EncodedFrame,
         captured: Option<Instant>,
         mode: Mode,
+        confirm_send: bool,
     ) -> Result<()> {
         if let Ok(slot) = self.error.lock() {
             if let Some(err) = slot.as_deref() {
@@ -1609,13 +1614,22 @@ impl VideoTx {
         }
         let next = self.next_wire_frame(&frame)?;
         let tx = self.tx.as_ref().context("video transmit worker closed")?;
-        if tx.send(VideoTxJob { to, frame, captured, mode }).is_err() {
+        let (completion, receipt) = if confirm_send {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        if tx.send(VideoTxJob { to, frame, captured, mode, completion }).is_err() {
             if let Ok(slot) = self.error.lock() {
                 if let Some(err) = slot.as_deref() {
                     anyhow::bail!("video transmit worker failed: {err}");
                 }
             }
             anyhow::bail!("video transmit worker exited");
+        }
+        if let Some(receipt) = receipt {
+            receipt.recv().context("video transmit worker did not send the frame")?;
         }
         self.frame = next;
         Ok(())
@@ -1956,7 +1970,7 @@ pub fn stream(
                     let next_wire = video_tx.next_wire_frame(&keyframe)?;
                     let target_update = keyframe.target_update;
                     next.sent(&keyframe, next_wire);
-                    video_tx.enqueue(addr, keyframe, captured, next_mode)?;
+                    video_tx.enqueue(addr, keyframe, captured, next_mode, true)?;
                     if let Some(kbps) = target_update {
                         rates.reply(1, kbps, &control, key)?;
                     }
@@ -2021,7 +2035,7 @@ pub fn stream(
                     let target_update = frame.target_update;
                     let is_key = frame.key;
                     capture.sent(&frame, next_wire);
-                    video_tx.enqueue(addr, frame, captured, mode)?;
+                    video_tx.enqueue(addr, frame, captured, mode, !first_sent)?;
                     if let Some(ack) = rate_ack {
                         if capture.rate_request.is_some() {
                             capture.rate_applied(ack, &mut mode)?;
@@ -2092,6 +2106,43 @@ pub(crate) const TEST_STEREO_SDP: &str = "a=x-nv-audio.surround.channelMask:3\r\
 #[cfg(test)]
 mod tests {
     use super::{TEST_STEREO_SDP as SDP, *};
+
+    #[test]
+    fn video_tx_confirms_socket_write_before_committing_keyframe() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = UdpSocket::bind("127.0.0.1:0").unwrap();
+        target.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let epoch = Instant::now();
+        let sender = Sender {
+            source: socket.local_addr().unwrap().ip(),
+            timer: crate::network_send::Timer::open().unwrap(),
+            next_frame_start: epoch,
+            epoch,
+            last_presentation: epoch,
+            seq: 0,
+            frame: 1,
+            cipher: VideoCipher::new(&[0u8; 16]).unwrap(),
+            slab: Vec::new(),
+            uso_supported: None,
+        };
+        let mut tx = VideoTx::spawn(sender, socket).unwrap();
+        let mode = Mode::from_sdp(SDP, None, None).unwrap();
+        let frame = || EncodedFrame {
+            data: vec![0, 0, 1, 0x65, 1],
+            key: true,
+            recovered: false,
+            native_index: None,
+            skipped_before: 0,
+            pts: None,
+            rate_ack: None,
+            target_update: None,
+        };
+        tx.enqueue(target.local_addr().unwrap(), frame(), None, mode, true).unwrap();
+        assert!(target.recv(&mut [0u8; 1472]).unwrap() > 0);
+        let previous = tx.frame;
+        assert!(tx.enqueue("[::1]:1".parse().unwrap(), frame(), None, mode, true).is_err());
+        assert_eq!(tx.frame, previous);
+    }
 
     #[test]
     fn native_queue_overflow_requests_one_idr_during_client_cooldown() {

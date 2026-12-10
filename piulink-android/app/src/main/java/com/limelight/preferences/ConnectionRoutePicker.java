@@ -1,5 +1,7 @@
 package com.limelight.preferences;
 
+import androidx.core.content.ContextCompat;
+
 import com.limelight.utils.TouchDialog;
 
 import android.app.Activity;
@@ -69,7 +71,7 @@ public final class ConnectionRoutePicker {
         TextView view = new TextView(activity);
         view.setText(message);
         view.setTextSize(sp);
-        view.setTextColor(activity.getColor(color));
+        view.setTextColor(ContextCompat.getColor(activity, color));
         return view;
     }
 
@@ -153,8 +155,8 @@ public final class ConnectionRoutePicker {
             input.setSelectAllOnFocus(true);
             input.setHint(title);
             input.setBackgroundResource(R.drawable.bg_text_field);
-            input.setTextColor(activity.getColor(R.color.piulink_text_primary));
-            input.setHintTextColor(activity.getColor(R.color.piulink_text_secondary));
+            input.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
+            input.setHintTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
             input.setPadding(dp(16), dp(14), dp(16), dp(14));
             LinearLayout area = new LinearLayout(activity);
             area.setPadding(dp(20), dp(8), dp(20), dp(4));

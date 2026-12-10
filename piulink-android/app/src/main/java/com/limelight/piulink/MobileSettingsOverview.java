@@ -1,5 +1,7 @@
 package com.limelight.piulink;
 
+import androidx.core.content.ContextCompat;
+
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -92,7 +94,7 @@ final class MobileSettingsOverview extends LinearLayout {
             choice.setMinimumHeight(dp(40));
             choice.setPadding(dp(4), 0, dp(4), 0);
             choice.setStateListAnimator(null);
-            choice.setTextColor(activity.getColorStateList(R.color.settings_mode_text));
+            choice.setTextColor(ContextCompat.getColorStateList(activity, R.color.settings_mode_text));
             choice.setBackgroundResource(R.drawable.bg_settings_mode);
             FluidMotion.installPressSpring(choice);
             choice.setOnClickListener(v -> {
@@ -257,13 +259,13 @@ final class MobileSettingsOverview extends LinearLayout {
             GradientDrawable bg = new GradientDrawable();
             bg.setCornerRadius(999 * density);
             if (active) {
-                bg.setColor(activity.getColor(R.color.piulink_blue));
+                bg.setColor(ContextCompat.getColor(activity, R.color.piulink_blue));
             } else {
-                bg.setColor(activity.getColor(R.color.piulink_surface_secondary));
-                bg.setStroke(Math.max(1, Math.round(density)), activity.getColor(R.color.airbuddy_input_rim));
+                bg.setColor(ContextCompat.getColor(activity, R.color.piulink_surface_secondary));
+                bg.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(activity, R.color.airbuddy_input_rim));
             }
             quickBitrateChips[i].setBackground(bg);
-            quickBitrateChips[i].setTextColor(activity.getColor(active ? R.color.piulink_on_accent : R.color.piulink_text_primary));
+            quickBitrateChips[i].setTextColor(ContextCompat.getColor(activity, active ? R.color.piulink_on_accent : R.color.piulink_text_primary));
         }
 
         soundValue.setText(PreferenceConfiguration.getAudioConfigurationLabel(activity));
@@ -288,19 +290,19 @@ final class MobileSettingsOverview extends LinearLayout {
         tile.setActivated(on);
         GradientDrawable surface = new GradientDrawable();
         surface.setCornerRadius(dp(18));
-        surface.setColor(activity.getColor(on ? R.color.piulink_surface_secondary : R.color.piulink_surface));
+        surface.setColor(ContextCompat.getColor(activity, on ? R.color.piulink_surface_secondary : R.color.piulink_surface));
         surface.setStroke(Math.max(1, dp(1)),
-                activity.getColor(on ? R.color.airbuddy_input_rim : R.color.airbuddy_glass_rim_subtle));
+                ContextCompat.getColor(activity, on ? R.color.airbuddy_input_rim : R.color.airbuddy_glass_rim_subtle));
         tile.setBackground(surface);
 
         state.setText(on ? R.string.settings_on_state : R.string.settings_off_state);
-        state.setTextColor(activity.getColor(on ? R.color.piulink_text_primary : R.color.piulink_text_secondary));
-        icon.setColorFilter(activity.getColor(on ? R.color.piulink_on_accent : R.color.piulink_text_secondary));
+        state.setTextColor(ContextCompat.getColor(activity, on ? R.color.piulink_text_primary : R.color.piulink_text_secondary));
+        icon.setColorFilter(ContextCompat.getColor(activity, on ? R.color.piulink_on_accent : R.color.piulink_text_secondary));
         GradientDrawable badge = new GradientDrawable();
         badge.setCornerRadius(dp(11));
-        badge.setColor(activity.getColor(on ? R.color.piulink_blue : R.color.piulink_surface_secondary));
+        badge.setColor(ContextCompat.getColor(activity, on ? R.color.piulink_blue : R.color.piulink_surface_secondary));
         badge.setStroke(Math.max(1, dp(1)),
-                activity.getColor(on ? R.color.piulink_blue : R.color.airbuddy_input_rim));
+                ContextCompat.getColor(activity, on ? R.color.piulink_blue : R.color.airbuddy_input_rim));
         icon.setBackground(badge);
     }
 
@@ -432,7 +434,7 @@ final class MobileSettingsOverview extends LinearLayout {
         top.addView(new Space(activity), new LayoutParams(0, dp(1), 1));
         ImageView arrow = new ImageView(activity);
         arrow.setImageResource(R.drawable.ic_section_next);
-        arrow.setColorFilter(activity.getColor(R.color.piulink_text_secondary));
+        arrow.setColorFilter(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
         arrow.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         top.addView(arrow, new LayoutParams(dp(12), dp(12)));
         tile.addView(top, new LayoutParams(-1, -2));
@@ -459,11 +461,11 @@ final class MobileSettingsOverview extends LinearLayout {
     private ImageView squircleGlyph(int iconRes, int tintColorRes) {
         ImageView glyph = new ImageView(activity);
         glyph.setImageResource(iconRes);
-        glyph.setColorFilter(activity.getColor(tintColorRes));
+        glyph.setColorFilter(ContextCompat.getColor(activity, tintColorRes));
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(10));
-        bg.setColor(activity.getColor(R.color.piulink_surface_secondary));
-        bg.setStroke(Math.max(1, dp(1)), activity.getColor(R.color.airbuddy_input_rim));
+        bg.setColor(ContextCompat.getColor(activity, R.color.piulink_surface_secondary));
+        bg.setStroke(Math.max(1, dp(1)), ContextCompat.getColor(activity, R.color.airbuddy_input_rim));
         glyph.setBackground(bg);
         int pad = dp(7);
         glyph.setPadding(pad, pad, pad, pad);
@@ -504,14 +506,14 @@ final class MobileSettingsOverview extends LinearLayout {
         ImageView arrow = new ImageView(activity);
         arrow.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         arrow.setImageResource(R.drawable.ic_section_next);
-        arrow.setColorFilter(activity.getColor(R.color.piulink_text_secondary));
+        arrow.setColorFilter(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
         line.addView(arrow, new LayoutParams(dp(13), dp(13)));
 
         wrapper.addView(line, new LayoutParams(-1, -2));
 
         if (showBottomDivider) {
             View divider = new View(activity);
-            divider.setBackgroundColor(activity.getColor(R.color.airbuddy_inner_divider));
+            divider.setBackgroundColor(ContextCompat.getColor(activity, R.color.airbuddy_inner_divider));
             LayoutParams divParams = new LayoutParams(-1, 1);
             divParams.setMarginStart(dp(16));
             divParams.setMarginEnd(dp(16));
@@ -526,7 +528,7 @@ final class MobileSettingsOverview extends LinearLayout {
         pill.setAllCaps(false);
         pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         pill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        pill.setTextColor(activity.getColor(R.color.piulink_text_primary));
+        pill.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
         pill.setBackgroundResource(R.drawable.bg_frosted_action_pill);
         pill.setMinHeight(dp(44));
         pill.setMinimumHeight(dp(44));
@@ -550,7 +552,7 @@ final class MobileSettingsOverview extends LinearLayout {
     private TextView label(float size, int color) {
         TextView text = new TextView(activity);
         text.setTextSize(size);
-        text.setTextColor(activity.getColor(color));
+        text.setTextColor(ContextCompat.getColor(activity, color));
         return text;
     }
 

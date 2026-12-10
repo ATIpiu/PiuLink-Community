@@ -15,6 +15,25 @@ import static org.junit.Assert.assertTrue;
 
 @RunWith(AndroidJUnit4.class)
 public class HostXmlDeviceTest {
+    @Test public void companionPortsAreScopedToDiscoveredHostAndRoute() {
+        android.content.Context context = androidx.test.platform.app.InstrumentationRegistry
+                .getInstrumentation().getTargetContext();
+        String host = java.util.UUID.randomUUID().toString();
+        String route = "192.0.2.32";
+        try {
+            com.limelight.piulink.access.DeviceAccessFlow.noteCompanionPort(host, route, 51234);
+            assertEquals(51234, com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, host, route));
+            assertEquals(48011, com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, host, "192.0.2.33"));
+            assertEquals(48011, com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, host + "-other", route));
+            com.limelight.piulink.access.DeviceAccessFlow.remember(context, host, "test-pin", route, 51234, "fixture", "test");
+            com.limelight.piulink.access.DeviceAccessFlow.noteCompanionPort(host, route, 65536);
+            assertEquals(48011, com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, host, route));
+        } finally {
+            com.limelight.piulink.access.DeviceAccessFlow.forget(context, host);
+        }
+        assertEquals(48011, com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, host, route));
+    }
+
     @Test public void appListAndPairingRepliesCrossRustJni() throws Exception {
         assertEquals("桌面 🖥", NvHTTP.getXmlString(
                 "<root status_code='200'><hostname>桌面 &#x1f5a5;</hostname></root>", "hostname", true));

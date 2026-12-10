@@ -30,7 +30,7 @@ public final class FileReceiveService extends Service {
     private android.net.wifi.WifiManager.WifiLock wifiLock;
     private final ExecutorService workers = Executors.newFixedThreadPool(4);
     private final ScheduledExecutorService deadlines = Executors.newSingleThreadScheduledExecutor();
-    private final java.util.Set<Socket> clients = ConcurrentHashMap.newKeySet();
+    private final java.util.Set<Socket> clients = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
     public static void start(Context context) {
         // A paired streaming identity is enough to request a transfer token.
         // Start the receiver on the first launch after pairing or loss of its cache.

@@ -1,5 +1,7 @@
 package com.limelight.utils;
 
+import androidx.core.content.ContextCompat;
+
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.graphics.Typeface;
@@ -89,7 +91,7 @@ public final class TouchActions {
             }
             TextView more = rowView(activity, activity.getText(R.string.dialog_more_actions),
                     R.drawable.ic_settings, false);
-            more.setTextColor(activity.getColor(R.color.piulink_text_secondary));
+            more.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
             more.setOnClickListener(v -> {
                 boolean expand = extraGroup.getVisibility() != View.VISIBLE;
                 extraGroup.setVisibility(expand ? View.VISIBLE : View.GONE);
@@ -124,10 +126,10 @@ public final class TouchActions {
         LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(activity.getColor(destructive ? R.color.piulink_danger_fill : R.color.airbuddy_input_fill));
+        bg.setColor(ContextCompat.getColor(activity, destructive ? R.color.piulink_danger_fill : R.color.airbuddy_input_fill));
         bg.setCornerRadius(dp(activity, 16));
         bg.setStroke(Math.max(1, dp(activity, 1)),
-                activity.getColor(destructive ? R.color.piulink_danger_rim : R.color.airbuddy_input_rim));
+                ContextCompat.getColor(activity, destructive ? R.color.piulink_danger_rim : R.color.airbuddy_input_rim));
         card.setBackground(bg);
         card.setClipToOutline(true);
         return card;
@@ -135,7 +137,7 @@ public final class TouchActions {
 
     private static View hairline(Activity activity) {
         View line = new View(activity);
-        line.setBackgroundColor(activity.getColor(R.color.airbuddy_inner_divider));
+        line.setBackgroundColor(ContextCompat.getColor(activity, R.color.airbuddy_inner_divider));
         return line;
     }
 
@@ -164,7 +166,7 @@ public final class TouchActions {
         row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         row.setTextSize(15.5f);
         row.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        int textColor = activity.getColor(destructive ? R.color.piulink_danger : R.color.home_ink);
+        int textColor = ContextCompat.getColor(activity, destructive ? R.color.piulink_danger : R.color.home_ink);
         row.setTextColor(textColor);
         row.setMinHeight(dp(activity, 52));
         row.setMinimumHeight(dp(activity, 52));
@@ -175,7 +177,7 @@ public final class TouchActions {
             Drawable raw = activity.getDrawable(icon);
             if (raw != null) {
                 Drawable drawable = raw.mutate();
-                drawable.setTint(activity.getColor(destructive ? R.color.piulink_danger : R.color.piulink_text_secondary));
+                drawable.setTint(ContextCompat.getColor(activity, destructive ? R.color.piulink_danger : R.color.piulink_text_secondary));
                 drawable.setBounds(0, 0, dp(activity, 20), dp(activity, 20));
                 row.setCompoundDrawablesRelative(drawable, null, null, null);
                 row.setCompoundDrawablePadding(dp(activity, 14));

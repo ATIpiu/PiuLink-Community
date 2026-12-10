@@ -227,13 +227,11 @@ func main() {
 			log.Printf("optional udp4 STUN alt port %d disabled: %v", altPort, err)
 		}
 	}
-	for _, port := range []int{3478, altPort} {
-		if port <= 0 {
-			continue
-		}
-		if port == altPort && altPort == 3478 {
-			continue
-		}
+	ports := []int{3478}
+	if altPort > 0 && altPort != 3478 {
+		ports = append(ports, altPort)
+	}
+	for _, port := range ports {
 		if stunV6, err := net.ListenUDP("udp6", &net.UDPAddr{Port: port}); err == nil {
 			defer stunV6.Close()
 			go serveSTUN(stunV6)

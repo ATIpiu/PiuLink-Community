@@ -31,6 +31,9 @@ public enum LocalPasswordCheckStatus
 
 public sealed record DeviceAccessResult(DeviceAccessStatus Status, string? LaunchPermit = null, string? Method = null)
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? PreviousStreamCertificate { get; init; }
+
     public override string ToString() => Status.ToString();
 }
 
@@ -335,7 +338,10 @@ public sealed class DeviceAccessAuthority
             var permit = RandomToken();
             _permits.Add(permit, new(keyFingerprint, channel.StreamCertificate, channel.RouteId, channel.IsPublic, now,
                 PendingDevice: deferEnrollment ? updated : null, IsNewDevice: deferEnrollment && device is null && ownerByCert is null));
-            return new(DeviceAccessStatus.Authorized, permit, trusted ? "trusted" : decision == OwnerDecision.AllowOnce ? "once" : "password");
+            return new(DeviceAccessStatus.Authorized, permit, trusted ? "trusted" : decision == OwnerDecision.AllowOnce ? "once" : "password")
+            {
+                PreviousStreamCertificate = keyCertMismatch ? device!.StreamCertificate : null
+            };
         }
     }
 
@@ -348,12 +354,40 @@ public sealed class DeviceAccessAuthority
         }
     }
 
+    internal bool PersistEnrollment(string token, out ConnectedDevice[] previous)
+    {
+        lock (_gate)
+        {
+            previous = [];
+            if (!CanEnroll(token) || _permits[token].PendingDevice is not { } device) return false;
+            previous = _state.Devices.Where(row => row.KeyFingerprint == device.KeyFingerprint ||
+                row.StreamCertificate == device.StreamCertificate).ToArray();
+            SaveDevice(device);
+            _permits[token] = _permits[token] with { IsNewDevice = false };
+            return true;
+        }
+    }
+
+    internal void UndoEnrollment(ConnectedDevice device, ConnectedDevice[] previous)
+    {
+        lock (_gate)
+        {
+            if (FindDevice(device.KeyFingerprint) != device) return;
+            Commit(_state with { Devices = [.. _state.Devices.Where(row => row != device), .. previous] });
+        }
+    }
+
+    internal ConnectedDevice? PendingEnrollment(string token)
+    {
+        lock (_gate) return CanEnroll(token) ? _permits[token].PendingDevice : null;
+    }
+
     internal bool CompleteEnrollment(string token)
     {
         lock (_gate)
         {
-            if (!CanEnroll(token) || _permits[token].PendingDevice is not { } device) return false;
-            SaveDevice(device);
+            if (!CanEnroll(token) || _permits[token].PendingDevice is not { } device ||
+                FindDevice(device.KeyFingerprint) != device) return false;
             _permits[token] = _permits[token] with
             {
                 PendingDevice = null,

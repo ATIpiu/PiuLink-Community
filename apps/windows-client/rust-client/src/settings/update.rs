@@ -7,6 +7,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     ops::Range,
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -43,9 +44,12 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
-    pub fn verify(&self, cancelled: &AtomicBool) -> Result<(), String> {
-        if verify_file(&self.path, &self.release, cancelled)? {
-            Ok(())
+    pub fn verified_handle(&self, cancelled: &AtomicBool) -> Result<File, String> {
+        let mut file = OpenOptions::new().read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(&self.path).map_err(io_error)?;
+        if verify_contents(&mut file, &self.release, cancelled)? {
+            Ok(file)
         } else {
             Err("安装包已变化，请重新下载安装包。".into())
         }
@@ -395,6 +399,10 @@ fn verify_file(path: &Path, release: &Release, cancelled: &AtomicBool) -> Result
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(io_error(error)),
     };
+    verify_contents(&mut file, release, cancelled)
+}
+
+fn verify_contents(file: &mut File, release: &Release, cancelled: &AtomicBool) -> Result<bool, String> {
     let meta = file.metadata().map_err(io_error)?;
     if !meta.is_file() || meta.len() != release.bytes {
         return Ok(false);
@@ -750,7 +758,7 @@ mod tests {
         );
         assert_eq!(prepared.downloaded, (len * 2) as u64);
         assert_eq!(prepared.reused, len as u64);
-        assert!(prepared.verify(&cancelled).is_ok());
+        assert!(prepared.verified_handle(&cancelled).is_ok());
         assert_eq!(fs::read(&target).unwrap(), data);
 
         let result = assemble(
@@ -771,5 +779,7 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read(&target).unwrap(), data);
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        fs::remove_file(&target).unwrap();
+        assert!(prepared.verified_handle(&cancelled).is_err());
     }
 }

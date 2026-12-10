@@ -2,7 +2,6 @@ package com.limelight.piulink;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.os.LocaleList;
 import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.view.LayoutInflater;
@@ -16,7 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
-import java.util.Base64;
+import okio.ByteString;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -56,8 +55,7 @@ public final class Announcements extends LinearLayout {
     }
 
     private Locale currentLocale() {
-        LocaleList locales = getResources().getConfiguration().getLocales();
-        return locales.isEmpty() ? Locale.getDefault() : locales.get(0);
+        return com.limelight.utils.UiHelper.currentLocale(getContext());
     }
 
     public void refresh() {
@@ -214,7 +212,7 @@ public final class Announcements extends LinearLayout {
                 // The feed has no item IDs. An edited announcement should be visible again.
                 String content = title.length() + ":" + title + body;
                 byte[] digest = MessageDigest.getInstance("SHA-256").digest(content.getBytes(StandardCharsets.UTF_8));
-                key = Base64.getEncoder().encodeToString(digest);
+                key = ByteString.of(digest).base64();
             } catch (NoSuchAlgorithmException unavailable) {
                 throw new AssertionError(unavailable);
             }

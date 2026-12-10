@@ -1,11 +1,14 @@
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod imp {
+    #[cfg(target_os = "android")]
+    use std::os::android::net::SocketAddrExt;
+    #[cfg(target_os = "linux")]
+    use std::os::linux::net::SocketAddrExt;
     use std::{
         collections::HashMap,
         env, fs,
         io::{Read, Write},
-        net::TcpStream,
-        os::fd::RawFd,
+        os::{fd::RawFd, unix::net::{SocketAddr, UnixStream}},
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc, Mutex,
@@ -43,13 +46,9 @@ mod imp {
     }
 
     pub fn run() -> i32 {
-        let Some(port) = env::args().nth(1).and_then(|s| s.parse::<u16>().ok()) else {
-            return -1;
-        };
-        let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) else {
-            return -1;
-        };
-        let _ = stream.set_nodelay(true);
+        let Some(name) = env::args().nth(1) else { return -1 };
+        let Ok(address) = SocketAddr::from_abstract_name(name.as_bytes()) else { return -1 };
+        let Ok(stream) = UnixStream::connect_addr(&address) else { return -1 };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
         let writer = Arc::new(Mutex::new(
             stream.try_clone().expect("clone evdev loopback socket"),
@@ -59,7 +58,7 @@ mod imp {
 
         let scan = |devices: &Arc<Mutex<HashMap<String, RawFd>>>,
                     grabbing: &Arc<AtomicBool>,
-                    writer: &Arc<Mutex<TcpStream>>| {
+                    writer: &Arc<Mutex<UnixStream>>| {
             let Ok(entries) = fs::read_dir("/dev/input") else {
                 return;
             };
@@ -159,6 +158,6 @@ mod imp {
 }
 
 fn main() {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     std::process::exit(imp::run());
 }

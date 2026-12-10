@@ -9,11 +9,12 @@
   const hex = data => Array.from(new Uint8Array(data), x => x.toString(16).padStart(2, "0")).join("");
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   let pc, channel, stopped = false, frame, pendingImage = null, decoding = false;
-  let cancelOffer;
+  let cancelOffer, pendingRelease;
   let grant = "", requestPending = false, voiceSender, microphone, callGeneration = 0;
   let lastChat = -Infinity;
   const screen = el("screen");
   function selectControl(token, pending = false) {
+    if (grant !== token) pendingRelease = undefined;
     grant = token; requestPending = pending;
     el("textForm").hidden = !grant;
     el("requestControl").hidden = !!grant;
@@ -35,8 +36,18 @@
     return true;
   }
   function sendInput(data) {
-    if (!presentation) return send(data);
-    if (grant) return send({...data, grant});
+    if (presentation && !grant) return false;
+    if (pendingRelease && !flushRelease()) return false;
+    if (send(presentation ? {...data, grant} : data)) return true;
+    if (channel?.readyState === "open" && ["keyup", "up", "release"].includes(data.type)) {
+      pendingRelease = presentation ? {type:"release", grant} : {type:"release"};
+    }
+    return false;
+  }
+  function flushRelease() {
+    if (!pendingRelease || !send(pendingRelease)) return false;
+    pendingRelease = undefined;
+    return true;
   }
   function leaveCall() {
     callGeneration++;
@@ -121,6 +132,8 @@
       };
     }
     channel=pc.createDataChannel("desktop",{ordered:true}); channel.binaryType="arraybuffer";
+    channel.bufferedAmountLowThreshold = 32768;
+    channel.onbufferedamountlow = flushRelease;
     channel.onopen=()=>{if(!stopped && el("session").hidden) status("WebRTC 直连 · 已连接，正在等待首帧…");};
     channel.onmessage=e=>receive(e).catch(()=>end("接收到无效画面，请重新连接。"));
     channel.onclose=()=>end("网页访问已结束，请向 Host 索取新链接。");

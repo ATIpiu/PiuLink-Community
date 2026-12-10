@@ -109,6 +109,7 @@ def main():
         apply_patch("stream-viewport-layout")
         apply_patch("bonjour-lan-probe")
         apply_patch("paired-lan-port-recovery")
+        apply_patch("dualsense-capability")
         for name in ("PLAndroidTheme.h", "PLAndroidHome.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m",
@@ -215,7 +216,7 @@ def main():
             '            if (self.applyVideoMode) {\n                [_streamMenuContent addArrangedSubview:[self streamVideoModePickerForFrameRates:NO]];',
             '            if (self.applyVideoMode) {\n                if (!physicalDisplay) [_streamMenuContent addArrangedSubview:[self streamVideoModePickerForFrameRates:NO]];',
         )
-        stream_vc.write_text(vc_text, encoding="utf-8")
+        stream_vc.write_bytes(vc_text.encode("utf-8"))
         apply_patch("live-session-video-mode")
         if not args.sources_only:
             if sys.platform != "darwin":

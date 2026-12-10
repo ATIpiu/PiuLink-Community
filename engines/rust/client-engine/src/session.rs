@@ -3,7 +3,7 @@ use std::{
     net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket},
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
-        mpsc::{self, SyncSender},
+        mpsc,
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -51,7 +51,67 @@ pub enum SessionCommand {
     RequestIdr,
 }
 
+// Motion and telemetry share a backlog limit. A key or mouse-button transition must
+// keep its FIFO position even when high-frequency motion has filled that budget.
+#[derive(Clone)]
+struct CommandSender {
+    sender: mpsc::Sender<SessionCommand>,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct CommandReceiver {
+    receiver: mpsc::Receiver<SessionCommand>,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CommandSender {
+    fn channel() -> (Self, CommandReceiver) {
+        let (sender, receiver) = mpsc::channel();
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (Self { sender, pending: pending.clone() }, CommandReceiver { receiver, pending })
+    }
+
+    fn try_send(&self, cmd: SessionCommand) -> Result<(), ()> {
+        self.enqueue(cmd, false)
+    }
+
+    fn enqueue(&self, cmd: SessionCommand, transition: bool) -> Result<(), ()> {
+        let queued = self.pending.fetch_add(1, Ordering::Relaxed);
+        if (!transition && queued >= 512) || self.sender.send(cmd).is_err() {
+            self.pending.fetch_sub(1, Ordering::Relaxed);
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct VideoFrameProgress {
+    last_seen: Option<u32>,
+    last_assembled: Option<u32>,
+    observed: u64,
+    assembled: u64,
+}
+
+impl VideoFrameProgress {
+    fn update(&mut self, seen: u32, assembled: Option<u32>) -> bool {
+        let delta = self.last_seen.map_or(1, |previous| seen.wrapping_sub(previous));
+        let advanced = (1..(1 << 31)).contains(&delta);
+        if advanced {
+            self.observed += u64::from(delta);
+            self.last_seen = Some(seen);
+        }
+        let completed = assembled.is_some() && self.last_assembled != assembled;
+        if completed {
+            self.last_assembled = assembled;
+            self.assembled += 1;
+        }
+        advanced || completed
+    }
+}
+
 struct SharedTelemetry {
+    video_progress: Mutex<Option<(u64, u64)>>,
     rtt_packed: AtomicU64,
     piulink_acks: [AtomicI32; 5],
     video_frames_seen: AtomicU32,
@@ -111,7 +171,7 @@ impl AbsolutePointer {
 
 struct ActiveSession {
     stopped: Arc<AtomicBool>,
-    cmd_tx: SyncSender<SessionCommand>,
+    cmd_tx: CommandSender,
     telemetry: Arc<SharedTelemetry>,
     control_thread: Option<JoinHandle<()>>,
     video_thread: Option<JoinHandle<()>>,
@@ -525,8 +585,9 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
         return -4;
     }
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<SessionCommand>(512);
+    let (cmd_tx, cmd_rx) = CommandSender::channel();
     let telemetry = Arc::new(SharedTelemetry {
+        video_progress: Mutex::new(None),
         rtt_packed: AtomicU64::new(u64::MAX),
         piulink_acks: [
             AtomicI32::new(-1),
@@ -634,7 +695,7 @@ fn run_video_loop(
     codec: crate::Codec,
     preserve_hevc_sei: bool,
     stopped: Arc<AtomicBool>,
-    cmd_tx: SyncSender<SessionCommand>,
+    cmd_tx: CommandSender,
     telemetry: Arc<SharedTelemetry>,
     terminated: Arc<AtomicBool>,
 ) {
@@ -675,6 +736,7 @@ fn run_video_loop(
                 } else {
                     FRAME_TYPE_PFRAME
                 };
+                let mut submitted_picture = false;
                 let mut failed_idr = false;
                 for (utype, payload) in slices {
                     let rc = video_sink.submit_decode_unit(
@@ -690,8 +752,9 @@ fn run_video_loop(
                         failed_idr = true;
                         break;
                     }
+                    submitted_picture |= utype == crate::receive::BUFFER_TYPE_PICDATA;
                 }
-                if failed_idr {
+                if failed_idr || !submitted_picture {
                     wait_idr = true;
                     dec_needs_idr.store(true, Ordering::Release);
                     let _ = dec_cmd_tx.try_send(SessionCommand::RequestIdr);
@@ -713,11 +776,17 @@ fn run_video_loop(
     let mut dgram = [0u8; 4096];
     let mut window_started = started;
     let mut window_bytes = 0u64;
-    let mut window_received = 0i32;
-    let mut window_lost = 0i32;
-    let mut previous_frame: Option<u32> = None;
+    let mut progress = VideoFrameProgress::default();
+    let mut window_baseline = (0_u64, 0_u64);
 
     while !stopped.load(Ordering::Acquire) {
+        if decode_thread.is_finished() || (!first_frame_decoded.load(Ordering::Acquire)
+            && started.elapsed() >= Duration::from_secs(12)) {
+            if !stopped.load(Ordering::Acquire) && !terminated.swap(true, Ordering::AcqRel) {
+                platform::cl_connection_terminated_async(if any_traffic { -101 } else { -100 });
+            }
+            break;
+        }
         if decode_needs_idr.swap(false, Ordering::AcqRel) {
             needs_idr = true;
             receiver.require_keyframe();
@@ -727,33 +796,20 @@ fn run_video_loop(
         if let Some(sample) = &telemetry.bitrate_sample {
             let elapsed = window_started.elapsed();
             if elapsed >= Duration::from_secs(1) {
-                if window_received > 0 {
+                let assembled = progress.assembled - window_baseline.1;
+                let observed = (progress.observed - window_baseline.0).max(assembled);
+                if observed > 0 {
                     if let Ok(mut slot) = sample.lock() {
                         *slot = Some(VideoRateSample {
                             kbps: (window_bytes * 8 / elapsed.as_millis() as u64) as i32,
-                            lost: window_lost,
-                            frames: window_received + window_lost,
+                            lost: (observed - assembled).min(i32::MAX as u64) as i32,
+                            frames: observed.min(i32::MAX as u64) as i32,
                         });
                     }
-                } else if any_traffic && first_frame_decoded.load(Ordering::Acquire) {
-                    if let (Some(seen), Some(prev)) = (receiver.latest_seen_frame(), previous_frame) {
-                        let gap = seen.wrapping_sub(prev);
-                        if (2..=480).contains(&gap) {
-                            previous_frame = Some(seen);
-                            if let Ok(mut slot) = sample.lock() {
-                                *slot = Some(VideoRateSample {
-                                    kbps: 0,
-                                    lost: gap as i32,
-                                    frames: gap as i32,
-                                });
-                            }
-                        }
-                    }
                 }
+                window_baseline = (progress.observed, progress.assembled);
                 window_started = Instant::now();
                 window_bytes = 0;
-                window_received = 0;
-                window_lost = 0;
             }
         }
         let ping_interval = if any_traffic {
@@ -775,8 +831,15 @@ fn run_video_loop(
                 any_traffic = true;
                 let recv_ms = monotonic_millis();
                 let ev = receiver.push(&mut dgram[..n]);
-                if let Some(seen) = receiver.latest_seen_frame() {
-                    telemetry.video_frames_seen.store(seen, Ordering::Relaxed);
+                if !matches!(ev, ReceiveEvent::Discarded) {
+                    if let Some(seen) = receiver.latest_seen_frame() {
+                        if progress.update(seen, receiver.last_assembled()) {
+                            telemetry.video_frames_seen.store(seen, Ordering::Relaxed);
+                            if let Ok(mut slot) = telemetry.video_progress.lock() {
+                                *slot = Some((progress.observed, progress.assembled));
+                            }
+                        }
+                    }
                 }
                 if decode_needs_idr.swap(false, Ordering::AcqRel) {
                     needs_idr = true;
@@ -786,16 +849,7 @@ fn run_video_loop(
                 }
                 match ev {
                     ReceiveEvent::Frame(unit) => {
-                        if telemetry.bitrate_sample.is_some() {
-                            if let Some(previous) = previous_frame.replace(unit.number) {
-                                let gap = unit.number.wrapping_sub(previous);
-                                if (1..=480).contains(&gap) {
-                                    window_lost += gap as i32 - 1;
-                                }
-                            }
-                            window_bytes += unit.bytes.len() as u64;
-                            window_received += 1;
-                        }
+                        window_bytes += unit.bytes.len() as u64;
                         let is_keyframe = unit.keyframe;
                         if is_keyframe {
                             needs_idr = false;
@@ -848,24 +902,7 @@ fn run_video_loop(
                     ReceiveEvent::Pending | ReceiveEvent::Discarded => {}
                 }
             }
-            _ => {
-                if decode_thread.is_finished() {
-                    break;
-                }
-                if !first_frame_decoded.load(Ordering::Acquire)
-                    && started.elapsed() >= Duration::from_secs(12)
-                {
-                    if !stopped.load(Ordering::Acquire)
-                        && terminated
-                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                    {
-                        let code = if any_traffic { -101 } else { -100 };
-                        platform::cl_connection_terminated_async(code);
-                    }
-                    break;
-                }
-            }
+            _ => {}
         }
     }
 
@@ -904,7 +941,7 @@ fn run_audio_loop(
 
 fn run_control_loop(
     control: &mut ControlStream,
-    cmd_rx: mpsc::Receiver<SessionCommand>,
+    cmd_rx: CommandReceiver,
     stopped: Arc<AtomicBool>,
     telemetry: Arc<SharedTelemetry>,
     terminated: Arc<AtomicBool>,
@@ -926,9 +963,10 @@ fn run_control_loop(
 
         let mut flushed = false;
         for _ in 0..128 {
-            let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.try_recv().ok()) else {
+            let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.receiver.try_recv().ok()) else {
                 break;
             };
+            cmd_rx.pending.fetch_sub(1, Ordering::Relaxed);
             match cmd {
                 SessionCommand::Input {
                     bytes,
@@ -1015,7 +1053,7 @@ fn run_control_loop(
             last_rtt_update = Instant::now();
         }
 
-        if decoded > 0 {
+        if seen > 0 || decoded > 0 {
             if let Some(rate) = &mut live_bitrate {
                 let sample = telemetry.bitrate_sample.as_ref()
                     .and_then(|sample| sample.lock().ok()?.take());
@@ -1029,7 +1067,7 @@ fn run_control_loop(
             }
         }
 
-        match cmd_rx.recv_timeout(Duration::from_micros(250)) {
+        match cmd_rx.receiver.recv_timeout(Duration::from_micros(250)) {
             Ok(cmd) => pending_cmd = Some(cmd),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1039,7 +1077,7 @@ fn run_control_loop(
 
 fn with_session<F, R>(default: R, f: F) -> R
 where
-    F: FnOnce(&SyncSender<SessionCommand>, &SharedTelemetry) -> R,
+    F: FnOnce(&CommandSender, &SharedTelemetry) -> R,
 {
     let Ok(guard) = ACTIVE_SESSION.lock() else {
         return default;
@@ -1048,6 +1086,12 @@ where
         return default;
     };
     f(&s.cmd_tx, &s.telemetry)
+}
+
+/// Session-local counts of observed frame numbers (including gaps) and assembled pictures.
+/// An idle scene produces no increments. Sampling after teardown returns None.
+pub fn video_frame_progress() -> Option<(u64, u64)> {
+    with_session(None, |_, telemetry| *telemetry.video_progress.lock().ok()?)
 }
 
 pub fn host_feature_flags() -> u32 {
@@ -1146,11 +1190,11 @@ pub fn send_mouse_button(button_event: i8, mouse_button: i8) {
             mouse_button as u8,
             tel.modern_gen5,
         );
-        let _ = tx.try_send(SessionCommand::Input {
+        let _ = tx.enqueue(SessionCommand::Input {
             bytes: buf.to_vec(),
             channel: 3,
             reliable: true,
-        });
+        }, true);
     });
 }
 
@@ -1165,11 +1209,11 @@ pub fn send_keyboard_input(key_code: i16, key_action: i8, modifiers: i8, flags: 
             flags as u8,
             tel.sunshine,
         );
-        let _ = tx.try_send(SessionCommand::Input {
+        let _ = tx.enqueue(SessionCommand::Input {
             bytes: buf.to_vec(),
             channel: 2,
             reliable: true,
-        });
+        }, true);
     });
 }
 
@@ -1518,6 +1562,34 @@ pub fn send_controller_battery(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn queued_key_transitions_survive_motion_backlog_in_order() {
+        use super::{CommandSender, SessionCommand};
+        let (tx, rx) = CommandSender::channel();
+        for _ in 0..512 { tx.try_send(SessionCommand::RequestIdr).unwrap(); }
+        assert!(tx.try_send(SessionCommand::RequestIdr).is_err());
+        for marker in [1, 2] {
+            tx.enqueue(SessionCommand::Input { bytes: vec![marker], channel: 2, reliable: true }, true).unwrap();
+        }
+        let keys: Vec<_> = rx.receiver.try_iter().filter_map(|cmd| match cmd {
+            SessionCommand::Input { bytes, .. } => Some(bytes[0]),
+            _ => None,
+        }).collect();
+        assert_eq!(keys, [1, 2]);
+    }
+
+    #[test]
+    fn frame_progress_handles_fragmentation_gaps_and_wrap() {
+        let mut progress = super::VideoFrameProgress::default();
+        assert!(progress.update(u32::MAX - 1, None));
+        assert!(!progress.update(u32::MAX - 1, None));
+        assert!(progress.update(0, None));
+        assert!(!progress.update(u32::MAX, None));
+        assert!(progress.update(0, Some(0)));
+        assert!(!progress.update(0, Some(0)));
+        assert_eq!((progress.observed, progress.assembled), (3, 1));
+    }
+
     use super::{AbsolutePointer, AbsolutePointerInput::*};
 
     fn absolute_words(packet: [u8; 18]) -> [i16; 5] {

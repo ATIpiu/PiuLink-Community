@@ -29,7 +29,6 @@ final class DisplayInventoryClient {
             this.retrySamePermit = retrySamePermit;
         }
     }
-    static final int PORT = 48011;
     private static final int MAX_RESPONSE_BYTES = 128 * 1024;
     private static final int PEER_CONNECT_TIMEOUT_MS = 3000;
     private static final int PEER_RETRY_DELAY_MS = 250;
@@ -233,11 +232,7 @@ final class DisplayInventoryClient {
 
     private static Inventory fetchOnce(Context context, String host, Network directNetwork) throws Exception {
         if (host == null || host.trim().isEmpty()) throw new IOException("Host address is missing");
-        String urlHost = NetHelper.formatAuthorityHost(host);
-        URL url = new URL("https://" + urlHost + ":" + PORT + "/v1/displays");
-        HttpURLConnection connection = (HttpURLConnection)(directNetwork == null
-                ? url.openConnection() : directNetwork.openConnection(url));
-        configureTls(context, host, connection);
+        HttpURLConnection connection = openCompanion(context, host, "/v1/displays", directNetwork, null, null);
         connection.setRequestMethod("GET");
         connection.setConnectTimeout(PEER_CONNECT_TIMEOUT_MS);
         connection.setReadTimeout(5000);
@@ -412,10 +407,7 @@ final class DisplayInventoryClient {
                        int width, int height, boolean gatherWindows,
                        int scalePercent, int fps, String requestId, String permit, Network network) throws Exception {
         if (host == null || host.trim().isEmpty()) throw new IOException("Host address is missing");
-        String urlHost = NetHelper.formatAuthorityHost(host);
-        URL url = new URL("https://" + urlHost + ":" + PORT + "/v1/displays/select");
-        HttpURLConnection connection = (HttpURLConnection)(network == null ? url.openConnection() : network.openConnection(url));
-        configureTls(context, host, connection);
+        HttpURLConnection connection = openCompanion(context, host, "/v1/displays/select", network, null, null);
         connection.setRequestMethod("POST");
         connection.setConnectTimeout(PEER_CONNECT_TIMEOUT_MS);
         connection.setReadTimeout(25000);
@@ -529,33 +521,25 @@ final class DisplayInventoryClient {
                 || "enter-super-screen".equals(action)
                 || "exit-super-screen".equals(action);
         int timeout = automaticRead ? PEER_CONNECT_TIMEOUT_MS : changesVirtualDevice ? 30_000 : 15_000;
-        JSONObject result = postSession(context, host, "/v1/displays/session", request, timeout, null);
+        JSONObject result = postSession(context, host, "/v1/displays/session", request, timeout, null, null);
         invalidate(host);
         return result;
     }
 
-    static boolean inputStatus(Context context, String host, String sessionId, String action, com.limelight.nvstream.http.NvHTTP paired) throws Exception {
-        return inputGeometry(context, host, sessionId, action, paired).getBoolean("active");
-    }
-
-    static JSONObject inputGeometry(Context context, String host, String sessionId, String action, com.limelight.nvstream.http.NvHTTP paired) throws Exception {
+    static JSONObject inputGeometry(Context context, String host, String sessionId, String action, com.limelight.nvstream.http.NvHTTP paired, String hostId) throws Exception {
         JSONObject request = new JSONObject().put("sessionId", sessionId).put("action", action);
-        return postSession(context, host, "/v1/displays/input-status", request, 2200, paired);
+        return postSession(context, host, "/v1/displays/input-status", request, 2200, paired, hostId);
     }
 
     private static JSONObject postSession(Context context, String host, String path, JSONObject request,
-                                          int timeout, com.limelight.nvstream.http.NvHTTP paired) throws Exception {
+                                          int timeout, com.limelight.nvstream.http.NvHTTP paired, String hostId) throws Exception {
         byte[] body = request.toString().getBytes(StandardCharsets.UTF_8);
         String cleanHost = NetHelper.stripIpv6Zone(host);
-        String address = NetHelper.formatAuthorityHost(cleanHost);
-        URL url = new URL("https://" + address + ":" + PORT + path);
         Network network = NetHelper.getBindableLocalNetworkForAddress(context, cleanHost);
         for (;;) {
-            HttpURLConnection connection = (HttpURLConnection)(network == null ? url.openConnection() : network.openConnection(url));
+            HttpURLConnection connection = openCompanion(context, cleanHost, path, network, paired, hostId);
             boolean writing = false;
             try {
-                if (paired != null) paired.configurePairedCompanion((javax.net.ssl.HttpsURLConnection)connection);
-                else configureTls(context, cleanHost, connection);
                 connection.setRequestMethod("POST");
                 connection.setUseCaches(false);
                 connection.setInstanceFollowRedirects(false);
@@ -594,7 +578,7 @@ final class DisplayInventoryClient {
         if (host == null || requestId == null || requestId.isEmpty()) return false;
         try {
             postSession(context, host, "/v1/displays/lease", new JSONObject()
-                    .put("requestId", requestId).put("action", "switch"), 1500, null);
+                    .put("requestId", requestId).put("action", "switch"), 1500, null, null);
             return true;
         } catch (Exception unavailable) {
             return false;
@@ -606,7 +590,7 @@ final class DisplayInventoryClient {
         new Thread(() -> {
             try {
                 postSession(context, host, "/v1/displays/lease", new JSONObject()
-                        .put("requestId", requestId).put("action", "abort"), 5000, null);
+                        .put("requestId", requestId).put("action", "abort"), 5000, null, null);
             } catch (Exception ignored) { /* The Host's bounded lease still restores on expiry. */ }
         }, "PiuLink display abort").start();
     }
@@ -618,7 +602,24 @@ final class DisplayInventoryClient {
         return null;
     }
 
-    private static void configureTls(Context context, String host, HttpURLConnection connection) throws Exception {
+    private static HttpURLConnection openCompanion(Context context, String host, String path, Network network,
+            com.limelight.nvstream.http.NvHTTP paired, String hostId) throws Exception {
+        if (paired == null) {
+            com.limelight.nvstream.http.ComputerDetails computer = pairedComputer(context, host);
+            hostId = computer.uuid;
+            paired = new com.limelight.nvstream.http.NvHTTP(
+                    new com.limelight.nvstream.http.ComputerDetails.AddressTuple(host, 48989), 48984, "",
+                    computer.serverCert, com.limelight.binding.PlatformBinding.getCryptoProvider(context));
+        }
+        int port = com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, hostId, host);
+        URL url = new URL("https://" + NetHelper.formatAuthorityHost(host) + ":" + port + path);
+        javax.net.ssl.HttpsURLConnection connection = (javax.net.ssl.HttpsURLConnection)
+                (network == null ? url.openConnection() : network.openConnection(url));
+        paired.configurePairedCompanion(connection);
+        return connection;
+    }
+
+    private static com.limelight.nvstream.http.ComputerDetails pairedComputer(Context context, String host) throws Exception {
         com.limelight.computers.ComputerDatabaseManager database = new com.limelight.computers.ComputerDatabaseManager(context);
         try {
             com.limelight.nvstream.http.ComputerDetails matched = null;
@@ -668,10 +669,7 @@ final class DisplayInventoryClient {
                 }
             }
             if (matched == null || matched.serverCert == null) throw new IOException("Pair this Host before controlling displays");
-            com.limelight.nvstream.http.NvHTTP paired = new com.limelight.nvstream.http.NvHTTP(
-                    new com.limelight.nvstream.http.ComputerDetails.AddressTuple(host, 48989), 48984, "",
-                    matched.serverCert, com.limelight.binding.PlatformBinding.getCryptoProvider(context));
-            paired.configurePairedCompanion((javax.net.ssl.HttpsURLConnection)connection);
+            return matched;
         } finally { database.close(); }
     }
 }

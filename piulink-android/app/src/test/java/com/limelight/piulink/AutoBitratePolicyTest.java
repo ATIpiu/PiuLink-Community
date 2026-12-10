@@ -43,6 +43,8 @@ public class AutoBitratePolicyTest {
         assertMode(3840, 2160, 60, "local", 3840, 2160, true, "balanced", false);
         assertMode(3840, 2160, 60, "private", 3840, 2160, false, "balanced", false);
         assertMode(2560, 1080, 120, "private", 5120, 2160, 120, true, "quality", false);
+        assertMode(3840, 2160, 30, "local", 3840, 2160, 30, true, "balanced", false);
+        assertMode(3840, 2160, 30, "private", 3840, 2160, 30, false, "balanced", false);
         assertMode(3840, 2160, 120, "local", 3840, 2160, 120, true, "balanced", false);
         assertMode(3840, 2160, 120, "private", 3840, 2160, 120, false, "balanced", false);
     }

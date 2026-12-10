@@ -681,6 +681,24 @@ impl PopoverMenu {
     }
 }
 
+fn fit_popover_width(anchor_x: i32, left: i32, right: i32, preferred: i32, inset: i32) -> (i32, i32) {
+    let available = (right - left).max(1);
+    let margin = inset.min((available - 1) / 2);
+    let width = preferred.min(available - margin * 2);
+    (anchor_x.clamp(left + margin, right - margin - width), width)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_popover_width;
+
+    #[test]
+    fn popover_fits_narrow_and_secondary_monitor_work_areas() {
+        assert_eq!(fit_popover_width(60, 0, 720, 850, 16), (16, 688));
+        assert_eq!(fit_popover_width(-90, -1920, 0, 330, 4), (-334, 330));
+    }
+}
+
 pub unsafe fn open_popover_menu(
     owner: HWND,
     anchor_screen: RECT,
@@ -691,6 +709,15 @@ pub unsafe fn open_popover_menu(
     if items.is_empty() {
         return None;
     }
+    let monitor = MonitorFromRect(&anchor_screen, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut mi) == 0 || mi.rcWork.right <= mi.rcWork.left || mi.rcWork.bottom <= mi.rcWork.top {
+        return None;
+    }
+    let work = mi.rcWork;
     let class_name = crate::window::wide("PiuLinkFrostedPopover");
     let instance = GetModuleHandleW(null());
     let class = WNDCLASSW {
@@ -746,33 +773,25 @@ pub unsafe fn open_popover_menu(
     let shadow = px(18);
     let row_h = px(34);
     let pad_y = px(6);
-    let visible_rows = items.len().min(8);
+    let available_height = (work.bottom - anchor_screen.bottom).max(anchor_screen.top - work.top);
+    let rows_that_fit = ((available_height - px(4) - 2 * pad_y) / row_h).max(1) as usize;
+    let visible_rows = items.len().min(8).min(rows_that_fit);
     let anchor_w = (anchor_screen.right - anchor_screen.left).max(px(120));
-    let card_w = anchor_w.max(max_text_w + px(54)).min(px(380));
+    let preferred_width = anchor_w.max(max_text_w + px(54)).min(px(380));
+    let (card_x, card_w) = fit_popover_width(anchor_screen.left, work.left, work.right, preferred_width, px(4));
     let card_h = pad_y * 2 + visible_rows as i32 * row_h;
     let win_w = card_w + shadow * 2;
     let win_h = card_h + shadow * 2;
 
-    let monitor = MonitorFromRect(&anchor_screen, MONITOR_DEFAULTTONEAREST);
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    GetMonitorInfoW(monitor, &mut mi);
-    let work = mi.rcWork;
-
     let open_upward = anchor_screen.bottom + px(4) + card_h > work.bottom
         && anchor_screen.top - px(4) - card_h >= work.top;
-    let card_x = anchor_screen
-        .left
-        .clamp(work.left + px(4), (work.right - card_w - px(4)).max(work.left));
     let card_y = if open_upward {
         anchor_screen.top - px(4) - card_h
     } else {
         anchor_screen.bottom + px(4)
     };
     let screen_x = card_x - shadow;
-    let screen_y = card_y - shadow;
+    let screen_y = card_y.clamp(work.top, (work.bottom - card_h).max(work.top)) - shadow;
 
     let initial_scroll = active_index
         .map(|idx| idx.saturating_sub(visible_rows / 2))

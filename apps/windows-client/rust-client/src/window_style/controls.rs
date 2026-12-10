@@ -141,14 +141,21 @@ unsafe fn combo_selected_text(hwnd: HWND) -> String {
     if cur < 0 {
         return String::new();
     }
-    let len = SendMessageW(hwnd, CB_GETLBTEXTLEN, cur as usize, 0);
-    if !(0..=2048).contains(&len) {
+    combo_item_text(hwnd, cur as usize)
+}
+
+unsafe fn combo_item_text(hwnd: HWND, index: usize) -> String {
+    let len = SendMessageW(hwnd, CB_GETLBTEXTLEN, index, 0);
+    if len < 0 {
         return String::new();
     }
-    let mut buf = vec![0u16; len as usize + 1];
-    let copied =
-        SendMessageW(hwnd, CB_GETLBTEXT, cur as usize, buf.as_mut_ptr() as LPARAM).max(0) as usize;
-    String::from_utf16_lossy(&buf[..copied.min(buf.len())])
+    // CB_GETLBTEXT has no destination-size argument and always copies the entire item.
+    if len > 2048 {
+        return "…".into();
+    }
+    let mut text = vec![0u16; len as usize + 1];
+    let copied = SendMessageW(hwnd, CB_GETLBTEXT, index, text.as_mut_ptr() as LPARAM);
+    String::from_utf16_lossy(&text[..(copied.max(0) as usize).min(text.len())])
 }
 
 pub unsafe fn combo_items(hwnd: HWND) -> (Vec<String>, Option<usize>) {
@@ -156,11 +163,7 @@ pub unsafe fn combo_items(hwnd: HWND) -> (Vec<String>, Option<usize>) {
     let cur = usize::try_from(SendMessageW(hwnd, CB_GETCURSEL, 0, 0)).ok();
     let mut list = Vec::with_capacity(count);
     for idx in 0..count {
-        let len = SendMessageW(hwnd, CB_GETLBTEXTLEN, idx, 0).clamp(0, 2048) as usize;
-        let mut buf = vec![0u16; len + 1];
-        let copied =
-            SendMessageW(hwnd, CB_GETLBTEXT, idx, buf.as_mut_ptr() as LPARAM).max(0) as usize;
-        list.push(String::from_utf16_lossy(&buf[..copied.min(buf.len())]));
+        list.push(combo_item_text(hwnd, idx));
     }
     (list, cur)
 }

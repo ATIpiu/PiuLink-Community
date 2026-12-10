@@ -79,13 +79,19 @@ fn capture_rgb_scaled(max_w: usize, max_h: usize) -> Result<(usize, usize, Vec<u
             return Err("CreateCompatibleBitmap failed".to_string());
         }
         let old = SelectObject(mem_dc, bmp as _);
-        let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY);
-        if blt_ok == 0 {
-            SelectObject(mem_dc, old);
+        if old.is_null() {
             DeleteObject(bmp as _);
             DeleteDC(mem_dc);
             ReleaseDC(std::ptr::null_mut(), screen_dc);
-            return Err("BitBlt failed".to_string());
+            return Err("SelectObject failed".to_string());
+        }
+        let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY);
+        let restored = SelectObject(mem_dc, old);
+        if blt_ok == 0 || restored.is_null() {
+            DeleteDC(mem_dc);
+            DeleteObject(bmp as _);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return Err("desktop bitmap capture failed".to_string());
         }
 
         let mut bmi = BITMAPINFO {
@@ -114,11 +120,10 @@ fn capture_rgb_scaled(max_w: usize, max_h: usize) -> Result<(usize, usize, Vec<u
             &mut bmi,
             DIB_RGB_COLORS,
         );
-        SelectObject(mem_dc, old);
         DeleteObject(bmp as _);
         DeleteDC(mem_dc);
         ReleaseDC(std::ptr::null_mut(), screen_dc);
-        if lines == 0 {
+        if lines != h {
             return Err("GetDIBits failed".to_string());
         }
 

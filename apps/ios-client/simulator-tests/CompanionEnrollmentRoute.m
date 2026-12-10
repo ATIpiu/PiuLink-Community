@@ -40,6 +40,14 @@ char *pl_mobile_windows_session_display(const char *host, uint16_t port, const c
     const uint8_t *cert, size_t certLen, const uint8_t *key, size_t keyLen, const char *session, int action,
     const char *output, uint32_t width, uint32_t height, uint32_t fps, char **error) { abort(); }
 
+int pl_mobile_query_text_focus(const char *host, uint16_t port, const char *pin, const uint8_t *cert,
+    size_t certLen, const uint8_t *key, size_t keyLen, const char *session, char **error) {
+    if (strcmp(host, "192.168.1.14") || port != 45713 || strcmp(pin, outputKey('A').UTF8String) ||
+        certLen != 1 || cert[0] != 3 || keyLen != 1 || key[0] != 5 ||
+        strcmp(session, "12345678-1234-1234-1234-123456789abc")) abort();
+    return 1;
+}
+
 void pl_tunnel_free_string(char *output) { free(output); }
 
 // Objective-C retains these instance methods when the linker discards the remaining bridge calls.
@@ -97,6 +105,7 @@ int main(void) {
             pin:pin certificate:cert key:key session:idValue];
         ((uint8_t *)cert.mutableBytes)[0] = 4;
         ((uint8_t *)key.mutableBytes)[0] = 6;
+        if (![display queryTextInputFocus:&error]) abort();
         NSArray<PLLiveMacOutput *> *before = [display read:NULL];
         NSArray<PLLiveMacOutput *> *after = [display capture:outputKey('b') from:outputKey('a') error:NULL];
         if (before.count != 1 || !before.firstObject.isCurrent || ![before.firstObject.key isEqual:outputKey('a')] ||

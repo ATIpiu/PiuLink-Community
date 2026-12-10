@@ -1,8 +1,8 @@
 //! Session-scoped GameStream control over ENet. Only authenticated records from
 //! the RTSP peer may dispatch local input.
-use crate::{
-    gamepad_input::GamepadInput, gamepad_native::NativeGamepad, input::Input, listener::HostAddress,
-};
+use crate::listener::HostAddress;
+#[cfg(target_os = "macos")]
+use crate::{gamepad_input::GamepadInput, gamepad_native::NativeGamepad, input::Input};
 use rusty_enet::{
     EventNoRef, Host, HostSettings, Packet, PacketReceived, Socket, SocketOptions, MTU_MAX,
 };
@@ -19,9 +19,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-#[path = "../../wire/media_crypto.rs"]
-pub(crate) mod media_crypto;
-#[cfg(test)]
+pub(crate) use crate::media_crypto;
+#[cfg(all(test, target_os = "macos"))]
 #[path = "../../wire/pointer.rs"]
 mod pointer;
 
@@ -65,6 +64,7 @@ impl Control {
     /// connection requires the expected IP, SETUP connect data and a valid
     /// AES-GCM record with the stream key.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(target_os = "macos")]
     pub fn start(
         local: SocketAddr,
         allowed_remote: HostAddress,
@@ -146,8 +146,9 @@ impl Control {
         let worker_signals = signals.clone();
         let key = Zeroizing::new(key);
         let worker = thread::Builder::new()
-            .name("piulink-macos-control".into())
+            .name("piulink-session-control".into())
             .spawn(move || {
+                #[cfg(target_os = "macos")]
                 crate::promote_realtime_thread();
                 let signals = Finished(worker_signals);
                 while !signals.0.active.load(Ordering::Acquire) {
@@ -231,6 +232,7 @@ impl Control {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn route_input<S: crate::gamepad_input::GamepadSink>(
     mut gamepads: Option<GamepadInput<S>>,
     mut keyboard: impl FnMut(&[u8]) -> io::Result<bool>,
@@ -621,7 +623,7 @@ fn serve(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::input::{decode_packet, InputReport};

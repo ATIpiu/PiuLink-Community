@@ -24,11 +24,12 @@ diff --git a/Limelight/Input/StreamView.m b/Limelight/Input/StreamView.m
 index 5dfc44f..da63c7c 100644
 --- a/Limelight/Input/StreamView.m
 +++ b/Limelight/Input/StreamView.m
-@@ -22,12 +22,18 @@
+@@ -22,12 +22,21 @@
  #import "KeyboardInputField.h"
  
  static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 +// One invisible character lets the native text field report Backspace even when no text is pending.
++static __weak StreamView *activeKeyboardStream;
 +static NSString *const PLStreamKeyboardSentinel = @"\u2060";
  
  @implementation StreamView {
@@ -38,21 +39,27 @@ index 5dfc44f..da63c7c 100644
 -    NSMutableSet* keysDown;
 +    NSMutableSet<NSNumber *> *keysDown;
 +    dispatch_queue_t keyOutputQueue;
++    NSProgress *keyOutputToken;
++    NSMutableSet<NSNumber *> *emittedModifiers;
 +#if !TARGET_OS_TV
 +    UIButton *streamShortcutButton;
 +#endif
      
      float streamAspectRatio;
  #if !TARGET_OS_TV
-@@ -69,6 +75,7 @@ - (void) setupStreamView:(ControllerSupport*)controllerSupport
+@@ -69,6 +78,11 @@ - (void) setupStreamView:(ControllerSupport*)controllerSupport
      TemporarySettings* settings = [[[DataManager alloc] init] getSettings];
      
      keysDown = [[NSMutableSet alloc] init];
++    [activeKeyboardStream invalidateQueuedKeyboardInput];
++    activeKeyboardStream = self;
++    emittedModifiers = [NSMutableSet set];
++    keyOutputToken = [NSProgress progressWithTotalUnitCount:1];
 +    keyOutputQueue = dispatch_queue_create("org.piulink.stream-keyboard", DISPATCH_QUEUE_SERIAL);
      keyInputField = [[KeyboardInputField alloc] initWithFrame:CGRectZero];
      [keyInputField setKeyboardType:UIKeyboardTypeDefault];
      [keyInputField setAutocorrectionType:UITextAutocorrectionTypeNo];
-@@ -492,100 +499,127 @@ - (void)toggleStreamKeyboard {
+@@ -492,100 +506,132 @@ - (void)toggleStreamKeyboard {
      Log(LOG_D, @"Opening the keyboard");
      // Prepare the textbox used to capture keyboard events.
      keyInputField.delegate = self;
@@ -220,8 +227,11 @@ index 5dfc44f..da63c7c 100644
 +    BOOL pressed = ![keysDown containsObject:code];
 +    if (pressed) [keysDown addObject:code];
 +    else [keysDown removeObject:code];
++    NSProgress *token = keyOutputToken;
 +    dispatch_async(keyOutputQueue, ^{
++        if (!token || token.cancelled) return;
 +        PLSendKeyboardEvent(code.shortValue, pressed ? KEY_ACTION_DOWN : KEY_ACTION_UP, 0);
++        if (pressed) [emittedModifiers addObject:code]; else [emittedModifiers removeObject:code];
 +    });
 +    [self updateStreamShortcutMenu];
 +}
@@ -255,7 +265,9 @@ index 5dfc44f..da63c7c 100644
 -    }
 +
 +- (void)sendStreamKeyPress:(short)keyCode {
++    NSProgress *token = keyOutputToken;
 +    dispatch_async(keyOutputQueue, ^{
++        if (!token || token.cancelled) return;
 +        PLSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
 +        usleep(50 * 1000);
 +        PLSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
@@ -263,7 +275,7 @@ index 5dfc44f..da63c7c 100644
  }
  
  - (BOOL)handleMouseButtonEvent:(int)buttonAction forTouches:(NSSet *)touches withEvent:(UIEvent *)event {
-@@ -911,60 +945,58 @@ - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+@@ -911,60 +957,67 @@ - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
      }
  }
  
@@ -286,13 +298,19 @@ index 5dfc44f..da63c7c 100644
 -    for (NSNumber* keyCode in keysDown) {
 -        PLSendKeyboardEvent([keyCode shortValue], KEY_ACTION_UP, 0);
 -    }
-+    NSArray<NSNumber *> *released = keysDown.allObjects;
++    [self invalidateQueuedKeyboardInput];
++    if (activeKeyboardStream == self) keyOutputToken = [NSProgress progressWithTotalUnitCount:1];
++}
++
++- (void)invalidateQueuedKeyboardInput {
++    if (!keyOutputToken) return;
++    [keyOutputToken cancel];
++    keyOutputToken = nil;
      [keysDown removeAllObjects];
-+    if (released.count) {
-+        dispatch_async(keyOutputQueue, ^{
-+            for (NSNumber *keyCode in released) PLSendKeyboardEvent(keyCode.shortValue, KEY_ACTION_UP, 0);
-+        });
-+    }
++    dispatch_sync(keyOutputQueue, ^{
++        for (NSNumber *keyCode in emittedModifiers) PLSendKeyboardEvent(keyCode.shortValue, KEY_ACTION_UP, 0);
++        [emittedModifiers removeAllObjects];
++    });
 +#if !TARGET_OS_TV
 +    [self updateStreamShortcutMenu];
 +#endif
@@ -340,8 +358,10 @@ index 5dfc44f..da63c7c 100644
 +    }
 +
 +    NSSet<NSNumber *> *held = [keysDown copy];
++    NSProgress *token = keyOutputToken;
 +    dispatch_async(keyOutputQueue, ^{
 +        for (NSUInteger index = 0; index < committed.length; ++index) {
++            if (!token || token.cancelled) return;
 +            struct KeyEvent event = [KeyboardSupport translateKeyEvent:[committed characterAtIndex:index] withModifierFlags:0];
 +            if (!event.keycode) {
 +                const char *utf8 = committed.UTF8String;
@@ -350,6 +370,7 @@ index 5dfc44f..da63c7c 100644
              }
          }
 +        for (NSUInteger index = 0; index < committed.length; ++index) {
++            if (token.cancelled) return;
 +            struct KeyEvent event = [KeyboardSupport translateKeyEvent:[committed characterAtIndex:index] withModifierFlags:0];
 +            [self emitStreamKeyEvent:event heldKeys:held];
 +        }
@@ -364,7 +385,7 @@ index 5dfc44f..da63c7c 100644
  }
  
  - (void)specialCharPressed:(UIKeyCommand *)cmd {
-@@ -979,20 +1011,18 @@ - (void)keyPressed:(UIKeyCommand *)cmd {
+@@ -979,20 +1032,19 @@ - (void)keyPressed:(UIKeyCommand *)cmd {
  }
  
  - (void)sendLowLevelEvent:(struct KeyEvent)event {
@@ -383,7 +404,8 @@ index 5dfc44f..da63c7c 100644
 -        }
 -    });
 +    NSSet<NSNumber *> *held = [keysDown copy];
-+    dispatch_async(keyOutputQueue, ^{ [self emitStreamKeyEvent:event heldKeys:held]; });
++    NSProgress *token = keyOutputToken;
++    dispatch_async(keyOutputQueue, ^{ if (token && !token.cancelled) [self emitStreamKeyEvent:event heldKeys:held]; });
 +}
 +
 +- (void)emitStreamKeyEvent:(struct KeyEvent)event heldKeys:(NSSet<NSNumber *> *)held {

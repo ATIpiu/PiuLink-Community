@@ -1,5 +1,7 @@
 package com.limelight.piulink;
 
+import androidx.core.content.ContextCompat;
+
 import android.app.AlertDialog;
 import android.content.Context;
 import android.graphics.Typeface;
@@ -110,7 +112,7 @@ public final class StreamKeysPreference extends Preference {
             pill.setGravity(Gravity.CENTER);
             pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             pill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            pill.setTextColor(ctx.getColor(R.color.piulink_text_primary));
+            pill.setTextColor(ContextCompat.getColor(ctx, R.color.piulink_text_primary));
             pill.setBackgroundResource(R.drawable.bg_sheet_choice_pill);
             pill.setMinHeight(dp(42));
             FluidMotion.installPressSpring(pill);
@@ -154,7 +156,7 @@ public final class StreamKeysPreference extends Preference {
         title.setText("Ctrl / Alt / Shift / Win");
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        title.setTextColor(getContext().getColor(R.color.piulink_text_secondary));
+        title.setTextColor(ContextCompat.getColor(getContext(), R.color.piulink_text_secondary));
         header.addView(title);
         form.addView(header, lp);
         addHelp(header, title.getText(), message);
@@ -163,7 +165,7 @@ public final class StreamKeysPreference extends Preference {
     private void addHelp(LinearLayout header, CharSequence title, int message) {
         Button button = new Button(getContext(), null, android.R.attr.borderlessButtonStyle);
         button.setText("?");
-        button.setTextColor(getContext().getColor(R.color.piulink_text_secondary));
+        button.setTextColor(ContextCompat.getColor(getContext(), R.color.piulink_text_secondary));
         button.setMinWidth(0);
         button.setMinimumWidth(0);
         button.setMinHeight(dp(36));
@@ -180,7 +182,7 @@ public final class StreamKeysPreference extends Preference {
         label.setText(title);
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        label.setTextColor(ctx.getColor(R.color.piulink_text_secondary));
+        label.setTextColor(ContextCompat.getColor(ctx, R.color.piulink_text_secondary));
         LinearLayout header = new LinearLayout(ctx);
         header.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(-1, -2);
@@ -196,7 +198,7 @@ public final class StreamKeysPreference extends Preference {
         selector.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         selector.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         selector.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        selector.setTextColor(ctx.getColor(R.color.piulink_text_primary));
+        selector.setTextColor(ContextCompat.getColor(ctx, R.color.piulink_text_primary));
         selector.setBackgroundResource(R.drawable.bg_text_field);
         selector.setMinHeight(dp(48));
         selector.setPaddingRelative(dp(16), dp(10), dp(14), dp(10));
@@ -242,7 +244,7 @@ public final class StreamKeysPreference extends Preference {
         label.setText(title);
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        label.setTextColor(ctx.getColor(R.color.piulink_text_secondary));
+        label.setTextColor(ContextCompat.getColor(ctx, R.color.piulink_text_secondary));
         LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(-1, -2);
         lLp.topMargin = dp(12);
         form.addView(label, lLp);
@@ -264,13 +266,13 @@ public final class StreamKeysPreference extends Preference {
                 android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
                 bg.setCornerRadius(999 * density);
                 if (active) {
-                    bg.setColor(ctx.getColor(R.color.piulink_blue));
+                    bg.setColor(ContextCompat.getColor(ctx, R.color.piulink_blue));
                 } else {
-                    bg.setColor(ctx.getColor(R.color.piulink_surface_secondary));
-                    bg.setStroke(Math.max(1, Math.round(density)), ctx.getColor(R.color.airbuddy_input_rim));
+                    bg.setColor(ContextCompat.getColor(ctx, R.color.piulink_surface_secondary));
+                    bg.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(ctx, R.color.airbuddy_input_rim));
                 }
                 chips[i].setBackground(bg);
-                chips[i].setTextColor(ctx.getColor(active ? R.color.piulink_on_accent : R.color.piulink_text_primary));
+                chips[i].setTextColor(ContextCompat.getColor(ctx, active ? R.color.piulink_on_accent : R.color.piulink_text_primary));
             }
         };
         for (int i = 0; i < positions.size(); i++) {

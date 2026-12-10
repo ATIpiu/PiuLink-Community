@@ -45,6 +45,7 @@ pub struct VideoReceiver {
     shard_size: usize,
     frame: Option<Frame>,
     completed: Option<u32>,
+    assembled: Option<u32>,
     needs_keyframe: bool,
     legacy_codec: Option<Codec>,
 }
@@ -68,6 +69,7 @@ impl VideoReceiver {
             shard_size,
             frame: None,
             completed: None,
+            assembled: None,
             needs_keyframe: true,
             legacy_codec,
         })
@@ -75,6 +77,10 @@ impl VideoReceiver {
 
     pub fn latest_seen_frame(&self) -> Option<u32> {
         self.frame.as_ref().map(|f| f.number).or(self.completed)
+    }
+
+    pub(crate) fn last_assembled(&self) -> Option<u32> {
+        self.assembled
     }
 
     pub fn require_keyframe(&mut self) {
@@ -136,6 +142,7 @@ impl VideoReceiver {
             self.needs_keyframe = true;
             return ReceiveEvent::NeedKeyframe;
         };
+        self.assembled = Some(unit.number);
         if unit.keyframe {
             self.needs_keyframe = false;
         }
@@ -190,7 +197,10 @@ pub fn split_for_mediacodec(
             continue;
         }
         let nal = &rem[..next_rel];
-        let hdr = nal[pfx];
+        let Some(&hdr) = nal.get(pfx) else {
+            cursor += next_rel;
+            continue;
+        };
         if hevc {
             match (hdr >> 1) & 63 {
                 32 => units.push((BUFFER_TYPE_VPS, nal.to_vec())),

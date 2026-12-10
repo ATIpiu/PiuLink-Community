@@ -3,6 +3,9 @@
 #import <TargetConditionals.h>
 #if TARGET_OS_OSX
 #import <sys/stat.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <unistd.h>
 #endif
 
 @implementation PLAppleDeviceKey {
@@ -27,34 +30,50 @@
         (__bridge id)kSecAttrKeyClass: (__bridge id)kSecAttrKeyClassPrivate,
         (__bridge id)kSecAttrKeySizeInBits: @256
     };
-    NSData *existing = [NSData dataWithContentsOfURL:fileURL];
-    if (existing.length > 0) {
-        CFErrorRef loadErr = NULL;
-        _key = SecKeyCreateWithData((__bridge CFDataRef)existing, (__bridge CFDictionaryRef)baseAttrs, &loadErr);
-        if (loadErr) CFRelease(loadErr);
+    NSError *failure = nil;
+    NSData *existing = [NSData dataWithContentsOfURL:fileURL options:0 error:&failure];
+    if (!existing && [failure.domain isEqualToString:NSCocoaErrorDomain] && failure.code == NSFileReadNoSuchFileError) {
+        NSDictionary *genAttrs = @{
+            (__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+            (__bridge id)kSecAttrKeySizeInBits: @256,
+            (__bridge id)kSecAttrIsPermanent: @NO
+        };
+        CFErrorRef generationError = NULL;
+        SecKeyRef generated = SecKeyCreateRandomKey((__bridge CFDictionaryRef)genAttrs, &generationError);
+        NSData *raw = generated ? CFBridgingRelease(SecKeyCopyExternalRepresentation(generated, &generationError)) : nil;
+        if (generated) CFRelease(generated);
+        failure = CFBridgingRelease(generationError);
+        if (raw.length && [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES
+                attributes:@{NSFilePosixPermissions: @0700} error:&failure]) {
+            // Publish a complete private file without replacing a key created by another process.
+            NSURL *temp = [dir URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+            int fd = open(temp.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY, 0600);
+            int savedError = fd < 0 ? errno : 0;
+            if (fd >= 0) {
+                const uint8_t *bytes = raw.bytes;
+                for (NSUInteger offset = 0; offset < raw.length;) {
+                    ssize_t n = write(fd, bytes + offset, raw.length - offset);
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n <= 0) { savedError = n ? errno : EIO; break; }
+                    offset += (NSUInteger)n;
+                }
+                if (!savedError && fsync(fd) < 0) savedError = errno;
+                if (close(fd) < 0 && !savedError) savedError = errno;
+                if (!savedError && link(temp.fileSystemRepresentation, fileURL.fileSystemRepresentation) < 0 && errno != EEXIST)
+                    savedError = errno;
+                unlink(temp.fileSystemRepresentation);
+            }
+            if (savedError) failure = [NSError errorWithDomain:NSPOSIXErrorDomain code:savedError userInfo:nil];
+            else existing = [NSData dataWithContentsOfURL:fileURL options:0 error:&failure];
+        }
+    }
+    if (existing) {
+        CFErrorRef decodeError = NULL;
+        _key = SecKeyCreateWithData((__bridge CFDataRef)existing, (__bridge CFDictionaryRef)baseAttrs, &decodeError);
+        failure = CFBridgingRelease(decodeError);
         if (_key) return YES;
     }
-    CFErrorRef failure = NULL;
-    NSDictionary *genAttrs = @{
-        (__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
-        (__bridge id)kSecAttrKeySizeInBits: @256,
-        (__bridge id)kSecAttrIsPermanent: @NO
-    };
-    _key = SecKeyCreateRandomKey((__bridge CFDictionaryRef)genAttrs, &failure);
-    if (_key) {
-        CFErrorRef exportErr = NULL;
-        NSData *raw = CFBridgingRelease(SecKeyCopyExternalRepresentation(_key, &exportErr));
-        if (exportErr) CFRelease(exportErr);
-        if (raw.length > 0) {
-            [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
-            if ([raw writeToURL:fileURL atomically:YES]) {
-                chmod(fileURL.path.UTF8String, 0600);
-            }
-        }
-        return YES;
-    }
-    NSError *cause = CFBridgingRelease(failure);
-    if (error) *error = cause ?: [NSError errorWithDomain:NSOSStatusErrorDomain code:errSecNotAvailable userInfo:nil];
+    if (error) *error = failure ?: [NSError errorWithDomain:NSOSStatusErrorDomain code:errSecNotAvailable userInfo:nil];
     return NO;
 #else
     NSData *tag = [@"labs.atipiu.piulink.access.v1" dataUsingEncoding:NSUTF8StringEncoding];

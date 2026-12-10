@@ -297,4 +297,10 @@
     <string name="pcview_auto_unlock_saved">已加密儲存鎖屏自動解鎖密碼。</string>
     <string name="pcview_auto_unlock_cleared">已清除鎖屏自動解鎖密碼。</string>
     <string name="pcview_auto_unlock_save_failed">儲存解鎖密碼失敗。</string>
+    <string name="mic_host_unavailable">這台主機目前沒有可用的虛擬麥克風。</string>
+    <string name="gamepad_mode_title">要求的主機手把型號</string>
+    <string name="gamepad_mode_host">使用主機設定</string>
+    <string name="gamepad_mode_auto">依連接的手把自動選擇</string>
+    <string name="gamepad_mode_unavailable">主機未提供要求的手把模式。本次使用主機設定。</string>
+    <string name="mic_checking_host">正在檢查主機麥克風…</string>
 </resources>

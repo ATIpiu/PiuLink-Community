@@ -1,3 +1,4 @@
+using PiuLink.Sharing;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
@@ -25,6 +26,8 @@ internal static class Program
         app.Startup += async (_, _) =>
         {
             ShareOperation? operation = null;
+            Guid? stagedText = null;
+            SharedTextFile.PruneExpired();
             try
             {
                 var activation = Windows.ApplicationModel.AppInstance.GetActivatedEventArgs();
@@ -47,20 +50,18 @@ internal static class Program
                 {
                     var text = operation.Data.Contains(StandardDataFormats.Text)
                         ? await operation.Data.GetTextAsync() : (await operation.Data.GetWebLinkAsync()).AbsoluteUri;
-                    var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiuLink", "shared-text");
-                    Directory.CreateDirectory(folder);
-                    var path = Path.Combine(folder, $"PiuLink-text-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.txt");
-                    await File.WriteAllTextAsync(path, text);
-                    paths.Add(path);
+                    stagedText = await SharedTextFile.CreateAsync(text);
                 }
-                if (paths.Count == 0) throw new IOException("分享内容中没有可发送的文件或文本。");
+                if (paths.Count == 0 && stagedText is null) throw new IOException("分享内容中没有可发送的文件或文本。");
                 var host = Path.Combine(AppContext.BaseDirectory, "PiuLink.Host.exe");
                 if (!File.Exists(host)) host = Path.Combine(AppContext.BaseDirectory, "..", "PiuLink.Host.exe");
                 if (!File.Exists(host)) host = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ATIPiu Labs", "PiuLink Host", "PiuLink.Host.exe");
                 var start = new ProcessStartInfo(Path.GetFullPath(host)) { UseShellExecute = false };
-                start.ArgumentList.Add("--send");
-                foreach (var path in paths) start.ArgumentList.Add(path);
+                start.ArgumentList.Add(stagedText.HasValue ? "--send-shared-text" : "--send");
+                if (stagedText is Guid id) start.ArgumentList.Add(id.ToString("N"));
+                else foreach (var path in paths) start.ArgumentList.Add(path);
                 using var launched = Process.Start(start) ?? throw new IOException("无法打开 PiuLink Host。");
+                stagedText = null; // The receiving Host now owns the staged text.
                 operation.ReportCompleted();
             }
             catch (Exception error)
@@ -69,7 +70,7 @@ internal static class Program
                 try { operation?.ReportError(error.Message); } catch { }
                 MessageBox.Show(error.Message, "PiuLink 文件分享");
             }
-            finally { app.Shutdown(); }
+            finally { if (stagedText is Guid id) SharedTextFile.Delete(id); app.Shutdown(); }
         };
         app.Run();
         return exitCode;

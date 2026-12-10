@@ -1,5 +1,7 @@
 package com.limelight.piulink;
 
+import androidx.core.content.ContextCompat;
+
 import com.limelight.utils.TouchDialog;
 
 import android.app.Activity;
@@ -91,7 +93,7 @@ public final class SessionDisplayControls {
         };
         panel.setOrientation(LinearLayout.VERTICAL);
         status = new TextView(activity);
-        status.setTextColor(activity.getColor(R.color.home_muted));
+        status.setTextColor(ContextCompat.getColor(activity, R.color.home_muted));
         status.setTextSize(14);
         status.setPadding(0, dp(6), 0, dp(8));
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -112,7 +114,7 @@ public final class SessionDisplayControls {
         headerRow.setPaddingRelative(dp(4), dp(8), dp(2), dp(6));
         TextView sectionLabel = new TextView(activity);
         sectionLabel.setText(activity.getString(R.string.session_displays));
-        sectionLabel.setTextColor(activity.getColor(R.color.home_muted));
+        sectionLabel.setTextColor(ContextCompat.getColor(activity, R.color.home_muted));
         sectionLabel.setTextSize(12.5f);
         sectionLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         headerRow.addView(sectionLabel, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -121,7 +123,7 @@ public final class SessionDisplayControls {
         refreshButton.setText(activity.getString(R.string.monitor_refresh));
         refreshButton.setAllCaps(false);
         refreshButton.setTextSize(12f);
-        refreshButton.setTextColor(activity.getColor(R.color.home_ink));
+        refreshButton.setTextColor(ContextCompat.getColor(activity, R.color.home_ink));
         refreshButton.setMinHeight(dp(28));
         refreshButton.setMinimumHeight(dp(28));
         refreshButton.setMinWidth(0);
@@ -213,8 +215,8 @@ public final class SessionDisplayControls {
     private int dp(int value) { return Math.round(value * activity.getResources().getDisplayMetrics().density); }
 
     void styleAction(Button button, int icon) {
-        int ink = activity.getColor(R.color.home_ink);
-        int muted = activity.getColor(R.color.home_muted);
+        int ink = ContextCompat.getColor(activity, R.color.home_ink);
+        int muted = ContextCompat.getColor(activity, R.color.home_muted);
         ColorStateList colors = new ColorStateList(new int[][] {{-android.R.attr.state_enabled}, {}}, new int[] {muted, ink});
         button.setAllCaps(false);
         button.setStateListAnimator(null);
@@ -317,7 +319,7 @@ public final class SessionDisplayControls {
         only.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_ios_capsule_switch, 0);
         only.setCompoundDrawablePadding(dp(12));
         only.setBackgroundResource(R.drawable.bg_stream_action);
-        only.setTextColor(activity.getColor(R.color.home_ink));
+        only.setTextColor(ContextCompat.getColor(activity, R.color.home_ink));
         only.setTextSize(14f);
         only.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         only.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
@@ -373,12 +375,12 @@ public final class SessionDisplayControls {
         nameView.setText(name);
         nameView.setTextSize(15.5f);
         nameView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        nameView.setTextColor(activity.getColor(R.color.home_ink));
+        nameView.setTextColor(ContextCompat.getColor(activity, R.color.home_ink));
         TextView caption = new TextView(activity);
         caption.setText(current ? activity.getString(R.string.screen_current_caption, detail) : detail);
         caption.setTextSize(12.5f);
         caption.setPadding(0, dp(2), 0, 0);
-        caption.setTextColor(current ? 0xFFD4D8E4 : activity.getColor(R.color.home_muted));
+        caption.setTextColor(current ? 0xFFD4D8E4 : ContextCompat.getColor(activity, R.color.home_muted));
         text.addView(nameView);
         text.addView(caption);
         LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0, -2, 1);
@@ -842,7 +844,7 @@ public final class SessionDisplayControls {
 
         TextView explanation = new TextView(activity);
         explanation.setText(description);
-        explanation.setTextColor(activity.getColor(R.color.home_muted));
+        explanation.setTextColor(ContextCompat.getColor(activity, R.color.home_muted));
         explanation.setTextSize(14);
         explanation.setPaddingRelative(dp(4), 0, dp(4), dp(10));
         body.addView(explanation, new LinearLayout.LayoutParams(-1, -2));
@@ -870,7 +872,7 @@ public final class SessionDisplayControls {
             option.setAllCaps(false);
             option.setText(labels.get(index));
             option.setTextSize(16);
-            option.setTextColor(activity.getColor(R.color.home_ink));
+            option.setTextColor(ContextCompat.getColor(activity, R.color.home_ink));
             option.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             option.setMinHeight(dp(48));
             option.setPaddingRelative(dp(14), dp(6), dp(14), dp(6));
@@ -922,7 +924,7 @@ public final class SessionDisplayControls {
     private void setChosen(Button button, boolean selected) {
         button.setSelected(selected);
         button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        button.setTextColor(activity.getColor(selected ? R.color.piulink_on_accent : R.color.home_ink));
+        button.setTextColor(ContextCompat.getColor(activity, selected ? R.color.piulink_on_accent : R.color.home_ink));
         button.setBackgroundResource(selected ? R.drawable.bg_home_desktop : R.drawable.bg_home_add);
     }
 
@@ -962,7 +964,7 @@ public final class SessionDisplayControls {
     private void heading(LinearLayout parent, String text) {
         TextView heading = label(parent, text);
         heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        heading.setTextColor(activity.getColor(R.color.home_ink));
+        heading.setTextColor(ContextCompat.getColor(activity, R.color.home_ink));
         if (android.os.Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
     }
 
@@ -973,7 +975,7 @@ public final class SessionDisplayControls {
     private TextView label(LinearLayout parent, String text) {
         TextView label = new TextView(activity);
         label.setText(text);
-        label.setTextColor(activity.getColor(R.color.home_muted));
+        label.setTextColor(ContextCompat.getColor(activity, R.color.home_muted));
         label.setTextSize(13);
         label.setPadding(dp(4), dp(6), dp(4), dp(10));
         parent.addView(label);

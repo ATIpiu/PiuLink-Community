@@ -71,7 +71,7 @@ impl Drop for ActiveGuard {
 
 pub(crate) fn valid_credential(credential: &str) -> bool {
     !credential.is_empty()
-        && credential.chars().count() <= MAX_CREDENTIAL_CHARS
+        && credential.encode_utf16().count() <= MAX_CREDENTIAL_CHARS
         && !credential.contains('\0')
 }
 
@@ -126,13 +126,16 @@ fn run_sequence(credential: Zeroizing<String>) {
         }
         if let Err(err) = crate::input::send_secure_vk(0x20) {
             eprintln!("Auto-unlock curtain dismiss could not be delivered: {err}");
+            return;
         }
         thread::sleep(Duration::from_millis(650));
         if !can_auto_unlock() {
             return;
         }
         for _ in 0..2 {
-            let _ = crate::input::send_secure_vk(0x08);
+            if crate::input::send_secure_vk(0x08).is_err() {
+                return;
+            }
         }
         thread::sleep(Duration::from_millis(80));
         if !can_auto_unlock() {
@@ -140,14 +143,15 @@ fn run_sequence(credential: Zeroizing<String>) {
         }
         if let Err(err) = crate::input::send_secure_text(&credential) {
             eprintln!("Auto-unlock credential input rejected: {err}");
-            thread::sleep(Duration::from_millis(250));
-            continue;
+            return;
         }
         thread::sleep(Duration::from_millis(120));
         if !can_auto_unlock() {
             return;
         }
-        let _ = crate::input::send_secure_vk(0x0D);
+        if crate::input::send_secure_vk(0x0D).is_err() {
+            return;
+        }
         for _ in 0..10 {
             thread::sleep(Duration::from_millis(200));
             if !can_auto_unlock() {
@@ -170,6 +174,8 @@ mod tests {
         assert!(valid_credential(&max_len));
         let over_len = "a".repeat(MAX_CREDENTIAL_CHARS + 1);
         assert!(!valid_credential(&over_len));
+        assert!(valid_credential(&"💬".repeat(64)));
+        assert!(!valid_credential(&"💬".repeat(65)));
     }
 
     #[test]

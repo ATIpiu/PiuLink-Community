@@ -208,7 +208,6 @@ impl PresentationSession {
         let Ok(msg) = serde_json::from_slice::<PresentationMessage>(data) else {
             return;
         };
-        let mut forward_input = false;
         if let Ok(mut st) = self.state.lock() {
             match msg.kind.as_str() {
                 "chat" => {
@@ -241,13 +240,10 @@ impl PresentationSession {
                 }
                 _ => {
                     if !st.grant.is_empty() && st.grant == msg.grant {
-                        forward_input = true;
+                        self.input.handle(data);
                     }
                 }
             }
-        }
-        if forward_input {
-            self.input.handle(data);
         }
     }
 

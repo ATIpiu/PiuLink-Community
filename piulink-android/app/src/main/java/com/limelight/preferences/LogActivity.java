@@ -1,5 +1,7 @@
 package com.limelight.preferences;
 
+import androidx.core.content.ContextCompat;
+
 import com.limelight.utils.TouchDialog;
 
 import com.limelight.utils.ThemedActivity;
@@ -84,7 +86,7 @@ public final class LogActivity extends ThemedActivity {
         header.setGravity(Gravity.CENTER_VERTICAL);
         android.widget.ImageButton back = new android.widget.ImageButton(this);
         back.setImageResource(R.drawable.ic_back);
-        back.setImageTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.home_ink)));
+        back.setImageTintList(android.content.res.ColorStateList.valueOf(ContextCompat.getColor(LogActivity.this, R.color.home_ink)));
         back.setContentDescription(getString(R.string.navigate_back));
         back.setBackgroundResource(R.drawable.bg_icon_button);
         int target = getResources().getDimensionPixelSize(R.dimen.piulink_touch_target);

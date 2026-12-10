@@ -1,5 +1,7 @@
 //! Session-owned Opus audio over the encrypted GameStream wire.
-use crate::{control::media_crypto, media_udp::Endpoint, pl_audio_encode};
+use crate::{media_udp::Endpoint, portable_audio_packet::Packetizer};
+#[cfg(test)]
+use crate::{audio_sender, media_crypto, portable_audio_packet::{CIPHER_BYTES, DATAGRAM_BYTES, REPAIR_BYTES, RTP_BYTES}};
 use anyhow::{ensure, Context, Result};
 use std::{
     borrow::Cow,
@@ -14,17 +16,10 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use zeroize::Zeroizing;
 
-#[path = "../../wire/audio_sender.rs"]
-mod audio_sender;
 mod headless_tone;
 mod opus;
 
-const DATAGRAM_BYTES: usize = 1400;
-const RTP_BYTES: usize = 12;
-const REPAIR_BYTES: usize = 24;
-const CIPHER_BYTES: usize = (DATAGRAM_BYTES - REPAIR_BYTES) / 16 * 16;
 const ENDPOINT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct Audio {
@@ -155,7 +150,7 @@ impl Audio {
                 "macOS system audio capture helper is missing"
             );
         }
-        let mut packetizer = Packetizer::new(key, key_id, packet_ms, layout)?;
+        let mut packetizer = Packetizer::new(key, key_id, packet_ms, layout.bitrate())?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let running = cancelled.clone();
         let worker = thread::Builder::new()
@@ -422,97 +417,6 @@ fn read_packet(input: &mut impl Read, bytes: usize) -> Result<Vec<u8>> {
     Ok(packet)
 }
 
-struct Packetizer {
-    key: Zeroizing<[u8; 16]>,
-    key_id: u32,
-    milliseconds: u32,
-    opus_bytes: usize,
-    sequence: u16,
-    timestamp: u32,
-    shards: [[u8; CIPHER_BYTES]; 6],
-}
-
-impl Packetizer {
-    fn new(key: [u8; 16], key_id: u32, milliseconds: u32, layout: Layout) -> Result<Self> {
-        ensure!(
-            matches!(milliseconds, 5 | 10 | 20 | 40 | 60),
-            "unsupported Opus packet duration"
-        );
-        let opus_bytes = (layout.bitrate() / 8_000 * milliseconds) as usize;
-        ensure!(
-            opus_bytes < CIPHER_BYTES,
-            "Opus packet exceeds the audio datagram size"
-        );
-        Ok(Self {
-            key: Zeroizing::new(key),
-            key_id,
-            milliseconds,
-            opus_bytes,
-            sequence: 0,
-            timestamp: 0,
-            shards: [[0; CIPHER_BYTES]; 6],
-        })
-    }
-
-    fn packetize(&mut self, opus: &[u8]) -> Result<Vec<Vec<u8>>> {
-        ensure!(opus.len() == self.opus_bytes, "unexpected Opus packet size");
-        let sequence = self.sequence;
-        let timestamp = self.timestamp;
-        let mut iv = [0; 16];
-        audio_sender::pl_audio_iv(&mut iv, self.key_id, sequence);
-        let shard = &mut self.shards[usize::from(sequence % 4)];
-        // These valid and nonoverlapping buffers are fully owned by this worker.
-        let length = unsafe {
-            media_crypto::pl_opus_crypt(
-                self.key.as_ptr(),
-                self.key.len(),
-                iv.as_ptr(),
-                true,
-                opus.as_ptr(),
-                opus.len(),
-                shard.as_mut_ptr(),
-                shard.len(),
-            )
-        };
-        ensure!(length > 0, "Opus packet encryption failed");
-        let length = length as usize;
-        let mut header = [0; RTP_BYTES];
-        let repair = audio_sender::pl_audio_data(
-            &mut header,
-            &mut self.sequence,
-            &mut self.timestamp,
-            self.milliseconds,
-        );
-        let mut data = Vec::with_capacity(RTP_BYTES + length);
-        data.extend_from_slice(&header);
-        data.extend_from_slice(&shard[..length]);
-        let mut packets = vec![data];
-        if repair {
-            let pointers = self.shards.each_mut().map(|shard| shard.as_mut_ptr());
-            // All six distinct shards contain at least length bytes.
-            ensure!(
-                unsafe { pl_audio_encode(pointers.as_ptr(), length as u32) } == 0,
-                "audio FEC failed"
-            );
-            for index in 0..2 {
-                let mut header = [0; REPAIR_BYTES];
-                audio_sender::pl_audio_parity(
-                    &mut header,
-                    sequence,
-                    timestamp,
-                    self.milliseconds,
-                    index,
-                );
-                let mut packet = Vec::with_capacity(REPAIR_BYTES + length);
-                packet.extend_from_slice(&header);
-                packet.extend_from_slice(&self.shards[4 + usize::from(index)][..length]);
-                packets.push(packet);
-            }
-        }
-        Ok(packets)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,7 +431,7 @@ mod tests {
         assert_eq!(Layout::negotiate(8, 0x3f, 8), None);
         assert_eq!(Layout::negotiate(8, 0x63f, 6), None);
         assert_eq!(Layout::negotiate(6, 0x3f, 8), Some(Layout::Surround51));
-        let surround = Packetizer::new([0; 16], 1, 20, Layout::Surround71).unwrap();
+        let surround = Packetizer::new([0; 16], 1, 20, Layout::Surround71.bitrate()).unwrap();
         assert_eq!(surround.opus_bytes, 1120);
         assert!(surround.opus_bytes < CIPHER_BYTES);
     }
@@ -601,7 +505,7 @@ mod tests {
     #[test]
     fn encrypted_opus_data_and_repair_use_matching_shard_sizes() {
         let key = [8; 16];
-        let mut packetizer = Packetizer::new(key, 99, 5, Layout::Stereo).unwrap();
+        let mut packetizer = Packetizer::new(key, 99, 5, Layout::Stereo.bitrate()).unwrap();
         for sequence in 0..4u16 {
             let opus = vec![sequence as u8; 80];
             let datagrams = packetizer.packetize(&opus).unwrap();

@@ -9,6 +9,27 @@ public static class UnlockCredentialStore
 {
     private const string MacServiceName = "org.atipiu.piulink.unlock";
     private const int MaxCredentialChars = 128;
+    private const string BoundMacService = MacServiceName + ".paired-v2";
+    internal sealed record BoundCredential(Guid HostId, string Fingerprint, string Value);
+
+    public static bool HasBoundMac(Guid profile) => OperatingSystem.IsMacOS() && ReadBoundMac(profile) != null;
+
+    internal static BoundCredential? ReadBoundMac(Guid profile)
+    {
+        if (!OperatingSystem.IsMacOS() || !TryLoadMac(profile, out string stored, BoundMacService)) return null;
+        var parts = stored.Split('|', 3);
+        return parts.Length == 3 && Guid.TryParseExact(parts[0], "D", out var host) &&
+            parts[1].Length == 64 && parts[1].All(Uri.IsHexDigit) && IsValidCredential(parts[2])
+            ? new(host, parts[1], parts[2]) : null;
+    }
+
+    internal static void SaveBoundMac(Guid profile, Guid host, string fingerprint, string value)
+    {
+        if (!OperatingSystem.IsMacOS() || profile == Guid.Empty || host == Guid.Empty ||
+            fingerprint.Length != 64 || !fingerprint.All(Uri.IsHexDigit) || !IsValidCredential(value))
+            throw new ArgumentException("主机身份或解锁凭据无效。");
+        SaveMac(profile, $"{host:D}|{fingerprint}|{value}", BoundMacService);
+    }
 
     public static bool IsValidCredential(string? credential) =>
         !string.IsNullOrEmpty(credential)
@@ -39,7 +60,11 @@ public static class UnlockCredentialStore
     public static void Remove(Guid hostId)
     {
         if (hostId == Guid.Empty) return;
-        if (OperatingSystem.IsMacOS()) RemoveMac(hostId);
+        if (OperatingSystem.IsMacOS())
+        {
+            RemoveMac(hostId, BoundMacService);
+            RemoveMac(hostId);
+        }
         else RemoveFile(DefaultDirectory(), hostId);
     }
 
@@ -245,10 +270,9 @@ public static class UnlockCredentialStore
         catch { }
     }
 
-    private static void SaveMac(Guid hostId, string credential)
+    private static void SaveMac(Guid hostId, string credential, string serviceName = MacServiceName)
     {
-        RemoveMac(hostId);
-        var service = Encoding.UTF8.GetBytes(MacServiceName);
+        var service = Encoding.UTF8.GetBytes(serviceName);
         var account = Encoding.UTF8.GetBytes(hostId.ToString("D"));
         var secret = Encoding.UTF8.GetBytes(credential);
         try
@@ -260,6 +284,20 @@ public static class UnlockCredentialStore
                 (uint)secret.Length, secret,
                 out var itemRef);
             if (itemRef != IntPtr.Zero) CFRelease(itemRef);
+            if (status == -25299) // errSecDuplicateItem
+            {
+                status = SecKeychainFindGenericPassword(IntPtr.Zero, (uint)service.Length, service,
+                    (uint)account.Length, account, out _, out var data, out itemRef);
+                try
+                {
+                    if (status == 0) status = SecKeychainItemModifyAttributesAndData(itemRef, IntPtr.Zero, (uint)secret.Length, secret);
+                }
+                finally
+                {
+                    if (data != IntPtr.Zero) SecKeychainItemFreeContent(IntPtr.Zero, data);
+                    if (itemRef != IntPtr.Zero) CFRelease(itemRef);
+                }
+            }
             if (status != 0)
                 throw new InvalidOperationException($"无法写入 macOS 钥匙串（状态 {status}）。");
         }
@@ -269,10 +307,10 @@ public static class UnlockCredentialStore
         }
     }
 
-    private static bool TryLoadMac(Guid hostId, out string credential)
+    private static bool TryLoadMac(Guid hostId, out string credential, string serviceName = MacServiceName)
     {
         credential = string.Empty;
-        var service = Encoding.UTF8.GetBytes(MacServiceName);
+        var service = Encoding.UTF8.GetBytes(serviceName);
         var account = Encoding.UTF8.GetBytes(hostId.ToString("D"));
         int status = SecKeychainFindGenericPassword(
             IntPtr.Zero,
@@ -288,7 +326,7 @@ public static class UnlockCredentialStore
             {
                 Marshal.Copy(dataPtr, bytes, 0, (int)length);
                 var text = Encoding.UTF8.GetString(bytes);
-                if (!IsValidCredential(text)) return false;
+                if (serviceName == MacServiceName && !IsValidCredential(text)) return false;
                 credential = text;
                 return true;
             }
@@ -304,25 +342,22 @@ public static class UnlockCredentialStore
         }
     }
 
-    private static void RemoveMac(Guid hostId)
+    private static void RemoveMac(Guid hostId, string serviceName = MacServiceName)
     {
-        var service = Encoding.UTF8.GetBytes(MacServiceName);
+        var service = Encoding.UTF8.GetBytes(serviceName);
         var account = Encoding.UTF8.GetBytes(hostId.ToString("D"));
-        while (SecKeychainFindGenericPassword(
-                   IntPtr.Zero,
-                   (uint)service.Length, service,
-                   (uint)account.Length, account,
-                   out _, out var dataPtr, out var itemRef) == 0)
+        int status = SecKeychainFindGenericPassword(IntPtr.Zero, (uint)service.Length, service,
+            (uint)account.Length, account, out _, out var data, out var item);
+        try
         {
-            try
-            {
-                if (dataPtr != IntPtr.Zero) SecKeychainItemFreeContent(IntPtr.Zero, dataPtr);
-                if (itemRef != IntPtr.Zero) _ = SecKeychainItemDelete(itemRef);
-            }
-            finally
-            {
-                if (itemRef != IntPtr.Zero) CFRelease(itemRef);
-            }
+            if (status == -25300) return; // errSecItemNotFound
+            if (status == 0) status = SecKeychainItemDelete(item);
+            if (status != 0) throw new InvalidOperationException($"无法删除 macOS 钥匙串条目（状态 {status}）。");
+        }
+        finally
+        {
+            if (data != IntPtr.Zero) SecKeychainItemFreeContent(IntPtr.Zero, data);
+            if (item != IntPtr.Zero) CFRelease(item);
         }
     }
 
@@ -346,6 +381,9 @@ public static class UnlockCredentialStore
 
     [DllImport(SecurityFramework)]
     private static extern int SecKeychainItemDelete(IntPtr itemRef);
+
+    [DllImport(SecurityFramework)]
+    private static extern int SecKeychainItemModifyAttributesAndData(IntPtr item, IntPtr attributes, uint length, byte[] data);
 
     [DllImport(SecurityFramework)]
     private static extern int SecKeychainItemFreeContent(IntPtr attrList, IntPtr data);

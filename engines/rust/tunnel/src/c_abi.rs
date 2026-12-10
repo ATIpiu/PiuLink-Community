@@ -417,6 +417,36 @@ pub unsafe extern "C" fn pl_mobile_prepare_update(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn pl_mobile_prepare_confirmed_update(
+    channel: *const c_char,
+    installed: *const c_char,
+    cache: *const c_char,
+    seed: *const c_char,
+    version: *const c_char,
+    sha256: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    let res = (|| -> Result<String, String> {
+        let out = updates::prepare_confirmed(
+            cstr_to_str(channel)?,
+            cstr_to_str(installed)?,
+            cstr_to_str(cache)?,
+            cstr_to_str(seed)?,
+            cstr_to_str(version)?,
+            cstr_to_str(sha256)?,
+        )?;
+        serde_json::to_string(&out).map_err(|e| e.to_string())
+    })();
+    match res {
+        Ok(json) => CString::new(json).map(CString::into_raw).unwrap_or(ptr::null_mut()),
+        Err(e) => {
+            write_out_cstr(error_out, &e);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn pl_mobile_read_display_inventory(
     host: *const c_char,
     pin: *const c_char,

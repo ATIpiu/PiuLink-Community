@@ -327,13 +327,7 @@ async fn read_source_udp(
         if let Ok(mut guard) = proxy.client.lock() {
             *guard = Some(origin);
         }
-        if let Some(fragments) = sender.encode(port, &packet[..len]) {
-            for fragment in fragments {
-                if raw_out.try_send(fragment).is_err() {
-                    break;
-                }
-            }
-        }
+        sender.enqueue(&raw_out, port, &packet[..len]);
     }
 }
 
@@ -375,13 +369,7 @@ async fn read_host_udp(
             }
             Err(_) => break,
         };
-        if let Some(fragments) = sender.encode(port, &packet[..len]) {
-            for fragment in fragments {
-                if raw_out.try_send(fragment).is_err() {
-                    break;
-                }
-            }
-        }
+        sender.enqueue(&raw_out, port, &packet[..len]);
     }
 }
 

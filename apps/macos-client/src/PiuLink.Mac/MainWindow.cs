@@ -27,7 +27,7 @@ public sealed partial class MainWindow : Window
 #endif
     internal string? StartupHostProbe { private get; init; }
     internal string? StartupConnectHost { private get; init; }
-    internal string? StartupConnectPassword { private get; init; }
+    internal string? StartupConnectPassword { private get; set; }
     private readonly JsonHostRepository repository;
     private readonly CancellationTokenSource lifetime = new();
     private readonly Panel controls = OperatingSystem.IsMacOS() ? new StackPanel { Spacing = 14 } : new Grid();
@@ -259,7 +259,7 @@ public sealed partial class MainWindow : Window
             options.Children.Add(Flow(hdr, yuv444, vsync, framePacing));
             options.Children.Add(Label("声道", audioMode));
             options.Children.Add(Flow(audioOnHost, muteOnBlur));
-            options.Children.Add(Flow(desktopMouse, multipleGamepads, macClipboard));
+            options.Children.Add(Flow(desktopMouse, multipleGamepads));
             options.Children.Add(Flow(keyMappingsButton));
             options.Children.Add(sharedRustReceiver);
             options.Children.Add(new TextBlock { Classes = { "hint" },
@@ -344,6 +344,8 @@ public sealed partial class MainWindow : Window
                     : $"暂未验证 {endpoint.MoonlightTarget} 的连接。";
                 await LocalLog.WriteAsync($"Host probe {endpoint.MoonlightTarget}: {probe.Error ?? "paired"}");
             }
+            var startupPassword = StartupConnectPassword;
+            StartupConnectPassword = null;
             if (StartupConnectHost is { } connectTarget && !string.IsNullOrWhiteSpace(connectTarget))
             {
                 var matched = saved.FirstOrDefault(h =>
@@ -357,7 +359,8 @@ public sealed partial class MainWindow : Window
                     Avalonia.Threading.Dispatcher.UIThread.Post(async () =>
                     {
                         await Task.Delay(1500);
-                        await Run(() => StartMacConnectionAsync("Desktop"), "stream");
+                        if (closed || hosts.SelectedIndex < 0 || SelectedHost().Id != matched.Id) return;
+                        await Run(() => StartMacConnectionAsync("Desktop", startupPassword: startupPassword), "stream");
                     });
                 }
             }
@@ -649,15 +652,12 @@ public sealed partial class MainWindow : Window
     internal async Task<int> SaveDiscoveredHostsAsync(IReadOnlyList<DiscoveredHost> found)
     {
         var known = new HashSet<string>(saved.Select(host => host.Address), StringComparer.OrdinalIgnoreCase);
-        var knownNames = new HashSet<string>(
-            saved.Select(host => host.Name.Trim()).Where(name => name.Length > 0),
-            StringComparer.OrdinalIgnoreCase);
+        var knownIds = saved.Select(host => host.PairedHostId).OfType<Guid>().ToHashSet();
         var additions = new List<HostProfile>();
         foreach (var host in found)
         {
             if (!known.Add(host.Address)) continue;
-            var trimmedName = host.Name.Trim();
-            if (trimmedName.Length > 0 && !knownNames.Add(trimmedName)) continue;
+            if (host.HostId is { } observed && !knownIds.Add(observed)) continue;
             additions.Add(new HostProfile(Guid.NewGuid(), host.Name, host.Address, DateTimeOffset.UtcNow));
         }
         if (additions.Count == 0) return 0;
@@ -758,12 +758,13 @@ public sealed partial class MainWindow : Window
                 : await mac.ShowMatteDialogAsync<bool>(dialog);
         return await dialog.ShowDialog<bool>(owner);
     }
-    private async Task<(string? Password, bool Once)?> ChooseAccess(UnixAccessTarget target, string status, bool canRequestOwner)
+    private async Task<(string? Password, bool Once)?> ChooseAccess(UnixAccessTarget target, string status, bool canRequestOwner, string? startupPassword)
     {
-        if (StartupConnectPassword is { } autoPassword && status != "PasswordRejected")
-            return string.Equals(autoPassword, "__ONCE__", StringComparison.Ordinal)
-                ? (null, true)
-                : (autoPassword, false);
+        if (startupPassword is { } autoPassword && status != "PasswordRejected")
+        {
+            if (autoPassword != "__ONCE__") return (autoPassword, false);
+            if (canRequestOwner) return (null, true);
+        }
         if (CanShowWebMattePrompt)
             return await AskWebAuthorizationAsync(target.Fingerprint[..16], status, canRequestOwner);
         var dialog = new Window
@@ -804,7 +805,7 @@ public sealed partial class MainWindow : Window
         finally { password.Text = ""; }
     }
 
-    private async Task<string?> RequestPermit(HostEndpoint endpoint, CancellationToken? operationToken = null, HostProfile? connectionHost = null)
+    private async Task<string?> RequestPermit(HostEndpoint endpoint, CancellationToken? operationToken = null, HostProfile? connectionHost = null, string? startupPassword = null)
     {
         var token = operationToken ?? lifetime.Token;
         var host = connectionHost ?? SelectedHost();
@@ -828,7 +829,8 @@ public sealed partial class MainWindow : Window
         while (initialRecovery || result.CanEnterPassword)
         {
             initialRecovery = false;
-            var decision = await ChooseAccess(target, result.Status, canRequestOwner);
+            var decision = await ChooseAccess(target, result.Status, canRequestOwner, startupPassword);
+            startupPassword = null;
             if (decision == null) throw new OperationCanceledException();
             token.ThrowIfCancellationRequested();
             status.Text = decision.Value.Once
@@ -973,7 +975,7 @@ public sealed partial class MainWindow : Window
 
     private async Task Stream(string? requestedApp = null, CancellationToken? startupToken = null,
         IProgress<InviteConnectionStage>? progress = null, Action? receiverStarted = null, HostProfile? connectionHost = null,
-        Action<Func<Task>>? tunnelCreated = null, Action? receiverReady = null)
+        Action<Func<Task>>? tunnelCreated = null, Action? receiverReady = null, string? startupPassword = null)
     {
         var host = connectionHost ?? SelectedHost();
         userRequestedStreamDisconnect = false;
@@ -982,7 +984,7 @@ public sealed partial class MainWindow : Window
         token.ThrowIfCancellationRequested();
         var app = requestedApp ?? apps.SelectedItem as string ?? throw new InvalidOperationException("请先刷新并选择应用。");
         var profile = ReadStreamSettings(host);
-        var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id ?? host.DisplayId;
+        var displayId = hostDisplay.SelectedItem is DisplayChoice choice ? choice.Id : host.DisplayId;
         var endpoint = await ResolveHostAsync(host, token, progress, tunnelCreated, allowBonjourRecovery: connectionHost is null);
         if (hosts.SelectedIndex < 0 || SelectedHost().Id != host.Id) throw new OperationCanceledException();
         if (string.IsNullOrWhiteSpace(app) || app.StartsWith("-", StringComparison.Ordinal))
@@ -990,14 +992,14 @@ public sealed partial class MainWindow : Window
         var receiver = Engine();
         bool mac = OperatingSystem.IsMacOS();
         using var companion = new HostCompanionClient();
-        string? permit = await RequestPermit(endpoint, token, host);
+        string? permit = await RequestPermit(endpoint, token, host, startupPassword);
         if (hosts.SelectedIndex < 0 || SelectedHost().Id != host.Id) throw new OperationCanceledException();
         bool wantsClipboard = mac && profile.MacClipboardOptIn;
         bool canUseClipboard = wantsClipboard && MacStreamClipboard.IsAvailable;
-        bool canUseLiveMode = mac && string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledMacEngine, StringComparison.Ordinal);
+        bool bundledMac = mac && string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledMacEngine, StringComparison.Ordinal);
         using var control = mac && (permit != null || displayId != null)
             ? await GameStreamSessionControl.ConnectAsync(endpoint, token)
-            : canUseClipboard || canUseLiveMode ? await MacStreamClipboard.TryConnectAsync(endpoint, token) : null;
+            : canUseClipboard || bundledMac ? await MacStreamClipboard.TryConnectAsync(endpoint, token) : null;
         HostDisplay? display = null;
         if (displayId != null)
         {
@@ -1007,62 +1009,61 @@ public sealed partial class MainWindow : Window
         }
         canUseClipboard = canUseClipboard && control is not null &&
             await MacStreamClipboard.CheckHostSupportAsync(companion, control, token);
-        canUseLiveMode = canUseLiveMode && control is not null &&
-            await HostSupportsLiveModeAsync(companion, control, token);
         bool prepared = permit != null || display != null;
+        Guid? scopedRequest = null;
         bool receiverMayBeRunning = false;
         try
         {
-            // An explicitly empty lease prevents this Mac launch from inheriting another launch's host-wide entry.
-            string? lease = mac ? "" : null;
+            string lease = "";
             if (prepared)
             {
-                if (control is null) await companion.PrepareAsync(endpoint, display, profile, token, permit);
+                if (control is null)
+                {
+                    scopedRequest = Guid.NewGuid();
+                    lease = await companion.PrepareAsync(endpoint, display, profile, token, permit, scopedRequest);
+                }
                 else lease = await companion.PrepareAsync(control, display, profile, token, permit, registerForEngine: false);
             }
-            else if ((canUseClipboard || canUseLiveMode) && control is not null)
+            else if ((canUseClipboard || bundledMac) && control is not null)
             {
                 lease = await MacStreamClipboard.TryPrepareStreamSessionAsync(companion, control, profile, token) ?? "";
                 canUseClipboard &= lease.Length != 0;
             }
-            bool reportLiveMode = canUseLiveMode && !string.IsNullOrEmpty(lease);
+            bool reportLiveMode = bundledMac && !string.IsNullOrEmpty(lease);
             bool preferSharedRust = mac && profile.MacSharedRustReceiver != false &&
                 string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledMacEngine, StringComparison.Ordinal);
             Process launched;
-            try
             {
                 token.ThrowIfCancellationRequested();
-                if (PiuLink.Client.Core.Storage.UnlockCredentialStore.TryLoad(host.Id, out var unlockCred))
-                {
-                    _ = control is not null
-                        ? control.TriggerAutoUnlockBestEffortAsync(unlockCred, CancellationToken.None)
-                        : GameStreamSessionControl.TriggerAutoUnlockForEndpointAsync(endpoint, unlockCred, CancellationToken.None);
-                }
+                if (mac) await GameStreamSessionControl.TriggerSavedMacUnlockAsync(endpoint, host.Id, token);
                 launched = receiver.LaunchExternalStream(endpoint, app, profile, lease,
-                    reportLiveStreamMode: reportLiveMode, preferSharedRustClient: preferSharedRust);
-            }
-            catch
-            {
-                if (!mac && prepared) await companion.AbortAsync(endpoint);
-                throw;
+                    reportLiveStreamMode: bundledMac, preferSharedRustClient: preferSharedRust);
             }
             using var process = launched;
             activeClientStreamProcess = process;
+            var firstFrame = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             using var liveMode = reportLiveMode && control is not null
-                ? new LiveModeSession(this, host.Id, companion, control, lease!, process.StandardOutput) : null;
+                ? new LiveModeSession(this, host.Id, companion, control, lease!, process.Id, process.StandardOutput, firstFrame) : null;
+            if (bundledMac && liveMode == null)
+                _ = LiveModeSession.ObserveOutputAsync(process.StandardOutput, firstFrame, null, lifetime.Token);
             receiverMayBeRunning = true;
             receiverStarted?.Invoke();
             RefreshWebMatte();
             status.Text = $"正在启动 {EngineName}…";
             var exit = process.WaitForExitAsync(lifetime.Token);
-            if (await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit && process.HasExited)
+            if (bundledMac)
             {
-                receiverMayBeRunning = false;
-                if (!mac && prepared) await companion.AbortAsync(endpoint);
-                throw new IOException($"{EngineName} 启动后立即退出（{process.ExitCode}）。请检查引擎路径、配对和串流参数。");
+                status.Text = "正在等待远端首帧画面…";
+                await Task.WhenAny(exit, firstFrame.Task);
+                lifetime.Token.ThrowIfCancellationRequested();
+            }
+            if (bundledMac ? !firstFrame.Task.IsCompletedSuccessfully || !firstFrame.Task.Result : await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit && process.HasExited)
+            {
+                receiverMayBeRunning = !process.HasExited;
+                throw new IOException($"{EngineName} 未确认收到远端画面。请检查引擎路径、配对和串流参数。");
             }
             // A canceled wait can leave the receiver running after the window closes.
-            receiverReady?.Invoke();
+            if (!mac || bundledMac) receiverReady?.Invoke();
             status.Text = wantsClipboard && !canUseClipboard
                 ? $"{EngineName} 正在运行。此连接的文字剪贴板同步不可用。" : $"{EngineName} 正在运行。";
             var connectedAt = DateTimeOffset.UtcNow;
@@ -1079,8 +1080,11 @@ public sealed partial class MainWindow : Window
             };
             try
             {
-                await repository.MutateAsync(existing => existing.Select(UpdateConnectedHost).ToArray(), lifetime.Token);
-                saved = saved.Select(UpdateConnectedHost).ToList();
+                if (!mac || bundledMac)
+                {
+                    await repository.MutateAsync(existing => existing.Select(UpdateConnectedHost).ToArray(), lifetime.Token);
+                    saved = saved.Select(UpdateConnectedHost).ToList();
+                }
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
@@ -1101,9 +1105,13 @@ public sealed partial class MainWindow : Window
             activeClientStreamProcess = null;
             RefreshWebMatte();
             // Closing the managed window can leave the receiver running. Its live lease must stay with it.
-            if (control != null && !receiverMayBeRunning)
+            if (!receiverMayBeRunning && (control != null || scopedRequest != null))
             {
-                try { await companion.AbortAsync(control); }
+                try
+                {
+                    if (control != null) await companion.AbortAsync(control);
+                    else await companion.AbortAsync(endpoint, scopedRequest!.Value.ToString());
+                }
                 catch (Exception error) when (error is IOException or HttpRequestException or OperationCanceledException)
                 {
                     await LocalLog.WriteAsync("Could not release prepared display: " + error.Message);
@@ -1213,7 +1221,7 @@ public sealed partial class MainWindow : Window
             PlayAudioOnHost = audioOnHost.IsChecked == true,
             MuteOnFocusLoss = muteOnBlur.IsChecked == true,
             MultiController = multipleGamepads.IsChecked == true,
-            MacClipboardOptIn = desktopParity ? macClipboard.IsChecked == true : host.StreamSettings?.MacClipboardOptIn ?? false,
+            MacClipboardOptIn = OperatingSystem.IsMacOS() ? macClipboard.IsChecked == true : host.StreamSettings?.MacClipboardOptIn ?? false,
             MacSharedRustReceiver = desktopParity ? sharedRustReceiver.IsChecked == true : host.StreamSettings?.MacSharedRustReceiver
         };
         profile.Validate();
@@ -1224,7 +1232,7 @@ public sealed partial class MainWindow : Window
     {
         var host = SelectedHost();
         var profile = ReadStreamSettings(host);
-        var displayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id ?? host.DisplayId;
+        var displayId = hostDisplay.SelectedItem is DisplayChoice choice ? choice.Id : host.DisplayId;
         var next = saved.Select(item => item.Id == host.Id ? item with { StreamSettings = profile, DisplayId = displayId } : item).ToList();
         await repository.SaveAsync(next, lifetime.Token);
         saved = next;

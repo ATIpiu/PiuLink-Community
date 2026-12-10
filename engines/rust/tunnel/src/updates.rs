@@ -385,20 +385,22 @@ fn prepare_from(
             .map(|(_, p)| p)
     };
     let mut local = HashMap::new();
-    let mut base_file = None;
-    if let Some(seed_path) = chosen_seed {
-        let f = File::open(&seed_path).map_err(|e| (false, e.to_string()))?;
-        let meta = f.metadata().map_err(|e| (false, e.to_string()))?;
-        if !meta.is_file() || meta.len() > MAX_SIZE {
-            return Err((false, "invalid base installer".into()));
+    let mut base_file = chosen_seed.and_then(|path| {
+        let file = File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_SIZE {
+            return None;
         }
-        scan_blocks(&f, |pos, b| {
-            local.insert(b, pos);
+        let scanned = scan_blocks(&file, |pos, block| {
+            local.insert(block, pos);
             Ok(())
-        })
-        .map_err(|e| (false, e.to_string()))?;
-        base_file = Some(File::open(&seed_path).map_err(|e| (false, e.to_string()))?);
-    }
+        });
+        if scanned.is_err() {
+            local.clear();
+            return None;
+        }
+        Some(file)
+    });
     let tmp_path = dir.join(format!(".part-{}.tmp", uuid::Uuid::new_v4().simple()));
     let result = (|| -> Result<UpdateResult, (bool, String)> {
         let mut tmp = OpenOptions::new()
@@ -407,19 +409,23 @@ fn prepare_from(
             .write(true)
             .open(&tmp_path)
             .map_err(|e| (false, e.to_string()))?;
-        let spans = missing_spans(&blocks, &local);
         let mut pos = 0u64;
         if let Some(base) = base_file.as_mut() {
             let mut copy_buf = vec![0u8; 64 << 10];
             for b in &blocks {
                 if let Some(&off) = local.get(b) {
                     tmp.seek(SeekFrom::Start(pos)).map_err(|e| (false, e.to_string()))?;
-                    base.seek(SeekFrom::Start(off)).map_err(|e| (false, e.to_string()))?;
+                    if base.seek(SeekFrom::Start(off)).is_err() {
+                        local.clear();
+                        break;
+                    }
                     let mut rem = b.size;
                     while rem > 0 {
                         let step = rem.min(copy_buf.len());
-                        base.read_exact(&mut copy_buf[..step])
-                            .map_err(|e| (false, e.to_string()))?;
+                        if base.read_exact(&mut copy_buf[..step]).is_err() {
+                            local.clear();
+                            break;
+                        }
                         tmp.write_all(&copy_buf[..step])
                             .map_err(|e| (false, e.to_string()))?;
                         rem -= step;
@@ -431,7 +437,7 @@ fn prepare_from(
         let mut network = 0u64;
         let mut reused = r.bytes;
         let agent = Arc::new(http_agent(Duration::from_secs(600)));
-        for span in spans {
+        for span in missing_spans(&blocks, &local) {
             let full = fetch_range(&agent, address, &mut tmp, span, r.bytes)
                 .map_err(|e| (true, e))?;
             if full {

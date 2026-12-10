@@ -83,7 +83,7 @@ impl Player {
             .env(
                 "PIULINK_SESSION_MICROPHONE",
                 if parameters.lease_id.is_empty() {
-                    "0"
+                    "foundation"
                 } else {
                     "1"
                 },

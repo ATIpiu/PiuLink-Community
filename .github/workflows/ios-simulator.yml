@@ -70,8 +70,16 @@ jobs:
           command -v xcodegen || brew install xcodegen
           xcodegen generate
           device=$(xcrun simctl list devices booted -j | python3 -c 'import sys,json; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["state"]=="Booted"))')
-          xcodebuild -quiet test -scheme Checks -skip-testing:Checks/ClientChecks/testPairingAndApplicationLibrary -destination "id=$device" -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/Controls.xcresult"
-      - name: Pair with an isolated GameStream host
+          xcodebuild -quiet test -scheme Checks -skip-testing:Checks/ClientChecks/testPairingAndApplicationLibrary -skip-testing:Checks/ProtectedStreamingChecks -destination "id=$device" -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/Controls.xcresult"
+      - name: Enroll and stream from a protected PiuLink Host
+        working-directory: apps/ios-client/simulator-tests
+        run: |
+          set -euo pipefail
+          host_dir="$GITHUB_WORKSPACE/engines/rust/integration/macos-host"
+          cargo build --locked --manifest-path "$host_dir/Cargo.toml" --bin PiuLinkHost --target-dir "$RUNNER_TEMP/ios-qa-host"
+          device=$(xcrun simctl list devices booted -j | python3 -c 'import sys,json; print(next(d["udid"] for ds in json.load(sys.stdin)["devices"].values() for d in ds if d["state"]=="Booted"))')
+          python3 protected-peer.py --device "$device" --host "$RUNNER_TEMP/ios-qa-host/debug/PiuLinkHost" --result "$RUNNER_TEMP/ProtectedStream.xcresult"
+      - name: Verify rejection of a legacy host without protected enrollment
         if: success() || failure()
         working-directory: apps/ios-client/simulator-tests
         run: |
@@ -82,6 +90,9 @@ jobs:
         if: always()
         run: |
           cd "$RUNNER_TEMP"
+          if [[ -d ProtectedStream.xcresult ]]; then
+            xcrun xcresulttool get test-results summary --path ProtectedStream.xcresult > protected-summary.json
+          fi
           if [[ -d Checks.xcresult ]]; then
             xcrun xcresulttool get test-results summary --path Checks.xcresult
             ditto -c -k --keepParent Checks.xcresult pairing.zip
@@ -93,5 +104,6 @@ jobs:
           path: |
             ${{ runner.temp }}/startup.png
             ${{ runner.temp }}/pairing.zip
+            ${{ runner.temp }}/protected-summary.json
             ${{ runner.temp }}/sunshine-test/phone.png
             ${{ runner.temp }}/Controls.xcresult/

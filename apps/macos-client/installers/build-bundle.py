@@ -419,6 +419,7 @@ def main():
                     "com.apple.security.network.client": True,
                     "com.apple.security.network.server": True,
                     "com.apple.security.files.user-selected.read-write": True,
+                    "com.apple.security.device.audio-input": True,
                     "com.apple.security.cs.allow-jit": True,
                     "com.apple.security.cs.allow-unsigned-executable-memory": True,
                 })
@@ -428,6 +429,7 @@ def main():
                 })
             elif hardened_runtime and args.sign_identity != "-":
                 app_entitlements = write_entitlements(stage / "PiuLink.entitlements", {
+                    "com.apple.security.device.audio-input": True,
                     "com.apple.security.cs.allow-jit": True,
                     "com.apple.security.cs.allow-unsigned-executable-memory": True,
                 })
@@ -468,6 +470,7 @@ def main():
             (binaries / "PiuLink.Mac.dll").symlink_to("../Resources/managed/PiuLink.Mac.dll")
             build_app_icon(resources / ICON_NAME)
             plist_extras = {
+                "NSMicrophoneUsageDescription": "Share this Mac’s microphone with your paired host when you turn on microphone sharing.",
                 "CFBundleIconFile": ICON_NAME,
                 "LSApplicationCategoryType": "public.app-category.utilities",
                 "NSBonjourServices": ["_nvstream._tcp"],
@@ -492,6 +495,18 @@ def main():
                                        hardened_runtime=hardened_runtime)
             else:
                 sign(receiver_copy, args.sign_identity, "--deep")
+            capture = helpers / "PiuLinkMicrophoneCapture"
+            run("xcrun", "swiftc", "-swift-version", "5", "-target", f"{arch}-apple-macosx12.0",
+                "-parse-as-library", "-O", INSTALLERS / "MicrophoneCapture.swift", "-o", capture)
+            strip_macho_debug(capture)
+            capture_entitlements = child_entitlements
+            if hardened_runtime and not args.app_store:
+                capture_entitlements = write_entitlements(stage / "PiuLinkMicrophoneCapture.entitlements",
+                                                         {"com.apple.security.device.audio-input": True})
+            capture_opts = ["--identifier", f"{bundle_id}.microphone-capture"]
+            if capture_entitlements is not None:
+                capture_opts.extend(["--entitlements", capture_entitlements])
+            sign(capture, args.sign_identity, *capture_opts, hardened_runtime=hardened_runtime)
             signer = helpers / "PiuLinkDeviceSigner"
             run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx12.0",
                 "-parse-as-library", "-O", INSTALLERS / "DeviceSigner.swift", "-o", signer)

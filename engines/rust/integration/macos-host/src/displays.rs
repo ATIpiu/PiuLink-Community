@@ -51,11 +51,13 @@ pub(crate) enum SessionAction {
         key: [u8; 32],
         width: u32,
         height: u32,
+        fps: Option<u32>,
     },
     VirtualMode {
         key: [u8; 32],
         width: u32,
         height: u32,
+        fps: Option<u32>,
     },
     Unsupported(&'static str),
 }
@@ -87,7 +89,7 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
     let legacy_id = key.and_then(display_id);
     let has_output = output_key.is_some() || legacy_id.is_some();
     let action = command.action.as_str();
-    if (!matches!(action, "stream-mode" | "resize-display-stream") && command.fps.is_some())
+    if (!matches!(action, "stream-mode" | "resize-stream" | "resize-display-stream") && command.fps.is_some())
         || (!matches!(
             action,
             "stream-mode" | "resize" | "resize-stream" | "resize-display-stream"
@@ -119,10 +121,13 @@ pub(crate) fn session_request(body: &[u8]) -> Result<(Uuid, SessionAction), Sele
         {
             let (width, height) = dimensions.unwrap();
             let (key, width, height) = (output_key.unwrap(), width as u32, height as u32);
+            let fps = command.fps.map(|value| {
+                u32::try_from(value).ok().filter(|rate| (1..=240).contains(rate)).ok_or(INVALID)
+            }).transpose()?;
             if action == "resize-stream" {
-                SessionAction::VirtualMode { key, width, height }
+                SessionAction::VirtualMode { key, width, height, fps }
             } else {
-                SessionAction::PhysicalMode { key, width, height }
+                SessionAction::PhysicalMode { key, width, height, fps }
             }
         }
         "resize" | "resize-stream" | "resize-display-stream"
@@ -296,7 +301,7 @@ impl Inventory {
         Ok(Self(rows))
     }
 
-    pub fn response(&self, selected: Option<u32>) -> Value {
+    pub fn response(&self, host_id: &str, selected: Option<u32>) -> Value {
         let selected =
             selected.or_else(|| self.0.iter().find(|display| display.main).map(|d| d.id));
         let displays: Vec<_> = self
@@ -307,6 +312,7 @@ impl Inventory {
                 json!({
                     "captureIndex": index,
                     "deviceId": format!("macos:{}", display.id),
+                    "sessionOutputKey": hex::encode(output_key(host_id, display.id)),
                     "name": display_name(display, index),
                     "isPrimary": display.main,
                     "isVirtual": display.virtual_display,
@@ -446,7 +452,7 @@ mod tests {
     #[test]
     fn compatible_inventory_and_selection() {
         let inventory = inventory();
-        let response = inventory.response(Some(2));
+        let response = inventory.response("fixture-host", Some(2));
         assert_eq!(response["displays"][1]["deviceId"], "macos:2");
         assert_eq!(response["displays"][1]["isSelected"], true);
         assert_eq!(response["displays"][0]["isPrimary"], true);
@@ -481,7 +487,7 @@ mod tests {
     fn only_host_owned_displays_are_marked_virtual_and_remain_selectable() {
         let mut inventory = inventory();
         inventory.mark_virtual(&[2, 99]);
-        let inventory_json = inventory.response(Some(2));
+        let inventory_json = inventory.response("fixture-host", Some(2));
         assert_eq!(inventory_json["displays"].as_array().unwrap().len(), 2);
         assert_eq!(inventory_json["displays"][0]["isVirtual"], false);
         assert_eq!(inventory_json["displays"][1]["isVirtual"], true);
@@ -491,6 +497,9 @@ mod tests {
         );
         assert_eq!(inventory_json["supportsVirtualDesktopResize"], false);
         let current = inventory.session_response("fixture-host", 2, 1280, 720, 30);
+        for index in 0..2 {
+            assert_eq!(inventory_json["displays"][index]["sessionOutputKey"], current["outputs"][index]["key"]);
+        }
         assert_eq!(current["outputs"][1]["virtual"], true);
         assert_eq!(current["outputs"][1]["capture"], true);
         let selection = json!({"requestId": REQUEST, "deviceId": "macos:2", "exclusive": false});
@@ -584,11 +593,12 @@ mod tests {
                 SessionAction::Unsupported("display_mode_unavailable"),
             ),
             (
-                json!({"action":"resize-stream","key":"AB".repeat(32),"width":1600,"height":900}),
+                json!({"action":"resize-stream","key":"AB".repeat(32),"width":1600,"height":900,"fps":60}),
                 SessionAction::VirtualMode {
                     key: [0xab; 32],
                     width: 1600,
                     height: 900,
+                    fps: Some(60),
                 },
             ),
             (

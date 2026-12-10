@@ -1,5 +1,7 @@
 package com.limelight.utils;
 
+import androidx.core.content.ContextCompat;
+
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -60,8 +62,8 @@ public final class ReminderPreferences {
         CheckBox remember = new CheckBox(ctx);
         remember.setText(R.string.dialog_dont_show_again);
         remember.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        remember.setTextColor(ctx.getColor(R.color.piulink_text_secondary));
-        remember.setButtonTintList(ColorStateList.valueOf(ctx.getColor(R.color.piulink_blue)));
+        remember.setTextColor(ContextCompat.getColor(ctx, R.color.piulink_text_secondary));
+        remember.setButtonTintList(ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.piulink_blue)));
         remember.setPaddingRelative(TouchDialog.dp(ctx, 6), 0, 0, 0);
         FrameLayout area = new FrameLayout(a);
         area.setPadding(TouchDialog.dp(a, 18), TouchDialog.dp(a, 4), TouchDialog.dp(a, 18), TouchDialog.dp(a, 2));
@@ -110,15 +112,15 @@ public final class ReminderPreferences {
         header.setPadding(TouchDialog.dp(a, 22), TouchDialog.dp(a, 6), 0, 0);
         android.widget.TextView label = new android.widget.TextView(ctx);
         label.setText(title);
-        label.setTextColor(ctx.getColor(R.color.piulink_text_primary));
+        label.setTextColor(ContextCompat.getColor(ctx, R.color.piulink_text_primary));
         label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         header.addView(label);
         CheckBox choice = new CheckBox(ctx);
         choice.setText(R.string.dialog_dont_show_again);
         choice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        choice.setTextColor(ctx.getColor(R.color.piulink_text_secondary));
-        choice.setButtonTintList(ColorStateList.valueOf(ctx.getColor(R.color.piulink_blue)));
+        choice.setTextColor(ContextCompat.getColor(ctx, R.color.piulink_text_secondary));
+        choice.setButtonTintList(ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.piulink_blue)));
         choice.setPaddingRelative(TouchDialog.dp(ctx, 6), 0, 0, 0);
         choice.setOnCheckedChangeListener((v, checked) ->
                 prefs(a).edit().putBoolean(key(a, topic), !checked).apply());

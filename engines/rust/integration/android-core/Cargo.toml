@@ -26,6 +26,8 @@ libc = "0.2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 piulink-tunnel = { path = "../../tunnel" }
+getifs = "0.8"
+socket2 = "0.6"
 
 [profile.release]
 opt-level = 3

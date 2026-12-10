@@ -260,9 +260,10 @@ impl Backend {
                 };
             }
             Action::Displays(target) | Action::Quit(target) => {
-                let (address, _route) = Self::resolve(target, cancelled)?;
+                let (address, route) = Self::resolve(target, cancelled)?;
+                let forwarded = route.as_ref().and_then(crate::invite::Route::forwarded_companion_port);
                 let result = match &action {
-                    Action::Displays(_) => native_session::displays(&address).map(|displays| {
+                    Action::Displays(_) => native_session::displays(&address, forwarded).map(|displays| {
                         Reply::Displays(
                             displays
                                 .into_iter()
@@ -294,8 +295,6 @@ impl Backend {
             } => {
                 let mut reconnect_to: Option<crate::stream::RecoveryPeer> = None;
                 let profile_id = target.parse().ok();
-                let unlock_credential = profile_id
-                    .and_then(|id| crate::devices::unlock_store::load(id).ok().flatten());
                 let offer_history =
                     route_id.is_none() && profile_id.is_some() && reconfigure_from.is_none();
                 let resolve = || match route_id {
@@ -340,7 +339,7 @@ impl Backend {
                             settings,
                             privacy: *privacy,
                             label: None,
-                            unlock_credential: unlock_credential.as_deref().map(String::as_str),
+                            unlock_profile: profile_id,
                             invite: route
                                 .tunnel
                                 .as_ref()
@@ -348,6 +347,7 @@ impl Backend {
                             auto_reconnect: true,
                             report_route_failure: offer_history || delay.is_some(),
                             reconnect_to: reconnect_to.as_ref().or(reconfigure_from.as_ref()),
+                            expected_host: route.expected_host,
                             paired_route: route.paired_peer.as_ref(),
                             reconfigure: Some(reconfigure),
                             reconfigure_app_id: reconfigure_from

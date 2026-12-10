@@ -25,12 +25,15 @@ internal sealed class DeviceAccessCoordinator
         using var certificate = PairedDisplaySecurity.LoadServerCertificate();
         HostKey = Convert.ToHexString(SHA256.HashData(certificate.PublicKey.ExportSubjectPublicKeyInfo()));
         Authority = new(HostKey, statePath);
-        _endpoint = new(Authority, (peer, channel, name, _, token) =>
+        _endpoint = new(Authority, async (peer, channel, name, result, token) =>
         {
             var normalized = name?.Trim();
             var label = normalized is { Length: > 0 and <= 80 } && !normalized.Any(char.IsControl) ? normalized : "PiuLink";
-            return EngineAsync("enroll", channel.StreamCertificate, token, name: label, certificate: peer.ExportCertificatePem());
-        }, confirmOwner, notify, invitationPresented, _changes);
+            return await EngineAsync("enroll", channel.StreamCertificate, token, name: label, certificate: peer.ExportCertificatePem());
+        }, confirmOwner, notify, invitationPresented, _changes,
+            beforePersist: async (result, token) => result.PreviousStreamCertificate is not { } previous ||
+                await RevokeCertificateAsync(previous, token),
+            isCertificatePaired: fingerprint => PairedDisplaySecurity.ReadPairedFingerprints()?.Contains(fingerprint));
     }
 
     public DeviceAccessAuthority Authority { get; }
@@ -135,15 +138,20 @@ internal sealed class DeviceAccessCoordinator
         {
             var device = Authority.GetDevices().FirstOrDefault(row => row.KeyFingerprint == key);
             if (device is null || (expectedTrust is bool expected && device.Trusted != expected) ||
-                !await EngineAsync("revoke", device.StreamCertificate, token)) return false;
-            if (_credentials() is not { } auth) return false;
-            foreach (var id in PairedDisplaySecurity.PairingIds(device.StreamCertificate))
-                await _engine.RevokePairingAsync(id, auth.Username, auth.Secret);
-            if (PairedDisplaySecurity.PairingIds(device.StreamCertificate).Count != 0) return false;
-            new FileTransferPairingStore().RemoveByCertificate(device.StreamCertificate);
+                !await RevokeCertificateAsync(device.StreamCertificate, token)) return false;
             return Authority.RemoveDeviceFromLocalOwner(key);
         }
         finally { _changes.Release(); }
+    }
+
+    private async Task<bool> RevokeCertificateAsync(string certificate, CancellationToken token)
+    {
+        if (_credentials() is not { } auth || !await EngineAsync("revoke", certificate, token)) return false;
+        foreach (var id in PairedDisplaySecurity.PairingIds(certificate))
+            await _engine.RevokePairingAsync(id, auth.Username, auth.Secret);
+        if (PairedDisplaySecurity.PairingIds(certificate).Count != 0) return false;
+        new FileTransferPairingStore().RemoveByCertificate(certificate);
+        return true;
     }
 
     private Task<bool> EngineAsync(string action, string owner, CancellationToken token, string? name = null,

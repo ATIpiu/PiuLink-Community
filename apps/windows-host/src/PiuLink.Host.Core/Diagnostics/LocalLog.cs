@@ -40,7 +40,8 @@ public sealed class LocalLog : IDisposable
         {
             SingleReader = true,
             SingleWriter = false,
-            FullMode = BoundedChannelFullMode.DropWrite
+            // TryWrite returns false when the buffer is full, allowing the producer to count the loss.
+            FullMode = BoundedChannelFullMode.Wait
         });
         Cleanup();
         _writer = Task.Run(WriterLoopAsync);

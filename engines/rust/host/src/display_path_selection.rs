@@ -114,33 +114,79 @@ pub(super) fn select(
     candidates: &[Candidate<'_>],
 ) -> Result<Vec<Choice>, SelectionError> {
     let devices = collect_monitors(candidates)?;
-    let mut consumed = BTreeSet::new();
-    let mut paths = Vec::new();
-    for (group, devices_in_group) in groups.iter().enumerate() {
+    // Each mirror group needs one source per adapter that every member can use.
+    // Match these groups together, so a flexible monitor cannot take the only
+    // source available to a subsequent group.
+    let mut choices = BTreeMap::<(u16, Adapter), Vec<u32>>::new();
+    let mut order = Vec::new();
+    for (group, members) in groups.iter().enumerate() {
         let group = u16::try_from(group).map_err(|_| SelectionError::InvalidGroup)?;
         if group == u16::MAX {
             return Err(SelectionError::InvalidGroup);
         }
-        let mut sources_in_group = BTreeMap::new();
-        for device in devices_in_group {
-            let monitor = devices.get(device).ok_or(SelectionError::MissingDevice)?;
-            let adapter = monitor.adapter;
-            let index = if let Some(source) = sources_in_group.get(&adapter) {
-                *monitor.sources.get(source).ok_or(SelectionError::MissingMirrorSource)?
-            } else {
-                let (&source, &index) = monitor.sources.iter()
-                    .filter(|(source, _)| !consumed.contains(&(adapter, **source)))
-                    .min_by_key(|(_, index)| *index)
-                    .ok_or(SelectionError::NoFreeSource)?;
-                consumed.insert((adapter, source));
-                sources_in_group.insert(adapter, source);
-                index
-            };
-            paths.push(Choice { index, group });
+        for member in members {
+            let monitor = devices.get(member).ok_or(SelectionError::MissingDevice)?;
+            let options = choices.entry((group, monitor.adapter)).or_insert_with(|| {
+                let mut sources: Vec<_> = monitor.sources.keys().copied().collect();
+                sources.sort_by_key(|source| monitor.sources[source]);
+                sources
+            });
+            options.retain(|source| monitor.sources.contains_key(source));
+            if options.is_empty() {
+                return Err(SelectionError::MissingMirrorSource);
+            }
+            order.push((group, monitor));
         }
     }
-    if paths.is_empty() {
+    if order.is_empty() {
         return Err(SelectionError::Empty);
     }
-    Ok(paths)
+    let mut owners = BTreeMap::new();
+    for &(group, adapter) in choices.keys() {
+        if !assign_source(group, adapter, &choices, &mut owners, &mut BTreeSet::new()) {
+            return Err(SelectionError::NoFreeSource);
+        }
+    }
+    let selected: BTreeMap<_, _> = owners.into_iter()
+        .map(|((adapter, source), group)| ((group, adapter), source)).collect();
+    Ok(order.into_iter().map(|(group, monitor)| Choice {
+        index: monitor.sources[&selected[&(group, monitor.adapter)]],
+        group,
+    }).collect())
+}
+
+fn assign_source(
+    group: u16,
+    adapter: Adapter,
+    choices: &BTreeMap<(u16, Adapter), Vec<u32>>,
+    owners: &mut BTreeMap<(Adapter, u32), u16>,
+    visited: &mut BTreeSet<u32>,
+) -> bool {
+    let candidates = &choices[&(group, adapter)];
+    if let Some(&source) = candidates.iter().find(|&&s| !owners.contains_key(&(adapter, s))) {
+        owners.insert((adapter, source), group);
+        return true;
+    }
+    for &source in candidates {
+        if visited.insert(source) && assign_source(owners[&(adapter, source)], adapter, choices, owners, visited) {
+            owners.insert((adapter, source), group);
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn mirrors_and_independent_groups_share_limited_sources() {
+    let candidate = |device, source, index| Candidate {
+        device, interface: device, adapter: [0, 1], source, active: false, index,
+    };
+    let candidates = [
+        candidate("A", 0, 0), candidate("A", 1, 1), candidate("B", 1, 2),
+        candidate("C", 0, 3),
+    ];
+    let mirrored = select(&[vec!["A", "B"], vec!["C"]], &candidates).unwrap();
+    assert_eq!(mirrored.iter().map(|path| path.index).collect::<Vec<_>>(), [1, 2, 3]);
+    let extended = select(&[vec!["A"], vec!["C"]], &candidates).unwrap();
+    assert_eq!(extended.iter().map(|path| path.index).collect::<Vec<_>>(), [1, 3]);
 }

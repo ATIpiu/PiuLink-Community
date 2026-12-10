@@ -181,6 +181,7 @@ pub struct Channel {
 pub struct MediaSetup {
     pub video: Channel,
     pub audio: Channel,
+    pub microphone_port: Option<u16>,
     pub control: SocketAddr,
     pub control_data: u32,
     pub packet_size: u32,
@@ -193,6 +194,10 @@ pub struct MediaSetup {
 /// Negotiate the channels with the same peer that completed authenticated GameStream launch.
 /// A host name in the returned RTSP URL is never used to select a separate network peer.
 pub fn negotiate(request: &SetupRequest<'_>, stopped: &AtomicBool) -> io::Result<MediaSetup> {
+    negotiate_with_microphone(request, stopped, false)
+}
+
+pub(crate) fn negotiate_with_microphone(request: &SetupRequest<'_>, stopped: &AtomicBool, foundation: bool) -> io::Result<MediaSetup> {
     let video_profile = request.video_profile()?;
     let [major, minor, patch, _] = request.version;
     if major < 5 {
@@ -278,6 +283,13 @@ pub fn negotiate(request: &SetupRequest<'_>, stopped: &AtomicBool) -> io::Result
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic()))
         .ok_or_else(|| invalid("Host did not return a valid session identifier"))?;
+    let microphone_port = if foundation && supported & 8 != 0 && offers_microphone(description) {
+        let reply = rtsp.setup("streamid=mic/0/0", Some(session));
+        reply.ok().filter(|response| response.get("session").and_then(|s| s.split(';').next()) == Some(session))
+            .and_then(|reply| server_address(peer, &reply, None).ok()).map(|address| address.port())
+    } else {
+        None
+    };
     let video = rtsp.setup("streamid=video/0/0", Some(session))?;
     let control = rtsp.setup(control_target, Some(session))?;
     for other in [&video, &control] {
@@ -320,7 +332,7 @@ pub fn negotiate(request: &SetupRequest<'_>, stopped: &AtomicBool) -> io::Result
         audio_capabilities: 0,
         encryption_supported: supported,
         encryption_requested: required,
-        encryption_enabled: 0,
+        encryption_enabled: if foundation { supported & 8 } else { 0 },
         client_encryption: 3,
         ipv4: peer.is_ipv4(),
         local: request.local,
@@ -354,6 +366,7 @@ pub fn negotiate(request: &SetupRequest<'_>, stopped: &AtomicBool) -> io::Result
     Ok(MediaSetup {
         video: video_channel,
         audio: audio_channel,
+        microphone_port,
         control: control.0,
         control_data: control.1,
         packet_size: effects.packet_size as u32,
@@ -612,6 +625,21 @@ impl Response {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     }
+}
+
+fn offers_microphone(description: &str) -> bool {
+    let mut in_mic_section = false;
+    for line in description.lines().map(str::trim) {
+        if line.starts_with("m=") {
+            let fields: Vec<_> = line.split_ascii_whitespace().collect();
+            in_mic_section = fields.len() == 4 && fields[0] == "m=audio"
+                && fields[1].parse::<u16>().is_ok_and(|port| port != 0)
+                && fields[2] == "RTP/AVP" && fields[3] == "96";
+        } else if in_mic_section && line.eq_ignore_ascii_case("a=rtpmap:96 opus/48000/2") {
+            return true;
+        }
+    }
+    false
 }
 
 fn server_address(
@@ -947,6 +975,7 @@ mod tests {
             [47998, 47996, 47999],
             profile,
             [format, hdr, csc, 1280],
+            None,
         );
         let url = format!("rtspenc://203.0.113.10:{}", address.port());
         let setup = negotiate(
@@ -963,18 +992,33 @@ mod tests {
         worker.join().unwrap();
     }
 
+    #[test]
+    fn foundation_microphone_uses_negotiated_port_and_session_encryption() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = listener.local_addr().unwrap();
+        let key = [0x54; 16];
+        let worker = encrypted_host(listener, key, [47998, 47996, 47999], VideoProfile::H264,
+            [0, 0, 3, 1280], Some(49555));
+        let url = format!("rtspenc://127.0.0.1:{}", peer.port());
+        let setup = negotiate_with_microphone(&fixture_request(peer, &url, &key, VideoProfile::H264),
+            &AtomicBool::new(false), true).unwrap();
+        assert_eq!(setup.microphone_port, Some(49555));
+        assert_eq!(setup.encryption, 15);
+        worker.join().unwrap();
+    }
+
     fn encrypted_host(
         listener: TcpListener,
         key: [u8; 16],
         [audio, video, control]: [u16; 3],
         profile: VideoProfile,
         [format, hdr, csc, width]: [u32; 4],
+        microphone: Option<u16>,
     ) -> thread::JoinHandle<()> {
         let address = listener.local_addr().unwrap();
         thread::spawn(move || {
-            let sequence = [
-                "OPTIONS", "DESCRIBE", "SETUP", "SETUP", "SETUP", "ANNOUNCE", "PLAY",
-            ];
+            let mut sequence = vec!["OPTIONS", "DESCRIBE", "SETUP", "SETUP", "SETUP", "ANNOUNCE", "PLAY"];
+            if microphone.is_some() { sequence.insert(3, "SETUP"); }
             for (index, method) in sequence.into_iter().enumerate() {
                 let sequence = index as u32 + 1;
                 let (mut stream, _) = listener.accept().unwrap();
@@ -997,18 +1041,28 @@ mod tests {
                 assert!(request.contains(&format!("\r\nHost: {address}\r\n")));
                 let body = if method == "DESCRIBE" {
                     // Sunshine and the Rust Host use these same codec markers.
-                    "a=x-ss-general.encryptionSupported:7\na=x-ss-general.encryptionRequested:7\nsprop-parameter-sets=AAAAAU\na=rtpmap:98 AV1/90000\n"
+                    if microphone.is_some() {
+                        "a=x-ss-general.encryptionSupported:15\na=x-ss-general.encryptionRequested:15\nm=audio 49123 RTP/AVP 96\na=rtpmap:96 opus/48000/2\n"
+                    } else {
+                        "a=x-ss-general.encryptionSupported:7\na=x-ss-general.encryptionRequested:7\nsprop-parameter-sets=AAAAAU\na=rtpmap:98 AV1/90000\n"
+                    }
                 } else {
                     ""
                 };
-                let fields = match index {
+                let setup_index = if microphone.is_some() && index > 3 { index - 1 } else { index };
+                let fields = if let Some(port) = microphone.filter(|_| index == 3) {
+                    assert!(request.starts_with("SETUP streamid=mic/0/0 "));
+                    assert!(request.contains("\r\nSession: live\r\n"));
+                    format!("Session: live;timeout=90\r\nTransport: server_port={port}\r\n")
+                } else { match setup_index {
                     2 => format!("Session: live;timeout=90\r\nTransport: unicast;server_port={audio}\r\nX-SS-Ping-Payload: abcdef0123456789\r\n"),
                     3 => format!("Session: live;timeout=90\r\nTransport: server_port={video}\r\nX-SS-Ping-Payload: abcdef0123456789\r\n"),
                     4 => format!("Session: live;timeout=90\r\nTransport: server_port={control}\r\nX-SS-Connect-Data: 395\r\n"),
                     _ => String::new(),
-                };
+                }};
                 if method == "ANNOUNCE" {
-                    assert!(request.contains("a=x-ss-general.encryptionEnabled:7"));
+                    let mask = if microphone.is_some() { 15 } else { 7 };
+                    assert!(request.contains(&format!("a=x-ss-general.encryptionEnabled:{mask}")));
                     let (_, offer) = request.split_once("\r\n\r\n").unwrap();
                     assert_eq!(
                         sdp_value(offer, "x-nv-video[0].clientViewportWd"),

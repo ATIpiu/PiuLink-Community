@@ -44,15 +44,14 @@ public class ComputerDatabaseManager {
     private SQLiteDatabase computerDb;
 
     public ComputerDatabaseManager(Context c) {
+        computerDb = c.openOrCreateDatabase(COMPUTER_DB_NAME, 0, null,
+                db -> LimeLog.severe("Cannot open the saved host database"));
         try {
-            // Create or open an existing DB
-            computerDb = c.openOrCreateDatabase(COMPUTER_DB_NAME, 0, null);
-        } catch (SQLiteException e) {
-            // Delete the DB and try again
-            c.deleteDatabase(COMPUTER_DB_NAME);
-            computerDb = c.openOrCreateDatabase(COMPUTER_DB_NAME, 0, null);
+            initializeDb(c);
+        } catch (RuntimeException failure) {
+            computerDb.close();
+            throw failure;
         }
-        initializeDb(c);
     }
 
     public void close() {
@@ -66,18 +65,40 @@ public class ComputerDatabaseManager {
                 COMPUTER_TABLE_NAME, COMPUTER_UUID_COLUMN_NAME, COMPUTER_NAME_COLUMN_NAME,
                 ADDRESSES_COLUMN_NAME, MAC_ADDRESS_COLUMN_NAME, SERVER_CERT_COLUMN_NAME));
 
-        // Move all computers from the old DB (if any) to the new one
-        List<ComputerDetails> oldComputers = LegacyDatabaseReader.migrateAllComputers(c);
-        for (ComputerDetails computer : oldComputers) {
-            updateComputer(computer);
-        }
-        oldComputers = LegacyDatabaseReader2.migrateAllComputers(c);
-        for (ComputerDetails computer : oldComputers) {
-            updateComputer(computer);
-        }
-        oldComputers = LegacyDatabaseReader3.migrateAllComputers(c);
-        for (ComputerDetails computer : oldComputers) {
-            updateComputer(computer);
+        // Import the newest source first. Existing pairings always retain their identity.
+        migrate(c, LegacyDatabaseReader3.COMPUTER_DB_NAME, LegacyDatabaseReader3::readLegacy);
+        migrate(c, LegacyDatabaseReader2.COMPUTER_DB_NAME, LegacyDatabaseReader2::readLegacy);
+        migrate(c, LegacyDatabaseReader.COMPUTER_DB_NAME, LegacyDatabaseReader::readLegacy);
+    }
+
+    private void migrate(Context context, String source,
+                         java.util.function.Function<Context, List<ComputerDetails>> read) {
+        if (!context.getDatabasePath(source).isFile()) return;
+        try {
+            computerDb.beginTransaction();
+            try {
+                // Recheck under the database write lock in case another manager finished first.
+                if (!context.getDatabasePath(source).isFile()) return;
+                computerDb.execSQL("CREATE TABLE IF NOT EXISTS ImportedHostDatabases (source TEXT PRIMARY KEY)");
+                try (Cursor previous = computerDb.rawQuery(
+                        "SELECT 1 FROM ImportedHostDatabases WHERE source=?", new String[] {source})) {
+                    if (!previous.moveToFirst()) {
+                        for (ComputerDetails computer : read.apply(context)) {
+                            if (getComputerByUUID(computer.uuid) == null && !updateComputer(computer)) {
+                                throw new SQLiteException("Could not import a saved host");
+                            }
+                        }
+                        computerDb.execSQL("INSERT INTO ImportedHostDatabases VALUES (?)", new Object[] {source});
+                    }
+                }
+                computerDb.setTransactionSuccessful();
+            } finally {
+                computerDb.endTransaction();
+            }
+            context.deleteDatabase(source);
+        } catch (RuntimeException unavailable) {
+            LimeLog.warning("Keeping " + source + " for another migration attempt: " +
+                    unavailable.getClass().getSimpleName());
         }
     }
 

@@ -17,7 +17,7 @@ fn normalized_name(name: &str) -> String {
 
 fn is_virtual_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    ["virtual", "vdd", "idd"]
+    name.trim() == "zako hdr" || ["virtual", "vdd", "idd"]
         .iter()
         .any(|tag| name.contains(tag))
 }

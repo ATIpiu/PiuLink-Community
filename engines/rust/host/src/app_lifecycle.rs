@@ -240,7 +240,7 @@ impl Running {
                 "application launch cancelled"
             );
             if !step.run.is_empty() {
-                self.run_step(&step.run, Some(stop))?;
+                self.run_step(&step.run, Some(stop), None)?;
             }
             self.completed += 1;
         }
@@ -272,13 +272,17 @@ impl Running {
             tracked,
         )
     }
-    fn run_step(&self, cmd: &str, stop: Option<&AtomicBool>) -> Result<()> {
+    fn run_step(&self, cmd: &str, stop: Option<&AtomicBool>, deadline: Option<Instant>) -> Result<()> {
         let child = self.spawn(cmd, true)?;
         loop {
             if let Some(code) = child.exit_code()? {
                 ensure!(code == 0, "application preparation exited with code {code}");
                 child.release_descendants()?;
                 return Ok(());
+            }
+            if deadline.is_some_and(|until| Instant::now() >= until) {
+                child.close(Duration::ZERO);
+                bail!("application cleanup timed out");
             }
             if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
                 child.close(Duration::ZERO);
@@ -310,10 +314,11 @@ impl Running {
         if let Some(child) = self.main.take() {
             child.close(Duration::from_secs(self.plan.exit_timeout));
         }
+        let deadline = Instant::now() + Duration::from_secs(self.plan.exit_timeout.max(1));
         while self.completed > 0 {
             self.completed -= 1;
             let cmd = &self.plan.prep[self.completed].undo;
-            if !cmd.is_empty() && self.run_step(cmd, None).is_err() {
+            if !cmd.is_empty() && self.run_step(cmd, None, Some(deadline)).is_err() {
                 eprintln!("A configured application undo command failed");
             }
         }

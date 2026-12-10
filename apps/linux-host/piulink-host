@@ -49,7 +49,35 @@ if [[ "$PIULINK_SESSION_MODE" == headless ]]; then
     export XAUTHORITY="$base/config/headless.Xauthority"
 fi
 
+valid_headless_size() {
+    [[ "$1" =~ ^([1-9][0-9]{2,3})x([1-9][0-9]{2,3})$ ]] &&
+        (( BASH_REMATCH[1] <= 8192 && BASH_REMATCH[2] <= 8192 && BASH_REMATCH[1] * BASH_REMATCH[2] <= 33554432 ))
+}
+valid_controller() {
+    [[ "$1" =~ ^(auto|xone|ds5|switch|off)$ ]]
+}
 case "${1:-}" in
+headless-size|gamepad|microphone)
+    setting="$base/config/$1"
+    case "$1" in headless-size) default=1920x1080 ;; gamepad) default=auto ;; microphone) default=off ;; esac
+    if [[ $# == 1 ]]; then
+        if [[ -f "$setting" ]]; then cat "$setting"; else printf '%s\n' "$default"; fi
+        exit
+    fi
+    if [[ $# != 2 ]]; then echo "Expected one value for $1." >&2; exit 2; fi
+    if [[ "$1" == headless-size ]]; then
+        valid_headless_size "$2" || { echo 'Expected WIDTHxHEIGHT, up to 8192 pixels per side and 32 megapixels.' >&2; exit 2; }
+    elif [[ "$1" == microphone ]]; then
+        [[ "$2" == on || "$2" == off ]] || { echo 'Expected on or off.' >&2; exit 2; }
+    else
+        valid_controller "$2" || { echo 'Expected auto, xone, ds5, switch, or off.' >&2; exit 2; }
+    fi
+    mkdir -p "$base/config"
+    tmp=$(mktemp "$setting.XXXXXX")
+    printf '%s\n' "$2" > "$tmp"
+    mv -f -- "$tmp" "$setting"
+    printf '%s will use %s on the next Host start.\n' "$1" "$2"
+    ;;
 setup)
     [[ $# == 2 && ( "$2" == desktop || "$2" == niri || "$2" == headless ) ]] || { echo 'Usage: piulink-host setup desktop|niri|headless' >&2; exit 2; }
     if systemctl --user is-active --quiet piulink-host.service; then
@@ -72,6 +100,9 @@ run)
     pids=()
     core_pids=()
     sink_module=
+    mic_sink_module=
+    mic_source_module=
+    unset PIULINK_MICROPHONE_SINK PIULINK_MICROPHONE_SOURCE
     capture=x11
     input_ready="$base/config/headless-input.ready"
     active_port_file="$base/config/active-port"
@@ -81,6 +112,8 @@ run)
             kill "${pids[@]}" 2>/dev/null || true
             wait "${pids[@]}" 2>/dev/null || true
         fi
+        if [[ -n "$mic_source_module" ]]; then pactl unload-module "$mic_source_module" || true; fi
+        if [[ -n "$mic_sink_module" ]]; then pactl unload-module "$mic_sink_module" || true; fi
         if [[ -n "$sink_module" ]]; then pactl unload-module "$sink_module" || true; fi
     }
     trap cleanup EXIT
@@ -89,8 +122,8 @@ run)
         input_bridge="${PIULINK_X11_INPUT_LIB:-$base/runtime/libpiulink-x11-input.so}"
         [[ -r "$input_bridge" ]] || { echo 'PiuLink X11 input is missing. Install the headless runtime.' >&2; exit 1; }
         rm -f -- "$input_ready"
-        mode=${PIULINK_HEADLESS_MODE:-1920x1080}
-        [[ "$DISPLAY" =~ ^:[0-9]{1,4}$ && "$mode" =~ ^[1-9][0-9]{2,3}x[1-9][0-9]{2,3}$ ]] || { echo 'Invalid Xvfb display or mode.' >&2; exit 2; }
+        mode=${PIULINK_HEADLESS_MODE:-$(cat "$base/config/headless-size" 2>/dev/null || printf 1920x1080)}
+        [[ "$DISPLAY" =~ ^:[0-9]{1,4}$ ]] && valid_headless_size "$mode" || { echo 'Invalid Xvfb display or mode.' >&2; exit 2; }
         [[ ! -e "/tmp/.X11-unix/X${DISPLAY#:}" ]] || { echo "$DISPLAY is already in use." >&2; exit 1; }
         touch "$XAUTHORITY"
         xauth -f "$XAUTHORITY" add "$DISPLAY" . "$(openssl rand -hex 16)"
@@ -142,6 +175,26 @@ run)
         fi
     fi
 
+    if [[ "$(cat "$base/config/microphone" 2>/dev/null || printf off)" == on ]]; then
+        # A dedicated sink keeps the incoming signal out of the desktop playback mix.
+        # Only this launch owns the module IDs below. A separate server may use the same device labels.
+        previous_sink=$(pactl get-default-sink 2>/dev/null || true)
+        previous_source=$(pactl get-default-source 2>/dev/null || true)
+        if command -v pacat >/dev/null && command -v pactl >/dev/null &&
+           mic_sink_module=$(pactl load-module module-null-sink sink_name=piulink_mic_$$ channels=1 rate=16000 sink_properties=device.description=PiuLink_Mic_Return) &&
+           mic_source_module=$(pactl load-module module-remap-source master=piulink_mic_$$.monitor source_name=piulink_mic_source_$$ channels=1 source_properties=device.description=PiuLink_Remote_Microphone); then
+            export PIULINK_MICROPHONE_SINK=piulink_mic_$$ PIULINK_MICROPHONE_SOURCE=piulink_mic_source_$$
+            if [[ -n "$previous_sink" && "$(pactl get-default-sink)" == "$PIULINK_MICROPHONE_SINK" ]]; then
+                pactl set-default-sink "$previous_sink" || true
+            fi
+            if [[ -n "$previous_source" && "$(pactl get-default-source)" == "$PIULINK_MICROPHONE_SOURCE" ]]; then
+                pactl set-default-source "$previous_source" || true
+            fi
+        else
+            echo 'Remote microphone unavailable. Check the user PulseAudio or pipewire-pulse server, pactl, and pacat.' >&2
+            if [[ -n "$mic_sink_module" ]]; then pactl unload-module "$mic_sink_module" || true; mic_sink_module=; fi
+        fi
+    fi
     host_port=48989
     custom_port_file="$base/config/custom-port"
     if [[ -f "$custom_port_file" ]]; then
@@ -197,6 +250,26 @@ EOF
         "capture=$capture" "output_name=$capture_output"
         "file_apps=$PIULINK_ENGINE_CONFIG/apps.json"
     )
+    export PIULINK_X11_GAMEPAD=0
+    if [[ -f "$base/config/gamepad" ]]; then
+        controller=$(cat "$base/config/gamepad")
+        valid_controller "$controller" || { echo 'Invalid saved gamepad type.' >&2; exit 2; }
+        if [[ "$controller" == off ]]; then
+            options+=("controller=disabled")
+        elif [[ "$PIULINK_SESSION_MODE" == headless ]]; then
+            if [[ "$controller" == auto ]]; then
+                options+=("controller=disabled")
+            elif [[ -w /dev/uinput || ( "$controller" == ds5 && -w /dev/uhid ) ]]; then
+                export PIULINK_X11_GAMEPAD=1
+                options+=("controller=enabled" "gamepad=$controller")
+            else
+                echo 'The selected virtual gamepad needs access to /dev/uinput or the DualSense UHID backend.' >&2
+                exit 2
+            fi
+        else
+            options+=("controller=enabled" "gamepad=$controller")
+        fi
+    fi
     if [[ "$PIULINK_ENCODER" != auto ]]; then options+=("encoder=$PIULINK_ENCODER"); fi
     if [[ -n "$sink_module" ]]; then options+=("audio_sink=piulink_desktop" "virtual_sink=piulink_desktop"); fi
     if [[ "$PIULINK_SESSION_MODE" == headless ]]; then

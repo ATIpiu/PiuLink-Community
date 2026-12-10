@@ -5,6 +5,21 @@ mod platform;
 #[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
 #[cfg_attr(all(test, windows), allow(dead_code))]
 mod portable_host;
+#[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
+mod portable_access_unit;
+#[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
+mod portable_audio_packet;
+#[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
+mod portable_stream;
+#[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
+#[path = "../../integration/macos-host/src/control.rs"]
+mod portable_control;
+#[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
+#[path = "../../integration/wire/macos_video_block.rs"]
+mod video_block;
+#[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
+#[path = "../../integration/macos-host/src/video.rs"]
+mod portable_video;
 #[cfg(windows)]
 mod adapter_mac;
 #[cfg(windows)]
@@ -30,8 +45,7 @@ mod process_state;
 mod announce;
 #[cfg(windows)]
 mod stream_budget;
-#[cfg(test)]
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
 #[path = "../../integration/wire/annexb.rs"]
 mod annexb;
 #[cfg(not(target_os = "macos"))]
@@ -119,6 +133,9 @@ mod input_batch;
 mod keyboard;
 #[cfg(windows)]
 mod listener;
+#[cfg(not(any(windows, target_os = "macos")))]
+#[path = "../../integration/wire/host_address.rs"]
+mod listener;
 #[cfg(windows)]
 #[cfg(test)]
 #[path = "tests/dual_stack_wire.rs"]
@@ -127,7 +144,7 @@ mod dual_stack_wire;
 mod mdns;
 #[cfg(windows)]
 mod media;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 mod media_udp;
 #[cfg(windows)]
 mod network_send;
@@ -161,7 +178,7 @@ mod recovery;
 #[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/rtsp_record.rs"]
 mod rtsp_record;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 mod rtsp_request;
 #[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/rtsp_setup_target.rs"]
@@ -190,7 +207,7 @@ mod stream_platform;
 mod paired_clients;
 #[cfg(windows)]
 mod video_control;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 #[path = "../../integration/wire/video_fec.rs"]
 mod video_fec;
 #[cfg(not(target_os = "macos"))]
@@ -276,8 +293,9 @@ impl Host {
         let (current_app, _) = self.sessions.status();
         let codecs = self.video_support()?;
         let mac = adapter_mac::server_info_mac(authenticated, local);
-        let locked_tag = if authenticated {
-            format!("<PiuLinkLocked>{}</PiuLinkLocked>", u8::from(auto_unlock::can_auto_unlock()))
+        let paired_tags = if authenticated {
+            format!("<PiuLinkLocked>{}</PiuLinkLocked><PiuLinkGamepadModes>{}</PiuLinkGamepadModes>",
+                u8::from(auto_unlock::can_auto_unlock()), self.catalog.input.client_gamepad_modes())
         } else {
             String::new()
         };
@@ -305,7 +323,7 @@ impl Host {
             } else {
                 "SUNSHINE_SERVER_FREE"
             },
-            codecs.flags(), codecs.max_hevc_luma(), locked_tag
+            codecs.flags(), codecs.max_hevc_luma(), paired_tags
         ))
     }
 
@@ -368,12 +386,13 @@ impl Host {
             Some(owner) => self.identity.authorized(owner)?,
             None => false,
         };
+        let mut status_message = None;
         let (code, body) = match path {
             "/piulink/auto-unlock" if method_is_post => {
                 if !authenticated {
                     (403, String::new())
                 } else {
-                    const MAX_UNLOCK_BODY: usize = 512;
+                    const MAX_UNLOCK_BODY: usize = 1024;
                     let total_len = content_length.unwrap_or(0);
                     if total_len == 0 || total_len > MAX_UNLOCK_BODY {
                         (400, "<auto_unlock>invalid</auto_unlock>".into())
@@ -500,6 +519,10 @@ impl Host {
                         ),
                     ),
                     Some(Ok(_)) => (503, format!("<{field}>0</{field}>")),
+                    Some(Err(error)) if error.is::<audio_route::SilentOutputUnavailable>() => {
+                        status_message = Some(audio_route::NO_SILENT_OUTPUT);
+                        (503, format!("<{field}>0</{field}>"))
+                    }
                     Some(Err(_)) => (400, format!("<{field}>0</{field}>")),
                 }
             }
@@ -512,8 +535,9 @@ impl Host {
             },
             _ => (404, String::new()),
         };
+        let status = status_message.map_or_else(String::new, |message| format!(" status_message=\"{}\"", escape(message).replace('"', "&quot;")));
         let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"{code}\">{body}</root>"
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"{code}\"{status}>{body}</root>"
         );
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

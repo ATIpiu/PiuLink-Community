@@ -24,6 +24,7 @@ import android.provider.Settings;
 import com.limelight.Game;
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.utils.NetHelper;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -86,7 +87,10 @@ public final class P2pKeepAliveService extends Service {
     public static void ensureRunning(Context context) {
         if (!DirectInviteTunnel.hasRetainedPaths() || !requested.compareAndSet(false, true)) return;
         try {
-            context.getApplicationContext().startForegroundService(new Intent(context, P2pKeepAliveService.class));
+            Context app = context.getApplicationContext();
+            Intent service = new Intent(app, P2pKeepAliveService.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) app.startForegroundService(service);
+            else app.startService(service);
         } catch (IllegalStateException | SecurityException unavailable) {
             requested.set(false);
             LimeLog.warning("Could not start the P2P foreground service: " + unavailable.getClass().getSimpleName());
@@ -97,13 +101,20 @@ public final class P2pKeepAliveService extends Service {
         super.onCreate();
         instance = this;
         try {
-            getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(networks, main);
-            watchingNetwork = true;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NetHelper.connectivity(this).registerDefaultNetworkCallback(networks, main);
+                watchingNetwork = true;
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                NetHelper.connectivity(this).registerDefaultNetworkCallback(networks);
+                watchingNetwork = true;
+            }
         } catch (RuntimeException unavailable) {
             LimeLog.warning("PiuLink will check background P2P networks by polling");
         }
-        getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(
-                CHANNEL, getString(R.string.p2p_keepalive_channel), NotificationManager.IMPORTANCE_LOW));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(
+                    CHANNEL, getString(R.string.p2p_keepalive_channel), NotificationManager.IMPORTANCE_LOW));
+        }
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -112,8 +123,9 @@ public final class P2pKeepAliveService extends Service {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         PendingIntent powerSettings = PendingIntent.getActivity(this, 1, batterySettingsIntent(this),
                 PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder notification = new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(R.mipmap.ic_launcher)
+        Notification.Builder notification = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
+        notification.setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle(getString(R.string.p2p_keepalive_active))
                 .setContentText(getString(R.string.p2p_keepalive_detail))
                 .setOngoing(true)
@@ -147,8 +159,8 @@ public final class P2pKeepAliveService extends Service {
         }
 
         boolean idle = !appVisible && Game.activeInstance == null;
-        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
-        Network active = manager.getActiveNetwork();
+        ConnectivityManager manager = NetHelper.connectivity(this);
+        Network active = NetHelper.activeNetwork(manager);
         NetworkCapabilities capabilities = active == null ? null : manager.getNetworkCapabilities(active);
         Bearer bearer = Bearer.classify(capabilities);
         boolean uncappedReconnect = bearer == Bearer.WIFI &&
@@ -190,7 +202,7 @@ public final class P2pKeepAliveService extends Service {
         instance = null;
         canMaintain = false;
         canReconnect = false;
-        if (watchingNetwork) getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networks);
+        if (watchingNetwork) NetHelper.connectivity(this).unregisterNetworkCallback(networks);
         main.removeCallbacks(checkRoutes);
         maintenance.shutdownNow();
         requested.set(false);

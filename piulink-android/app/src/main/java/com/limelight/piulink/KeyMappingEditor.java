@@ -1,5 +1,7 @@
 package com.limelight.piulink;
 
+import androidx.core.content.ContextCompat;
+
 import android.app.AlertDialog;
 import android.content.Context;
 import android.graphics.Typeface;
@@ -140,8 +142,8 @@ final class KeyMappingEditor {
         search.setSingleLine();
         search.setHint(R.string.mapping_search);
         search.setBackgroundResource(R.drawable.bg_text_field);
-        search.setTextColor(context.getColor(R.color.piulink_text_primary));
-        search.setHintTextColor(context.getColor(R.color.piulink_text_secondary));
+        search.setTextColor(ContextCompat.getColor(context, R.color.piulink_text_primary));
+        search.setHintTextColor(ContextCompat.getColor(context, R.color.piulink_text_secondary));
         search.setPadding(dp(16), dp(12), dp(16), dp(12));
         content.addView(search);
         ListView list = new ListView(context);
@@ -190,7 +192,7 @@ final class KeyMappingEditor {
         Button button = new Button(context);
         button.setAllCaps(false);
         button.setBackgroundResource(R.drawable.bg_text_field);
-        button.setTextColor(context.getColor(R.color.piulink_text_primary));
+        button.setTextColor(ContextCompat.getColor(context, R.color.piulink_text_primary));
         button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         button.setPaddingRelative(dp(16), dp(10), dp(14), dp(10));
         button.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.ic_section_next, 0);

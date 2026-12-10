@@ -1,5 +1,7 @@
 package com.limelight.utils;
 
+import androidx.core.content.ContextCompat;
+
 import android.app.AlertDialog;
 import android.content.Context;
 import android.graphics.Typeface;
@@ -163,7 +165,7 @@ public final class TouchDialog extends AlertDialog.Builder {
             label.setMaxLines(2);
             label.setEllipsize(android.text.TextUtils.TruncateAt.END);
             label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            label.setTextColor(context.getColor(R.color.piulink_text_primary));
+            label.setTextColor(ContextCompat.getColor(context, R.color.piulink_text_primary));
             custom = label;
         }
         row.addView(custom, new LinearLayout.LayoutParams(0, -2, 1));

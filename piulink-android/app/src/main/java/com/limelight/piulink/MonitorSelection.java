@@ -1,5 +1,7 @@
 package com.limelight.piulink;
 
+import androidx.core.content.ContextCompat;
+
 import com.limelight.utils.ReminderPreferences;
 import com.limelight.utils.ReminderNotifications;
 import com.limelight.utils.TouchDialog;
@@ -45,7 +47,7 @@ public final class MonitorSelection {
 
     private MonitorSelection() { }
     private static final java.util.Set<String> warmingHosts =
-            java.util.concurrent.ConcurrentHashMap.newKeySet();
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
 
     public static void warmInventory(Activity activity, String address) {
         if (address == null || address.trim().isEmpty() || !warmingHosts.add(address)) return;
@@ -187,23 +189,14 @@ public final class MonitorSelection {
                 boolean effectiveVirtualApp = virtualApp;
                 DisplayInventoryClient.Display target = DisplayInventoryClient.defaultDisplay(inventory, saved, effectiveVirtualApp);
                 if (target == null && effectiveVirtualApp) {
-                    // Super Screen is unavailable on the Host right now; fall back cleanly to the active desktop
-                    // instead of silently trapping the user on an unlaunchable state.
-                    setSuperScreenPreferred(activity, host, false);
-                    effectiveVirtualApp = false;
-                    target = DisplayInventoryClient.defaultDisplay(inventory, saved, false);
-                    if (target == null) target = DisplayInventoryClient.activeDesktop(inventory);
-                    if (target != null) {
-                        android.widget.Toast.makeText(activity, R.string.super_screen_missing, android.widget.Toast.LENGTH_SHORT).show();
-                    } else {
-                        loading.dismiss();
-                        new TouchDialog(activity)
-                                .setTitle(R.string.reminder_screen)
-                                .setMessage(R.string.super_screen_missing)
-                                .setPositiveButton(android.R.string.ok, null)
-                                .show();
-                        return;
-                    }
+                    loading.dismiss();
+                    cancelReconnect(activity);
+                    new TouchDialog(activity)
+                            .setTitle(R.string.reminder_screen)
+                            .setMessage(R.string.super_screen_missing)
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                    return;
                 }
                 if (target == null) {
                     loading.dismiss();
@@ -277,22 +270,12 @@ public final class MonitorSelection {
                 stream = new DisplayInventoryClient.Mode(stream.width, stream.height, fps);
             }
             if (!prefs.autoBitrate || !com.limelight.utils.UiHelper.isTelevision(activity)) return stream;
-            List<DisplayInventoryClient.Mode> outputs = new ArrayList<>();
-            for (Display.Mode mode : activity.getWindowManager().getDefaultDisplay().getSupportedModes()) {
-                outputs.add(new DisplayInventoryClient.Mode(mode.getPhysicalWidth(), mode.getPhysicalHeight(),
-                        Math.round(mode.getRefreshRate())));
-            }
-            return AutoBitratePolicy.fitTvOutput(stream, outputs);
+            return AutoBitratePolicy.fitTvOutput(stream, panelModes(activity));
         }
         DisplayInventoryClient.Mode stream = AutoBitratePolicy.physicalMode(AutoBitrateManager.routeFor(activity, address),
                 display.width, display.height, prefs.fps, prefs.autoBitrate, prefs.autoBitrateMode, prefs.saveDataOnMeteredNetwork);
         if (!prefs.autoBitrate || !com.limelight.utils.UiHelper.isTelevision(activity)) return stream;
-        List<DisplayInventoryClient.Mode> outputs = new ArrayList<>();
-        for (Display.Mode mode : activity.getWindowManager().getDefaultDisplay().getSupportedModes()) {
-            outputs.add(new DisplayInventoryClient.Mode(mode.getPhysicalWidth(), mode.getPhysicalHeight(),
-                    Math.round(mode.getRefreshRate())));
-        }
-        return AutoBitratePolicy.fitTvOutput(stream, outputs);
+        return AutoBitratePolicy.fitTvOutput(stream, panelModes(activity));
     }
 
     static void rememberPhysicalResolution(Activity activity, String host, int width, int height, String revision) {
@@ -417,9 +400,9 @@ public final class MonitorSelection {
     private static android.graphics.drawable.GradientDrawable dialogListBackground(Activity activity) {
         float density = activity.getResources().getDisplayMetrics().density;
         android.graphics.drawable.GradientDrawable surface = new android.graphics.drawable.GradientDrawable();
-        surface.setColor(activity.getColor(R.color.airbuddy_input_fill));
+        surface.setColor(ContextCompat.getColor(activity, R.color.airbuddy_input_fill));
         surface.setCornerRadius(Math.round(16 * density));
-        surface.setStroke(Math.max(1, Math.round(density)), activity.getColor(R.color.airbuddy_glass_rim_subtle));
+        surface.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(activity, R.color.airbuddy_glass_rim_subtle));
         return surface;
     }
 
@@ -430,7 +413,7 @@ public final class MonitorSelection {
         button.setAllCaps(false);
         button.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f);
         button.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-        button.setTextColor(activity.getColor(R.color.piulink_on_accent));
+        button.setTextColor(ContextCompat.getColor(activity, R.color.piulink_on_accent));
         button.setBackgroundResource(R.drawable.bg_dialog_primary);
         button.setMinHeight(Math.round(48 * density));
         button.setMinimumHeight(Math.round(48 * density));
@@ -450,7 +433,7 @@ public final class MonitorSelection {
         tile.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_ios_capsule_switch, 0);
         tile.setCompoundDrawablePadding(Math.round(12 * density));
         tile.setBackgroundResource(R.drawable.bg_sheet_choice_pill);
-        tile.setTextColor(activity.getColor(R.color.piulink_text_primary));
+        tile.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
         tile.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f);
         tile.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         tile.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
@@ -809,13 +792,16 @@ public final class MonitorSelection {
         }
         // Default to the client panel's native landscape geometry when entering Super Screen for the first time.
         Display defaultDisplay = activity.getWindowManager().getDefaultDisplay();
-        Display.Mode current = defaultDisplay.getMode();
-        int rawW = Math.max(current.getPhysicalWidth(), current.getPhysicalHeight()) & ~1;
-        int rawH = Math.min(current.getPhysicalWidth(), current.getPhysicalHeight()) & ~1;
-        int maxHz = Math.round(defaultDisplay.getRefreshRate());
-        for (Display.Mode m : defaultDisplay.getSupportedModes()) {
-            maxHz = Math.max(maxHz, Math.round(m.getRefreshRate()));
+        android.graphics.Point size = new android.graphics.Point();
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            Display.Mode current = defaultDisplay.getMode();
+            size.set(current.getPhysicalWidth(), current.getPhysicalHeight());
+        } else {
+            defaultDisplay.getRealSize(size);
         }
+        int rawW = Math.max(size.x, size.y) & ~1;
+        int rawH = Math.min(size.x, size.y) & ~1;
+        int maxHz = maximumPanelFps(activity);
         int targetFps = maxHz >= 120 ? 120 : (maxHz >= 90 ? 90 : 60);
         if (rawW >= 1280 && rawH >= 720 && rawW <= 4096 && rawH <= 2560) {
             if (streamMode == null || streamMode.supports(rawW, rawH, targetFps)) {
@@ -929,12 +915,12 @@ public final class MonitorSelection {
 
         TextView summary = new TextView(activity);
         summary.setText(R.string.monitor_selection_summary);
-        summary.setTextColor(activity.getColor(R.color.piulink_text_secondary));
+        summary.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
         summary.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f);
 
         TextView virtualGatherHint = new TextView(activity);
         virtualGatherHint.setText(R.string.monitor_virtual_gather_hint);
-        virtualGatherHint.setTextColor(activity.getColor(R.color.piulink_text_secondary));
+        virtualGatherHint.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
         virtualGatherHint.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
         virtualGatherHint.setPadding(0, padding / 2, 0, 0);
 
@@ -942,17 +928,17 @@ public final class MonitorSelection {
         refreshButton.setText(R.string.monitor_refresh);
         refreshButton.setAllCaps(false);
         refreshButton.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f);
-        refreshButton.setTextColor(activity.getColor(R.color.piulink_text_primary));
+        refreshButton.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
         refreshButton.setMinHeight(0);
         refreshButton.setMinimumHeight(0);
         refreshButton.setMinWidth(0);
         refreshButton.setMinimumWidth(0);
         refreshButton.setPadding(padding * 2 / 3, padding / 4, padding * 2 / 3, padding / 4);
         android.graphics.drawable.GradientDrawable refreshPill = new android.graphics.drawable.GradientDrawable();
-        refreshPill.setColor(activity.getColor(R.color.piulink_surface_secondary));
+        refreshPill.setColor(ContextCompat.getColor(activity, R.color.piulink_surface_secondary));
         refreshPill.setCornerRadius(padding);
         refreshPill.setStroke(Math.max(1, Math.round(activity.getResources().getDisplayMetrics().density)),
-                activity.getColor(R.color.airbuddy_input_rim));
+                ContextCompat.getColor(activity, R.color.airbuddy_input_rim));
         refreshButton.setBackground(refreshPill);
         FluidMotion.installPressSpring(refreshButton);
 
@@ -990,7 +976,7 @@ public final class MonitorSelection {
         virtualOptions.setPadding(padding, 0, 0, 0);
         TextView scaleLabel = new TextView(activity);
         scaleLabel.setText(R.string.monitor_scale_label);
-        scaleLabel.setTextColor(activity.getColor(R.color.piulink_text_primary));
+        scaleLabel.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
         scaleLabel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f);
         scaleLabel.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         scaleLabel.setPadding(0, padding / 2, 0, padding / 3);
@@ -1002,7 +988,7 @@ public final class MonitorSelection {
         scaleScroll.addView(scaleChips);
         TextView scaleHint = new TextView(activity);
         scaleHint.setText(R.string.monitor_scale_summary);
-        scaleHint.setTextColor(activity.getColor(R.color.piulink_text_secondary));
+        scaleHint.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
         scaleHint.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
         scaleHint.setPadding(0, padding / 3, 0, 0);
         virtualOptions.addView(scaleLabel);
@@ -1113,13 +1099,34 @@ public final class MonitorSelection {
         alertDialog.show();
     }
 
+    private static List<DisplayInventoryClient.Mode> panelModes(Activity activity) {
+        Display panel = activity.getWindowManager().getDefaultDisplay();
+        List<DisplayInventoryClient.Mode> available = new ArrayList<>();
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            for (Display.Mode mode : panel.getSupportedModes())
+                available.add(new DisplayInventoryClient.Mode(mode.getPhysicalWidth(), mode.getPhysicalHeight(),
+                        Math.round(mode.getRefreshRate())));
+        } else {
+            android.graphics.Point size = new android.graphics.Point();
+            panel.getRealSize(size);
+            available.add(new DisplayInventoryClient.Mode(size.x, size.y, Math.round(panel.getRefreshRate())));
+            for (float hz : panel.getSupportedRefreshRates())
+                available.add(new DisplayInventoryClient.Mode(size.x, size.y, Math.round(hz)));
+        }
+        return available;
+    }
+
+    private static int maximumPanelFps(Activity activity) {
+        int maximum = Math.round(activity.getWindowManager().getDefaultDisplay().getRefreshRate());
+        for (DisplayInventoryClient.Mode mode : panelModes(activity)) maximum = Math.max(maximum, mode.fps);
+        return maximum;
+    }
+
     private static List<DisplayInventoryClient.Mode> supportedModes(Activity activity, DisplayInventoryClient.Display display) {
-        float maximum = activity.getWindowManager().getDefaultDisplay().getRefreshRate();
-        for (Display.Mode mode : activity.getWindowManager().getDefaultDisplay().getSupportedModes())
-            maximum = Math.max(maximum, mode.getRefreshRate());
+        int maximum = maximumPanelFps(activity);
         List<DisplayInventoryClient.Mode> result = new ArrayList<>();
         for (DisplayInventoryClient.Mode mode : display.modes)
-            if (mode.fps <= Math.ceil(maximum)) result.add(mode);
+            if (mode.fps <= maximum) result.add(mode);
         return result;
     }
 
@@ -1207,13 +1214,13 @@ public final class MonitorSelection {
 
         TextView scaleLabel = new TextView(activity);
         scaleLabel.setText(R.string.monitor_scale_label);
-        scaleLabel.setTextColor(activity.getColor(R.color.piulink_text_primary));
+        scaleLabel.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
         scaleLabel.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13.5f);
         scaleLabel.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         scaleLabel.setPadding(0, padding * 2 / 3, 0, padding / 3);
         TextView scaleHint = new TextView(activity);
         scaleHint.setText(R.string.monitor_scale_summary);
-        scaleHint.setTextColor(activity.getColor(R.color.piulink_text_secondary));
+        scaleHint.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
         scaleHint.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12.5f);
         scaleHint.setPadding(0, padding / 3, 0, 0);
         boolean canScale = !display.scaleOptions.isEmpty();
@@ -1754,13 +1761,13 @@ public final class MonitorSelection {
                 android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
                 bg.setCornerRadius(999 * density);
                 if (active) {
-                    bg.setColor(activity.getColor(R.color.piulink_blue));
+                    bg.setColor(ContextCompat.getColor(activity, R.color.piulink_blue));
                 } else {
-                    bg.setColor(activity.getColor(R.color.piulink_surface_secondary));
-                    bg.setStroke(Math.max(1, Math.round(density)), activity.getColor(R.color.airbuddy_input_rim));
+                    bg.setColor(ContextCompat.getColor(activity, R.color.piulink_surface_secondary));
+                    bg.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(activity, R.color.airbuddy_input_rim));
                 }
                 chip.setBackground(bg);
-                chip.setTextColor(activity.getColor(active ? R.color.piulink_on_accent : R.color.piulink_text_primary));
+                chip.setTextColor(ContextCompat.getColor(activity, active ? R.color.piulink_on_accent : R.color.piulink_text_primary));
             }
         };
         for (int i = 0; i < rows.size(); i++) {

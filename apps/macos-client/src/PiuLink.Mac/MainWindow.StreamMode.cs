@@ -51,15 +51,6 @@ public sealed partial class MainWindow
     private Task InvokeLiveStreamCommandAsync(string command, string? value = null, int? width = null, int? height = null, int? fps = null) =>
         activeLiveMode?.ExecuteCommandAsync(command, value, width, height, fps) ?? Task.CompletedTask;
 
-    private static async Task<bool> HostSupportsLiveModeAsync(HostCompanionClient companion,
-        GameStreamSessionControl control, CancellationToken token)
-    {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(3));
-        try { return await companion.SupportsSessionDisplayAsync(control, deadline.Token); }
-        catch (Exception error) when (!token.IsCancellationRequested && MacStreamClipboard.IsUnavailable(error)) { return false; }
-    }
-
     private sealed class LiveModeSession : IDisposable
     {
         private readonly MainWindow owner;
@@ -80,7 +71,10 @@ public sealed partial class MainWindow
         private bool? latestWindowsSuperScreen;
         private bool muted;
         private string micState = "off";
-        private string micDetail = "";
+        private string micDetail = "正在确认主机虚拟麦克风。";
+        private bool micAvailable;
+        private CancellationTokenSource? activeMicrophone;
+        private static string CaptureHelper => Path.Combine(DesktopPlatform.MacHelpers, "PiuLinkMicrophoneCapture");
         private bool hudVisible;
         private bool localCursor = true;
         private bool compactMode;
@@ -99,19 +93,21 @@ public sealed partial class MainWindow
         private sealed record TelemetrySample(double? Fps, double? RenderedFps, double? Mbps, double? Loss, double? Rtt,
             bool? AutoBitrate, int? TargetKbps, int BitrateAck);
 
+        private readonly int receiverPid;
         private readonly string ipcSocketPath;
         private Socket? ipcListener;
         private readonly List<IpcClientPipe> ipcClients = [];
         private readonly object ipcLock = new();
 
         public LiveModeSession(MainWindow owner, Guid hostId, HostCompanionClient companion, GameStreamSessionControl control,
-            string lease, StreamReader output)
+            string lease, int receiverPid, StreamReader output, TaskCompletionSource<bool> firstFrame)
         {
             this.owner = owner;
             this.hostId = hostId;
             this.companion = companion;
             this.control = control;
             this.lease = lease;
+            this.receiverPid = receiverPid;
             var profile = owner.saved.FirstOrDefault(h => h.Id == hostId)?.StreamSettings ?? StreamProfile.Default;
             autoBitrate = profile.AutoBitrate;
             bitrateKbps = profile.BitrateKbps;
@@ -122,8 +118,105 @@ public sealed partial class MainWindow
             sessionToken = session.Token;
             owner.activeLiveMode = this;
             StartIpcServer();
-            _ = ObserveAsync(output, sessionToken);
+            _ = ObserveOutputAsync(output, firstFrame, () => Dispatcher.UIThread.Post(() =>
+            {
+                if (sessionToken.IsCancellationRequested || owner.activeLiveMode != this) return;
+                hardwareReady = true;
+                owner.liveStreamModeButton.IsVisible = true;
+                refreshControls?.Invoke();
+            }), sessionToken);
             _ = ObserveSessionOutputsAsync(sessionToken);
+            _ = ObserveMicrophoneCapabilityAsync(firstFrame.Task);
+        }
+
+        private async Task ObserveMicrophoneCapabilityAsync(Task<bool> firstFrame)
+        {
+            try { if (!await firstFrame.WaitAsync(sessionToken)) return; }
+            catch (OperationCanceledException) { return; }
+            if (File.Exists(CaptureHelper))
+            {
+                // The Host only grants input-status once the receiver has started this lease.
+                for (int attempt = 0; attempt < 15 && !sessionToken.IsCancellationRequested; attempt++)
+                {
+                    using var probe = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+                    probe.CancelAfter(TimeSpan.FromSeconds(2));
+                    try
+                    {
+                        if (await companion.SupportsMicrophoneAsync(control, lease, probe.Token))
+                        {
+                            micAvailable = true;
+                            break;
+                        }
+                    }
+                    catch (Exception e) when (MacStreamClipboard.IsUnavailable(e) || e is JsonException or InvalidOperationException) { }
+                    try { await Task.Delay(1000, sessionToken); } catch (OperationCanceledException) { return; }
+                }
+            }
+            if (disposed) return;
+            micDetail = micAvailable ? "可将本机输入共享到主机虚拟麦克风。" : "主机未确认可用的虚拟麦克风，或本机缺少采集组件。";
+            RefreshMicrophone();
+        }
+
+        private void RefreshMicrophone()
+        {
+            BroadcastIpcState();
+            refreshControls?.Invoke();
+            owner.RefreshWebMatte();
+        }
+
+        private async Task ShareMicrophoneAsync(CancellationTokenSource capture)
+        {
+            try
+            {
+                using var process = new System.Diagnostics.Process
+                {
+                    StartInfo = new(CaptureHelper) { UseShellExecute = false, RedirectStandardOutput = true }
+                };
+                if (!process.Start()) throw new IOException("无法打开本机麦克风采集组件。");
+                using var stop = capture.Token.Register(() =>
+                {
+                    try { if (!process.HasExited) process.Kill(); }
+                    catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+                });
+                try
+                {
+                    await companion.StreamMicrophoneAsync(control, lease, process.StandardOutput.BaseStream,
+                        device => Dispatcher.UIThread.Post(() =>
+                        {
+                            if (disposed || capture.IsCancellationRequested || activeMicrophone != capture) return;
+                            micState = "on";
+                            micDetail = $"主机已收到本机音频 · {device}";
+                            RefreshMicrophone();
+                        }), capture.Token);
+                }
+                catch (EndOfStreamException)
+                {
+                    await process.WaitForExitAsync(capture.Token);
+                    throw new IOException(process.ExitCode switch
+                    {
+                        2 => "macOS 未授予麦克风权限。请在系统设置的隐私与安全性中允许 PiuLink。",
+                        3 => "找不到可用的本机麦克风。",
+                        _ => "本机麦克风采集已中断。"
+                    });
+                }
+                finally
+                {
+                    if (!process.HasExited) process.Kill();
+                }
+            }
+            catch (Exception) when (capture.IsCancellationRequested) { }
+            catch (Exception e)
+            {
+                micState = "failed";
+                micDetail = e is OperationCanceledException ? "主机没有及时确认麦克风音频。" : e.Message;
+            }
+            finally
+            {
+                if (capture.IsCancellationRequested) { micState = "off"; micDetail = "麦克风已停止共享。"; }
+                activeMicrophone = null;
+                capture.Dispose();
+                if (!disposed) RefreshMicrophone();
+            }
         }
 
         public void EnableSaving()
@@ -132,27 +225,21 @@ public sealed partial class MainWindow
             refreshControls?.Invoke();
         }
 
-        private async Task ObserveAsync(StreamReader output, CancellationToken token)
+        internal static async Task ObserveOutputAsync(StreamReader output, TaskCompletionSource<bool> firstFrame, Action? hardwareReady, CancellationToken token)
         {
             try
             {
                 bool announced = false;
                 while (await output.ReadLineAsync(token).ConfigureAwait(false) is { } line)
                 {
+                    if (line == "PIULINK_FIRST_FRAME") firstFrame.TrySetResult(true);
                     if (announced || line != MoonlightQtCommandService.LiveStreamModeReadySignal) continue;
                     announced = true;
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        if (!token.IsCancellationRequested && owner.activeLiveMode == this)
-                        {
-                            hardwareReady = true;
-                            owner.liveStreamModeButton.IsVisible = true;
-                            refreshControls?.Invoke();
-                        }
-                    });
+                    hardwareReady?.Invoke();
                 }
             }
             catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException) { }
+            finally { firstFrame.TrySetResult(false); }
         }
 
         private static bool HasSessionOutputs(HostCompanionClient.LiveSessionModes snapshot) =>
@@ -245,6 +332,13 @@ public sealed partial class MainWindow
                 try
                 {
                     client = await listener.AcceptAsync(sessionToken).ConfigureAwait(false);
+                    uint size = sizeof(int);
+                    // macOS LOCAL_PEERPID verifies the launched receiver before it can request microphone capture.
+                    if (GetPeerPid(client.SafeHandle, 0, 2, out int peerPid, ref size) != 0 || size != sizeof(int) || peerPid != receiverPid)
+                    {
+                        client.Dispose();
+                        continue;
+                    }
                     _ = HandleIpcClientAsync(client);
                 }
                 catch (Exception error) when (error is OperationCanceledException or ObjectDisposedException or SocketException)
@@ -254,6 +348,10 @@ public sealed partial class MainWindow
                 }
             }
         }
+
+        [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "getsockopt")]
+        private static extern int GetPeerPid(System.Runtime.InteropServices.SafeHandle socket, int level,
+            int option, out int value, ref uint length);
 
         private async Task HandleIpcClientAsync(Socket client)
         {
@@ -388,6 +486,7 @@ public sealed partial class MainWindow
         {
             type = "state",
             muted,
+            micAvailable,
             mic = micState,
             micDetail,
             hud = hudVisible,
@@ -459,6 +558,7 @@ public sealed partial class MainWindow
                 Available = isAvailable,
                 Busy = isBusy,
                 Muted = muted,
+                MicAvailable = micAvailable,
                 MicState = micState,
                 MicDetail = micDetail,
                 Hud = hudVisible,
@@ -503,17 +603,19 @@ public sealed partial class MainWindow
                     SendIpcCommand("set-mute", muted);
                     break;
                 case "toggle-mic":
-                    if (micState is "on" or "starting")
+                    if (!micAvailable) return;
+                    if (activeMicrophone is { } running)
                     {
-                        micState = "off";
-                        micDetail = "已停止共享麦克风";
+                        micState = "stopping";
+                        running.Cancel();
                     }
                     else
                     {
-                        micState = "on";
-                        micDetail = "麦克风正在共享";
+                        micState = "starting";
+                        micDetail = "等待本机麦克风权限与主机音频回执。";
+                        activeMicrophone = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+                        _ = ShareMicrophoneAsync(activeMicrophone);
                     }
-                    SendIpcCommand("set-mic", micState == "on");
                     break;
                 case "toggle-hud":
                     hudVisible = !hudVisible;
@@ -703,7 +805,7 @@ public sealed partial class MainWindow
             };
 
             var muteBtn = new Button { Content = "静音串流声音" };
-            var micBtn = new Button { Content = "开启麦克风" };
+            var micBtn = new Button();
             var cursorBtn = new Button { Content = "切换本地鼠标指针" };
             var hudBtn = new Button { Content = "性能数据 HUD" };
             var telemetryLine = new TextBlock { Classes = { "hint" }, TextWrapping = TextWrapping.Wrap };
@@ -748,6 +850,8 @@ public sealed partial class MainWindow
 
             void UpdateControls()
             {
+                micBtn.IsEnabled = micAvailable && micState != "stopping";
+                micBtn.Content = !micAvailable ? "麦克风回传不可用" : activeMicrophone == null ? "共享本机麦克风" : "停止共享麦克风";
                 encodedControls.IsVisible = current?.Stream is not null;
                 modeEditor.IsVisible = hardwareReady;
                 size.IsEnabled = fps.IsEnabled = modeEditor.IsVisible && !pending;
@@ -779,7 +883,6 @@ public sealed partial class MainWindow
                     ? (autoBitrate ? $"当前：自动码率（上限 {ceilingKbps / 1000} Mbps）" : $"当前固定：{bitrateKbps / 1000.0:0.#} Mbps")
                     : $"{bitrateStatus} · " + (autoBitrate ? "自动" : $"{bitrateKbps / 1000.0:0.#} Mbps");
                 muteBtn.Content = muted ? "取消静音" : "静音串流声音";
-                micBtn.Content = micState is "on" or "starting" ? "关闭麦克风" : "开启麦克风";
                 cursorBtn.Content = localCursor ? "隐藏本地鼠标" : "显示本地鼠标";
                 hudBtn.Content = hudVisible ? "隐藏性能 HUD" : "显示性能 HUD";
                 compactToggle.Content = compactMode ? "退出小窗" : "小窗";

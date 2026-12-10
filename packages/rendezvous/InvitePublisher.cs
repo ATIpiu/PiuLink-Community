@@ -11,14 +11,21 @@ public static class InvitePublisher
 
     public static async Task<HostInvite> PublishAsync(string owner, CancellationToken token, string serviceBase = HostInvite.Base, int? httpPort = null)
     {
-        var id = await HostInvite.ReadHostIdAsync(IPAddress.Loopback, httpPort, token).ConfigureAwait(false);
-        var addresses = LocalCandidates().Take(12).Select(ip => ip.ToString()).ToArray();
+        var id = httpPort is int port
+            ? await HostInvite.ReadHostIdAsync(IPAddress.Loopback, port, token).ConfigureAwait(false)
+            : await HostInvite.ReadHostIdAsync(IPAddress.Loopback, httpPort, token).ConfigureAwait(false);
         var invite = HostInvite.FromOwner(owner, id, serviceBase);
+        await PublishPresenceAsync(owner, invite, token).ConfigureAwait(false);
+        return invite;
+    }
+
+    public static async Task PublishPresenceAsync(string owner, HostInvite invite, CancellationToken token)
+    {
+        var addresses = LocalCandidates().Take(12).Select(ip => ip.ToString()).ToArray();
         using var request = invite.Post("publish", owner);
-        request.Content = JsonContent.Create(new HostInvite.Presence(id, addresses));
+        request.Content = JsonContent.Create(new HostInvite.Presence(invite.HostId, addresses));
         using var response = await HostInvite.DirectoryClient.SendAsync(request, token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
-        return invite;
     }
 
     public static IEnumerable<IPAddress> LocalCandidates() => NetworkInterface.GetAllNetworkInterfaces()

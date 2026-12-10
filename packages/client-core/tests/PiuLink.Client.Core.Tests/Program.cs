@@ -71,6 +71,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Virtual desktop resize requires combined capability and confirms desktop and encoder", CompanionTests.VerifyLiveVirtualDisplayMode),
     ("Virtual screens use session-scoped create, advertised capture, and owned removal", CompanionTests.VerifyLiveVirtualDisplays),
     ("Windows Super Screen enters and exits on the same paired session", CompanionTests.VerifyWindowsSuperScreen),
+    ("macOS unlock is bound to the authenticated host and certificate", CompanionTests.VerifyBoundUnlock),
+    ("Microphone sends real PCM over paired TLS and waits for the Host ACK", GameStreamHostProbeTests.MicrophoneLoopback),
     ("File registration uses the Windows TLS v2 companion contract", CompanionTests.VerifyFileTransferRegistration),
     ("Invite uploads require the exact active sidecar and its isolated listener", PairedFileSenderTests.VerifyInviteFileRoute),
     ("Direct uploads verify the selected custom GameStream endpoint before authorizing transfer", PairedFileSenderTests.VerifyDirectFileRouteUsesSelectedHost),

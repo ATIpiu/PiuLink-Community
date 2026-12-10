@@ -72,6 +72,7 @@ public sealed class DisplayCompanionServer : IDisposable
         (_, _, _) => Task.FromResult(false);
     internal Func<bool>? TextInputAtPointer { get; set; }
     internal Func<string, string, bool>? MicrophoneInUse { get; set; }
+    internal Func<bool> MicrophoneSupported { get; set; } = RemoteMicrophoneOutput.HasDedicatedPair;
     internal Action<string, string>? EnsureMicrophone { get; set; }
     internal Func<IMicrophoneOutput> OpenMicrophone { get; set; } = RemoteMicrophoneOutput.Open;
     internal sealed record SessionDisplayCommand(string SessionId, string Action, string? Key, int? ExpectedCount,
@@ -569,8 +570,16 @@ public sealed class DisplayCompanionServer : IDisposable
                 await WriteResponseAsync(stream, 403, new { error = "session_required" }, token);
                 return;
             }
-            var active = await Task.Run(probe, token).WaitAsync(token);
-            await WriteResponseAsync(stream, 200, new { active }, token);
+            if (action.GetString() == "virtualMicrophoneUse") {
+                var status = await Task.Run(() => {
+                    var supported = MicrophoneSupported();
+                    return new { supported, active = supported && probe() };
+                }, token).WaitAsync(token);
+                await WriteResponseAsync(stream, 200, status, token);
+            } else {
+                var active = await Task.Run(probe, token).WaitAsync(token);
+                await WriteResponseAsync(stream, 200, new { active }, token);
+            }
         }
         catch (JsonException) { await WriteResponseAsync(stream, 400, new { error = "invalid_request" }, token); }
         catch (Exception error) when (error is not OperationCanceledException) {

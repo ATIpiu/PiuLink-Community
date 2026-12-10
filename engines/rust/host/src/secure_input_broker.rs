@@ -101,12 +101,18 @@ impl DesktopGuard {
         Self { attached: None }
     }
 
-    fn sync_to_input_desktop(&mut self) -> bool {
+    fn sync_to_input_desktop(&mut self, winlogon_only: bool) -> bool {
         let mut hdesk = unsafe { OpenInputDesktop(0, 0, SECURE_DESKTOP_ACCESS) };
         if hdesk.is_null() {
             hdesk = unsafe { OpenInputDesktop(0, 0, FALLBACK_DESKTOP_ACCESS) };
         }
         if hdesk.is_null() {
+            return false;
+        }
+        if winlogon_only && !desktop_name(hdesk).is_some_and(|name| {
+            String::from_utf16_lossy(&name).eq_ignore_ascii_case("Winlogon")
+        }) {
+            unsafe { CloseDesktop(hdesk) };
             return false;
         }
         let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
@@ -358,7 +364,7 @@ impl BrokerServer {
 
     fn handle_request(&mut self, request: Request) -> [u8; REPLY_BYTES] {
         match request {
-            Request::Inject(wire_events) => {
+            Request::Inject { events: wire_events, winlogon_only } => {
                 let mut inputs = Vec::with_capacity(wire_events.len());
                 for item in wire_events {
                     let Some(input) = to_win32_input(item) else {
@@ -366,7 +372,7 @@ impl BrokerServer {
                     };
                     inputs.push(input);
                 }
-                if !self.desktop.sync_to_input_desktop() {
+                if !self.desktop.sync_to_input_desktop(winlogon_only) {
                     return [STATUS_ERROR, 0];
                 }
                 let delivered = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
@@ -380,7 +386,7 @@ impl BrokerServer {
                 }
             }
             Request::WakeDisplay => {
-                let _ = self.desktop.sync_to_input_desktop();
+                let _ = self.desktop.sync_to_input_desktop(false);
                 wake_display_on_desktop();
                 [STATUS_OK, 1]
             }
