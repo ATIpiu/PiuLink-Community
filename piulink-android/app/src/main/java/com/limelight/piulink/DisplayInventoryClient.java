@@ -164,16 +164,24 @@ final class DisplayInventoryClient {
     }
 
     static Inventory fetch(Context context, String host) throws Exception {
-        return fetchInventory(context, host, true);
+        return fetch(context, null, host);
+    }
+
+    static Inventory fetch(Context context, String hostUuid, String host) throws Exception {
+        return fetchInventory(context, hostUuid, host, true);
     }
 
     static Inventory fetchCached(Context context, String host) throws Exception {
-        return fetchInventory(context, host, false);
+        return fetchCached(context, null, host);
     }
 
-    private static Inventory fetchInventory(Context context, String host, boolean refresh) throws Exception {
+    static Inventory fetchCached(Context context, String hostUuid, String host) throws Exception {
+        return fetchInventory(context, hostUuid, host, false);
+    }
+
+    private static Inventory fetchInventory(Context context, String hostUuid, String host, boolean refresh) throws Exception {
         if (host == null || host.trim().isEmpty()) throw new IOException("Host address is missing");
-        String hostId = sessionHostId(context);
+        String hostId = resolveHostId(context, hostUuid);
         CachedInventory slot = inventoryCache.compute(host, (key, existing) ->
                 existing != null && java.util.Objects.equals(existing.hostId, hostId)
                         ? existing : new CachedInventory(hostId));
@@ -183,11 +191,11 @@ final class DisplayInventoryClient {
                 return slot.inventory;
             if (slot.pending == null) slot.pending = new java.util.concurrent.FutureTask<>(() -> {
                 Inventory result;
-                try { result = fetchWithNetworkFallback(context, host); }
+                try { result = fetchWithNetworkFallback(context, hostId, host); }
                 catch (Exception firstFailure) {
                     // A cold Tailscale route can become reachable on the second read.
                     Thread.sleep(PEER_RETRY_DELAY_MS);
-                    result = fetchWithNetworkFallback(context, host);
+                    result = fetchWithNetworkFallback(context, hostId, host);
                 }
                 synchronized (slot) {
                     slot.inventory = result;
@@ -217,27 +225,27 @@ final class DisplayInventoryClient {
         if (host != null) inventoryCache.remove(host);
     }
 
-    private static Inventory fetchWithNetworkFallback(Context context, String host) throws Exception {
+    private static Inventory fetchWithNetworkFallback(Context context, String hostUuid, String host) throws Exception {
         Network directNetwork = NetHelper.getBindableLocalNetworkForAddress(context, NetHelper.stripIpv6Zone(host));
         try {
-            return fetchOnce(context, host, directNetwork);
+            return fetchOnce(context, hostUuid, host, directNetwork);
         } catch (Exception directNetworkFailure) {
             // Xiaomi and some VPN builds expose the Wi-Fi route but reject a socket that is
             // explicitly bound to it. This mirrors the pairing/app-list fallback: only in that
             // case should the inventory request retry on Android's ordinary default route.
             if (directNetwork == null || !NetHelper.isNetworkBindingDenied(directNetworkFailure)) throw directNetworkFailure;
             NetHelper.noteDirectNetworkBindingDenied(directNetwork);
-            return fetchOnce(context, host, null);
+            return fetchOnce(context, hostUuid, host, null);
         }
     }
 
-    private static Inventory fetchOnce(Context context, String host, Network directNetwork) throws Exception {
+    private static Inventory fetchOnce(Context context, String hostUuid, String host, Network directNetwork) throws Exception {
         if (host == null || host.trim().isEmpty()) throw new IOException("Host address is missing");
         String urlHost = NetHelper.formatAuthorityHost(host);
         URL url = new URL("https://" + urlHost + ":" + PORT + "/v1/displays");
         HttpURLConnection connection = (HttpURLConnection)(directNetwork == null
                 ? url.openConnection() : directNetwork.openConnection(url));
-        configureTls(context, host, connection);
+        configureTls(context, hostUuid, host, connection);
         connection.setRequestMethod("GET");
         connection.setConnectTimeout(PEER_CONNECT_TIMEOUT_MS);
         connection.setReadTimeout(5000);
@@ -359,7 +367,11 @@ final class DisplayInventoryClient {
     }
 
     static Mode preparedManagedMode(Context context, String host, String deviceId) throws Exception {
-        Inventory inventory = fetch(context, host);
+        return preparedManagedMode(context, null, host, deviceId);
+    }
+
+    static Mode preparedManagedMode(Context context, String hostUuid, String host, String deviceId) throws Exception {
+        Inventory inventory = fetch(context, hostUuid, host);
         if (inventory.exclusive) {
             for (Display display : inventory.displays) {
                 if (display.managedVirtual && display.selected && display.isActive()
@@ -399,23 +411,29 @@ final class DisplayInventoryClient {
     static void select(Context context, String host, String deviceId, boolean exclusive,
                        int width, int height, boolean gatherWindows,
                        int scalePercent, int fps, String requestId, String permit) throws Exception {
+        select(context, null, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, permit);
+    }
+
+    static void select(Context context, String hostUuid, String host, String deviceId, boolean exclusive,
+                       int width, int height, boolean gatherWindows,
+                       int scalePercent, int fps, String requestId, String permit) throws Exception {
         Network network = NetHelper.getBindableLocalNetworkForAddress(context, NetHelper.stripIpv6Zone(host));
-        try { selectOnce(context, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, permit, network); }
+        try { selectOnce(context, hostUuid, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, permit, network); }
         catch (Exception failure) {
             if (network == null || !NetHelper.isNetworkBindingDenied(failure)) throw failure;
             NetHelper.noteDirectNetworkBindingDenied(network);
-            selectOnce(context, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, permit, null);
+            selectOnce(context, hostUuid, host, deviceId, exclusive, width, height, gatherWindows, scalePercent, fps, requestId, permit, null);
         }
     }
 
-    private static void selectOnce(Context context, String host, String deviceId, boolean exclusive,
+    private static void selectOnce(Context context, String hostUuid, String host, String deviceId, boolean exclusive,
                        int width, int height, boolean gatherWindows,
                        int scalePercent, int fps, String requestId, String permit, Network network) throws Exception {
         if (host == null || host.trim().isEmpty()) throw new IOException("Host address is missing");
         String urlHost = NetHelper.formatAuthorityHost(host);
         URL url = new URL("https://" + urlHost + ":" + PORT + "/v1/displays/select");
         HttpURLConnection connection = (HttpURLConnection)(network == null ? url.openConnection() : network.openConnection(url));
-        configureTls(context, host, connection);
+        configureTls(context, hostUuid, host, connection);
         connection.setRequestMethod("POST");
         connection.setConnectTimeout(PEER_CONNECT_TIMEOUT_MS);
         connection.setReadTimeout(25000);
@@ -611,6 +629,13 @@ final class DisplayInventoryClient {
         }, "PiuLink display abort").start();
     }
 
+    private static String resolveHostId(Context context, String explicitHostId) {
+        if (explicitHostId != null && !explicitHostId.trim().isEmpty()) {
+            return explicitHostId.trim();
+        }
+        return sessionHostId(context);
+    }
+
     private static String sessionHostId(Context context) {
         if (context instanceof com.limelight.AppView || context instanceof com.limelight.Game) {
             return ((android.app.Activity) context).getIntent().getStringExtra(com.limelight.AppView.UUID_EXTRA);
@@ -619,11 +644,15 @@ final class DisplayInventoryClient {
     }
 
     private static void configureTls(Context context, String host, HttpURLConnection connection) throws Exception {
+        configureTls(context, null, host, connection);
+    }
+
+    private static void configureTls(Context context, String hostUuid, String host, HttpURLConnection connection) throws Exception {
         com.limelight.computers.ComputerDatabaseManager database = new com.limelight.computers.ComputerDatabaseManager(context);
         try {
             com.limelight.nvstream.http.ComputerDetails matched = null;
             boolean matchedPiuLinkPort = false;
-            String expectedId = sessionHostId(context);
+            String expectedId = resolveHostId(context, hostUuid);
             for (com.limelight.nvstream.http.ComputerDetails computer : database.getAllComputers()) {
                 // A selected historical address or P2P listener need not appear in the database.
                 // Always authenticate the session's Host using its saved certificate.

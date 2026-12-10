@@ -1171,7 +1171,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 com.limelight.nvstream.http.ComputerDetails.AddressTuple endpoint =
                         ServerHelper.getCurrentAddressFromComputer(computer);
                 if (endpoint != null && endpoint.address != null) {
-                    com.limelight.piulink.MonitorSelection.warmInventory(PcView.this, endpoint.address);
+                    com.limelight.piulink.MonitorSelection.warmInventory(PcView.this, computer.uuid, endpoint.address);
                     com.limelight.piulink.access.DeviceAccessFlow.warmLaunchPermit(
                             PcView.this, computer.uuid, endpoint.address);
                 }
@@ -1474,7 +1474,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     com.limelight.computers.DirectInviteTunnel.isEndpoint(details.activeAddress.address))) {
             String address = details.activeAddress.address;
             if (!address.equals(warmedDisplayRoutes.put(details.uuid, address))) {
-                com.limelight.piulink.MonitorSelection.warmInventory(this, address);
+                com.limelight.piulink.MonitorSelection.warmInventory(this, details.uuid, address);
                 if (managerBinder != null) managerBinder.warmDesktopEntry(details);
             }
         } else {
@@ -1801,6 +1801,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
 
     private void syncMatteComputers() {
         if (matteHome == null || pcGridAdapter == null) return;
+        pcGridAdapter.sortList();
         java.util.ArrayList<ComputerDetails> list = new java.util.ArrayList<>(pcGridAdapter.getCount());
         for (int i = 0; i < pcGridAdapter.getCount(); i++) {
             list.add(((ComputerObject) pcGridAdapter.getItem(i)).details);

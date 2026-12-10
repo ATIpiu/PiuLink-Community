@@ -1279,12 +1279,14 @@ function renderHome() {
        </button>`
     : '';
 
+  const eyebrowText = (primary.paired || (primary.lastUsed && primary.lastUsed > 0)) ? '最近使用' : '发现的设备';
+
   root.innerHTML = `
     <div class="p-home-single">
       <div class="p-hero-card-mobile">
         <div class="p-hero">
           <div class="p-hero-text">
-            <div class="p-eyebrow">最近使用</div>
+            <div class="p-eyebrow">${eyebrowText}</div>
             <h1>${esc(displayName)}</h1>
             <div class="p-status ${st.cls}"><span class="p-dot ${st.dot}"></span><span>${esc(st.text)}</span></div>
             <div class="p-connect-row">

@@ -316,11 +316,69 @@ fn inactive_displays_skip_probes_and_the_next_selection_can_recover() {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AdapterSignature {
+    luid_low: u32,
+    luid_high: i32,
+    vendor_id: u32,
+    device_id: u32,
+    subsys_id: u32,
+    revision: u32,
+}
+
+fn hardware_adapters(factory: Option<&IDXGIFactory1>) -> Vec<AdapterSignature> {
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+    let Some(factory) = factory else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for index in 0.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE != 0 {
+                continue;
+            }
+            result.push(AdapterSignature {
+                luid_low: desc.AdapterLuid.LowPart,
+                luid_high: desc.AdapterLuid.HighPart,
+                vendor_id: desc.VendorId,
+                device_id: desc.DeviceId,
+                subsys_id: desc.SubSysId,
+                revision: desc.Revision,
+            });
+        }
+    }
+    result
+}
+
 struct ProbedBackend {
     factory: Option<IDXGIFactory1>,
+    adapters: Vec<AdapterSignature>,
     checked: Instant,
     modes: EncoderModes,
     options: EncoderOptions,
+}
+
+fn cache_entry_reusable(
+    cached_options: EncoderOptions,
+    requested_options: EncoderOptions,
+    avc_supported: bool,
+    age: Duration,
+    factory_is_current: bool,
+    cached_adapters: &[AdapterSignature],
+    current_adapters: &[AdapterSignature],
+) -> bool {
+    if cached_options != requested_options {
+        return false;
+    }
+    if factory_is_current {
+        return avc_supported || age < Duration::from_secs(8);
+    }
+    // Display topology shifts (e.g. activating a virtual display) invalidate IDXGIFactory1
+    // without changing the physical GPU adapters that run the hardware encoder.
+    avc_supported && !current_adapters.is_empty() && cached_adapters == current_adapters
 }
 
 #[derive(Clone, Copy, Default)]
@@ -367,22 +425,53 @@ fn caps(backend: Backend, options: EncoderOptions) -> EncoderModes {
         .position(|&item| item == backend)
         .unwrap();
     let mut cache = CACHE[index].lock().unwrap();
-    if let Some(probed) = cache.as_ref() {
-        let topology_current = probed.factory.as_ref().map_or_else(
+    let mut precreated_factory: Option<(Option<IDXGIFactory1>, Vec<AdapterSignature>)> = None;
+    if let Some(probed) = cache.as_mut() {
+        let factory_is_current = probed.factory.as_ref().map_or_else(
             || probed.checked.elapsed() < Duration::from_secs(60),
             |factory| unsafe { factory.IsCurrent().as_bool() },
         );
-        if probed.options == options && topology_current
-            && (probed.modes.profile.avc || probed.checked.elapsed() < Duration::from_secs(8))
-        {
-            return probed.modes;
+        if factory_is_current {
+            if cache_entry_reusable(
+                probed.options,
+                options,
+                probed.modes.profile.avc,
+                probed.checked.elapsed(),
+                true,
+                &probed.adapters,
+                &probed.adapters,
+            ) {
+                return probed.modes;
+            }
+        } else {
+            let new_factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+            let new_adapters = hardware_adapters(new_factory.as_ref());
+            if cache_entry_reusable(
+                probed.options,
+                options,
+                probed.modes.profile.avc,
+                probed.checked.elapsed(),
+                false,
+                &probed.adapters,
+                &new_adapters,
+            ) {
+                probed.factory = new_factory;
+                probed.checked = Instant::now();
+                return probed.modes;
+            }
+            precreated_factory = Some((new_factory, new_adapters));
         }
     }
-    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+    let (factory, adapters) = precreated_factory.unwrap_or_else(|| {
+        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+        let adapters = hardware_adapters(factory.as_ref());
+        (factory, adapters)
+    });
     let mut modes = EncoderModes::default();
     modes.profile = probe_backend(backend, options, &mut modes.hardware_420);
     *cache = Some(ProbedBackend {
         factory,
+        adapters,
         checked: Instant::now(),
         modes,
         options,
@@ -424,11 +513,11 @@ fn probe_backend(
                 run_probe(command.args(args).stdout(Stdio::null()))
             })
     };
-    let mut check = |codec: Codec, main10, chroma444| {
+    let check_profile = |codec: Codec, main10: bool, chroma444: bool| -> (bool, bool) {
         // Both the CPU-frame fallback and the hardware upload can use a GPU
         // distinct from the one that owns the monitor.
         if !encoder_policy::windows_hardware_profile_allowed(backend, codec, main10, chroma444, amf_version) {
-            return false;
+            return (false, false);
         }
         let id = &codec.index().to_string();
         let supported = if chroma444 {
@@ -440,40 +529,104 @@ fn probe_backend(
         };
         if let Some(input) = vendor.filter(|_| !chroma444) {
             if probe_ffmpeg(backend, codec, main10, false, options, Some(input)) {
-                hardware_420[codec.index()][usize::from(main10)] = true;
-                return true;
+                return (true, true);
             }
         }
-        supported || (!(backend == Backend::Nvenc && (chroma444 || main10))
-            && probe_ffmpeg(backend, codec, main10, chroma444, options, None))
+        let ok = supported || (!(backend == Backend::Nvenc && (chroma444 || main10))
+            && probe_ffmpeg(backend, codec, main10, chroma444, options, None));
+        (ok, false)
     };
-    if !check(Codec::Avc, false, false) {
+    let (avc_ok, avc_hw) = check_profile(Codec::Avc, false, false);
+    if !avc_ok {
         return Probe::default();
     }
-    let mut probe = Probe {
-        avc: true,
-        invalidate: native(&["--probe-rfi"]),
-        ..Probe::default()
-    };
-    let mut support = |codec| {
-        if !check(codec, false, false) {
-            1
-        } else if check(codec, true, false) {
-            3
-        } else {
-            2
+    hardware_420[Codec::Avc.index()][0] = avc_hw;
+
+    let probe_codec_family = |codec: Codec| -> (i32, [bool; 2], bool, bool) {
+        let mut hw = [false; 2];
+        let (ok8, hw8) = check_profile(codec, false, false);
+        hw[0] = hw8;
+        if !ok8 {
+            return (1, hw, false, false);
         }
+        let (ok10, hw10) = check_profile(codec, true, false);
+        hw[1] = hw10;
+        let mode = if ok10 { 3 } else { 2 };
+        let (yuv444, _) = check_profile(codec, false, true);
+        let yuv444_10 = mode == 3 && yuv444 && check_profile(codec, true, true).0;
+        (mode, hw, yuv444, yuv444_10)
     };
-    probe.hevc = support(Codec::Hevc);
-    probe.av1 = support(Codec::Av1);
-    for (codec, mode) in Codec::ALL.into_iter().zip([2, probe.hevc, probe.av1]) {
-        if mode >= 2 {
-            probe.yuv444[codec.index()] = check(codec, false, true);
-            probe.yuv444_10[codec.index()] =
-                mode == 3 && probe.yuv444[codec.index()] && check(codec, true, true);
+
+    let (invalidate, hevc_res, av1_res, avc_444) = thread::scope(|scope| {
+        let rfi_handle = scope.spawn(|| native(&["--probe-rfi"]));
+        let hevc_handle = scope.spawn(|| probe_codec_family(Codec::Hevc));
+        let av1_handle = scope.spawn(|| probe_codec_family(Codec::Av1));
+        let (avc_444, _) = check_profile(Codec::Avc, false, true);
+        (
+            rfi_handle.join().unwrap_or(false),
+            hevc_handle.join().unwrap_or((1, [false; 2], false, false)),
+            av1_handle.join().unwrap_or((1, [false; 2], false, false)),
+            avc_444,
+        )
+    });
+
+    hardware_420[Codec::Hevc.index()] = hevc_res.1;
+    hardware_420[Codec::Av1.index()] = av1_res.1;
+    Probe {
+        avc: true,
+        hevc: hevc_res.0,
+        av1: av1_res.0,
+        yuv444: [avc_444, hevc_res.2, av1_res.2],
+        yuv444_10: [false, hevc_res.3, av1_res.3],
+        invalidate,
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn sample_adapter(luid_low: u32) -> AdapterSignature {
+        AdapterSignature {
+            luid_low,
+            luid_high: 0,
+            vendor_id: 0x10de,
+            device_id: 0x2b85,
+            subsys_id: 0x1,
+            revision: 0xa1,
         }
     }
-    probe
+
+    #[test]
+    fn stale_factory_with_identical_hardware_adapters_reuses_probe_cache() {
+        let opts = EncoderOptions::default();
+        let adapters = [sample_adapter(42)];
+        assert!(cache_entry_reusable(
+            opts,
+            opts,
+            true,
+            Duration::from_secs(120),
+            false,
+            &adapters,
+            &adapters,
+        ));
+    }
+
+    #[test]
+    fn stale_factory_with_changed_empty_options_or_failed_avc_forces_reprobe() {
+        let opts = EncoderOptions::default();
+        let mut other = EncoderOptions::default();
+        other.nvenc.preset = Some(4);
+        let adapters_a = [sample_adapter(1)];
+        let adapters_b = [sample_adapter(2)];
+
+        assert!(!cache_entry_reusable(opts, opts, true, Duration::ZERO, false, &adapters_a, &adapters_b));
+        assert!(!cache_entry_reusable(opts, opts, true, Duration::ZERO, false, &adapters_a, &[]));
+        assert!(!cache_entry_reusable(opts, other, true, Duration::ZERO, false, &adapters_a, &adapters_a));
+        assert!(!cache_entry_reusable(opts, opts, false, Duration::ZERO, false, &adapters_a, &adapters_a));
+        assert!(cache_entry_reusable(opts, opts, false, Duration::from_secs(2), true, &adapters_a, &adapters_a));
+        assert!(!cache_entry_reusable(opts, opts, false, Duration::from_secs(10), true, &adapters_a, &adapters_a));
+    }
 }
 
 fn adapter_present(vendor: u32) -> bool {
