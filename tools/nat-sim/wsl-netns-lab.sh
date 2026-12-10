@@ -185,6 +185,14 @@ cmd_up() {
   ip netns exec wan_ns sysctl -qw net.ipv4.ip_forward=1
   ip netns exec wan_ns sysctl -qw net.ipv6.conf.all.forwarding=1
 
+  # An open gateway forwards the original IPv4 address without translating it.
+  if [ "$src_mode" = open ]; then
+    ip netns exec wan_ns ip route add 192.168.10.0/24 via 198.51.100.10
+  fi
+  if [ "$host_mode" = open ]; then
+    ip netns exec wan_ns ip route add 172.16.20.0/24 via 203.0.113.20
+  fi
+
   ip netns exec src_ns ip -6 route add default via 2001:db8:10::1
   ip netns exec nat_src_ns ip -6 route add default via 2001:db8:ff01::1
   ip netns exec host_ns ip -6 route add default via 2001:db8:20::1
