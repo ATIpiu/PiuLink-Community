@@ -264,7 +264,8 @@ static async Task<int> RunUploadLogsAsync(string[] flags, CancellationToken toke
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "ATIPiu Labs", "PiuLink Host", "logs");
     DiagnosticUpload.Initialize(logDir, "windows-host");
-    var preview = await DiagnosticUpload.BuildPreviewJsonAsync(desc);
+    var prepared = await DiagnosticUpload.PrepareAsync(desc);
+    var preview = DiagnosticUpload.Preview(prepared);
     if (dryRun)
     {
         if (asJson)
@@ -293,7 +294,7 @@ static async Task<int> RunUploadLogsAsync(string[] flags, CancellationToken toke
         if (asJson) PrintJson(new { uploaded = false, cancelled = true });
         return 0;
     }
-    var receipt = await DiagnosticUpload.SendAsync(desc);
+    var receipt = await DiagnosticUpload.SendPreparedAsync(prepared);
     if (asJson) PrintJson(new { uploaded = true, receipt });
     else Console.WriteLine($"Uploaded app-only Host diagnostic report. Receipt ID: {receipt}");
     return 0;
@@ -357,7 +358,8 @@ static async Task<int> RunSelfCheckAsync(bool asJson, bool upload, bool dryRun, 
             "ATIPiu Labs", "PiuLink Host", "logs");
         DiagnosticUpload.Initialize(logDir, "windows-host");
         var summary = $"CLI self-check: svc={rustService} sun={sunshineService} cred={credentialPresent} http={localStream} port={httpPort} listen={ports[$"TCP/{httpPort}(HTTP)"]}";
-        var preview = await DiagnosticUpload.BuildPreviewJsonAsync(summary);
+        var prepared = await DiagnosticUpload.PrepareAsync(summary);
+        var preview = DiagnosticUpload.Preview(prepared);
         if (dryRun)
         {
             if (asJson)
@@ -401,7 +403,7 @@ static async Task<int> RunSelfCheckAsync(bool asJson, bool upload, bool dryRun, 
         }
         else
         {
-            var receipt = await DiagnosticUpload.SendAsync(summary);
+            var receipt = await DiagnosticUpload.SendPreparedAsync(prepared);
             Console.WriteLine($"Uploaded self-check report. Receipt ID: {receipt}");
         }
         return report.Ready ? 0 : 2;

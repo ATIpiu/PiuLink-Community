@@ -125,12 +125,12 @@ public partial class MainWindow
             PiuLink.Diagnostics.DiagnosticSkillExporter.ExportZip(dialog.FileName);
             DesktopDialog.Show(
                 InteractionWindow,
-                "已导出 AI 诊断 Skill 包",
-                $"已保存至：\n{dialog.FileName}\n\n解压后的 `piulink-diagnose` 目录可直接放入 Claude Code / Codex / Cursor 等 AI 助手的 skills 目录使用。\n\n该 Skill 支持自动上传脱敏诊断日志；每次上传前都会先展示完整摘要，征求你的同意并让你检查是否包含个人隐私内容。");
+                message: $"已保存至：\n{dialog.FileName}\n\n解压后的 `piulink-diagnose` 目录可直接放入 Claude Code / Codex / Cursor 等 AI 助手的 skills 目录使用。\n\n该 Skill 支持自动上传脱敏诊断日志；每次上传前都会先展示完整摘要，征求你的同意并让你检查是否包含个人隐私内容。",
+                title: "已导出 AI 诊断 Skill 包");
         }
         catch (Exception error)
         {
-            DesktopDialog.Show(InteractionWindow, "导出诊断 Skill 失败", error.Message);
+            DesktopDialog.Show(InteractionWindow, message: error.Message, title: "导出诊断 Skill 失败");
         }
     }
 

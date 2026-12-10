@@ -130,7 +130,7 @@ internal static class DiagnosticUpload
         if (!info.Exists || info.LinkTarget != null || info.Length > 4096) return [];
         try {
             var stored = JsonSerializer.Deserialize<List<Event>>(File.ReadAllText(file), Json) ?? [];
-            return stored.Where(e => e.Code.StartsWith("connect.", StringComparison.Ordinal) && Codes.Value.Contains(e.Code)
+            return stored.Where(e => e?.Code != null && e.Code.StartsWith("connect.", StringComparison.Ordinal) && Codes.Value.Contains(e.Code)
                 && IsConnectionReason(e.Reason))
                 .TakeLast(8).Select(e => new Event(e.Time, e.Code, Value: e.Value, Reason: e.Reason,
                     Port: e.Port is > 0 and <= 65535 ? e.Port : null,
@@ -186,10 +186,13 @@ internal static class DiagnosticUpload
         events.AddRange(SavedConnections(Path.Combine(directory, Connections)));
         var crash = new FileInfo(Path.Combine(directory, CrashName));
         if (crash.Exists && crash.LinkTarget == null && crash.Length <= 24000) {
-            var saved = JsonSerializer.Deserialize<List<Event>>(File.ReadAllText(crash.FullName), Json);
-            if (saved != null) events.AddRange(saved.Where(e => e.Code is "crash.exception" or "crash.frame"
-                && (e.Symbol == null || Symbol.IsMatch(e.Symbol))
-                && (e.Build == null || Regex.IsMatch(e.Build, @"^\d{1,4}\.\d{1,4}\.\d{1,5}$"))).Take(40));
+            try {
+                var saved = JsonSerializer.Deserialize<List<Event>>(File.ReadAllText(crash.FullName), Json);
+                if (saved != null) events.AddRange(saved.Where(e => e?.Code is "crash.exception" or "crash.frame"
+                    && (e.Symbol == null || Symbol.IsMatch(e.Symbol))
+                    && (e.Build == null || Regex.IsMatch(e.Build, @"^\d{1,4}\.\d{1,4}\.\d{1,5}$")))
+                    .Take(40).Select(e => new Event(e.Time, e.Code, e.Symbol, e.Value, e.Build)));
+            } catch (JsonException) { /* Keep other valid events when crash data is incomplete. */ }
         }
         return events;
     }
@@ -251,7 +254,7 @@ internal static class DiagnosticUpload
         return text.Trim();
     }
 
-    internal static async Task<string> BuildPreviewJsonAsync(string? description = null)
+    internal static async Task<JsonElement> PrepareAsync(string? description = null)
     {
         var cleaned = SanitizeDescription(description);
         if (cleaned.Length > MaxDescriptionLength ||
@@ -259,25 +262,23 @@ internal static class DiagnosticUpload
             throw new ArgumentException("请将问题描述控制在 500 字以内，并删除不可显示的控制字符。");
         var finalDescription = AttachDeviceSummary(string.IsNullOrEmpty(cleaned) ? null : cleaned);
         var events = await Task.Run(Collect).ConfigureAwait(false);
-        return JsonSerializer.Serialize(new { schema = 1, platform, version = Version, description = finalDescription, events },
-            new JsonSerializerOptions(Json) { WriteIndented = true });
+        return JsonSerializer.SerializeToElement(new { schema = 1, platform, version = Version, description = finalDescription, events }, Json);
     }
 
-    public static async Task<string> SendAsync(string? description = null)
-    {
-        var cleaned = SanitizeDescription(description);
-        if (cleaned.Length > MaxDescriptionLength ||
-            cleaned.Any(c => char.IsControl(c) && c is not ('\n' or '\t')))
-            throw new ArgumentException("请将问题描述控制在 500 字以内，并删除不可显示的控制字符。");
-        var finalDescription = AttachDeviceSummary(string.IsNullOrEmpty(cleaned) ? null : cleaned);
+    internal static string Preview(JsonElement report) =>
+        JsonSerializer.Serialize(report, new JsonSerializerOptions(Json) { WriteIndented = true });
 
-        var events = await Task.Run(Collect).ConfigureAwait(false);
-        if (events.Count == 0) throw new InvalidOperationException("没有可上传的诊断记录。");
-        var payload = JsonSerializer.SerializeToUtf8Bytes(new { schema = 1, platform, version = Version, description = finalDescription, events }, Json);
+    public static async Task<string> SendAsync(string? description = null) =>
+        await SendPreparedAsync(await PrepareAsync(description).ConfigureAwait(false)).ConfigureAwait(false);
+
+    internal static async Task<string> SendPreparedAsync(JsonElement report, HttpClient? http = null)
+    {
+        if (report.GetProperty("events").GetArrayLength() == 0) throw new InvalidOperationException("没有可上传的诊断记录。");
+        var payload = JsonSerializer.SerializeToUtf8Bytes(report, Json);
         if (payload.Length > 16384) throw new IOException("摘要超出上传大小限制。");
         using var body = new ByteArrayContent(payload);
         body.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
-        using var response = await Http.PostAsync(Endpoint, body).ConfigureAwait(false);
+        using var response = await (http ?? Http).PostAsync(Endpoint, body).ConfigureAwait(false);
         if ((int)response.StatusCode == 429) throw new IOException("提交过于频繁，请稍后重试。");
         if ((int)response.StatusCode != 201) throw new IOException("服务器未确认接收，请稍后重试。");
         var id = await response.Content.ReadAsStringAsync().ConfigureAwait(false);

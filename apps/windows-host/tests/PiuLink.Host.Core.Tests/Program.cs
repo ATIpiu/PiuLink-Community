@@ -16,6 +16,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Device access binds password, trust, nonce and route to the registered key", DeviceAccessTests.Run),
     ("TLS device access pins the Host and requires the protected device key", DeviceAccessTlsTests.Run),
     ("Windows exit selects only client, tunnel, and service binaries from this suite", TestSuiteExitOwnership),
+    ("Diagnostic uploads send the snapshot the user approved", DiagnosticSnapshotTests.Run),
     ("GPU vendors are classified", TestGpuClassification),
     ("Display trust honours historical enable flags and disabled certificates", TestPairedDeviceTrust),
     ("Running Tailscale is ready", TestTailscaleReady),
