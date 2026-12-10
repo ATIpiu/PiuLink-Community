@@ -202,10 +202,24 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, St
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
         .collect();
-    let first = addrs
-        .first()
-        .ok_or_else(|| "cannot resolve host".to_string())?;
-    TcpStream::connect_timeout(first, timeout).map_err(|e| e.to_string())
+    connect_resolved(&addrs, timeout)
+}
+
+fn connect_resolved(addrs: &[SocketAddr], timeout: Duration) -> Result<TcpStream, String> {
+    let started = Instant::now();
+    let mut error = "cannot resolve host".to_owned();
+    for (index, addr) in addrs.iter().enumerate() {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let share = remaining / (addrs.len() - index) as u32;
+        if share.is_zero() {
+            return Err("Host connection timed out".into());
+        }
+        match TcpStream::connect_timeout(addr, share) {
+            Ok(socket) => return Ok(socket),
+            Err(err) => error = err.to_string(),
+        }
+    }
+    Err(error)
 }
 
 pub fn read_access_pin(host: &str) -> Result<String, String> {
@@ -951,6 +965,8 @@ pub struct WindowsSuperScreenState {
     #[serde(skip)]
     virtual_capture: bool,
     #[serde(skip)]
+    video_reported: bool,
+    #[serde(skip)]
     uses_virtual_resize: bool,
     physical_desktop: Option<WindowsPhysicalDesktop>,
 }
@@ -967,6 +983,12 @@ pub struct WindowsDesktopMode {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+}
+
+impl WindowsSuperScreenState {
+    fn confirms_video_size(&self, mode: WindowsDesktopMode) -> bool {
+        self.video_reported && self.video.width == mode.width && self.video.height == mode.height
+    }
 }
 
 impl WindowsDesktopMode {
@@ -1069,6 +1091,7 @@ fn decode_windows_super_screen(body: &[u8], exclusive: bool, managed: bool) -> R
             desktop.modes.dedup();
             desktop
         });
+    let video_reported = reply.encoded_video.is_some();
     let video = reply.encoded_video.unwrap_or_else(|| {
         physical_desktop.as_ref().map(|d| MacEncodedMode {
             width: d.current.width,
@@ -1083,6 +1106,7 @@ fn decode_windows_super_screen(body: &[u8], exclusive: bool, managed: bool) -> R
         output_key: capture_key.to_owned(),
         video,
         virtual_capture: capture.virtual_display,
+        video_reported,
         uses_virtual_resize,
         physical_desktop,
     })
@@ -1159,7 +1183,7 @@ fn windows_super_screen_on_route(
             if desktop.key != key || !desktop.modes.contains(&mode) {
                 return Err("The selected display mode is no longer available".into());
             }
-            if desktop.current == mode && before.video.width == mode.width && before.video.height == mode.height {
+            if desktop.current == mode && before.confirms_video_size(mode) {
                 return Ok(before);
             }
             let action = if before.uses_virtual_resize { "resize-stream" } else { "resize-display-stream" };
@@ -1171,13 +1195,13 @@ fn windows_super_screen_on_route(
                         && desktop.current.width == mode.width
                         && desktop.current.height == mode.height
                 });
-            if !confirmed {
-                return Err("Host did not confirm the desktop resolution".into());
+            if !confirmed || !after.confirms_video_size(mode) {
+                return Err("Host did not confirm the desktop and encoded resolution".into());
             }
             return Ok(after);
         }
         Some(WindowsDisplayChange::StreamMode { key, fps }) => {
-            if !(15..=240).contains(&fps) || before.output_key != key {
+            if !(15..=240).contains(&fps) || before.output_key != key || !before.video_reported {
                 return Err("The selected frame rate is unavailable".into());
             }
             if before.video.fps == fps {
@@ -1190,7 +1214,7 @@ fn windows_super_screen_on_route(
             };
             let reply = request("stream-mode", Some(key), Some(mode), Duration::from_secs(15))?;
             let after = decode_windows_super_screen(&reply, exclusive, managed)?;
-            if after.video.fps != fps || after.video.width != mode.width || after.video.height != mode.height {
+            if after.output_key != key || after.video.fps != fps || !after.confirms_video_size(mode) {
                 return Err("Windows Host did not confirm the requested frame rate".into());
             }
             return Ok(after);
@@ -1706,6 +1730,31 @@ mod tests {
         let mut reply = windows_super_reply(false);
         reply["encodedVideo"]["width"] = serde_json::json!(1919);
         assert!(decode_windows_super_screen(reply.to_string().as_bytes(), false, false).is_err());
+    }
+
+    #[test]
+    fn paired_host_uses_reachable_address_after_a_refused_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let available = listener.local_addr().unwrap();
+        let inactive = SocketAddr::from(([127, 0, 0, 2], available.port()));
+        let client = connect_resolved(&[inactive, available], Duration::from_secs(3)).unwrap();
+        assert_eq!(client.peer_addr().unwrap(), available);
+    }
+
+    #[test]
+    fn matching_desktop_alone_does_not_confirm_video_resize() {
+        let mode = WindowsDesktopMode { width: 1920, height: 1200, fps: 60 };
+        let mut reply = windows_super_reply(false);
+        let read = |body: &serde_json::Value| {
+            decode_windows_super_screen(body.to_string().as_bytes(), false, false).unwrap()
+        };
+        assert!(read(&reply).confirms_video_size(mode));
+        reply["encodedVideo"]["height"] = 1080.into();
+        assert!(!read(&reply).confirms_video_size(mode));
+        reply.as_object_mut().unwrap().remove("encodedVideo");
+        let legacy = read(&reply);
+        assert_eq!(legacy.video.height, 1200);
+        assert!(!legacy.confirms_video_size(mode));
     }
 
     #[test]

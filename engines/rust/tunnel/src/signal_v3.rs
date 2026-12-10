@@ -360,7 +360,7 @@ impl SignalTransport for HttpSignalTransport {
         })
         .map_err(|e| SignalError::Fatal(e.to_string()))?;
 
-        tokio::task::spawn_blocking(move || {
+        let batch = tokio::task::spawn_blocking(move || {
             let res = agent
                 .post(&url)
                 .content_type("application/json")
@@ -374,29 +374,32 @@ impl SignalTransport for HttpSignalTransport {
                         .limit(MAX_SIGNAL_RESP)
                         .read_json()
                         .map_err(|e| SignalError::Fatal(format!("invalid v3 poll resp: {e}")))?;
-                    Ok(PollBatch {
+                    Ok(Some(PollBatch {
                         peer_mode: PeerMode::parse(&parsed.peer_mode),
                         events: parsed
                             .events
                             .into_iter()
                             .map(|ev| (ev.seq, ev.payload))
                             .collect(),
-                    })
+                    }))
                 }
                 Ok(resp) if resp.status() == 404 => Err(SignalError::V3Unsupported),
                 Ok(resp) => Err(SignalError::Fatal(format!("v3 poll HTTP {}", resp.status()))),
                 Err(ureq::Error::StatusCode(404)) => Err(SignalError::V3Unsupported),
                 Err(ureq::Error::StatusCode(502 | 503 | 504))
                 | Err(ureq::Error::Timeout(_))
-                | Err(ureq::Error::Io(_)) => Ok(PollBatch {
-                    peer_mode: PeerMode::Unknown,
-                    events: Vec::new(),
-                }),
+                | Err(ureq::Error::Io(_)) => Ok(None),
                 Err(e) => Err(SignalError::Fatal(format!("v3 poll failed: {e}"))),
             }
         })
         .await
-        .map_err(|e| SignalError::Fatal(format!("v3 poll join: {e}")))?
+        .map_err(|e| SignalError::Fatal(format!("v3 poll join: {e}")))??;
+        if let Some(batch) = batch {
+            return Ok(batch);
+        }
+        // A gateway can fail immediately, even for a long poll.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Ok(PollBatch { peer_mode: PeerMode::Unknown, events: Vec::new() })
     }
 }
 
@@ -481,7 +484,6 @@ impl SignalV3Client {
             let mut after_seq = 0u32;
             let mut seen_any_v3 = false;
             while !this.stopping.load(Ordering::Acquire) {
-                let retry_after = tokio::time::Instant::now() + Duration::from_millis(200);
                 match this
                     .transport
                     .poll_signals(&this.id, &this.ticket, after_seq, 3000)
@@ -494,10 +496,6 @@ impl SignalV3Client {
                         }
                         if batch.peer_mode == PeerMode::V3 {
                             seen_any_v3 = true;
-                        }
-                        if batch.events.is_empty() {
-                            // A fast empty reply or unavailable gateway should not spin the long poll.
-                            tokio::time::sleep_until(retry_after).await;
                         }
                         for (seq, env) in batch.events {
                             if seq > after_seq {

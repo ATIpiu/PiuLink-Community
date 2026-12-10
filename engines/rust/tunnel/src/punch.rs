@@ -2359,12 +2359,12 @@ mod tests {
                 let hub = InMemorySignalHub::new(60);
                 let (s_spec, h_spec) = (cell.make_pair)(t);
                 let id = format!("{:032x}", 5000 + c_idx * 100 + t + 1);
-                if let Ok((_, _, ms)) =
-                    run_single_sim_punch(&inet, &hub, &id, s_spec, h_spec, Duration::from_secs(12))
-                        .await
-                {
-                    passed += 1;
-                    total_ms += ms;
+                match run_single_sim_punch(&inet, &hub, &id, s_spec, h_spec, Duration::from_secs(12)).await {
+                    Ok((_, _, ms)) => {
+                        passed += 1;
+                        total_ms += ms;
+                    }
+                    Err(error) => eprintln!("{} trial {} failed: {}", cell.name, t + 1, error),
                 }
             }
             let avg_ms = if passed > 0 { total_ms / passed as u128 } else { 0 };
