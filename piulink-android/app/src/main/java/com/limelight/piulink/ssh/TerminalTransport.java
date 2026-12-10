@@ -8,6 +8,7 @@ interface TerminalTransport extends AutoCloseable {
     InputStream openShell(boolean windows) throws Exception;
     OutputStream captureInput();
     void send(OutputStream out, String data) throws IOException;
+    void sendBytes(OutputStream out, byte[] data) throws IOException;
     void resize(int columns, int rows);
     default boolean sessionEnded() { return false; }
     void cancel();

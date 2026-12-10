@@ -4,6 +4,7 @@ const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
 term.open(document.getElementById('terminal'));
 term.onData(data => PiuTerminal.input(data));
+term.onBinary(data => PiuTerminal.binaryInput(data));
 term.onResize(size => PiuTerminal.resize(size.cols,size.rows));
 new ResizeObserver(() => fit.fit()).observe(document.getElementById('terminal'));
 window.receive = (encoded, frameId) => term.write(Uint8Array.from(atob(encoded), c => c.charCodeAt(0)), () => PiuTerminal.drained(frameId));

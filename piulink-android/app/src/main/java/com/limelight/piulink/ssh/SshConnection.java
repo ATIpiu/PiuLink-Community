@@ -118,8 +118,13 @@ public final class SshConnection implements TerminalTransport {
     public OutputStream captureInput() { return input; }
 
     public void send(OutputStream out, String data) throws IOException {
+        sendBytes(out, data.getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Override
+    public void sendBytes(OutputStream out, byte[] data) throws IOException {
         if (out != null && !cancelled.get()) {
-            out.write(data.getBytes(StandardCharsets.UTF_8));
+            out.write(data);
             out.flush();
         }
     }

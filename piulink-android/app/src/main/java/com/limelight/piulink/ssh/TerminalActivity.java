@@ -269,7 +269,9 @@ public final class TerminalActivity extends Activity {
             }
         }, "ssh-output").start();
     }
-    private void send(String data) {
+    private void send(String data) { send(data, false); }
+
+    private void send(String data, boolean binary) {
         TerminalTransport ssh = connection; int token = generation, streamToken = terminalGeneration;
         if (!active || ssh == null || data == null) return;
         if (data.length() > 65536) { status.setText(R.string.ssh_input_too_large); return; }
@@ -277,7 +279,10 @@ public final class TerminalActivity extends Activity {
         if (destination == null) return;
         if (!writes.submit(() -> {
             if (terminalGeneration != streamToken) return;
-            try { ssh.send(destination, data); } catch (IOException e) { later(token, () -> {
+            try {
+                if (binary) ssh.sendBytes(destination, data.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+                else ssh.send(destination, data);
+            } catch (IOException e) { later(token, () -> {
                 if (terminalGeneration == streamToken) showError(e);
             }); }
         })) status.setText(R.string.ssh_input_busy);
@@ -285,6 +290,7 @@ public final class TerminalActivity extends Activity {
     private final class Bridge {
         @JavascriptInterface public void ready() { runOnUiThread(() -> { ready = true; login(); }); }
         @JavascriptInterface public void input(String data) { runOnUiThread(() -> send(data)); }
+        @JavascriptInterface public void binaryInput(String data) { runOnUiThread(() -> send(data, true)); }
         @JavascriptInterface public void drained(int frameId) { outputGate.acknowledge(frameId); }
         @JavascriptInterface public void resize(int cols, int rows) {
             runOnUiThread(() -> {
