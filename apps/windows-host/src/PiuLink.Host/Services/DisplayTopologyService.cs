@@ -537,8 +537,6 @@ internal static partial class DisplayTopologyService
         // Array.Empty<T>() can marshal as a non-NULL pointer and is rejected with
         // ERROR_INVALID_PARAMETER before best-mode selection runs.
         Check(SetDisplayConfig((uint)activated.Length, activated, 0, null!,
-            Supplied | Validate | AllowChanges));
-        Check(SetDisplayConfig((uint)activated.Length, activated, 0, null!,
             Supplied | Apply | AllowChanges | ForceModeEnumeration));
         return true;
     }
@@ -751,6 +749,15 @@ internal static partial class DisplayTopologyService
     public static bool SetTemporaryDisplayMode(string? displayName, int width, int height, int fps = 60)
     {
         if (string.IsNullOrWhiteSpace(displayName) || width <= 0 || height <= 0) return false;
+        var current = new DevMode { Size = (ushort)Marshal.SizeOf<DevMode>() };
+        if (EnumDisplaySettings(displayName, -1, ref current) &&
+            current.PelsWidth == width &&
+            current.PelsHeight == height &&
+            current.DisplayFrequency == fps &&
+            current.BitsPerPel >= 32)
+        {
+            return true;
+        }
         var candidates = new List<DevMode>();
         for (var index = 0; ; index++)
         {

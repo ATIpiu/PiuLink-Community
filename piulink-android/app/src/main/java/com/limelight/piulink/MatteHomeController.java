@@ -186,6 +186,7 @@ public final class MatteHomeController {
                     item.put("runningGameId", details.runningGameId);
                     item.put("activeAddress", details.activeAddress != null ? details.activeAddress.toString() : "");
                     item.put("hasInvite", ConnectionHistory.hasAcceptedInvite(activity, details.uuid));
+                    item.put("lastUsed", ConnectionHistory.latestUsedMs(activity, details.uuid));
                     array.put(item);
                 } catch (JSONException ignored) {
                 }

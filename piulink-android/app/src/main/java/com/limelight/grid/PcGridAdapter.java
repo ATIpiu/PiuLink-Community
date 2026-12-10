@@ -8,6 +8,7 @@ import android.widget.TextView;
 
 import com.limelight.PcView;
 import com.limelight.R;
+import com.limelight.computers.ConnectionHistory;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.PairingManager;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -75,9 +76,28 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
         Collections.sort(itemList, new Comparator<PcView.ComputerObject>() {
             @Override
             public int compare(PcView.ComputerObject lhs, PcView.ComputerObject rhs) {
+                boolean pairedLeft = lhs.details.pairState == PairingManager.PairState.PAIRED
+                        || lhs.details.serverCert != null;
+                boolean pairedRight = rhs.details.pairState == PairingManager.PairState.PAIRED
+                        || rhs.details.serverCert != null;
+                if (pairedLeft != pairedRight) return pairedLeft ? -1 : 1;
+
                 boolean onlineLeft = lhs.details.state == ComputerDetails.State.ONLINE;
                 boolean onlineRight = rhs.details.state == ComputerDetails.State.ONLINE;
                 if (onlineLeft != onlineRight) return onlineLeft ? -1 : 1;
+
+                long lastUsedLeft = ConnectionHistory.latestUsedMs(context, lhs.details.uuid);
+                long lastUsedRight = ConnectionHistory.latestUsedMs(context, rhs.details.uuid);
+                if (lastUsedLeft != lastUsedRight) return Long.compare(lastUsedRight, lastUsedLeft);
+
+                int portLeft = lhs.details.activeAddress != null
+                        ? lhs.details.activeAddress.port : lhs.details.httpsPort;
+                int portRight = rhs.details.activeAddress != null
+                        ? rhs.details.activeAddress.port : rhs.details.httpsPort;
+                boolean piulinkPortLeft = portLeft == 48989 || portLeft == 48984;
+                boolean piulinkPortRight = portRight == 48989 || portRight == 48984;
+                if (piulinkPortLeft != piulinkPortRight) return piulinkPortLeft ? -1 : 1;
+
                 return lhs.details.name.compareToIgnoreCase(rhs.details.name);
             }
         });

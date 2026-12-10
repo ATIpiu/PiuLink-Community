@@ -70,6 +70,12 @@ public final class ConnectionHistory {
         return null;
     }
 
+    public static synchronized long latestUsedMs(Context context, String uuid) {
+        if (context == null || uuid == null || uuid.isEmpty()) return 0L;
+        List<Route> rows = snapshot(context, uuid, null).routes;
+        return rows.isEmpty() ? 0L : rows.get(0).lastUsed;
+    }
+
     public static List<ComputerDetails.AddressTuple> savedEndpoints(Context context, String uuid) {
         List<ComputerDetails.AddressTuple> endpoints = new ArrayList<>();
         for (Route route : snapshot(context, uuid, null).routes) {

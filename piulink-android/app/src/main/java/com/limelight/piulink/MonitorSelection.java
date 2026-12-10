@@ -50,15 +50,20 @@ public final class MonitorSelection {
             java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
 
     public static void warmInventory(Activity activity, String address) {
+        warmInventory(activity, null, address);
+    }
+
+    public static void warmInventory(Activity activity, String hostUuid, String address) {
         if (address == null || address.trim().isEmpty() || !warmingHosts.add(address)) return;
         new Thread(() -> {
             long started = android.os.SystemClock.elapsedRealtime();
             try {
-                DisplayInventoryClient.fetchCached(activity, address);
+                DisplayInventoryClient.fetchCached(activity, hostUuid, address);
                 LimeLog.info("PiuLink display inventory prewarmed in " +
                         (android.os.SystemClock.elapsedRealtime() - started) + " ms");
             } catch (Exception error) {
-                LimeLog.warning("Display inventory prewarm deferred: " + error.getClass().getSimpleName());
+                LimeLog.warning("Display inventory prewarm deferred: " +
+                        error.getClass().getSimpleName() + ": " + error.getMessage());
             } finally {
                 warmingHosts.remove(address);
             }
@@ -168,11 +173,13 @@ public final class MonitorSelection {
             long inventoryStarted = android.os.SystemClock.elapsedRealtime();
             DisplayInventoryClient.Inventory inventory;
             try {
-                inventory = DisplayInventoryClient.fetchCached(activity, address);
+                inventory = DisplayInventoryClient.fetchCached(activity, baseDisplayProfile(host), address);
                 LimeLog.info("PiuLink launch inventory ready in " +
                         (android.os.SystemClock.elapsedRealtime() - inventoryStarted) + " ms");
             }
             catch (Exception error) {
+                LimeLog.warning("Unable to load display inventory for launch from " + address + ": " +
+                        error.getClass().getSimpleName() + ": " + error.getMessage());
                 activity.runOnUiThread(() -> {
                     loading.dismiss();
                     if (!activity.isFinishing() && !activity.isDestroyed() && isCurrent(activity, selected)) {
@@ -535,8 +542,9 @@ public final class MonitorSelection {
         new Thread(() -> {
             DisplayInventoryClient.Inventory inventory = null;
             try {
-                inventory = quick ? DisplayInventoryClient.fetchCached(activity, hostAddress) :
-                        DisplayInventoryClient.fetch(activity, hostAddress);
+                String uuid = baseDisplayProfile(hostId);
+                inventory = quick ? DisplayInventoryClient.fetchCached(activity, uuid, hostAddress) :
+                        DisplayInventoryClient.fetch(activity, uuid, hostAddress);
                 LimeLog.info("Loaded " + inventory.displays.size() + " named displays from " + hostAddress);
             } catch (Exception exception) {
                 // The UI below offers retry and never invents monitor rows.
@@ -1396,7 +1404,7 @@ public final class MonitorSelection {
             try {
                 if (!isCurrent(activity, selected)) throw new java.io.IOException("Display request cancelled");
                 if (display != null && !display.virtual && !exclusive && desiredGather(activity, hostId, selected) &&
-                        !DisplayInventoryClient.fetchCached(activity, hostAddress).supportsWindowGathering)
+                        !DisplayInventoryClient.fetchCached(activity, uuid, hostAddress).supportsWindowGathering)
                     throw new java.io.IOException("请更新 Host，以使用集中窗口功能。");
                 int shownWaitReason = 0;
                 String permit = null;
@@ -1419,7 +1427,7 @@ public final class MonitorSelection {
                             guarded.takeoverOffered = true;
                             endExistingStream(activity, selected, preparing, guarded.takeover.call(), expectedApp);
                         }
-                        DisplayInventoryClient.select(activity, hostAddress,
+                        DisplayInventoryClient.select(activity, uuid, hostAddress,
                                 display == null ? null : display.deviceId, exclusive,
                                 display != null && exclusive ? width : 0,
                                 display != null && exclusive ? height : 0,
@@ -1463,7 +1471,7 @@ public final class MonitorSelection {
                     }
                 }
                 if (display != null && display.managedVirtual && exclusive && width == 0)
-                    startupMode = DisplayInventoryClient.preparedManagedMode(activity, hostAddress, display.deviceId);
+                    startupMode = DisplayInventoryClient.preparedManagedMode(activity, uuid, hostAddress, display.deviceId);
                 LimeLog.info("PiuLink display prepared in " +
                         (android.os.SystemClock.elapsedRealtime() - preparationStarted) + " ms");
             } catch (Exception exception) {
