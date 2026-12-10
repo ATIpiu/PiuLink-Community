@@ -231,12 +231,21 @@ EOF
         printf '%s\n' '{"env":{},"apps":[{"name":"Desktop"},{"name":"Terminal","cmd":"xterm"}]}' > "$PIULINK_ENGINE_CONFIG/apps.json"
     fi
     auth="$base/engine-auth"
+    verifier_file="$PIULINK_ENGINE_CONFIG/piulink-control-credentials.json"
     if [[ ! -s "$auth" ]]; then
         password=$(openssl rand -hex 32)
-        # Sunshine stores its own password hash in the dedicated configuration directory.
-        "$sunshine" "$config" --creds piulink "$password" >/dev/null
+        salt=$(openssl rand -hex 16)
+        # The shell builtin writes the password only to stdin. Sunshine serializes SHA-256 in reverse byte order.
+        digest=$(printf '%s%s' "$password" "$salt" | openssl dgst -sha256 -r)
+        digest=${digest%% *}
+        [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]] || { echo 'Could not prepare engine credentials.' >&2; exit 1; }
+        verifier=
+        for ((i=62; i>=0; i-=2)); do verifier+=${digest:i:2}; done
+        printf '{"username":"piulink","salt":"%s","password":"%s"}\n' "$salt" "${verifier^^}" > "$verifier_file.new"
+        mv -f "$verifier_file.new" "$verifier_file"
         printf 'piulink\n%s\n' "$password" > "$auth.new"
         mv -f "$auth.new" "$auth"
+        unset password
     fi
     # Resolve once so Sunshine and Companion use the same output for this service lifetime.
     capture_output=$("${host[@]}" capture-output)
@@ -270,6 +279,8 @@ EOF
             options+=("controller=enabled" "gamepad=$controller")
         fi
     fi
+    # Existing installations keep their original Sunshine credentials and paired-device state.
+    if [[ -s "$verifier_file" ]]; then options+=("credentials_file=$verifier_file"); fi
     if [[ "$PIULINK_ENCODER" != auto ]]; then options+=("encoder=$PIULINK_ENCODER"); fi
     if [[ -n "$sink_module" ]]; then options+=("audio_sink=piulink_desktop" "virtual_sink=piulink_desktop"); fi
     if [[ "$PIULINK_SESSION_MODE" == headless ]]; then
