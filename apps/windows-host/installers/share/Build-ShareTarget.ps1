@@ -41,4 +41,5 @@ if ($SigningCertificateThumbprint) {
     & (Join-Path $sdk.DirectoryName 'signtool.exe') sign /fd SHA256 /sha1 $SigningCertificateThumbprint $msix
     if ($LASTEXITCODE) { throw 'Share identity signing failed' }
 }
+& (Join-Path $PSScriptRoot 'Set-ShareLauncherIdentity.ps1') -Package $msix -Launcher (Join-Path $OutputDirectory 'ShareTarget\PiuLink.ShareTarget.exe')
 Write-Output $msix

@@ -44,10 +44,11 @@ if (args.Contains("--expect-busy")) {
 if (args.Contains("--prepare-abort") || args.Contains("--qt-stream")) {
     if (overview.HasActiveStreams) throw new IOException("A stream is active; no display changes are allowed.");
     var fps = args.Contains("--120fps") ? 120 : 60;
-    var target = inventory.Displays.First(d => d.IsVirtual && d.Modes!.Any(m => m.Resolution == "1920x1080" && m.Fps == fps));
+    var profile = StreamProfile.Default with { Resolution = "1920x1080", FramesPerSecond = fps };
+    var target = inventory.Displays.First(d => d.IsVirtual && d.Modes?.Any(m => m.Resolution == profile.Resolution && m.Fps == profile.FramesPerSecond) == true);
     var baseline = DisplayTopologyService.ReadDesktopState().Layout;
     try {
-        await companion.PrepareAsync(endpoint, target, StreamProfile.Default with { Resolution = "1920x1080", FramesPerSecond = fps }, timeout.Token);
+        await companion.PrepareAsync(endpoint, target, profile, timeout.Token);
         Console.WriteLine("PREPARED " + DisplayTopologyService.ReadDesktopState().Layout);
         if (args.Contains("--hold-prepared")) {
             var prepared = DisplayTopologyService.ReadDesktopState().Layout;
@@ -57,7 +58,7 @@ if (args.Contains("--prepare-abort") || args.Contains("--qt-stream")) {
         }
         if (args.Contains("--qt-stream")) {
             var qt = new PiuLink.Client.Core.Streaming.MoonlightQtCommandService(@"C:\Program Files\ATIPiu Labs\PiuLink Client\moonlight-qt\PiuLink-Moonlight.exe");
-            await using var stream = await qt.LaunchStreamAsync(endpoint, "Desktop", StreamProfile.Default with { Resolution = "1920x1080", FramesPerSecond = 60 }, timeout.Token);
+            await using var stream = await qt.LaunchStreamAsync(endpoint, "Desktop", profile, timeout.Token);
             await Task.Delay(3000);
             if (!(await api.GetOverviewAsync(credential.Username, credential.Secret)).HasActiveStreams) throw new IOException("Qt did not establish an active stream.");
             Console.WriteLine("QT_PAIRED_LEASE_STREAM_OK");

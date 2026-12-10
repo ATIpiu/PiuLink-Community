@@ -3,6 +3,7 @@ import argparse
 import gzip
 import hashlib
 import os
+import stat
 import tarfile
 import tempfile
 from pathlib import Path
@@ -33,7 +34,10 @@ def main(previous, target, level):
                                 body.write(block)
                             if prior and prior.isfile() and prior.size == item.size:
                                 with old.extractfile(prior) as before:
-                                    same = hashlib.file_digest(before, "sha256").digest() == digest.digest()
+                                    old_digest = hashlib.sha256()
+                                    while block := before.read(256 << 10):
+                                        old_digest.update(block)
+                                    same = old_digest.digest() == digest.digest()
                                 if same:
                                     item.mtime = prior.mtime
                                     if "mtime" in prior.pax_headers:
@@ -42,6 +46,7 @@ def main(previous, target, level):
                                         item.pax_headers.pop("mtime", None)
                             body.seek(0)
                             archive.addfile(item, body)
+        pending.chmod(stat.S_IMODE(target.stat().st_mode))
         os.replace(pending, target)
     finally:
         pending.unlink(missing_ok=True)

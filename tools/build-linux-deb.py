@@ -65,9 +65,14 @@ def unpack(archive, prefix, destination):
     with tarfile.open(archive) as source:
         for item in source:
             name = PurePosixPath(item.name)
-            if not item.isfile() or name.parts[0] != prefix or ".." in name.parts:
+            if not name.parts or name.parts[0] != prefix or ".." in name.parts:
                 raise ValueError(f"Unexpected entry in {archive}: {name}")
             path = destination.joinpath(*name.parts[1:])
+            if item.isdir():
+                path.mkdir(parents=True, exist_ok=True)
+                continue
+            if not item.isfile() or len(name.parts) == 1:
+                raise ValueError(f"Unexpected entry in {archive}: {name}")
             path.parent.mkdir(parents=True, exist_ok=True)
             with source.extractfile(item) as data, path.open("wb") as target:
                 shutil.copyfileobj(data, target)
@@ -272,12 +277,14 @@ def build(role, arch, version, args):
         write(root / "DEBIAN/md5sums", "".join(
             f"{hashlib.md5(p.read_bytes()).hexdigest()}  {p.relative_to(root)}\n" for p in files))
         size = (sum(p.stat().st_size for p in files) + 1023) // 1024
+        recommends = {"client": "fonts-wqy-microhei | fonts-noto-cjk, pulseaudio-utils",
+                      "suite": "fonts-wqy-microhei | fonts-noto-cjk"}.get(role)
         write(root / "DEBIAN/control",
               f"Package: {package}\nVersion: {version}-1\nArchitecture: {arch}\n"
               "Maintainer: ATIPiu Labs <51857097+ATIpiu@users.noreply.github.com>\n"
               f"Section: net\nPriority: optional\nInstalled-Size: {size}\nDepends: {deps}\n"
               "Homepage: https://github.com/ATIpiu/PiuLink-Community\n"
-              + relations + ("Recommends: fonts-wqy-microhei | fonts-noto-cjk\n" if role in ("client", "suite") else "")
+              + relations + (f"Recommends: {recommends}\n" if recommends else "")
               + f"Description: {desc}\n")
         with tempfile.TemporaryDirectory(dir=output.parent) as staging:
             pending = Path(staging) / output.name
