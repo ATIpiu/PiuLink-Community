@@ -29,3 +29,5 @@ The release resolves the following Maven artifacts for the nonRoot release runti
 - `org.jetbrains:annotations:13.0`
 - `org.jmdns:jmdns:3.5.9`
 - `org.slf4j:slf4j-api:2.0.7`
+
+The SSH terminal bundles xterm.js 5.5.0 under the MIT license. PiuLink patches UTF-8 chunk decoding, origin-mode cursor movement, and DOM selection rendering. Run `python tools/rebuild-xterm.py` in this directory to reproduce the bundled JavaScript from the pinned upstream revision and `tools/xterm-5.5.0.patch`. The script verifies both the upstream and patched SHA-256 digests.
