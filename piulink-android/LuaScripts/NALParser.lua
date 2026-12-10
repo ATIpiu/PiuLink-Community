@@ -16,39 +16,36 @@ p_h264raw.fields = {
 
 function p_h264raw.dissector(buf, pkt, root)
     pkt.cols.protocol = p_h264raw.name
-    subtree = root:add(p_h264raw, buf(0))
-
-	local i = 0
-	local data_start = -1
-    while i < buf:len() do
-		-- Make sure we have a potential start sequence and type
-        if buf:len() - i < 5 then
-            -- We need more data
-            pkt.desegment_len = DESEGMENT_ONE_MORE_SEGMENT
-            pkt.desegment_offset = 0
-			return
+    local subtree = root:add(p_h264raw, buf())
+    local size = buf:len()
+    local data_start = 0
+    local i = 0
+    while i + 3 <= size do
+        local prefix
+        if i + 4 <= size and buf(i, 4):uint() == 1 then
+            prefix = 4
+        elseif buf(i, 3):uint() == 1 then
+            prefix = 3
         end
-	
-		-- Check for start sequence
-		start = buf(i, 4):uint()
-		if start == 1 then
-			if data_start ~= -1 then
-				-- End the last NAL
-				subtree:add(nal_data, buf(data_start, i-data_start))
-			end
-			-- This is the start of a NAL
-			subtree:add(nal_start, buf(i, 4))
-			i = i + 4
-			-- Next byte is NAL type
-			subtree:add(nal_type, buf(i, 1), buf(i, 1):uint8())
-			i = i + 1
-			-- Data begins here
-			data_start = i
-		else
-			-- This must be a data byte
-			i = i + 1
-		end
-	end
+        if prefix then
+            if i > data_start then
+                subtree:add(nal_data, buf(data_start, i - data_start))
+            end
+            subtree:add(nal_start, buf(i, prefix))
+            i = i + prefix
+            if i < size then
+                local header = buf(i, 1)
+                subtree:add(nal_type, header, header:uint() % 32)
+                i = i + 1
+            end
+            data_start = i
+        else
+            i = i + 1
+        end
+    end
+    if data_start < size then
+        subtree:add(nal_data, buf(data_start))
+    end
 end
 
 function p_h264raw.init()
