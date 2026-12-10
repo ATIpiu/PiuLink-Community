@@ -34,6 +34,7 @@ public partial class MainWindow
 
     private void OpenWebAccess(object sender, RoutedEventArgs e)
     {
+        if (StoreDistribution.IsStore) return;
         if (_desktop != null) {
             if (_webAccess == null) {
                 _webAccess = new WebAccessWindow();
@@ -67,7 +68,7 @@ public partial class MainWindow
 
     private void RestoreInvite()
     {
-        if (_isUiPreview) return;
+        if (_isUiPreview || StoreDistribution.IsStore) return;
         try
         {
             var stored = new WindowsCredentialStore().Read(InviteCredential);
@@ -93,6 +94,7 @@ public partial class MainWindow
 
     private async Task<(HostInvite Invite, CancellationTokenSource Session)?> EnsureInvitePublishedAsync()
     {
+        if (StoreDistribution.IsStore) { InviteStatus.Text = StoreDistribution.LocalConnectionMessage; return null; }
         if (!ConfirmShareInvite()) return null;
         if (_publishedInvite is { } ready && _inviteSession is { } activeSession && !activeSession.IsCancellationRequested)
         {
@@ -254,6 +256,7 @@ public partial class MainWindow
 
     private async Task MaintainInviteAsync(string owner, string service)
     {
+        if (StoreDistribution.IsStore) return;
         using var session = new CancellationTokenSource();
         _inviteSession = session;
         var token = session.Token;

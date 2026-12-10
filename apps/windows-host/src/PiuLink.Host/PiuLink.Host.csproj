@@ -3,6 +3,7 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <UseWPF>true</UseWPF>
+    <DefineConstants Condition="'$(PiuLinkStore)' == 'true'">$(DefineConstants);PIULINK_STORE</DefineConstants>
     <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -39,7 +40,7 @@
     <Compile Include="../../../../packages/rendezvous/*.cs" Link="Rendezvous/%(Filename)%(Extension)" />
     <!-- Preserve the production endpoint in artifact metadata for the install
          audit required by project memory. The open-source Host has no activation check. -->
-    <AssemblyMetadata Include="PiuLinkProductionActivationUrl" Value="https://piulink.atipiu.org:8443" />
+    <AssemblyMetadata Condition="'$(PiuLinkStore)' != 'true'" Include="PiuLinkProductionActivationUrl" Value="https://piulink.atipiu.org:8443" />
   </ItemGroup>
   <ItemGroup>
     <!-- Embed shell artwork into the WPF assembly. The windows must remain
@@ -60,7 +61,7 @@
     <Content Include="$(PiuLinkRustEngineDirectory)/*.dll" Link="engine/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="$(PiuLinkRustEngineDirectory)/codecs/*-Codecs-NOTICE.md;$(PiuLinkRustEngineDirectory)/codecs/*.dll;$(PiuLinkRustEngineDirectory)/codecs/ffmpeg.exe;$(PiuLinkRustEngineDirectory)/codecs/piulink-dxgi-sdr.exe" Link="engine/codecs/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
-  <Import Project="../../../../engines/rust/tunnel/WindowsTransport.targets" />
-  <Import Project="../../../../engines/rust/web-session/WebHost.targets" />
+  <Import Project="../../../../engines/rust/tunnel/WindowsTransport.targets" Condition="'$(PiuLinkStore)' != 'true'" />
+  <Import Project="../../../../engines/rust/web-session/WebHost.targets" Condition="'$(PiuLinkStore)' != 'true'" />
   <Import Project="../../../../packages/diagnostics/Diagnostics.targets" />
 </Project>

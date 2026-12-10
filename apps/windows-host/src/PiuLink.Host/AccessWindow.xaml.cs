@@ -110,6 +110,7 @@ public partial class MainWindow
     }
     internal void EnableInvitation()
     {
+        if (StoreDistribution.IsStore) { InviteStatus.Text = StoreDistribution.LocalConnectionMessage; return; }
         if (_inviteSession != null) return;
         var service = InvitePreferences.Service;
         var owner = InvitePublisher.NewOwner();
@@ -118,6 +119,7 @@ public partial class MainWindow
     }
     internal async Task<string?> EnsureHostReadyForInviteAsync(CancellationToken token)
     {
+        if (StoreDistribution.IsStore) return StoreDistribution.LocalConnectionMessage;
         async Task<(bool Ready, PiuLink.Host.Core.Diagnostics.LocalStreamingResponse Probe)> CheckReadyAsync()
         {
             var probe = await PiuLink.Host.Core.Diagnostics.LocalStreamingProbe.CheckAsync();

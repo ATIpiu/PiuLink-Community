@@ -455,6 +455,7 @@ public partial class MainWindow
             Heading("运行状态与连接权限"), runtimeSummary, allowPublic, publicStatus, recoverySettings,
             Field("连接密码", passwordFields),
             _identityFields, trustSettings);
+        if (StoreDistribution.IsStore) allowPublic.Visibility = publicStatus.Visibility = recoverySettings.Visibility = Visibility.Collapsed;
         AutomationProperties.SetName(password, "连接密码");
         AutomationProperties.SetName(plain, "连接密码（可见）");
         AutomationProperties.SetLiveSetting(passwordStatus, AutomationLiveSetting.Polite);

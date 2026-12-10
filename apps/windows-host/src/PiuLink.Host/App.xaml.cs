@@ -12,6 +12,18 @@ public partial class App : System.Windows.Application
 
     protected override async void OnStartup(StartupEventArgs e)
     {
+#if PIULINK_STORE
+        ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        bool licenseStatus = e.Args.Contains("--store-license-status", StringComparer.OrdinalIgnoreCase);
+        bool hasLicense = await StoreDistribution.HasLicenseAsync();
+        if (!hasLicense || licenseStatus)
+        {
+            if (!hasLicense && !licenseStatus && !e.Args.Contains("--prelogin-bridge", StringComparer.OrdinalIgnoreCase))
+                System.Windows.MessageBox.Show("请使用拥有此应用的 Microsoft Store 帐户安装并打开 PiuLink。", "PiuLink");
+            Shutdown(hasLicense ? 0 : 3);
+            return;
+        }
+#endif
         if (e.Args.Contains("--exit", StringComparer.OrdinalIgnoreCase))
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
@@ -96,7 +108,7 @@ public partial class App : System.Windows.Application
         }
         if (e.Args.Contains("--prelogin-bridge", StringComparer.OrdinalIgnoreCase)) {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
-            try { await PreloginInviteBridge.RunAsync(CancellationToken.None); }
+            try { if (!StoreDistribution.IsStore) await PreloginInviteBridge.RunAsync(CancellationToken.None); }
             catch { }
             Shutdown(0); return;
         }

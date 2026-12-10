@@ -3,7 +3,9 @@
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap rescap">
+  xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2"
+  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
+  IgnorableNamespaces="uap desktop2 desktop6 rescap">
 
   <Identity
     Name="__IDENTITY_NAME__"
@@ -14,7 +16,7 @@
   <Properties>
     <DisplayName>PiuLink</DisplayName>
     <PublisherDisplayName>__PUBLISHER_DISPLAY_NAME__</PublisherDisplayName>
-    <Description>PiuLink configures a Sunshine streaming Host and coordinates peer-to-peer connections.</Description>
+    <Description>Stream your Windows desktop with the PiuLink Host.</Description>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
 
@@ -37,15 +39,38 @@
       <uap:VisualElements
         AppListEntry="default"
         DisplayName="PiuLink"
-        Description="Configure a Sunshine Host and connect your PiuLink devices."
+        Description="Configure your streaming Host and connect your PiuLink devices."
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png" />
+      <Extensions>
+        <desktop6:Extension Category="windows.service" Executable="engine\piulink-stream-service.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop6:Service Name="PiuLinkRustStream" StartupType="auto" StartAccount="localSystem" />
+        </desktop6:Extension>
+      </Extensions>
     </Application>
   </Applications>
+
+  <Extensions>
+    <desktop2:Extension Category="windows.firewallRules">
+      <desktop2:FirewallRules Executable="engine\piulink-stream-host.exe">
+        <desktop2:Rule Direction="in" IPProtocol="TCP" Profile="all" LocalPortMin="48984" LocalPortMax="48984" />
+        <desktop2:Rule Direction="in" IPProtocol="TCP" Profile="all" LocalPortMin="48989" LocalPortMax="48989" />
+        <desktop2:Rule Direction="in" IPProtocol="TCP" Profile="all" LocalPortMin="49010" LocalPortMax="49010" />
+        <desktop2:Rule Direction="in" IPProtocol="UDP" Profile="all" LocalPortMin="48998" LocalPortMax="49000" />
+      </desktop2:FirewallRules>
+    </desktop2:Extension>
+    <desktop2:Extension Category="windows.firewallRules">
+      <desktop2:FirewallRules Executable="PiuLink.Host.exe">
+        <desktop2:Rule Direction="in" IPProtocol="TCP" Profile="all" LocalPortMin="48011" LocalPortMax="48012" />
+      </desktop2:FirewallRules>
+    </desktop2:Extension>
+  </Extensions>
 
   <Capabilities>
     <Capability Name="internetClient" />
     <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="packagedServices" />
+    <rescap:Capability Name="localSystemServices" />
   </Capabilities>
 </Package>

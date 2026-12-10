@@ -12,7 +12,9 @@ param(
     [string]$PublisherDisplayName = 'ATIPiu Labs',
 
     [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')]
-    [string]$Version = '0.2.7.0',
+    [string]$Version,
+
+    [string]$RustEngineDirectory,
 
     [string]$OutputDirectory
 )
@@ -23,12 +25,25 @@ $hostRoot = (Resolve-Path (Join-Path $scriptDirectory '..\..')).Path
 $repositoryRoot = (Resolve-Path (Join-Path $hostRoot '..\..')).Path
 $hostProject = Join-Path $hostRoot 'src\PiuLink.Host\PiuLink.Host.csproj'
 $manifestTemplate = Join-Path $scriptDirectory 'AppxManifest.template.xml'
-$sunshinePayload = Join-Path $hostRoot 'installers\cache\Sunshine-Windows-AMD64-installer.msi'
+
 $packagingToolsProject = Join-Path $scriptDirectory 'StorePackagingTools.csproj'
 
-if (-not (Test-Path -LiteralPath $sunshinePayload)) {
-    throw "The verified Sunshine payload is missing. Run installers\Acquire-Sunshine.ps1 first."
+$productVersion = [version]([xml](Get-Content -LiteralPath $hostProject -Raw)).Project.PropertyGroup.Version
+if (-not $Version) {
+    $Version = '{0}.{1}.{2}.0' -f $productVersion.Major, $productVersion.Minor, $productVersion.Build
 }
+
+if ([string]::IsNullOrWhiteSpace($RustEngineDirectory)) {
+    $workDirectory = Join-Path $repositoryRoot 'work'
+    $available = @(Get-ChildItem -LiteralPath $workDirectory -Directory -Filter "release-run-$productVersion-*" -ErrorAction SilentlyContinue |
+        ForEach-Object { Join-Path $_.FullName 'engine' } |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_ 'piulink-stream-host.exe') -PathType Leaf })
+    if ($available.Count -ne 1) {
+        throw "Provide -RustEngineDirectory or stage exactly one matching runtime in work\release-run-$productVersion-*\engine."
+    }
+    $RustEngineDirectory = $available[0]
+}
+$rustRuntime = (Resolve-Path -LiteralPath $RustEngineDirectory).ProviderPath
 
 $dotnet = Join-Path $env:ProgramW6432 'dotnet\dotnet.exe'
 if (-not (Test-Path -LiteralPath $dotnet)) {
@@ -63,16 +78,13 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = Join-Path $repositoryRoot 'artifacts\store'
 }
 $outputRoot = [System.IO.Path]::GetFullPath($OutputDirectory)
-$workRoot = Join-Path $repositoryRoot 'work\store-msix'
+$workRoot = Join-Path (Join-Path $repositoryRoot 'work\store-msix') ([guid]::NewGuid().ToString('N'))
 $publishRoot = Join-Path $workRoot 'package'
 
-if (Test-Path -LiteralPath $workRoot) {
-    Remove-Item -LiteralPath $workRoot -Recurse -Force
-}
 New-Item -ItemType Directory -Path $publishRoot -Force | Out-Null
 New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
 
-& $dotnet publish $hostProject `
+& $dotnet publish $hostProject -p:PiuLinkStore=true "-p:PiuLinkRustEngineDirectory=$rustRuntime" `
     -c Release `
     -r win-x64 `
     --self-contained true `
@@ -82,6 +94,13 @@ New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
     -o $publishRoot
 if ($LASTEXITCODE -ne 0) {
     throw "The PiuLink Host publish failed with exit code $LASTEXITCODE."
+}
+
+& (Join-Path $repositoryRoot 'apps\windows-client\file-transfer\Build-FileTransfer.ps1') -OutputDirectory $publishRoot
+foreach ($required in 'engine\piulink-stream-host.exe', 'engine\piulink-stream-service.exe', 'engine\VCRUNTIME140.dll', 'piulink_file_transfer.dll') {
+    if (-not (Test-Path -LiteralPath (Join-Path $publishRoot $required) -PathType Leaf)) {
+        throw "Published Host runtime is missing $required."
+    }
 }
 
 $assetDirectory = Join-Path $publishRoot 'Assets'
@@ -101,14 +120,13 @@ $manifest = $manifest.Replace('__VERSION__', $Version)
 Set-Content -LiteralPath (Join-Path $publishRoot 'AppxManifest.xml') -Value $manifest -Encoding utf8
 
 $packagePath = Join-Path $outputRoot "PiuLink-$Version-x64.msix"
-if (Test-Path -LiteralPath $packagePath) {
-    Remove-Item -LiteralPath $packagePath -Force
-}
-& $makeAppx.FullName pack /d $publishRoot /p $packagePath /o
+$stagedPackage = Join-Path $workRoot 'PiuLink.msix'
+& $makeAppx.FullName pack /d $publishRoot /p $stagedPackage /o
 if ($LASTEXITCODE -ne 0) {
     throw "MakeAppx failed with exit code $LASTEXITCODE."
 }
 
+Copy-Item -LiteralPath $stagedPackage -Destination $packagePath -Force
 $hash = (Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash.ToLowerInvariant()
 [pscustomobject]@{
     Package = $packagePath

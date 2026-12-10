@@ -215,7 +215,7 @@ public partial class MainWindow
 
         if (MatteInviteHintText is not null)
         {
-            MatteInviteHintText.Text = _publishedInvite is not null
+            MatteInviteHintText.Text = StoreDistribution.IsStore ? StoreDistribution.LocalConnectionMessage : _publishedInvite is not null
                 ? "邀请已开启，可随时查看或刷新。"
                 : "开启邀请，分享二维码或链接。";
         }
@@ -224,6 +224,7 @@ public partial class MainWindow
         var inviteActive = hasInvite || (_inviteSession is { IsCancellationRequested: false });
         if (MatteInviteToggleSwitch is not null)
         {
+            MatteInviteToggleSwitch.Visibility = StoreDistribution.IsStore ? Visibility.Collapsed : Visibility.Visible;
             _syncingInviteToggle = true;
             try { MatteInviteToggleSwitch.IsChecked = inviteActive; }
             finally { _syncingInviteToggle = false; }

@@ -9,6 +9,8 @@ using Orientation = System.Windows.Controls.Orientation;
 using Panel = System.Windows.Controls.Panel;
 using TextBox = System.Windows.Controls.TextBox;
 
+using PiuLink.Host.Services;
+
 namespace PiuLink.Host;
 
 public partial class MainWindow
@@ -237,6 +239,7 @@ public partial class MainWindow
             ? Stack(connectionActions, _inviteOptions)
             : Stack(connectionActions, _inviteOptions, Row("网页访问", BrowserAccessButton), _browserOptions));
         connectionOptions.Header = "更多连接选项";
+        if (StoreDistribution.IsStore) connectionOptions.Visibility = Visibility.Collapsed;
 
         if (!deviceAccess) _guideInviteTarget.Child = Row("连接邀请", InviteButton, InviteStatus);
         _sections["Access"] = deviceAccess

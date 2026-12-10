@@ -38,10 +38,11 @@ internal sealed class DeviceAccessCoordinator
 
     public DeviceAccessAuthority Authority { get; }
     public string HostKey { get; }
-    public bool PublicEnabled => Authority.PublicEnabled;
+    public bool PublicEnabled => !StoreDistribution.IsStore && Authority.PublicEnabled;
 
     public async Task SetPublicAsync(bool enabled, CancellationToken token)
     {
+        if (enabled && StoreDistribution.IsStore) throw new InvalidOperationException(StoreDistribution.LocalConnectionMessage);
         await _changes.WaitAsync(token);
         try
         {
@@ -59,6 +60,7 @@ internal sealed class DeviceAccessCoordinator
 
     public async Task<bool> EnablePublicWithRecoveryCodeAsync(string code, CancellationToken token)
     {
+        if (StoreDistribution.IsStore) return false;
         await _changes.WaitAsync(token);
         try { return Authority.EnablePublicWithRecoveryCode(code); }
         finally { _changes.Release(); }
@@ -71,7 +73,9 @@ internal sealed class DeviceAccessCoordinator
     {
         using var identity = PairedDisplaySecurity.LoadServerCertificate();
         var remote = Normalize(peer.Address);
-        await _endpoint.HandleAsync(transport, identity, Route(remote, local.Address), IsPublic(remote, local.Address), token);
+        bool isPublic = IsPublic(remote, local.Address);
+        if (StoreDistribution.IsStore && isPublic) throw new AuthenticationException(StoreDistribution.LocalConnectionMessage);
+        await _endpoint.HandleAsync(transport, identity, Route(remote, local.Address), isPublic, token);
     }
 
     public async Task<bool> PrepareAsync(string? permit, string owner, string requestId,

@@ -89,8 +89,11 @@ Build the Microsoft Store MSIX after reserving the app identity in Partner Cente
 ```powershell
 .\apps\windows-host\installers\store\Build-StoreMsix.ps1 `
   -IdentityName 'PartnerCenter.Identity.Name' `
-  -Publisher 'CN=PARTNER-CENTER-PUBLISHER-ID'
+  -Publisher 'CN=PARTNER-CENTER-PUBLISHER-ID' `
+  -RustEngineDirectory '<complete Rust Windows runtime from the release build>'
 ```
+
+The Store edition connects through LAN and Tailscale addresses. The x64 MSIX packages the GUI, streaming service, codecs and native file transfer. Store submission requires approval for the restricted service capabilities. See the [Store build instructions](installers/store/README.md) for release input discovery and licensing.
 
 Build the open-source MSI. Omit `-Standalone` for the compact MSI (requires .NET 8 Desktop Runtime
 x64); add `-Standalone` for a larger no-prerequisite MSI:
