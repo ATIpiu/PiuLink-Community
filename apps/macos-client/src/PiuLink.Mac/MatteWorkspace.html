@@ -174,13 +174,14 @@ function hostHomeCard() {
       '<span><strong>正在被远程连接</strong>' + (typeof hs.activeSessionPeer === 'string' && hs.activeSessionPeer !== 'true' ? ' · ' + esc(hs.activeSessionPeer) : '') + '</span>' +
       '<div class="p-banner-actions">' + withAction('host-disconnect-session', '断开串流', null, 'p-btn p-danger p-compact-pill', disabled(state.busy)) + '</div></div>'
     : '';
-  const approvalHtml = hs.pendingApproval
+  const approvalAttrs = 'data-id="' + esc(hs.pendingApprovalId || '') + '" ' + disabled(state.busy);
+  const approvalHtml = hs.pendingApproval && hs.pendingApprovalId
     ? '<div class="p-banner is-warning" role="alert" style="margin:8px 0 0">' +
       '<span><strong>收到远程配对请求</strong>' + (typeof hs.pendingApproval === 'string' && hs.pendingApproval !== 'true' ? '<small> · ' + esc(hs.pendingApproval) + '</small>' : '') + '</span>' +
       '<div class="p-banner-actions">' +
-      withAction('host-approval-allow', '允许本次', null, 'p-btn p-primary p-compact-pill', disabled(state.busy)) +
-      (hs.pendingApprovalCanTrust !== false ? withAction('host-approval-trust', '信任', null, 'p-btn p-secondary p-compact-pill', disabled(state.busy)) : '') +
-      withAction('host-approval-ignore', '忽略', null, 'p-btn p-ghost p-compact-pill', disabled(state.busy)) +
+      withAction('host-approval-allow', '允许本次', null, 'p-btn p-primary p-compact-pill', approvalAttrs) +
+      (hs.pendingApprovalCanTrust !== false ? withAction('host-approval-trust', '信任', null, 'p-btn p-secondary p-compact-pill', approvalAttrs) : '') +
+      withAction('host-approval-ignore', '忽略', null, 'p-btn p-ghost p-compact-pill', approvalAttrs) +
       '</div></div>'
     : '';
   const qrSize = Number(hs.inviteQrSize || 0);
@@ -383,13 +384,12 @@ function renderHostSettingsBody() {
   let tabBody = '';
   if (hostTab === 'display') {
     tabBody = group('运行与守护',
-      '<label class="p-setting-row"><span>开机自动就绪<small>登录 macOS 时自动启动 PiuLink 并准备被控服务</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-autostart" ' + (hs.autoStart ? 'checked' : '') + '></label>' +
-      '<label class="p-setting-row"><span>静默驻留托盘<small>启动后隐藏主窗口并驻留菜单栏</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-silentstart" ' + (hs.silentStart ? 'checked' : '') + '></label>' +
-      '<label class="p-setting-row"><span>离线窗口自动归位<small>断线或显示器变化时恢复窗口布局</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-recover-windows" ' + (hs.recoverWindows ? 'checked' : '') + '></label>' +
+      '<label class="p-setting-row"><span>登录时打开 PiuLink<small>登录 macOS 时启动应用</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-autostart" ' + (hs.autoStart ? 'checked' : '') + '></label>' +
+      '<label class="p-setting-row"><span>随应用启动本机被控<small>开启后启动被控服务，以后打开 PiuLink 时也会启动服务</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-silentstart" ' + (hs.silentStart ? 'checked' : '') + '></label>' +
       '<label class="p-setting-row"><span>残留会话自动守护<small>客户端异常断开后自动清理残留会话</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-session-guardian" ' + (hs.sessionGuardian ? 'checked' : '') + '></label>') +
       group('虚拟屏幕与会话控制',
         '<div class="p-inline-actions" style="flex-wrap:wrap;margin-top:0">' +
-        '<button type="button" class="p-btn p-secondary" data-action="host-settings-cmd" data-cmd="create-vdd">创建虚拟屏幕</button>' +
+        '<button type="button" class="p-btn p-secondary" data-action="host-settings-cmd" data-cmd="create-vdd" ' + disabled(!hs.canCreateVirtualDisplay) + '>创建虚拟屏幕</button>' +
         (hs.virtualDisplays || []).map(v =>
           '<button type="button" class="p-btn p-secondary" data-action="host-settings-cmd" data-cmd="remove-vdd" data-val="' + esc(v.id) + '">移除虚拟屏幕 #' + esc(v.id) + ' (' + esc(v.width) + '×' + esc(v.height) + ')</button>'
         ).join('') +
@@ -411,7 +411,7 @@ function renderHostSettingsBody() {
     tabBody = group('连接地址与组网',
       '<p class="p-note" style="margin-top:0">局域网地址：' + esc(addrs.length ? addrs.join(' · ') : '启动被控服务后显示') +
       (hs.tailscaleStatus ? '<br>私有组网：' + esc(hs.tailscaleStatus) : '') + '</p>' +
-      '<label class="p-setting-row"><span>允许公网直连<small>允许通过公网 IP 或端口映射直连此设备</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-public-direct" ' + (hs.allowPublicDirect ? 'checked' : '') + '></label>') +
+      '<label class="p-setting-row"><span>跨网 P2P 邀请<small>开启后登记跨网邀请，关闭后撤销当前邀请</small></span><input class="p-switch" type="checkbox" data-host-toggle="toggle-public-direct" ' + (hs.allowPublicDirect ? 'checked' : '') + '></label>') +
       group('监听端口与 OpenSSH',
         '<label class="p-setting-row"><span>启用自定义被控端口<small>默认端口 ' + esc(state.defaultPort || 48989) + '</small></span><input class="p-switch" type="checkbox" id="p-host-port-custom" ' + (hostPortCustom ? 'checked' : '') + '></label>' +
         (hostPortCustom ? '<div class="p-setting-row"><span>目标端口（1024–65514）</span><div class="p-inline-actions" style="margin-top:0"><input class="p-field" id="p-host-port-input" style="width:110px" inputmode="numeric" maxlength="5" value="' + esc(hostPortDraft) + '"><button type="button" class="p-btn p-secondary" data-action="host-save-port">应用端口</button></div></div>' : '') +

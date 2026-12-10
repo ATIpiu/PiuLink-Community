@@ -39,11 +39,12 @@ internal static class Program
             MacPairedRouteRecoveryTests.CheckAsync().GetAwaiter().GetResult();
             return 0;
         }
+        bool checkLinuxInvites = args is ["--check-linux-invites", _];
         bool compactCapture = args is ["--capture-matte-simple", _];
         bool captureMatte = compactCapture || args is ["--capture-matte", _];
         bool checkMatteFlows = args is ["--check-matte-flows", _];
         AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
-        var directory = Path.GetFullPath((captureMatte || checkMatteFlows ? args[1] : args.FirstOrDefault()) ?? Path.Combine(Path.GetTempPath(), "piulink-desktop-" + Guid.NewGuid()));
+        var directory = Path.GetFullPath((captureMatte || checkMatteFlows || checkLinuxInvites ? args[1] : args.FirstOrDefault()) ?? Path.Combine(Path.GetTempPath(), "piulink-desktop-" + Guid.NewGuid()));
         Directory.CreateDirectory(directory);
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         int result = 1;
@@ -51,7 +52,8 @@ internal static class Program
         {
             try
             {
-                if (captureMatte) await CaptureWebMatteAsync(directory, compactCapture, stop.Token);
+                if (checkLinuxInvites) await LinuxInviteFlowTests.CheckAsync(directory, stop.Token);
+                else if (captureMatte) await CaptureWebMatteAsync(directory, compactCapture, stop.Token);
                 else if (checkMatteFlows) await MacWebMatteFlowTests.CheckAsync(directory, stop.Token);
                 else await CheckAsync(directory, stop.Token);
                 result = 0;

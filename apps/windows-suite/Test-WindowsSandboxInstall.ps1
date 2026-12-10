@@ -61,6 +61,32 @@ function Wait-NativeWindow([string]$Class, [string]$Title, [int]$Seconds) {
     throw "Missing window: $Title"
 }
 
+function Wait-ControllerProcess([string]$Path) {
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        foreach ($candidate in Get-Process -Name 'PiuLink.Client.Rust' -ErrorAction SilentlyContinue) {
+            if ($candidate.Path -ieq $Path -and $candidate.MainWindowHandle -ne [IntPtr]::Zero -and
+                $candidate.MainWindowTitle -in 'PiuLink','PiuLink 控制端') { return $candidate }
+        }
+        Start-Sleep -Milliseconds 200
+    } until ((Get-Date) -ge $deadline)
+    throw 'The installed Rust controller did not show its main window.'
+}
+
+function Confirm-HostPage([IntPtr]$Window) {
+    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+    $target = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, '安全与授权')
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        $rootElement = [System.Windows.Automation.AutomationElement]::FromHandle($Window)
+        $tab = $rootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $target)
+        if ($tab -and !$tab.Current.IsOffscreen) { return }
+        Start-Sleep -Milliseconds 300
+    } until ((Get-Date) -ge $deadline)
+    throw 'Host activation did not show the Security and Authorization tab.'
+}
+
 function Click-NativeButton([IntPtr]$Window, [int]$Id) {
     $button = [NativeSuiteCheck]::GetDlgItem($Window, $Id)
     if ($button -eq [IntPtr]::Zero -or ![NativeSuiteCheck]::IsWindowVisible($button) -or
@@ -116,11 +142,9 @@ try {
         }
     }
     Start-Process -FilePath (Join-Path $desktop 'PiuLink.lnk')
-    $controller = Wait-NativeWindow 'PiuLinkRustClient' 'PiuLink 控制端' 12
-    [uint32]$controllerPid = 0
-    [void][NativeSuiteCheck]::GetWindowThreadProcessId($controller, [ref]$controllerPid)
-    $process = Get-Process -Id $controllerPid
-    if ($process.Path -ine $client) { throw 'The shortcut did not open the installed Rust controller.' }
+    $process = Wait-ControllerProcess $client
+    $controller = $process.MainWindowHandle
+    $modernController = $process.MainWindowTitle -eq 'PiuLink'
     $report.NativeClient = $process.Path
     [void][NativeSuiteCheck]::PostMessage($controller, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
     if (!$process.WaitForExit(8000)) { throw 'The native controller did not close before the activation check.' }
@@ -134,6 +158,14 @@ try {
     if ($report.FirstService -eq $report.RestartedService) { throw 'The service process did not restart.' }
     $hostBinary = Join-Path $root 'PiuLink Host/PiuLink.Host.exe'
     Start-Process -FilePath $hostBinary -ArgumentList '--access'
+    if ($modernController) {
+        $activation = Wait-ControllerProcess $client
+        Confirm-HostPage $activation.MainWindowHandle
+        $report.DefaultHostAccessPage = $true
+        [void][NativeSuiteCheck]::PostMessage($activation.MainWindowHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+        if (!$activation.WaitForExit(8000)) { throw 'The default controller did not exit before the classic UI check.' }
+        Start-Process -FilePath $client -ArgumentList '--classic-ui','--local-access'
+    }
     $access = Wait-NativeWindow 'PiuLinkNativeSettings' 'PiuLink · 允许连接本机' 30
     [uint32]$controllerPid = 0
     [void][NativeSuiteCheck]::GetWindowThreadProcessId($access, [ref]$controllerPid)

@@ -20,7 +20,7 @@ public sealed partial class MainWindow
     private Func<bool, Task>? toggleMacHostState;
     private Func<string, Task>? runMacHostInviteAction;
     private Func<Task>? disconnectMacHostSession;
-    private Func<string, Task>? handleMacHostApproval;
+    private Func<Guid, string, Task>? handleMacHostApproval;
     private Func<Task>? openMacHostAccess;
     private Action? openMacHostFiles;
     private Action? openMacHostDisplays;
@@ -61,8 +61,6 @@ public sealed partial class MainWindow
         bool updatingDevices = false;
         int cachedTrustedCount = 0;
         HostInviteHomeState? webInviteState = null;
-        bool macInviteUserClosed = false;
-        bool macAutoInviteAttempted = false;
         var (inviteCard, inviteQrCard, inviteOptions, syncInvites, refreshInvites, stopInviteAsync, showLocalQr, homeInvites) = CreateHostInviteCard(
             host, hasAccessPassword, () => !closed && !changing && !updatingDevices, inviteChanges);
         var (filesCard, syncFiles, refreshFiles) = CreateHostFilesCard(host);
@@ -195,15 +193,12 @@ public sealed partial class MainWindow
             switch (act)
             {
                 case "enable":
-                    macInviteUserClosed = false;
                     if (homeInvites.EnsureOrRotate is { } ensure) await ensure(false);
                     break;
                 case "rotate":
-                    macInviteUserClosed = false;
                     if (homeInvites.EnsureOrRotate is { } rotate) await rotate(true);
                     break;
                 case "disable":
-                    macInviteUserClosed = true;
                     if (homeInvites.RevokeDirect is { } revoke) await revoke();
                     break;
                 case "copy":
@@ -226,6 +221,7 @@ public sealed partial class MainWindow
                 EngineStatusText = home.Readiness.Text ?? "",
                 ActiveSessionPeer = activeSession?.Address,
                 PendingApproval = approval is null ? null : $"{approval.Name} · {approval.Address}",
+                PendingApprovalId = approval?.Id,
                 PendingApprovalCanTrust = approval?.CanTrust == true,
                 HasAccessPassword = hasAccessPassword(),
                 TrustedDeviceCount = host.IsRunning ? cachedTrustedCount : 0,
@@ -245,11 +241,11 @@ public sealed partial class MainWindow
                 CheckingPermissions = checkingInputAccess || checkingScreenAccess,
             };
         };
-        handleMacHostApproval = async decision =>
+        handleMacHostApproval = async (approvalId, decision) =>
         {
-            if (host.PendingAccessApproval is not { } pending)
+            if (host.PendingAccessApproval?.Id != approvalId)
             {
-                await pollAccessApproval();
+                RefreshHostState();
                 return;
             }
             string mapped = decision switch
@@ -258,7 +254,7 @@ public sealed partial class MainWindow
                 "trust" => "trust",
                 _ => "deny",
             };
-            await host.DecideDeviceAccessAsync(pending.Id, mapped, lifetime.Token);
+            await host.DecideDeviceAccessAsync(approvalId, mapped, lifetime.Token);
             await refreshDeviceAccess();
             RefreshHostState();
         };
@@ -602,14 +598,6 @@ public sealed partial class MainWindow
             home.Disconnect.IsEnabled = disconnectSession.IsEnabled;
             home.PairingPill.IsVisible = running && host.PendingAccessApproval is not null;
             home.PairingText.Text = "收到远程访问请求";
-            if (running && !changing && !closed && !macInviteUserClosed &&
-                !macAutoInviteAttempted && webInviteState is not { Active: true, Busy: true } &&
-                homeInvites.EnsureOrRotate is { } autoEnsure)
-            {
-                macAutoInviteAttempted = true;
-                Dispatcher.UIThread.Post(async () => await autoEnsure(false));
-            }
-            if (!running) macAutoInviteAttempted = false;
             RefreshWebMatte();
         }
 
@@ -1599,7 +1587,6 @@ public sealed partial class MainWindow
                 Fingerprint = access?.HostFingerprint,
                 AutoStart = startAtLogin.IsChecked == true,
                 SilentStart = startHostWithApp.IsChecked == true,
-                RecoverWindows = true,
                 SessionGuardian = sessionGuardian.IsChecked == true,
                 TailscaleStatus = tailscaleIps.Length > 0 ? $"已连接 ({string.Join(", ", tailscaleIps)})" : "未检测到",
                 AllowPublicDirect = webInviteState?.Active == true,
@@ -1705,11 +1692,16 @@ public sealed partial class MainWindow
                     break;
                 case "save-host-port":
                     int? nextPort = string.IsNullOrWhiteSpace(value) ? null
-                        : int.TryParse(value.Trim(), out var parsedPort) ? parsedPort : throw new ArgumentException("请输入有效的端口号。");
+                        : MacHostPortConfig.TryParse(value.Trim(), out var parsedPort) ? parsedPort
+                            : throw new ArgumentException("请输入 1024–65514 之间且与 PiuLink 服务无冲突的端口。");
+                    if (host.HttpPort == (nextPort ?? MacHostPortConfig.DefaultHttpPort)) break;
                     bool wasRunning = host.IsRunning;
                     if (wasRunning) await ChangeHostStateAsync(false);
-                    await host.SaveHttpPortAsync(nextPort, lifetime.Token);
-                    if (wasRunning) await ChangeHostStateAsync(true);
+                    try { await host.SaveHttpPortAsync(nextPort, lifetime.Token); }
+                    finally
+                    {
+                        if (wasRunning && !closed && !host.IsRunning) await ChangeHostStateAsync(true);
+                    }
                     break;
                 case "toggle-openssh":
                     await Launcher.LaunchUriAsync(new Uri("x-apple.systempreferences:com.apple.Sharing-Settings.extension"));

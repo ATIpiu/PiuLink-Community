@@ -32,7 +32,7 @@ public sealed partial class MainWindow
         internal string? Encoder;
         internal string? Inbox;
         internal bool Tailscale;
-        internal bool AllowPublicDirect = true;
+        internal bool AllowPublicDirect;
         internal string DoctorRawOutput = "";
         internal string? InviteLink;
         internal Bitmap? InviteQrBitmap;
@@ -46,8 +46,7 @@ public sealed partial class MainWindow
         internal string UpdateSummary = "";
         internal string StatusSummary = "正在检查本机被控状态…";
         internal string Feedback = "";
-        internal bool InviteClosedByUser;
-        internal bool AutoInviteAttempted;
+        internal bool InviteEnabled;
         internal Action? SyncUi;
     }
 
@@ -352,7 +351,6 @@ public sealed partial class MainWindow
 
             rotateButton.Click += async (_, _) =>
             {
-                state.InviteClosedByUser = false;
                 await GenerateLinuxHostInviteAsync();
             };
             copyButton.Click += async (_, _) => await CopyLinuxHostInviteAsync();
@@ -395,7 +393,6 @@ public sealed partial class MainWindow
             bool turnOn = inviteToggle.IsChecked == true;
             if (turnOn)
             {
-                state.InviteClosedByUser = false;
                 OpenLinuxInviteModal();
                 await GenerateLinuxHostInviteAsync();
             }
@@ -405,7 +402,11 @@ public sealed partial class MainWindow
                 await DisableLinuxHostInviteAsync();
             }
         };
-        viewInviteButton.Click += (_, _) => OpenLinuxInviteModal();
+        viewInviteButton.Click += async (_, _) =>
+        {
+            OpenLinuxInviteModal();
+            if (state.InviteLink is null) await GenerateLinuxHostInviteAsync();
+        };
         hostSettingsButton.Click += (_, _) => SelectLinuxRoute(HostRoute);
 
         Action? previousSync = state.SyncUi;
@@ -413,8 +414,9 @@ public sealed partial class MainWindow
         {
             previousSync?.Invoke();
             bool hasTool = state.Available || File.Exists(LinuxFileSendWindow.HostTool);
-            bool hasInvite = !string.IsNullOrEmpty(state.InviteLink) && state.InviteQrBitmap is not null;
+            bool hasInvite = state.InviteEnabled;
             subStatusText.Text = !hasTool ? "未检测到 piulink-host"
+                : !state.AllowPublicDirect ? "已关闭公网直连，无法登记邀请。"
                 : hasInvite ? "邀请已开启，可随时查看或刷新。"
                 : state.Busy ? "正在生成二维码与邀请链接…"
                 : "开启邀请，分享二维码或链接。";
@@ -422,7 +424,7 @@ public sealed partial class MainWindow
             syncingToggle = true;
             inviteToggle.IsChecked = hasInvite;
             syncingToggle = false;
-            inviteToggle.IsEnabled = hasTool && !state.Busy;
+            inviteToggle.IsEnabled = hasTool && state.AllowPublicDirect && !state.Busy;
 
             viewInviteButton.IsVisible = hasInvite;
             hostSettingsButton.IsEnabled = true;
@@ -662,7 +664,8 @@ public sealed partial class MainWindow
             syncingPublicDirect = false;
             allowPublicDirectToggle.IsEnabled = state.Available && !state.Busy;
             generateInviteButton.IsEnabled = state.Available && state.AllowPublicDirect && !state.Busy;
-            copyInviteButton.IsVisible = closeInviteButton.IsVisible = hasInvite;
+            copyInviteButton.IsVisible = hasInvite;
+            closeInviteButton.IsVisible = state.InviteEnabled;
             copyInviteButton.IsEnabled = closeInviteButton.IsEnabled = !state.Busy;
             inviteFeedback.Text = state.Feedback;
             inviteFeedback.IsVisible = !string.IsNullOrEmpty(state.Feedback);
@@ -1042,6 +1045,8 @@ public sealed partial class MainWindow
         {
             state.Available = false;
             state.EngineReady = false;
+            state.AllowPublicDirect = false;
+            SetLinuxHostInviteQr(state, null);
             state.HttpPort = HostEndpoint.DefaultSunshineHttpPort;
             state.CustomPort = null;
             state.HostName = null;
@@ -1087,6 +1092,7 @@ public sealed partial class MainWindow
                         ? $"本机被控运行中（HTTP {state.HttpPort}）。"
                         : "已读取本机状态：被控服务当前未运行。";
                 }
+                if (!state.AllowPublicDirect || !state.InviteEnabled) SetLinuxHostInviteQr(state, null);
                 await LoadLinuxHostAuxInfoAsync(state, quiet);
             }
         }
@@ -1113,12 +1119,6 @@ public sealed partial class MainWindow
         {
             state.Busy = false;
             if (!closed) state.SyncUi?.Invoke();
-        }
-        if (!closed && state.EngineReady && state.AllowPublicDirect && !state.InviteClosedByUser && !state.AutoInviteAttempted &&
-            string.IsNullOrEmpty(state.InviteLink))
-        {
-            state.AutoInviteAttempted = true;
-            _ = GenerateLinuxHostInviteAsync();
         }
     }
 
@@ -1159,6 +1159,9 @@ public sealed partial class MainWindow
             if (root.TryGetProperty("allowPublicDirect", out var apd) &&
                 apd.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 state.AllowPublicDirect = apd.GetBoolean();
+            if (root.TryGetProperty("inviteEnabled", out var invitation) &&
+                invitation.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                state.InviteEnabled = invitation.GetBoolean();
             state.StatusSummary = state.EngineReady
                 ? "被控服务运行中 · 可生成邀请或直接连接。"
                 : "被控服务未运行（请启动 piulink-host.service）。";
@@ -1173,7 +1176,7 @@ public sealed partial class MainWindow
     private async Task GenerateLinuxHostInviteAsync()
     {
         var state = EnsureLinuxHostState();
-        if (closed || state.Busy) return;
+        if (closed || state.Busy || !state.AllowPublicDirect) return;
         if (ResolveLinuxHostTool() is null)
         {
             state.Available = false;
@@ -1183,7 +1186,6 @@ public sealed partial class MainWindow
         }
 
         state.Busy = true;
-        state.InviteClosedByUser = false;
         state.Feedback = "正在生成邀请链接…";
         state.SyncUi?.Invoke();
         try
@@ -1221,18 +1223,13 @@ public sealed partial class MainWindow
             state.Busy = false;
             if (!closed) state.SyncUi?.Invoke();
         }
-        if (!closed && state.EngineReady && state.AllowPublicDirect && !state.InviteClosedByUser && !state.AutoInviteAttempted &&
-            string.IsNullOrEmpty(state.InviteLink))
-        {
-            state.AutoInviteAttempted = true;
-            _ = GenerateLinuxHostInviteAsync();
-        }
     }
 
     private void SetLinuxHostInviteQr(LinuxHostPanelState state, string? link)
     {
         var previous = state.InviteQrBitmap;
         state.InviteLink = link;
+        state.InviteEnabled = link is not null;
         if (string.IsNullOrWhiteSpace(link))
         {
             state.InviteQrBitmap = null;
@@ -1300,7 +1297,6 @@ public sealed partial class MainWindow
                 return;
             }
             SetLinuxHostInviteQr(state, null);
-            state.InviteClosedByUser = true;
             state.Feedback = "已关闭邀请（旧邀请约 90 秒内失效）。";
             status.Text = "已关闭本机连接邀请。";
         }
@@ -1317,12 +1313,6 @@ public sealed partial class MainWindow
         {
             state.Busy = false;
             if (!closed) state.SyncUi?.Invoke();
-        }
-        if (!closed && state.EngineReady && state.AllowPublicDirect && !state.InviteClosedByUser && !state.AutoInviteAttempted &&
-            string.IsNullOrEmpty(state.InviteLink))
-        {
-            state.AutoInviteAttempted = true;
-            _ = GenerateLinuxHostInviteAsync();
         }
     }
 
@@ -1700,7 +1690,6 @@ public sealed partial class MainWindow
         if (closed || state.Busy) return;
         if (ResolveLinuxHostTool() is null)
         {
-            state.AllowPublicDirect = enabled;
             state.Feedback = "未检测到 piulink-host。";
             state.SyncUi?.Invoke();
             return;

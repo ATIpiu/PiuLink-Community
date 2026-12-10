@@ -6056,6 +6056,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
         host.addresses.join(" · ")
     };
 
+    let device_count = host.authorized_device_count.map_or_else(|| "未知".to_string(), |count| format!("{count} 台"));
     let vdd_state = if host.vdd_enabled {
         "超级屏已开启"
     } else if host.vdd_installed {
@@ -6111,7 +6112,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
             div { class: "p-host-stat", small { "虚拟显示" } strong { "{vdd_state}" } }
             div { class: "p-host-stat", small { "虚拟麦克风" } strong { "{mic_state}" } }
             div { class: "p-host-stat", small { "OpenSSH" } strong { "{ssh_state}" } }
-            div { class: "p-host-stat", small { "已授权设备" } strong { "{host.authorized_device_count} 台" } }
+            div { class: "p-host-stat", small { "已授权设备" } strong { "{device_count}" } }
             div { class: "p-host-stat", small { "活跃串流" } strong { "{host.active_stream_count} 路" } }
         }
 
@@ -6388,7 +6389,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                 section { class: "p-modal-group",
                     div { class: "p-modal-group-title", "声音屏蔽（按进程排除回声）" }
                     p { class: "p-note", style: "margin-top: 0;",
-                        "屏蔽指定语音软件的声音回传到控制端（例如开黑语音时的 QQ / Discord 回声），支持串流中实时生效（约 2 秒内自动切换）。多个进程用逗号分隔。"
+                        "多个进程名用逗号分隔。只有一个目标进程树运行时，主机会从串流音频中排除它。多个独立目标同时运行或排除录音无法启动时，串流音频会暂时静音；条件恢复后自动继续。"
                     }
                     input {
                         class: "p-field",

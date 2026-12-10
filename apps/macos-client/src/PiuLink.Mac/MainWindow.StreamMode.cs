@@ -510,9 +510,11 @@ public sealed partial class MainWindow
             return new
             {
                 type = "displays",
+                canCreateVirtual = latestSnapshot?.CanCreateVirtualDisplay == true,
+                canChangeMode = latestSnapshot?.Stream is not null,
                 items = (latestSnapshot?.Outputs ?? []).Select(o => new
                 {
-                    key = o.Key, name = o.Name, @virtual = o.Virtual, capture = o.Capture, active = o.Active
+                    key = o.Key, name = o.Name, @virtual = o.Virtual, capture = o.Capture, active = o.Active, captureAllowed = o.CaptureAllowed
                 }).ToArray(),
                 resolutions = (screen is { Modes.Count: > 0 }
                     ? screen.Modes.Select(m => $"{m.Width}x{m.Height}").Distinct()

@@ -518,14 +518,9 @@ public sealed partial class MainWindow
                 case "host-disconnect-session":
                     if (disconnectMacHostSession != null) await disconnectMacHostSession();
                     return;
-                case "host-approval-allow":
-                    if (handleMacHostApproval != null) await handleMacHostApproval("allow");
-                    return;
-                case "host-approval-trust":
-                    if (handleMacHostApproval != null) await handleMacHostApproval("trust");
-                    return;
-                case "host-approval-ignore":
-                    if (handleMacHostApproval != null) await handleMacHostApproval("ignore");
+                case "host-approval-allow" or "host-approval-trust" or "host-approval-ignore":
+                    if (handleMacHostApproval != null && Guid.TryParseExact(Text("id"), "D", out var approvalId))
+                        await handleMacHostApproval(approvalId, action["host-approval-".Length..]);
                     return;
                 case "host-access":
                     OpenWebModal("settings", "stream", "host", "security");

@@ -204,7 +204,7 @@ pub(super) struct State {
     pub host_port: u16,
     pub addresses: Vec<String>,
     pub host_fingerprint: Option<String>,
-    pub authorized_device_count: u32,
+    pub authorized_device_count: Option<u32>,
     pub auto_start: bool,
     pub silent_start: bool,
     pub recover_windows: bool,
@@ -284,7 +284,7 @@ struct WireState {
     #[serde(default, rename = "hostFingerprint")]
     host_fingerprint: Option<String>,
     #[serde(default, rename = "authorizedDeviceCount")]
-    authorized_device_count: u32,
+    authorized_device_count: Option<u32>,
     #[serde(default, rename = "autoStart")]
     auto_start: bool,
     #[serde(default, rename = "silentStart")]

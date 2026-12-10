@@ -68,6 +68,7 @@ struct MacDisplayItem {
     bool isVirtual = false;
     bool isCapture = false;
     bool isActive = false;
+    bool captureAllowed = false;
 };
 
 struct MacStreamUiState {
@@ -99,6 +100,7 @@ struct MacStreamUiState {
     int currentH = 0;
     int currentFps = 0;
     bool canCreateVirtual = false;
+    bool canChangeMode = false;
 };
 
 struct MacTelemetryState {
@@ -122,8 +124,9 @@ std::atomic<bool> gRunning{false};
 std::atomic<bool> gUiDirty{true};
 std::atomic<bool> gCompactActive{false};
 std::atomic<bool> gFullscreenActive{false};
-std::atomic<int> gSocketFd{-1};
-std::mutex gWriteMutex;
+// The receiver owns the descriptor. Writers and shutdown borrow it under this lock.
+std::mutex gSocketMutex;
+int gSocketFd = -1;
 std::thread gIpcThread;
 SDL_Window* gAttachedSdlWindow = nullptr;
 
@@ -189,15 +192,16 @@ void writeJsonLine(NSDictionary* dict) {
         const char newline = '\n';
         [line appendBytes:&newline length:1];
 
-        int fd = gSocketFd.load();
-        if (fd < 0) return;
-        std::lock_guard<std::mutex> lock(gWriteMutex);
+        std::lock_guard<std::mutex> lock(gSocketMutex);
+        int fd = gSocketFd;
+        if (fd < 0 || !gRunning.load()) return;
         const uint8_t* bytes = static_cast<const uint8_t*>(line.bytes);
         size_t remaining = line.length;
         while (remaining > 0) {
             ssize_t written = ::send(fd, bytes, remaining, 0);
             if (written <= 0) {
                 if (written < 0 && errno == EINTR) continue;
+                ::shutdown(fd, SHUT_RDWR);
                 break;
             }
             bytes += written;
@@ -975,6 +979,8 @@ void handleIncomingJsonLine(NSData* lineData) {
             {
                 std::lock_guard<std::mutex> lock(gStateMutex);
                 gUiState.displays.clear();
+                gUiState.canCreateVirtual = [dict[@"canCreateVirtual"] boolValue];
+                gUiState.canChangeMode = [dict[@"canChangeMode"] boolValue];
                 NSArray* items = dict[@"items"];
                 if ([items isKindOfClass:[NSArray class]]) {
                     for (id entry in items) {
@@ -986,6 +992,7 @@ void handleIncomingJsonLine(NSData* lineData) {
                         if ([d[@"virtual"] isKindOfClass:[NSNumber class]]) item.isVirtual = [d[@"virtual"] boolValue];
                         if ([d[@"capture"] isKindOfClass:[NSNumber class]]) item.isCapture = [d[@"capture"] boolValue];
                         if ([d[@"active"] isKindOfClass:[NSNumber class]]) item.isActive = [d[@"active"] boolValue];
+                        item.captureAllowed = [d[@"captureAllowed"] boolValue];
                         gUiState.displays.push_back(std::move(item));
                     }
                 }
@@ -1035,13 +1042,20 @@ void ipcLoop() {
         sockaddr_un addr = {};
         addr.sun_family = AF_UNIX;
         std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
-        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        int noSigPipe = 1;
+        timeval writeTimeout = {0, 250000};
+        if (::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe)) != 0 ||
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &writeTimeout, sizeof(writeTimeout)) != 0 ||
+            ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
             ::close(fd);
             std::this_thread::sleep_for(std::chrono::milliseconds(350));
             continue;
         }
 
-        gSocketFd.store(fd);
+        {
+            std::lock_guard<std::mutex> lock(gSocketMutex);
+            gSocketFd = fd;
+        }
         std::string buffer;
         char chunk[4096];
         while (gRunning.load()) {
@@ -1056,13 +1070,18 @@ void ipcLoop() {
                 std::string line = buffer.substr(0, pos);
                 buffer.erase(0, pos + 1);
                 if (!line.empty()) {
-                    NSData* data = [NSData dataWithBytes:line.data() length:line.size()];
-                    handleIncomingJsonLine(data);
+                    @autoreleasepool {
+                        NSData* data = [NSData dataWithBytes:line.data() length:line.size()];
+                        handleIncomingJsonLine(data);
+                    }
                 }
             }
         }
-        gSocketFd.store(-1);
-        ::close(fd);
+        {
+            std::lock_guard<std::mutex> lock(gSocketMutex);
+            gSocketFd = -1;
+            ::close(fd);
+        }
     }
 }
 
@@ -2046,7 +2065,6 @@ void ipcLoop() {
             std::lock_guard<std::mutex> lock(gStateMutex);
             if (gUiState.currentW > 0) currentW = gUiState.currentW;
             if (gUiState.currentH > 0) currentH = gUiState.currentH;
-            gUiState.currentFps = fps.intValue;
         }
         NSString* formatted = [NSString stringWithFormat:@"%dx%d@%d", currentW, currentH, fps.intValue];
         sendActionJson("select-mode", formatted);
@@ -2200,7 +2218,7 @@ void ipcLoop() {
     [menu addItem:[NSMenuItem separatorItem]];
 
     // Display switcher submenu
-    if (!snapshot.displays.empty()) {
+    if (!snapshot.displays.empty() || snapshot.canCreateVirtual) {
         NSMenu* dispMenu = [[[NSMenu alloc] initWithTitle:@"切换显示器"] autorelease];
         dispMenu.autoenablesItems = NO;
         for (const auto& d : snapshot.displays) {
@@ -2211,6 +2229,7 @@ void ipcLoop() {
                                                     keyEquivalent:@""] autorelease];
             item.target = self;
             item.representedObject = [NSString stringWithUTF8String:d.key.c_str()];
+            item.enabled = d.isActive && !d.isCapture && d.captureAllowed;
             if (d.isCapture) item.state = NSControlStateValueOn;
             [dispMenu addItem:item];
         }
@@ -2218,6 +2237,7 @@ void ipcLoop() {
         NSMenuItem* createVirt = [[[NSMenuItem alloc] initWithTitle:@"创建虚拟扩展屏幕"
                                                              action:@selector(onCreateVirtualDisplay:)
                                                       keyEquivalent:@""] autorelease];
+        createVirt.enabled = snapshot.canCreateVirtual;
         createVirt.target = self;
         [dispMenu addItem:createVirt];
 
@@ -2250,6 +2270,7 @@ void ipcLoop() {
             }
         }
         NSMenuItem* resParent = [[[NSMenuItem alloc] initWithTitle:@"分辨率" action:nil keyEquivalent:@""] autorelease];
+        resParent.enabled = snapshot.canChangeMode;
         [menu addItem:resParent];
         [menu setSubmenu:resMenu forItem:resParent];
     }
@@ -2272,6 +2293,7 @@ void ipcLoop() {
             [fpsMenu addItem:item];
         }
         NSMenuItem* fpsParent = [[[NSMenuItem alloc] initWithTitle:@"帧率" action:nil keyEquivalent:@""] autorelease];
+        fpsParent.enabled = snapshot.canChangeMode;
         [menu addItem:fpsParent];
         [menu setSubmenu:fpsMenu forItem:fpsParent];
     }
@@ -2508,10 +2530,9 @@ void piulinkMacStreamBarStart() {
 
 void piulinkMacStreamBarStop() {
     if (!gRunning.exchange(false)) return;
-    int fd = gSocketFd.exchange(-1);
-    if (fd >= 0) {
-        ::shutdown(fd, SHUT_RDWR);
-        ::close(fd);
+    {
+        std::lock_guard<std::mutex> lock(gSocketMutex);
+        if (gSocketFd >= 0) ::shutdown(gSocketFd, SHUT_RDWR);
     }
     if (gIpcThread.joinable()) {
         gIpcThread.join();
