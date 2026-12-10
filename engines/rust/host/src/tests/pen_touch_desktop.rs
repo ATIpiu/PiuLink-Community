@@ -8,7 +8,6 @@ use windows::{
     core::w,
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::Pointer::{
@@ -87,17 +86,9 @@ fn encrypted_packets_dispatch_touch_and_pen_to_a_real_window() {
         .into_iter()
         .find(|display| display["info"]["primary"] == false)
         .expect("a secondary output is required");
-    let index = crate::display::output_index(monitor["device_id"].as_str().unwrap()).unwrap();
-    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.unwrap();
-    let output = unsafe {
-        factory
-            .EnumAdapters1(0)
-            .unwrap()
-            .EnumOutputs(index)
-            .unwrap()
-            .GetDesc()
-    }
-    .unwrap();
+    let (_, selected) = crate::display::capture_target(monitor["device_id"].as_str(), None)
+        .unwrap().unwrap();
+    let output = selected.desc;
     let rect = output.DesktopCoordinates;
     let size = [rect.right - rect.left, rect.bottom - rect.top];
     let center = [rect.left + size[0] / 2, rect.top + size[1] / 2];

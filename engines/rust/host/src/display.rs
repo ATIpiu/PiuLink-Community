@@ -264,44 +264,74 @@ pub(crate) fn capture_target(
     output_id: Option<&str>,
     adapter_name: Option<&str>,
 ) -> anyhow::Result<Option<(u32, crate::capture_topology::CaptureOutput)>> {
-    let name = match output_id {
-        Some(id) => match display_name(id)? {
-            Some(name) => Some(name),
-            None => return Ok(None),
-        },
-        None => None,
-    };
-    let selected = crate::capture_topology::enumerate()?.into_iter().enumerate().find_map(
-        |(index, output)| {
-            crate::capture_topology::matches(
-                &output.adapter_name,
-                &text(&output.desc.DeviceName),
-                adapter_name,
-                name.as_deref(),
-            )
-            .then_some((index as u32, output))
-        },
-    );
-    if let (Some((_, output)), Some(id)) = (&selected, output_id) {
-        // Windows may reassign a GDI name between the display and DXGI snapshots, especially across multiple GPUs.
-        let observed = display_name(id)?;
-        let gdi_matches = observed
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(&text(&output.desc.DeviceName)));
-        if !gdi_matches {
-            eprintln!(
-                "PiuLink capture: GDI name differs from DXGI snapshot ({:?} vs {}); continuing with matched DXGI output",
-                observed,
-                text(&output.desc.DeviceName)
-            );
-        }
+    let selected = select_stable_output(output_id, display_name, |name| {
+        Ok(crate::capture_topology::enumerate()?.into_iter().enumerate().find_map(
+            |(index, output)| {
+                crate::capture_topology::matches(
+                    &output.adapter_name,
+                    &text(&output.desc.DeviceName),
+                    adapter_name,
+                    name,
+                )
+                .then_some((index as u32, output))
+            },
+        ))
+    })?;
+    if let (Some((_, output)), Some(_)) = (&selected, output_id) {
         crate::capture_topology::ensure_current(&output.factory)?;
     }
     Ok(selected)
 }
+
+// GDI names can be reassigned between inventory and DXGI enumeration. Refresh both
+// views once and return no match if the requested monitor still cannot be confirmed.
+fn select_stable_output<T>(
+    id: Option<&str>,
+    mut resolve: impl FnMut(&str) -> anyhow::Result<Option<String>>,
+    mut select: impl FnMut(Option<&str>) -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<Option<T>> {
+    let Some(id) = id else { return select(None) };
+    let mut name = resolve(id)?;
+    for _ in 0..2 {
+        let Some(expected) = name.as_deref() else { break };
+        let selected = select(Some(expected))?;
+        let observed = resolve(id)?;
+        if observed.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(expected)) {
+            return Ok(selected);
+        }
+        name = observed;
+    }
+    Ok(None)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_selection_tracks_the_same_monitor_across_gdi_reassignment() {
+        let select = |names: &[Option<&str>]| {
+            let mut names = names.iter();
+            select_stable_output(Some("requested"), |_| Ok(names.next().unwrap().map(str::to_owned)),
+                |name| Ok(name.map(str::to_owned))).unwrap()
+        };
+        assert_eq!(select(&[Some("A"), Some("B"), Some("b")]).as_deref(), Some("B"));
+        assert_eq!(select(&[Some("A"), None]), None);
+        assert_eq!(select(&[Some("A"), Some("B"), Some("C")]), None);
+    }
+
+    #[test]
+    #[ignore = "reads active Windows display and DXGI topology"]
+    fn stable_monitor_id_resolves_to_the_same_active_output() {
+        let inventory = active_displays();
+        assert!(!inventory.is_empty());
+        for display in inventory {
+            let id = display["device_id"].as_str().unwrap();
+            let (index, selected) = capture_target(Some(id), None).unwrap().unwrap();
+            let reopened = crate::capture_topology::open_checked(index, selected.desc.Monitor.0 as usize).unwrap();
+            assert!(display["display_name"].as_str().unwrap()
+                .eq_ignore_ascii_case(&text(&reopened.desc.DeviceName)));
+        }
+    }
+
     #[test]
     fn display_uuid_preserves_existing_saved_monitor_id() {
         let monitor = (r"DISPLAY\QA0001\5&111&0&UID7".into(), (0..128).collect());

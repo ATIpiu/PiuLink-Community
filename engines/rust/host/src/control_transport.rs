@@ -146,7 +146,9 @@ impl Socket for ControlSocket<'_> {
         &mut self,
         buffer: &mut [u8; MTU_MAX],
     ) -> io::Result<Option<(SocketAddr, PacketReceived)>> {
-        loop {
+        // Return to the dispatcher regularly so session commands and timers can run
+        // even when the socket has a backlog of unrelated datagrams.
+        for _ in 0..32 {
             match self.socket.recv_from(buffer) {
                 Ok((size, peer)) => {
                     if !self
@@ -171,6 +173,7 @@ impl Socket for ControlSocket<'_> {
                 Err(error) => return Err(error),
             }
         }
+        Ok(None)
     }
 }
 

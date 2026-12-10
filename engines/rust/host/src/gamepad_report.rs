@@ -97,6 +97,16 @@ pub fn x360(state: State) -> X360Report {
     }
 }
 
+#[test]
+fn ds4_sticks_reach_both_limits_and_rest_at_the_native_center() {
+    let mut pad = Ds4Report::default();
+    for (value, horizontal, vertical) in [(i16::MIN, 0, 255), (0, 128, 128), (i16::MAX, 255, 0)] {
+        pad.state(State { sticks: [value; 4], ..State::default() }, false);
+        assert_eq!([pad.report.thumb_lx, pad.report.thumb_rx], [horizontal; 2]);
+        assert_eq!([pad.report.thumb_ly, pad.report.thumb_ry], [vertical; 2]);
+    }
+}
+
 pub struct Ds4Report {
     pub report: Ds4ReportEx,
     contacts: [Option<u32>; 2],
@@ -178,15 +188,8 @@ impl Ds4Report {
         if flags & 0x300000 != 0 || (back_as_touchpad && flags & BACK != 0) {
             self.report.special |= Ds4SpecialButton::TOUCHPAD;
         }
-        let x = |v: i16| ((i32::from(v) + 32768) / 257) as u8;
-        let y = |v: i16| {
-            let value = -(32766 + i32::from(v)) / 257;
-            if value == 0 {
-                255
-            } else {
-                value as u8
-            }
-        };
+        let x = |v: i16| ((32768 + i32::from(v)) >> 8) as u8;
+        let y = |v: i16| ((32768 - i32::from(v)).min(65535) >> 8) as u8;
         let [lx, ly, rx, ry] = state.sticks;
         self.report.thumb_lx = x(lx);
         self.report.thumb_ly = y(ly);
