@@ -667,7 +667,8 @@ async fn run_punch_loop(
     let mut triggered_last: HashMap<(usize, SocketAddr), Instant> = HashMap::new();
 
     let mut stage: u8 = 0;
-    let mut stage_timer = tokio::time::Instant::now() + opts.total_timeout;
+    let mut stage_timer = deadline;
+    let mut signal_open = true;
     let mut stage1_done = false;
     let mut stage2_done = false;
 
@@ -791,6 +792,7 @@ async fn run_punch_loop(
             if let Some(ref r_hello) = remote_hello {
                 let now = tokio::time::Instant::now();
                 if stage == 0 && now >= stage_timer {
+                    stage_timer = deadline;
                     let local_kind = probe.profile.v4_kind;
                     let remote_kind = r_hello.nat.v4_kind;
                     let any_easy_sym = local_kind.is_easy_sym() || remote_kind.is_easy_sym();
@@ -1025,12 +1027,13 @@ async fn run_punch_loop(
 
         let next_tick = [
             Some(deadline),
-            if role == Role::Source && remote_hello.is_some() && confirming.is_none() && best_win.is_none() {
+            if role == Role::Source && remote_hello.is_some() && confirming.is_none() && best_win.is_none()
+                && (stage == 0 || (stage == 1 && !opts.disable_sym_birthday && !stage2_done)) {
                 Some(stage_timer)
             } else {
                 None
             },
-            converge_at,
+            converge_at.filter(|_| confirming.is_none()),
             confirming.map(|(_, _, t, _)| t),
         ]
         .into_iter()
@@ -1067,7 +1070,7 @@ async fn run_punch_loop(
                 }
             }
 
-            ev = sig_rx.recv() => {
+            ev = sig_rx.recv(), if signal_open => {
                 match ev {
                     Some(PeerSignalEvent::PeerFallbackV2) | Some(PeerSignalEvent::V3Unsupported) => {
                         abort_all(&mut stage0_tasks).await;
@@ -1313,7 +1316,8 @@ async fn run_punch_loop(
                             }
                         }
                     }
-                    Some(PeerSignalEvent::PunchWin(_)) | None => {}
+                    Some(PeerSignalEvent::PunchWin(_)) => {}
+                    None => signal_open = false,
                 }
             }
 
