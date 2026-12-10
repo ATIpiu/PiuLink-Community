@@ -147,6 +147,7 @@ fn configure(
     let frame_budget = bitrate / frames_per_second;
     let refresh_budget = (bitrate * 3 / frames_per_second).min(bitrate / 40);
     config.rcParams.vbvBufferSize = frame_budget.max(refresh_budget) as u32;
+    config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
     config.rcParams.set_zeroReorderDelay(1);
     if let Some(pass) = settings.options.multipass {
         config.rcParams.multiPass = pass;
@@ -258,6 +259,7 @@ impl Encoder {
             NV_ENC_CODEC_HEVC_GUID,
             NV_ENC_CODEC_AV1_GUID,
         ][s.codec as usize];
+        // Default to P2 (matches original PiuLink quality with minimal latency overhead) unless overridden.
         let preset = preset_guid(u32::from(settings.options.preset.unwrap_or(2)));
         let tuning = NV_ENC_TUNING_INFO::ULTRA_LOW_LATENCY;
         unsafe {
@@ -535,11 +537,10 @@ fn split_mode(
     capability: impl FnOnce(NV_ENC_CAPS) -> i32,
     split: Option<u32>,
 ) -> Option<u32> {
-    let split = split?;
     if codec == 0 || capability(NV_ENC_CAPS::NUM_ENCODER_ENGINES) <= 1 {
         return None;
     }
-    Some(split)
+    Some(split.unwrap_or(NV_ENC_SPLIT_AUTO_MODE))
 }
 
 #[cfg(test)]

@@ -102,6 +102,13 @@ def main() -> None:
         env[f"CC_{triple_under}"] = clang_bin
         env[f"AR_{triple_under}"] = ar_bin
         env[f"CARGO_TARGET_{triple_upper}_LINKER"] = clang_bin
+        if abi == "arm64-v8a":
+            existing_flags = env.get(f"CARGO_TARGET_{triple_upper}_RUSTFLAGS", "").strip()
+            crypto_flags = "-C target-feature=+aes"
+            if crypto_flags not in existing_flags:
+                env[f"CARGO_TARGET_{triple_upper}_RUSTFLAGS"] = (
+                    f"{existing_flags} {crypto_flags}".strip()
+                )
 
         cmd = [
             str(cargo),

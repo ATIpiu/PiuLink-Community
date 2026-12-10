@@ -9,7 +9,9 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use piulink_stream_rate::RateChange;
 use std::{
-    io::{BufRead, Write},
+    io::{BufRead, BufWriter, Write},
+    mem::ManuallyDrop,
+    os::windows::io::{AsRawHandle, FromRawHandle},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -223,7 +225,19 @@ pub(super) fn publish_capture(method: &str, index: u32, monitor: usize) -> Resul
     ensure!(publisher.publish(&texture, slice)?, "initial shared capture busy");
     drop(texture);
     drop(frame);
-    let mut stdout = std::io::stdout().lock();
+    let stdout_lock = std::io::stdout().lock();
+    let raw_out = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(stdout_lock.as_raw_handle()) });
+    let mut stdout = BufWriter::with_capacity(256 * 1024, &*raw_out);
+    unsafe {
+        let _ = windows_sys::Win32::System::Threading::SetPriorityClass(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            windows_sys::Win32::System::Threading::HIGH_PRIORITY_CLASS,
+        );
+        let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+        );
+    }
     let [metadata, first, second, third] = publisher.handles();
     writeln!(stdout, "{metadata} {first} {second} {third}")?;
     stdout.flush()?;
@@ -390,14 +404,14 @@ fn sample_shared_frame(
     // Sample at the normal conversion lead time. If the output has not
     // published a fresh image or a slot was busy, check once more without
     // blocking on the keyed mutex. Keep time for conversion before encoding.
-    for lead in [2, 1] {
-        let now = wait_until(due - Duration::from_millis(lead))?;
+    for lead_us in [2_000u64, 1_000, 300] {
+        let now = wait_until(due - Duration::from_micros(lead_us))?;
         // A late encoder still needs the latest desktop image. The read uses
-        // a zero-timeout mutex, so only skip the retry when time runs out.
+        // a brief mutex wait, so only skip further retries once past the deadline.
         if read()?.is_some() {
             return Ok(true);
         }
-        if now >= due - Duration::from_micros(500) {
+        if now >= due - Duration::from_micros(150) {
             break;
         }
     }
@@ -522,7 +536,19 @@ pub fn stream(args: &[String]) -> Result<()> {
             }
         }
     });
-    let mut stdout = std::io::stdout().lock();
+    let stdout_lock = std::io::stdout().lock();
+    let raw_out = ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(stdout_lock.as_raw_handle()) });
+    let mut stdout = BufWriter::with_capacity(256 * 1024, &*raw_out);
+    unsafe {
+        let _ = windows_sys::Win32::System::Threading::SetPriorityClass(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            windows_sys::Win32::System::Threading::HIGH_PRIORITY_CLASS,
+        );
+        let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+        );
+    }
     let epoch = Instant::now();
     let mut frame = 1u64;
     match &input {
@@ -812,7 +838,7 @@ mod tests {
         })
         .unwrap();
         assert!(!fresh);
-        assert_eq!(attempts, 2);
+        assert_eq!(attempts, 3);
     }
 
     #[test]

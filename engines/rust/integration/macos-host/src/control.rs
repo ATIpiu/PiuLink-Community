@@ -148,6 +148,7 @@ impl Control {
         let worker = thread::Builder::new()
             .name("piulink-macos-control".into())
             .spawn(move || {
+                crate::promote_realtime_thread();
                 let signals = Finished(worker_signals);
                 while !signals.0.active.load(Ordering::Acquire) {
                     if signals.0.stopped.load(Ordering::Acquire) {

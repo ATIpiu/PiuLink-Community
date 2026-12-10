@@ -344,14 +344,20 @@ impl Reader {
     pub(crate) fn read<T>(
         &self,
         wait_ms: u32,
-        read: impl FnOnce(usize) -> Result<T>,
+        mut read: impl FnMut(usize) -> Result<T>,
     ) -> Result<Option<T>> {
-        self.ensure_publisher()?;
-        let token = self.latest.token().load(Ordering::Acquire);
-        if token <= self.last_read.get() {
-            return Ok(None);
+        for attempt in 0..2 {
+            self.ensure_publisher()?;
+            let token = self.latest.token().load(Ordering::Acquire);
+            if token <= self.last_read.get() {
+                return Ok(None);
+            }
+            let effective_wait = if attempt == 0 { wait_ms.max(1) } else { wait_ms };
+            if let Some(value) = self.read_candidate(token, effective_wait, &mut read)? {
+                return Ok(Some(value));
+            }
         }
-        self.read_candidate(token, wait_ms, read)
+        Ok(None)
     }
 
     fn read_candidate<T>(
@@ -394,7 +400,9 @@ fn open_device(adapter: &IDXGIAdapter1) -> Result<ID3D11Device> {
         )
     }
     .context("creating device on capture adapter")?;
-    device.context("missing capture adapter D3D11 device")
+    let device = device.context("missing capture adapter D3D11 device")?;
+    super::scheduling::tune(adapter, &device);
+    Ok(device)
 }
 
 #[cfg(test)]

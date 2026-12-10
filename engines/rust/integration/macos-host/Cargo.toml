@@ -48,7 +48,7 @@ x509-parser = "0.18"
 zeroize = { version = "1", features = ["derive"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"

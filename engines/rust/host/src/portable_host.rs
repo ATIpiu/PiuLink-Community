@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     env,
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     sync::{
@@ -23,7 +23,7 @@ use crate::{
     rtsp_record, video_cipher::VideoCipher, video_header::pl_write_header, Query,
 };
 
-const UDP_VIDEO_BATCH_SIZE: usize = 6;
+const UDP_VIDEO_BATCH_SIZE: usize = 24;
 const UDP_VIDEO_BATCH_SLEEP: Duration = Duration::from_micros(100);
 const UDP_VIDEO_WOULD_BLOCK_RETRIES: usize = 32;
 const UDP_VIDEO_WOULD_BLOCK_SLEEP: Duration = Duration::from_micros(150);
@@ -589,62 +589,68 @@ impl PortableHost {
         let Ok(mut child) = self.platform.spawn_ffmpeg_annexb(&req) else {
             return;
         };
-        thread::spawn(move || {
-            let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, video_port)) else {
-                let _ = child.kill();
-                return;
-            };
-            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
-            let mut ping_buf = [0u8; 64];
-            let Ok((_, client_video_peer)) = sock.recv_from(&mut ping_buf) else {
-                let _ = child.kill();
-                return;
-            };
-            let Some(mut stdout) = child.stdout.take() else {
-                let _ = child.kill();
-                return;
-            };
-            let Some(mut cipher) = VideoCipher::new(&key) else {
-                let _ = child.kill();
-                return;
-            };
-            let mut pacer = UdpVideoPacer::new();
-            let mut frame_index = 1u32;
-            let mut seq = 0u16;
-            let mut chunk = vec![0u8; 1016];
-            while !stopped.load(Ordering::Acquire) {
-                let Ok(n) = stdout.read(&mut chunk) else {
-                    break;
+        let _ = thread::Builder::new()
+            .name("piulink-linux-video-tx".into())
+            .spawn(move || {
+                let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, video_port)) else {
+                    let _ = child.kill();
+                    return;
                 };
-                if n == 0 {
-                    break;
-                }
-                let mut hdr8 = [0u8; 8];
-                pl_write_header(&mut hdr8, n, 1024, frame_index == 1, false, 0);
-                let mut body = Vec::with_capacity(8 + n);
-                body.extend_from_slice(&hdr8);
-                body.extend_from_slice(&chunk[..n]);
-                let mut enc_hdr = [0u8; 32];
-                if cipher.seal(frame_index, &mut enc_hdr, &mut body) {
-                    let mut pkt = Vec::with_capacity(32 + 16 + body.len());
-                    pkt.extend_from_slice(&enc_hdr);
-                    let mut rtp = [0u8; 16];
-                    rtp[0] = 0x80;
-                    rtp[2..4].copy_from_slice(&seq.to_be_bytes());
-                    pkt.extend_from_slice(&rtp);
-                    pkt.extend_from_slice(&body);
-                    let _ = pacer.send_packet(&pkt, &stopped, |buf| {
-                        sock.send_to(buf, client_video_peer)
-                    });
-                    if stopped.load(Ordering::Acquire) {
+                let _ = socket2::SockRef::from(&sock).set_send_buffer_size(2 * 1024 * 1024);
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut ping_buf = [0u8; 64];
+                let Ok((_, client_video_peer)) = sock.recv_from(&mut ping_buf) else {
+                    let _ = child.kill();
+                    return;
+                };
+                let Some(stdout_raw) = child.stdout.take() else {
+                    let _ = child.kill();
+                    return;
+                };
+                let mut stdout = BufReader::with_capacity(256 * 1024, stdout_raw);
+                let Some(mut cipher) = VideoCipher::new(&key) else {
+                    let _ = child.kill();
+                    return;
+                };
+                let mut pacer = UdpVideoPacer::new();
+                let mut frame_index = 1u32;
+                let mut seq = 0u16;
+                let mut chunk = vec![0u8; 1016];
+                let mut body = Vec::with_capacity(8 + chunk.len());
+                let mut pkt = Vec::with_capacity(32 + 16 + 8 + chunk.len());
+                while !stopped.load(Ordering::Acquire) {
+                    let Ok(n) = stdout.read(&mut chunk) else {
+                        break;
+                    };
+                    if n == 0 {
                         break;
                     }
+                    let mut hdr8 = [0u8; 8];
+                    pl_write_header(&mut hdr8, n, 1024, frame_index == 1, false, 0);
+                    body.clear();
+                    body.extend_from_slice(&hdr8);
+                    body.extend_from_slice(&chunk[..n]);
+                    let mut enc_hdr = [0u8; 32];
+                    if cipher.seal(frame_index, &mut enc_hdr, &mut body) {
+                        pkt.clear();
+                        pkt.extend_from_slice(&enc_hdr);
+                        let mut rtp = [0u8; 16];
+                        rtp[0] = 0x80;
+                        rtp[2..4].copy_from_slice(&seq.to_be_bytes());
+                        pkt.extend_from_slice(&rtp);
+                        pkt.extend_from_slice(&body);
+                        let _ = pacer.send_packet(&pkt, &stopped, |buf| {
+                            sock.send_to(buf, client_video_peer)
+                        });
+                        if stopped.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    seq = seq.wrapping_add(1);
+                    frame_index = frame_index.wrapping_add(1);
                 }
-                seq = seq.wrapping_add(1);
-                frame_index = frame_index.wrapping_add(1);
-            }
-            let _ = child.kill();
-        });
+                let _ = child.kill();
+            });
     }
 }
 
@@ -727,14 +733,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn udp_pacer_sleeps_between_batches_of_six() {
+    fn udp_pacer_sleeps_between_batches() {
         let mut pacer = UdpVideoPacer::new();
         let stopped = AtomicBool::new(false);
         let pkt = [0xABu8; 64];
         let mut sleeps = Vec::new();
         let mut sent = 0usize;
+        let total = UDP_VIDEO_BATCH_SIZE * 2 + 1;
 
-        for _ in 0..13 {
+        for _ in 0..total {
             let ok = pacer
                 .send_packet_with_sleep(
                     &pkt,
@@ -749,7 +756,7 @@ mod tests {
             assert!(ok);
         }
 
-        assert_eq!(sent, 13);
+        assert_eq!(sent, total);
         assert_eq!(sleeps, vec![UDP_VIDEO_BATCH_SLEEP, UDP_VIDEO_BATCH_SLEEP]);
     }
 

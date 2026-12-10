@@ -102,6 +102,21 @@ mod rtsp_request;
 #[allow(dead_code)]
 mod rtsp_setup_target;
 
+/// Promotes the calling thread to Apple's user-interactive QoS class so
+/// real-time capture, packetization, and control loops run on performance cores.
+#[cfg(target_os = "macos")]
+pub(crate) fn promote_realtime_thread() {
+    // QOS_CLASS_USER_INTERACTIVE = 0x21 in macOS <sys/qos.h>.
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    extern "C" {
+        fn pthread_set_qos_class_self_np(
+            qos_class: u32,
+            relative_priority: libc::c_int,
+        ) -> libc::c_int;
+    }
+    let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+}
+
 /// Runs the foreground macOS Host with the application's command-line contract.
 #[cfg(target_os = "macos")]
 pub fn run_host() -> anyhow::Result<()> {
@@ -137,7 +152,7 @@ impl Capture {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()?;
-        let output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let output = BufReader::with_capacity(256 * 1024, child.stdout.take().expect("piped stdout"));
         let codec = options
             .windows(2)
             .filter(|args| args[0] == "--codec")

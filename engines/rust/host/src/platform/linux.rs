@@ -235,8 +235,64 @@ impl HostPlatformBackend for LinuxHostBackend {
             "-g",
             &(req.fps.max(30) * 2).to_string(),
         ]);
-        if encoder == "libx264" || encoder == "libx265" {
-            cmd.args(["-preset", "ultrafast", "-tune", "zerolatency"]);
+        if encoder.ends_with("_nvenc") {
+            cmd.args([
+                "-preset",
+                "p2",
+                "-tune",
+                "ull",
+                "-bf",
+                "0",
+                "-delay",
+                "0",
+                "-zerolatency",
+                "1",
+                "-rc",
+                "cbr",
+                "-multipass",
+                "qres",
+                "-refs",
+                "1",
+            ]);
+            if matches!(req.codec, VideoCodec::H264 | VideoCodec::Hevc) {
+                cmd.args(["-aud", "1"]);
+            }
+        } else if encoder.ends_with("_vaapi") {
+            cmd.args(["-bf", "0", "-rc_mode", "CBR"]);
+            if matches!(req.codec, VideoCodec::H264 | VideoCodec::Hevc) {
+                cmd.args(["-aud", "1"]);
+            }
+        } else if encoder.ends_with("_qsv") {
+            cmd.args([
+                "-preset",
+                "medium",
+                "-async_depth",
+                "1",
+                "-forced_idr",
+                "1",
+                "-low_delay_brc",
+                "1",
+                "-bf",
+                "0",
+            ]);
+        } else if encoder == "libx264" {
+            cmd.args([
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-x264-params",
+                "aud=1:repeat-headers=1:scenecut=0",
+            ]);
+        } else if encoder == "libx265" {
+            cmd.args([
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-x265-params",
+                "info=0:aud=1:repeat-headers=1:scenecut=0:open-gop=0",
+            ]);
         }
         cmd.args(["-f", muxer, "pipe:1"])
             .stdin(Stdio::null())

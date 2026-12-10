@@ -209,7 +209,9 @@ impl Packetizer {
         )
         .ok_or_else(|| invalid("encoded frame exceeds GameStream limit"))?;
         let block_capacity = layout.source_per_block * capacity;
-        let mut result = Vec::new();
+        let estimated_repair = (packet_count * self.fec_percent as usize).div_ceil(100)
+            + layout.blocks * self.min_fec as usize;
+        let mut result = Vec::with_capacity(packet_count + estimated_repair);
         for (index, offset) in (0..frame_bytes).step_by(block_capacity).enumerate() {
             let source_count = (frame_bytes - offset)
                 .min(block_capacity)

@@ -22,7 +22,7 @@ impl LinkPacing {
         let frame_ns = 2_000_000_000 / u64::from(fps.max(1));
         let interval_ns = wire_ns.min(frame_ns / u64::from(shards.max(1))).max(1);
         Self {
-            batch_size: (1_000_000 / interval_ns).clamp(1, 16) as usize,
+            batch_size: (1_000_000 / interval_ns).clamp(1, 32) as usize,
             interval: Duration::from_nanos(interval_ns),
         }
     }

@@ -170,7 +170,7 @@ impl Capture {
         let _ = capture.session.SetIsBorderRequired(false);
         let _ = capture
             .session
-            .SetMinUpdateInterval(TimeSpan { Duration: 40_000 });
+            .SetMinUpdateInterval(TimeSpan { Duration: 1 });
         if let Err(error) = capture.set_cursor_visible(cursor_visible) {
             eprintln!("WGC cursor visibility unavailable: {error}");
         }

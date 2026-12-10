@@ -173,6 +173,12 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         }
     }
     private long lastRenderedFrameTimeNanos;
+    private static final long DISPLAY_REFRESH_QUERY_INTERVAL_NS = 1_000_000_000L;
+    private boolean hasLastMinLatencyPresent;
+    private long lastMinLatencyPresentNs;
+    private long lastDisplayRefreshQueryNs;
+    private float cachedDisplayRefreshHz;
+    private long cachedVsyncPeriodNs;
     private HandlerThread choreographerHandlerThread;
     private Handler choreographerHandler;
 
@@ -797,6 +803,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         this.videoFormat = format;
         this.refreshRate = redrawRate;
         this.outputTransfer = -1;
+        this.hasLastMinLatencyPresent = false;
+        this.cachedVsyncPeriodNs = 0L;
 
         DiagnosticReport.playbackEvent("stream.android.video_format",
                 "PiuLink negotiated video format=0x" + Integer.toHexString(format) +
@@ -829,6 +837,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 nextInputBuffer = null;
                 nextInputBufferIndex = -1;
                 updateOutputQueue(0, -1, 0);
+                hasLastMinLatencyPresent = false;
+                cachedVsyncPeriodNs = 0L;
 
                 try {
                     int result = MoonBridge.rustCodec(1, codecRecoveryType.get(),
@@ -1051,6 +1061,54 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         });
     }
 
+    private void refreshDisplayVsyncPeriodIfNeeded(long nowNs) {
+        if (cachedVsyncPeriodNs > 0L && (nowNs - lastDisplayRefreshQueryNs) < DISPLAY_REFRESH_QUERY_INTERVAL_NS) {
+            return;
+        }
+        lastDisplayRefreshQueryNs = nowNs;
+        float displayHz = 0f;
+        try {
+            if (activity != null && activity.getWindowManager() != null) {
+                android.view.Display display = activity.getWindowManager().getDefaultDisplay();
+                if (display != null) {
+                    displayHz = display.getRefreshRate();
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Fall back to stream refresh rate below.
+        }
+        if (displayHz < 24f || displayHz > 480f || Float.isNaN(displayHz)) {
+            displayHz = refreshRate > 0 ? (float) refreshRate : 60f;
+        }
+        cachedDisplayRefreshHz = displayHz;
+        cachedVsyncPeriodNs = Math.round(1_000_000_000.0 / displayHz);
+    }
+
+    // Prevents two decoded frames from colliding in the same SurfaceFlinger VSync slot under
+    // FRAME_PACING_MIN_LATENCY (e.g. 120 FPS with arrival/decode jitter) without adding steady-state
+    // latency: normal frames pass through at nowNs, while closely-spaced bursts are spaced by
+    // 0.85 * vsyncPeriodNs and clamped to at most 1 VSync ahead of nowNs so any lead self-heals.
+    private long computeMinLatencyPresentTimeNs(long nowNs) {
+        refreshDisplayVsyncPeriodIfNeeded(nowNs);
+        long vsyncPeriodNs = cachedVsyncPeriodNs;
+        if (vsyncPeriodNs <= 0L || !hasLastMinLatencyPresent || refreshRate > cachedDisplayRefreshHz + 1.0f) {
+            lastMinLatencyPresentNs = nowNs;
+            hasLastMinLatencyPresent = true;
+            return nowNs;
+        }
+
+        long minSpacingNs = (vsyncPeriodNs * 85L) / 100L;
+        long elapsedNs = nowNs - lastMinLatencyPresentNs;
+        long targetNs = nowNs;
+        if (elapsedNs < minSpacingNs) {
+            long deferredNs = lastMinLatencyPresentNs + minSpacingNs;
+            long maxLeadNs = nowNs + vsyncPeriodNs;
+            targetNs = (deferredNs - maxLeadNs <= 0L) ? deferredNs : maxLeadNs;
+        }
+        lastMinLatencyPresentNs = targetNs;
+        return targetNs;
+    }
+
     private void startRendererThread()
     {
         rendererThread = new Thread() {
@@ -1072,10 +1130,31 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                             numFramesOut++;
 
                             // Render the latest frame now if frame pacing isn't in balanced mode
-                            if (prefs.framePacing != PreferenceConfiguration.FRAME_PACING_BALANCED) {
-                                boolean keep = prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
-                                               prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS;
-                                long result = MoonBridge.rustPresentLatest(videoDecoder, info, lastIndex, keep);
+                            if (prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY) {
+                                int nextIndex;
+                                do {
+                                    nextIndex = videoDecoder.dequeueOutputBuffer(info, 0);
+                                    if (nextIndex >= 0) {
+                                        videoDecoder.releaseOutputBuffer(lastIndex, false);
+                                        lastIndex = nextIndex;
+                                        presentationTimeUs = info.presentationTimeUs;
+                                        numFramesOut++;
+                                    } else if (nextIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                                        readOutputSize();
+                                    }
+                                } while (nextIndex >= 0);
+
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                                    videoDecoder.releaseOutputBuffer(lastIndex, computeMinLatencyPresentTimeNs(System.nanoTime()));
+                                } else {
+                                    videoDecoder.releaseOutputBuffer(lastIndex, true);
+                                }
+
+                                activeWindowVideoStats.totalFramesRendered++;
+                                lastRenderedFrameAtMs = SystemClock.elapsedRealtime();
+                            }
+                            else if (prefs.framePacing != PreferenceConfiguration.FRAME_PACING_BALANCED) {
+                                long result = MoonBridge.rustPresentLatest(videoDecoder, info, lastIndex, true);
                                 numFramesOut += (int)(result >>> 32) - 1;
                                 presentationTimeUs = info.presentationTimeUs;
                                 if ((int)result == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) readOutputSize();

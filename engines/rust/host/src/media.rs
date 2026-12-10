@@ -1530,6 +1530,108 @@ impl Sender {
     }
 }
 
+struct VideoTxJob {
+    to: SocketAddr,
+    frame: EncodedFrame,
+    captured: Option<Instant>,
+    mode: Mode,
+}
+
+struct VideoTx {
+    tx: Option<mpsc::SyncSender<VideoTxJob>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    error: Arc<std::sync::Mutex<Option<String>>>,
+    frame: u32,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl VideoTx {
+    fn spawn(mut sender: Sender, sock: UdpSocket) -> Result<Self> {
+        let initial_frame = sender.frame;
+        let (tx, rx) = mpsc::sync_channel::<VideoTxJob>(2);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let error = Arc::new(std::sync::Mutex::new(None));
+        let worker_error = Arc::clone(&error);
+        let worker = thread::Builder::new()
+            .name("piulink-video-tx".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                unsafe {
+                    let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
+                    );
+                }
+                while !worker_stop.load(Ordering::Acquire) {
+                    let Ok(job) = rx.recv() else { break };
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Err(err) = sender.send(&sock, job.to, &job.frame, job.captured, job.mode) {
+                        if let Ok(mut slot) = worker_error.lock() {
+                            if slot.is_none() {
+                                *slot = Some(format!("{err:#}"));
+                            }
+                        }
+                        break;
+                    }
+                }
+            })
+            .context("spawning video transmit worker")?;
+        Ok(Self {
+            tx: Some(tx),
+            stop,
+            error,
+            frame: initial_frame,
+            worker: Some(worker),
+        })
+    }
+
+    fn next_wire_frame(&self, frame: &EncodedFrame) -> Result<u32> {
+        self.frame
+            .checked_add(frame.skipped_before)
+            .and_then(|v| v.checked_add(1))
+            .context("frame counter exhausted")
+    }
+
+    fn enqueue(
+        &mut self,
+        to: SocketAddr,
+        frame: EncodedFrame,
+        captured: Option<Instant>,
+        mode: Mode,
+    ) -> Result<()> {
+        if let Ok(slot) = self.error.lock() {
+            if let Some(err) = slot.as_deref() {
+                anyhow::bail!("video transmit worker failed: {err}");
+            }
+        }
+        let next = self.next_wire_frame(&frame)?;
+        let tx = self.tx.as_ref().context("video transmit worker closed")?;
+        if tx.send(VideoTxJob { to, frame, captured, mode }).is_err() {
+            if let Ok(slot) = self.error.lock() {
+                if let Some(err) = slot.as_deref() {
+                    anyhow::bail!("video transmit worker failed: {err}");
+                }
+            }
+            anyhow::bail!("video transmit worker exited");
+        }
+        self.frame = next;
+        Ok(())
+    }
+}
+
+impl Drop for VideoTx {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[derive(Default)]
 struct CaptureRecovery {
     worker: Option<thread::JoinHandle<()>>,
@@ -1610,7 +1712,8 @@ pub fn stream(
     let mut received_frame = Instant::now();
     let mut last_desktop_check = Instant::now();
     let epoch = Instant::now();
-    let mut sender = Sender {
+    let loop_timer = crate::network_send::Timer::open()?;
+    let sender = Sender {
         source: local_ip,
         timer: crate::network_send::Timer::open()?,
         next_frame_start: epoch,
@@ -1622,6 +1725,10 @@ pub fn stream(
         slab: Vec::with_capacity(255 * 1472),
         uso_supported: None,
     };
+    let mut video_tx = VideoTx::spawn(
+        sender,
+        video_socket.try_clone().context("cloning video socket")?,
+    )?;
     let feeds = desktop.map(crate::session::DesktopLease::feeds);
     let mut prewarm: Option<(u64, mpsc::Receiver<Result<(Capture, crate::input::PointerTarget)>>)> =
         match feeds {
@@ -1755,7 +1862,7 @@ pub fn stream(
                 Some(feeds) => match feeds.try_display_generation()? {
                     Some(guard) => Some(guard),
                     None => {
-                        sender.timer.wait_until(Instant::now() + Duration::from_millis(1))?;
+                        loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
                         continue;
                     }
                 },
@@ -1778,7 +1885,7 @@ pub fn stream(
                             Err(mpsc::TryRecvError::Empty) => {
                                 prewarm = Some((gen, rx));
                                 drop(generation_guard);
-                                sender.timer.wait_until(Instant::now() + Duration::from_millis(1))?;
+                                loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
                                 continue;
                             }
                             Err(mpsc::TryRecvError::Disconnected) => {}
@@ -1846,9 +1953,11 @@ pub fn stream(
                         rates.hdr(next.hdr, &control, key)?;
                         control.flush();
                     }
-                    sender.send(video_socket, addr, &keyframe, captured, next_mode)?;
-                    next.sent(&keyframe, sender.frame);
-                    if let Some(kbps) = keyframe.target_update {
+                    let next_wire = video_tx.next_wire_frame(&keyframe)?;
+                    let target_update = keyframe.target_update;
+                    next.sent(&keyframe, next_wire);
+                    video_tx.enqueue(addr, keyframe, captured, next_mode)?;
+                    if let Some(kbps) = target_update {
                         rates.reply(1, kbps, &control, key)?;
                     }
                     mode = next_mode;
@@ -1876,7 +1985,7 @@ pub fn stream(
             if capture_generation != display_generation {
                 capture_recovery.schedule(&live, received_frame + Duration::from_secs(8), true)?;
                 drop(generation_guard);
-                sender.timer.wait_until(Instant::now() + Duration::from_millis(1))?;
+                loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
                 continue;
             }
             if capture
@@ -1907,14 +2016,18 @@ pub fn stream(
             {
                 Ok(frame) => {
                     let captured = capture.presentation_time(frame.pts);
-                    sender.send(video_socket, addr, &frame, captured, mode)?;
-                    capture.sent(&frame, sender.frame);
-                    if let Some(ack) = frame.rate_ack {
+                    let next_wire = video_tx.next_wire_frame(&frame)?;
+                    let rate_ack = frame.rate_ack;
+                    let target_update = frame.target_update;
+                    let is_key = frame.key;
+                    capture.sent(&frame, next_wire);
+                    video_tx.enqueue(addr, frame, captured, mode)?;
+                    if let Some(ack) = rate_ack {
                         if capture.rate_request.is_some() {
                             capture.rate_applied(ack, &mut mode)?;
                         }
                     }
-                    if let Some(kbps) = frame.target_update {
+                    if let Some(kbps) = target_update {
                         rates.reply(1, kbps, &control, key)?;
                     }
                     if !first_sent {
@@ -1927,7 +2040,7 @@ pub fn stream(
                         }
                         diagnostics.record(crate::diagnostics::Event::FirstVideoFrameSent);
                     }
-                    if refresh.pending.is_some() && frame.key {
+                    if refresh.pending.is_some() && is_key {
                         refresh.pending.take();
                     }
                     received_frame = Instant::now();
@@ -1959,9 +2072,8 @@ pub fn stream(
                 }
             }
         }
-        sender
-            .timer
-            .wait_until(Instant::now() + Duration::from_millis(1))?;
+        loop_timer
+            .wait_until(Instant::now() + Duration::from_micros(500))?;
     }
     if connected && stop.load(Ordering::Acquire) {
         // GameStream's graceful termination reason is big endian inside the control record.

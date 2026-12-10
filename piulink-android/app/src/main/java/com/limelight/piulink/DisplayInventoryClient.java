@@ -622,6 +622,7 @@ final class DisplayInventoryClient {
         com.limelight.computers.ComputerDatabaseManager database = new com.limelight.computers.ComputerDatabaseManager(context);
         try {
             com.limelight.nvstream.http.ComputerDetails matched = null;
+            boolean matchedPiuLinkPort = false;
             String expectedId = sessionHostId(context);
             for (com.limelight.nvstream.http.ComputerDetails computer : database.getAllComputers()) {
                 // A selected historical address or P2P listener need not appear in the database.
@@ -633,11 +634,36 @@ final class DisplayInventoryClient {
                     }
                     continue;
                 }
+                // Unpaired hosts (e.g. co-located Sunshine discovered via mDNS on the same IP)
+                // cannot authenticate display-companion mTLS and must not make identity ambiguous.
+                if (computer.serverCert == null) {
+                    continue;
+                }
+                boolean hostMatches = false;
+                boolean hasPiuLinkPort = false;
                 for (com.limelight.nvstream.http.ComputerDetails.AddressTuple address : new com.limelight.nvstream.http.ComputerDetails.AddressTuple[] {
                         computer.localAddress, computer.remoteAddress, computer.manualAddress, computer.ipv6Address }) {
                     if (address != null && address.address.equalsIgnoreCase(host)) {
-                        if (matched != null && !matched.uuid.equals(computer.uuid)) throw new IOException("Ambiguous Host identity");
+                        hostMatches = true;
+                        if (address.port == 48989) {
+                            hasPiuLinkPort = true;
+                        }
+                    }
+                }
+                if (!hostMatches) {
+                    continue;
+                }
+                if (matched == null) {
+                    matched = computer;
+                    matchedPiuLinkPort = hasPiuLinkPort;
+                } else if (!matched.uuid.equals(computer.uuid)) {
+                    if (hasPiuLinkPort && !matchedPiuLinkPort) {
                         matched = computer;
+                        matchedPiuLinkPort = true;
+                    } else if (!hasPiuLinkPort && matchedPiuLinkPort) {
+                        // Prefer the paired PiuLink Host (port 48989) over co-located Sunshine (47989).
+                    } else {
+                        throw new IOException("Ambiguous Host identity");
                     }
                 }
             }

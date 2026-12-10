@@ -692,14 +692,20 @@ impl Source {
     }
 
     pub(super) fn next_for_encode(&mut self, deadline: Instant, timer: &Timer) -> Result<Option<DesktopFrame>> {
-        let deadline = if matches!(self, Self::Duplication(_)) {
+        if matches!(self, Self::Duplication(_)) {
             // DXGI's blocking millisecond wait can overrun an entire frame
-            // period. Take a nonblocking sample with time left for conversion.
-            timer.wait_until(deadline - Duration::from_millis(2))?;
-            Instant::now()
-        } else {
-            deadline
-        };
+            // period. Poll nonblocking near the deadline with brief retries so
+            // DWM VSync flips landing in the final 2 ms are not skipped for a
+            // full extra frame period.
+            for margin_us in [3_500u64, 2_000, 1_000, 300] {
+                let target = deadline.checked_sub(Duration::from_micros(margin_us)).unwrap_or(deadline);
+                timer.wait_until(target)?;
+                if let Some(frame) = self.next_before(Instant::now())? {
+                    return Ok(Some(frame));
+                }
+            }
+            return Ok(None);
+        }
         self.next_before(deadline)
     }
 

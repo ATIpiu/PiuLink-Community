@@ -464,7 +464,7 @@ fn dispatch(host: &mut Host<ControlSocket<'_>>, work: Receiver<Command>) {
             next_manage = Instant::now() + MANAGE_INTERVAL;
         }
         if !busy {
-            match work.recv_timeout(Duration::from_millis(1)) {
+            match work.recv_timeout(Duration::from_micros(250)) {
                 Ok(command) => {
                     if !routes.command(host, command) {
                         return;

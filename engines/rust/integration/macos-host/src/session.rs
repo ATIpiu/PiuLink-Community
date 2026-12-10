@@ -1290,6 +1290,8 @@ impl Session {
             offer.min_fec,
             offer.codec,
         )?;
+        crate::promote_realtime_thread();
+        let _ = socket2::SockRef::from(self.video.socket()).set_send_buffer_size(2 * 1024 * 1024);
         let _streaming_scope = StreamingScope(&self.capture_state);
         let epoch = Instant::now();
         let mut first_frame = true;
@@ -1364,7 +1366,7 @@ impl Session {
             if let Some(hidden) = self.control.take_cursor_change() {
                 capture.set_cursor_visible(!hidden);
             }
-            match capture.frames.recv_timeout(Duration::from_millis(5)) {
+            match capture.frames.recv_timeout(Duration::from_millis(1)) {
                 Ok(Ok(frame)) => {
                     if first_frame
                         && offer.codec == Codec::Av1
@@ -1519,7 +1521,7 @@ fn send_video(
     require_complete: bool,
     mut send: impl FnMut(&[u8]) -> io::Result<usize>,
 ) -> io::Result<bool> {
-    const BATCH_SIZE: usize = 6;
+    const BATCH_SIZE: usize = 24;
     const WOULD_BLOCK_RETRIES: usize = 32;
     let mut sent = false;
     for (batch_idx, batch) in packets.chunks(BATCH_SIZE).enumerate() {
@@ -1815,22 +1817,31 @@ impl CaptureWorker {
             .stdout(Stdio::piped())
             .spawn()?;
         let stdin = child.stdin.take();
-        let mut output = BufReader::new(child.stdout.take().context("missing capture output")?);
+        let mut output = BufReader::with_capacity(
+            256 * 1024,
+            child.stdout.take().context("missing capture output")?,
+        );
         let (send, frames) = mpsc::sync_channel(2);
-        thread::spawn(move || loop {
-            match read_access_unit_for_codec(&mut output, codec) {
-                Ok(Some(frame)) => {
-                    if send.send(Ok(frame)).is_err() {
-                        break;
+        thread::Builder::new()
+            .name("piulink-macos-capture-rx".into())
+            .spawn(move || {
+                crate::promote_realtime_thread();
+                loop {
+                    match read_access_unit_for_codec(&mut output, codec) {
+                        Ok(Some(frame)) => {
+                            if send.send(Ok(frame)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            let _ = send.send(Err(error));
+                            break;
+                        }
                     }
                 }
-                Ok(None) => break,
-                Err(error) => {
-                    let _ = send.send(Err(error));
-                    break;
-                }
-            }
-        });
+            })
+            .context("spawning macOS capture reader")?;
         Ok(Self {
             child,
             stdin,

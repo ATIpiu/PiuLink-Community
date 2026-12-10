@@ -24,7 +24,10 @@ use crate::{
         STAGE_NAME_RESOLUTION, STAGE_PLATFORM_INIT, STAGE_RTSP_HANDSHAKE, STAGE_VIDEO_STREAM_INIT,
         STAGE_VIDEO_STREAM_START,
     },
-    receive::{split_for_mediacodec, ReceiveEvent, VideoReceiver, FRAME_TYPE_IDR, FRAME_TYPE_PFRAME},
+    receive::{
+        split_for_mediacodec, AccessUnit, ReceiveEvent, VideoReceiver, FRAME_TYPE_IDR,
+        FRAME_TYPE_PFRAME,
+    },
     rtsp::{negotiate, AndroidRtspRequest, Channel},
 };
 
@@ -617,6 +620,11 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
     0
 }
 
+struct DecodeJob {
+    unit: AccessUnit,
+    recv_ms: i64,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_video_loop(
     sock: UdpSocket,
@@ -630,15 +638,77 @@ fn run_video_loop(
     telemetry: Arc<SharedTelemetry>,
     terminated: Arc<AtomicBool>,
 ) {
-    let Some(mut video_sink) = platform::bridge().and_then(|b| b.open_video_sink()) else {
-        return;
-    };
+    let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(4);
+    let decode_needs_idr = Arc::new(AtomicBool::new(false));
+    let first_frame_decoded = Arc::new(AtomicBool::new(false));
+
+    let dec_stopped = Arc::clone(&stopped);
+    let dec_needs_idr = Arc::clone(&decode_needs_idr);
+    let dec_first_decoded = Arc::clone(&first_frame_decoded);
+    let dec_telemetry = Arc::clone(&telemetry);
+    let dec_cmd_tx = cmd_tx.clone();
+    let decode_thread = thread::Builder::new()
+        .name("pl-video-dec".into())
+        .spawn(move || {
+            let Some(mut video_sink) = platform::bridge().and_then(|b| b.open_video_sink()) else {
+                return;
+            };
+            let mut wait_idr = false;
+            while let Ok(job) = decode_rx.recv() {
+                if dec_stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                if job.unit.keyframe {
+                    wait_idr = false;
+                } else if wait_idr {
+                    continue;
+                }
+                let enqueue_ms = monotonic_millis();
+                let slices = split_for_mediacodec(
+                    codec,
+                    job.unit.keyframe,
+                    &job.unit.bytes,
+                    preserve_hevc_sei,
+                );
+                let ftype = if job.unit.keyframe {
+                    FRAME_TYPE_IDR
+                } else {
+                    FRAME_TYPE_PFRAME
+                };
+                let mut failed_idr = false;
+                for (utype, payload) in slices {
+                    let rc = video_sink.submit_decode_unit(
+                        &payload,
+                        utype,
+                        job.unit.number as i32,
+                        ftype,
+                        job.unit.host_latency_100us,
+                        job.recv_ms,
+                        enqueue_ms,
+                    );
+                    if rc != 0 {
+                        failed_idr = true;
+                        break;
+                    }
+                }
+                if failed_idr {
+                    wait_idr = true;
+                    dec_needs_idr.store(true, Ordering::Release);
+                    let _ = dec_cmd_tx.try_send(SessionCommand::RequestIdr);
+                } else {
+                    dec_first_decoded.store(true, Ordering::Release);
+                    dec_telemetry
+                        .video_frames_decoded
+                        .store(job.unit.number, Ordering::Release);
+                }
+            }
+        })
+        .expect("spawn pl-video-dec");
 
     let started = Instant::now();
     let mut last_ping = started;
     let mut last_idr_req = started;
     let mut any_traffic = false;
-    let mut first_frame_decoded = false;
     let mut needs_idr = true;
     let mut dgram = [0u8; 4096];
     let mut window_started = started;
@@ -648,6 +718,12 @@ fn run_video_loop(
     let mut previous_frame: Option<u32> = None;
 
     while !stopped.load(Ordering::Acquire) {
+        if decode_needs_idr.swap(false, Ordering::AcqRel) {
+            needs_idr = true;
+            receiver.require_keyframe();
+            let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+            last_idr_req = Instant::now();
+        }
         if let Some(sample) = &telemetry.bitrate_sample {
             let elapsed = window_started.elapsed();
             if elapsed >= Duration::from_secs(1) {
@@ -658,6 +734,20 @@ fn run_video_loop(
                             lost: window_lost,
                             frames: window_received + window_lost,
                         });
+                    }
+                } else if any_traffic && first_frame_decoded.load(Ordering::Acquire) {
+                    if let (Some(seen), Some(prev)) = (receiver.latest_seen_frame(), previous_frame) {
+                        let gap = seen.wrapping_sub(prev);
+                        if (2..=480).contains(&gap) {
+                            previous_frame = Some(seen);
+                            if let Ok(mut slot) = sample.lock() {
+                                *slot = Some(VideoRateSample {
+                                    kbps: 0,
+                                    lost: gap as i32,
+                                    frames: gap as i32,
+                                });
+                            }
+                        }
                     }
                 }
                 window_started = Instant::now();
@@ -688,6 +778,12 @@ fn run_video_loop(
                 if let Some(seen) = receiver.latest_seen_frame() {
                     telemetry.video_frames_seen.store(seen, Ordering::Relaxed);
                 }
+                if decode_needs_idr.swap(false, Ordering::AcqRel) {
+                    needs_idr = true;
+                    receiver.require_keyframe();
+                    let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+                    last_idr_req = Instant::now();
+                }
                 match ev {
                     ReceiveEvent::Frame(unit) => {
                         if telemetry.bitrate_sample.is_some() {
@@ -700,50 +796,46 @@ fn run_video_loop(
                             window_bytes += unit.bytes.len() as u64;
                             window_received += 1;
                         }
-                        if unit.keyframe {
+                        let is_keyframe = unit.keyframe;
+                        if is_keyframe {
                             needs_idr = false;
                         }
                         if needs_idr {
                             continue;
                         }
-                        let enqueue_ms = monotonic_millis();
-                        let slices = split_for_mediacodec(
-                            codec,
-                            unit.keyframe,
-                            &unit.bytes,
-                            preserve_hevc_sei,
-                        );
-                        let ftype = if unit.keyframe {
-                            FRAME_TYPE_IDR
-                        } else {
-                            FRAME_TYPE_PFRAME
-                        };
-                        let mut failed_idr = false;
-                        for (utype, payload) in slices {
-                            let rc = video_sink.submit_decode_unit(
-                                &payload,
-                                utype,
-                                unit.number as i32,
-                                ftype,
-                                unit.host_latency_100us,
-                                recv_ms,
-                                enqueue_ms,
-                            );
-                            if rc != 0 {
-                                failed_idr = true;
-                                break;
+                        let mut job = DecodeJob { unit, recv_ms };
+                        let mut queued = false;
+                        let mut disconnected = false;
+                        let retry_limit = if is_keyframe { 20 } else { 0 };
+                        for attempt in 0..=retry_limit {
+                            match decode_tx.try_send(job) {
+                                Ok(()) => {
+                                    queued = true;
+                                    break;
+                                }
+                                Err(mpsc::TrySendError::Full(returned)) => {
+                                    job = returned;
+                                    if attempt == retry_limit || stopped.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(mpsc::TrySendError::Disconnected(_)) => {
+                                    disconnected = true;
+                                    break;
+                                }
                             }
                         }
-                        if failed_idr {
+                        if disconnected {
+                            break;
+                        }
+                        if !queued {
                             needs_idr = true;
                             receiver.require_keyframe();
-                            let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
-                            last_idr_req = Instant::now();
-                        } else {
-                            first_frame_decoded = true;
-                            telemetry
-                                .video_frames_decoded
-                                .store(unit.number, Ordering::Release);
+                            if last_idr_req.elapsed() >= Duration::from_millis(120) {
+                                let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+                                last_idr_req = Instant::now();
+                            }
                         }
                     }
                     ReceiveEvent::NeedKeyframe => {
@@ -757,7 +849,12 @@ fn run_video_loop(
                 }
             }
             _ => {
-                if !first_frame_decoded && started.elapsed() >= Duration::from_secs(12) {
+                if decode_thread.is_finished() {
+                    break;
+                }
+                if !first_frame_decoded.load(Ordering::Acquire)
+                    && started.elapsed() >= Duration::from_secs(12)
+                {
                     if !stopped.load(Ordering::Acquire)
                         && terminated
                             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -766,11 +863,14 @@ fn run_video_loop(
                         let code = if any_traffic { -101 } else { -100 };
                         platform::cl_connection_terminated_async(code);
                     }
-                    return;
+                    break;
                 }
             }
         }
     }
+
+    drop(decode_tx);
+    let _ = decode_thread.join();
 }
 
 fn run_audio_loop(
@@ -929,7 +1029,7 @@ fn run_control_loop(
             }
         }
 
-        match cmd_rx.recv_timeout(Duration::from_millis(1)) {
+        match cmd_rx.recv_timeout(Duration::from_micros(250)) {
             Ok(cmd) => pending_cmd = Some(cmd),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,

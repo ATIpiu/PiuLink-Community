@@ -349,6 +349,11 @@ impl Frame {
     }
 
     fn finish(self, version: &[i32; 4], legacy_codec: Option<Codec>) -> Option<AccessUnit> {
+        let total_sources: usize = self.blocks[..=self.last]
+            .iter()
+            .flatten()
+            .map(|b| b.sources)
+            .sum();
         let mut slots = self
             .blocks
             .into_iter()
@@ -360,7 +365,8 @@ impl Frame {
         let (header, frame_type, latency, final_len) =
             video_header::decode_header(first.get(self.payload_at..)?, version)?;
         let legacy_annex_b = matches!(legacy_codec, Some(Codec::H264 | Codec::Hevc));
-        let mut payload = Vec::new();
+        let shard_body = first.len().saturating_sub(self.payload_at);
+        let mut payload = Vec::with_capacity(total_sources.saturating_mul(shard_body));
         let mut prefix = self.payload_at + header;
         while let Some(shard) = slots.next() {
             let shard = shard?;

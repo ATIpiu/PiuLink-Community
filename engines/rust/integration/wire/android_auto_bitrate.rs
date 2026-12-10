@@ -185,7 +185,15 @@ fn feedback_step(
         && frames < 8
         && lost >= 2
         && lost.wrapping_mul(4) >= frames;
-    if (frames < 8 && !sparse_loss) || lost < 0 || lost > frames || received <= 0 {
+    // When severe downlink congestion/rate-limiting prevents any complete frame
+    // from being reassembled (0 received kbps, 100% frame loss), still step down
+    // bitrate instead of stalling permanently at the startup ceiling.
+    let severe_stall = frames >= 2 && lost == frames && received == 0;
+    if (frames < 8 && !sparse_loss && !severe_stall)
+        || lost < 0
+        || lost > frames
+        || (received <= 0 && !severe_stall)
+    {
         s.lossy_windows = 0;
         s.clean_windows = 0;
         s.delayed_windows = 0;
