@@ -353,10 +353,19 @@ func (s *punchState) serveV3(w http.ResponseWriter, r *http.Request, key string,
 		collect := func(c *call, role int, current time.Time) map[string]any {
 			peer := 1 - role
 			events := []signalEvent{}
+			// Leave room for the outer JSON object within the client's 32 KiB response limit.
+			const eventBudget = 30 * 1024
+			size := 0
 			for _, ev := range c.v3Events[peer] {
-				if ev.Seq > req.AfterSeq {
-					events = append(events, ev)
+				if ev.Seq <= req.AfterSeq {
+					continue
 				}
+				encoded, err := json.Marshal(ev)
+				if err != nil || size+len(encoded)+1 > eventBudget {
+					break
+				}
+				events = append(events, ev)
+				size += len(encoded) + 1
 			}
 			return map[string]any{
 				"serverTimeMs": current.UnixMilli(),

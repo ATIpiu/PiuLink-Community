@@ -323,6 +323,35 @@ func TestV3SignalWakesPollAndStopsHostRedelivery(t *testing.T) {
 	}
 }
 
+func TestV3PollPaginatesAtClientResponseLimit(t *testing.T) {
+	now := time.Now()
+	id := strings.Repeat("4", 32)
+	c := &call{expires: now.Add(time.Minute), tickets: [2]string{strings.Repeat("c", 64), strings.Repeat("d", 64)}}
+	// JSON escaping can make the encoded wire payload larger than the stored event.
+	body := json.RawMessage(`{"body":"` + strings.Repeat("<", 3500) + `"}`)
+	for i := 1; i <= maxV3Events; i++ {
+		c.v3Events[1] = append(c.v3Events[1], signalEvent{Seq: uint32(i), ServerTime: now.UnixMilli(), Payload: body})
+	}
+	d := &directory{now: func() time.Time { return now }}
+	s := &punchState{calls: map[string]*call{id: c}}
+	var cursor uint32
+	for cursor < maxV3Events {
+		body, _ := json.Marshal(map[string]any{"id": id, "afterSeq": cursor})
+		rec := httptest.NewRecorder()
+		s.serveV3(rec, httptest.NewRequest("POST", prefix+"v3/poll", bytes.NewReader(body)), c.tickets[0], d)
+		var batch struct{ Events []signalEvent }
+		if rec.Code != 200 || rec.Body.Len() > 32*1024 || json.Unmarshal(rec.Body.Bytes(), &batch) != nil || len(batch.Events) == 0 {
+			t.Fatalf("invalid page at cursor %d: status %d, bytes %d", cursor, rec.Code, rec.Body.Len())
+		}
+		for _, ev := range batch.Events {
+			cursor++
+			if ev.Seq != cursor {
+				t.Fatalf("expected %d, got %d", cursor, ev.Seq)
+			}
+		}
+	}
+}
+
 func TestV3PeerFallsBackOnV2Exchange(t *testing.T) {
 	now := time.Now()
 	id := strings.Repeat("8", 32)

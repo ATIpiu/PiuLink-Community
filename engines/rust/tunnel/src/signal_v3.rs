@@ -481,6 +481,7 @@ impl SignalV3Client {
             let mut after_seq = 0u32;
             let mut seen_any_v3 = false;
             while !this.stopping.load(Ordering::Acquire) {
+                let retry_after = tokio::time::Instant::now() + Duration::from_millis(200);
                 match this
                     .transport
                     .poll_signals(&this.id, &this.ticket, after_seq, 3000)
@@ -493,6 +494,10 @@ impl SignalV3Client {
                         }
                         if batch.peer_mode == PeerMode::V3 {
                             seen_any_v3 = true;
+                        }
+                        if batch.events.is_empty() {
+                            // A fast empty reply or unavailable gateway should not spin the long poll.
+                            tokio::time::sleep_until(retry_after).await;
                         }
                         for (seq, env) in batch.events {
                             if seq > after_seq {
@@ -550,6 +555,36 @@ pub mod test_support {
     use super::*;
     use std::collections::HashMap;
     use tokio::sync::{Mutex as AsyncMutex, Notify};
+
+    #[tokio::test]
+    async fn fast_empty_poll_waits_before_retrying() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            for status in ["503 Service Unavailable", "404 Not Found"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = [0; 1024];
+                assert!(socket.read(&mut request).unwrap() > 0);
+                received.push(Instant::now());
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+            received[1].duration_since(received[0])
+        });
+        let client = SignalV3Client::new(
+            Arc::new(HttpSignalTransport::new(&format!("http://{address}/"))),
+            "test".into(), "test".into(), [0; 32], Role::Source,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let task = client.spawn_poll_loop(tx);
+        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv()).await.unwrap();
+        assert!(matches!(event, Some(PeerSignalEvent::V3Unsupported)));
+        task.await.unwrap();
+        assert!(gateway.join().unwrap() >= Duration::from_millis(150));
+    }
 
     struct CallBox {
         events: [Vec<(u32, SignalEnvelope)>; 2],
