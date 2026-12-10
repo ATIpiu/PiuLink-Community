@@ -50,6 +50,7 @@ final class DisplayInventoryClient {
     static final class Display {
         final int captureIndex;
         final String deviceId;
+        String sessionOutputKey = "";
         final String name;
         final boolean primary;
         final boolean virtual;
@@ -303,6 +304,7 @@ final class DisplayInventoryClient {
                         value.optInt("width", 0), value.optInt("height", 0),
                         value.optBoolean("isSelected"), scalePercent, scaleOptions));
                 Display display = displays.get(displays.size() - 1);
+                display.sessionOutputKey = value.optString("sessionOutputKey", "").trim();
                 display.supportsExclusiveCapture = value.optBoolean("supportsExclusiveCapture", true);
                 // Earlier macOS Hosts list only active Quartz displays and omit desktop coordinates.
                 display.activeWithoutBounds = value.optBoolean("isActive",

@@ -1,9 +1,10 @@
 package com.limelight.piulink;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.Notification;
 import android.app.PendingIntent;
-import android.app.ProgressDialog;
+import com.limelight.utils.ReminderNotifications;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Looper;
@@ -20,7 +21,7 @@ import com.limelight.Game;
 import com.limelight.PcView;
 import com.limelight.R;
 import com.limelight.ShortcutTrampoline;
-import com.limelight.binding.crypto.AndroidCryptoProvider;
+import android.widget.LinearLayout;
 import com.limelight.computers.ComputerDatabaseManager;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.grid.AppGridAdapter;
@@ -62,12 +63,31 @@ public class MobileFeatureAuditTest {
     @Implements(value = MoonBridge.class, isInAndroidSdk = false)
     public static class NoNativeMedia {
         @Implementation public static void __staticInitializer__() { }
+        @Implementation public static int rustViewportSize() { return 16; }
+        @Implementation public static boolean rustViewportUpdate(java.nio.ByteBuffer state, int operation,
+                float a, float b, float c, float d, float e, float f, boolean flag) {
+            if (operation != 0) throw new AssertionError("Unexpected viewport operation " + operation);
+            state.putFloat(0, 1).putFloat(12, 1);
+            return true;
+        }
     }
 
     private static Object invoke(Object target, String name, Class<?>[] types, Object... arguments) throws Exception {
         Method method = target.getClass().getDeclaredMethod(name, types);
         method.setAccessible(true);
         return method.invoke(target, arguments);
+    }
+
+    private static java.security.cert.X509Certificate fixtureCertificate() throws Exception {
+        java.security.KeyPairGenerator keys = java.security.KeyPairGenerator.getInstance("RSA");
+        keys.initialize(2048);
+        java.security.KeyPair pair = keys.generateKeyPair();
+        org.bouncycastle.asn1.x500.X500Name name = new org.bouncycastle.asn1.x500.X500Name("CN=Fixture Host");
+        return new org.bouncycastle.cert.jcajce.JcaX509CertificateConverter().getCertificate(
+                new org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder(name, java.math.BigInteger.ONE,
+                        new java.util.Date(0), new java.util.Date(4102444800000L), name, pair.getPublic())
+                        .build(new org.bouncycastle.operator.jcajce.JcaContentSignerBuilder("SHA256withRSA")
+                                .build(pair.getPrivate())));
     }
 
     private static ComputerDetails computer() {
@@ -116,93 +136,104 @@ public class MobileFeatureAuditTest {
         assertEquals("a", prefs.getString("pc:device", ""));
     }
 
+    private static SessionDisplayControls displayPanel(Activity activity) throws Exception {
+        LinearLayout parent = new LinearLayout(activity);
+        DisplayInventoryClient.Display main = new DisplayInventoryClient.Display(0, "a", "Main", true, false, 1920, 1080, true);
+        DisplayInventoryClient.Display side = new DisplayInventoryClient.Display(1, "b", "Side", false, false, 1920, 1080, false);
+        DisplayInventoryClient.Inventory inventory = new DisplayInventoryClient.Inventory(false,
+                java.util.Arrays.asList(main, side), java.util.Collections.emptyList(), java.util.Collections.emptyList());
+        SessionDisplayControls panel = SessionDisplayControls.open(activity, null, "fixture-session", null,
+                (controls, screens) -> {
+                    for (DisplayInventoryClient.Display display : screens.displays)
+                        controls.addTarget(display, display.selected, () -> {}, true);
+                }, parent);
+        setField(panel, "inventory", inventory);
+        return panel;
+    }
+
+    private static org.json.JSONObject screenState(boolean captured, boolean sideActive) throws Exception {
+        return new org.json.JSONObject().put("outputs", new org.json.JSONArray()
+                .put(new org.json.JSONObject().put("name", "Main").put("key", "a").put("active", captured).put("capture", true))
+                .put(new org.json.JSONObject().put("name", "Side").put("key", "b").put("active", sideActive)));
+    }
+
+    private static Switch outputToggle(SessionDisplayControls panel, int index) {
+        LinearLayout targets = getField(panel, "targets");
+        LinearLayout row = (LinearLayout) targets.getChildAt(index);
+        for (int i = 0; i < row.getChildCount(); i++)
+            if (row.getChildAt(i) instanceof Switch) return (Switch) row.getChildAt(i);
+        return null;
+    }
+
     @Test public void sessionScreenPanelProtectsCaptureAndOffersOnlyAvailableActions() throws Exception {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
-        boolean[] switchRequested = {false};
-        java.lang.reflect.Constructor<SessionDisplayControls> constructor = SessionDisplayControls.class.getDeclaredConstructor(Activity.class, String.class, String.class, Runnable.class);
-        constructor.setAccessible(true);
-        SessionDisplayControls panel = constructor.newInstance(activity, null, "test", (Runnable) () -> switchRequested[0] = true);
-        AlertDialog dialog = getField(panel, "dialog");
-        dialog.show();
-        org.json.JSONArray rows = new org.json.JSONArray()
-                .put(new org.json.JSONObject().put("name", "Main").put("key", "a").put("active", true).put("capture", true))
-                .put(new org.json.JSONObject().put("name", "Side").put("key", "b").put("active", false));
-        org.json.JSONObject state = new org.json.JSONObject().put("outputs", rows).put("createStatus", "driver_required");
-        panel.render(state);
-        android.widget.LinearLayout content = getField(panel, "content");
-        assertFalse(content.getChildAt(0) instanceof Button);
-        Switch enable = (Switch) content.getChildAt(1);
-        assertTrue(enable.isEnabled());
-        assertFalse(enable.isChecked());
-        assertTrue(enable.getText().toString().contains("Side"));
-        assertFalse(content.getChildAt(3).isEnabled());
-        enable.performClick(); // Without a Host acknowledgement, keep the last verified state and allow a read.
-        assertSame(enable, content.getChildAt(1));
-        assertFalse(enable.isChecked());
-        assertFalse(enable.isEnabled());
-        assertTrue(dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled());
-        assertTrue(dialog.isShowing());
-        rows.getJSONObject(1).put("active", true);
-        state.put("createStatus", "available").put("virtualCount", 1);
-        panel.render(state);
-        assertTrue(((Switch) content.getChildAt(1)).isChecked());
-        Button create = (Button) content.getChildAt(3);
-        assertTrue(create.isEnabled());
-        create.performClick();
-        AlertDialog confirmation = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
-        assertNotSame(dialog, confirmation);
-        confirmation.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
-        assertFalse(switchRequested[0]);
-        ((Button) getField(panel, "switchDisplay")).performClick();
-        assertTrue(switchRequested[0]);
-        assertFalse(dialog.isShowing());
+        SessionDisplayControls panel = displayPanel(activity);
+        try {
+            panel.render(screenState(true, false));
+            assertNull(outputToggle(panel, 0));
+            Switch side = outputToggle(panel, 1);
+            assertTrue(side.isEnabled());
+            assertFalse(side.isChecked());
+            side.performClick();
+            assertFalse(side.isChecked());
+            panel.render(screenState(true, true));
+            assertTrue(outputToggle(panel, 1).isChecked());
+        } finally {
+            invoke(panel, "dispose", new Class<?>[0]);
+        }
+    }
+
+    @Test public void protectedSessionOutputHasNoSwitchOrCaptureButton() throws Exception {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        SessionDisplayControls panel = displayPanel(activity);
+        try {
+            org.json.JSONObject state = screenState(true, true);
+            org.json.JSONObject side = state.getJSONArray("outputs").getJSONObject(1);
+            side.put("captureAllowed", false).put("removeAllowed", false);
+            panel.render(state);
+            LinearLayout targets = getField(panel, "targets");
+            LinearLayout row = (LinearLayout) targets.getChildAt(1);
+            assertEquals(1, row.getChildCount());
+            assertFalse(row.getChildAt(0).hasOnClickListeners());
+            side.put("captureAllowed", true);
+            panel.render(state);
+            row = (LinearLayout) targets.getChildAt(1);
+            assertEquals(2, row.getChildCount());
+            assertTrue(row.getChildAt(1) instanceof Button);
+            assertNull(outputToggle(panel, 1));
+            side.put("removeAllowed", true);
+            panel.render(state);
+            assertNotNull(outputToggle(panel, 1));
+        } finally {
+            invoke(panel, "dispose", new Class<?>[0]);
+        }
     }
 
     @Test public void unchangedScreenPollPreservesSwitchAndLostCaptureDisablesActions() throws Exception {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
-        java.lang.reflect.Constructor<SessionDisplayControls> constructor = SessionDisplayControls.class
-                .getDeclaredConstructor(Activity.class, String.class, String.class, Runnable.class);
-        constructor.setAccessible(true);
-        SessionDisplayControls panel = constructor.newInstance(activity, null, "test", (Runnable) () -> {});
-        AlertDialog dialog = getField(panel, "dialog");
-        dialog.show();
-        org.json.JSONObject main = new org.json.JSONObject().put("name", "Main").put("key", "a")
-                .put("active", true).put("capture", true);
-        org.json.JSONObject side = new org.json.JSONObject().put("name", "Side").put("key", "b").put("active", false);
-        org.json.JSONObject state = new org.json.JSONObject().put("outputs", new org.json.JSONArray().put(main).put(side))
-                .put("createStatus", "available").put("virtualCount", 1);
-        panel.render(state);
-        android.widget.LinearLayout content = getField(panel, "content");
-        Switch original = (Switch) content.getChildAt(1);
-        panel.render(new org.json.JSONObject(state.toString()));
-        assertSame(original, content.getChildAt(1));
-        side.put("active", true);
-        panel.render(state);
-        assertTrue(((Switch) content.getChildAt(1)).isChecked());
-
-        Method failed = SessionDisplayControls.class.getDeclaredMethod("showError", String.class, boolean.class);
-        failed.setAccessible(true);
-        failed.invoke(panel, "", true);
-        assertFalse(content.getChildAt(1).isEnabled());
-        assertTrue(dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled());
-        panel.render(state);
-        assertTrue(content.getChildAt(1).isEnabled());
-
-        main.put("active", false);
-        panel.render(state);
-        Switch other = (Switch) content.getChildAt(0);
-        assertTrue(other.isChecked());
-        assertFalse(other.isEnabled());
-        assertFalse(content.getChildAt(2).isEnabled());
-        assertTrue(((Button) getField(panel, "switchDisplay")).isEnabled());
-        dialog.dismiss();
-        shadowOf(Looper.getMainLooper()).idle();
+        SessionDisplayControls panel = displayPanel(activity);
+        try {
+            panel.render(screenState(true, true));
+            Switch original = outputToggle(panel, 1);
+            panel.render(screenState(true, true));
+            assertSame(original, outputToggle(panel, 1));
+            panel.render(screenState(false, true));
+            assertFalse(outputToggle(panel, 1).isEnabled());
+            invoke(panel, "showError", new Class<?>[]{String.class, boolean.class}, "", true);
+            assertNull(outputToggle(panel, 1));
+            assertTrue(((Button) getField(panel, "refreshButton")).isEnabled());
+            panel.render(screenState(true, true));
+            assertTrue(outputToggle(panel, 1).isEnabled());
+        } finally {
+            invoke(panel, "dispose", new Class<?>[0]);
+        }
         java.util.concurrent.ExecutorService requests = getField(panel, "requests");
         assertTrue(requests.isShutdown());
     }
 
     @Test public void appActionKeepsItsTargetAcrossReorderAndRemoval() throws Exception {
         AppView view = Robolectric.buildActivity(AppView.class).get();
+        view.setContentView(R.layout.activity_app_view);
         ComputerDetails pc = computer();
         AppGridAdapter adapter = new AppGridAdapter(view, new PreferenceConfiguration(), pc, "fixture", false);
         setField(view, "appGridAdapter", adapter);
@@ -229,10 +260,10 @@ public class MobileFeatureAuditTest {
         assertEquals(view.getString(R.string.applist_changed), ShadowToast.getTextOfLatestToast());
     }
 
-    @Test public void homeDesktopButtonUsesTheBoundPairedHostAndClearsRecycledCards() {
+    @Test public void homeDesktopButtonUsesTheBoundPairedHostAndClearsRecycledCards() throws Exception {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
         ComputerDetails first = computer(), second = computer();
-        first.serverCert = new AndroidCryptoProvider(activity).getClientCertificate();
+        first.serverCert = fixtureCertificate();
         first.pairState = PairingManager.PairState.PAIRED;
         first.name = "A";
         second.name = "B";
@@ -258,7 +289,9 @@ public class MobileFeatureAuditTest {
         assertNull(tapped[0]);
         first.state = ComputerDetails.State.OFFLINE;
         adapter.getView(0, card, parent);
-        assertEquals(View.GONE, button.getVisibility());
+        assertEquals(View.VISIBLE, button.getVisibility());
+        button.performClick();
+        assertSame(first, tapped[0]);
     }
 
     @Test @Config(qualifiers = "zh-rCN-w320dp-h700dp-port-mdpi")
@@ -271,8 +304,8 @@ public class MobileFeatureAuditTest {
         android.widget.LinearLayout bar = (android.widget.LinearLayout) items[0].getParent();
         assertEquals(android.widget.LinearLayout.HORIZONTAL, bar.getOrientation());
         assertNull(activity.findViewById(R.id.terminalButton));
-        home.select(2);
-        assertTrue(items[2].isSelected());
+        home.select(1);
+        assertTrue(items[1].isSelected());
         assertTrue(home.back());
         assertTrue(items[0].isSelected());
 
@@ -299,9 +332,9 @@ public class MobileFeatureAuditTest {
         android.widget.LinearLayout[] items = getField(home, "tabs");
         android.widget.LinearLayout bar = (android.widget.LinearLayout) items[0].getParent();
         assertEquals(android.widget.LinearLayout.VERTICAL, bar.getOrientation());
-        assertEquals(3, items.length);
-        home.select(2);
-        assertTrue(items[2].isShown());
+        assertEquals(2, items.length);
+        home.select(1);
+        assertTrue(items[1].isShown());
         assertTrue(home.back());
         assertTrue(items[0].isSelected());
     }
@@ -419,25 +452,25 @@ public class MobileFeatureAuditTest {
     }
 
     @Test public void desktopEntryRequiresOneVisibleDesktopPublishedByTheHost() throws Exception {
-        AppView view = Robolectric.buildActivity(AppView.class).get();
         NvApp desktop = new NvApp("Desktop", 17, false);
         NvApp translated = new NvApp("桌面", 21, false);
         NvApp game = new NvApp("Desktop Arcade", 23, false);
-        Class<?>[] arg = {List.class};
-        assertSame(desktop, invoke(view, "findPublishedDesktop", arg, java.util.Arrays.asList(game, desktop)));
-        assertNull(invoke(view, "findPublishedDesktop", arg, java.util.Arrays.asList(game)));
-        assertNull(invoke(view, "findPublishedDesktop", arg, java.util.Arrays.asList(desktop, translated)));
-        setField(view, "hiddenAppIds", new java.util.HashSet<>(java.util.Collections.singleton(17)));
-        assertSame(translated, invoke(view, "findPublishedDesktop", arg, java.util.Arrays.asList(desktop, translated)));
-        assertNull(invoke(view, "findPublishedDesktop", arg, java.util.Arrays.asList(desktop, game)));
+        java.util.Set<Integer> visible = java.util.Collections.emptySet();
+        assertSame(desktop, AppView.findPublishedDesktop(java.util.Arrays.asList(game, desktop), visible));
+        assertNull(AppView.findPublishedDesktop(java.util.Collections.singletonList(game), visible));
+        assertNull(AppView.findPublishedDesktop(java.util.Arrays.asList(desktop, translated), visible));
+        java.util.Set<Integer> hidden = java.util.Collections.singleton(17);
+        assertSame(translated, AppView.findPublishedDesktop(java.util.Arrays.asList(desktop, translated), hidden));
+        assertNull(AppView.findPublishedDesktop(java.util.Arrays.asList(desktop, game), hidden));
     }
 
     @Test public void desktopShortcutWaitsForHostStatusAndDoesNotReplaceAnUnconfirmedApp() throws Exception {
         AppView view = Robolectric.buildActivity(AppView.class).get();
+        view.setContentView(R.layout.activity_app_view);
         view.setIntent(new Intent().putExtra("OpenPublishedDesktop", true));
         ComputerDetails pc = computer();
         pc.pairState = PairingManager.PairState.PAIRED;
-        pc.serverCert = new AndroidCryptoProvider(view).getClientCertificate();
+        pc.serverCert = fixtureCertificate();
         ComputerManagerService service = Robolectric.buildService(ComputerManagerService.class).get();
         setField(view, "managerBinder", service.new ComputerManagerBinder());
         setField(view, "uuidString", pc.uuid);
@@ -506,27 +539,33 @@ public class MobileFeatureAuditTest {
         }
     }
 
-    @Test public void invalidOrRepeatedAddressSubmissionKeepsTheFormUsable() {
+    @Test public void invalidOrRepeatedAddressSubmissionKeepsTheFormUsable() throws Exception {
         AddComputerManually activity = Robolectric.buildActivity(AddComputerManually.class).create().start().resume().get();
         TextView input = activity.findViewById(R.id.hostTextView);
         setField(activity, "serviceBound", true);
         setField(activity, "managerBinder", null);
         input.setText("pc:65536");
         activity.findViewById(R.id.addPcButton).performClick();
-        assertEquals(activity.getString(R.string.addpc_invalid_address), input.getError().toString());
+        TextView error = activity.findViewById(R.id.connectionAddressError);
+        assertEquals(View.VISIBLE, error.getVisibility());
+        assertEquals(activity.getString(R.string.connect_input_invalid), error.getText());
         assertNull(getField(activity, "pendingAddress"));
 
         input.setText("pc.example:47989");
         activity.findViewById(R.id.addPcButton).performClick();
-        ProgressDialog progress = getField(activity, "progress");
-        assertTrue(progress.isShowing());
-        input.setText("another.example");
+        ReminderNotifications.Progress progress = getField(activity, "progress");
+        assertTrue(progress.isActive());
         activity.findViewById(R.id.addPcButton).performClick();
         assertSame(progress, getField(activity, "progress"));
         URI pending = getField(activity, "pendingAddress");
         assertEquals("pc.example", pending.getHost());
 
-        progress.cancel();
+        input.setText("another.example");
+        assertFalse(progress.isActive());
+        assertNull(getField(activity, "pendingAddress"));
+        activity.findViewById(R.id.addPcButton).performClick();
+        assertEquals("another.example", ((URI) getField(activity, "pendingAddress")).getHost());
+        invoke(getField(activity, "progress"), "cancel", new Class<?>[0]);
         shadowOf(Looper.getMainLooper()).idle();
         assertNull(getField(activity, "pendingAddress"));
         assertFalse(activity.isFinishing());
@@ -552,10 +591,19 @@ public class MobileFeatureAuditTest {
 
         invoke(share, "onActivityResult", new Class<?>[]{int.class, int.class, Intent.class},
                 1, Activity.RESULT_CANCELED, null);
-        assertEquals("选择接收电脑", action.getText());
+        assertEquals(share.getString(R.string.share_pair_action), action.getText());
         assertEquals("fixture share", getField(share, "pendingText"));
-        action.performClick();
-        assertEquals("去配对电脑", action.getText());
+        pc.serverCert = fixtureCertificate();
+        database = new ComputerDatabaseManager(share);
+        try {
+            assertTrue(database.updateComputer(pc));
+        } finally {
+            database.close();
+        }
+        invoke(share, "onActivityResult", new Class<?>[]{int.class, int.class, Intent.class},
+                1, Activity.RESULT_OK, null);
+        assertEquals(share.getString(R.string.share_select_recipient), action.getText());
+        assertEquals("fixture share", getField(share, "pendingText"));
         assertFalse(share.isFinishing());
     }
 

@@ -9,6 +9,34 @@ import java.nio.file.Paths;
 import static org.junit.Assert.*;
 
 public class CompanionContractTest {
+    @Test public void sameNamedMacDisplaysUseTheirOwnPermissionsAndSessionKeys() throws Exception {
+        JSONObject root = fixture().getJSONObject("inventory");
+        JSONArray screens = root.getJSONArray("displays");
+        screens.getJSONObject(0).put("name", "Studio").put("sessionOutputKey", "aaa");
+        screens.getJSONObject(1).put("name", "Studio").put("sessionOutputKey", "bbb");
+        DisplayInventoryClient.Inventory inventory = DisplayInventoryClient.parseInventory(root.toString());
+        DisplayInventoryClient.Display first = inventory.displays.get(0), second = inventory.displays.get(1);
+        JSONObject allowed = new JSONObject().put("key", "bbb").put("name", "Studio").put("captureAllowed", true)
+                .put("active", true).put("removeAllowed", true);
+        JSONObject protectedScreen = new JSONObject().put("key", "aaa").put("name", "Studio")
+                .put("active", true).put("captureAllowed", false).put("removeAllowed", false);
+        JSONArray outputs = new JSONArray().put(allowed).put(protectedScreen);
+        assertSame(protectedScreen, SessionDisplayControls.findSessionOutput(inventory, first, outputs));
+        assertSame(allowed, SessionDisplayControls.findSessionOutput(inventory, second, outputs));
+        assertFalse(SessionDisplayControls.canCapture(first, null, outputs));
+        assertFalse(SessionDisplayControls.canCapture(first, protectedScreen, outputs));
+        assertFalse(SessionDisplayControls.canToggleOutput(protectedScreen));
+        assertTrue(SessionDisplayControls.canCapture(second, allowed, outputs));
+        assertTrue(SessionDisplayControls.canToggleOutput(allowed));
+        first.sessionOutputKey = "";
+        assertNull(SessionDisplayControls.findSessionOutput(inventory, first, outputs));
+        assertFalse(SessionDisplayControls.canCapture(first, null, outputs));
+        protectedScreen.remove("captureAllowed");
+        protectedScreen.remove("removeAllowed");
+        assertTrue(SessionDisplayControls.canCapture(first, null, outputs));
+        assertTrue(SessionDisplayControls.canToggleOutput(protectedScreen));
+    }
+
     @Test public void liveResizeRequiresMatchingCaptureAndWindowsReadback() throws Exception {
         DisplayInventoryClient.Mode requested = new DisplayInventoryClient.Mode(2560, 1440, 60);
         JSONObject current = new JSONObject().put("width", 2560).put("height", 1440).put("fps", 120);
