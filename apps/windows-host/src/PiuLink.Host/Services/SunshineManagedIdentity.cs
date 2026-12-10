@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using PiuLink.Host.Core.Diagnostics;
 
 namespace PiuLink.Host.Services;
@@ -133,6 +134,14 @@ internal sealed class SunshineManagedIdentity
         var sunshineDirectory = Path.GetDirectoryName(sunshinePath)
             ?? throw new InvalidOperationException("Sunshine's installation directory could not be resolved.");
         var configPath = Path.Combine(sunshineDirectory, "config", "sunshine.conf");
+        var salt = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(credential.Secret + salt));
+        // Sunshine's util::hex serializes digest bytes in reverse order.
+        Array.Reverse(digest);
+        var verifier = JsonSerializer.Serialize(new
+        {
+            username = credential.Username, salt, password = Convert.ToHexString(digest)
+        });
 
         return string.Join(
             Environment.NewLine,
@@ -144,15 +153,18 @@ internal sealed class SunshineManagedIdentity
             "  $configDirectory = Split-Path -Parent $configPath",
             "  [System.IO.Directory]::CreateDirectory($configDirectory) | Out-Null",
             "  $lines = if ([System.IO.File]::Exists($configPath)) { [System.IO.File]::ReadAllLines($configPath) } else { @() }",
-            "  $lines = @($lines | Where-Object { $_ -notmatch '^\\s*(system_tray|address_family)\\s*=' })",
-            "  $updatedConfig = (@($lines) + 'system_tray = false' + 'address_family = both') -join [Environment]::NewLine",
+            // Keep the existing Sunshine device state and paired certificates in their own file.
+            "  $credentialPath = Join-Path $configDirectory 'piulink-control-credentials.json'",
+            "  $temporary = Join-Path $configDirectory ([Guid]::NewGuid().ToString('N') + '.tmp')",
+            "  try {",
+            $"    [IO.File]::WriteAllText($temporary, {Quote(verifier)}, [Text.UTF8Encoding]::new($false))",
+            "    if ([IO.File]::Exists($credentialPath)) { [IO.File]::Replace($temporary, $credentialPath, [System.Management.Automation.Language.NullString]::Value) }",
+            "    else { [IO.File]::Move($temporary, $credentialPath) }",
+            "  } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }",
+            "  $lines = @($lines | Where-Object { $_ -notmatch '^\\s*(system_tray|address_family|credentials_file)\\s*=' })",
+            "  $updatedConfig = (@($lines) + 'system_tray = false' + 'address_family = both' + ('credentials_file = ' + $credentialPath)) -join [Environment]::NewLine",
             "  $updatedConfig += [Environment]::NewLine",
             "  [System.IO.File]::WriteAllText($configPath, $updatedConfig, [System.Text.UTF8Encoding]::new($false))",
-            $"  Push-Location -LiteralPath {Quote(sunshineDirectory)}",
-            "  try {",
-            $"    & {Quote(sunshinePath)} --creds {Quote(credential.Username)} {Quote(credential.Secret)}",
-            "    if ($LASTEXITCODE -ne 0) { throw \"Sunshine credential setup failed with exit code $LASTEXITCODE.\" }",
-            "  } finally { Pop-Location }",
             "}",
             "finally {",
             "  Start-Service -Name 'PiuLinkStreamService' -ErrorAction Stop",
