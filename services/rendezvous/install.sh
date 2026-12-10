@@ -22,6 +22,8 @@ PY
 public_url=${public_url%/}
 dest=/usr/local/lib/piulink-rendezvous
 unit=piulink-rendezvous.service
+was_active=0
+if systemctl is-active --quiet "$unit"; then was_active=1; fi
 backup=$(mktemp -d /var/backups/piulink-rendezvous.XXXXXXXX)
 cp -p "$config" "$backup/Caddyfile"
 for file in "$dest/server" "$dest/routes.caddy" "/etc/systemd/system/$unit"; do
@@ -35,7 +37,7 @@ restore() {
         if [ -f "$old" ]; then cp -p "$old" "$file"; else rm -f "$file"; fi
     done
     systemctl daemon-reload
-    if [ -f "$backup/server" ]; then systemctl start "$unit"; fi
+    if [ "$was_active" -eq 1 ]; then systemctl start "$unit"; fi
     systemctl reload caddy
 }
 trap 'restore' EXIT
