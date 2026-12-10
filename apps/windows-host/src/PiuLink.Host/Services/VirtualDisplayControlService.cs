@@ -207,34 +207,8 @@ internal sealed partial class VirtualDisplayControlService
                 before);
         }
 
-        var conflicts = enabled ? EnumerateConflictingVirtualDisplayAdapters() : [];
-        var needsRestartWithoutMonitor = enabled && before.Enabled;
-        ProcessStartInfo startInfo;
-        if (enabled && (conflicts.Length > 0 || needsRestartWithoutMonitor))
-        {
-            var script = BuildIsolatedEnableScript(before.InstanceId, conflicts.Select(c => c.InstanceId).ToArray());
-            var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
-            startInfo = new ProcessStartInfo
-            {
-                FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
-                Arguments = $"-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}",
-                UseShellExecute = true,
-                Verb = "runas",
-                WindowStyle = ProcessWindowStyle.Hidden
-            };
-        }
-        else
-        {
-            var verb = enabled ? "/enable-device" : "/disable-device";
-            startInfo = new ProcessStartInfo
-            {
-                FileName = Path.Combine(Environment.SystemDirectory, "pnputil.exe"),
-                Arguments = $"{verb} \"{before.InstanceId}\"",
-                UseShellExecute = true,
-                Verb = "runas",
-                WindowStyle = ProcessWindowStyle.Hidden
-            };
-        }
+        var restart = enabled && before.Enabled;
+        var startInfo = CreateDeviceControlRequest(before.InstanceId, enabled, restart);
 
         try
         {
@@ -305,42 +279,20 @@ internal sealed partial class VirtualDisplayControlService
             after);
     }
 
-    internal static string BuildIsolatedEnableScript(string targetInstanceId, IReadOnlyList<string> conflictInstanceIds)
+    internal static ProcessStartInfo CreateDeviceControlRequest(string instanceId, bool enabled, bool restart)
     {
-        if (!AllowedInstanceId().IsMatch(targetInstanceId))
-            throw new ArgumentException("Invalid virtual display instance id.", nameof(targetInstanceId));
+        if (!AllowedInstanceId().IsMatch(instanceId))
+            throw new ArgumentException("Invalid virtual display instance id.", nameof(instanceId));
 
-        var validConflicts = conflictInstanceIds
-            .Where(id => AllowedInstanceId().IsMatch(id) &&
-                         !string.Equals(id, targetInstanceId, StringComparison.OrdinalIgnoreCase))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-
-        var conflictList = validConflicts.Length == 0
-            ? "@()"
-            : $"@({string.Join(",", validConflicts.Select(id => $"'{id}'"))})";
-
-        return string.Join('\n',
-            $"$target = '{targetInstanceId}'",
-            $"$conflicts = {conflictList}",
-            "$disabled = @()",
-            "try {",
-            "  foreach ($id in $conflicts) {",
-            "    & pnputil.exe /disable-device $id | Out-Null",
-            "    if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 3010) { $disabled += $id }",
-            "  }",
-            "  if ($disabled.Count -gt 0) { Start-Sleep -Milliseconds 800 }",
-            "  & pnputil.exe /disable-device $target | Out-Null",
-            "  Start-Sleep -Milliseconds 500",
-            "  & pnputil.exe /enable-device $target | Out-Null",
-            "  $ec = $LASTEXITCODE",
-            "  if ($ec -eq 0 -or $ec -eq 3010) { Start-Sleep -Milliseconds 2000 }",
-            "  exit $ec",
-            "} finally {",
-            "  foreach ($id in $disabled) {",
-            "    & pnputil.exe /enable-device $id | Out-Null",
-            "  }",
-            "}");
+        var verb = restart ? "/restart-device" : enabled ? "/enable-device" : "/disable-device";
+        return new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "pnputil.exe"))
+        {
+            Arguments = $"{verb} \"{instanceId}\"",
+            WorkingDirectory = Environment.SystemDirectory,
+            UseShellExecute = true,
+            Verb = "runas",
+            WindowStyle = ProcessWindowStyle.Hidden
+        };
     }
 
     public async Task InstallFromWinGetAsync(CancellationToken cancellationToken = default)
@@ -356,7 +308,7 @@ internal sealed partial class VirtualDisplayControlService
 
             using var winget = Process.Start(new ProcessStartInfo(
                 "winget.exe",
-                "install --id=VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements")
+                "install --id=VirtualDrivers.Virtual-Display-Driver -e --version 25.7.23 --accept-package-agreements --accept-source-agreements")
             {
                 UseShellExecute = false,
                 CreateNoWindow = true
@@ -379,24 +331,13 @@ internal sealed partial class VirtualDisplayControlService
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
-        _ = UpgradeVddSettingsXml();
-
-        var installerExe = devconPath ?? Path.Combine(Environment.SystemDirectory, "pnputil.exe");
-        var installerArgs = devconPath is not null
-            ? $"install \"{infPath}\" Root\\MttVDD"
-            : $"/add-driver \"{infPath}\" /install";
-
+        var installer = CreateVerifiedDriverInstaller(infPath, devconPath);
         try
         {
-            using var install = Process.Start(new ProcessStartInfo(installerExe, installerArgs)
-            {
-                UseShellExecute = true,
-                Verb = "runas",
-                WindowStyle = ProcessWindowStyle.Hidden
-            }) ?? throw new InvalidOperationException("无法启动 Windows 驱动安装程序。");
+            using var install = Process.Start(installer) ?? throw new InvalidOperationException("无法启动 Windows 驱动安装程序。");
 
             await install.WaitForExitAsync(cancellationToken);
-            if (install.ExitCode != 0)
+            if (install.ExitCode is not (0 or 3010))
                 throw new InvalidOperationException($"虚拟显示驱动安装失败（退出码 {install.ExitCode}）。");
         }
         catch (Win32Exception exception) when (exception.NativeErrorCode == 1223)
@@ -413,6 +354,58 @@ internal sealed partial class VirtualDisplayControlService
             throw new InvalidOperationException("驱动安装命令已执行，但 Windows 尚未检测到虚拟显示设备，请重启电脑或检查设备管理器。");
     }
 
+    // WinGet 25.7.23. All files are reviewed as one package before the device installer starts.
+    internal static ProcessStartInfo CreateVerifiedDriverInstaller(string infPath, string? devconPath)
+    {
+        var directory = Path.GetDirectoryName(infPath) ?? throw new InvalidDataException("Missing driver directory.");
+        if (devconPath is null) throw new InvalidDataException("WinGet 驱动包缺少经验证的设备安装程序。");
+        var arm = RuntimeInformation.OSArchitecture == Architecture.Arm64;
+        var payload = new (string Path, string Name, string Hash)[]
+        {
+            (devconPath, "devcon.exe", "77E87E7C4E23D6B9A4F5D86D15ED9EC61A16A242FB299C390AF6F179225BFA05"),
+            (infPath, "MttVDD.inf", arm ? "A8B8D1C939EE49BB44B4CC3EF9A820B9943B1DBFA456D5B6880B6F106B51011B" : "550D211FE481E74DFE3F9D724ED78BE48B3A9113405965D683D9373E8D672F5D"),
+            (Path.Combine(directory, "MttVDD.dll"), "MttVDD.dll", arm ? "9BD5429A71F2103309B291C18D97DAA5E2D8E1A35794F375AE718F1F1EB27C4F" : "C9CA837F57A98FBD43BC416A7F535A95843626E7759EAF85CF0CD7CE334DBB05"),
+            (Path.Combine(directory, "mttvdd.cat"), "mttvdd.cat", arm ? "9E62DD01DE5D80773819E6C92C76DACB175B4632E0D551026975DA5F815B5A97" : "08A0093FC9B2E32B287A6F8A77CA4DE0A31830D29FC33D2B13A918DC859468F6")
+        };
+        static string Literal(string value) => "'" + value.Replace("'", "''") + "'";
+        var script = new System.Text.StringBuilder();
+        script.AppendLine("$ErrorActionPreference = 'Stop'");
+        script.AppendLine("$system = [Environment]::SystemDirectory");
+        script.AppendLine("$stage = [IO.Path]::Combine($system, 'PiuLink-VDD-' + [Guid]::NewGuid().ToString('N'))");
+        script.AppendLine("[void][IO.Directory]::CreateDirectory($stage)");
+        script.AppendLine("try {");
+        foreach (var file in payload)
+        {
+            using var input = File.OpenRead(file.Path);
+            var actual = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(input));
+            if (!string.Equals(actual, file.Hash, StringComparison.Ordinal))
+                throw new InvalidDataException("WinGet 驱动文件与 PiuLink 已验证的 25.7.23 版本不匹配，请使用官方签名安装包。");
+            script.AppendLine($"  $target = [IO.Path]::Combine($stage, '{file.Name}')");
+            script.AppendLine($"  [IO.File]::Copy({Literal(Path.GetFullPath(file.Path))}, $target, $false)");
+            script.AppendLine("  $hash = [Security.Cryptography.SHA256]::Create()");
+            script.AppendLine("  $stream = [IO.File]::OpenRead($target)");
+            script.AppendLine("  try { $actual = [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '') } finally { $stream.Dispose(); $hash.Dispose() }");
+            script.AppendLine($"  if ($actual -ne '{file.Hash}') {{ throw 'Driver package changed' }}");
+        }
+        script.AppendLine("  [Environment]::CurrentDirectory = $system");
+        script.AppendLine("  & ([IO.Path]::Combine($stage, 'devcon.exe')) install ([IO.Path]::Combine($stage, 'MttVDD.inf')) 'Root\\MttVDD'");
+        script.AppendLine("  $result = if ($LASTEXITCODE -eq 1) { 3010 } else { $LASTEXITCODE }");
+        script.AppendLine("} finally {");
+        script.AppendLine("  foreach ($name in 'devcon.exe','MttVDD.inf','MttVDD.dll','mttvdd.cat') { [IO.File]::Delete([IO.Path]::Combine($stage, $name)) }");
+        script.AppendLine("  [IO.Directory]::Delete($stage, $false)");
+        script.AppendLine("}");
+        script.AppendLine("exit $result");
+        var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script.ToString()));
+        return new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+        {
+            Arguments = "-NoProfile -NonInteractive -EncodedCommand " + encoded,
+            UseShellExecute = true,
+            Verb = "runas",
+            WorkingDirectory = Environment.SystemDirectory,
+            WindowStyle = ProcessWindowStyle.Hidden
+        };
+    }
+
     private static (string? InfPath, string? DevconPath, string? SettingsPath) FindWinGetVddAssets()
     {
         var packagesRoot = Path.Combine(
@@ -424,15 +417,11 @@ internal sealed partial class VirtualDisplayControlService
         foreach (var packageDir in Directory.EnumerateDirectories(packagesRoot, "VirtualDrivers.Virtual-Display-Driver*"))
         {
             var preferredInf = Path.Combine(packageDir, "SignedDrivers", archFolder, "VDD", "MttVDD.inf");
-            var infPath = File.Exists(preferredInf)
-                ? preferredInf
-                : Directory.EnumerateFiles(packageDir, "MttVDD.inf", SearchOption.AllDirectories).FirstOrDefault();
-            if (infPath is null) continue;
+            if (!File.Exists(preferredInf)) continue;
+            var infPath = preferredInf;
 
             var preferredDevcon = Path.Combine(packageDir, "Dependencies", "devcon.exe");
-            var devconPath = File.Exists(preferredDevcon)
-                ? preferredDevcon
-                : Directory.EnumerateFiles(packageDir, "devcon.exe", SearchOption.AllDirectories).FirstOrDefault();
+            var devconPath = File.Exists(preferredDevcon) ? preferredDevcon : null;
 
             var depSettings = Path.Combine(packageDir, "Dependencies", "vdd_settings.xml");
             var infDirSettings = Path.Combine(Path.GetDirectoryName(infPath)!, "vdd_settings.xml");
@@ -501,7 +490,19 @@ internal sealed partial class VirtualDisplayControlService
         {
             using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\MikeTheTech\VirtualDisplayDriver");
             var directory = key?.GetValue("VDDPATH") as string ?? @"C:\VirtualDisplayDriver";
-            var xmlPath = Path.Combine(directory, "vdd_settings.xml");
+            if (!IsBundledAdapter()) return false;
+            return UpgradeVddSettingsFile(Path.Combine(directory, "vdd_settings.xml"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    internal static bool UpgradeVddSettingsFile(string xmlPath)
+    {
+        try
+        {
             if (!File.Exists(xmlPath)) return false;
 
             var document = System.Xml.Linq.XDocument.Load(xmlPath);
@@ -516,6 +517,9 @@ internal sealed partial class VirtualDisplayControlService
             if (rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF)
                 changed = true;
 
+            const int maxSafeTargetModes = 80;
+            var resolutions = root.Element("resolutions");
+            var configuredResolutions = resolutions?.Elements("resolution").Count() ?? 0;
             var rateCount = 0;
             var global = root.Element("global");
             if (global != null)
@@ -526,7 +530,7 @@ internal sealed partial class VirtualDisplayControlService
                     .ToHashSet();
                 foreach (var hz in new[] { 60, 90, 120, 144 })
                 {
-                    if (existingRates.Add(hz))
+                    if ((long)configuredResolutions * (existingRates.Count + 2) <= maxSafeTargetModes && existingRates.Add(hz))
                     {
                         global.Add(new System.Xml.Linq.XElement("g_refresh_rate", hz));
                         changed = true;
@@ -535,7 +539,6 @@ internal sealed partial class VirtualDisplayControlService
                 rateCount = existingRates.Count;
             }
 
-            var resolutions = root.Element("resolutions");
             if (resolutions != null)
             {
                 (int Width, int Height)[] safeCurated =
@@ -546,8 +549,7 @@ internal sealed partial class VirtualDisplayControlService
                 ];
 
                 // MttVDD's IddCxMonitorArrival buffer rejects > ~90 target modes with STATUS_NOT_SUPPORTED (0xC00000BB).
-                const int maxSafeTargetModes = 80;
-                var maxResolutions = Math.Max(1, maxSafeTargetModes / Math.Max(1, 1 + rateCount));
+                var maxResolutions = maxSafeTargetModes / (1 + rateCount);
 
                 var existingPairs = resolutions.Elements("resolution")
                     .Select(r => (
@@ -556,18 +558,12 @@ internal sealed partial class VirtualDisplayControlService
                     .Where(p => p.W > 0 && p.H > 0)
                     .ToHashSet();
 
-                if (existingPairs.Count > maxResolutions)
-                {
-                    resolutions.RemoveNodes();
-                    existingPairs.Clear();
-                    changed = true;
-                }
-
                 foreach (var (w, h) in safeCurated)
                 {
-                    if (existingPairs.Count >= maxResolutions) break;
+                    if (configuredResolutions >= maxResolutions) break;
                     if (existingPairs.Add((w, h)))
                     {
+                        configuredResolutions++;
                         resolutions.Add(new System.Xml.Linq.XElement("resolution",
                             new System.Xml.Linq.XElement("width", w),
                             new System.Xml.Linq.XElement("height", h),

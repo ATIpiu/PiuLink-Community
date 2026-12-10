@@ -3,6 +3,54 @@ using PiuLink.Host.Services;
 using static PiuLink.Host.Services.DisplayTopologyService;
 
 if (ManagedVirtualDisplayAcceptance.TryRun(args)) return;
+if (args is ["--driver-ownership", ..])
+{
+    var control = VirtualDisplayControlService.CreateDeviceControlRequest(@"ROOT\DISPLAY\1234", true, true);
+    Require(control.FileName == System.IO.Path.Combine(Environment.SystemDirectory, "pnputil.exe") &&
+            control.Arguments == "/restart-device \"ROOT\\DISPLAY\\1234\"", "Unexpected adapter scope");
+    var temp = System.IO.Directory.CreateTempSubdirectory("piulink-driver-config-");
+    try
+    {
+        var xml = System.IO.Path.Combine(temp.FullName, "vdd_settings.xml");
+        var document = new System.Xml.Linq.XDocument(new System.Xml.Linq.XElement("root",
+            new System.Xml.Linq.XElement("global", new System.Xml.Linq.XElement("g_refresh_rate", 60)),
+            new System.Xml.Linq.XElement("resolutions", new System.Xml.Linq.XComment("user-defined"),
+                Enumerable.Range(1, 41).Select(i => new System.Xml.Linq.XElement("resolution",
+                    new System.Xml.Linq.XElement("width", 900 + i), new System.Xml.Linq.XElement("height", 600),
+                    new System.Xml.Linq.XElement("refresh_rate", 50))))));
+        System.IO.File.WriteAllText(xml, document.ToString());
+        var original = System.IO.File.ReadAllBytes(xml);
+        VirtualDisplayControlService.UpgradeVddSettingsFile(xml);
+        Require(System.IO.File.ReadAllBytes(xml).SequenceEqual(original), "Oversized custom library was changed");
+        System.IO.File.WriteAllText(xml, "<root><global/><resolutions/></root>");
+        Require(VirtualDisplayControlService.UpgradeVddSettingsFile(xml), "Curated sizes were not added to empty settings");
+        var updated = System.Xml.Linq.XDocument.Load(xml);
+        Require(updated.Descendants("width").Any(w => w.Value == "1920"), "Expected curated 1920-wide mode");
+
+        if (args is ["--driver-ownership", var inf, var devcon])
+        {
+            var installer = VirtualDisplayControlService.CreateVerifiedDriverInstaller(inf, devcon);
+            Require(installer.WorkingDirectory == Environment.SystemDirectory && installer.Verb == "runas" &&
+                    installer.FileName == System.IO.Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+                    "Unexpected elevated executable or working directory");
+            var script = System.Text.Encoding.Unicode.GetString(Convert.FromBase64String(installer.Arguments.Split(' ')[^1]));
+            Require(script.IndexOf("[IO.File]::Copy", StringComparison.Ordinal) < script.IndexOf("$hash.ComputeHash", StringComparison.Ordinal) &&
+                    script.LastIndexOf("$hash.ComputeHash", StringComparison.Ordinal) < script.IndexOf("  & ([IO.Path]::Combine($stage, 'devcon.exe'))", StringComparison.Ordinal),
+                    "Staged files must pass verification before execution");
+            var placeholder = System.IO.Path.Combine(temp.FullName, "wrong-version.bin");
+            System.IO.File.WriteAllText(placeholder, "unreviewed version");
+            try
+            {
+                _ = VirtualDisplayControlService.CreateVerifiedDriverInstaller(inf, placeholder);
+                throw new Exception("Unreviewed version was accepted.");
+            }
+            catch (System.IO.InvalidDataException) { }
+        }
+    }
+    finally { temp.Delete(true); }
+    Console.WriteLine("PASS selected adapter, unchanged user XML, curated defaults, and verified driver installer");
+    return;
+}
 DisplayTopologyRebindTests.Run();
 IdempotentDisplayRestoreTests.Run();
 if (args.SequenceEqual(["--restore-idempotence"])) return;
@@ -57,11 +105,10 @@ Require(VirtualDisplayControlService.SelectCandidate([vddBroken, vddDisabled2]).
     "Disabled problem-free instance must be preferred over a broken instance");
 Require(!VirtualDisplayControlService.SelectCandidate([vddEnabled2, new VirtualDisplayDeviceStatus(true, true, @"ROOT\DISPLAY\0005", "Virtual Display Driver", null)]).StateKnown,
     "Multiple simultaneously enabled virtual display instances must require disambiguation");
-var isolatedScript = VirtualDisplayControlService.BuildIsolatedEnableScript(
-    @"ROOT\DISPLAY\0000", [@"ROOT\DISPLAY\0001", @"ROOT\DISPLAY\0003", @"ROOT\DISPLAY\0000"]);
-Require(isolatedScript.Contains("'ROOT\\DISPLAY\\0001','ROOT\\DISPLAY\\0003'") &&
-        isolatedScript.Contains("finally {"),
-    "Isolated enable script must temporarily disable conflicting adapters and restore them in finally");
+var targetRestart = VirtualDisplayControlService.CreateDeviceControlRequest(@"ROOT\DISPLAY\0000", true, true);
+Require(targetRestart.FileName == System.IO.Path.Combine(Environment.SystemDirectory, "pnputil.exe") &&
+        targetRestart.Arguments == "/restart-device \"ROOT\\DISPLAY\\0000\"",
+    "Restarting the selected adapter must touch exactly one device");
 Require(DisplayTopologyService.IsVirtualIdentity(
         "VDD by MTT", "Virtual Display Driver", @"Root\MttVDD"),
     "The supported MTT virtual display was misclassified");

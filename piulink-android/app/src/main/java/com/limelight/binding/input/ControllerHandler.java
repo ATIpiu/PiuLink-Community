@@ -1048,26 +1048,12 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         return context;
     }
 
-    private byte maxByMagnitude(byte a, byte b) {
-        int absA = Math.abs(a);
-        int absB = Math.abs(b);
-        if (absA > absB) {
-            return a;
-        }
-        else {
-            return b;
-        }
+    static byte strongestTrigger(byte first, byte second) {
+        return (first & 0xff) > (second & 0xff) ? first : second;
     }
 
-    private short maxByMagnitude(short a, short b) {
-        int absA = Math.abs(a);
-        int absB = Math.abs(b);
-        if (absA > absB) {
-            return a;
-        }
-        else {
-            return b;
-        }
+    static short strongestStick(short first, short second) {
+        return Math.abs(first) > Math.abs(second) ? first : second;
     }
 
     private short getActiveControllerMask() {
@@ -1222,12 +1208,12 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                     context.controllerNumber == controllerNumber &&
                     context.mouseEmulationActive == originalContext.mouseEmulationActive) {
                 inputMap |= context.inputMap;
-                leftTrigger |= maxByMagnitude(leftTrigger, context.leftTrigger);
-                rightTrigger |= maxByMagnitude(rightTrigger, context.rightTrigger);
-                leftStickX |= maxByMagnitude(leftStickX, context.leftStickX);
-                leftStickY |= maxByMagnitude(leftStickY, context.leftStickY);
-                rightStickX |= maxByMagnitude(rightStickX, context.rightStickX);
-                rightStickY |= maxByMagnitude(rightStickY, context.rightStickY);
+                leftTrigger = strongestTrigger(leftTrigger, context.leftTrigger);
+                rightTrigger = strongestTrigger(rightTrigger, context.rightTrigger);
+                leftStickX = strongestStick(leftStickX, context.leftStickX);
+                leftStickY = strongestStick(leftStickY, context.leftStickY);
+                rightStickX = strongestStick(rightStickX, context.rightStickX);
+                rightStickY = strongestStick(rightStickY, context.rightStickY);
             }
         }
         for (int i = 0; i < usbDeviceContexts.size(); i++) {
@@ -1236,22 +1222,22 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                     context.controllerNumber == controllerNumber &&
                     context.mouseEmulationActive == originalContext.mouseEmulationActive) {
                 inputMap |= context.inputMap;
-                leftTrigger |= maxByMagnitude(leftTrigger, context.leftTrigger);
-                rightTrigger |= maxByMagnitude(rightTrigger, context.rightTrigger);
-                leftStickX |= maxByMagnitude(leftStickX, context.leftStickX);
-                leftStickY |= maxByMagnitude(leftStickY, context.leftStickY);
-                rightStickX |= maxByMagnitude(rightStickX, context.rightStickX);
-                rightStickY |= maxByMagnitude(rightStickY, context.rightStickY);
+                leftTrigger = strongestTrigger(leftTrigger, context.leftTrigger);
+                rightTrigger = strongestTrigger(rightTrigger, context.rightTrigger);
+                leftStickX = strongestStick(leftStickX, context.leftStickX);
+                leftStickY = strongestStick(leftStickY, context.leftStickY);
+                rightStickX = strongestStick(rightStickX, context.rightStickX);
+                rightStickY = strongestStick(rightStickY, context.rightStickY);
             }
         }
         if (defaultContext.controllerNumber == controllerNumber) {
             inputMap |= defaultContext.inputMap;
-            leftTrigger |= maxByMagnitude(leftTrigger, defaultContext.leftTrigger);
-            rightTrigger |= maxByMagnitude(rightTrigger, defaultContext.rightTrigger);
-            leftStickX |= maxByMagnitude(leftStickX, defaultContext.leftStickX);
-            leftStickY |= maxByMagnitude(leftStickY, defaultContext.leftStickY);
-            rightStickX |= maxByMagnitude(rightStickX, defaultContext.rightStickX);
-            rightStickY |= maxByMagnitude(rightStickY, defaultContext.rightStickY);
+            leftTrigger = strongestTrigger(leftTrigger, defaultContext.leftTrigger);
+            rightTrigger = strongestTrigger(rightTrigger, defaultContext.rightTrigger);
+            leftStickX = strongestStick(leftStickX, defaultContext.leftStickX);
+            leftStickY = strongestStick(leftStickY, defaultContext.leftStickY);
+            rightStickX = strongestStick(rightStickX, defaultContext.rightStickX);
+            rightStickY = strongestStick(rightStickY, defaultContext.rightStickY);
         }
 
         if (originalContext.mouseEmulationActive) {

@@ -1474,6 +1474,30 @@ internal static class CompanionTests
         public void Report(T value) => values.Add(value);
     }
 
+    public static async Task CompanionJsonHasContentLength()
+    {
+        var received = new HashSet<string>();
+        string lease = Guid.NewGuid().ToString("D");
+        using var client = new HttpClient(new Handler(async request =>
+        {
+            string path = request.RequestUri!.AbsolutePath;
+            long? declared = request.Content!.Headers.ContentLength;
+            var bytes = await request.Content.ReadAsByteArrayAsync();
+            Check(declared == bytes.Length, "Companion requests declare their UTF-8 byte count before transmission");
+            using var body = JsonDocument.Parse(bytes);
+            Check(body.RootElement.GetProperty("sessionId").GetString() == lease, "payload carries the active lease");
+            received.Add(path);
+            return path.EndsWith("/input-status", StringComparison.Ordinal)
+                ? new(HttpStatusCode.OK) { Content = new StringContent("""{"supported":true}""") }
+                : new(HttpStatusCode.NotFound);
+        }));
+        using var control = new GameStreamSessionControl(new HostEndpoint("127.0.0.1", 47989), "fixture", null, client);
+        using var companion = new HostCompanionClient();
+        Check(await companion.SupportsMicrophoneAsync(control, lease, default), "Host microphone available");
+        await companion.ReadLiveSessionModesAsync(control, lease, default);
+        Check(received.SetEquals(["/v1/displays/input-status", "/v1/displays/session"]), "both requests were checked");
+    }
+
     private sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) { token.ThrowIfCancellationRequested(); return send(request); }
     }

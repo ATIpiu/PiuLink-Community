@@ -1584,7 +1584,6 @@ public sealed partial class MainWindow
                 Ready = host.IsRunning && !changing,
                 Running = host.IsRunning,
                 HasPassword = access?.HasPassword ?? hasAccessPassword(),
-                CurrentPassword = access?.CurrentPassword,
                 Port = host.HttpPort,
                 DefaultPort = MacHostPortConfig.DefaultHttpPort,
                 Addresses = allIps.Take(6).ToArray(),
@@ -1723,6 +1722,9 @@ public sealed partial class MainWindow
                     break;
                 case "recheck-permissions":
                     await RefreshStartupPermissionsAsync();
+                    break;
+                case "view-current-password":
+                    if (host.IsRunning) await ShowMacHostPasswordAsync(host);
                     break;
                 case "send-files":
                     OpenSection(networkSection, filesCard);

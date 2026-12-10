@@ -61,7 +61,9 @@ public final class ComputerSsh {
         String authority = NetHelper.formatAuthorityHost(cleanHost);
         ComputerDetails paired = resolvePairedComputer(context, cleanHost, knownComputer);
         String scheme = paired != null ? "https" : "http";
-        URL url = new URL(scheme + "://" + authority + ":48011" + path);
+        String hostId = paired != null ? paired.uuid : knownComputer != null ? knownComputer.uuid : null;
+        int companionPort = com.limelight.piulink.access.DeviceAccessFlow.companionPort(context, hostId, cleanHost);
+        URL url = new URL(scheme + "://" + authority + ":" + companionPort + path);
         Network network = NetHelper.getBindableLocalNetworkForAddress(context, cleanHost);
         for (;;) {
             HttpURLConnection connection = (HttpURLConnection) (network == null ? url.openConnection() : network.openConnection(url));
@@ -69,7 +71,7 @@ public final class ComputerSsh {
             boolean writing = false;
             try {
                 if (paired != null) {
-                    new NvHTTP(new ComputerDetails.AddressTuple(cleanHost, 48011), 0, "",
+                    new NvHTTP(new ComputerDetails.AddressTuple(cleanHost, companionPort), 0, "",
                             paired.serverCert, PlatformBinding.getCryptoProvider(context))
                             .configurePairedCompanion((HttpsURLConnection) connection);
                 }

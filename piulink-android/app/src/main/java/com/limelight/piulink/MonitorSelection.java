@@ -74,14 +74,18 @@ public final class MonitorSelection {
     public static synchronized void cancel(Activity activity) {
         generations.put(activity, generation(activity) + 1);
         DisplayPreparationState pending = preparations.cancel(activity);
-        if (pending != null) release(activity, pending.host, pending.requestId);
+        if (pending != null) release(activity, pending.hostId, pending.host, pending.requestId);
     }
     public static boolean beginSwitch(Activity activity, String address, String requestId) {
         return DisplayInventoryClient.beginSwitch(activity, address, requestId);
     }
 
     public static void release(Activity activity, String address, String requestId) {
-        DisplayInventoryClient.abort(activity, address, requestId);
+        release(activity, null, address, requestId);
+    }
+
+    public static void release(Activity activity, String hostId, String address, String requestId) {
+        DisplayInventoryClient.abort(activity, hostId, address, requestId);
     }
     private static int generation(Activity activity) {
         Integer value = generations.get(activity);
@@ -1376,7 +1380,7 @@ public final class MonitorSelection {
                                          Selected selected, DisplayInventoryClient.Display display,
                                          boolean exclusive, int width, int height, int fps,
                                          int scalePercent, String accessPassword, boolean askOwner) {
-        String uuid = hostId.length() >= 36 ? hostId.substring(0, 36) : hostId;
+        String uuid = baseDisplayProfile(hostId);
         final DisplayPreparationState lease;
         GuardedSelection guarded = (GuardedSelection) selected;
         synchronized (MonitorSelection.class) {
@@ -1385,7 +1389,7 @@ public final class MonitorSelection {
                 guarded.progress = null;
                 return;
             }
-            lease = preparations.start(activity, hostAddress);
+            lease = preparations.start(activity, hostAddress, uuid);
         }
         final ReminderNotifications.Progress preparing;
         if (guarded.progress != null && guarded.progress.isActive()) {
@@ -1434,7 +1438,7 @@ public final class MonitorSelection {
                                 display != null && !display.virtual && !exclusive &&
                                         desiredGather(activity, hostId, selected), scalePercent, fps, lease.requestId, permit);
                         if (!isCurrent(activity, selected)) {
-                            release(activity, hostAddress, lease.requestId);
+                            release(activity, lease.hostId, hostAddress, lease.requestId);
                             throw new java.io.IOException("Display request cancelled");
                         }
                         break;
@@ -1487,7 +1491,7 @@ public final class MonitorSelection {
                     if (!preparations.handOff(activity, lease)) return;
                 }
                 if (activity.isFinishing() || activity.isDestroyed() || !isCurrent(activity, selected) || result != null)
-                    release(activity, hostAddress, lease.requestId);
+                    release(activity, lease.hostId, hostAddress, lease.requestId);
                 if (activity.isFinishing() || activity.isDestroyed() || !isCurrent(activity, selected)) return;
                 if (result == null) {
                     ((GuardedSelection) selected).preparedId = lease.requestId;
@@ -1726,7 +1730,7 @@ public final class MonitorSelection {
         return profile != null && profile.endsWith(SUPER_SCREEN_SUFFIX);
     }
 
-    private static String baseDisplayProfile(String profile) {
+    static String baseDisplayProfile(String profile) {
         return isSuperScreenProfile(profile)
                 ? profile.substring(0, profile.length() - SUPER_SCREEN_SUFFIX.length()) : profile;
     }

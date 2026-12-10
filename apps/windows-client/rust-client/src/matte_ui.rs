@@ -295,7 +295,6 @@ struct MatteUiState {
     local_host_error: String,
     public_toggle_rev: u64,
     host_new_pwd_input: String,
-    host_pwd_revealed: bool,
     host_pwd_error: String,
     host_port_custom_enabled: bool,
     host_port_toggle_rev: u64,
@@ -431,7 +430,6 @@ impl MatteUiState {
             local_host_error: String::new(),
             public_toggle_rev: 0,
             host_new_pwd_input: String::new(),
-            host_pwd_revealed: false,
             host_pwd_error: String::new(),
             host_port_custom_enabled: false,
             host_port_toggle_rev: 0,
@@ -948,20 +946,13 @@ fn clear_host_passwords(s: &mut MatteUiState) {
     s.host_new_pwd_input.zeroize();
     s.host_action_pwd_input.zeroize();
     s.edit_unlock_input.zeroize();
-    s.host_pwd_revealed = false;
     if let Some(p) = s.pending_prompt.as_mut() {
         p.password_input.zeroize();
     }
 }
 
 fn effective_host_action_password(s: &MatteUiState) -> Zeroizing<String> {
-    if !s.host_action_pwd_input.is_empty() {
-        Zeroizing::new(s.host_action_pwd_input.clone())
-    } else if let Some(ref cur) = s.local_host.current_password {
-        cur.clone()
-    } else {
-        Zeroizing::new(String::new())
-    }
+    Zeroizing::new(s.host_action_pwd_input.clone())
 }
 
 fn announce(mut state: Signal<MatteUiState>, msg: impl Into<String>) {
@@ -5967,6 +5958,61 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
     }
 }
 
+#[component]
+fn LocalPasswordField(mut state: Signal<MatteUiState>) -> Element {
+    let mut shown = use_signal(|| None::<Zeroizing<String>>);
+    let mut pending = use_signal(|| false);
+    let cancelled = use_hook(|| Arc::new(AtomicBool::new(false)));
+    let on_exit = cancelled.clone();
+    use_drop(move || on_exit.store(true, Ordering::Release));
+
+    let mut request = move |copy: bool| {
+        if *pending.peek() { return; }
+        pending.set(true);
+        let exe = state.peek().exe_path.clone();
+        let stop = cancelled.clone();
+        let worker_stop = stop.clone();
+        spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                settings::reveal_local_password(&exe, &worker_stop)
+            }).await;
+            if stop.load(Ordering::Acquire) { return; }
+            pending.set(false);
+            match result {
+                Ok(Ok(password)) if copy => {
+                    let message = if copy_text(password.as_str()) {
+                        "已复制本机连接密码"
+                    } else {
+                        "无法写入系统剪贴板"
+                    };
+                    announce(state, message);
+                }
+                Ok(Ok(password)) => shown.set(Some(password)),
+                Ok(Err(error)) => announce(state, error),
+                Err(_) => announce(state, "无法向本机接收组件请求连接密码"),
+            }
+        });
+    };
+    let mut show = request.clone();
+    let visible = shown.read().is_some();
+    let display = shown.read().as_ref().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "●●●●●●".into());
+    rsx! {
+        label { class: "p-form-field", "当前连接密码" }
+        div { class: "p-inline-actions", style: "margin-top: 0; align-items: center;",
+            input { class: "p-field", style: "flex: 1; min-width: 180px;", readonly: true, value: "{display}" }
+            button {
+                r#type: "button", class: "p-btn p-secondary", disabled: *pending.read(),
+                onclick: move |_| { if visible { shown.set(None); } else { show(false); } },
+                if visible { "隐藏" } else { "显示" }
+            }
+            button {
+                r#type: "button", class: "p-btn p-secondary", disabled: *pending.read(),
+                onclick: move |_| request(true), "复制"
+            }
+        }
+    }
+}
+
 fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
     let exe_path = s.exe_path.clone();
@@ -5978,7 +6024,6 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
     let busy = s.local_host_busy;
     let local_host_err = s.local_host_error.clone();
     let new_pwd = s.host_new_pwd_input.clone();
-    let pwd_revealed = s.host_pwd_revealed;
     let pwd_err = s.host_pwd_error.clone();
     let action_pwd = s.host_action_pwd_input.clone();
     let host_port_custom = s.host_port_custom_enabled;
@@ -6107,7 +6152,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
             }
         }
 
-        if host.has_password && host.current_password.is_none() {
+        if host.has_password {
             div { class: "p-modal-group", style: "padding-top: 10px; padding-bottom: 10px;",
                 label { class: "p-form-field", style: "margin-top: 0;",
                     "连接密码确认（修改设备信任、公网直连、端口或系统服务前填写，与连接密码相同）"
@@ -6131,7 +6176,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
         match host_tab {
             HostSettingsTab::Security => rsx! {
                 section { class: "p-modal-group",
-                    div { class: "p-modal-group-title", "本机连接密码（统一密码，无需 Windows Hello）" }
+                    div { class: "p-modal-group-title", "本机连接密码" }
                     p { class: "p-note", style: "margin-top: 0;",
                         if host.has_password {
                             "所有远端连接与本机敏感操作均使用这一个连接密码；修改或重置密码无需输入旧密码。"
@@ -6140,52 +6185,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                         }
                     }
                     if host.has_password {
-                        label { class: "p-form-field", "当前连接密码（本机始终可见）" }
-                        if let Some(ref cur_saved) = host.current_password {
-                            {
-                                let shown = if pwd_revealed {
-                                    cur_saved.as_str().to_string()
-                                } else {
-                                    "●".repeat(cur_saved.chars().count().min(12))
-                                };
-                                let copy_val = cur_saved.clone();
-                                rsx! {
-                                    div { class: "p-inline-actions", style: "margin-top: 0; align-items: center;",
-                                        input {
-                                            class: "p-field",
-                                            style: "flex: 1; min-width: 180px; font-family: Consolas, monospace;",
-                                            readonly: true,
-                                            value: "{shown}",
-                                        }
-                                        button {
-                                            r#type: "button",
-                                            class: "p-btn p-secondary",
-                                            onclick: move |_| {
-                                                let mut st = state.write();
-                                                st.host_pwd_revealed = !st.host_pwd_revealed;
-                                            },
-                                            if pwd_revealed { "隐藏" } else { "显示" }
-                                        }
-                                        button {
-                                            r#type: "button",
-                                            class: "p-btn p-secondary",
-                                            onclick: move |_| {
-                                                if copy_text(copy_val.as_str()) {
-                                                    announce(state, "已复制本机连接密码");
-                                                } else {
-                                                    announce(state, "无法写入系统剪贴板");
-                                                }
-                                            },
-                                            "复制"
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            p { class: "p-note", style: "margin-top: 2px;",
-                                "已有密码生效中。直接在下方保存新密码后即可在本机随时查看和复制。"
-                            }
-                        }
+                        LocalPasswordField { state }
                     }
                     label { class: "p-form-field", if host.has_password { "设置 / 重置连接密码（无需旧密码）" } else { "设置连接密码" } }
                     div { class: "p-inline-actions", style: "margin-top: 0;",

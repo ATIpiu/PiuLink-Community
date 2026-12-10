@@ -13,6 +13,7 @@ internal static class DesktopPlatform
 
     internal static string MacHelpers => Path.GetFullPath(Path.Combine(
         Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory, "..", "Helpers"));
+    internal static string BundledLinuxEngine => Path.Combine(AppContext.BaseDirectory, "engine", "PiuLink-Stream");
     internal static string BundledMacEngine => Path.Combine(MacHelpers,
         "PiuLinkStream.app", "Contents", "MacOS", "PiuLinkStream");
 
@@ -26,7 +27,7 @@ internal static class DesktopPlatform
         if (!string.IsNullOrWhiteSpace(custom)) return custom;
         if (OperatingSystem.IsLinux())
         {
-            string packaged = Path.Combine(AppContext.BaseDirectory, "engine", "PiuLink-Stream");
+            string packaged = BundledLinuxEngine;
             if (File.Exists(packaged)) return packaged;
             foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
                 if (Path.IsPathFullyQualified(dir) && File.Exists(Path.Combine(dir, "moonlight")))

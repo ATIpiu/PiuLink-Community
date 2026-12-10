@@ -8,11 +8,50 @@ namespace PiuLink.Client.Core.Networking;
 
 public sealed partial class HostCompanionClient
 {
+    private const string LinuxCaptureExecutable = "/usr/bin/parec";
+    public static bool LinuxMicrophoneCaptureAvailable => OperatingSystem.IsLinux() && File.Exists(LinuxCaptureExecutable);
+
+    public async Task StreamLinuxMicrophoneAsync(GameStreamSessionControl control, string lease,
+        Action<string> acknowledged, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!LinuxMicrophoneCaptureAvailable)
+            throw new IOException("本机缺少 /usr/bin/parec。请安装 pulseaudio-utils。");
+        var start = new System.Diagnostics.ProcessStartInfo(LinuxCaptureExecutable)
+        {
+            UseShellExecute = false, RedirectStandardOutput = true
+        };
+        foreach (var option in new[] { "--raw", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=20", "--client-name=PiuLink" })
+            start.ArgumentList.Add(option);
+        using var capture = System.Diagnostics.Process.Start(start) ?? throw new IOException("无法打开本机麦克风。");
+        void Stop()
+        {
+            try { if (!capture.HasExited) capture.Kill(); }
+            catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        }
+        using var cancelled = token.Register(Stop);
+        try
+        {
+            await StreamMicrophoneAsync(control, lease, capture.StandardOutput.BaseStream, acknowledged, token).ConfigureAwait(false);
+        }
+        catch (EndOfStreamException e) when (!token.IsCancellationRequested)
+        {
+            throw new IOException("本机录音已中断。请检查桌面的默认输入、录音权限和 PulseAudio 或 PipeWire-Pulse 服务。", e);
+        }
+        finally
+        {
+            Stop();
+            await capture.WaitForExitAsync().ConfigureAwait(false);
+        }
+    }
+
     public async Task<bool> SupportsMicrophoneAsync(GameStreamSessionControl control, string lease, CancellationToken token)
     {
         if (!Guid.TryParseExact(lease, "D", out _)) return false;
         using var request = new HttpRequestMessage(HttpMethod.Post, HttpsEndpoint(control.Endpoint, control.CompanionPort, "/v1/displays/input-status"))
         { Content = JsonContent.Create(new { sessionId = lease, action = "virtualMicrophoneUse" }) };
+        // The Companion HTTP/1.1 reader requires a known Content-Length.
+        await request.Content.LoadIntoBufferAsync(8192).ConfigureAwait(false);
         using var response = await control.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.OK) return false;
         using var json = JsonDocument.Parse(await ReadBounded(response, 1024, token).ConfigureAwait(false));

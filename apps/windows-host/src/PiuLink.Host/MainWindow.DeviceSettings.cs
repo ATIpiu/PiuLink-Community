@@ -474,7 +474,6 @@ public partial class MainWindow
 
     internal sealed record NativeHostSettingsSnapshot(
         bool HasPassword,
-        string? CurrentPassword,
         bool PublicEnabled,
         int HostPort,
         string[] Addresses,
@@ -505,6 +504,20 @@ public partial class MainWindow
 
     internal ConnectedDevice[] NativeAuthorizedDevices() => GetDeviceAccess().Authority.GetDevices();
 
+    internal async Task<string?> RevealNativeHostPasswordAsync(CancellationToken token)
+    {
+        var access = GetDeviceAccess();
+        if (!access.Authority.HasPassword || !await ConfirmSettingsChangeAsync(
+                "显示连接密码", "允许将连接密码显示或复制到本机控制端。", token))
+            return null;
+        return await Task.Run(() => {
+            token.ThrowIfCancellationRequested();
+            var saved = new WindowsCredentialStore().Read("PiuLink/ConnectionPassword/" + access.HostKey);
+            return saved is not null && access.Authority.MatchesConfiguredPassword(saved.Secret)
+                ? saved.Secret : null;
+        }, token);
+    }
+
     internal NativeHostSettingsSnapshot ReadNativeHostSettingsSnapshot()
     {
         var port = RustHostPortConfig.HttpPort;
@@ -526,19 +539,12 @@ public partial class MainWindow
         catch { }
 
         bool hasPassword = false;
-        string? currentPassword = null;
         bool publicEnabled = false;
         string? hostFingerprint = null;
         try
         {
             var access = GetDeviceAccess();
             hasPassword = access.Authority.HasPassword;
-            if (hasPassword)
-            {
-                var saved = new WindowsCredentialStore().Read("PiuLink/ConnectionPassword/" + access.HostKey);
-                if (saved is not null && access.Authority.MatchesConfiguredPassword(saved.Secret))
-                    currentPassword = saved.Secret;
-            }
             publicEnabled = access.PublicEnabled;
             hostFingerprint = access.HostKey.Length >= 16 ? access.HostKey[..16] : access.HostKey;
         }
@@ -596,7 +602,6 @@ public partial class MainWindow
 
         return new(
             hasPassword,
-            currentPassword,
             publicEnabled,
             port,
             addresses,

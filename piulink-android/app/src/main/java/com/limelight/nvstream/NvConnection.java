@@ -400,7 +400,9 @@ public class NvConnection {
                         if (unlockNetHandle != 0) {
                             NetHelper.bindToDirectLocalNetwork(appContext, unlockHttp, context.serverAddress.address);
                         }
-                        unlockHttp.triggerAutoUnlock(autoUnlockCred);
+                        unlockHttp.triggerAutoUnlock(autoUnlockCred,
+                                com.limelight.piulink.access.DeviceAccessFlow.companionPort(
+                                        appContext, pairedHostUuid, context.serverAddress.address));
                     } catch (IOException ignored) {
                     }
                 }, "PiuLinkAutoUnlock");

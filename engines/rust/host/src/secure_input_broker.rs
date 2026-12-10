@@ -49,7 +49,7 @@ use windows_sys::Win32::{
 };
 
 use crate::secure_input_wire::{
-    decode_request, to_win32_input, Request, MAX_REQUEST_BYTES, PIPE_PREFIX, REPLY_BYTES,
+    to_win32_input, LastReply, Request, MAX_REQUEST_BYTES, PIPE_PREFIX, REPLY_BYTES,
     STATUS_ERROR, STATUS_OK,
 };
 
@@ -395,6 +395,7 @@ impl BrokerServer {
 
     fn run(mut self) {
         let mut buf = vec![0u8; MAX_REQUEST_BYTES];
+        let mut last_reply = LastReply::default();
         while self.worker_alive() {
             match self.connect() {
                 Ok(true) => {
@@ -402,10 +403,7 @@ impl BrokerServer {
                         match self.read_message(&mut buf) {
                             Ok(0) => break,
                             Ok(n) => {
-                                let reply = match decode_request(&buf[..n]) {
-                                    Some(req) => self.handle_request(req),
-                                    None => [STATUS_ERROR, 0],
-                                };
+                                let reply = last_reply.dispatch(&buf[..n], |request| self.handle_request(request));
                                 if self.write_reply(reply).is_err() {
                                     break;
                                 }

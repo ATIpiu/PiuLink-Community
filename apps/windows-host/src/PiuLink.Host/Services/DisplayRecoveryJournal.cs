@@ -475,49 +475,28 @@ internal static class DisplayRecoveryJournal
         }
     }
 
-    private static void ArchiveFaultedJournal(Entry entry, string faultMessage)
+    internal static bool TryArchiveFault(Entry observed, Action<Entry>? finalAttempt = null) =>
+        TryArchiveFault(DirectoryPath, observed, finalAttempt);
+
+    internal static bool TryArchiveFault(string directory, Entry observed, Action<Entry>? finalAttempt = null)
     {
-        try
-        {
-            Directory.CreateDirectory(DirectoryPath);
-            var faulted = entry with { Phase = "Fault", Fault = faultMessage };
-            var archivePath = Path.Combine(DirectoryPath, "fault-" + entry.RequestId + ".json");
-            File.WriteAllText(archivePath, JsonSerializer.Serialize(faulted, Json));
-        }
-        catch { }
-        RetryFileIo(() => File.Delete(JournalPath));
-    }
+        if (observed.Phase != "Fault" || !Guid.TryParseExact(observed.RequestId, "D", out _)) return false;
+        var journal = Path.Combine(directory, "transaction.json");
+        try {
+            using var writer = new FileStream(Path.Combine(directory, "recovery.lock"), FileMode.OpenOrCreate,
+                FileAccess.ReadWrite, FileShare.None);
+            if (!File.Exists(journal)) return false;
+            var current = JsonSerializer.Deserialize<Entry>(File.ReadAllText(journal), Json);
+            if (current is not { Phase: "Fault" } || current.Owner != observed.Owner ||
+                current.RequestId != observed.RequestId || current.ExpiresAt != observed.ExpiresAt) return false;
 
-    internal static bool ClearStaleOrFaultedJournal()
-    {
-        if (!Gate.Wait(0)) return false;
-        FileStream? recoveryLock = null;
-        try
-        {
-            Directory.CreateDirectory(DirectoryPath);
-            try { recoveryLock = new FileStream(Path.Combine(DirectoryPath, "recovery.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-            catch (IOException) { return false; }
-
-            var current = Read();
-            if (current is null) return true;
-            var activePreparation = current.Phase is "Preparing" or "Ready" or "Switching" &&
-                                    current.ExpiresAt > DateTimeOffset.UtcNow;
-            if (activePreparation) return false;
-
-            if (current.Phase == "Fault")
-            {
-                ArchiveFaultedJournal(current, current.Fault ?? "Cleared stale faulted journal.");
-            }
-            else
-            {
-                RetryFileIo(() => File.Delete(JournalPath));
-            }
+            finalAttempt?.Invoke(current);
+            // A rename on the same volume preserves the complete journal even if the
+            // archive cannot be created. Hold the writer across verification and rename.
+            File.Move(journal, Path.Combine(directory, "fault-" + current.RequestId + ".json"), true);
             return true;
-        }
-        finally
-        {
-            try { recoveryLock?.Dispose(); }
-            finally { Gate.Release(); }
+        } catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or System.ComponentModel.Win32Exception or InvalidOperationException) {
+            return false;
         }
     }
 
@@ -690,13 +669,15 @@ internal static class DisplayRecoveryJournal
                             faultAttempts++;
                             if (faultAttempts >= 3 && (DisplayTopologyService.HasKnownPhysicalDisplay() || !DisplayTopologyService.HasAvailablePhysicalDisplay())) {
                                 // Last-chance desktop mode/layout restore before archiving the faulted journal.
-                                try {
-                                    if (DisplayTopologyService.SnapshotHasPhysicalTarget(faultedEntry.Desktop) &&
-                                        !DisplayTopologyService.CanSkipRestore(faultedEntry.Desktop, false, DisplayTopologyService.CaptureDesktop)) {
-                                        DisplayTopologyService.RestoreDesktop(faultedEntry.Desktop, forceRedrive: faultedEntry.RequiresDesktopRedrive());
+                                if (!TryArchiveFault(faultedEntry, current => {
+                                    if (DisplayTopologyService.SnapshotHasPhysicalTarget(current.Desktop) &&
+                                        !DisplayTopologyService.CanSkipRestore(current.Desktop, false, DisplayTopologyService.CaptureDesktop)) {
+                                        DisplayTopologyService.RestoreDesktop(current.Desktop, forceRedrive: current.RequiresDesktopRedrive());
                                     }
-                                } catch { }
-                                ArchiveFaultedJournal(faultedEntry, faultedEntry.Fault ?? "Display recovery failed after retries.");
+                                })) {
+                                    faultAttempts = 2;
+                                    nextFaultRetry = DateTimeOffset.UtcNow.AddSeconds(30);
+                                }
                             } else {
                                 nextFaultRetry = DateTimeOffset.UtcNow.AddSeconds(faultAttempts switch { 1 => 10, 2 => 30, _ => 60 });
                             }

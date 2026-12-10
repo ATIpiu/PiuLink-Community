@@ -34,17 +34,17 @@ public class ShortcutHelper {
     }
 
     @TargetApi(Build.VERSION_CODES.N_MR1)
-    private void reapShortcutsForDynamicAdd() {
-        List<ShortcutInfo> dynamicShortcuts = sm.getDynamicShortcuts();
-        while (!dynamicShortcuts.isEmpty() && dynamicShortcuts.size() >= sm.getMaxShortcutCountPerActivity()) {
-            ShortcutInfo maxRankShortcut = dynamicShortcuts.get(0);
-            for (ShortcutInfo scut : dynamicShortcuts) {
-                if (maxRankShortcut.getRank() < scut.getRank()) {
-                    maxRankShortcut = scut;
-                }
-            }
-            sm.removeDynamicShortcuts(Collections.singletonList(maxRankShortcut.getId()));
+    static void reapShortcutsForDynamicAdd(ShortcutManager shortcuts) {
+        List<ShortcutInfo> existing = new java.util.ArrayList<>(shortcuts.getDynamicShortcuts());
+        int limit = shortcuts.getMaxShortcutCountPerActivity();
+        if (limit <= 0 || existing.size() < limit) return;
+
+        existing.sort((left, right) -> Integer.compare(right.getRank(), left.getRank()));
+        List<String> evicted = new java.util.ArrayList<>();
+        for (int index = 0; index <= existing.size() - limit; index++) {
+            evicted.add(existing.get(index).getId());
         }
+        shortcuts.removeDynamicShortcuts(evicted);
     }
 
     @TargetApi(Build.VERSION_CODES.N_MR1)
@@ -118,7 +118,7 @@ public class ShortcutHelper {
 
                 if (forceAdd) {
                     // This should free an entry for us to add one below
-                    reapShortcutsForDynamicAdd();
+                    reapShortcutsForDynamicAdd(sm);
                 }
 
                 // We still need to check the maximum shortcut count even after reaping,

@@ -57,7 +57,7 @@ impl Target {
         }
         let budget = match &command {
             Command::Status | Command::Language => Duration::from_secs(3),
-            Command::ChangeDevice { .. } | Command::HostAction { .. } => Duration::from_secs(105),
+            Command::ChangeDevice { .. } | Command::HostAction { .. } | Command::RevealPassword => Duration::from_secs(105),
             Command::Enable | Command::Rotate => Duration::from_secs(22),
             _ => Duration::from_secs(12),
         };
@@ -83,6 +83,7 @@ impl Target {
 
 pub(super) enum Command {
     Status,
+    RevealPassword,
     Enable,
     Rotate,
     Disable,
@@ -479,6 +480,7 @@ fn encode(command: &Command) -> Result<Zeroizing<Vec<u8>>, String> {
     };
     request.command = match command {
         Command::Status => "status",
+        Command::RevealPassword => "revealPassword",
         Command::Language => "language",
         Command::Devices => "devices",
         Command::ChangeDevice {
@@ -730,6 +732,8 @@ mod tests {
         let status: serde_json::Value =
             serde_json::from_slice(&encode(&Command::Status).unwrap()).unwrap();
         assert_eq!(status["command"], "status");
+        let reveal: serde_json::Value = serde_json::from_slice(&encode(&Command::RevealPassword).unwrap()).unwrap();
+        assert_eq!(reveal, serde_json::json!({"version":1,"command":"revealPassword"}));
         let request = Command::SetPublic {
             enabled: true,
             password: Some(Zeroizing::new("secret123".into())),

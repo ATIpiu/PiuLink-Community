@@ -13,10 +13,20 @@ import java.io.OutputStream;
 import java.io.Reader;
 
 public class CacheHelper {
+    private static final java.util.regex.Pattern SAFE_COMPONENT =
+            java.util.regex.Pattern.compile("[A-Za-z0-9_-][A-Za-z0-9._-]{0,126}");
+
+    private static String cacheComponent(String value) {
+        if (SAFE_COMPONENT.matcher(value).matches()) return value;
+        // Host IDs are opaque protocol values, including when loaded from an older database.
+        // Keep their cache keys within a single directory entry without conflating different IDs.
+        return "~" + okio.ByteString.encodeUtf8(value).sha256().hex();
+    }
+
     public static File openPath(boolean createPath, File root, String... path) {
         File f = root;
         for (int i = 0; i < path.length; i++) {
-            String component = path[i];
+            String component = cacheComponent(path[i]);
 
             if (i == path.length - 1) {
                 // This is the file component so now we create parent directories

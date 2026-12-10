@@ -90,11 +90,11 @@ internal sealed class LocalAccessServer : IDisposable
                     continue;
 
                 var mutation = request.Command is "trustDevice" or "revokeDeviceTrust" or "removeDevice";
-                if (mutation || request.Command == "hostAction") deadline.CancelAfter(TimeSpan.FromSeconds(100));
+                if (mutation || request.Command is "hostAction" or "revealPassword") deadline.CancelAfter(TimeSpan.FromSeconds(100));
                 else if (request.Command is "setHostPort" or "setPassword" or "setPublic") deadline.CancelAfter(TimeSpan.FromSeconds(25));
                 else if (request.Command is "enableInvite" or "rotateInvite") deadline.CancelAfter(TimeSpan.FromSeconds(20));
                 using var watchStop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
-                Task monitor = mutation ? WatchRequesterAsync(pipe, deadline, watchStop.Token) : Task.CompletedTask;
+                Task monitor = mutation || request.Command == "revealPassword" ? WatchRequesterAsync(pipe, deadline, watchStop.Token) : Task.CompletedTask;
                 Reply reply;
                 try
                 {
@@ -172,6 +172,13 @@ internal sealed class LocalAccessServer : IDisposable
         try
         {
             stop.ThrowIfCancellationRequested();
+            if (request.Command == "revealPassword")
+            {
+                var secret = await _window.RevealNativeHostPasswordAsync(stop);
+                stop.ThrowIfCancellationRequested();
+                return secret is null ? new(1, null, "未确认查看，或没有可显示的密码副本。")
+                    : new(1, new(false, false, null, null, 0, HasPassword: true, CurrentPassword: secret), null);
+            }
             if (request.Command is "language" or "setLanguage")
             {
                 var localization = LocalizationService.Instance;
@@ -209,7 +216,7 @@ internal sealed class LocalAccessServer : IDisposable
                     new Device(device.KeyFingerprint, device.Name, device.Trusted, device.LastConnected)).ToArray();
                 var snap = _window.ReadNativeHostSettingsSnapshot();
                 return new(1, new(false, false, null, null, 0, Devices: devices, DeviceOutcome: outcome,
-                    HasPassword: snap.HasPassword, CurrentPassword: snap.CurrentPassword, PublicEnabled: snap.PublicEnabled, HostPort: snap.HostPort,
+                    HasPassword: snap.HasPassword, PublicEnabled: snap.PublicEnabled, HostPort: snap.HostPort,
                     Addresses: snap.Addresses, HostFingerprint: snap.HostFingerprint,
                     AuthorizedDeviceCount: snap.AuthorizedDeviceCount), null);
             }
@@ -263,7 +270,7 @@ internal sealed class LocalAccessServer : IDisposable
             var settingsSnapshot = _window.ReadNativeHostSettingsSnapshot();
             return new(1, new(ready, enabled, link, id is { } pending && label is { Length: > 0 }
                 ? new(pending, label.Length <= 140 ? label : label[..140]) : null, presentations,
-                HasPassword: settingsSnapshot.HasPassword, CurrentPassword: settingsSnapshot.CurrentPassword, PublicEnabled: settingsSnapshot.PublicEnabled,
+                HasPassword: settingsSnapshot.HasPassword, PublicEnabled: settingsSnapshot.PublicEnabled,
                 HostPort: settingsSnapshot.HostPort, Addresses: settingsSnapshot.Addresses,
                 HostFingerprint: settingsSnapshot.HostFingerprint,
                 AuthorizedDeviceCount: settingsSnapshot.AuthorizedDeviceCount,

@@ -89,6 +89,9 @@ enum InstallerError {
 fn installer_response(result: Result<i32, InstallerError>) -> Value {
     match result {
         Ok(0) => json!({"status":true,"exit_code":0}),
+        Ok(code @ (1641 | 3010)) => {
+            json!({"status":true,"exit_code":code,"reboot_required":true})
+        }
         Ok(code) => {
             json!({"status":false,"exit_code":code,"error":format!("Installer exited with code {code}")})
         }
@@ -159,7 +162,13 @@ mod tests {
             installer_response(Ok(0)),
             json!({"status":true,"exit_code":0})
         );
-        for code in [-1, 1603, 3010] {
+        for code in [1641, 3010] {
+            assert_eq!(
+                installer_response(Ok(code)),
+                json!({"status":true,"exit_code":code,"reboot_required":true})
+            );
+        }
+        for code in [-1, 1603] {
             assert_eq!(
                 installer_response(Ok(code)),
                 json!({

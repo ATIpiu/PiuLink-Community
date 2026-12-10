@@ -39,6 +39,7 @@ static SESSION_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static ACTIVE_SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
 
 pub enum SessionCommand {
+    Utf8Text(String),
     Input {
         bytes: Vec<u8>,
         channel: u8,
@@ -950,6 +951,7 @@ fn run_control_loop(
     let mut last_rtt_update = Instant::now();
     let started = last_rtt_update;
     let mut pending_cmd: Option<SessionCommand> = None;
+    let mut sending_text: Option<(String, usize)> = None;
     while !stopped.load(Ordering::Acquire) {
         let seen = telemetry.video_frames_seen.load(Ordering::Relaxed);
         let decoded = telemetry.video_frames_decoded.load(Ordering::Acquire);
@@ -963,11 +965,21 @@ fn run_control_loop(
 
         let mut flushed = false;
         for _ in 0..128 {
+            if let Some((text, cursor)) = sending_text.as_mut() {
+                let packet = utf8_input_packet(text, cursor);
+                let _ = control.send_input(&packet, 6, true);
+                flushed = true;
+                if *cursor == text.len() {
+                    sending_text = None;
+                }
+                continue;
+            }
             let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.receiver.try_recv().ok()) else {
                 break;
             };
             cmd_rx.pending.fetch_sub(1, Ordering::Relaxed);
             match cmd {
+                SessionCommand::Utf8Text(text) => { sending_text = Some((text, 0)); }
                 SessionCommand::Input {
                     bytes,
                     channel,
@@ -1067,6 +1079,7 @@ fn run_control_loop(
             }
         }
 
+        if sending_text.is_some() { continue; }
         match cmd_rx.receiver.recv_timeout(Duration::from_micros(250)) {
             Ok(cmd) => pending_cmd = Some(cmd),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1250,44 +1263,28 @@ pub fn send_high_res_hscroll(amount: i16) {
     });
 }
 
-pub fn send_utf8_text(bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
+fn utf8_input_packet(text: &str, cursor: &mut usize) -> Vec<u8> {
+    let mut end = (*cursor + 32).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
     }
-    let Ok(s) = std::str::from_utf8(bytes) else {
-        return;
-    };
-    with_session((), |tx, _| {
-        let mut chunk_buf = Vec::with_capacity(32);
-        for ch in s.chars() {
-            let mut tmp = [0u8; 4];
-            let enc = ch.encode_utf8(&mut tmp).as_bytes();
-            if chunk_buf.len() + enc.len() > 32 && !chunk_buf.is_empty() {
-                let mut pkt = Vec::with_capacity(8 + chunk_buf.len());
-                pkt.extend_from_slice(&(4 + chunk_buf.len() as u32).to_be_bytes());
-                pkt.extend_from_slice(&0x17u32.to_le_bytes());
-                pkt.extend_from_slice(&chunk_buf);
-                let _ = tx.try_send(SessionCommand::Input {
-                    bytes: pkt,
-                    channel: 6,
-                    reliable: true,
-                });
-                chunk_buf.clear();
-            }
-            chunk_buf.extend_from_slice(enc);
-        }
-        if !chunk_buf.is_empty() {
-            let mut pkt = Vec::with_capacity(8 + chunk_buf.len());
-            pkt.extend_from_slice(&(4 + chunk_buf.len() as u32).to_be_bytes());
-            pkt.extend_from_slice(&0x17u32.to_le_bytes());
-            pkt.extend_from_slice(&chunk_buf);
-            let _ = tx.try_send(SessionCommand::Input {
-                bytes: pkt,
-                channel: 6,
-                reliable: true,
+    let bytes = &text.as_bytes()[*cursor..end];
+    let mut packet = Vec::with_capacity(8 + bytes.len());
+    packet.extend_from_slice(&(4 + bytes.len() as u32).to_be_bytes());
+    packet.extend_from_slice(&0x17u32.to_le_bytes());
+    packet.extend_from_slice(bytes);
+    *cursor = end;
+    packet
+}
+
+pub fn send_utf8_text(bytes: &[u8]) {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if !text.is_empty() {
+            with_session((), |tx, _| {
+                let _ = tx.enqueue(SessionCommand::Utf8Text(text.to_owned()), true);
             });
         }
-    });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1579,6 +1576,33 @@ mod tests {
     }
 
     #[test]
+    fn long_paste_and_following_key_stay_ordered_under_motion_load() {
+        use super::{CommandSender, SessionCommand, utf8_input_packet};
+        let (tx, rx) = CommandSender::channel();
+        for _ in 0..512 { tx.try_send(SessionCommand::RequestIdr).unwrap(); }
+        let pasted = "Room 12: 中文🎮\n".repeat(2200);
+        tx.enqueue(SessionCommand::Utf8Text(pasted.clone()), true).unwrap();
+        tx.enqueue(SessionCommand::Input { bytes: vec![13], channel: 2, reliable: true }, true).unwrap();
+        let mut queued = rx.receiver.try_iter().skip(512);
+        let Some(SessionCommand::Utf8Text(text)) = queued.next() else { panic!("paste missing") };
+        let mut cursor = 0;
+        let mut received = String::new();
+        let mut frames = 0;
+        while cursor < text.len() {
+            let packet = utf8_input_packet(&text, &mut cursor);
+            assert_eq!(u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize, packet.len() - 4);
+            assert_eq!(&packet[4..8], &0x17u32.to_le_bytes());
+            assert!((1..=32).contains(&(packet.len() - 8)));
+            received.push_str(std::str::from_utf8(&packet[8..]).unwrap());
+            frames += 1;
+        }
+        assert!(frames > 512);
+        assert_eq!(received, pasted);
+        assert!(matches!(queued.next(), Some(SessionCommand::Input { bytes, .. }) if bytes == [13]));
+        assert!(queued.next().is_none());
+    }
+
+    #[test]
     fn frame_progress_handles_fragmentation_gaps_and_wrap() {
         let mut progress = super::VideoFrameProgress::default();
         assert!(progress.update(u32::MAX - 1, None));
@@ -1588,6 +1612,9 @@ mod tests {
         assert!(progress.update(0, Some(0)));
         assert!(!progress.update(0, Some(0)));
         assert_eq!((progress.observed, progress.assembled), (3, 1));
+        assert!(progress.update(601, Some(0)));
+        assert!(progress.update(602, Some(602)));
+        assert_eq!((progress.observed, progress.assembled), (605, 2));
     }
 
     use super::{AbsolutePointer, AbsolutePointerInput::*};

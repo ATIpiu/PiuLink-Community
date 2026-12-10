@@ -70,7 +70,6 @@ pub(crate) struct LocalHostSummary {
     pub approval_id: Option<uuid::Uuid>,
     pub approval_label: Option<String>,
     pub has_password: bool,
-    pub current_password: Option<zeroize::Zeroizing<String>>,
     pub public_enabled: bool,
     pub host_port: u16,
     pub addresses: Vec<String>,
@@ -112,7 +111,6 @@ impl LocalHostSummary {
             approval_id,
             approval_label,
             has_password: state.has_password,
-            current_password: state.current_password,
             public_enabled: state.public_enabled,
             host_port: if state.host_port == 0 {
                 crate::devices::DEFAULT_PORT
@@ -348,6 +346,13 @@ pub(crate) fn set_local_public(
             stop,
         )
         .map(LocalHostSummary::from_state)
+}
+
+pub(crate) fn reveal_local_password(executable: &Path, stop: &AtomicBool) -> Result<zeroize::Zeroizing<String>, String> {
+    let target = access::Target::beside(executable)
+        .ok_or_else(|| "这台电脑没有安装 PiuLink 本机接收组件。".to_owned())?;
+    target.request(access::Command::RevealPassword, stop)?.current_password
+        .ok_or_else(|| "本机接收组件没有提供连接密码。".to_owned())
 }
 
 pub(crate) fn set_local_password(
@@ -2594,6 +2599,10 @@ unsafe extern "system" fn window_proc(
                 }
                 WM_COMMAND if lparam != 0 && (wparam >> 16) as u32 == BN_CLICKED => {
                     dialog.command(wparam as u16);
+                    // A nested confirmation can dispatch the worker notification while this borrow is held.
+                    if IsWindow(hwnd) != 0 && dialog.cancellation.is_some() {
+                        PostMessageW(hwnd, WORKER_COMPLETE, 0, 0);
+                    }
                     return 0;
                 }
                 WM_COMMAND
@@ -2824,7 +2833,7 @@ mod tests {
             );
 
             // Hold a mutable borrow of `dialog` (simulating `done()` / `command()`)
-            let _active_borrow = state.dialog.borrow_mut();
+            let mut active_borrow = state.dialog.borrow_mut();
             let info_label = GetDlgItem(hwnd, ACCESS_INFO as i32);
             assert!(!info_label.is_null());
 
@@ -2847,7 +2856,16 @@ mod tests {
             assert_eq!(lb.lbColor, style::Colors::palette(true).card);
             assert_ne!(lb.lbColor, 0x00ff_ffff);
 
-            drop(_active_borrow);
+            active_borrow.cancellation = Some(Arc::new(AtomicBool::new(false)));
+            assert!(active_borrow.send.send(Ok(Work::Logs("fixture".into()))).is_ok());
+            SendMessageW(hwnd, WORKER_COMPLETE, 0, 0);
+            assert!(active_borrow.cancellation.is_some());
+            drop(active_borrow);
+            SendMessageW(hwnd, WM_COMMAND, 0, info_label as LPARAM);
+            let mut posted = MSG::default();
+            assert_ne!(PeekMessageW(&mut posted, hwnd, WORKER_COMPLETE, WORKER_COMPLETE, PM_REMOVE), 0);
+            DispatchMessageW(&posted);
+            assert!(state.dialog.borrow().cancellation.is_none());
             DeleteDC(dc);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DestroyWindow(hwnd);

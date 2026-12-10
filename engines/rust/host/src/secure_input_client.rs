@@ -102,6 +102,7 @@ pub(crate) fn wake_display() -> bool {
 struct Client {
     name: Vec<u16>,
     pipe: Option<OwnedHandle>,
+    sequence: u64,
 }
 
 impl Client {
@@ -112,6 +113,7 @@ impl Client {
                 .chain(Some(0))
                 .collect(),
             pipe: None,
+            sequence: 0,
         }
     }
 
@@ -145,9 +147,11 @@ impl Client {
     }
 
     fn exchange(&mut self, request: &[u8]) -> io::Result<[u8; REPLY_BYTES]> {
+        self.sequence = self.sequence.checked_add(1).ok_or_else(|| io::Error::other("input request counter exhausted"))?;
+        let message = crate::secure_input_wire::sequenced(self.sequence, request);
         for attempt in 0..2 {
             self.connect()?;
-            let result = self.exchange_connected(request);
+            let result = self.exchange_connected(&message);
             if result.is_ok() || attempt == 1 || request.first() == Some(&crate::secure_input_wire::OP_INJECT_WINLOGON) {
                 if result.is_err() {
                     self.pipe = None;

@@ -536,13 +536,21 @@ fn probe_backend(
             && probe_ffmpeg(backend, codec, main10, chroma444, options, None));
         (ok, false)
     };
+    probe_modes(check_profile, || native(&["--probe-rfi"]), hardware_420)
+}
+
+fn probe_modes(
+    mut check_profile: impl FnMut(Codec, bool, bool) -> (bool, bool),
+    check_rfi: impl FnOnce() -> bool,
+    hardware_420: &mut [[bool; 2]; 3],
+) -> Probe {
     let (avc_ok, avc_hw) = check_profile(Codec::Avc, false, false);
     if !avc_ok {
         return Probe::default();
     }
     hardware_420[Codec::Avc.index()][0] = avc_hw;
 
-    let probe_codec_family = |codec: Codec| -> (i32, [bool; 2], bool, bool) {
+    let mut probe_codec_family = |codec: Codec| -> (i32, [bool; 2], bool, bool) {
         let mut hw = [false; 2];
         let (ok8, hw8) = check_profile(codec, false, false);
         hw[0] = hw8;
@@ -557,18 +565,12 @@ fn probe_backend(
         (mode, hw, yuv444, yuv444_10)
     };
 
-    let (invalidate, hevc_res, av1_res, avc_444) = thread::scope(|scope| {
-        let rfi_handle = scope.spawn(|| native(&["--probe-rfi"]));
-        let hevc_handle = scope.spawn(|| probe_codec_family(Codec::Hevc));
-        let av1_handle = scope.spawn(|| probe_codec_family(Codec::Av1));
-        let (avc_444, _) = check_profile(Codec::Avc, false, true);
-        (
-            rfi_handle.join().unwrap_or(false),
-            hevc_handle.join().unwrap_or((1, [false; 2], false, false)),
-            av1_handle.join().unwrap_or((1, [false; 2], false, false)),
-            avc_444,
-        )
-    });
+    // Encoder sessions are a limited GPU resource. Each helper must exit before
+    // the next profile opens a session, since negative results are cached.
+    let invalidate = check_rfi();
+    let hevc_res = probe_codec_family(Codec::Hevc);
+    let av1_res = probe_codec_family(Codec::Av1);
+    let (avc_444, _) = check_profile(Codec::Avc, false, true);
 
     hardware_420[Codec::Hevc.index()] = hevc_res.1;
     hardware_420[Codec::Av1.index()] = av1_res.1;
@@ -585,6 +587,31 @@ fn probe_backend(
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn single_session_driver_reports_every_supported_profile() {
+        use std::sync::Mutex;
+        let session = Mutex::new(());
+        let mut hardware = [[false; 2]; 3];
+        let probe = probe_modes(
+            |_, _, chroma444| {
+                let Ok(_session) = session.try_lock() else { return (false, false) };
+                std::thread::sleep(Duration::from_millis(2));
+                (true, !chroma444)
+            },
+            || {
+                let Ok(_session) = session.try_lock() else { return false };
+                std::thread::sleep(Duration::from_millis(2));
+                true
+            },
+            &mut hardware,
+        );
+        assert!(probe.avc && probe.invalidate);
+        assert_eq!((probe.hevc, probe.av1), (3, 3));
+        assert_eq!(probe.yuv444, [true; 3]);
+        assert_eq!(probe.yuv444_10, [false, true, true]);
+        assert_eq!(hardware, [[true, false], [true, true], [true, true]]);
+    }
 
     fn sample_adapter(luid_low: u32) -> AdapterSignature {
         AdapterSignature {

@@ -118,7 +118,7 @@ public class ServerHelper {
                 }, confirmedRunningAppId, (index, width, height, fps, requestId) -> {
             if (computer.state == ComputerDetails.State.OFFLINE || computer.activeAddress == null ||
                     !preparedAddress.equals(computer.activeAddress.address)) {
-                com.limelight.piulink.MonitorSelection.release(parent, preparedAddress, requestId);
+                com.limelight.piulink.MonitorSelection.release(parent, paired.uuid, preparedAddress, requestId);
                 Toast.makeText(parent, R.string.pair_pc_offline, Toast.LENGTH_SHORT).show();
                 return;
             }
@@ -128,7 +128,7 @@ public class ServerHelper {
             intent.putExtra(Game.EXTRA_DISPLAY_PREPARATION, requestId);
             try { launch.accept(intent); }
             catch (RuntimeException error) {
-                com.limelight.piulink.MonitorSelection.release(parent, preparedAddress, requestId);
+                com.limelight.piulink.MonitorSelection.release(parent, paired.uuid, preparedAddress, requestId);
                 Toast.makeText(parent, error.getLocalizedMessage(), Toast.LENGTH_LONG).show();
             }
         });

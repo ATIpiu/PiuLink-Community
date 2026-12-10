@@ -65,7 +65,45 @@
    /** 客户端证书文件路径（PEM 格式） */
    clientCertPath?: string;
    /** 客户端私钥文件路径（PEM 格式） */
-@@ -128,6 +129,7 @@
+@@ -106,6 +107,37 @@
+  * 通过 {@link RcpSessionPool} 复用 rcp.Session，让 RCK 内置的
+  * 连接池真正能跨请求复用（避免每次 TCP+TLS handshake）。
+  */
++class BoundedHostBody {
++  private bytes: Uint8Array = new Uint8Array(0);
++  private used: number = 0;
++  private overflow: boolean = false;
++  private readonly limit: number;
++
++  constructor(limit: number) {
++    this.limit = limit;
++  }
++
++  append(chunk: ArrayBuffer): void {
++    if (this.overflow || chunk.byteLength > this.limit - this.used) {
++      this.overflow = true;
++      throw new Error('Host response exceeds size limit');
++    }
++    const next = this.used + chunk.byteLength;
++    if (next > this.bytes.length) {
++      const grown = new Uint8Array(Math.min(this.limit, Math.max(next, this.bytes.length * 2, 1024)));
++      grown.set(this.bytes);
++      this.bytes = grown;
++    }
++    this.bytes.set(new Uint8Array(chunk), this.used);
++    this.used = next;
++  }
++
++  finish(): ArrayBuffer {
++    if (this.overflow) throw new Error('Host response exceeds size limit');
++    return this.bytes.buffer.slice(0, this.used);
++  }
++}
++
+ export class HttpClient {
+   /** 默认连接超时 */
+   static readonly DEFAULT_CONNECT_TIMEOUT = 5000;
+@@ -128,6 +160,7 @@
    static createRequestConfig(connectMs: number, transferMs: number): rcp.Configuration {
      return {
        transfer: {
@@ -73,7 +111,7 @@
          timeout: {
            connectMs: connectMs,
            transferMs: transferMs
-@@ -176,9 +178,10 @@
+@@ -176,9 +209,10 @@
    private static async executeGet(url: string, config?: HttpClientConfig): Promise<HttpResponse> {
      const connectTimeout = config?.connectTimeout ?? HttpClient.DEFAULT_CONNECT_TIMEOUT;
      const transferTimeout = config?.transferTimeout ?? HttpClient.DEFAULT_TRANSFER_TIMEOUT;
@@ -87,7 +125,7 @@
  
      Logger.debug('HttpClient', `HttpClient: GET ${url.split('?')[0]} (connect=${connectTimeout}ms, transfer=${transferTimeout}ms)`);
  
-@@ -193,17 +196,35 @@
+@@ -193,17 +227,17 @@
          undefined,
          HttpClient.createRequestConfig(connectTimeout, transferTimeout)
        );
@@ -95,25 +133,8 @@
 +      const path = url.split('?')[0];
 +      const hostXml = /\/(serverinfo|pair|unpair|applist|launch|resume|cancel)$/.test(path);
 +      const limit = path.endsWith('/applist') ? 4 * 1024 * 1024 : 128 * 1024;
-+      let bytes = new Uint8Array(0);
-+      let used = 0;
-+      let overflow = false;
-+      if (hostXml) {
-+        request.destination = (chunk: ArrayBuffer): void => {
-+          if (overflow || chunk.byteLength > limit - used) {
-+            overflow = true;
-+            throw new Error('Host XML response exceeds size limit');
-+          }
-+          const need = used + chunk.byteLength;
-+          if (need > bytes.length) {
-+            const grown = new Uint8Array(Math.min(limit, Math.max(need, bytes.length * 2, 1024)));
-+            grown.set(bytes);
-+            bytes = grown;
-+          }
-+          bytes.set(new Uint8Array(chunk), used);
-+          used = need;
-+        };
-+      }
++      const limited = hostXml ? new BoundedHostBody(limit) : undefined;
++      if (limited) request.destination = (chunk: ArrayBuffer): void => { limited.append(chunk); };
        const response = await session.fetch(request);
 -      Logger.debug('HttpClient', `HttpClient: 响应状态码 = ${response.statusCode}`);
 -
@@ -125,15 +146,14 @@
 -      }
 -
 -      const body = StringUtil.arrayBufferToString(response.body);
-+      if (overflow) throw new Error('Host XML response exceeds size limit');
 +      if (response.statusCode !== 200) throw new Error('HTTP ' + response.statusCode);
-+      const data = hostXml ? bytes.buffer.slice(0, used) : response.body;
++      const data = limited ? limited.finish() : response.body;
 +      if (!data || !data.byteLength) throw new Error('Empty host response');
 +      const body = StringUtil.arrayBufferToString(data);
        return { statusCode: response.statusCode, body: body };
      } catch (err) {
        const error = err as Error;
-@@ -294,10 +315,11 @@
+@@ -294,10 +328,11 @@
    ): Promise<HttpResponse> {
      const connectTimeout = config?.connectTimeout ?? HttpClient.DEFAULT_CONNECT_TIMEOUT;
      const transferTimeout = config?.transferTimeout ?? HttpClient.DEFAULT_TRANSFER_TIMEOUT;
@@ -148,7 +168,7 @@
        clientCertPath: config?.clientCertPath,
        clientKeyPath: config?.clientKeyPath
      });
-@@ -344,7 +366,7 @@
+@@ -344,7 +379,7 @@
      config?: HttpClientConfig
    ): Promise<string> {
      return HttpClient.get(url, {
@@ -157,7 +177,7 @@
        clientCertPath: certPath,
        clientKeyPath: keyPath,
        connectTimeout: config?.connectTimeout ?? HttpClient.DEFAULT_CONNECT_TIMEOUT,
-@@ -358,9 +380,10 @@
+@@ -358,9 +393,10 @@
    static async getBinary(url: string, config?: HttpClientConfig): Promise<ArrayBuffer> {
      const connectTimeout = config?.connectTimeout ?? HttpClient.DEFAULT_CONNECT_TIMEOUT;
      const transferTimeout = config?.transferTimeout ?? HttpClient.DEFAULT_TRANSFER_TIMEOUT;
@@ -171,7 +191,30 @@
  
      Logger.info('HttpClient', `HttpClient: 二进制 GET ${url.split('?')[0]}`);
  
-@@ -410,7 +433,7 @@
+@@ -374,15 +410,14 @@
+         undefined,
+         HttpClient.createRequestConfig(connectTimeout, transferTimeout)
+       );
++      const asset = url.split('?')[0].endsWith('/appasset') ? new BoundedHostBody(16 * 1024 * 1024) : undefined;
++      if (asset) request.destination = (chunk: ArrayBuffer): void => { asset.append(chunk); };
+       const response = await session.fetch(request);
+-      if (response.statusCode !== 200) {
+-        throw new Error(`HTTP ${response.statusCode}`);
+-      }
+-      if (!response.body) {
+-        throw new Error('响应体为空');
+-      }
+-      Logger.info('HttpClient', `HttpClient: 二进制响应大小 = ${response.body.byteLength} 字节`);
+-      return response.body;
++      if (response.statusCode !== 200) throw new Error(`HTTP ${response.statusCode}`);
++      const data = asset ? asset.finish() : response.body;
++      if (!data || !data.byteLength) throw new Error('响应体为空');
++      Logger.info('HttpClient', `HttpClient: 二进制响应大小 = ${data.byteLength} 字节`);
++      return data;
+     } catch (err) {
+       const error = err as Error;
+       if (HttpClient.isConnectionError(error.message) || HttpClient.isTimeoutError(error.message)) {
+@@ -410,7 +445,7 @@
      config?: HttpClientConfig
    ): Promise<ArrayBuffer> {
      return HttpClient.getBinary(url, {
@@ -180,7 +223,7 @@
        clientCertPath: certPath,
        clientKeyPath: keyPath,
        headers: config?.headers,
-@@ -425,9 +448,10 @@
+@@ -425,9 +460,10 @@
    static async post(url: string, body: string, config?: HttpClientConfig): Promise<HttpResponse> {
      const connectTimeout = config?.connectTimeout ?? HttpClient.DEFAULT_CONNECT_TIMEOUT;
      const transferTimeout = config?.transferTimeout ?? HttpClient.DEFAULT_TRANSFER_TIMEOUT;
@@ -194,7 +237,7 @@
  
      Logger.debug('HttpClient', `HttpClient: POST ${url.split('?')[0]} (connect=${connectTimeout}ms, transfer=${transferTimeout}ms)`);
  
-@@ -466,9 +490,10 @@
+@@ -466,9 +502,10 @@
    static async postBinary(url: string, body: ArrayBuffer | Uint8Array, config?: HttpClientConfig): Promise<HttpResponse> {
      const connectTimeout = config?.connectTimeout ?? HttpClient.DEFAULT_CONNECT_TIMEOUT;
      const transferTimeout = config?.transferTimeout ?? HttpClient.DEFAULT_TRANSFER_TIMEOUT;
@@ -208,7 +251,7 @@
  
      Logger.debug('HttpClient', `HttpClient: POST(binary) ${url.split('?')[0]} (connect=${connectTimeout}ms, transfer=${transferTimeout}ms)`);
  
-@@ -513,7 +538,7 @@
+@@ -513,7 +550,7 @@
      config?: HttpClientConfig
    ): Promise<HttpResponse> {
      return HttpClient.post(url, body, {
@@ -217,7 +260,7 @@
        clientCertPath: certPath,
        clientKeyPath: keyPath,
        headers: config?.headers,
-@@ -533,7 +558,7 @@
+@@ -533,7 +570,7 @@
      config?: HttpClientConfig
    ): Promise<HttpResponse> {
      return HttpClient.postBinary(url, body, {

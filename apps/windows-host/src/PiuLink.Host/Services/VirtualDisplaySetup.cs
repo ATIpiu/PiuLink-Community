@@ -24,11 +24,13 @@ internal static class VirtualDisplaySetup
 
     internal static void Install(Guid product)
     {
-        var xmlUpgraded = VirtualDisplayControlService.UpgradeVddSettingsXml();
-        // An existing adapter can be disabled intentionally or managed by its own installer.
+        // Only the PiuLink-owned instance can be reconfigured by this install.
         var existing = new VirtualDisplayControlService().Inspect();
         if (existing.Installed)
         {
+            if (!VirtualDisplayControlService.IsBundledAdapter() ||
+                !string.Equals(existing.InstanceId, InstanceId, StringComparison.OrdinalIgnoreCase)) return;
+            var xmlUpgraded = VirtualDisplayControlService.UpgradeVddSettingsXml();
             if (existing.StateKnown && !string.IsNullOrEmpty(existing.InstanceId) &&
                 ((existing.ProblemCode is { } prob && prob != DeviceDisabled) || (existing.Enabled && xmlUpgraded)))
             {
@@ -91,6 +93,7 @@ internal static class VirtualDisplaySetup
                 : "Windows did not start the installed virtual display adapter.");
         if (!VirtualDisplayControlService.IsBundledAdapter())
             throw new IOException("Windows did not retain the new virtual display's ownership marker.");
+        VirtualDisplayControlService.UpgradeVddSettingsXml();
         // Leaving the newly created device disabled preserves pre-install availability.
         var result = CM_Disable_DevNode(owned.DevInst, DisableWithoutUi | DisablePersistently);
         if (result != 0)

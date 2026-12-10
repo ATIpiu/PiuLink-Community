@@ -54,6 +54,13 @@ if (args is ["--game-stream-shutdown"])
     return 0;
 }
 
+if (args is ["--linux-pulse-microphone-loopback"])
+{
+    await GameStreamHostProbeTests.MicrophoneLoopback(null, linuxPulse: true);
+    Console.WriteLine("Private PulseAudio capture, 500 Hz PCM, paired TLS/ACK and recording cancellation passed.");
+    return 0;
+}
+
 var tests = new (string Name, Func<Task> Run)[]
 {
     ("Transient invitation lookup falls back to P2P and respects caller cancellation", TestInviteDirectoryFallback),
@@ -72,6 +79,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Virtual screens use session-scoped create, advertised capture, and owned removal", CompanionTests.VerifyLiveVirtualDisplays),
     ("Windows Super Screen enters and exits on the same paired session", CompanionTests.VerifyWindowsSuperScreen),
     ("macOS unlock is bound to the authenticated host and certificate", CompanionTests.VerifyBoundUnlock),
+    ("Live display and microphone requests carry a known byte count", CompanionTests.CompanionJsonHasContentLength),
     ("Microphone sends real PCM over paired TLS and waits for the Host ACK", GameStreamHostProbeTests.MicrophoneLoopback),
     ("File registration uses the Windows TLS v2 companion contract", CompanionTests.VerifyFileTransferRegistration),
     ("Invite uploads require the exact active sidecar and its isolated listener", PairedFileSenderTests.VerifyInviteFileRoute),

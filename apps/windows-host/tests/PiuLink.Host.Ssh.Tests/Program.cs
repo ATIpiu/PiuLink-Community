@@ -6,6 +6,34 @@ using System.Text.Json;
 using PiuLink.Host.Services;
 using PiuLink.Host.Core.Sunshine;
 
+void CheckFaultArchive()
+{
+    var directory = Directory.CreateTempSubdirectory("piulink-display-journal-");
+    try {
+        string path = Path.Combine(directory.FullName, "transaction.json");
+        var entry = new DisplayRecoveryJournal.Entry("owner", Guid.NewGuid().ToString("D"),
+            DateTimeOffset.UtcNow, new DisplayTopologyService.Snapshot([], [], []), "{}", "Fault");
+        var contents = JsonSerializer.Serialize(entry);
+        File.WriteAllText(path, contents);
+        var blocked = Path.Combine(directory.FullName, "fault-" + entry.RequestId + ".json");
+        Directory.CreateDirectory(blocked);
+        if (DisplayRecoveryJournal.TryArchiveFault(directory.FullName, entry) || File.ReadAllText(path) != contents)
+            throw new Exception("A failed archive lost the original display journal");
+        Directory.Delete(blocked);
+        var stale = entry with { RequestId = Guid.NewGuid().ToString("D") };
+        if (DisplayRecoveryJournal.TryArchiveFault(directory.FullName, stale) || !File.Exists(path))
+            throw new Exception("A stale guardian touched the new session");
+        using (var writer = new FileStream(Path.Combine(directory.FullName, "recovery.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {
+            if (DisplayRecoveryJournal.TryArchiveFault(directory.FullName, entry))
+                throw new Exception("A concurrent writer did not retain its journal");
+        }
+        if (!DisplayRecoveryJournal.TryArchiveFault(directory.FullName, entry) || File.Exists(path) || File.ReadAllText(blocked) != contents)
+            throw new Exception("The matching transaction was not atomically archived");
+    } finally { directory.Delete(recursive: true); }
+}
+CheckFaultArchive();
+if (args is ["--journal-only"]) { Console.WriteLine("PASS display recovery journal ownership and durable archive"); return; }
+
 if (args.Contains("--probe-ssh")) {
     Console.WriteLine(JsonSerializer.Serialize(await SshTerminalSetup.ProbeAsync()));
     return;

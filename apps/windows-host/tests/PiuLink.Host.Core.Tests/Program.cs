@@ -15,6 +15,7 @@ var tests = new (string Name, Func<Task> Run)[]
 {
     ("Device access binds password, trust, nonce and route to the registered key", DeviceAccessTests.Run),
     ("TLS device access pins the Host and requires the protected device key", DeviceAccessTlsTests.Run),
+    ("Windows exit selects only client, tunnel, and service binaries from this suite", TestSuiteExitOwnership),
     ("GPU vendors are classified", TestGpuClassification),
     ("Display trust honours historical enable flags and disabled certificates", TestPairedDeviceTrust),
     ("Running Tailscale is ready", TestTailscaleReady),
@@ -68,6 +69,40 @@ foreach (var failure in failures)
 }
 
 return failures.Count == 0 ? 0 : 1;
+
+static Task TestSuiteExitOwnership()
+{
+    var root = Directory.CreateTempSubdirectory("piulink-exit-");
+    try {
+        var host = Directory.CreateDirectory(Path.Combine(root.FullName, "suite", "PiuLink Host")).FullName;
+        var client = Directory.CreateDirectory(Path.Combine(root.FullName, "suite", "PiuLink Client")).FullName;
+        var other = Directory.CreateDirectory(Path.Combine(root.FullName, "external")).FullName;
+        var tunnel = Path.Combine(host, "piulink-direct.exe");
+        var independent = Path.Combine(other, "piulink-direct.exe");
+        var ping = Path.Combine(Environment.SystemDirectory, "ping.exe");
+        File.Copy(ping, tunnel);
+        File.Copy(ping, independent);
+        System.Diagnostics.Process Start(string image) => System.Diagnostics.Process.Start(
+            new System.Diagnostics.ProcessStartInfo(image, "-t 127.0.0.1") {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
+            })!;
+        using var a = Start(tunnel);
+        try {
+            using var b = Start(independent);
+            try {
+                if (!ExecutableLocator.IsSuiteClientOrTunnel(a.MainModule?.FileName, host) ||
+                    ExecutableLocator.IsSuiteClientOrTunnel(b.MainModule?.FileName, host) ||
+                    !ExecutableLocator.IsSuiteClientOrTunnel(Path.Combine(client, "PiuLink.Client.Rust.exe"), host))
+                    throw new Exception("Incorrect process ownership");
+                string service = Path.Combine(host, "engine", "piulink-stream-service.exe");
+                if (!ExecutableLocator.IsOwnRustService('"'+service+"\" --service", host) ||
+                    ExecutableLocator.IsOwnRustService(Path.Combine(other, "piulink-stream-service.exe"), host))
+                    throw new Exception("Incorrect service ownership");
+            } finally { if (!b.HasExited) b.Kill(); b.WaitForExit(); }
+        } finally { if (!a.HasExited) a.Kill(); a.WaitForExit(); }
+    } finally { root.Delete(recursive: true); }
+    return Task.CompletedTask;
+}
 
 static Task TestWakeOnLanUtilities()
 {

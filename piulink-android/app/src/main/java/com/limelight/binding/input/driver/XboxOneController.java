@@ -182,14 +182,18 @@ public class XboxOneController extends AbstractXboxController {
         return true;
     }
 
+    static byte motorLevel(short magnitude) {
+        return (byte)((magnitude & 0xffff) * 100 / 0xffff);
+    }
+
     private void sendRumblePacket() {
         byte[] data = {
                 0x09, 0x00, seqNum++, 0x09, 0x00,
                 0x0F,
-                (byte)(leftTriggerMotor >> 9),
-                (byte)(rightTriggerMotor >> 9),
-                (byte)(lowFreqMotor >> 9),
-                (byte)(highFreqMotor >> 9),
+                motorLevel(leftTriggerMotor),
+                motorLevel(rightTriggerMotor),
+                motorLevel(lowFreqMotor),
+                motorLevel(highFreqMotor),
                 (byte)0xFF, 0x00, (byte)0xFF
         };
         int res = connection.bulkTransfer(outEndpt, data, data.length, 100);
@@ -199,16 +203,24 @@ public class XboxOneController extends AbstractXboxController {
     }
 
     @Override
-    public void rumble(short lowFreqMotor, short highFreqMotor) {
+    public synchronized void rumble(short lowFreqMotor, short highFreqMotor) {
+        if (stopped) return;
         this.lowFreqMotor = lowFreqMotor;
         this.highFreqMotor = highFreqMotor;
         sendRumblePacket();
     }
 
     @Override
-    public void rumbleTriggers(short leftTrigger, short rightTrigger) {
+    public synchronized void rumbleTriggers(short leftTrigger, short rightTrigger) {
+        if (stopped) return;
         this.leftTriggerMotor = leftTrigger;
         this.rightTriggerMotor = rightTrigger;
+        sendRumblePacket();
+    }
+
+    @Override
+    protected void stopRumble() {
+        leftTriggerMotor = rightTriggerMotor = lowFreqMotor = highFreqMotor = 0;
         sendRumblePacket();
     }
 

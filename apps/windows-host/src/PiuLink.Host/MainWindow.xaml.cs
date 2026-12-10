@@ -1159,11 +1159,15 @@ public partial class MainWindow : Window
         try { System.Windows.Application.Current?.Shutdown(0); } catch { }
     }
 
+    private static bool OwnsRustService() => ExecutableLocator.IsOwnRustService(
+        Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\PiuLinkRustStream", "ImagePath", null) as string,
+        AppContext.BaseDirectory);
+
     private static void EnsureRustStreamStartedIfStopped()
     {
-        if (ExecutableLocator.FindBundledRustHost() is null) return;
         try
         {
+            if (!OwnsRustService()) return;
             using var query = Process.Start(new ProcessStartInfo("sc.exe", "query PiuLinkRustStream")
             {
                 UseShellExecute = false,
@@ -1190,9 +1194,9 @@ public partial class MainWindow : Window
 
     private static void RestartRustStreamService()
     {
-        if (ExecutableLocator.FindBundledRustHost() is null) return;
         try
         {
+            if (!OwnsRustService()) return;
             using var query = Process.Start(new ProcessStartInfo("sc.exe", "query PiuLinkRustStream")
             {
                 UseShellExecute = false,
@@ -1251,7 +1255,8 @@ public partial class MainWindow : Window
                 {
                     try
                     {
-                        if (proc.SessionId == currentSession && !proc.HasExited)
+                        if (proc.SessionId == currentSession && !proc.HasExited &&
+                            ExecutableLocator.IsSuiteClientOrTunnel(proc.MainModule?.FileName, AppContext.BaseDirectory))
                         {
                             if (!string.Equals(name, "piulink-direct", StringComparison.OrdinalIgnoreCase))
                             {
@@ -1271,6 +1276,7 @@ public partial class MainWindow : Window
 
         try
         {
+            if (!OwnsRustService()) return;
             using var stop = Process.Start(new ProcessStartInfo("sc.exe", "stop PiuLinkRustStream")
             {
                 UseShellExecute = false,
@@ -3166,16 +3172,12 @@ public partial class MainWindow : Window
             for (;;) {
                 var observed = DisplayRecoveryJournal.Read();
                 if (observed is { Phase: "Fault" }) {
-                    DisplayRecoveryJournal.ClearStaleOrFaultedJournal();
+                    DisplayRecoveryJournal.TryArchiveFault(observed);
                     observed = DisplayRecoveryJournal.Read();
                 }
                 if (observed is { Phase: "Restoring" }) {
-                    DisplayRecoveryJournal.ClearStaleOrFaultedJournal();
-                    observed = DisplayRecoveryJournal.Read();
-                    if (observed is { Phase: "Restoring" }) {
-                        DisplayRecoveryJournal.WakeGuardianIfMissing();
-                        throw new DisplayRecoveryInProgressException();
-                    }
+                    DisplayRecoveryJournal.WakeGuardianIfMissing();
+                    throw new DisplayRecoveryInProgressException();
                 }
                 try {
                     preparation = await _sunshineApi.GetDisplayPreparationAsync(credential.Username, credential.Secret, cancellationToken);
@@ -3189,7 +3191,8 @@ public partial class MainWindow : Window
                 // The last client released its lease. Finish that exact transaction under the
                 // recovery writer lock, then read the display inventory again before selecting.
                 if (!await DisplayRecoveryJournal.RestoreAsync(observed: observed, requireIdleApplication: true)) {
-                    DisplayRecoveryJournal.ClearStaleOrFaultedJournal();
+                    DisplayRecoveryJournal.WakeGuardianIfMissing();
+                    throw new DisplayRecoveryInProgressException();
                 }
                 recoveredRelease = true;
             }
@@ -3220,7 +3223,7 @@ public partial class MainWindow : Window
                 state.ExclusiveDisplay == exclusive && state.SmartDisplay == smartDisplay && (deviceId is null || state.HdrAuto);
             var pending = DisplayRecoveryJournal.Read();
             if (pending is { Phase: "Fault" }) {
-                DisplayRecoveryJournal.ClearStaleOrFaultedJournal();
+                DisplayRecoveryJournal.TryArchiveFault(pending);
                 pending = DisplayRecoveryJournal.Read();
             }
             if (pending is { Phase: "Ready" } && pending.Owner == owner && pending.RequestId == requestId &&
@@ -3228,14 +3231,9 @@ public partial class MainWindow : Window
             var switching = !retained && !exclusive && target is { IsVirtual: false } &&
                 DisplayRecoveryJournal.CanSwitch(pending, owner) && pending!.Desktop.StreamBounds?.ContainsKey(target.DeviceId) == true;
             if (pending is not null && !switching && !(retained && DisplayRecoveryJournal.CanResume(pending, owner))) {
-                var activePreparation = pending.Phase is "Preparing" or "Ready" or "Switching" &&
-                                        pending.ExpiresAt > DateTimeOffset.UtcNow;
-                if (!activePreparation && DisplayRecoveryJournal.ClearStaleOrFaultedJournal()) {
-                    pending = DisplayRecoveryJournal.Read();
-                } else {
-                    DisplayRecoveryJournal.WakeGuardianIfMissing();
-                    throw new DisplayRecoveryInProgressException();
-                }
+                // The prior transaction can still own a desktop or microphone restore.
+                DisplayRecoveryJournal.WakeGuardianIfMissing();
+                throw new DisplayRecoveryInProgressException();
             }
             var extensionWasCapture = pending is { Phase: "AwaitingApplication", ManagedVirtual: { SuperScreen: false,
                 TargetDeviceId: not null } managed } &&

@@ -5,15 +5,18 @@ import java.util.WeakHashMap;
 
 /** A single display preparation. Its ID travels with the stream that owns it. */
 final class DisplayPreparationState {
-    final String host;
+    final String host, hostId;
     final String requestId = UUID.randomUUID().toString();
-    private DisplayPreparationState(String host) { this.host = host; }
+    private DisplayPreparationState(String host, String hostId) {
+        this.host = host;
+        this.hostId = hostId;
+    }
 
     static final class Pending<T> {
         private final WeakHashMap<T, DisplayPreparationState> requests = new WeakHashMap<>();
 
-        DisplayPreparationState start(T owner, String host) {
-            DisplayPreparationState request = new DisplayPreparationState(host);
+        DisplayPreparationState start(T owner, String host, String hostId) {
+            DisplayPreparationState request = new DisplayPreparationState(host, hostId);
             requests.put(owner, request);
             return request;
         }

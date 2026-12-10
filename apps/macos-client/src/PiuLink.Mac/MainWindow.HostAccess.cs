@@ -8,17 +8,45 @@ namespace PiuLink.Mac;
 
 public sealed partial class MainWindow
 {
+    private async Task ShowMacHostPasswordAsync(MacHostRuntime host)
+    {
+        if (closed || !host.IsRunning) return;
+        using var open = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        var value = new SelectableTextBlock { Text = "正在读取…", TextWrapping = TextWrapping.Wrap };
+        var copy = new Button { Content = "复制密码", IsEnabled = false };
+        var close = new Button { Content = "关闭", IsDefault = true, IsCancel = true };
+        var dialog = new Window { Title = "当前连接密码", Width = 400, SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, CanResize = false };
+        dialog.Content = HostCard("当前连接密码", value, Flow(copy, close));
+        close.Click += (_, _) => dialog.Close();
+        copy.Click += async (_, _) =>
+        {
+            if (!copy.IsEnabled || value.Text is not { } text || Clipboard is not { } clipboard) return;
+            try { await clipboard.SetTextAsync(text); if (!open.IsCancellationRequested) copy.Content = "已复制"; }
+            catch (Exception) { if (!open.IsCancellationRequested) copy.Content = "未能复制，点击重试"; }
+        };
+        dialog.Opened += async (_, _) =>
+        {
+            try
+            {
+                string password = await host.RevealDeviceAccessPasswordAsync(open.Token);
+                if (open.IsCancellationRequested) return;
+                value.Text = password;
+                copy.IsEnabled = true;
+            }
+            catch (Exception e) { if (!open.IsCancellationRequested) value.Text = e.Message; }
+        };
+        try { await ShowMatteDialogAsync<object?>(dialog); }
+        finally { open.Cancel(); value.Text = ""; copy.IsEnabled = false; }
+    }
+
     private (Control View, Func<bool> Sync, Func<bool> HasPassword, Func<Task> Refresh, Func<Task> PollApproval, Action<string?> SetHint) CreateHostAccessCard(
         MacHostRuntime host, Func<bool, string?, CancellationToken, Task<MacHostAccessSettings>> saveAccessAsync,
         Func<MacHostAccessSettings, Task> saved)
     {
         var password = new SecureEntryTextBox { PasswordChar = '●', MaxLength = 128, Watermark = "新密码（8–128 字符，修改无需旧密码）" };
-        var currentPasswordText = new SelectableTextBlock { FontFamily = new FontFamily("Menlo, SF Mono, monospace"), TextWrapping = TextWrapping.Wrap, VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
-        var togglePasswordVisibility = new Button { Content = "显示", Classes = { "host-compact", "client-secondary" } };
-        var copyPassword = new Button { Content = "复制", Classes = { "host-compact", "client-secondary" } };
-        var currentPasswordRow = Flow(currentPasswordText, togglePasswordVisibility, copyPassword);
-        var currentPasswordHint = HostHint("");
-        var currentPasswordField = Label("当前连接密码（本机始终可见，连接与敏感操作共用）", new StackPanel { Spacing = 6, Children = { currentPasswordRow, currentPasswordHint } });
+        var showCurrentPassword = new Button { Content = "查看或复制当前连接密码", Classes = { "host-compact", "client-secondary" } };
+        var currentPasswordField = Label("当前连接密码", showCurrentPassword);
         var status = HostHint("启动主机后可管理设备授权。");
         var feedback = HostHint("");
         var routeHint = HostHint("");
@@ -37,7 +65,6 @@ public sealed partial class MainWindow
         long pendingTrustAt = 0;
         MacHostAccessSettings? verified = null;
         bool updating = false;
-        bool passwordRevealed = false;
         Window? approvalDialog = null;
         CancellationTokenSource? approvalLifetime = null;
         Guid? shownApproval = null;
@@ -48,7 +75,6 @@ public sealed partial class MainWindow
             if (!running)
             {
                 verified = null;
-                passwordRevealed = false;
                 if (!string.IsNullOrEmpty(password.Text)) password.Text = "";
                 feedback.Text = "";
             }
@@ -65,28 +91,8 @@ public sealed partial class MainWindow
                 : "已启用设备授权，可在 Mac 上直接点击确认连接（无开机密码也可用）。";
             validation.Text = changingPassword && !validPassword ? "密码须为 8 至 128 个字符，且不能全为空白或含控制字符。" : "";
             validation.IsVisible = !string.IsNullOrEmpty(validation.Text);
-            currentPasswordField.IsVisible = verified is not null;
-            if (verified is not null)
-            {
-                string? saved = verified.CurrentPassword;
-                bool hasSavedText = !string.IsNullOrEmpty(saved);
-                currentPasswordRow.IsVisible = hasSavedText;
-                if (hasSavedText)
-                {
-                    currentPasswordText.Text = passwordRevealed ? saved : new string('●', Math.Min(saved!.Length, 12));
-                    togglePasswordVisibility.Content = passwordRevealed ? "隐藏" : "显示";
-                    togglePasswordVisibility.IsEnabled = editable;
-                    copyPassword.IsEnabled = editable;
-                    currentPasswordHint.IsVisible = false;
-                }
-                else
-                {
-                    currentPasswordHint.IsVisible = true;
-                    currentPasswordHint.Text = verified.HasPassword
-                        ? "已有密码生效中。直接在下方输入新密码并保存后即可在本机查看。"
-                        : "尚未设置连接密码。";
-                }
-            }
+            currentPasswordField.IsVisible = verified?.HasPassword == true;
+            showCurrentPassword.IsEnabled = editable;
             fingerprintField.IsVisible = verified is not null;
             fingerprint.Text = verified?.HostFingerprint;
             feedback.IsVisible = !string.IsNullOrEmpty(feedback.Text);
@@ -296,18 +302,7 @@ public sealed partial class MainWindow
             }
         }
 
-        togglePasswordVisibility.Click += (_, _) =>
-        {
-            passwordRevealed = !passwordRevealed;
-            Sync();
-        };
-        copyPassword.Click += async (_, _) =>
-        {
-            if (Clipboard is not { } clipboard || verified?.CurrentPassword is not { Length: > 0 } currentPwd) return;
-            await clipboard.SetTextAsync(currentPwd);
-            feedback.Text = "已复制本机连接密码。";
-            Sync();
-        };
+        showCurrentPassword.Click += async (_, _) => await ShowMacHostPasswordAsync(host);
         password.TextChanged += (_, _) => Sync();
         refresh.Click += async (_, _) => await Refresh();
         trusted.SelectionChanged += (_, _) => Sync();

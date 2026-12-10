@@ -800,6 +800,10 @@ public class NvHTTP {
     }
 
     public void triggerAutoUnlock(String credential) {
+        triggerAutoUnlock(credential, com.limelight.piulink.access.DeviceAccessFlow.DEFAULT_PORT);
+    }
+
+    public void triggerAutoUnlock(String credential, int companionPort) {
         if (credential == null || credential.isEmpty() || serverCert == null) {
             return;
         }
@@ -823,9 +827,9 @@ public class NvHTTP {
                     .callTimeout(2, TimeUnit.SECONDS)
                     .build();
             try (Response resp = client.newCall(request).execute()) {
-                if (resp.code() == 404 && httpsPort != 48011) {
+                if (resp.code() == 404 && httpsPort != companionPort) {
                     HttpUrl companionUrl = baseHttpsUrl.newBuilder()
-                            .port(48011)
+                            .port(companionPort)
                             .addPathSegment("piulink")
                             .addPathSegment("auto-unlock")
                             .build();

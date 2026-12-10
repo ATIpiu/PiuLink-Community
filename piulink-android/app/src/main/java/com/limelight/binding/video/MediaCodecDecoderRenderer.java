@@ -993,6 +993,17 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         return false;
     }
 
+    private void noteFrameSubmitted() {
+        boolean first = lastRenderedFrameAtMs == 0;
+        lastRenderedFrameAtMs = SystemClock.elapsedRealtime();
+        activeWindowVideoStats.totalFramesRendered++;
+        // Lollipop has no MediaCodec.OnFrameRenderedListener. A successful
+        // release to the Surface is the earliest available confirmation.
+        if (first && Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            perfListener.onFirstVideoFrameRendered();
+        }
+    }
+
     @Override
     public void doFrame(long frameTimeNanos) {
         // Do nothing if we're stopping
@@ -1018,8 +1029,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     }
 
                     lastRenderedFrameTimeNanos = frameTimeNanos;
-                    lastRenderedFrameAtMs = SystemClock.elapsedRealtime();
-                    activeWindowVideoStats.totalFramesRendered++;
+                    noteFrameSubmitted();
                 } catch (IllegalStateException ignored) {
                     try {
                         // Try to avoid leaking the output buffer by releasing it without rendering
@@ -1150,8 +1160,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                     videoDecoder.releaseOutputBuffer(lastIndex, true);
                                 }
 
-                                activeWindowVideoStats.totalFramesRendered++;
-                                lastRenderedFrameAtMs = SystemClock.elapsedRealtime();
+                                noteFrameSubmitted();
                             }
                             else if (prefs.framePacing != PreferenceConfiguration.FRAME_PACING_BALANCED) {
                                 long result = MoonBridge.rustPresentLatest(videoDecoder, info, lastIndex, true);
@@ -1159,8 +1168,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                                 presentationTimeUs = info.presentationTimeUs;
                                 if ((int)result == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) readOutputSize();
 
-                                activeWindowVideoStats.totalFramesRendered++;
-                                lastRenderedFrameAtMs = SystemClock.elapsedRealtime();
+                                noteFrameSubmitted();
                             }
                             else {
                                 int displaced = updateOutputQueue(1, lastIndex, 0);

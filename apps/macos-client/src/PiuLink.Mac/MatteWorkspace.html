@@ -438,13 +438,10 @@ function renderHostSettingsBody() {
   } else {
     tabBody = group('统一连接密码',
       '<p class="p-note" style="margin-top:0">' + (hs.hasPassword ? '已配置统一连接密码。输入新密码（8–128 位）可直接更新。' : '尚未设置连接密码。P2P 邀请和受控端设备授权需要 8–128 位连接密码。') + '</p>' +
-      (hostPwdRevealed && hs.currentPassword
-        ? '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 8px"><span class="p-note" style="margin:0">当前密码：<strong>' + esc(hs.currentPassword) + '</strong></span>' +
-          withAction('host-copy-pwd', '复制密码', 'Copy', 'p-btn p-secondary p-compact-pill') + '</div>'
-        : '') +
+      (hs.hasPassword ? '<button type="button" class="p-btn p-secondary" data-action="host-settings-cmd" data-cmd="view-current-password">查看或复制当前连接密码</button>' : '') +
       '<div class="p-engine-row">' +
       '<input class="p-field" id="p-host-pwd-input" type="' + (hostPwdRevealed ? 'text' : 'password') + '" placeholder="输入 8–128 位连接密码" value="' + esc(hostPwdDraft) + '" maxlength="128" autocomplete="off">' +
-      '<button type="button" class="p-btn p-ghost" data-action="host-toggle-pwd">' + (hostPwdRevealed ? '隐藏' : '显示') + '</button>' +
+      '<button type="button" class="p-btn p-ghost" data-action="host-toggle-pwd">' + (hostPwdRevealed ? '隐藏新密码' : '显示新密码') + '</button>' +
       '<button type="button" class="p-btn p-primary" data-action="host-save-pwd">保存密码</button>' +
       '</div>') +
       group('已授权设备 (' + authCount + ')',
@@ -713,6 +710,7 @@ function prompt() {
       (auth?'<button type="submit" form="p-auth-form" data-action="answer-password" class="p-btn p-primary">使用密码连接</button>':withAction('answer-confirm',info.confirm||'确认',null,'p-btn p-primary')));
 }
 function modal() {
+  if (state.modal !== 'settings' || scope !== 'host' || hostTab !== 'security') { hostPwdDraft = ''; hostPwdRevealed = false; }
   const mode=state.modal||'';
   $('#p-overlay').hidden=!mode;
   $('#p-window').className='p-windows'+(state.connecting?' p-connecting':'')+(mode?' is-modal-open':'')+(['about','settings'].includes(mode)?' is-heavy-modal':'');
@@ -875,7 +873,7 @@ document.addEventListener('click', event => {
   if(action==='settings-scope') { scope=button.dataset.scope==='host'?'host':'client'; msg('settings-scope',{scope}); modal(); return; }
   if(action==='host-tab') { hostTab=button.dataset.tab||'security'; modal(); return; }
   if(action==='host-toggle-pwd') { hostPwdRevealed=!hostPwdRevealed; modal(); return; }
-  if(action==='host-save-pwd') { msg('host-settings-action',{cmd:'set-password',value:hostPwdDraft}); return; }
+  if(action==='host-save-pwd') { msg('host-settings-action',{cmd:'set-password',value:hostPwdDraft}); hostPwdDraft=''; hostPwdRevealed=false; modal(); return; }
   if(action==='host-save-port') { msg('host-settings-action',{cmd:'save-host-port',value:hostPortDraft,flag:hostPortCustom}); return; }
   if(action==='host-settings-cmd' || action==='host-device-cmd') { msg('host-settings-action',{cmd:button.dataset.cmd,value:button.dataset.val,...(button.dataset.flag!=null?{flag:button.dataset.flag==='1'}:{})}); return; }
   if(action==='new-mode') { newMode=button.dataset.tab==='manual'?'manual':'invite';modal();return; }

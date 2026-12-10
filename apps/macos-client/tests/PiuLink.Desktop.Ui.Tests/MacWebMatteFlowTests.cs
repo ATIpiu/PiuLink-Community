@@ -452,7 +452,14 @@ internal sealed class MacWebMatteFlowTests(MacMatteWebHost web, CancellationToke
             "host settings scope renders all 4 tabs (security, display, network, files)");
         await CaptureAsync("mac-matte-host-settings");
 
+        Assert(await Holds("!Object.hasOwn(state.hostSettings || {}, 'currentPassword')"), "ordinary host settings omit the current password");
+        Evaluate("window.PiuLinkRender({...state,hostSettings:{...state.hostSettings,hasPassword:true}})");
+        await WaitFor("!!document.querySelector('[data-cmd=view-current-password]')", "current password has a separate native viewing action");
+        await Fill("#p-host-pwd-input", "FixtureNewDraft123");
+        await Action("host-toggle-pwd", ActiveSheet);
+        await WaitFor("document.querySelector('#p-host-pwd-input')?.type === 'text'", "only the new password draft was revealed");
         await Click("[data-action=host-tab][data-tab=display]");
+        await WaitFor("hostPwdDraft === '' && !hostPwdRevealed", "leaving security clears the password draft and its visibility");
         await WaitFor("!!document.querySelector('[data-host-toggle=toggle-autostart]') && !!document.querySelector('[data-action=host-settings-cmd][data-cmd=create-vdd]')",
             "host display tab shows runtime toggles and virtual display controls");
 

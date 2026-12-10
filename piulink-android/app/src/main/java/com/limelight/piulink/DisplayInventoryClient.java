@@ -603,12 +603,12 @@ final class DisplayInventoryClient {
         }
     }
 
-    static void abort(Context context, String host, String requestId) {
+    static void abort(Context context, String hostId, String host, String requestId) {
         if (host == null || requestId == null || requestId.isEmpty()) return;
         new Thread(() -> {
             try {
                 postSession(context, host, "/v1/displays/lease", new JSONObject()
-                        .put("requestId", requestId).put("action", "abort"), 5000, null, null);
+                        .put("requestId", requestId).put("action", "abort"), 5000, null, hostId);
             } catch (Exception ignored) { /* The Host's bounded lease still restores on expiry. */ }
         }, "PiuLink display abort").start();
     }

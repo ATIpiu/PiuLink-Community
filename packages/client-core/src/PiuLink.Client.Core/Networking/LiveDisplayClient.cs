@@ -88,6 +88,8 @@ public sealed partial class HostCompanionClient
     {
         var address = HttpsEndpoint(endpoint, port, "/v1/displays/session");
         using var request = new HttpRequestMessage(HttpMethod.Post, address) { Content = JsonContent.Create(payload, options: Json) };
+        // The Companion HTTP/1.1 reader requires a known Content-Length.
+        await request.Content.LoadIntoBufferAsync(8192).ConfigureAwait(false);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         if (response.StatusCode == HttpStatusCode.Conflict)
         {

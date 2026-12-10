@@ -156,8 +156,11 @@ internal static class GameStreamHostProbeTests
 
     public static Task MicrophoneLoopback() => MicrophoneLoopback(null);
 
-    public static async Task MicrophoneLoopback(Stream? recorded)
+    public static async Task MicrophoneLoopback(Stream? recorded, bool linuxPulse = false)
     {
+        if (linuxPulse && (!OperatingSystem.IsLinux() || Environment.GetEnvironmentVariable("PULSE_SOURCE") != "fixture_output.monitor" ||
+            Environment.GetEnvironmentVariable("PULSE_SERVER")?.StartsWith("unix:/var/tmp/piulink-client-pulse.", StringComparison.Ordinal) != true))
+            throw new InvalidOperationException("This test requires the isolated virtual audio source.");
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var token = deadline.Token;
         using var clientKey = RSA.Create(2048);
@@ -172,6 +175,8 @@ internal static class GameStreamHostProbeTests
         byte[] samples = new byte[6 * 640];
         for (int i = 0; i < samples.Length; i++) samples[i] = (byte)(i % 127);
         int acceptedFrames = 0;
+        int toneFrames = 0;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         async Task Host()
         {
             using var socket = await listener.AcceptTcpClientAsync(token);
@@ -191,13 +196,27 @@ internal static class GameStreamHostProbeTests
             await tls.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: piulink-microphone-v1\r\nX-PiuLink-Input: " +
                 Convert.ToBase64String(Encoding.UTF8.GetBytes(device)) + "\r\n\r\n"), token);
             byte[] incoming = new byte[640];
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; linuxPulse ? toneFrames < 6 || i % 5 != 1 : i < 6; i++)
             {
                 await tls.ReadExactlyAsync(incoming, token);
-                if (!incoming.AsSpan().SequenceEqual(samples.AsSpan(i * 640, 640))) throw new Exception("Changed microphone frame.");
+                if (linuxPulse)
+                {
+                    double re = 0, im = 0, energy = 0;
+                    for (int n = 0; n < 320; n++)
+                    {
+                        var value = System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(incoming.AsSpan(n * 2, 2));
+                        var phase = 2 * Math.PI * 500 * n / 16000;
+                        re += value * Math.Cos(phase);
+                        im += value * Math.Sin(phase);
+                        energy += (double)value * value;
+                    }
+                    if (energy > 320 * 1000.0 * 1000 && (re * re + im * im) / (160 * energy) > .98) toneFrames++;
+                }
+                else if (!incoming.AsSpan().SequenceEqual(samples.AsSpan(i * 640, 640))) throw new Exception("Changed microphone frame.");
                 Volatile.Write(ref acceptedFrames, i + 1);
-                if (i is 0 or 5) await tls.WriteAsync(new byte[] { 1 }, token);
+                if (i % 5 == 0) await tls.WriteAsync(new byte[] { 1 }, token);
             }
+            if (linuxPulse) stop.Cancel();
         }
         var host = Host();
         using var control = new GameStreamSessionControl(new HostEndpoint("127.0.0.1", 47989), Guid.NewGuid().ToString(), null,
@@ -207,15 +226,18 @@ internal static class GameStreamHostProbeTests
         int acks = 0;
         try
         {
-            await companion.StreamMicrophoneAsync(control, lease, capture, name =>
+            void Acknowledged(string name)
             {
-                if (name != device || Volatile.Read(ref acceptedFrames) != 1) throw new Exception("Reported sharing before the Host acknowledged.");
+                if (name != device || Volatile.Read(ref acceptedFrames) < 1) throw new Exception("Reported sharing before the Host acknowledged.");
                 acks++;
-            }, token);
+            }
+            if (linuxPulse) await companion.StreamLinuxMicrophoneAsync(control, lease, Acknowledged, stop.Token);
+            else await companion.StreamMicrophoneAsync(control, lease, capture, Acknowledged, token);
         }
-        catch (EndOfStreamException) { }
+        catch (Exception) when (linuxPulse && stop.IsCancellationRequested && !token.IsCancellationRequested) { }
+        catch (EndOfStreamException) when (!linuxPulse) { }
         await host;
-        if (acks != 1 || acceptedFrames != 6) throw new Exception("Missing acknowledged PCM frames.");
+        if (acks != 1 || (linuxPulse ? toneFrames < 6 : acceptedFrames != 6)) throw new Exception("Missing acknowledged PCM frames.");
     }
 
     private static X509Certificate2 Certificate(string name, RSA key)

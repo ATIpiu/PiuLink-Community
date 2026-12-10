@@ -19,6 +19,7 @@ public class AbsoluteTouchContext implements TouchContext {
     private boolean cancelled;
     private boolean confirmedLongPress;
     private boolean confirmedTap;
+    private boolean leftReleasePending;
 
     private final Runnable longPressRunnable = new Runnable() {
         @Override
@@ -54,7 +55,7 @@ public class AbsoluteTouchContext implements TouchContext {
         @Override
         public void run() {
             conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
-            confirmedTap = false;
+            leftReleasePending = confirmedTap = false;
         }
     };
 
@@ -95,6 +96,10 @@ public class AbsoluteTouchContext implements TouchContext {
             return true;
         }
 
+        if (leftReleasePending) {
+            handler.removeCallbacks(leftButtonUpRunnable);
+            leftButtonUpRunnable.run();
+        }
         lastTouchLocationX = lastTouchDownX = eventX;
         lastTouchLocationY = lastTouchDownY = eventY;
         lastTouchDownTime = eventTime;
@@ -154,6 +159,7 @@ public class AbsoluteTouchContext implements TouchContext {
                 // Release the left mouse button in 100ms to allow for apps that use polling
                 // to detect mouse button presses.
                 handler.removeCallbacks(leftButtonUpRunnable);
+                leftReleasePending = true;
                 handler.postDelayed(leftButtonUpRunnable, 100);
             }
         }
@@ -247,7 +253,7 @@ public class AbsoluteTouchContext implements TouchContext {
         else if (confirmedTap) {
             conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
         }
-        confirmedLongPress = confirmedTap = false;
+        leftReleasePending = confirmedLongPress = confirmedTap = false;
     }
 
     @Override

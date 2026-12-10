@@ -1275,6 +1275,7 @@ impl Host {
                 Some(
                     command @ ("device-access"
                     | "device-access-set"
+                    | "device-access-reveal-password"
                     | "device-access-verify-password"
                     | "device-access-decide"
                     | "device-access-revoke-trust"),
@@ -1792,6 +1793,9 @@ impl Host {
         let mut access = self.access.lock().unwrap();
         match command {
             "device-access" if payload.is_empty() => (),
+            "device-access-reveal-password" if payload.is_empty() => {
+                return Ok(json!({"currentPassword": self.authority.current_password()}));
+            }
             "device-access-set" => {
                 ensure!(payload.len() <= 4096, "Invalid device access settings");
                 let settings: DeviceAccessSettings = serde_json::from_str(payload)
@@ -1868,7 +1872,6 @@ impl Host {
         Ok(json!({
             "enabled": true,
             "hasPassword": self.authority.has_password(),
-            "currentPassword": self.authority.current_password(),
             "hostFingerprint": self.authority.host_pin(),
             "trustedDevices": self.authority.trusted_devices(),
         }))
@@ -4422,6 +4425,32 @@ mod tests {
                 .status,
             413
         );
+    }
+
+    #[test]
+    fn device_access_only_reveals_the_password_on_explicit_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("host");
+        let host = fixture_host(prepare_profile(&profile).unwrap(), &profile);
+        let password = Uuid::new_v4().to_string();
+        let set = json!({"enabled": true, "password": password}).to_string();
+        let verify = json!({"password": password}).to_string();
+        for (command, payload) in [
+            ("device-access-set", set.as_str()),
+            ("device-access", ""),
+            ("device-access-verify-password", verify.as_str()),
+        ] {
+            let result = host.device_access_command(command, payload).unwrap();
+            assert!(result.get("currentPassword").is_none());
+            assert_eq!(result["hasPassword"], true);
+        }
+        assert!(host.device_access_command("device-access-reveal-password", "extra").is_err());
+        let result = host.device_access_command("device-access-reveal-password", "").unwrap();
+        assert!(result["currentPassword"].as_str() == Some(&password));
+        drop(host);
+        fs::remove_file(profile.join("device-access.secret")).unwrap();
+        let host = fixture_host(prepare_profile(&profile).unwrap(), &profile);
+        assert!(host.device_access_command("device-access-reveal-password", "").unwrap()["currentPassword"].is_null());
     }
 
     fn fixture_host(identity: Identity, profile: &Path) -> Host {

@@ -14,6 +14,7 @@ import android.os.Binder;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.view.InputDevice;
 import android.widget.Toast;
 
@@ -22,7 +23,7 @@ import com.limelight.R;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.io.File;
-import java.util.ArrayList;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 public class UsbDriverService extends Service implements UsbDriverListener {
 
@@ -36,9 +37,10 @@ public class UsbDriverService extends Service implements UsbDriverListener {
     private final UsbEventReceiver receiver = new UsbEventReceiver();
     private final UsbDriverBinder binder = new UsbDriverBinder();
 
-    private final ArrayList<AbstractController> controllers = new ArrayList<>();
+    private final Handler attachHandler = new Handler(Looper.getMainLooper());
+    private final CopyOnWriteArrayList<AbstractController> controllers = new CopyOnWriteArrayList<>();
 
-    private UsbDriverListener listener;
+    private volatile UsbDriverListener listener;
     private UsbDriverStateListener stateListener;
     private int nextDeviceId;
 
@@ -46,8 +48,9 @@ public class UsbDriverService extends Service implements UsbDriverListener {
     public void reportControllerState(int controllerId, int buttonFlags, float leftStickX, float leftStickY,
                                       float rightStickX, float rightStickY, float leftTrigger, float rightTrigger) {
         // Call through to the client's listener
-        if (listener != null) {
-            listener.reportControllerState(controllerId, buttonFlags, leftStickX, leftStickY, rightStickX, rightStickY, leftTrigger, rightTrigger);
+        UsbDriverListener target = listener;
+        if (target != null) {
+            target.reportControllerState(controllerId, buttonFlags, leftStickX, leftStickY, rightStickX, rightStickY, leftTrigger, rightTrigger);
         }
     }
 
@@ -57,16 +60,18 @@ public class UsbDriverService extends Service implements UsbDriverListener {
         controllers.remove(controller);
 
         // Call through to the client's listener
-        if (listener != null) {
-            listener.deviceRemoved(controller);
+        UsbDriverListener target = listener;
+        if (target != null) {
+            target.deviceRemoved(controller);
         }
     }
 
     @Override
     public void deviceAdded(AbstractController controller) {
         // Call through to the client's listener
-        if (listener != null) {
-            listener.deviceAdded(controller);
+        UsbDriverListener target = listener;
+        if (target != null) {
+            target.deviceAdded(controller);
         }
     }
 
@@ -86,7 +91,7 @@ public class UsbDriverService extends Service implements UsbDriverListener {
                 // kernel is capable of running the device. Let's post a delayed
                 // message to process this state change to allow the kernel
                 // some time to bring up the stack.
-                new Handler().postDelayed(new Runnable() {
+                attachHandler.postDelayed(new Runnable() {
                     @Override
                     public void run() {
                         // Continue the state machine
@@ -137,6 +142,7 @@ public class UsbDriverService extends Service implements UsbDriverListener {
     }
 
     private void handleUsbDeviceState(UsbDevice device) {
+        if (!started || device == null || !usbManager.getDeviceList().containsKey(device.getDeviceName())) return;
         // Are we able to operate it?
         if (shouldClaimDevice(device, prefConfig.bindAllUsb)) {
             // Do we have permission yet?
@@ -316,14 +322,13 @@ public class UsbDriverService extends Service implements UsbDriverListener {
 
         started = false;
 
+        attachHandler.removeCallbacksAndMessages(null);
         // Stop the attachment receiver
         unregisterReceiver(receiver);
 
         // Stop all controllers
-        while (controllers.size() > 0) {
-            // Stop and remove the controller
-            controllers.remove(0).stop();
-        }
+        for (AbstractController controller : controllers) controller.stop();
+        controllers.clear();
     }
 
     @Override

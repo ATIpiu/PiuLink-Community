@@ -138,6 +138,7 @@ pub struct SessionInput {
     buttons: mouse_buttons::MouseButtons,
     target: Option<PointerTarget>,
     absolute: Option<([i32; 2], [i32; 2])>,
+    absolute_position_pending: bool,
     relative_pointer: bool,
     pointers: Option<native_pointer::Pointers>,
     secure_touch_id: Option<u32>,
@@ -249,7 +250,7 @@ impl PointerTarget {
                 y,
                 0,
             )),
-            None => Ok(()),
+            None => Err(InputRejected.into()),
         })
     }
 }
@@ -620,7 +621,10 @@ impl SessionInput {
         // Some receivers suppress repeated absolute coordinates. Preserve the
         // remote pointer location on a new output even when the next event is only a click.
         if let Some((point, extent)) = self.absolute {
-            self.input_result(target.send_absolute(point, extent))?;
+            self.absolute_position_pending = true;
+            if self.input_result(target.send_absolute(point, extent))? {
+                self.absolute_position_pending = false;
+            }
         }
         self.target = Some(target);
         Ok(())
@@ -726,9 +730,7 @@ impl SessionInput {
     }
 
     fn release_held_input(&mut self) -> Result<()> {
-        if self.secure_touch_id.take().is_some() {
-            send_button(1, true)?;
-        }
+        self.release_secure_touch()?;
         self.keys.release_held(send_keyboard)?;
         self.buttons.release_all(send_button)
     }
@@ -740,8 +742,9 @@ impl SessionInput {
                 if !self.needs_recovery {
                     self.keys.cancel_repeat();
                     self.buttons.cancel_pending();
-                    self.secure_touch_id = None;
-                    self.absolute = None;
+                    if !self.absolute_position_pending {
+                        self.absolute = None;
+                    }
                     self.policy.clear_wheel_remainders();
                     if let Some(pointers) = &mut self.pointers {
                         pointers.cancel();
@@ -793,24 +796,32 @@ impl SessionInput {
                 }
             }
             7 => {
+                send(mouse(MOUSEEVENTF_MOVE, short(8), short(10), 0))?;
                 self.absolute = None;
+                self.absolute_position_pending = false;
                 self.relative_pointer = true;
                 self.buttons.relative_motion();
-                send(mouse(MOUSEEVENTF_MOVE, short(8), short(10), 0))?;
             }
             5 => {
+                let point = [short(8), short(10)];
+                let extent = [short(14), short(16)];
+                self.absolute = Some((point, extent));
+                self.relative_pointer = false;
+                self.absolute_position_pending = true;
                 if let Some(target) = &self.target {
-                    let point = [short(8), short(10)];
-                    let extent = [short(14), short(16)];
-                    if extent.iter().all(|&v| v > 0) {
-                        target.send_absolute(point, extent)?;
-                        self.absolute = Some((point, extent));
-                        self.relative_pointer = false;
-                    }
+                    target.send_absolute(point, extent)?;
+                    self.absolute_position_pending = false;
                 }
             }
             8 | 9 => {
                 let code = body[8];
+                if magic == 8 && (self.absolute_position_pending || self.absolute.is_some_and(|(point, extent)| {
+                    !self.target.as_ref().is_some_and(|target| target.with_viewport(|view| {
+                        view.and_then(|viewport| viewport.absolute(point, extent)).is_some()
+                    }))
+                })) {
+                    return Ok(());
+                }
                 if (1..=5).contains(&code) {
                     self.buttons.update(code, magic == 9, !self.relative_pointer, Instant::now(), send_button)?;
                 }
@@ -835,9 +846,7 @@ impl SessionInput {
                         }
                         self.send_secure_touch(packet)?;
                     } else {
-                        if self.secure_touch_id.take().is_some() {
-                            send_button(1, true)?;
-                        }
+                        self.release_secure_touch()?;
                         if let (Some(pointers), Some(target)) = (&mut self.pointers, &self.target) {
                             target.with_screen_viewport(|viewport| pointers.update_screen(packet, viewport));
                         }
@@ -849,6 +858,14 @@ impl SessionInput {
                     self.gamepads.dispatch(index, event);
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn release_secure_touch(&mut self) -> Result<()> {
+        if self.secure_touch_id.is_some() {
+            send_button(1, true)?;
+            self.secure_touch_id = None;
         }
         Ok(())
     }
@@ -865,11 +882,10 @@ impl SessionInput {
         ];
         match packet.event {
             pointer_packet::Event::Down if self.secure_touch_id.is_none() => {
-                if let Some(target) = &self.target {
-                    target.send_absolute(point, EXTENT)?;
-                }
-                self.secure_touch_id = Some(id);
+                let Some(target) = &self.target else { return Ok(()) };
+                target.send_absolute(point, EXTENT)?;
                 send_button(1, false)?;
+                self.secure_touch_id = Some(id);
             }
             pointer_packet::Event::Hover if self.secure_touch_id.is_none() => {
                 if let Some(target) = &self.target {
@@ -884,14 +900,9 @@ impl SessionInput {
             pointer_packet::Event::Up | pointer_packet::Event::Cancel | pointer_packet::Event::Leave
                 if self.secure_touch_id == Some(id) =>
             {
-                self.secure_touch_id = None;
-                send_button(1, true)?;
+                self.release_secure_touch()?;
             }
-            pointer_packet::Event::CancelAll => {
-                if self.secure_touch_id.take().is_some() {
-                    send_button(1, true)?;
-                }
-            }
+            pointer_packet::Event::CancelAll => self.release_secure_touch()?,
             _ => {}
         }
         Ok(())
@@ -921,6 +932,42 @@ mod policy_desktop;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_press_waits_for_a_resolved_capture_target() {
+        REJECT_INPUT.set(true);
+        let mut input = SessionInput::default();
+        let mut position = [0u8; 18];
+        position[..4].copy_from_slice(&14u32.to_be_bytes());
+        position[4..8].copy_from_slice(&5u32.to_le_bytes());
+        position[14..16].copy_from_slice(&1000i16.to_be_bytes());
+        position[16..18].copy_from_slice(&1000i16.to_be_bytes());
+        let press = [0, 0, 0, 5, 8, 0, 0, 0, 1];
+        input.input(&position).unwrap();
+        assert!(input.absolute_position_pending);
+        assert!(input.input(&press).is_ok());
+        let missing = PointerTarget { monitor: 0, video: [1280, 720] };
+        assert!(missing.send_absolute([0, 0], [1000, 1000]).is_err());
+        input.select_target(missing).unwrap();
+        assert!(input.absolute_position_pending);
+        assert!(input.input(&press).is_ok());
+        assert!(input.buttons.held().next().is_none());
+        REJECT_INPUT.set(false);
+    }
+
+    #[test]
+    fn secure_contact_keeps_its_release_after_windows_rejects_input() {
+        REJECT_INPUT.set(true);
+        let mut input = SessionInput::default();
+        input.secure_touch_id = Some(17);
+        let rejected = input.release_secure_touch();
+        assert!(!input.input_result(rejected).unwrap());
+        assert_eq!(input.secure_touch_id, Some(17));
+        assert!(input.release_held_input().is_err());
+        assert_eq!(input.secure_touch_id, Some(17));
+        drop(input);
+        REJECT_INPUT.set(false);
+    }
 
     #[test]
     fn partial_unicode_submission_releases_only_delivered_key_downs() {

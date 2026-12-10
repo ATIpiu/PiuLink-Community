@@ -19,7 +19,7 @@ public abstract class AbstractXboxController extends AbstractController {
     protected final UsbDeviceConnection connection;
 
     private Thread inputThread;
-    private boolean stopped;
+    protected volatile boolean stopped;
 
     protected UsbEndpoint inEndpt, outEndpt;
 
@@ -29,7 +29,7 @@ public abstract class AbstractXboxController extends AbstractController {
         this.connection = connection;
         this.type = MoonBridge.LI_CTYPE_XBOX;
         this.capabilities = MoonBridge.LI_CCAP_ANALOG_TRIGGERS | MoonBridge.LI_CCAP_RUMBLE;
-        this.buttonFlags =
+        this.supportedButtonFlags =
                 ControllerPacket.A_FLAG | ControllerPacket.B_FLAG | ControllerPacket.X_FLAG | ControllerPacket.Y_FLAG |
                         ControllerPacket.UP_FLAG | ControllerPacket.DOWN_FLAG | ControllerPacket.LEFT_FLAG | ControllerPacket.RIGHT_FLAG |
                         ControllerPacket.LB_FLAG | ControllerPacket.RB_FLAG |
@@ -145,7 +145,11 @@ public abstract class AbstractXboxController extends AbstractController {
         return true;
     }
 
-    public void stop() {
+    protected void stopRumble() {
+        rumble((short)0, (short)0);
+    }
+
+    public synchronized void stop() {
         if (stopped) {
             return;
         }
@@ -153,7 +157,7 @@ public abstract class AbstractXboxController extends AbstractController {
         stopped = true;
 
         // Cancel any rumble effects
-        rumble((short)0, (short)0);
+        stopRumble();
 
         // Stop the input thread
         if (inputThread != null) {

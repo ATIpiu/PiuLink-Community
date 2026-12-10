@@ -12,7 +12,39 @@ pub(crate) const KIND_MOUSE: u8 = 1;
 pub(crate) const KIND_KEYBOARD: u8 = 2;
 pub(crate) const WIRE_EVENT_BYTES: usize = 24;
 #[allow(dead_code)]
-pub(crate) const MAX_REQUEST_BYTES: usize = 2 + MAX_BATCH_EVENTS * WIRE_EVENT_BYTES;
+pub(crate) const MAX_REQUEST_BYTES: usize = 9 + 2 + MAX_BATCH_EVENTS * WIRE_EVENT_BYTES;
+const SEQUENCED: u8 = 5;
+
+pub(crate) fn sequenced(id: u64, message: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(9 + message.len());
+    bytes.push(SEQUENCED);
+    bytes.extend_from_slice(&id.to_le_bytes());
+    bytes.extend_from_slice(message);
+    bytes
+}
+
+#[derive(Default)]
+pub(crate) struct LastReply(Option<(u64, [u8; REPLY_BYTES])>);
+
+impl LastReply {
+    pub(crate) fn dispatch(&mut self, bytes: &[u8], handle: impl FnOnce(Request) -> [u8; REPLY_BYTES]) -> [u8; REPLY_BYTES] {
+        let (sequence, payload) = if bytes.first() == Some(&SEQUENCED) {
+            let Some(header) = bytes.get(1..9) else { return [STATUS_ERROR, 0] };
+            let id = u64::from_le_bytes(header.try_into().unwrap());
+            if let Some((last, reply)) = self.0 {
+                if id == last { return reply; }
+                if id < last { return [STATUS_ERROR, 0]; }
+            }
+            (Some(id), &bytes[9..])
+        } else {
+            // A local worker from the preceding version can still use the original message.
+            (None, bytes)
+        };
+        let reply = decode_request(payload).map_or([STATUS_ERROR, 0], handle);
+        if let Some(id) = sequence { self.0 = Some((id, reply)); }
+        reply
+    }
+}
 pub(crate) const REPLY_BYTES: usize = 2;
 
 pub(crate) const STATUS_OK: u8 = 0;

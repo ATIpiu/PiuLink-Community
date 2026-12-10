@@ -678,6 +678,13 @@ internal sealed class MacHostRuntime : IDisposable
     internal Task<MacHostAccessSettings> ReadDeviceAccessAsync(CancellationToken cancellationToken) =>
         UpdateDeviceAccessAsync(request => $"device-access {request:D}", cancellationToken);
 
+    internal async Task<string> RevealDeviceAccessPasswordAsync(CancellationToken token)
+    {
+        var access = await UpdateDeviceAccessAsync(request => $"device-access-reveal-password {request:D}", token, includePassword: true);
+        return access.CurrentPassword is { Length: > 0 and <= 128 } password ? password
+            : throw new IOException("主机没有可查看的连接密码。历史密码可通过重新设置更新。");
+    }
+
     internal async Task<MacHostAccessSettings> SaveDeviceAccessAsync(bool enabled, string? password, CancellationToken cancellationToken)
     {
         var settings = await UpdateDeviceAccessAsync(request => $"device-access-set {request:D} " +
@@ -722,7 +729,7 @@ internal sealed class MacHostRuntime : IDisposable
             cancellationToken);
     }
 
-    private async Task<MacHostAccessSettings> UpdateDeviceAccessAsync(Func<Guid, string> command, CancellationToken cancellationToken)
+    private async Task<MacHostAccessSettings> UpdateDeviceAccessAsync(Func<Guid, string> command, CancellationToken cancellationToken, bool includePassword = false)
     {
         AccessReply reply;
         try
@@ -743,7 +750,7 @@ internal sealed class MacHostRuntime : IDisposable
                  string.IsNullOrWhiteSpace(device.Name) || device.Name.Length > 80 || device.Name.Any(char.IsControl)) ||
              trusted.Select(device => device.Fingerprint).Distinct(StringComparer.OrdinalIgnoreCase).Count() != trusted.Length))
             throw new IOException("主机返回了无效的受信设备列表。");
-        return settings;
+        return includePassword ? settings : settings with { CurrentPassword = null };
     }
 
     private static bool IsFingerprint(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);

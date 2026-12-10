@@ -173,6 +173,7 @@ public sealed partial class MainWindow : Window
             home.MaxWidth = 1040;
             AttachLinuxHomeHeader(home);
             home.Children.Add(CreateLinuxHomeSplitBody(controls));
+            home.Children.Add(CreateLinuxMicrophonePanel());
         }
         status.Classes.Add("hint");
         if (mac) status.Classes.Add("client-status-text");
@@ -997,9 +998,11 @@ public sealed partial class MainWindow : Window
         bool wantsClipboard = mac && profile.MacClipboardOptIn;
         bool canUseClipboard = wantsClipboard && MacStreamClipboard.IsAvailable;
         bool bundledMac = mac && string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledMacEngine, StringComparison.Ordinal);
+        bool bundledLinux = OperatingSystem.IsLinux() && string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledLinuxEngine, StringComparison.Ordinal);
+        bool canPrepareLinuxMic = bundledLinux && HostCompanionClient.LinuxMicrophoneCaptureAvailable;
         using var control = mac && (permit != null || displayId != null)
             ? await GameStreamSessionControl.ConnectAsync(endpoint, token)
-            : canUseClipboard || bundledMac ? await MacStreamClipboard.TryConnectAsync(endpoint, token) : null;
+            : canUseClipboard || bundledMac || canPrepareLinuxMic ? await MacStreamClipboard.TryConnectAsync(endpoint, token) : null;
         HostDisplay? display = null;
         if (displayId != null)
         {
@@ -1024,7 +1027,7 @@ public sealed partial class MainWindow : Window
                 }
                 else lease = await companion.PrepareAsync(control, display, profile, token, permit, registerForEngine: false);
             }
-            else if ((canUseClipboard || bundledMac) && control is not null)
+            else if ((canUseClipboard || bundledMac || canPrepareLinuxMic) && control is not null)
             {
                 lease = await MacStreamClipboard.TryPrepareStreamSessionAsync(companion, control, profile, token) ?? "";
                 canUseClipboard &= lease.Length != 0;
@@ -1091,6 +1094,7 @@ public sealed partial class MainWindow : Window
                 status.Text = $"{EngineName} 正在运行。本次串流设置未能保存。";
                 await LocalLog.WriteAsync("Could not save stream preferences: " + error.Message);
             }
+            await using var linuxMic = OperatingSystem.IsLinux() ? new LinuxMicrophoneSession(this, companion, control, lease, bundledLinux) : null;
             liveMode?.EnableSaving();
             if (canUseClipboard && control is not null && !string.IsNullOrEmpty(lease))
                 await WaitForStreamWithClipboardAsync(exit, companion.OpenClipboard(control, lease));
