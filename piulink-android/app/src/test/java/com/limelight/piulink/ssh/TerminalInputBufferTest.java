@@ -7,6 +7,18 @@ import java.util.Arrays;
 import static org.junit.Assert.*;
 
 public class TerminalInputBufferTest {
+    @Test public void sshPreservesMouseBytesAndUtf8TextInOrder() throws Exception {
+        SshConnection session = new SshConnection();
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        byte[] mouse = {0x1b, '[', 'M', 0x20, (byte) 0x84, 0x22};
+        session.sendBytes(output, mouse);
+        session.send(output, "中");
+        session.cancel();
+        session.sendBytes(output, mouse);
+        assertArrayEquals(new byte[]{0x1b, '[', 'M', 0x20, (byte) 0x84, 0x22,
+                (byte) 0xe4, (byte) 0xb8, (byte) 0xad}, output.toByteArray());
+    }
+
     @Test public void longUnicodePasteIsDeliveredInOrderWithoutChangingBytes() throws Exception {
         StringBuilder value = new StringBuilder();
         for (int i = 0; i < 30000; i++) value.append("中文");
