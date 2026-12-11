@@ -383,10 +383,26 @@ public sealed partial class MainWindow
                 },
             },
         };
+        var exportSkillLink = new Button
+        {
+            Content = "点击用 AI 导出诊断 Skill",
+            Template = HostMatteButtonTemplate,
+            FontSize = 11,
+            Foreground = HostBrush("#9AA6AE"),
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(8, 4),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, 14),
+            Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand),
+        };
+        ToolTip.SetTip(exportSkillLink, "导出便携式 AI 诊断 Skill 包 (piulink-diagnose-skill.zip)");
+        exportSkillLink.Click += async (_, _) => await ExportDiagnoseSkillAsync();
         var view = new ScrollViewer
         {
             Name = "HostMatteHome", HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Content = new Grid { MinHeight = 520, Children = { card } },
+            Content = new Grid { MinHeight = 520, Children = { card, exportSkillLink } },
         };
         return new HostMatteHome(view, readiness, readinessDot, hint, start, generate, generateText, showQr, revoke,
             session, disconnect, pairingPill, pairing, pairingText, permissions, permissionGuide, screenAccess, inputAccess, recheckAccess);
