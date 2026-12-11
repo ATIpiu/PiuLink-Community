@@ -43,7 +43,7 @@ function addressOf(host: string, port: number): socket.NetAddress {
 }
 
 // A TLS record can split either the length or the payload of an access message.
-class Inbox {
+export class Inbox {
   data: Uint8Array = new Uint8Array(0);
   error: boolean = false;
   wake?: () => void;
@@ -103,7 +103,7 @@ async function localApprovalRoute(tcp: socket.TCPSocket): Promise<boolean> {
   return false;
 }
 
-async function connectTcp(host: string, port: number): Promise<socket.TCPSocket> {
+export async function connectTcp(host: string, port: number): Promise<socket.TCPSocket> {
   const tcp = socket.constructTCPSocketInstance();
   try {
     await tcp.bind({ address: host.includes(':') ? '::' : '0.0.0.0', family: host.includes(':') ? 2 : 1, port: 0 });

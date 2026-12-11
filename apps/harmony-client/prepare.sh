@@ -15,7 +15,8 @@ git apply "$port/auto-codec.patch"
 git apply "$port/invite-ux.patch"
 git apply "$port/direct-desktop-launcher.patch"
 "${PYTHON:-python3}" "$port/prepare-key-mapping.py" "$PWD"
-cp -- "$port/DeviceAccess.ets" entry/src/main/ets/service/
+git apply "$port/host-devices.patch"
+cp -- "$port/UsbCompanionMicrophone.ets" "$port/DeviceAccess.ets" entry/src/main/ets/service/
 cp -- "$port/AccessPrompt.ets" entry/src/main/ets/components/
 core="$port/../../engines/rust/integration"
 native=nativelib/src/main/cpp
