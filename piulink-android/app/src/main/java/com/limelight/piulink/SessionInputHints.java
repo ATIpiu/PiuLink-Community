@@ -16,7 +16,7 @@ public final class SessionInputHints {
         void viewportPosition(float x, float y, boolean caret, long requestedAt);
     }
     private final Context context;
-    private final String host, session, hostId;
+    private final String host, session, hostId, requestedMicrophoneBackend;
     private final Listener listener;
     private final java.security.cert.X509Certificate certificate;
     private com.limelight.nvstream.http.NvHTTP paired;
@@ -28,9 +28,10 @@ public final class SessionInputHints {
     private boolean trackCaret, trackPointer, geometryUnsupported;
     private int geometryGeneration;
 
-    public SessionInputHints(Context context, String host, String session, String hostId, java.security.cert.X509Certificate certificate, Listener listener) {
+    public SessionInputHints(Context context, String host, String session, String hostId, java.security.cert.X509Certificate certificate, String requestedMicrophoneBackend, Listener listener) {
         this.context = context.getApplicationContext();
         this.certificate = certificate;
+        this.requestedMicrophoneBackend = requestedMicrophoneBackend;
         this.hostId = hostId;
         this.host = host; this.session = session; this.listener = listener;
     }
@@ -150,14 +151,25 @@ public final class SessionInputHints {
     };
     private boolean pendingTap;
 
+    static Boolean microphoneSupported(org.json.JSONObject status, String requestedBackend) {
+        if (status == null) return null;
+        Boolean supported = status.opt("supported") instanceof Boolean ? (Boolean)status.opt("supported") : null;
+        if (requestedBackend == null || Boolean.FALSE.equals(supported)) return supported;
+        org.json.JSONArray offered = status.optJSONArray("backends");
+        if (offered == null) return false;
+        for (int i = 0; i < offered.length(); i++) {
+            if (requestedBackend.equals(offered.opt(i))) return true;
+        }
+        return false;
+    }
+
     private final Runnable poll = new Runnable() {
         public void run() {
             if (!running) return;
             int epoch = generation;
             worker.execute(() -> {
                 org.json.JSONObject status = read("virtualMicrophoneUse");
-                Boolean supported = status != null && status.opt("supported") instanceof Boolean
-                        ? (Boolean)status.opt("supported") : null;
+                Boolean supported = microphoneSupported(status, requestedMicrophoneBackend);
                 ui.post(() -> {
                     if (!running || generation != epoch) return;
                     listener.microphoneUse(status != null && status.optBoolean("active"), supported, true);

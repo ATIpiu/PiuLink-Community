@@ -700,7 +700,7 @@ public class NvHTTP {
     }
 
     public static boolean supportsRequestedGamepad(String requested, String advertised) {
-        if (!("auto".equals(requested) || "x360".equals(requested) || "ds4".equals(requested)) ||
+        if (!("auto".equals(requested) || "x360".equals(requested) || "ds4".equals(requested) || "ds5".equals(requested)) ||
                 advertised == null) return false;
         for (String mode : advertised.split(",")) {
             if (requested.equals(mode.trim())) return true;

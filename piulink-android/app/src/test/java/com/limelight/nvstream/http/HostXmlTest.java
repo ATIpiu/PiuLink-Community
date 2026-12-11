@@ -18,6 +18,9 @@ public class HostXmlTest {
         assertFalse(NvHTTP.supportsRequestedGamepad("ds4", "none"));
         assertFalse(NvHTTP.supportsRequestedGamepad("auto", null));
         assertFalse(NvHTTP.supportsRequestedGamepad("invalid", "invalid"));
+        assertTrue(NvHTTP.supportsRequestedGamepad("ds5", "auto, ds5"));
+        assertFalse(NvHTTP.supportsRequestedGamepad("ds5", "auto,x360,ds4"));
+        assertFalse(NvHTTP.supportsRequestedGamepad("ds5", null));
     }
 
     @Test

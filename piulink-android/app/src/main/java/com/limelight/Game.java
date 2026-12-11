@@ -838,7 +838,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         String sessionId = getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION);
         if (sessionId != null && serverCert != null) {
-            inputHints = new com.limelight.piulink.SessionInputHints(this, host, sessionId, pcUuid, serverCert,
+            inputHints = new com.limelight.piulink.SessionInputHints(this, host, sessionId, pcUuid, serverCert, prefConfig.requestedMicrophoneBackend,
                     new com.limelight.piulink.SessionInputHints.Listener() {
                         public boolean canShowKeyboard() { return UiHelper.isTouchscreenClient(Game.this) && canAutoShowKeyboard(); }
                         public void showKeyboard() { openSoftwareKeyboard(true); }
@@ -862,7 +862,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                                     (supported != null && !supported.equals(hostMicrophoneSupported));
                             if (checked) microphoneStatusChecked = true;
                             if (supported != null) hostMicrophoneSupported = supported;
-                            if (Boolean.FALSE.equals(hostMicrophoneSupported)) {
+                            if (!hostMicAvailable()) {
                                 hostUsingMicrophone = false;
                                 if (micPermissionPending || remoteMic != null) stopRemoteMicrophone();
                                 updateMicControls();
@@ -3121,7 +3121,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             stopRemoteMicrophone();
             return;
         }
-        if (Boolean.FALSE.equals(hostMicrophoneSupported)) {
+        if (!hostMicAvailable()) {
             showMicMessage(R.string.mic_host_unavailable);
             return;
         }
@@ -3179,7 +3179,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private void startGrantedMicrophone() {
         if (!micPermissionPending || !micPermissionGranted || !activityResumed || !hasWindowFocus() ||
-                Boolean.FALSE.equals(hostMicrophoneSupported)) return;
+                !hostMicAvailable()) return;
         micPermissionPending = micPermissionGranted = false;
         updatePipAutoEnter();
         if (!connected || leavingStream || isFinishing() || inPictureInPicture()) {
@@ -3189,12 +3189,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         String micHost = getIntent().getStringExtra(EXTRA_HOST);
         int micPort = com.limelight.piulink.access.DeviceAccessFlow.companionPort(this, getIntent().getStringExtra(EXTRA_PC_UUID), micHost);
         remoteMic = new RemoteMicrophone(this, micHost, micPort,
-                getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION), serverCert, new RemoteMicrophone.Listener() {
-            public void onReady(RemoteMicrophone source, String device) {
+                getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION), serverCert, prefConfig.requestedMicrophoneBackend, new RemoteMicrophone.Listener() {
+            public void onReady(RemoteMicrophone source, String device, String backend) {
                 runOnUiThread(() -> {
                     if (source != remoteMic) return;
                     micDevice = device;
-                    micMessage = getString(R.string.mic_destination, device);
+                    micMessage = !"usbip".equals(backend) && !"wasapi".equals(backend) ? getString(R.string.mic_destination, device) :
+                            getString(R.string.mic_destination_backend, device, "usbip".equals(backend) ? "USB/IP" : "WASAPI");
                     if (!streamMenuOpen) Toast.makeText(Game.this, micMessage, Toast.LENGTH_LONG).show();
                     updateMicControls();
                 });
@@ -3228,6 +3229,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (!streamMenuOpen) Toast.makeText(this, message, Toast.LENGTH_LONG).show();
     }
 
+    private boolean hostMicAvailable() {
+        return prefConfig.requestedMicrophoneBackend == null
+                ? !Boolean.FALSE.equals(hostMicrophoneSupported) : Boolean.TRUE.equals(hostMicrophoneSupported);
+    }
+
     private void updateMicControls() {
         if (micButton == null) return;
         int label = micPermissionPending ? R.string.mic_wait_permission : remoteMic == null ? R.string.mic_enable
@@ -3237,7 +3243,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         } else micButton.setText(label);
         micButton.setContentDescription(getString(label));
         micButton.setSelected(micDevice != null);
-        boolean available = !Boolean.FALSE.equals(hostMicrophoneSupported);
+        boolean available = hostMicAvailable();
         micButton.setEnabled(available && connected && microphoneStatusChecked);
         CharSequence detail = !available ? getString(R.string.mic_host_unavailable)
                 : connected && !microphoneStatusChecked ? getString(R.string.mic_checking_host) : micMessage;

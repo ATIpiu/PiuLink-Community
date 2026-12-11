@@ -20,7 +20,7 @@ public class MicrophoneWireTest {
     @Test public void upgradePreservesChineseNameAndLeavesFirstAcknowledgementForAudio() throws Exception {
         ByteArrayOutputStream request = new ByteArrayOutputStream();
         InputStream input = ascii(ACCEPT + (char)1);
-        assertEquals(NAME, MicrophoneWire.open(input, request, ID, "[::1]:48011"));
+        assertEquals(NAME, MicrophoneWire.open(input, request, ID, "[::1]:48011", null).name);
         assertTrue(request.toString("US-ASCII").contains("Host: [::1]:48011\r\n"));
         assertTrue(request.toString("US-ASCII").endsWith("X-PiuLink-Session: " + ID + "\r\n\r\n"));
         MicrophoneWire.readAck(input);
@@ -30,15 +30,29 @@ public class MicrophoneWireTest {
     @Test public void rejectedHostsAndMalformedUpgradesDoNotStartCapture() {
         for (int code : new int[] {400,403,404,409,503}) {
             MicrophoneWire.Rejected error = assertThrows(MicrophoneWire.Rejected.class, () ->
-                    MicrophoneWire.open(ascii("HTTP/1.1 " + code + " Error\r\n"), new ByteArrayOutputStream(), ID, "localhost"));
+                    MicrophoneWire.open(ascii("HTTP/1.1 " + code + " Error\r\n"), new ByteArrayOutputStream(), ID, "localhost", null));
             assertEquals(code, error.status);
         }
         for (String bad : new String[] { ACCEPT.replace("Connection: Upgrade\r\n", ""), ACCEPT.replace("microphone-v1","microphone-v99"),
                 ACCEPT.replace("X-PiuLink-Input:", "Other:"), ACCEPT.replace("\r\n","\n") })
-            assertThrows(IOException.class, () -> MicrophoneWire.open(ascii(bad), new ByteArrayOutputStream(), ID, "localhost"));
+            assertThrows(IOException.class, () -> MicrophoneWire.open(ascii(bad), new ByteArrayOutputStream(), ID, "localhost", null));
         ByteArrayOutputStream sent = new ByteArrayOutputStream();
-        assertThrows(IOException.class, () -> MicrophoneWire.open(ascii(ACCEPT), sent, "broken", "localhost"));
+        assertThrows(IOException.class, () -> MicrophoneWire.open(ascii(ACCEPT), sent, "broken", "localhost", null));
         assertEquals(0, sent.size());
+    }
+
+    @Test public void explicitUsbIpRequiresTheSelectedBackendInTheUpgrade() throws Exception {
+        String usb = ACCEPT.replace("X-PiuLink-Input:", "X-PiuLink-Microphone-Backend: usbip\r\nX-PiuLink-Input:");
+        ByteArrayOutputStream request = new ByteArrayOutputStream();
+        MicrophoneWire.Destination destination = MicrophoneWire.open(ascii(usb), request, ID, "localhost", "usbip");
+        assertEquals(NAME, destination.name);
+        assertEquals("usbip", destination.backend);
+        assertTrue(request.toString("US-ASCII").contains("X-PiuLink-Microphone-Backend: usbip\r\n"));
+        for (String other : new String[]{ACCEPT, usb.replace("Backend: usbip", "Backend: wasapi")}) {
+            assertThrows(MicrophoneWire.Rejected.class, () ->
+                    MicrophoneWire.open(ascii(other), new ByteArrayOutputStream(), ID, "localhost", "usbip"));
+        }
+        assertNull(MicrophoneWire.open(ascii(ACCEPT), new ByteArrayOutputStream(), ID, "localhost", null).backend);
     }
 
     @Test public void frameHasTwentyMillisecondsOfSignedLittleEndianSamples() {

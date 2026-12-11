@@ -172,9 +172,15 @@
     </string-array>
     <string-array name="host_gamepad_names">
         <item>@string/gamepad_mode_host</item><item>@string/gamepad_mode_auto</item>
-        <item>Xbox 360</item><item>DualShock 4</item>
+        <item>Xbox 360</item><item>DualShock 4</item><item>DualSense (USB/IP)</item>
     </string-array>
     <string-array name="host_gamepad_values" translatable="false">
-        <item>host</item><item>auto</item><item>x360</item><item>ds4</item>
+        <item>host</item><item>auto</item><item>x360</item><item>ds4</item><item>ds5</item>
+    </string-array>
+    <string-array name="microphone_backend_names">
+        <item>@string/gamepad_mode_host</item><item>USB/IP</item><item>WASAPI</item>
+    </string-array>
+    <string-array name="microphone_backend_values" translatable="false">
+        <item>host</item><item>usbip</item><item>wasapi</item>
     </string-array>
 </resources>

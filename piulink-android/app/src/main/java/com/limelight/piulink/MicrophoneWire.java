@@ -19,7 +19,19 @@ final class MicrophoneWire {
         Rejected(int status) { super("Host response " + status); this.status = status; }
     }
 
-    static String open(InputStream input, OutputStream output, String session, String host) throws IOException {
+    static final class Destination {
+        final String name, backend;
+
+        Destination(String name, String backend) {
+            this.name = name;
+            this.backend = backend;
+        }
+    }
+
+    static Destination open(InputStream input, OutputStream output, String session, String host,
+                            String requestedBackend) throws IOException {
+        if (requestedBackend != null && !"usbip".equals(requestedBackend) && !"wasapi".equals(requestedBackend))
+            throw new IOException("Invalid microphone backend");
         try {
             if (session == null || !UUID.fromString(session).toString().equalsIgnoreCase(session))
                 throw new IOException("Missing stream session");
@@ -29,7 +41,8 @@ final class MicrophoneWire {
             if (host.charAt(i) <= 32 || host.charAt(i) >= 127) throw new IOException("Invalid host");
         }
         String header = "GET /v1/microphone HTTP/1.1\r\nHost: " + host + "\r\nConnection: Upgrade\r\n" +
-                "Upgrade: " + PROTOCOL + "\r\nX-PiuLink-Session: " + session + "\r\n\r\n";
+                "Upgrade: " + PROTOCOL + "\r\nX-PiuLink-Session: " + session + "\r\n" +
+                (requestedBackend == null ? "" : "X-PiuLink-Microphone-Backend: " + requestedBackend + "\r\n") + "\r\n";
         output.write(header.getBytes(StandardCharsets.US_ASCII));
         output.flush();
         String[] status = readLine(input).split(" ", 3);
@@ -37,12 +50,13 @@ final class MicrophoneWire {
             throw new IOException("Invalid microphone response");
         int code = Integer.parseInt(status[1]);
         if (code != 101) throw new Rejected(code);
-        String name = null;
+        String name = null, backend = null;
         boolean upgraded = false, connection = false;
         for (int i = 0; i < 16; i++) {
             String line = readLine(input);
             if (line.isEmpty()) {
-                if (upgraded && connection && name != null && !name.isEmpty()) return name;
+                if (requestedBackend != null && !requestedBackend.equals(backend)) throw new Rejected(503);
+                if (upgraded && connection && name != null && !name.isEmpty()) return new Destination(name, backend);
                 break;
             }
             int pos = line.indexOf(':');
@@ -50,6 +64,10 @@ final class MicrophoneWire {
             String key = line.substring(0, pos), value = line.substring(pos + 1).trim();
             if (key.equalsIgnoreCase("Upgrade")) upgraded = PROTOCOL.equals(value);
             if (key.equalsIgnoreCase("Connection")) connection = "Upgrade".equalsIgnoreCase(value);
+            if (key.equalsIgnoreCase("X-PiuLink-Microphone-Backend")) {
+                if (backend != null) throw new IOException("Duplicate microphone backend");
+                backend = value;
+            }
             if (key.equalsIgnoreCase("X-PiuLink-Input")) {
                 ByteString decoded = ByteString.decodeBase64(value);
                 if (decoded == null) throw new IOException("Invalid device name");

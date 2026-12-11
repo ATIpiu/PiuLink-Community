@@ -387,6 +387,13 @@
     <!-- 7. 主机、网络与更新 (Host & Remote Playback) -->
     <PreferenceCategory android:title="@string/settings_host_label"
         android:key="category_host_settings">
+        <com.limelight.preferences.TvListPreference
+            android:key="host_microphone_backend"
+            android:title="@string/microphone_backend_title"
+            android:summary="@string/microphone_backend_summary"
+            android:entries="@array/microphone_backend_names"
+            android:entryValues="@array/microphone_backend_values"
+            android:defaultValue="host" />
         <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_host_audio"
             android:title="@string/title_checkbox_host_audio"

@@ -32,12 +32,12 @@ import javax.net.ssl.SSLSocket;
 /** One explicitly enabled foreground microphone. A stopped instance is never reused. */
 public final class RemoteMicrophone {
     public interface Listener {
-        void onReady(RemoteMicrophone source, String recordingDevice);
+        void onReady(RemoteMicrophone source, String recordingDevice, String backend);
         void onStopped(RemoteMicrophone source, int message);
     }
 
     private final Context context;
-    private final String host, session;
+    private final String host, session, requestedBackend;
     private final int port;
     private final X509Certificate pinnedHost;
     private final Listener listener;
@@ -47,12 +47,13 @@ public final class RemoteMicrophone {
     private volatile AudioRecord activeRecorder;
     private final AtomicLong acknowledged = new AtomicLong();
 
-    public RemoteMicrophone(Context context, String host, int port, String session, X509Certificate pinnedHost, Listener listener) {
+    public RemoteMicrophone(Context context, String host, int port, String session, X509Certificate pinnedHost, String requestedBackend, Listener listener) {
         this.context = context.getApplicationContext();
         this.host = host;
         this.port = port;
         this.session = session;
         this.pinnedHost = pinnedHost;
+        this.requestedBackend = requestedBackend;
         this.listener = listener;
     }
 
@@ -95,7 +96,7 @@ public final class RemoteMicrophone {
                 String authority = (address.contains(":") ? "[" + address + "]" : address) + ":" + port;
                 InputStream input = tls.getInputStream();
                 OutputStream output = tls.getOutputStream();
-                String device = MicrophoneWire.open(input, output, session, authority);
+                MicrophoneWire.Destination device = MicrophoneWire.open(input, output, session, authority, requestedBackend);
                 tls.setSoTimeout(5000);
                 if (!stopped) capture(input, output, device);
             }
@@ -131,7 +132,7 @@ public final class RemoteMicrophone {
     private static final class CaptureFailure extends Exception { }
 
     @SuppressLint("MissingPermission")
-    private void capture(InputStream input, OutputStream output, String device) throws Exception {
+    private void capture(InputStream input, OutputStream output, MicrophoneWire.Destination device) throws Exception {
         AudioManager audio = (AudioManager)context.getSystemService(Context.AUDIO_SERVICE);
         if (context.checkCallingOrSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
                 audio == null || audio.isMicrophoneMute()) throw new CaptureFailure();
@@ -198,11 +199,11 @@ public final class RemoteMicrophone {
         }
     }
 
-    private void readAcknowledgements(InputStream input, String device) {
+    private void readAcknowledgements(InputStream input, MicrophoneWire.Destination device) {
         try {
             MicrophoneWire.readAck(input);
             acknowledged.set(1);
-            if (!stopped) listener.onReady(this, device);
+            if (!stopped) listener.onReady(this, device.name, device.backend);
             while (!stopped) {
                 MicrophoneWire.readAck(input);
                 acknowledged.addAndGet(MicrophoneWire.ACK_INTERVAL);

@@ -627,5 +627,8 @@
     <string name="gamepad_mode_auto">Match connected controller</string>
     <string name="gamepad_mode_unavailable">The host did not offer the requested gamepad mode. Using host settings.</string>
     <string name="mic_checking_host">Checking host microphone availability…</string>
+    <string name="microphone_backend_title">Host microphone backend</string>
+    <string name="microphone_backend_summary">Use the host default or require a specific virtual microphone backend.</string>
+    <string name="mic_destination_backend">Sharing with %1$s (%2$s)</string>
 </resources>
 

@@ -9,6 +9,17 @@ import java.nio.file.Paths;
 import static org.junit.Assert.*;
 
 public class CompanionContractTest {
+    @Test public void explicitMicrophoneBackendsRequirePairedHostSupport() throws Exception {
+        JSONObject legacy = new JSONObject().put("active", true);
+        assertNull(SessionInputHints.microphoneSupported(legacy, null));
+        assertEquals(Boolean.FALSE, SessionInputHints.microphoneSupported(legacy, "usbip"));
+        JSONObject offered = new JSONObject().put("supported", true).put("backends", new JSONArray().put("usbip"));
+        assertEquals(Boolean.TRUE, SessionInputHints.microphoneSupported(offered, "usbip"));
+        assertEquals(Boolean.FALSE, SessionInputHints.microphoneSupported(offered, "wasapi"));
+        offered.put("supported", false);
+        assertEquals(Boolean.FALSE, SessionInputHints.microphoneSupported(offered, "usbip"));
+    }
+
     @Test public void liveCaptureRequiresTheHostToAcknowledgeTheRequestedOutput() throws Exception {
         DisplayInventoryClient.Display main = new DisplayInventoryClient.Display(0, "macos:1", "Studio", true, false, 1920, 1080, true);
         DisplayInventoryClient.Display side = new DisplayInventoryClient.Display(1, "macos:2", "Studio", false, false, 1440, 900, false);
