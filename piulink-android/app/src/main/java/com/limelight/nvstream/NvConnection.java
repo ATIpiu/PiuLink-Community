@@ -719,9 +719,27 @@ public class NvConnection {
                     if (ret != 0) {
                         // LiStartConnection() failed, so the caller is not expected
                         // to stop the connection themselves. We need to release their
-                        // semaphore count for them.
+                        // semaphore count for them, and cancel any pending Host session
+                        // so the Host does not remain wedged waiting for RTSP timeout.
                         MoonBridge.setNetworkHandle(0);
                         MoonBridge.cleanupBridge();
+                        if (ownsHostSession && selectedHostAppId != 0) {
+                            ownsHostSession = false;
+                            final int failedAppId = selectedHostAppId;
+                            final long failedLanHandle = directLanNetworkHandle;
+                            new Thread(() -> {
+                                try {
+                                    NvHTTP cleanupHttp = new NvHTTP(context.serverAddress, context.httpsPort,
+                                            uniqueId, context.serverCert, cryptoProvider);
+                                    if (failedLanHandle != 0) {
+                                        NetHelper.bindToDirectLocalNetwork(appContext, cleanupHttp, context.serverAddress.address);
+                                    }
+                                    cleanupHttp.quitAppIfCurrent(failedAppId);
+                                } catch (IOException | XmlPullParserException cleanupError) {
+                                    LimeLog.warning("Startup failed; Host session cancel failed: " + cleanupError.getMessage());
+                                }
+                            }, "PiuLink Failed Startup Cancel").start();
+                        }
                         return;
                     }
                     established = true;

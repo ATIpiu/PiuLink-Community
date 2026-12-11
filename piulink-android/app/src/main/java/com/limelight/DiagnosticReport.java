@@ -179,6 +179,7 @@ public final class DiagnosticReport {
         if (message == null || message.isEmpty()) return null;
         String lower = message.toLowerCase(Locale.ROOT);
         if (lower.contains("timed out") || lower.contains("timeout")) return "timeout";
+        if (lower.contains("cancelled") || lower.contains("canceled")) return "cancelled";
         if (lower.contains("http 404") || lower.contains("offline")) return "offline";
         if (lower.contains("authentication failed") || lower.contains("http 401") || lower.contains("http 403")
                 || lower.contains("rejected") || lower.contains("signature") || lower.contains("ticket"))
@@ -187,6 +188,7 @@ public final class DiagnosticReport {
         if (lower.contains("tls") || lower.contains("ssl") || lower.contains("certificate")) return "tls";
         if (lower.contains("no direct udp candidates") || lower.contains("no usable remote udp candidates")
                 || lower.contains("ice signaling unavailable") || lower.contains("direct ice checks failed")
+                || lower.contains("start forwarders") || lower.contains("address already in use")
                 || lower.contains("unreachable") || lower.contains("network") || lower.contains("bind socket"))
             return "unreachable";
         if (lower.contains("invalid") || lower.contains("http ") || lower.contains("protocol")) return "protocol";

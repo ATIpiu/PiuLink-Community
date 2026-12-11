@@ -31,7 +31,7 @@ public sealed record HostInvite(string Room, Guid HostId, string ServiceBase = H
         return uri.GetLeftPart(UriPartial.Authority) + "/piulink/";
     }
     internal static readonly HttpClient DirectoryClient = new(new HttpClientHandler { AllowAutoRedirect = false })
-        { Timeout = TimeSpan.FromSeconds(6), MaxResponseContentBufferSize = 4096 };
+        { Timeout = TimeSpan.FromSeconds(10), MaxResponseContentBufferSize = 4096 };
     private static readonly HttpClient Direct = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
         { Timeout = TimeSpan.FromSeconds(3), MaxResponseContentBufferSize = 32768 };
 

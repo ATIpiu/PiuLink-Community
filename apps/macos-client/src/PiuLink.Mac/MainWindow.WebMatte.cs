@@ -31,6 +31,12 @@ public sealed partial class MainWindow
     private object? webHostTrusted;
     private object? webHostSettings;
     private string webLogsText = "";
+    private sealed record WebStreamExtras(
+        bool AutoMicrophoneOnDemand = false,
+        bool ClipboardPrivacyFilter = true,
+        bool VirtualFileDrag = true);
+    private Dictionary<string, WebStreamExtras>? webStreamExtras;
+    private string WebStreamExtrasPath => Path.Combine(Path.GetDirectoryName(repository.FilePath)!, "matte-stream-extras.json");
     private bool CanShowWebMattePrompt => webMatte is { IsVisible: true, IsOperational: true };
 
     private bool CanUseWebApps(HostProfile? host) =>
@@ -63,6 +69,7 @@ public sealed partial class MainWindow
 
     private void RefreshWebMatte()
     {
+        refreshMacSettingsSummary?.Invoke();
         if (webMatte == null) return;
         var host = hosts.SelectedIndex >= 0 && hosts.SelectedIndex < saved.Count ? saved[hosts.SelectedIndex] : null;
         string? Text(ComboBox control) => OptionValue(control.SelectedItem);
@@ -74,6 +81,8 @@ public sealed partial class MainWindow
             MacAddress = h.MacAddress ?? ""
         };
         var currentStatus = status.Text ?? "";
+        var profile = host?.StreamSettings ?? StreamProfile.Default;
+        var extras = ReadWebStreamExtras(host?.Id);
         webMatte.Update(new
         {
             Selected = host == null ? null : Device(host),
@@ -149,10 +158,24 @@ public sealed partial class MainWindow
                 HostGamepad = Text(hostGamepad), HostMicrophone = Text(hostMicrophone),
                 Codec = Text(codec), DisplayMode = Text(displayMode), AudioMode = Text(audioMode),
                 Hdr = hdr.IsChecked == true, Yuv444 = yuv444.IsChecked == true,
+                ColorRange = profile.ColorRange,
+                DisplayScalePercent = profile.DisplayScalePercent,
+                ContentAdaptive = profile.ContentAdaptive,
+                HoldQualityOnLoss = profile.HoldQualityOnLoss,
+                GatherWindows = profile.GatherWindows,
                 DesktopMouse = desktopMouse.IsChecked == true, Vsync = vsync.IsChecked == true,
                 FramePacing = framePacing.IsChecked == true, AudioOnHost = audioOnHost.IsChecked == true,
                 MuteOnBlur = muteOnBlur.IsChecked == true, MultipleGamepads = multipleGamepads.IsChecked == true,
-                MacClipboard = macClipboard.IsChecked == true, SharedRust = sharedRustReceiver.IsChecked == true,
+                CaptureSystemKeys = profile.CaptureSystemKeys,
+                AutoMicrophoneOnDemand = extras.AutoMicrophoneOnDemand,
+                BackgroundGamepad = profile.BackgroundGamepad,
+                SwapGamepadFaceButtons = profile.SwapGamepadFaceButtons,
+                GamepadDeadzonePercent = profile.GamepadDeadzonePercent,
+                MacClipboard = macClipboard.IsChecked == true,
+                ShareClipboard = profile.ShareClipboard,
+                ClipboardPrivacyFilter = extras.ClipboardPrivacyFilter,
+                VirtualFileDrag = extras.VirtualFileDrag,
+                SharedRust = sharedRustReceiver.IsChecked == true,
                 DisplayId = (hostDisplay.SelectedItem as DisplayChoice)?.Id ?? "",
                 EnginePath = engine.Text ?? "",
             },
@@ -269,7 +292,7 @@ public sealed partial class MainWindow
                 case "host":
                 case "host-console":
                     if (IsAppStoreBuild) return;
-                    OpenWebModal("settings", "security", "host");
+                    OpenWebModal("settings", "stream", "host", "security");
                     await RefreshWebHostSettingsAsync();
                     return;
                 case "host-toggle":
@@ -444,11 +467,7 @@ public sealed partial class MainWindow
                 case "save-settings":
                     if (hosts.SelectedIndex >= 0 && command.TryGetProperty("draft", out var draft) && draft.ValueKind == JsonValueKind.Object)
                     {
-                        await Run(async () =>
-                        {
-                            ApplyWebStreamSettings(draft);
-                            await SaveStreamSettings();
-                        });
+                        await Run(() => ApplyAndSaveWebStreamSettingsAsync(draft));
                     }
                     return;
                 case "logs":
@@ -567,7 +586,7 @@ public sealed partial class MainWindow
                     if (openMacHostFiles != null) { OpenWebModal(""); openMacHostFiles(); }
                     return;
                 case "host-displays":
-                    OpenWebModal("settings", "display", "host");
+                    OpenWebModal("settings", "stream", "host", "display");
                     await RefreshWebHostSettingsAsync();
                     return;
             }
@@ -784,13 +803,74 @@ public sealed partial class MainWindow
     private static double Coordinate(JsonElement data, string key) =>
         data.TryGetProperty(key, out var value) && value.TryGetDouble(out var coordinate) ? coordinate : 0;
 
-    private void ApplyWebStreamSettings(JsonElement draft)
+    private Dictionary<string, WebStreamExtras> LoadWebStreamExtrasMap()
     {
-        var profile = ReadStreamSettings(SelectedHost());
+        if (webStreamExtras != null) return webStreamExtras;
+        try
+        {
+            if (File.Exists(WebStreamExtrasPath))
+            {
+                var loaded = JsonSerializer.Deserialize<Dictionary<string, WebStreamExtras>>(File.ReadAllText(WebStreamExtrasPath));
+                if (loaded != null)
+                {
+                    webStreamExtras = new Dictionary<string, WebStreamExtras>(loaded, StringComparer.OrdinalIgnoreCase);
+                    return webStreamExtras;
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            _ = LocalLog.WriteAsync("Could not load the client extra stream preferences.");
+        }
+        webStreamExtras = new Dictionary<string, WebStreamExtras>(StringComparer.OrdinalIgnoreCase);
+        return webStreamExtras;
+    }
+
+    private WebStreamExtras ReadWebStreamExtras(Guid? hostId)
+    {
+        if (hostId is null) return new WebStreamExtras();
+        return LoadWebStreamExtrasMap().TryGetValue(hostId.Value.ToString("D"), out var extras)
+            ? extras
+            : new WebStreamExtras();
+    }
+
+    private void SaveWebStreamExtras(Guid hostId, WebStreamExtras extras)
+    {
+        var map = LoadWebStreamExtrasMap();
+        map[hostId.ToString("D")] = extras;
+        var path = WebStreamExtrasPath;
+        var temporary = path + "-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(temporary, JsonSerializer.Serialize(map));
+            File.Move(temporary, path, overwrite: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            _ = LocalLog.WriteAsync("Could not save the client extra stream preferences.");
+        }
+        finally
+        {
+            try { File.Delete(temporary); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    private async Task ApplyAndSaveWebStreamSettingsAsync(JsonElement draft)
+    {
+        var host = SelectedHost();
+        var profile = ReadStreamSettings(host);
+        var currentExtras = ReadWebStreamExtras(host.Id);
         string Value(string key, string current) => draft.TryGetProperty(key, out var value) &&
             value.ValueKind == JsonValueKind.String && value.GetString() is { } text && text.Length <= 64 ? text : current;
-        int Integer(string key, int current) =>
-            int.TryParse(Value(key, current.ToString()), out var number) ? number : current;
+        int Integer(string key, int current)
+        {
+            if (!draft.TryGetProperty(key, out var value)) return current;
+            if (value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number)) return number;
+            if (value.ValueKind == JsonValueKind.String && int.TryParse(value.GetString(), out var parsed)) return parsed;
+            return current;
+        }
         bool Flag(string key, bool current) => draft.TryGetProperty(key, out var value) &&
             value.ValueKind is JsonValueKind.True or JsonValueKind.False ? value.GetBoolean() : current;
         var mode = Value("bitrateMode", profile.AutoBitrate ? profile.AutoBitratePreference : "fixed");
@@ -805,12 +885,22 @@ public sealed partial class MainWindow
             HostMicrophone = Value("hostMicrophone", profile.HostMicrophone),
             AudioConfiguration = Value("audioMode", profile.AudioConfiguration),
             EnableHdr = Flag("hdr", profile.EnableHdr), EnableYuv444 = Flag("yuv444", profile.EnableYuv444),
+            ColorRange = Value("colorRange", profile.ColorRange),
+            DisplayScalePercent = Integer("displayScalePercent", profile.DisplayScalePercent),
+            ContentAdaptive = Flag("contentAdaptive", profile.ContentAdaptive),
+            HoldQualityOnLoss = Flag("holdQualityOnLoss", profile.HoldQualityOnLoss),
+            GatherWindows = Flag("gatherWindows", profile.GatherWindows),
             DesktopMouseMode = Flag("desktopMouse", profile.DesktopMouseMode), EnableVsync = Flag("vsync", profile.EnableVsync),
             FramePacing = Flag("framePacing", profile.FramePacing),
             PlayAudioOnHost = Flag("audioOnHost", profile.PlayAudioOnHost),
             MuteOnFocusLoss = Flag("muteOnBlur", profile.MuteOnFocusLoss),
             MultiController = Flag("multipleGamepads", profile.MultiController),
+            CaptureSystemKeys = Value("captureSystemKeys", profile.CaptureSystemKeys),
+            BackgroundGamepad = Flag("backgroundGamepad", profile.BackgroundGamepad),
+            SwapGamepadFaceButtons = Flag("swapGamepadFaceButtons", profile.SwapGamepadFaceButtons),
+            GamepadDeadzonePercent = Math.Clamp(Integer("gamepadDeadzonePercent", profile.GamepadDeadzonePercent), 0, 20),
             MacClipboardOptIn = OperatingSystem.IsMacOS() ? Flag("macClipboard", profile.MacClipboardOptIn) : profile.MacClipboardOptIn,
+            ShareClipboard = Flag("shareClipboard", profile.ShareClipboard),
             MacSharedRustReceiver = Flag("sharedRust", profile.MacSharedRustReceiver != false),
             AutoBitrate = mode != "fixed", AutoBitratePreference = mode == "fixed" ? profile.AutoBitratePreference : mode,
         };
@@ -821,5 +911,18 @@ public sealed partial class MainWindow
             engine.Text = engineText.Trim();
         next.Validate();
         ApplyStreamSettings(next);
+        var nextExtras = currentExtras with
+        {
+            AutoMicrophoneOnDemand = Flag("autoMicrophoneOnDemand", currentExtras.AutoMicrophoneOnDemand),
+            ClipboardPrivacyFilter = Flag("clipboardPrivacyFilter", currentExtras.ClipboardPrivacyFilter),
+            VirtualFileDrag = Flag("virtualFileDrag", currentExtras.VirtualFileDrag),
+        };
+        var displayId = hostDisplay.SelectedItem is DisplayChoice choice ? choice.Id : host.DisplayId;
+        var updated = saved.Select(item => item.Id == host.Id ? item with { StreamSettings = next, DisplayId = displayId } : item).ToList();
+        await repository.SaveAsync(updated, lifetime.Token);
+        saved = updated;
+        SaveWebStreamExtras(host.Id, nextExtras);
+        refreshMacSettingsSummary?.Invoke();
+        status.Text = $"已保存「{host.Name}」的串流设置，下次连接生效。";
     }
 }

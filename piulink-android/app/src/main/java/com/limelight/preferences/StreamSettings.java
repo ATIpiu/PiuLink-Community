@@ -53,25 +53,25 @@ public class StreamSettings extends ThemedActivity {
     private static final String ARG_SELECTED_SECTION = "selected_section";
 
     private static final String[] SECTION_KEYS = {
-            "category_advanced_settings",
             "category_basic_settings",
             "category_input_settings",
             "category_audio_settings",
             "category_gamepad_settings",
             "category_onscreen_controls",
+            "category_host_settings",
             "category_ui_settings",
-            "category_host_settings"
+            "category_advanced_settings"
     };
 
     private static final int[] SECTION_TITLES = {
-            R.string.settings_advanced_label,
             R.string.settings_quality,
             R.string.settings_touch,
             R.string.settings_sound,
             R.string.settings_hardware_pad,
             R.string.settings_overlay_pad,
+            R.string.settings_host_label,
             R.string.settings_appearance,
-            R.string.settings_host_label
+            R.string.settings_advanced_label
     };
 
     private PreferenceConfiguration previousPrefs;
@@ -81,6 +81,7 @@ public class StreamSettings extends ThemedActivity {
     private View sectionScroller;
     private View backButton;
     private ListView settingsList;
+    private com.limelight.piulink.MobileSettingsOverview mobileOverview;
 
     // HACK for Android 9
     static DisplayCutout displayCutoutP;
@@ -141,6 +142,28 @@ public class StreamSettings extends ThemedActivity {
 
     private void populateSections() {
         sectionContainer.removeAllViews();
+        mobileOverview = null;
+        if (UiHelper.isTouchscreenClient(this)) {
+            View[] overviewSections = new View[com.limelight.piulink.MobileSettingsSection.values().length];
+            mobileOverview = new com.limelight.piulink.MobileSettingsOverview(
+                    this, this::openMobileOverviewSection, overviewSections);
+            int maxWidthPx = dp(980);
+            int screenWidthPx = getResources().getDisplayMetrics().widthPixels - dp(32);
+            int width = screenWidthPx > maxWidthPx ? maxWidthPx : LinearLayout.LayoutParams.MATCH_PARENT;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(width, LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+            sectionContainer.addView(mobileOverview, lp);
+            View toolbar = findViewById(R.id.settings_toolbar);
+            if (toolbar != null && toolbar.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+                LinearLayout.LayoutParams tlp = (LinearLayout.LayoutParams) toolbar.getLayoutParams();
+                tlp.width = width;
+                tlp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+                toolbar.setLayoutParams(tlp);
+                toolbar.setPaddingRelative(0, 0, 0, 0);
+            }
+            mobileOverview.refresh();
+            return;
+        }
         boolean hasTouchscreen = getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN);
 
         TextView introduction = new TextView(this);
@@ -165,6 +188,18 @@ public class StreamSettings extends ThemedActivity {
                 new Intent(this, com.limelight.piulink.SetupActivity.class)));
         addSectionRow(R.string.beginner_guide, () -> startActivity(
                 new Intent(this, com.limelight.piulink.BeginnerGuideActivity.class)));
+    }
+
+    private void openMobileOverviewSection(int mobileIndex) {
+        com.limelight.piulink.MobileSettingsSection[] all = com.limelight.piulink.MobileSettingsSection.values();
+        if (mobileIndex < 0 || mobileIndex >= all.length) return;
+        String targetKey = all[mobileIndex].key;
+        for (int i = 0; i < SECTION_KEYS.length; i++) {
+            if (SECTION_KEYS[i].equals(targetKey)) {
+                selectSection(i);
+                return;
+            }
+        }
     }
 
     private void selectSection(int section) {
@@ -195,7 +230,11 @@ public class StreamSettings extends ThemedActivity {
                 : getString(SECTION_TITLES[selectedSection]).trim());
         sectionScroller.setVisibility(overview ? View.VISIBLE : View.GONE);
         findViewById(R.id.settings_panel).setVisibility(overview ? View.GONE : View.VISIBLE);
-        findViewById(R.id.settings_back).setVisibility(overview ? View.GONE : View.VISIBLE);
+        boolean showBack = !overview || UiHelper.isTouchscreenClient(this);
+        findViewById(R.id.settings_back).setVisibility(showBack ? View.VISIBLE : View.GONE);
+        if (overview && mobileOverview != null) {
+            mobileOverview.refresh();
+        }
         for (int i = 0; i < sectionContainer.getChildCount(); i++) {
             View child = sectionContainer.getChildAt(i);
             if (!(child.getTag() instanceof Integer)) continue;

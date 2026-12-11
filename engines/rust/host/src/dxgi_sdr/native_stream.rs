@@ -476,6 +476,16 @@ pub fn stream(args: &[String]) -> Result<()> {
     );
     let mut output = crate::capture_topology::open_checked(index, monitor)?;
     let (white, rotation) = conversion_input(source, &output.desc)?;
+    let initial_bounds = super::capture::monitor_rect(output.desc.Monitor)?;
+    let initial_raw = (
+        (initial_bounds.right - initial_bounds.left) as u32,
+        (initial_bounds.bottom - initial_bounds.top) as u32,
+    );
+    let initial_logical = if rotation & 1 == 0 {
+        initial_raw
+    } else {
+        (initial_raw.1, initial_raw.0)
+    };
     let (input, first_frame) = super::capture::open_with_first(
         || {
             crate::capture_topology::ensure_current(&output.factory)?;
@@ -591,39 +601,40 @@ pub fn stream(args: &[String]) -> Result<()> {
         (80 * u64::from(settings.numerator)).div_ceil(1000 * u64::from(settings.denominator));
     let mut pending_idr = false;
     loop {
-        if let StreamInput::Local(local, _, _) = &stream_input {
-            if !unsafe { output.factory.IsCurrent().as_bool() } {
-                if local.is_duplication() {
-                    if let Ok(fresh) = crate::capture_topology::open_checked(index, monitor) {
-                        let (_, fresh_rotation) = conversion_input(source, &fresh.desc)?;
-                        let bounds = super::capture::monitor_rect(fresh.desc.Monitor)?;
-                        let raw_size = (
-                            (bounds.right - bounds.left) as u32,
-                            (bounds.bottom - bounds.top) as u32,
-                        );
-                        let logical = if fresh_rotation & 1 == 0 {
-                            raw_size
-                        } else {
-                            (raw_size.1, raw_size.0)
-                        };
-                        ensure!(
-                            logical == local.expected_size && fresh_rotation == rotation,
-                            "capture geometry changed during desktop switch"
-                        );
-                        output = fresh;
-                    }
+        if !unsafe { output.factory.IsCurrent().as_bool() } {
+            let (is_local_dup, expected_size) = match &stream_input {
+                StreamInput::Local(local, _, _) if local.is_duplication() => (true, local.expected_size),
+                _ => (false, initial_logical),
+            };
+            let fresh = if is_local_dup {
+                crate::capture_topology::open_checked(index, monitor).ok()
+            } else {
+                Some(crate::capture_topology::open_checked(index, monitor)?)
+            };
+            if let Some(fresh) = fresh {
+                let (_, fresh_rotation) = conversion_input(source, &fresh.desc)?;
+                let bounds = super::capture::monitor_rect(fresh.desc.Monitor)?;
+                let raw_size = (
+                    (bounds.right - bounds.left) as u32,
+                    (bounds.bottom - bounds.top) as u32,
+                );
+                let logical = if fresh_rotation & 1 == 0 {
+                    raw_size
                 } else {
-                    crate::capture_topology::ensure_current(&output.factory)?;
-                }
+                    (raw_size.1, raw_size.0)
+                };
+                ensure!(
+                    logical == expected_size && fresh_rotation == rotation,
+                    "capture geometry changed during desktop switch"
+                );
+                output = fresh;
             }
-        } else {
-            crate::capture_topology::ensure_current(&output.factory)?;
         }
         let mut recovered = false;
         loop {
             let cmd = match commands.try_recv() {
                 Ok(cmd) => cmd,
-                Err(mpsc::TryRecvError::Disconnected) if matches!(stream_input, StreamInput::Shared(_)) => {
+                Err(mpsc::TryRecvError::Disconnected) => {
                     return Ok(());
                 }
                 Err(_) => break,

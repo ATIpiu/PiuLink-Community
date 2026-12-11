@@ -24,4 +24,22 @@
     <string name="settings_detail_display_hint">显示器、超级屏幕、分辨率和刷新率可在串流内的「屏幕设置」随时调整。</string>
     <string name="settings_quality_fixed">固定码率</string>
     <string name="settings_chip_smart_res">自适应分辨率</string>
+    <string name="settings_group_display">画面与编码</string>
+    <string name="settings_group_input">触控与键盘</string>
+    <string name="settings_group_audio_gamepad">声音与手柄</string>
+    <string name="settings_group_appearance">外观与体验</string>
+    <string name="settings_group_tools">工具与帮助</string>
+    <string name="settings_row_quality_bitrate">画质与码率</string>
+    <string name="settings_row_codec_advanced">视频编码与高级画质</string>
+    <string name="settings_row_touch_pointer">触控与指针</string>
+    <string name="settings_row_shortcuts_mapping">快捷键与按键映射</string>
+    <string name="settings_row_sound_channels">声音与声道</string>
+    <string name="settings_row_external_gamepad">外接手柄</string>
+    <string name="settings_row_virtual_gamepad">虚拟手柄</string>
+    <string name="settings_row_host_options">主机联机选项</string>
+    <string name="settings_row_appearance_theme">外观与主题</string>
+    <string name="settings_row_perf_overlay">性能统计浮层</string>
+    <string name="settings_row_pip">画中画 (PiP)</string>
+    <string name="settings_row_view_logs">查看与上传日志</string>
+    <string name="settings_row_tailscale">Tailscale 组网</string>
 </resources>

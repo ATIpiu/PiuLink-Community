@@ -1,0 +1,1527 @@
+diff --git a/entry/src/main/ets/pages/SettingsPageV2.ets b/entry/src/main/ets/pages/SettingsPageV2.ets
+index 5affb6a..41260c9 100644
+--- a/entry/src/main/ets/pages/SettingsPageV2.ets
++++ b/entry/src/main/ets/pages/SettingsPageV2.ets
+@@ -155,6 +155,7 @@ interface SettingGroup {
+  */
+ interface SidebarGroupMeta {
+   id: string;
++  category: string;
+   icon: Resource;
+   title: string;
+ }
+@@ -180,6 +181,7 @@ struct SettingsPageV2 {
+   @State bandwidthProbeEnabled: boolean = false;
+   @State meteredBandwidthProbeEnabled: boolean = false;
+   @State adaptiveBitrate: boolean = false;
++  @State holdQualityOnLoss: boolean = false;
+   @State hostScale: number = 100;
+   @State enableHdr: boolean = false;
+   @State hdrMode: string = 'HDR10';  // 'HDR10' or 'HLG'
+@@ -208,9 +210,10 @@ struct SettingsPageV2 {
+   @State micBitrate: number = 64;
+   @State audioCompatMode: boolean = false;
+   
+-  // 剪贴板同步（Sunshine only）
++  // 剪贴板同步
+   @State enableClipboardSyncText: boolean = false;
+   @State enableClipboardSyncImage: boolean = false;
++  @State clipboardPrivacyFilter: boolean = true;
+   
+   // 输入 - 手柄设置
+   @State enableVibration: boolean = true;
+@@ -326,21 +329,21 @@ struct SettingsPageV2 {
+   // 宽屏模式（横屏时使用左导航+右内容布局）
+   @State isWideScreen: boolean = false;
+   
+-  // 侧边栏分组元数据
++  // 侧边栏分组元数据（按统一 5 分组模型排列）
+   private sidebarGroups: SidebarGroupMeta[] = [
+-    { id: 'video', icon: $r('sys.symbol.video_fill'), title: '视频' },
+-    { id: 'audio', icon: $r('sys.symbol.speaker_wave_2_fill'), title: '音频' },
+-    { id: 'vibration', icon: $r('sys.symbol.waveform'), title: '振动' },
+-    { id: 'gamepad', icon: $r('sys.symbol.gamecontroller_fill'), title: '手柄' },
+-    { id: 'usb_driver', icon: $r('sys.symbol.charg_cable'), title: 'USB 驱动' },
+-    { id: 'osc', icon: $r('sys.symbol.gamecontroller'), title: '屏幕控制器' },
+-    { id: 'mouse', icon: $r('sys.symbol.mouse'), title: '鼠标触控' },
+-    { id: 'host', icon: $r('sys.symbol.computer_host_fill'), title: '主机' },
+-    { id: 'post_process', icon: $r('sys.symbol.wand_and_stars'), title: '后处理' },
+-    { id: 'performance', icon: $r('sys.symbol.slider_horizontal_2'), title: '性能与调试' },
+-    { id: 'ui', icon: $r('sys.symbol.display'), title: '界面' },
+-    { id: 'backup', icon: $r('sys.symbol.share'), title: '备份' },
+-    { id: 'about', icon: $r('sys.symbol.info_circle_fill'), title: '关于' },
++    { id: 'video', category: '画面与编码', icon: $r('sys.symbol.video_fill'), title: '视频' },
++    { id: 'post_process', category: '画面与编码', icon: $r('sys.symbol.wand_and_stars'), title: '后处理' },
++    { id: 'mouse', category: '触控与键盘', icon: $r('sys.symbol.mouse'), title: '鼠标和触控' },
++    { id: 'osc', category: '触控与键盘', icon: $r('sys.symbol.gamecontroller'), title: '屏幕控制器' },
++    { id: 'audio', category: '声音与手柄', icon: $r('sys.symbol.speaker_wave_2_fill'), title: '音频' },
++    { id: 'gamepad', category: '声音与手柄', icon: $r('sys.symbol.gamecontroller_fill'), title: '手柄' },
++    { id: 'vibration', category: '声音与手柄', icon: $r('sys.symbol.waveform'), title: '振动' },
++    { id: 'usb_driver', category: '声音与手柄', icon: $r('sys.symbol.charg_cable'), title: 'USB 驱动' },
++    { id: 'ui', category: '外观与体验', icon: $r('sys.symbol.display'), title: '界面' },
++    { id: 'host', category: '外观与体验', icon: $r('sys.symbol.computer_host_fill'), title: '主机' },
++    { id: 'performance', category: '外观与体验', icon: $r('sys.symbol.slider_horizontal_2'), title: '性能与调试' },
++    { id: 'backup', category: '工具与帮助', icon: $r('sys.symbol.share'), title: '备份与恢复' },
++    { id: 'about', category: '工具与帮助', icon: $r('sys.symbol.info_circle_fill'), title: '关于' },
+   ];
+   
+   // 解码器能力
+@@ -567,6 +570,7 @@ struct SettingsPageV2 {
+       this.meteredBandwidthProbeEnabled = await this.loadBoolean(
+         SettingsKeys.METERED_BANDWIDTH_PROBE_ENABLED, false);
+       this.adaptiveBitrate = await this.loadBoolean(SettingsKeys.ADAPTIVE_BITRATE, false);
++      this.holdQualityOnLoss = await this.loadBoolean(SettingsKeys.HOLD_QUALITY_ON_LOSS, false);
+       this.videoFecPercentage = normalizeVideoFecPercentage(
+         await PreferencesUtil.get<number>(SettingsKeys.VIDEO_FEC_PERCENTAGE, VIDEO_FEC_HOST));
+       const fixedFec = normalizeVideoFecPercentage(
+@@ -601,6 +605,7 @@ struct SettingsPageV2 {
+       // 剪贴板同步设置
+       this.enableClipboardSyncText = await this.loadBoolean(SettingsKeys.ENABLE_CLIPBOARD_SYNC_TEXT, false);
+       this.enableClipboardSyncImage = await this.loadBoolean(SettingsKeys.ENABLE_CLIPBOARD_SYNC_IMAGE, false);
++      this.clipboardPrivacyFilter = await this.loadBoolean(SettingsKeys.CLIPBOARD_PRIVACY_FILTER, true);
+       
+       // 输入 - 手柄设置
+       this.enableVibration = await this.loadBoolean(SettingsKeys.ENABLE_VIBRATION, true);
+@@ -1132,6 +1137,8 @@ struct SettingsPageV2 {
+               offset: this.isWideScreen ? 0 : { sm: 0, md: 1, lg: 2 }
+             }) {
+               Column() {
++          // 画面与编码
++          this.SettingsCategoryHeader('画面与编码')
+           // 视频设置
+           this.SettingsGroup({
+             id: 'video',
+@@ -1256,6 +1263,18 @@ struct SettingsPageV2 {
+                   this.saveSetting(SettingsKeys.ADAPTIVE_BITRATE, this.adaptiveBitrate);
+                 }
+               },
++              {
++                title: '丢包保画质',
++                subtitle: this.holdQualityOnLoss
++                  ? '轻微丢包时优先维持清晰度与较高码率下限'
++                  : '丢包时按默认策略平衡流畅度与画质',
++                type: 'toggle',
++                value: this.holdQualityOnLoss,
++                action: () => {
++                  this.holdQualityOnLoss = !this.holdQualityOnLoss;
++                  this.saveSetting(SettingsKeys.HOLD_QUALITY_ON_LOSS, this.holdQualityOnLoss);
++                }
++              },
+               {
+                 title: '丢包保护（FEC）',
+                 subtitle: this.videoFecPercentage === VIDEO_FEC_HOST ? '跟随主机' :
+@@ -1475,10 +1494,10 @@ struct SettingsPageV2 {
+                 }
+               },
+               {
+-                title: '全范围色彩',
+-                subtitle: this.enableHdr
+-                  ? 'HDR 模式下需与服务端编码范围一致'
+-                  : '使用完整色彩范围（0–255）',
++                title: '色彩范围',
++                subtitle: this.fullRange
++                  ? (this.enableHdr ? '全范围（0–255）· HDR 需与主机编码范围一致' : '全范围（0–255）')
++                  : '标准范围（16–235）· 默认推荐',
+                 tooltip: '仅在服务端与解码器均使用全范围时开启；范围不一致会导致黑位或高光异常',
+                 type: 'toggle',
+                 value: this.fullRange,
+@@ -1510,223 +1529,429 @@ struct SettingsPageV2 {
+               }
+             ]
+           })
+-          
+-          // 音频设置
++
++          // 后处理
+           this.SettingsGroup({
+-            id: 'audio',
+-            icon: $r('sys.symbol.speaker_wave_2_fill'),
+-            title: '音频',
++            id: 'post_process',
++            icon: $r('sys.symbol.wand_and_stars'),
++            title: '后处理',
+             items: [
+               {
+-                title: '音频配置',
+-                tooltip: '选「5.1 / 7.1 环绕」后打开空间音频选项系统会把多声道下混成空间音频~\n即刻就能感受到身临其境的环绕声效果',
+-                type: 'segment',
+-                value: this.audioConfig,
+-                segmentLabels: ['立体声', '5.1 环绕', '7.1 环绕'],
+-                onSegmentChange: (value: string) => {
+-                  this.audioConfig = value;
+-                  this.saveSetting(SettingsKeys.AUDIO_CONFIG, value);
+-                }
+-              },
+-              {
+-                title: '两端同时播放声音',
+-                subtitle: '在主机和本设备播放音乐与其他串流声音',
+-                type: 'toggle',
+-                value: this.enableLocalAudio,
+-                action: () => {
+-                  this.enableLocalAudio = !this.enableLocalAudio;
+-                  this.saveSetting(SettingsKeys.ENABLE_LOCAL_AUDIO, this.enableLocalAudio);
+-                }
+-              },
+-              {
+-                title: '空间音频',
+-                subtitle: '启用空间音频效果（需系统支持）',
++                title: 'OLED 暗部校正',
++                subtitle: '抖动补偿暗区灰阶断层，仅 HDR10(PQ) + MatePad Pro 12.2',
+                 type: 'toggle',
+-                value: this.enableSpatializer,
++                value: this.enablePostProcess,
+                 action: () => {
+-                  this.enableSpatializer = !this.enableSpatializer;
+-                  this.saveSetting(SettingsKeys.ENABLE_SPATIALIZER, this.enableSpatializer);
++                  this.enablePostProcess = !this.enablePostProcess;
++                  this.saveSetting(SettingsKeys.ENABLE_POST_PROCESS, this.enablePostProcess);
+                 }
+               },
+               {
+-                title: '音频兼容模式',
+-                subtitle: '如果音频卡顿可尝试开启（增大缓冲区）',
+-                type: 'toggle',
+-                value: this.audioCompatMode,
+-                action: () => {
+-                  this.audioCompatMode = !this.audioCompatMode;
+-                  this.saveSetting(SettingsKeys.AUDIO_COMPAT_MODE, this.audioCompatMode);
+-                }
++                title: '超分辨率',
++                subtitle: ['关闭', 'XEngine 硬件超分', 'FSR 1 软件超分', '自动（推荐）'][this.upscaleMode] ?? '关闭',
++                type: 'select',
++                action: () => this.showUpscaleModePicker()
+               },
+               {
+-                title: 'Windows USB/IP 麦克风',
+-                subtitle: '连接后在串流菜单中手动开启，需要主机驱动和录音权限',
+-                type: 'toggle',
+-                value: this.usbMicrophone,
+-                action: () => {
+-                  this.usbMicrophone = !this.usbMicrophone;
+-                  this.saveSetting('piulink.usbMicrophone', this.usbMicrophone);
++                title: '超分锐度',
++                subtitle: this.upscaleSharpness <= 20 ? '柔和自然' : (this.upscaleSharpness <= 50 ? '适中锐化' : '强力锐化，可能出现液化伪影'),
++                type: 'slider',
++                visible: this.upscaleMode !== 0,
++                tooltip: '控制超分辨率后的锐化强度\n· 0-20%：柔和自然，推荐写实类游戏\n· 25-50%：适中锐化，适合大多数场景\n· 55%+：强力锐化，可能产生液化/过锐伪影',
++                value: this.upscaleSharpness,
++                min: 0,
++                max: 100,
++                step: 5,
++                unit: '%',
++                formatValue: (v: number) => `${v}%`,
++                onSliderChange: (value: number) => {
++                  this.upscaleSharpness = value;
++                  this.saveSetting(SettingsKeys.UPSCALE_SHARPNESS, value);
+                 }
+               },
+               {
+-                title: '启用 Foundation 麦克风',
+-                visible: !this.usbMicrophone,
+-                subtitle: this.developerMode ? '将麦克风音频传输到主机' : '需要开发者模式',
+-                type: 'toggle',
+-                value: this.enableMic,
+-                isPro: true,
+-                disabled: !this.developerMode,
+-                action: () => {
+-                  if (this.developerMode) {
+-                    this.enableMic = !this.enableMic;
+-                    this.saveSetting(SettingsKeys.ENABLE_MIC, this.enableMic);
+-                  }
+-                }
++                title: 'HDR 映像增强',
++                subtitle: ['关闭', '自研 Shader（SDR→HDR 逆向色调映射）', 'AIHDR（系统 AI 增强）'][this.sdrToHdrMode] ?? '关闭',
++                type: 'select',
++                action: () => this.showSdrToHdrModePicker()
+               },
+               {
+-                title: '麦克风码率',
+-                subtitle: this.developerMode ? '麦克风传输比特率' : '需要开发者模式',
++                title: 'SDR→HDR 亮度上限',
++                subtitle: '本机 SDR→HDR 映射的目标亮度，与报给主机的「HDR 峰值亮度」无关',
+                 type: 'slider',
+-                visible: this.enableMic && !this.usbMicrophone,
+-                value: this.micBitrate,
+-                min: 16,
+-                max: 256,
+-                step: 16,
+-                unit: ' kbps',
+-                isPro: true,
+-                disabled: !this.developerMode,
++                visible: this.sdrToHdrMode === 1,
++                value: this.sdrToHdrPeakNits,
++                min: 200,
++                max: 2000,
++                step: 50,
++                unit: ' nits',
++                formatValue: (v: number) => `${v} nits`,
+                 onSliderChange: (value: number) => {
+-                  if (this.developerMode) {
+-                    this.micBitrate = value;
+-                    this.saveSetting(SettingsKeys.MIC_BITRATE, value);
+-                  }
+-                }
+-              }
+-            ]
+-          })
+-
+-          // 振动设置：游戏振动与音频触感汇入同一组执行器，集中配置
+-          this.SettingsGroup({
+-            id: 'vibration',
+-            icon: $r('sys.symbol.waveform'),
+-            title: '振动',
+-            items: [
+-              {
+-                title: '振动反馈',
+-                subtitle: '串流游戏振动反馈',
+-                type: 'toggle',
+-                value: this.enableVibration,
+-                action: () => {
+-                  this.enableVibration = !this.enableVibration;
+-                  this.saveSetting(SettingsKeys.ENABLE_VIBRATION, this.enableVibration);
++                  this.sdrToHdrPeakNits = value;
++                  this.saveSetting(SettingsKeys.SDR_TO_HDR_PEAK_NITS, value);
+                 }
+               },
+               {
+-                title: '振动强度',
+-                subtitle: this.gameVibrationStrength > GAME_VIBRATION_STRENGTH_ORIGINAL ?
+-                  '超过 100% 为 app 侧放大，不突破系统/硬件上限' :
+-                  '串流游戏振动强度，100% 为原始强度',
++                title: '色彩鲜明度',
++                subtitle: 'HDR 增强画面的色彩饱和度',
+                 type: 'slider',
+-                visible: this.enableVibration,
+-                value: this.gameVibrationStrength,
+-                min: GAME_VIBRATION_STRENGTH_MIN,
+-                max: GAME_VIBRATION_STRENGTH_MAX,
+-                step: GAME_VIBRATION_STRENGTH_STEP,
++                visible: this.sdrToHdrMode === 1,
++                value: this.sdrToHdrSaturation,
++                min: 50,
++                max: 200,
++                step: 5,
+                 unit: '%',
++                formatValue: (v: number) => `${v}%`,
+                 onSliderChange: (value: number) => {
+-                  this.gameVibrationStrength = normalizeGameVibrationStrength(value);
+-                  this.saveSetting(SettingsKeys.VIBRATE_FALLBACK_STRENGTH, this.gameVibrationStrength);
+-                }
+-              },
+-              {
+-                title: '音频振动',
+-                subtitle: '根据游戏音频低频内容驱动振动',
+-                type: 'toggle',
+-                value: this.enableAudioVibration,
+-                action: () => {
+-                  this.enableAudioVibration = !this.enableAudioVibration;
+-                  this.saveSetting(SettingsKeys.ENABLE_AUDIO_VIBRATION, this.enableAudioVibration);
++                  this.sdrToHdrSaturation = value;
++                  this.saveSetting(SettingsKeys.SDR_TO_HDR_SATURATION, value);
+                 }
+               },
+               {
+-                title: '音频振动强度',
+-                subtitle: '低频触发振动的强度',
++                title: '画面对比度',
++                subtitle: '降低可缓解高光过曝，提高可增强明暗层次',
+                 type: 'slider',
+-                visible: this.enableAudioVibration,
+-                value: this.audioVibrationStrength,
+-                min: 10,
+-                max: 100,
++                visible: this.sdrToHdrMode === 1,
++                value: this.sdrToHdrContrast,
++                min: 50,
++                max: 200,
+                 step: 5,
+                 unit: '%',
++                formatValue: (v: number) => `${v}%`,
+                 onSliderChange: (value: number) => {
+-                  this.audioVibrationStrength = value;
+-                  this.saveSetting(SettingsKeys.AUDIO_VIBRATION_STRENGTH, value);
+-                }
+-              },
+-              {
+-                title: '音频振动场景',
+-                type: 'segment',
+-                value: this.audioVibrationSceneMode,
+-                visible: this.enableAudioVibration,
+-                segmentLabels: ['游戏/电影', '音乐/节奏', '自动'],
+-                onSegmentChange: (value: string) => {
+-                  this.audioVibrationSceneMode = value;
+-                  this.saveSetting(SettingsKeys.AUDIO_VIBRATION_SCENE_MODE, value);
+-                }
+-              },
+-              {
+-                title: '振动模式',
+-                subtitle: this.getVibrationModeSubtitle(),
+-                type: 'segment',
+-                value: this.vibrationMode,
+-                visible: this.enableVibration || this.enableAudioVibration,
+-                segmentLabels: ['自动', '仅手柄', '仅设备', '协同'],
+-                onSegmentChange: (value: string) => {
+-                  this.vibrationMode = value;
+-                  this.saveSetting(SettingsKeys.VIBRATION_MODE, value);
++                  this.sdrToHdrContrast = value;
++                  this.saveSetting(SettingsKeys.SDR_TO_HDR_CONTRAST, value);
+                 }
+               }
+             ]
+           })
+ 
+-          // 手柄设置
++          // 触控与键盘
++          this.SettingsCategoryHeader('触控与键盘')
++          // 鼠标和触控设置
+           this.SettingsGroup({
+-            id: 'gamepad',
+-            icon: $r('sys.symbol.gamecontroller_fill'),
+-            title: '手柄',
++            id: 'mouse',
++            icon: $r('sys.symbol.mouse'),
++            title: '鼠标和触控',
+             items: [
+               {
+-                title: '主机模拟 DualSense（USB/IP）',
+-                subtitle: '下次启动或恢复串流时请求；仅对已配对且提供该模式的主机生效',
++                title: '键盘按键映射',
++                subtitle: '管理本地按键发送到远端的键位',
++                type: 'action',
++                action: () => { AppNav.push('KeyMappingPage'); }
++              },
++              {
++                title: '显示本地光标',
++                subtitle: '保持系统光标可见',
+                 type: 'toggle',
+-                value: this.nativeDualSense,
++                value: this.showLocalCursor,
+                 action: () => {
+-                  this.nativeDualSense = !this.nativeDualSense;
+-                  this.saveSetting('piulink.nativeDualSense', this.nativeDualSense);
++                  this.showLocalCursor = !this.showLocalCursor;
++                  this.saveSetting(SettingsKeys.SHOW_LOCAL_CURSOR, this.showLocalCursor);
+                 }
+               },
+               {
+-                title: '多手柄输入',
+-                subtitle: '允许多个手柄同时输入',
++                title: '触屏作为触控板',
++                subtitle: '触摸屏幕模拟触控板',
+                 type: 'toggle',
+-                value: this.multiController,
++                value: this.touchscreenTrackpad,
+                 action: () => {
+-                  this.multiController = !this.multiController;
+-                  this.saveSetting(SettingsKeys.MULTI_CONTROLLER, this.multiController);
++                  this.touchscreenTrackpad = !this.touchscreenTrackpad;
++                  this.saveSetting(SettingsKeys.TOUCHSCREEN_TRACKPAD, this.touchscreenTrackpad);
++                  // 清除菜单中选择的触摸模式，使设置页的选项在下次串流时生效
++                  this.saveSetting(SettingsKeys.LAST_TOUCH_MODE, '');
+                 }
+               },
+               {
+-                title: '翻转 A/B X/Y',
+-                subtitle: '交换确认和取消按钮',
++                title: '三指唤出输入法',
++                subtitle: '三指同时触摸时打开系统输入法，关闭后触摸将发送到主机',
+                 type: 'toggle',
+-                value: this.flipFaceButtons,
++                value: this.enableThreeFingerIme,
+                 action: () => {
+-                  this.flipFaceButtons = !this.flipFaceButtons;
+-                  this.saveSetting(SettingsKeys.FLIP_FACE_BUTTONS, this.flipFaceButtons);
++                  this.enableThreeFingerIme = !this.enableThreeFingerIme;
++                  this.saveSetting(SettingsKeys.ENABLE_THREE_FINGER_IME, this.enableThreeFingerIme);
+                 }
+               },
+               {
+-                title: '摇杆死区',
++                title: '低延迟触摸参数',
++                subtitle: '缩短触摸点击确认和释放等待，响应更快但更敏感',
++                type: 'toggle',
++                value: this.lowLatencyTouch,
++                action: () => {
++                  this.lowLatencyTouch = !this.lowLatencyTouch;
++                  this.saveSetting(SettingsKeys.LOW_LATENCY_TOUCH, this.lowLatencyTouch);
++                }
++              },
++              {
++                title: '双击拖动',
++                subtitle: '双击并按住可拖动',
++                type: 'toggle',
++                value: this.enableDoubleClickDrag,
++                action: () => {
++                  this.enableDoubleClickDrag = !this.enableDoubleClickDrag;
++                  this.saveSetting(SettingsKeys.ENABLE_DOUBLE_CLICK_DRAG, this.enableDoubleClickDrag);
++                }
++              },
++              {
++                title: '双击时间阈值',
++                subtitle: '双击判定时间间隔',
++                type: 'slider',
++                visible: this.enableDoubleClickDrag,
++                value: this.doubleTapTimeThreshold,
++                min: 100,
++                max: 500,
++                step: 50,
++                unit: ' ms',
++                onSliderChange: (value: number) => {
++                  this.doubleTapTimeThreshold = value;
++                  this.saveSetting(SettingsKeys.DOUBLE_TAP_TIME_THRESHOLD, value);
++                }
++              },
++              {
++                title: '鼠标导航按钮',
++                subtitle: '启用鼠标前进/后退按钮',
++                type: 'toggle',
++                value: this.mouseNavButtons,
++                action: () => {
++                  this.mouseNavButtons = !this.mouseNavButtons;
++                  this.saveSetting(SettingsKeys.MOUSE_NAV_BUTTONS, this.mouseNavButtons);
++                }
++              },
++              {
++                title: '游戏鼠标模式',
++                subtitle: '相对输入+光标回弹，适合 FPS/TPS 游戏。搭配 Foundation Sunshine 的鼠标驱动效果更佳',
++                type: 'toggle',
++                value: this.gameMouseMode,
++                action: () => {
++                  this.gameMouseMode = !this.gameMouseMode;
++                  this.saveSetting(SettingsKeys.GAME_MOUSE_MODE, this.gameMouseMode);
++                }
++              }
++            ]
++          })
++
++          // 屏幕控制器设置
++          this.SettingsGroup({
++            id: 'osc',
++            icon: $r('sys.symbol.gamecontroller'),
++            title: '屏幕控制器',
++            items: [
++              {
++                title: '显示屏幕控制器',
++                subtitle: '显示虚拟游戏手柄',
++                type: 'toggle',
++                value: this.enableOnscreenControls,
++                action: () => {
++                  this.enableOnscreenControls = !this.enableOnscreenControls;
++                  this.saveSetting(SettingsKeys.ENABLE_ONSCREEN_CONTROLS, this.enableOnscreenControls);
++                }
++              },
++              {
++                title: '显示屏幕键盘',
++                subtitle: '显示虚拟键盘按钮',
++                type: 'toggle',
++                value: this.enableOnscreenKeyboard,
++                action: () => {
++                  this.enableOnscreenKeyboard = !this.enableOnscreenKeyboard;
++                  this.saveSetting(SettingsKeys.ENABLE_ONSCREEN_KEYBOARD, this.enableOnscreenKeyboard);
++                }
++              },
++              {
++                title: '仅 L3/R3 按钮',
++                subtitle: '只显示 L3 和 R3 按钮',
++                type: 'toggle',
++                visible: this.enableOnscreenControls,
++                value: this.onlyL3R3,
++                action: () => {
++                  this.onlyL3R3 = !this.onlyL3R3;
++                  this.saveSetting(SettingsKeys.ONLY_L3_R3, this.onlyL3R3);
++                }
++              },
++              {
++                title: '显示 Guide 按钮',
++                subtitle: '显示主页/Guide 按钮',
++                type: 'toggle',
++                visible: this.enableOnscreenControls,
++                value: this.showGuideButton,
++                action: () => {
++                  this.showGuideButton = !this.showGuideButton;
++                  this.saveSetting(SettingsKeys.SHOW_GUIDE_BUTTON, this.showGuideButton);
++                }
++              },
++              {
++                title: '竖屏半高模式',
++                subtitle: '竖屏时控制器显示在下半屏',
++                type: 'toggle',
++                visible: this.enableOnscreenControls,
++                value: this.halfHeightOscPortrait,
++                action: () => {
++                  this.halfHeightOscPortrait = !this.halfHeightOscPortrait;
++                  this.saveSetting(SettingsKeys.HALF_HEIGHT_OSC_PORTRAIT, this.halfHeightOscPortrait);
++                }
++              },
++              {
++                title: '控制器透明度',
++                subtitle: '虚拟控制器不透明度',
++                type: 'slider',
++                visible: this.enableOnscreenControls,
++                value: this.oscOpacity,
++                min: 10,
++                max: 100,
++                step: 5,
++                unit: '%',
++                onSliderChange: (value: number) => {
++                  this.oscOpacity = value;
++                  this.saveSetting(SettingsKeys.OSC_OPACITY, value);
++                }
++              },
++              {
++                title: '屏幕控制器振动',
++                subtitle: '按下按钮时振动',
++                type: 'toggle',
++                visible: this.enableOnscreenControls,
++                value: this.vibrateOsc,
++                action: () => {
++                  this.vibrateOsc = !this.vibrateOsc;
++                  this.saveSetting(SettingsKeys.VIBRATE_OSC, this.vibrateOsc);
++                }
++              }
++            ]
++          })
++
++          // 声音与手柄
++          this.SettingsCategoryHeader('声音与手柄')
++          // 音频设置
++          this.SettingsGroup({
++            id: 'audio',
++            icon: $r('sys.symbol.speaker_wave_2_fill'),
++            title: '音频',
++            items: [
++              {
++                title: '音频配置',
++                tooltip: '选「5.1 / 7.1 环绕」后打开空间音频选项系统会把多声道下混成空间音频~\n即刻就能感受到身临其境的环绕声效果',
++                type: 'segment',
++                value: this.audioConfig,
++                segmentLabels: ['立体声', '5.1 环绕', '7.1 环绕'],
++                onSegmentChange: (value: string) => {
++                  this.audioConfig = value;
++                  this.saveSetting(SettingsKeys.AUDIO_CONFIG, value);
++                }
++              },
++              {
++                title: '两端同时播放声音',
++                subtitle: '在主机和本设备播放音乐与其他串流声音',
++                type: 'toggle',
++                value: this.enableLocalAudio,
++                action: () => {
++                  this.enableLocalAudio = !this.enableLocalAudio;
++                  this.saveSetting(SettingsKeys.ENABLE_LOCAL_AUDIO, this.enableLocalAudio);
++                }
++              },
++              {
++                title: '空间音频',
++                subtitle: '启用空间音频效果（需系统支持）',
++                type: 'toggle',
++                value: this.enableSpatializer,
++                action: () => {
++                  this.enableSpatializer = !this.enableSpatializer;
++                  this.saveSetting(SettingsKeys.ENABLE_SPATIALIZER, this.enableSpatializer);
++                }
++              },
++              {
++                title: '音频兼容模式',
++                subtitle: '如果音频卡顿可尝试开启（增大缓冲区）',
++                type: 'toggle',
++                value: this.audioCompatMode,
++                action: () => {
++                  this.audioCompatMode = !this.audioCompatMode;
++                  this.saveSetting(SettingsKeys.AUDIO_COMPAT_MODE, this.audioCompatMode);
++                }
++              },
++              {
++                title: 'Windows USB/IP 麦克风',
++                subtitle: '连接后在串流菜单中手动开启，需要主机驱动和录音权限',
++                type: 'toggle',
++                value: this.usbMicrophone,
++                action: () => {
++                  this.usbMicrophone = !this.usbMicrophone;
++                  this.saveSetting('piulink.usbMicrophone', this.usbMicrophone);
++                }
++              },
++              {
++                title: '启用 Foundation 麦克风',
++                visible: !this.usbMicrophone,
++                subtitle: this.developerMode ? '将麦克风音频传输到主机' : '需要开发者模式',
++                type: 'toggle',
++                value: this.enableMic,
++                isPro: true,
++                disabled: !this.developerMode,
++                action: () => {
++                  if (this.developerMode) {
++                    this.enableMic = !this.enableMic;
++                    this.saveSetting(SettingsKeys.ENABLE_MIC, this.enableMic);
++                  }
++                }
++              },
++              {
++                title: '麦克风码率',
++                subtitle: this.developerMode ? '麦克风传输比特率' : '需要开发者模式',
++                type: 'slider',
++                visible: this.enableMic && !this.usbMicrophone,
++                value: this.micBitrate,
++                min: 16,
++                max: 256,
++                step: 16,
++                unit: ' kbps',
++                isPro: true,
++                disabled: !this.developerMode,
++                onSliderChange: (value: number) => {
++                  if (this.developerMode) {
++                    this.micBitrate = value;
++                    this.saveSetting(SettingsKeys.MIC_BITRATE, value);
++                  }
++                }
++              }
++            ]
++          })
++
++          // 手柄设置
++          this.SettingsGroup({
++            id: 'gamepad',
++            icon: $r('sys.symbol.gamecontroller_fill'),
++            title: '手柄',
++            items: [
++              {
++                title: '主机模拟 DualSense（USB/IP）',
++                subtitle: '下次启动或恢复串流时请求；仅对已配对且提供该模式的主机生效',
++                type: 'toggle',
++                value: this.nativeDualSense,
++                action: () => {
++                  this.nativeDualSense = !this.nativeDualSense;
++                  this.saveSetting('piulink.nativeDualSense', this.nativeDualSense);
++                }
++              },
++              {
++                title: '多手柄输入',
++                subtitle: '允许多个手柄同时输入',
++                type: 'toggle',
++                value: this.multiController,
++                action: () => {
++                  this.multiController = !this.multiController;
++                  this.saveSetting(SettingsKeys.MULTI_CONTROLLER, this.multiController);
++                }
++              },
++              {
++                title: '交换手柄键位（A/B · X/Y）',
++                subtitle: '交换确认与取消按键布局（Nintendo / Xbox 风格切换）',
++                type: 'toggle',
++                value: this.flipFaceButtons,
++                action: () => {
++                  this.flipFaceButtons = !this.flipFaceButtons;
++                  this.saveSetting(SettingsKeys.FLIP_FACE_BUTTONS, this.flipFaceButtons);
++                }
++              },
++              {
++                title: '摇杆死区',
+                 subtitle: '摇杆输入死区',
+                 type: 'slider',
+                 value: this.deadzone,
+@@ -1860,7 +2085,91 @@ struct SettingsPageV2 {
+               }
+             ]
+           })
+-          
++
++          // 振动设置：游戏振动与音频触感汇入同一组执行器，集中配置
++          this.SettingsGroup({
++            id: 'vibration',
++            icon: $r('sys.symbol.waveform'),
++            title: '振动',
++            items: [
++              {
++                title: '振动反馈',
++                subtitle: '串流游戏振动反馈',
++                type: 'toggle',
++                value: this.enableVibration,
++                action: () => {
++                  this.enableVibration = !this.enableVibration;
++                  this.saveSetting(SettingsKeys.ENABLE_VIBRATION, this.enableVibration);
++                }
++              },
++              {
++                title: '振动强度',
++                subtitle: this.gameVibrationStrength > GAME_VIBRATION_STRENGTH_ORIGINAL ?
++                  '超过 100% 为 app 侧放大，不突破系统/硬件上限' :
++                  '串流游戏振动强度，100% 为原始强度',
++                type: 'slider',
++                visible: this.enableVibration,
++                value: this.gameVibrationStrength,
++                min: GAME_VIBRATION_STRENGTH_MIN,
++                max: GAME_VIBRATION_STRENGTH_MAX,
++                step: GAME_VIBRATION_STRENGTH_STEP,
++                unit: '%',
++                onSliderChange: (value: number) => {
++                  this.gameVibrationStrength = normalizeGameVibrationStrength(value);
++                  this.saveSetting(SettingsKeys.VIBRATE_FALLBACK_STRENGTH, this.gameVibrationStrength);
++                }
++              },
++              {
++                title: '音频振动',
++                subtitle: '根据游戏音频低频内容驱动振动',
++                type: 'toggle',
++                value: this.enableAudioVibration,
++                action: () => {
++                  this.enableAudioVibration = !this.enableAudioVibration;
++                  this.saveSetting(SettingsKeys.ENABLE_AUDIO_VIBRATION, this.enableAudioVibration);
++                }
++              },
++              {
++                title: '音频振动强度',
++                subtitle: '低频触发振动的强度',
++                type: 'slider',
++                visible: this.enableAudioVibration,
++                value: this.audioVibrationStrength,
++                min: 10,
++                max: 100,
++                step: 5,
++                unit: '%',
++                onSliderChange: (value: number) => {
++                  this.audioVibrationStrength = value;
++                  this.saveSetting(SettingsKeys.AUDIO_VIBRATION_STRENGTH, value);
++                }
++              },
++              {
++                title: '音频振动场景',
++                type: 'segment',
++                value: this.audioVibrationSceneMode,
++                visible: this.enableAudioVibration,
++                segmentLabels: ['游戏/电影', '音乐/节奏', '自动'],
++                onSegmentChange: (value: string) => {
++                  this.audioVibrationSceneMode = value;
++                  this.saveSetting(SettingsKeys.AUDIO_VIBRATION_SCENE_MODE, value);
++                }
++              },
++              {
++                title: '振动模式',
++                subtitle: this.getVibrationModeSubtitle(),
++                type: 'segment',
++                value: this.vibrationMode,
++                visible: this.enableVibration || this.enableAudioVibration,
++                segmentLabels: ['自动', '仅手柄', '仅设备', '协同'],
++                onSegmentChange: (value: string) => {
++                  this.vibrationMode = value;
++                  this.saveSetting(SettingsKeys.VIBRATION_MODE, value);
++                }
++              }
++            ]
++          })
++
+           // USB 手柄驱动
+           this.SettingsGroup({
+             id: 'usb_driver',
+@@ -1940,197 +2249,80 @@ struct SettingsPageV2 {
+               }
+             ]
+           })
+-          
+-          // 屏幕控制器设置
++
++          // 外观与体验
++          this.SettingsCategoryHeader('外观与体验')
++          // UI 设置
+           this.SettingsGroup({
+-            id: 'osc',
+-            icon: $r('sys.symbol.gamecontroller'),
+-            title: '屏幕控制器',
++            id: 'ui',
++            icon: $r('sys.symbol.display'),
++            title: '界面',
+             items: [
+               {
+-                title: '显示屏幕控制器',
+-                subtitle: '显示虚拟游戏手柄',
+-                type: 'toggle',
+-                value: this.enableOnscreenControls,
+-                action: () => {
+-                  this.enableOnscreenControls = !this.enableOnscreenControls;
+-                  this.saveSetting(SettingsKeys.ENABLE_ONSCREEN_CONTROLS, this.enableOnscreenControls);
+-                }
+-              },
+-              {
+-                title: '显示屏幕键盘',
+-                subtitle: '显示虚拟键盘按钮',
+-                type: 'toggle',
+-                value: this.enableOnscreenKeyboard,
+-                action: () => {
+-                  this.enableOnscreenKeyboard = !this.enableOnscreenKeyboard;
+-                  this.saveSetting(SettingsKeys.ENABLE_ONSCREEN_KEYBOARD, this.enableOnscreenKeyboard);
+-                }
+-              },
+-              {
+-                title: '仅 L3/R3 按钮',
+-                subtitle: '只显示 L3 和 R3 按钮',
+-                type: 'toggle',
+-                visible: this.enableOnscreenControls,
+-                value: this.onlyL3R3,
+-                action: () => {
+-                  this.onlyL3R3 = !this.onlyL3R3;
+-                  this.saveSetting(SettingsKeys.ONLY_L3_R3, this.onlyL3R3);
+-                }
+-              },
+-              {
+-                title: '显示 Guide 按钮',
+-                subtitle: '显示主页/Guide 按钮',
+-                type: 'toggle',
+-                visible: this.enableOnscreenControls,
+-                value: this.showGuideButton,
+-                action: () => {
+-                  this.showGuideButton = !this.showGuideButton;
+-                  this.saveSetting(SettingsKeys.SHOW_GUIDE_BUTTON, this.showGuideButton);
+-                }
+-              },
+-              {
+-                title: '竖屏半高模式',
+-                subtitle: '竖屏时控制器显示在下半屏',
++                title: '小图标模式',
++                subtitle: '使用更小的应用图标',
+                 type: 'toggle',
+-                visible: this.enableOnscreenControls,
+-                value: this.halfHeightOscPortrait,
++                value: this.smallIconMode,
+                 action: () => {
+-                  this.halfHeightOscPortrait = !this.halfHeightOscPortrait;
+-                  this.saveSetting(SettingsKeys.HALF_HEIGHT_OSC_PORTRAIT, this.halfHeightOscPortrait);
++                  UiSettings.setSmallIconMode(!this.smallIconMode);
+                 }
+               },
+               {
+-                title: '控制器透明度',
+-                subtitle: '虚拟控制器不透明度',
+-                type: 'slider',
+-                visible: this.enableOnscreenControls,
+-                value: this.oscOpacity,
+-                min: 10,
+-                max: 100,
+-                step: 5,
+-                unit: '%',
+-                onSliderChange: (value: number) => {
+-                  this.oscOpacity = value;
+-                  this.saveSetting(SettingsKeys.OSC_OPACITY, value);
+-                }
++                title: '背景图片',
++                subtitle: this.getBackgroundImageTypeLabel(),
++                type: 'select',
++                action: () => this.showBackgroundImageTypePicker()
+               },
+               {
+-                title: '屏幕控制器振动',
+-                subtitle: '按下按钮时振动',
+-                type: 'toggle',
+-                visible: this.enableOnscreenControls,
+-                value: this.vibrateOsc,
+-                action: () => {
+-                  this.vibrateOsc = !this.vibrateOsc;
+-                  this.saveSetting(SettingsKeys.VIBRATE_OSC, this.vibrateOsc);
+-                }
+-              }
+-            ]
+-          })
+-          
+-          // 鼠标和触控设置
+-          this.SettingsGroup({
+-            id: 'mouse',
+-            icon: $r('sys.symbol.mouse'),
+-            title: '鼠标和触控',
+-            items: [
+-              {
+-                title: '键盘按键映射',
+-                subtitle: '管理本地按键发送到远端的键位',
++                title: '自定义背景图 URL',
++                subtitle: this.backgroundImageUrl || '使用默认 API',
+                 type: 'action',
+-                action: () => { AppNav.push('KeyMappingPage'); }
+-              },
+-              {
+-                title: '显示本地光标',
+-                subtitle: '保持系统光标可见',
+-                type: 'toggle',
+-                value: this.showLocalCursor,
+-                action: () => {
+-                  this.showLocalCursor = !this.showLocalCursor;
+-                  this.saveSetting(SettingsKeys.SHOW_LOCAL_CURSOR, this.showLocalCursor);
+-                }
+-              },
+-              {
+-                title: '触屏作为触控板',
+-                subtitle: '触摸屏幕模拟触控板',
+-                type: 'toggle',
+-                value: this.touchscreenTrackpad,
+-                action: () => {
+-                  this.touchscreenTrackpad = !this.touchscreenTrackpad;
+-                  this.saveSetting(SettingsKeys.TOUCHSCREEN_TRACKPAD, this.touchscreenTrackpad);
+-                  // 清除菜单中选择的触摸模式，使设置页的选项在下次串流时生效
+-                  this.saveSetting(SettingsKeys.LAST_TOUCH_MODE, '');
+-                }
+-              },
+-              {
+-                title: '三指唤出输入法',
+-                subtitle: '三指同时触摸时打开系统输入法，关闭后触摸将发送到主机',
+-                type: 'toggle',
+-                value: this.enableThreeFingerIme,
+-                action: () => {
+-                  this.enableThreeFingerIme = !this.enableThreeFingerIme;
+-                  this.saveSetting(SettingsKeys.ENABLE_THREE_FINGER_IME, this.enableThreeFingerIme);
+-                }
+-              },
+-              {
+-                title: '低延迟触摸参数',
+-                subtitle: '缩短触摸点击确认和释放等待，响应更快但更敏感',
+-                type: 'toggle',
+-                value: this.lowLatencyTouch,
+-                action: () => {
+-                  this.lowLatencyTouch = !this.lowLatencyTouch;
+-                  this.saveSetting(SettingsKeys.LOW_LATENCY_TOUCH, this.lowLatencyTouch);
+-                }
++                action: () => this.showBackgroundImageUrlInput()
+               },
+               {
+-                title: '双击拖动',
+-                subtitle: '双击并按住可拖动',
++                title: '恢复串流',
++                subtitle: '启动时恢复上次串流',
+                 type: 'toggle',
+-                value: this.enableDoubleClickDrag,
++                value: this.resumeStream,
+                 action: () => {
+-                  this.enableDoubleClickDrag = !this.enableDoubleClickDrag;
+-                  this.saveSetting(SettingsKeys.ENABLE_DOUBLE_CLICK_DRAG, this.enableDoubleClickDrag);
++                  this.resumeStream = !this.resumeStream;
++                  this.saveSetting(SettingsKeys.RESUME_STREAM, this.resumeStream);
+                 }
+               },
+               {
+-                title: '双击时间阈值',
+-                subtitle: '双击判定时间间隔',
+-                type: 'slider',
+-                visible: this.enableDoubleClickDrag,
+-                value: this.doubleTapTimeThreshold,
+-                min: 100,
+-                max: 500,
+-                step: 50,
+-                unit: ' ms',
+-                onSliderChange: (value: number) => {
+-                  this.doubleTapTimeThreshold = value;
+-                  this.saveSetting(SettingsKeys.DOUBLE_TAP_TIME_THRESHOLD, value);
++                title: '启用 ESC 菜单',
++                subtitle: '按 ESC 键显示菜单',
++                type: 'toggle',
++                value: this.enableEscMenu,
++                action: () => {
++                  this.enableEscMenu = !this.enableEscMenu;
++                  this.saveSetting(SettingsKeys.ENABLE_ESC_MENU, this.enableEscMenu);
+                 }
+               },
+               {
+-                title: '鼠标导航按钮',
+-                subtitle: '启用鼠标前进/后退按钮',
+-                type: 'toggle',
+-                value: this.mouseNavButtons,
+-                action: () => {
+-                  this.mouseNavButtons = !this.mouseNavButtons;
+-                  this.saveSetting(SettingsKeys.MOUSE_NAV_BUTTONS, this.mouseNavButtons);
++                title: 'ESC 菜单按键',
++                type: 'segment',
++                value: this.escMenuKey,
++                visible: this.enableEscMenu,
++                segmentLabels: ['ESC', 'F1', 'F12', '~'],
++                onSegmentChange: (value: string) => {
++                  this.escMenuKey = value;
++                  this.saveSetting(SettingsKeys.ESC_MENU_KEY, value);
+                 }
+               },
+               {
+-                title: '游戏鼠标模式',
+-                subtitle: '相对输入+光标回弹，适合 FPS/TPS 游戏。搭配 Foundation Sunshine 的鼠标驱动效果更佳',
++                title: '后台保活',
++                subtitle: '串流时保持后台运行，防止切后台后画面冻结',
+                 type: 'toggle',
+-                value: this.gameMouseMode,
++                value: this.enableBackgroundTask,
+                 action: () => {
+-                  this.gameMouseMode = !this.gameMouseMode;
+-                  this.saveSetting(SettingsKeys.GAME_MOUSE_MODE, this.gameMouseMode);
++                  this.enableBackgroundTask = !this.enableBackgroundTask;
++                  this.saveSetting(SettingsKeys.ENABLE_BACKGROUND_TASK, this.enableBackgroundTask);
+                 }
+               }
+             ]
+           })
+-          
++
+           // 主机设置
+           this.SettingsGroup({
+             id: 'host',
+@@ -2171,7 +2363,7 @@ struct SettingsPageV2 {
+               },
+               {
+                 title: '剪贴板同步文本',
+-                subtitle: 'Foundation Sunshine only - 与主机双向同步剪贴板文本',
++                subtitle: '与主机双向同步剪贴板文本（需服务端支持）',
+                 type: 'toggle',
+                 value: this.enableClipboardSyncText,
+                 action: () => {
+@@ -2181,7 +2373,7 @@ struct SettingsPageV2 {
+               },
+               {
+                 title: '剪贴板同步图片',
+-                subtitle: 'Sunshine only - 与主机双向同步 PNG 图片',
++                subtitle: '与主机双向同步 PNG 图片（需服务端支持）',
+                 type: 'toggle',
+                 value: this.enableClipboardSyncImage,
+                 action: () => {
+@@ -2189,6 +2381,18 @@ struct SettingsPageV2 {
+                   this.saveSetting(SettingsKeys.ENABLE_CLIPBOARD_SYNC_IMAGE, this.enableClipboardSyncImage);
+                 }
+               },
++              {
++                title: '剪贴板隐私保护',
++                subtitle: this.clipboardPrivacyFilter
++                  ? '自动过滤密码、私钥与令牌等敏感文本，避免同步到主机'
++                  : '关闭后将原样同步全部剪贴板文本',
++                type: 'toggle',
++                value: this.clipboardPrivacyFilter,
++                action: () => {
++                  this.clipboardPrivacyFilter = !this.clipboardPrivacyFilter;
++                  this.saveSetting(SettingsKeys.CLIPBOARD_PRIVACY_FILTER, this.clipboardPrivacyFilter);
++                }
++              },
+               {
+                 title: '仅控制模式',
+                 subtitle: '禁用音视频，仅传输输入',
+@@ -2212,8 +2416,8 @@ struct SettingsPageV2 {
+               {
+                 title: '默认与发现端口（高级）',
+                 subtitle: this.customPortEnabled
+-                  ? `已启用自定义端口 ${this.customHttpPortValue}（未开启时默认 ${DEFAULT_HTTP_PORT}）`
+-                  : `未开启（默认使用 ${DEFAULT_HTTP_PORT}；扫描与裸 IP 连接优先采用此配置）`,
++                  ? `当前默认端口 ${this.customHttpPortValue}（默认 ${DEFAULT_HTTP_PORT}）`
++                  : `默认连接与发现端口 ${DEFAULT_HTTP_PORT}（扫描与裸 IP 连接优先采用）`,
+                 type: 'toggle',
+                 value: this.customPortEnabled,
+                 action: () => {
+@@ -2232,102 +2436,6 @@ struct SettingsPageV2 {
+             ]
+           })
+ 
+-          // 后处理
+-          this.SettingsGroup({
+-            id: 'post_process',
+-            icon: $r('sys.symbol.wand_and_stars'),
+-            title: '后处理',
+-            items: [
+-              {
+-                title: 'OLED 暗部校正',
+-                subtitle: '抖动补偿暗区灰阶断层，仅 HDR10(PQ) + MatePad Pro 12.2',
+-                type: 'toggle',
+-                value: this.enablePostProcess,
+-                action: () => {
+-                  this.enablePostProcess = !this.enablePostProcess;
+-                  this.saveSetting(SettingsKeys.ENABLE_POST_PROCESS, this.enablePostProcess);
+-                }
+-              },
+-              {
+-                title: '超分辨率',
+-                subtitle: ['关闭', 'XEngine 硬件超分', 'FSR 1 软件超分', '自动（推荐）'][this.upscaleMode] ?? '关闭',
+-                type: 'select',
+-                action: () => this.showUpscaleModePicker()
+-              },
+-              {
+-                title: '超分锐度',
+-                subtitle: this.upscaleSharpness <= 20 ? '柔和自然' : (this.upscaleSharpness <= 50 ? '适中锐化' : '强力锐化，可能出现液化伪影'),
+-                type: 'slider',
+-                visible: this.upscaleMode !== 0,
+-                tooltip: '控制超分辨率后的锐化强度\n· 0-20%：柔和自然，推荐写实类游戏\n· 25-50%：适中锐化，适合大多数场景\n· 55%+：强力锐化，可能产生液化/过锐伪影',
+-                value: this.upscaleSharpness,
+-                min: 0,
+-                max: 100,
+-                step: 5,
+-                unit: '%',
+-                formatValue: (v: number) => `${v}%`,
+-                onSliderChange: (value: number) => {
+-                  this.upscaleSharpness = value;
+-                  this.saveSetting(SettingsKeys.UPSCALE_SHARPNESS, value);
+-                }
+-              },
+-              {
+-                title: 'HDR 映像增强',
+-                subtitle: ['关闭', '自研 Shader（SDR→HDR 逆向色调映射）', 'AIHDR（系统 AI 增强）'][this.sdrToHdrMode] ?? '关闭',
+-                type: 'select',
+-                action: () => this.showSdrToHdrModePicker()
+-              },
+-              {
+-                title: 'SDR→HDR 亮度上限',
+-                subtitle: '本机 SDR→HDR 映射的目标亮度，与报给主机的「HDR 峰值亮度」无关',
+-                type: 'slider',
+-                visible: this.sdrToHdrMode === 1,
+-                value: this.sdrToHdrPeakNits,
+-                min: 200,
+-                max: 2000,
+-                step: 50,
+-                unit: ' nits',
+-                formatValue: (v: number) => `${v} nits`,
+-                onSliderChange: (value: number) => {
+-                  this.sdrToHdrPeakNits = value;
+-                  this.saveSetting(SettingsKeys.SDR_TO_HDR_PEAK_NITS, value);
+-                }
+-              },
+-              {
+-                title: '色彩鲜明度',
+-                subtitle: 'HDR 增强画面的色彩饱和度',
+-                type: 'slider',
+-                visible: this.sdrToHdrMode === 1,
+-                value: this.sdrToHdrSaturation,
+-                min: 50,
+-                max: 200,
+-                step: 5,
+-                unit: '%',
+-                formatValue: (v: number) => `${v}%`,
+-                onSliderChange: (value: number) => {
+-                  this.sdrToHdrSaturation = value;
+-                  this.saveSetting(SettingsKeys.SDR_TO_HDR_SATURATION, value);
+-                }
+-              },
+-              {
+-                title: '画面对比度',
+-                subtitle: '降低可缓解高光过曝，提高可增强明暗层次',
+-                type: 'slider',
+-                visible: this.sdrToHdrMode === 1,
+-                value: this.sdrToHdrContrast,
+-                min: 50,
+-                max: 200,
+-                step: 5,
+-                unit: '%',
+-                formatValue: (v: number) => `${v}%`,
+-                onSliderChange: (value: number) => {
+-                  this.sdrToHdrContrast = value;
+-                  this.saveSetting(SettingsKeys.SDR_TO_HDR_CONTRAST, value);
+-                }
+-              }
+-            ]
+-          })
+-          
+           // 性能与调试
+           this.SettingsGroup({
+             id: 'performance',
+@@ -2549,78 +2657,9 @@ struct SettingsPageV2 {
+               }
+             ]
+           })
+-          
+-          // UI 设置
+-          this.SettingsGroup({
+-            id: 'ui',
+-            icon: $r('sys.symbol.display'),
+-            title: '界面',
+-            items: [
+-              {
+-                title: '小图标模式',
+-                subtitle: '使用更小的应用图标',
+-                type: 'toggle',
+-                value: this.smallIconMode,
+-                action: () => {
+-                  UiSettings.setSmallIconMode(!this.smallIconMode);
+-                }
+-              },
+-              {
+-                title: '背景图片',
+-                subtitle: this.getBackgroundImageTypeLabel(),
+-                type: 'select',
+-                action: () => this.showBackgroundImageTypePicker()
+-              },
+-              {
+-                title: '自定义背景图 URL',
+-                subtitle: this.backgroundImageUrl || '使用默认 API',
+-                type: 'action',
+-                action: () => this.showBackgroundImageUrlInput()
+-              },
+-              {
+-                title: '恢复串流',
+-                subtitle: '启动时恢复上次串流',
+-                type: 'toggle',
+-                value: this.resumeStream,
+-                action: () => {
+-                  this.resumeStream = !this.resumeStream;
+-                  this.saveSetting(SettingsKeys.RESUME_STREAM, this.resumeStream);
+-                }
+-              },
+-              {
+-                title: '启用 ESC 菜单',
+-                subtitle: '按 ESC 键显示菜单',
+-                type: 'toggle',
+-                value: this.enableEscMenu,
+-                action: () => {
+-                  this.enableEscMenu = !this.enableEscMenu;
+-                  this.saveSetting(SettingsKeys.ENABLE_ESC_MENU, this.enableEscMenu);
+-                }
+-              },
+-              {
+-                title: 'ESC 菜单按键',
+-                type: 'segment',
+-                value: this.escMenuKey,
+-                visible: this.enableEscMenu,
+-                segmentLabels: ['ESC', 'F1', 'F12', '~'],
+-                onSegmentChange: (value: string) => {
+-                  this.escMenuKey = value;
+-                  this.saveSetting(SettingsKeys.ESC_MENU_KEY, value);
+-                }
+-              },
+-              {
+-                title: '后台保活',
+-                subtitle: '串流时保持后台运行，防止切后台后画面冻结',
+-                type: 'toggle',
+-                value: this.enableBackgroundTask,
+-                action: () => {
+-                  this.enableBackgroundTask = !this.enableBackgroundTask;
+-                  this.saveSetting(SettingsKeys.ENABLE_BACKGROUND_TASK, this.enableBackgroundTask);
+-                }
+-              }
+-            ]
+-          })
+-          
++
++          // 工具与帮助
++          this.SettingsCategoryHeader('工具与帮助')
+           // 备份与恢复
+           this.SettingsGroup({
+             id: 'backup',
+@@ -2668,7 +2707,7 @@ struct SettingsPageV2 {
+               } as SettingItem
+             ]
+           })
+-          
++
+           // 关于
+           this.SettingsGroup({
+             id: 'about',
+@@ -2750,6 +2789,7 @@ struct SettingsPageV2 {
+             ]
+           })
+ 
++
+           
+           // 底部间距
+           Column()
+@@ -2833,43 +2873,66 @@ struct SettingsPageV2 {
+     })
+   }
+ 
++  @Builder
++  SettingsCategoryHeader(title: string) {
++    if (!this.isWideScreen) {
++      Text(title)
++        .fontSize(AppSizes.FontCaption)
++        .fontWeight(FontWeight.Medium)
++        .fontColor(AppColors.TextSecondary)
++        .width('100%')
++        .padding({ left: AppSpacing.Small, top: AppSpacing.Medium, bottom: AppSpacing.XSmall })
++    }
++  }
++
+   @Builder
+   SettingsSidebar() {
+     Scroll() {
+       Column({ space: 4 }) {
+-        ForEach(this.sidebarGroups, (meta: SidebarGroupMeta) => {
+-          Row() {
+-            // 分组图标
+-            Column() {
+-              SymbolGlyph(meta.icon)
+-                .fontSize(16)
+-                .fontColor([this.expandedGroup === meta.id ? AppColors.Primary : AppColors.TextSecondary])
+-                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
++        ForEach(this.sidebarGroups, (meta: SidebarGroupMeta, index: number) => {
++          Column({ space: 4 }) {
++            if (index === 0 || this.sidebarGroups[index - 1].category !== meta.category) {
++              Text(meta.category)
++                .fontSize(11)
++                .fontWeight(FontWeight.Medium)
++                .fontColor(AppColors.TextSecondary)
++                .width('100%')
++                .padding({ left: AppSpacing.Medium, top: index === 0 ? 4 : 10, bottom: 2 })
+             }
+-            .width(24)
+-            .height(24)
+-            .justifyContent(FlexAlign.Center)
+-            .alignItems(HorizontalAlign.Center)
+-
+-            Text(meta.title)
+-              .fontSize(AppSizes.FontCaption)
+-              .fontWeight(this.expandedGroup === meta.id ? FontWeight.Bold : FontWeight.Normal)
+-              .fontColor(this.expandedGroup === meta.id ? AppColors.Primary : AppColors.TextPrimary)
+-              .margin({ left: AppSpacing.Small })
+-              .maxLines(1)
+-              .textOverflow({ overflow: TextOverflow.Ellipsis })
++            Row() {
++              // 分组图标
++              Column() {
++                SymbolGlyph(meta.icon)
++                  .fontSize(16)
++                  .fontColor([this.expandedGroup === meta.id ? AppColors.Primary : AppColors.TextSecondary])
++                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
++              }
++              .width(24)
++              .height(24)
++              .justifyContent(FlexAlign.Center)
++              .alignItems(HorizontalAlign.Center)
++
++              Text(meta.title)
++                .fontSize(AppSizes.FontCaption)
++                .fontWeight(this.expandedGroup === meta.id ? FontWeight.Bold : FontWeight.Normal)
++                .fontColor(this.expandedGroup === meta.id ? AppColors.Primary : AppColors.TextPrimary)
++                .margin({ left: AppSpacing.Small })
++                .maxLines(1)
++                .textOverflow({ overflow: TextOverflow.Ellipsis })
++            }
++            .width('100%')
++            .height(44)
++            .padding({ left: AppSpacing.Medium, right: AppSpacing.Medium })
++            .borderRadius(AppSizes.RadiusMedium)
++            .backgroundColor(this.expandedGroup === meta.id ? AppColors.Surface : Color.Transparent)
++            .borderWidth(this.expandedGroup === meta.id ? 1 : 0)
++            .borderColor(this.expandedGroup === meta.id ? AppColors.CardBorder : Color.Transparent)
++            .onClick(() => {
++              this.expandedGroup = meta.id;
++            })
+           }
+           .width('100%')
+-          .height(44)
+-          .padding({ left: AppSpacing.Medium, right: AppSpacing.Medium })
+-          .borderRadius(AppSizes.RadiusMedium)
+-          .backgroundColor(this.expandedGroup === meta.id ? AppColors.Surface : Color.Transparent)
+-          .borderWidth(this.expandedGroup === meta.id ? 1 : 0)
+-          .borderColor(this.expandedGroup === meta.id ? AppColors.CardBorder : Color.Transparent)
+-          .onClick(() => {
+-            this.expandedGroup = meta.id;
+-          })
+-        })
++        }, (meta: SidebarGroupMeta) => meta.id)
+       }
+       .width('100%')
+       .padding({ left: AppSpacing.Medium, right: AppSpacing.Small, top: AppSpacing.Medium })
+diff --git a/entry/src/main/ets/pages/StreamPage.ets b/entry/src/main/ets/pages/StreamPage.ets
+index 5aa1f4d..fc6da24 100644
+--- a/entry/src/main/ets/pages/StreamPage.ets
++++ b/entry/src/main/ets/pages/StreamPage.ets
+@@ -2231,6 +2231,7 @@ struct StreamPage {
+     try {
+       const enableClipboardSyncText = await PreferencesUtil.get(SettingsKeys.ENABLE_CLIPBOARD_SYNC_TEXT, false);
+       const enableClipboardSyncImage = await PreferencesUtil.get(SettingsKeys.ENABLE_CLIPBOARD_SYNC_IMAGE, false);
++      const clipboardPrivacyFilter = await PreferencesUtil.get<boolean>(SettingsKeys.CLIPBOARD_PRIVACY_FILTER, true);
+       if (!enableClipboardSyncText && !enableClipboardSyncImage) {
+         return;
+       }
+@@ -2246,6 +2247,7 @@ struct StreamPage {
+       const clipboardConfig = new ClipboardSyncConfig();
+       clipboardConfig.enableSyncText = enableClipboardSyncText;
+       clipboardConfig.enableSyncImage = enableClipboardSyncImage;
++      clipboardConfig.privacyFilter = clipboardPrivacyFilter;
+       const clipboardObserver: ClipboardSyncObserver = new StreamClipboardObserver();
+       let blobTransport: SunshineClipboardBlobTransport | null = null;
+       if (enableClipboardSyncImage) {
+diff --git a/entry/src/main/ets/service/SettingsService.ets b/entry/src/main/ets/service/SettingsService.ets
+index 4f6cd7b..58d67e4 100644
+--- a/entry/src/main/ets/service/SettingsService.ets
++++ b/entry/src/main/ets/service/SettingsService.ets
+@@ -80,6 +80,7 @@ export class SettingsKeys {
+   // 剪贴板同步设置
+   static readonly ENABLE_CLIPBOARD_SYNC_TEXT: string = 'settings_enable_clipboard_sync_text';
+   static readonly ENABLE_CLIPBOARD_SYNC_IMAGE: string = 'settings_enable_clipboard_sync_image';
++  static readonly CLIPBOARD_PRIVACY_FILTER: string = 'settings_clipboard_privacy_filter';
+ 
+   // 输入 - 手柄设置
+   static readonly ENABLE_VIBRATION: string = 'settings_enable_vibration';
+@@ -155,6 +156,7 @@ export class SettingsKeys {
+   // Keep the PR #58 key value so existing experimental settings migrate without data loss.
+   static readonly ENABLE_HOST_PACED_PRESENTATION: string = 'settings_enable_two_step_precise_sync';
+   static readonly ADAPTIVE_BITRATE: string = 'settings_adaptive_bitrate';  // 智能码率调节
++  static readonly HOLD_QUALITY_ON_LOSS: string = 'settings_hold_quality_on_loss';  // 丢包保画质
+   static readonly ABR_MODE: string = 'settings_abr_mode';  // ABR 模式: balanced | quality | lowLatency
+   static readonly ENABLE_POST_PROCESS: string = 'settings_enable_post_process';  // 后处理滤镜
+   static readonly UPSCALE_MODE: string = 'settings_upscale_mode';               // 超分辨率模式
+diff --git a/entry/src/main/ets/service/clipboard/ClipboardSyncConfig.ets b/entry/src/main/ets/service/clipboard/ClipboardSyncConfig.ets
+index 75905a0..c5b924c 100644
+--- a/entry/src/main/ets/service/clipboard/ClipboardSyncConfig.ets
++++ b/entry/src/main/ets/service/clipboard/ClipboardSyncConfig.ets
+@@ -15,6 +15,9 @@ export class ClipboardSyncConfig {
+   /** Sync local clipboard images (PNG) with the host */
+   enableSyncImage: boolean = false
+ 
++  /** Filter sensitive text (keys, tokens, passwords) before syncing to host */
++  privacyFilter: boolean = true
++
+   /** TTL for echo suppression token history (ms) */
+   echoTtlMs: number = 5000
+ 
+@@ -32,6 +35,9 @@ export class ClipboardSyncConfig {
+     if (partial.enableSyncImage !== undefined) {
+       this.enableSyncImage = partial.enableSyncImage
+     }
++    if (partial.privacyFilter !== undefined) {
++      this.privacyFilter = partial.privacyFilter
++    }
+     if (partial.echoTtlMs !== undefined) {
+       this.echoTtlMs = partial.echoTtlMs
+     }
+diff --git a/entry/src/main/ets/service/clipboard/ClipboardSyncService.ets b/entry/src/main/ets/service/clipboard/ClipboardSyncService.ets
+index 47c6e29..53f869f 100644
+--- a/entry/src/main/ets/service/clipboard/ClipboardSyncService.ets
++++ b/entry/src/main/ets/service/clipboard/ClipboardSyncService.ets
+@@ -163,6 +163,10 @@ export class ClipboardSyncService implements ClipboardSyncListener {
+       const text = this.config.enableSyncText ? this.tryGetPrimaryText(pasteData, recordCount) : ''
+ 
+       if (this.config.enableSyncText && text && text.length > 0) {
++        if (this.config.privacyFilter && this.isSensitiveClipboardText(text)) {
++          logInfo('Skipped syncing sensitive clipboard text due to privacy filter')
++          return
++        }
+         logInfo(`Local clipboard changed: recordCount=${recordCount}, textLength=${text.length}`)
+         await this.sendTextPayload(text)
+         return
+@@ -190,6 +194,26 @@ export class ClipboardSyncService implements ClipboardSyncListener {
+     await this.sendPayloadOrBlob(ClipboardWireFrame.KIND_TEXT, CLIPBOARD_TEXT_MIME, payload, '文本')
+   }
+ 
++  private isSensitiveClipboardText(text: string): boolean {
++    const trimmed = text.trim()
++    if (trimmed.length === 0) {
++      return false
++    }
++    if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(trimmed)) {
++      return true
++    }
++    if (/^(?:Bearer\s+)?eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$/.test(trimmed)) {
++      return true
++    }
++    if (/\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/.test(trimmed)) {
++      return true
++    }
++    if (/(?:password|passwd|secret|token|api[_-]?key|验证码|动态口令)\s*[:=：]\s*\S{4,}/i.test(trimmed)) {
++      return true
++    }
++    return false
++  }
++
+   private tryGetPrimaryText(pasteData: pasteboard.PasteData, recordCount: number): string {
+     try {
+       const primaryText = pasteData.getPrimaryText()
+diff --git a/entry/src/main/ets/viewmodel/StreamViewModel.ets b/entry/src/main/ets/viewmodel/StreamViewModel.ets
+index 22d9857..e9211c6 100644
+--- a/entry/src/main/ets/viewmodel/StreamViewModel.ets
++++ b/entry/src/main/ets/viewmodel/StreamViewModel.ets
+@@ -506,9 +506,11 @@ export class StreamViewModel {
+       if (this.disposed || generation !== this.startGeneration || this.streamingSession !== session) return;
+       if (abrEnabled) {
+         const abrMode = await PreferencesUtil.get<string>(SettingsKeys.ABR_MODE, 'balanced');
++        const holdQualityOnLoss = await PreferencesUtil.get<boolean>(SettingsKeys.HOLD_QUALITY_ON_LOSS, false);
++        const effectiveAbrMode = holdQualityOnLoss ? 'quality' : abrMode;
+         if (this.disposed || generation !== this.startGeneration || this.streamingSession !== session) return;
+-        await this.startAbr(abrMode);
+-        Logger.info('StreamViewModel', `StreamViewModel: 智能码率已自动启动 (mode=${abrMode})`);
++        await this.startAbr(effectiveAbrMode);
++        Logger.info('StreamViewModel', `StreamViewModel: 智能码率已自动启动 (mode=${effectiveAbrMode}, holdQualityOnLoss=${holdQualityOnLoss})`);
+       }
+       
+     } catch (err) {

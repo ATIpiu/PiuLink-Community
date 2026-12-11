@@ -703,9 +703,9 @@
 @@ -101,2 +106,8 @@
 -        _settingsLeading.constant = MAX(16, self.view.safeAreaInsets.left + 8);
 -        _settingsWidth.constant = MAX(1, width - _settingsLeading.constant - 16);
-+
-+        _settingsLeading.constant = MAX(20, self.view.safeAreaInsets.left + 8);
-+        _settingsWidth.constant = MAX(1, width - _settingsLeading.constant - 20);
++        CGFloat available = MAX(1, width - MAX(20, self.view.safeAreaInsets.left + 8) - MAX(20, self.view.safeAreaInsets.right + 8));
++        _settingsWidth.constant = MIN(available, 760);
++        _settingsLeading.constant = MAX(MAX(20, self.view.safeAreaInsets.left + 8), floor((width - _settingsWidth.constant) * 0.5));
 +        BOOL stack = width < 360 || UIContentSizeCategoryIsAccessibilityCategory(self.traitCollection.preferredContentSizeCategory);
 +        for (UIStackView *pair in _plSettingsPairs) {
 +            UILayoutConstraintAxis axis = stack ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;

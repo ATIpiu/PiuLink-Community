@@ -14,10 +14,10 @@ public sealed class FirewallProbe(IProcessRunner processRunner)
     private async Task<ComponentHealth> InspectAsync(bool apply, CancellationToken cancellationToken)
     {
         var rust = ExecutableLocator.FindBundledRustHost();
-        var engine = rust ?? ExecutableLocator.FindSunshine();
+        var engine = ResolveActiveEngineBinary() ?? rust ?? ExecutableLocator.FindBundledSunshine();
         if (engine is null || (apply && rust is null))
             return new ComponentHealth("Windows Firewall", ComponentState.Unknown, "未找到已安装的串流引擎", "");
-        var script = BuildCommand(engine, RustHostPortConfig.HttpPort, apply);
+        var script = BuildCommand(Path.GetFullPath(engine), RustHostPortConfig.HttpPort, apply);
         var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
         ProcessResult result;
         try
@@ -71,7 +71,7 @@ public sealed class FirewallProbe(IProcessRunner processRunner)
             try {
                 $store = if ($apply) { 'PersistentStore' } else { 'ActiveStore' }
                 $entries = @(foreach ($filter in Get-NetFirewallApplicationFilter -PolicyStore $store) {
-                    if ([Environment]::ExpandEnvironmentVariables($filter.Program) -ne $engine) { continue }
+                    if ([string]::IsNullOrWhiteSpace($filter.Program) -or [Environment]::ExpandEnvironmentVariables($filter.Program) -ne $engine) { continue }
                     foreach ($rule in Get-NetFirewallRule -AssociatedNetFirewallApplicationFilter $filter) {
                         if ($rule.Enabled -ne 'True' -or $rule.Direction -ne 'Inbound' -or $rule.Action -ne 'Allow') { continue }
                         [pscustomobject]@{Rule=$rule; Filter=($rule | Get-NetFirewallPortFilter)}
@@ -137,4 +137,94 @@ public sealed class FirewallProbe(IProcessRunner processRunner)
     private static string FirstUsefulLine(string text) =>
         text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault()
         ?? "No detail was returned.";
+
+    private static string? ResolveActiveEngineBinary()
+    {
+        var engineRoots = new[]
+        {
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "engine")),
+            Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ATIPiu Labs", "PiuLink Host", "engine"))
+        };
+
+        foreach (var processName in new[] { "piulink-stream-host", "PiuLink.Engine", "sunshine" })
+        {
+            System.Diagnostics.Process[] processes;
+            try
+            {
+                processes = System.Diagnostics.Process.GetProcessesByName(processName);
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+
+            try
+            {
+                foreach (var process in processes)
+                {
+                    var path = TryGetProcessImagePath(process);
+                    if (string.IsNullOrWhiteSpace(path))
+                    {
+                        continue;
+                    }
+
+                    var fullPath = Path.GetFullPath(path);
+                    if (engineRoots.Any(root => fullPath.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) &&
+                        File.Exists(fullPath))
+                    {
+                        return fullPath;
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var process in processes)
+                {
+                    process.Dispose();
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static string? TryGetProcessImagePath(System.Diagnostics.Process process)
+    {
+        const uint ProcessQueryLimitedInformation = 0x1000;
+        var handle = OpenProcess(ProcessQueryLimitedInformation, false, process.Id);
+        if (handle != IntPtr.Zero)
+        {
+            try
+            {
+                var buffer = new char[1024];
+                var size = buffer.Length;
+                if (QueryFullProcessImageName(handle, 0, buffer, ref size) && size > 0)
+                {
+                    return new string(buffer, 0, size);
+                }
+            }
+            finally
+            {
+                CloseHandle(handle);
+            }
+        }
+
+        try
+        {
+            return process.MainModule?.FileName;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, int processId);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, [System.Runtime.InteropServices.Out] char[] exeName, ref int size);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
 }

@@ -183,6 +183,10 @@ public sealed class SunshineInstallerService
 
             await process.WaitForExitAsync(cancellationToken);
             var succeeded = process.ExitCode is 0 or 1641 or 3010;
+            if (succeeded)
+            {
+                WriteManagedStandaloneMarker();
+            }
             return new BundledInstallResult(
                 succeeded,
                 false,
@@ -217,5 +221,24 @@ public sealed class SunshineInstallerService
         }
 
         return candidate;
+    }
+
+    private static void WriteManagedStandaloneMarker()
+    {
+        try
+        {
+            var markerDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "ATIPiu Labs",
+                "PiuLink Host");
+            Directory.CreateDirectory(markerDir);
+            File.WriteAllText(
+                Path.Combine(markerDir, "managed-standalone-sunshine.marker"),
+                DateTimeOffset.UtcNow.ToString("O"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best-effort marker write; must not fail an otherwise successful install.
+        }
     }
 }

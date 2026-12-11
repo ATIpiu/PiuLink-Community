@@ -5137,6 +5137,11 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
     let upd_status = s.update_status.clone();
     let upd_rel = s.update_release.clone();
     let prepared_update = s.prepared_update.clone();
+    let host_port_display = if s.local_host.host_port == 0 {
+        crate::devices::DEFAULT_PORT
+    } else {
+        s.local_host.host_port
+    };
     let busy = s.busy;
     drop(s);
 
@@ -5171,7 +5176,13 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                         "被控端设置"
                     }
                 }
-                span { class: "p-note", style: "margin-top: 0;", "默认端口 {crate::devices::DEFAULT_PORT}" }
+                span { class: "p-note", style: "margin-top: 0;",
+                    if scope == SettingsScope::Host {
+                        "当前被控端口 {host_port_display}（默认 {crate::devices::DEFAULT_PORT}）"
+                    } else {
+                        "默认连接端口 {crate::devices::DEFAULT_PORT}"
+                    }
+                }
             }
 
             if scope == SettingsScope::Host {
@@ -5362,13 +5373,101 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                         label { class: "p-setting-row",
-                            span { "4:4:4 色度采样" }
+                            span {
+                                "4:4:4 色度采样"
+                                small { "Windows 支持原生 D3D11VA HEVC RExt 硬件解码，无需付费 HEVC 扩展" }
+                            }
                             input {
                                 class: "p-switch",
                                 r#type: "checkbox",
                                 checked: stgs.extras.enable_yuv444,
                                 onchange: move |e| {
                                     state.write().draft_settings.extras.enable_yuv444 = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span {
+                                "色彩范围"
+                                small { "解决画面发灰或暗部细节发闷，办公/高分屏推荐完整或自动" }
+                            }
+                            select {
+                                class: "p-field",
+                                value: "{stgs.extras.color_range}",
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.color_range = e.value();
+                                    persist_draft_settings(state);
+                                },
+                                option { value: "auto", selected: stgs.extras.color_range == "auto", "自动" }
+                                option { value: "limited", selected: stgs.extras.color_range == "limited", "受限 (16–235)" }
+                                option { value: "full", selected: stgs.extras.color_range == "full", "完整 (0–255)" }
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span {
+                                "远程显示缩放"
+                                small { "高分屏办公可指定远程 DPI 缩放，0 表示沿用被控端默认" }
+                            }
+                            select {
+                                class: "p-field",
+                                value: "{stgs.extras.display_scale_percent}",
+                                onchange: move |e| {
+                                    if let Ok(v) = e.value().parse::<u16>() {
+                                        state.write().draft_settings.extras.display_scale_percent = v;
+                                        persist_draft_settings(state);
+                                    }
+                                },
+                                for scale in crate::profile_settings::StreamExtras::SCALES {
+                                    option {
+                                        value: "{scale}",
+                                        selected: stgs.extras.display_scale_percent == scale,
+                                        if scale == 0 { "自动（沿用主机）" } else { "{scale}%" }
+                                    }
+                                }
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span {
+                                "内容自适应编码"
+                                small { "根据画面静态文本或动态游戏场景自动调节码率与编码参数" }
+                            }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.content_adaptive,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.content_adaptive = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span {
+                                "丢包时优先保画质"
+                                small { "弱网短时丢包时避免激进降码率，优先保持文字清晰度" }
+                            }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.hold_quality_on_loss,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.hold_quality_on_loss = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span {
+                                "串流时自动归集窗口"
+                                small { "开始串流时将散落在其他显示器的窗口自动汇集到串流目标屏" }
+                            }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.gather_windows,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.gather_windows = e.checked();
                                     persist_draft_settings(state);
                                 },
                             }
@@ -5466,8 +5565,26 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                         label { class: "p-setting-row",
+                            span {
+                                "捕获系统快捷键"
+                                small { "控制 Alt+Tab、Win 键等系统热键何时透传给远程主机" }
+                            }
+                            select {
+                                class: "p-field",
+                                value: "{stgs.extras.capture_system_keys}",
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.capture_system_keys = e.value();
+                                    persist_draft_settings(state);
+                                },
+                                option { value: "never", selected: stgs.extras.capture_system_keys == "never", "从不捕获" }
+                                option { value: "fullscreen", selected: stgs.extras.capture_system_keys == "fullscreen", "仅全屏时捕获" }
+                                option { value: "always", selected: stgs.extras.capture_system_keys == "always", "始终捕获" }
+                            }
+                        }
+                        label { class: "p-setting-row",
                             span { "主机麦克风接收方式" }
                             select {
+                                class: "p-field",
                                 value: stgs.extras.microphone_backend.clone(),
                                 onchange: move |e| {
                                     state.write().draft_settings.extras.microphone_backend = e.value();
@@ -5478,10 +5595,26 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 option { value: "usbip", "USB/IP 虚拟麦克风（需在会话中手动开启）" }
                             }
                         }
+                        label { class: "p-setting-row",
+                            span {
+                                "按需自动开启麦克风"
+                                small { "检测到远端应用请求录音时自动开启本机麦克风透传" }
+                            }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.auto_microphone_on_demand,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.auto_microphone_on_demand = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
                         if !gamepad_modes.is_empty() {
                             label { class: "p-setting-row",
                                 span { "主机模拟手柄类型" }
                                 select {
+                                    class: "p-field",
                                     value: selected_gamepad.clone(),
                                     onchange: move |e| {
                                         state.write().draft_settings.extras.host_gamepad = e.value();
@@ -5507,6 +5640,52 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                         label { class: "p-setting-row",
+                            span {
+                                "后台继续响应手柄"
+                                small { "串流窗口失去焦点时仍向远端发送手柄输入" }
+                            }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.background_gamepad,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.background_gamepad = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span {
+                                "交换手柄 A/B 与 X/Y 键位"
+                                small { "适配 Nintendo Switch 或日系布局手柄" }
+                            }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.swap_gamepad_face_buttons,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.swap_gamepad_face_buttons = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span { "手柄摇杆死区（{stgs.extras.gamepad_deadzone_percent}%）" }
+                            select {
+                                class: "p-field",
+                                value: "{stgs.extras.gamepad_deadzone_percent}",
+                                onchange: move |e| {
+                                    if let Ok(v) = e.value().parse::<u8>() {
+                                        state.write().draft_settings.extras.gamepad_deadzone_percent = v.min(20);
+                                        persist_draft_settings(state);
+                                    }
+                                },
+                                for dz in [0u8, 3, 5, 7, 10, 12, 15, 20] {
+                                    option { value: "{dz}", selected: stgs.extras.gamepad_deadzone_percent == dz, "{dz}%" }
+                                }
+                            }
+                        }
+                        label { class: "p-setting-row",
                             span { "显示虚拟手柄" }
                             input {
                                 class: "p-switch",
@@ -5519,7 +5698,25 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                         label { class: "p-setting-row",
-                            span { "文本剪贴板同步" }
+                            span { "显示性能浮层" }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.show_performance_overlay,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.show_performance_overlay = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                    }
+                    section { class: "p-modal-group",
+                        div { class: "p-modal-group-title", "办公、剪贴板与虚拟文件传输" }
+                        label { class: "p-setting-row",
+                            span {
+                                "文本剪贴板同步"
+                                small { "内置 4 层防回环保护（序列号、内容指纹、感知哈希与空读去抖）" }
+                            }
                             input {
                                 class: "p-switch",
                                 r#type: "checkbox",
@@ -5531,13 +5728,31 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                         label { class: "p-setting-row",
-                            span { "显示性能浮层" }
+                            span {
+                                "剪贴板隐私保护"
+                                small { "自动忽略密码管理器标记及受系统保护的敏感剪贴板内容" }
+                            }
                             input {
                                 class: "p-switch",
                                 r#type: "checkbox",
-                                checked: stgs.extras.show_performance_overlay,
+                                checked: stgs.extras.clipboard_privacy_filter,
                                 onchange: move |e| {
-                                    state.write().draft_settings.extras.show_performance_overlay = e.checked();
+                                    state.write().draft_settings.extras.clipboard_privacy_filter = e.checked();
+                                    persist_draft_settings(state);
+                                },
+                            }
+                        }
+                        label { class: "p-setting-row",
+                            span {
+                                "虚拟文件跨屏延迟拖拽"
+                                small { "通过 OLE / NSPasteboard 按需 8 MiB 滑动窗口流式拉取远程文件" }
+                            }
+                            input {
+                                class: "p-switch",
+                                r#type: "checkbox",
+                                checked: stgs.extras.virtual_file_drag,
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.virtual_file_drag = e.checked();
                                     persist_draft_settings(state);
                                 },
                             }
@@ -5735,7 +5950,13 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                         pre { class: "p-log-box",
-                            if logs_loading { "正在读取日志…" } else { "{logs_txt}" }
+                            if logs_loading {
+                                "正在读取日志…"
+                            } else if logs_txt.trim().is_empty() {
+                                "暂无运行日志，点击上方「刷新日志」加载最新记录。"
+                            } else {
+                                "{logs_txt}"
+                            }
                         }
                     }
                     section { class: "p-modal-group",
@@ -5960,7 +6181,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             }
                         }
                     },
-                    "保存设置"
+                    "保存并应用"
                 }
             }
         }
@@ -6248,6 +6469,22 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                 }
 
                 section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "输入权限与 UIPI 主动保护" }
+                    p { class: "p-note", style: "margin-top: 0;",
+                        "串流控制端操作管理员权限窗口（如任务管理器、UAC 弹窗）时，被控端会自动执行 UIPI 权限探测并上报拦截状态。若需无缝控制特权窗口，请确保 PiuLink 被控端以系统服务模式运行。"
+                    }
+                    div { class: "p-inline-actions", style: "margin-top: 8px;",
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.installed,
+                            onclick: move |_| { spawn_host_action(state, "openHostConsole", "已呼出独立控制台检查服务权限"); },
+                            "检查服务与提权状态"
+                        }
+                    }
+                }
+
+                section { class: "p-modal-group",
                     div { class: "p-modal-group-title", "已授权设备 ({devices.len()})" }
                     if !dev_err.is_empty() {
                         p { class: "p-form-error", "{dev_err}" }
@@ -6451,6 +6688,36 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                     div { class: "p-modal-group-title", "超级隐私虚拟屏 (MttVDD) 与窗口修复" }
                     p { class: "p-note", style: "margin-top: 0;",
                         "状态：{host.vdd_status}。因微软尚未签发 WHQL 目录签名，整合安装包不强制静默写入未经签名验证的虚拟显示驱动；你可下方一键安装或启用。"
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "独占虚拟屏（超级屏）策略"
+                            small { "串流时优先切至虚拟屏并临时屏蔽物理显示器输出" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host.vdd_enabled,
+                            onchange: move |e| {
+                                spawn_host_pref(state, "exclusiveDisplay", e.checked(), "已更新独占虚拟屏策略");
+                            },
+                        }
+                    }
+                    label { class: "p-setting-row",
+                        span {
+                            "智能显示切换与窗口迁移"
+                            small { "进入虚拟屏时自动将活动窗口迁移至虚拟屏，断开后自动归位" }
+                        }
+                        input {
+                            class: "p-switch",
+                            r#type: "checkbox",
+                            disabled: busy || !host.ready,
+                            checked: host.recover_windows,
+                            onchange: move |e| {
+                                spawn_host_pref(state, "smartDisplay", e.checked(), "已更新智能显示切换策略");
+                            },
+                        }
                     }
                     div { class: "p-inline-actions", style: "margin-top: 8px;",
                         if host.vdd_installed {
@@ -6716,8 +6983,34 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                 }
 
                 section { class: "p-modal-group",
+                    div { class: "p-modal-group-title", "Tailscale 私有组网与网络唤醒 (WoL)" }
+                    p { class: "p-note", style: "margin-top: 0;",
+                        if let Some(ip) = host.tailscale_ip.as_deref().filter(|_| host.tailscale_ready) {
+                            "Tailscale 已连接（{ip}），可在高级控制台管理 DNS、子网路由与 Shields Up 策略。"
+                        } else {
+                            "未检测到活跃的 Tailscale 组网，可前往高级控制台一键安装并配置组网，或管理局域网唤醒 (Wake-on-LAN) 网卡策略。"
+                        }
+                    }
+                    div { class: "p-inline-actions", style: "margin-top: 8px;",
+                        button {
+                            r#type: "button",
+                            class: "p-btn p-secondary",
+                            disabled: busy || !host.installed,
+                            onclick: move |_| { spawn_host_action(state, "openHostConsole", "已打开高级控制台管理 Tailscale 与 WoL"); },
+                            "管理 Tailscale / 网络唤醒…"
+                        }
+                    }
+                }
+
+                section { class: "p-modal-group",
                     div { class: "p-modal-group-title", "OpenSSH 远端终端与浏览器免安装投屏" }
-                    p { class: "p-note", style: "margin-top: 0;", "{host.ssh_status} · 账户 {host.ssh_username} · 端口 {host.ssh_port}" }
+                    p { class: "p-note", style: "margin-top: 0;",
+                        if host.ssh_username.trim().is_empty() {
+                            "{host.ssh_status} · 端口 {host.ssh_port}"
+                        } else {
+                            "{host.ssh_status} · 账户 {host.ssh_username} · 端口 {host.ssh_port}"
+                        }
+                    }
                     div { class: "p-inline-actions", style: "margin-top: 8px;",
                         button {
                             r#type: "button",
@@ -6775,9 +7068,12 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
 
                 section { class: "p-modal-group",
                     div { class: "p-modal-group-title", "被控端界面语言、日志与完整控制台" }
-                    if !host_langs.options.is_empty() {
-                        label { class: "p-setting-row",
-                            span { "被控端界面语言" }
+                    label { class: "p-setting-row",
+                        span {
+                            "被控端界面语言"
+                            small { "支持简体中文、English 等界面语言，切换后即时同步被控端托盘与控制台" }
+                        }
+                        if !host_langs.options.is_empty() {
                             select {
                                 class: "p-field",
                                 value: "{host_langs.selected}",
@@ -6789,6 +7085,12 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                         "{opt.display_name}"
                                     }
                                 }
+                            }
+                        } else {
+                            select {
+                                class: "p-field",
+                                disabled: true,
+                                option { value: "zh-CN", selected: true, "简体中文（默认）" }
                             }
                         }
                     }

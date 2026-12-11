@@ -18,8 +18,8 @@ PiuLink 让你从手机、平板、电视或另一台电脑连接自己的电脑
 
 | 平台 | 官网下载 | GitHub 版本 |
 | --- | --- | --- |
-| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.288](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.288) |
-| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.384](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.384) |
+| Windows x64 | [整合版 EXE](https://blog.atipiu.org/piulink/?platform=windows#downloads) | [0.2.289](https://github.com/ATIpiu/PiuLink-Community/releases/tag/windows-0.2.289) |
+| Android | [通用或 ARM64 APK](https://blog.atipiu.org/piulink/?platform=android#downloads) | [0.3.385](https://github.com/ATIpiu/PiuLink-Community/releases/tag/android-0.3.385) |
 | iPhone / iPad | [ARM64 未签名 IPA](https://blog.atipiu.org/piulink/?platform=ios#downloads) | [0.1.19](https://github.com/ATIpiu/PiuLink-Community/releases/tag/ios-0.1.19) |
 | 鸿蒙 | [ARM64 / x86_64 未签名 HAP](https://blog.atipiu.org/piulink/?platform=harmony#downloads) | [0.1.22](https://github.com/ATIpiu/PiuLink-Community/releases/tag/harmony-0.1.22) |
 | macOS | [Apple Silicon 或 Intel ZIP](https://blog.atipiu.org/piulink/?platform=macos#downloads) | [0.1.32](https://github.com/ATIpiu/PiuLink-Community/releases/tag/macos-0.1.32) |

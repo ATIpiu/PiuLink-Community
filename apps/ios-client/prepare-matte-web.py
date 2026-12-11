@@ -81,11 +81,29 @@ function startIOSDiscovery() {
 }
 
 function openModal(kind) {''', 1)
-    # iOS does not expose a global custom default HTTP port preference; omit the Android-only port block.
-    port_start = html.find('        <div class="p-divider-label">高级网络端口')
-    port_end = html.find('        <div class="p-divider-label">更多原生工具与设置</div>')
-    if port_start >= 0 and port_end > port_start:
-        html = html[:port_start] + html[port_end:]
+    # Extend client/office/gamepad defaults and include the office sub-modal in heavy-modal styling.
+    html = html.replace(
+        "    defaultPort: 48989,\n",
+        """    defaultPort: 48989,
+    colorRange: 'auto',
+    holdQualityOnLoss: false,
+    captureSystemKeys: 'fullscreen',
+    clipboardPrivacyFilter: true,
+    virtualFileDrag: true,
+    swapGamepadFaceButtons: false,
+    gamepadDeadzonePercent: 7,
+    backgroundGamepad: false,
+    autoMicrophoneOnDemand: false,
+    pictureInPicture: true,
+""",
+        1,
+    )
+    html = html.replace(
+        "['settings', 'quality', 'input', 'audio', 'about'].includes(state.modal)",
+        "['settings', 'quality', 'input', 'audio', 'office', 'about'].includes(state.modal)",
+        1,
+    )
+
     password_start = html.index("function submitAccessPassword()")
     password_end = html.index("function requestOwnerApproval()", password_start)
     password = html[password_start:password_end]
@@ -111,15 +129,310 @@ function openModal(kind) {''', 1)
     html = html.replace('id="new-conn-input" class="p-field"',
         'id="new-conn-input" class="p-field" inputmode="url" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false" maxlength="2048"')
 
-    # Canonical Matte UI already renders #matte-app-results via matteAppResults() /
-    # updateMatteAppResults() without re-rendering the search input or showing a native app grid page.
-    html = html.replace("    const mbps = Math.max(1, Math.round(s.bitrateKbps / 1000));", """    const mbps = Math.max(1, Math.round(s.bitrateKbps / 1000));
+    # Replace the Matte settings modals with the upgraded iOS/iPadOS grouped layout,
+    # consistent 48989 default port labeling, and full client/office/gamepad controls.
+    settings_start = html.index("  if (state.modal === 'settings') {")
+    about_start = html.index("  if (state.modal === 'about') {", settings_start)
+    quality_start = html.index("  if (state.modal === 'quality') {", about_start)
+    modal_end = html.index("document.addEventListener('click'", quality_start)
+    about_block = html[about_start:quality_start]
+    ios_settings_block = """  if (state.modal === 'settings') {
+    const s = state.settings;
+    const defaultPort = s.defaultPort || 48989;
+    const colorRangeLabel = s.colorRange === 'full' ? '完整色彩' : s.colorRange === 'limited' ? '受限色彩' : '自动色彩';
+    modal.innerHTML = `
+      <div class="p-modal-head">
+        <h2>设置</h2>
+        <button class="p-icon-button" aria-label="关闭" type="button" onclick="closeModal()">${ico('x', 19)}</button>
+      </div>
+      <div class="p-modal-body">
+        <div class="p-modal-group">
+          <button class="p-list-item" type="button" onclick="openModal('quality')">
+            ${ico('sliders', 19)}
+            <span><strong>画面与编码</strong><small>${esc(s.resolution)} · ${esc(s.fps)} FPS · ${Math.round(s.bitrateKbps/1000)} Mbps · ${colorRangeLabel}</small></span>
+            ${ico('chevronRight', 17)}
+          </button>
+          <button class="p-list-item" type="button" onclick="openModal('input')">
+            ${ico('mouse', 19)}
+            <span><strong>输入与手柄</strong><small>${s.trackpad ? '触控板相对指针' : '直接触屏'} · ${s.swapGamepadFaceButtons ? '已交换 A/B·X/Y' : '标准手柄键位'}</small></span>
+            ${ico('chevronRight', 17)}
+          </button>
+          <button class="p-list-item" type="button" onclick="openModal('audio')">
+            ${ico('volume', 19)}
+            <span><strong>声音与超级屏</strong><small>${s.smartDisplay ? '智能超级屏开' : '使用主机当前屏'} · ${s.hostAudio ? '电脑端同步发声' : '仅设备发声'}</small></span>
+            ${ico('chevronRight', 17)}
+          </button>
+          <button class="p-list-item" type="button" onclick="openModal('office')">
+            ${ico('shield', 19)}
+            <span><strong>办公与剪贴板</strong><small>${s.clipboardPrivacyFilter !== false ? '隐私保护开' : '隐私保护关'} · ${s.virtualFileDrag !== false ? '文件拖拽开' : '文件拖拽关'}</small></span>
+            ${ico('chevronRight', 17)}
+          </button>
+        </div>
+        <div class="p-divider-label">外观与体验</div>
+        <div class="p-modal-group">
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>外观主题</div><small>支持浅色、深色或跟随系统</small></div>
+            <select aria-label="外观主题" onchange="setMobileTheme(this.value)">
+              <option value="light" ${getMobileTheme()==='light'?'selected':''}>浅色</option>
+              <option value="dark" ${getMobileTheme()==='dark'?'selected':''}>深色</option>
+              <option value="system" ${getMobileTheme()==='system'?'selected':''}>跟随系统</option>
+            </select>
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>透明效果</div><small>关闭后使用更实的雾面底色</small></div>
+            <input class="p-switch" type="checkbox" aria-label="透明效果" ${s.transparent ? 'checked' : ''} onchange="setPref('matte_transparent', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>减少动态效果</div><small>减弱位移与缩放过渡</small></div>
+            <input class="p-switch" type="checkbox" aria-label="减少动态效果" ${s.reducedMotion ? 'checked' : ''} onchange="setPref('matte_reduced_motion', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>后台画中画 (PiP)</div><small>切到后台或多任务分屏时保持悬浮串流窗口</small></div>
+            <input class="p-switch" type="checkbox" aria-label="后台画中画" ${s.pictureInPicture !== false ? 'checked' : ''} onchange="setPref('checkbox_picture_in_picture', this.checked)">
+          </div>
+        </div>
+        <div class="p-divider-label">网络与连接端口</div>
+        <div class="p-modal-group">
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>默认连接端口</div><small>PiuLink Host 标准端口，局域网与 P2P 自动协商</small></div>
+            <span class="p-port-pill">${defaultPort}</span>
+          </div>
+        </div>
+        <div class="p-divider-label">更多原生工具与设置</div>
+        <div class="p-modal-group">
+          <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openFullSettings();">
+            ${ico('settings2', 19)}
+            <span><strong>全部高级串流与手柄设置</strong><small>完整编码、按键映射、虚拟手柄与无障碍设置</small></span>
+            ${ico('chevronRight', 17)}
+          </button>
+          <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openUpdates();">
+            ${ico('arrowUpRight', 19)}
+            <span><strong>检查应用更新</strong><small>当前版本 v${esc(s.version)}</small></span>
+            ${ico('chevronRight', 17)}
+          </button>
+          <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openLogs();">
+            ${ico('terminal', 19)}
+            <span><strong>查看与上传诊断日志</strong><small>排查连接问题并生成诊断报告</small></span>
+            ${ico('chevronRight', 17)}
+          </button>
+        </div>
+        <div class="p-divider-label">开源项目与交流反馈</div>
+        <div class="p-modal-group">
+          <button class="p-list-item" type="button" onclick="openUrl('${COMMUNITY_LINKS.github}')">
+            ${ico('star', 19)}
+            <span><strong>GitHub 开源主页</strong><small>github.com/ATIpiu/PiuLink-Community</small></span>
+            ${ico('arrowUpRight', 17)}
+          </button>
+          <button class="p-list-item" type="button" onclick="openUrl('${COMMUNITY_LINKS.community}')">
+            ${ico('send', 19)}
+            <span><strong>BUG 反馈与 QQ 交流群</strong><small>进入社区页获取交流群号与反馈指引</small></span>
+            ${ico('arrowUpRight', 17)}
+          </button>
+          <button class="p-list-item" type="button" onclick="openModal('about')">
+            ${ico('info', 19)}
+            <span><strong>关于 PiuLink · 开源与交流</strong><small>v${esc(s.version)} · ATIPiu Labs · 博客与创作者频道</small></span>
+            ${ico('chevronRight', 17)}
+          </button>
+        </div>
+      </div>
+      <div class="p-modal-foot">
+        <button class="p-btn p-primary" type="button" onclick="closeModal()">完成</button>
+      </div>`;
+    return;
+  }
+
+"""
+    ios_submodals_block = """  if (state.modal === 'quality') {
+    const s = state.settings;
+    const mbps = Math.max(1, Math.round(s.bitrateKbps / 1000));
     const resolutions = ['1280x720','1920x1080','2560x1440','3840x2160'];
     const frameRates = ['30','60','90','120'].filter(rate => Number(rate) <= (s.maxFps || 120));
     if (s.resolution && !resolutions.includes(s.resolution)) resolutions.unshift(s.resolution);
-    if (s.fps && !frameRates.includes(s.fps)) frameRates.unshift(s.fps);""")
-    html = html.replace("['1280x720','1920x1080','2560x1440','3840x2160'].map(v =>", "resolutions.map(v =>")
-    html = html.replace("['30','60','90','120'].map(v =>", "frameRates.map(v =>")
+    if (s.fps && !frameRates.includes(s.fps)) frameRates.unshift(s.fps);
+    modal.innerHTML = `
+      <div class="p-modal-head">
+        <h2>画面与编码</h2>
+        <button class="p-icon-button" aria-label="返回设置" type="button" onclick="openModal('settings')">${ico('x', 19)}</button>
+      </div>
+      <div class="p-modal-body">
+        <div class="p-modal-group">
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>目标分辨率</div></div>
+            <select aria-label="目标分辨率" onchange="setPref('list_resolution', this.value)">
+              ${resolutions.map(v => `<option value="${v}" ${s.resolution===v?'selected':''}>${v}</option>`).join('')}
+            </select>
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>帧率</div></div>
+            <select aria-label="帧率" onchange="setPref('list_fps', this.value)">
+              ${frameRates.map(v => `<option value="${v}" ${s.fps===v?'selected':''}>${v} FPS</option>`).join('')}
+            </select>
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>编码格式</div></div>
+            <select aria-label="编码格式" onchange="setPref('video_format', this.value)">
+              <option value="auto" ${s.videoFormat==='auto'?'selected':''}>自动</option>
+              <option value="forceav1" ${s.videoFormat==='forceav1'?'selected':''}>AV1</option>
+              <option value="forceh265" ${s.videoFormat==='forceh265'?'selected':''}>HEVC (H.265)</option>
+              <option value="neverh265" ${s.videoFormat==='neverh265'?'selected':''}>H.264</option>
+            </select>
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>色彩范围</div><small>解决画面发灰或暗部细节发闷，办公/高分屏推荐完整或自动</small></div>
+            <select aria-label="色彩范围" onchange="setPref('list_color_range', this.value)">
+              <option value="auto" ${(s.colorRange||'auto')==='auto'?'selected':''}>自动</option>
+              <option value="limited" ${s.colorRange==='limited'?'selected':''}>受限 (16–235)</option>
+              <option value="full" ${s.colorRange==='full'?'selected':''}>完整 (0–255)</option>
+            </select>
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>动态自适应码率</div><small>随网络抖动自动调整传输码率</small></div>
+            <input class="p-switch" type="checkbox" aria-label="动态自适应码率" ${s.autoBitrate ? 'checked' : ''} onchange="setPref('checkbox_auto_bitrate', this.checked)">
+          </div>
+          <div class="p-setting-slider-row">
+            <div class="p-setting-slider-head"><span>码率上限</span><strong>${mbps} Mbps</strong></div>
+            <input class="p-range" type="range" aria-label="码率上限" min="2" max="150" value="${mbps}" onchange="setPref('seekbar_bitrate_kbps', Number(this.value)*1000)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>丢包时优先保画质</div><small>弱网短时丢包时避免激进降码率，优先保持文字清晰度</small></div>
+            <input class="p-switch" type="checkbox" aria-label="丢包时优先保画质" ${s.holdQualityOnLoss ? 'checked' : ''} onchange="setPref('checkbox_hold_quality_on_loss', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>启用 HDR</div><small>需要显示器与编码器支持</small></div>
+            <input class="p-switch" type="checkbox" aria-label="启用 HDR" ${s.hdr ? 'checked' : ''} onchange="setPref('checkbox_enable_hdr', this.checked)">
+          </div>
+        </div>
+      </div>
+      <div class="p-modal-foot">
+        <button class="p-btn p-primary" type="button" onclick="openModal('settings')">返回设置</button>
+      </div>`;
+    return;
+  }
+
+  if (state.modal === 'input') {
+    const s = state.settings;
+    const deadzone = Number.isFinite(Number(s.gamepadDeadzonePercent)) ? Number(s.gamepadDeadzonePercent) : 7;
+    const deadzones = [0, 3, 5, 7, 10, 12, 15, 20];
+    if (!deadzones.includes(deadzone)) deadzones.push(deadzone);
+    deadzones.sort((a, b) => a - b);
+    modal.innerHTML = `
+      <div class="p-modal-head">
+        <h2>输入与手柄</h2>
+        <button class="p-icon-button" aria-label="返回设置" type="button" onclick="openModal('settings')">${ico('x', 19)}</button>
+      </div>
+      <div class="p-modal-body">
+        <div class="p-divider-label" style="margin-top:4px;">触控与键盘</div>
+        <div class="p-modal-group">
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>触控板相对指针</div><small>像笔记本触控板一样移动光标</small></div>
+            <input class="p-switch" type="checkbox" aria-label="触控板相对指针" ${s.trackpad ? 'checked' : ''} onchange="setPref('checkbox_touchscreen_trackpad', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>绝对鼠标模式</div><small>适合远程桌面精确点击</small></div>
+            <input class="p-switch" type="checkbox" aria-label="绝对鼠标模式" ${s.absMouse ? 'checked' : ''} onchange="setPref('checkbox_absolute_mouse_mode', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>本地硬件光标叠加</div><small>减少弱网环境下的指针拖影感</small></div>
+            <input class="p-switch" type="checkbox" aria-label="本地硬件光标叠加" ${s.localCursor ? 'checked' : ''} onchange="setPref('checkbox_local_cursor', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>捕获系统快捷键</div><small>控制外接键盘 Command/Option 等组合键何时透传给远程主机</small></div>
+            <select aria-label="捕获系统快捷键" onchange="setPref('list_capture_system_keys', this.value)">
+              <option value="never" ${s.captureSystemKeys==='never'?'selected':''}>从不捕获</option>
+              <option value="fullscreen" ${(s.captureSystemKeys||'fullscreen')==='fullscreen'?'selected':''}>仅全屏时捕获</option>
+              <option value="always" ${s.captureSystemKeys==='always'?'selected':''}>始终捕获</option>
+            </select>
+          </div>
+        </div>
+        <div class="p-divider-label">手柄操控</div>
+        <div class="p-modal-group">
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>交换手柄 A/B 与 X/Y 键位</div><small>适配 Nintendo Switch 或日系布局手柄</small></div>
+            <input class="p-switch" type="checkbox" aria-label="交换手柄键位" ${s.swapGamepadFaceButtons ? 'checked' : ''} onchange="setPref('checkbox_swap_gamepad_face_buttons', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>手柄摇杆死区</div><small>过滤轻微摇杆漂移，默认 7%</small></div>
+            <select aria-label="手柄摇杆死区" onchange="setPref('list_gamepad_deadzone', this.value)">
+              ${deadzones.map(v => `<option value="${v}" ${deadzone===v?'selected':''}>${v}%</option>`).join('')}
+            </select>
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>后台继续响应手柄</div><small>分屏或画中画期间仍保持向远端发送手柄输入</small></div>
+            <input class="p-switch" type="checkbox" aria-label="后台继续响应手柄" ${s.backgroundGamepad ? 'checked' : ''} onchange="setPref('checkbox_background_gamepad', this.checked)">
+          </div>
+        </div>
+      </div>
+      <div class="p-modal-foot">
+        <button class="p-btn p-primary" type="button" onclick="openModal('settings')">返回设置</button>
+      </div>`;
+    return;
+  }
+
+  if (state.modal === 'audio') {
+    const s = state.settings;
+    modal.innerHTML = `
+      <div class="p-modal-head">
+        <h2>声音与超级屏</h2>
+        <button class="p-icon-button" aria-label="返回设置" type="button" onclick="openModal('settings')">${ico('x', 19)}</button>
+      </div>
+      <div class="p-modal-body">
+        <div class="p-modal-group">
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>智能显示 / 虚拟超级屏</div><small>自动匹配客户端比例并隔离隐私桌面</small></div>
+            <input class="p-switch" type="checkbox" aria-label="智能显示" ${s.smartDisplay ? 'checked' : ''} onchange="setPref('checkbox_smart_display', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>在被控端同时播放声音</div><small>串流期间电脑扬声器保持出声</small></div>
+            <input class="p-switch" type="checkbox" aria-label="在被控端同时播放声音" ${s.hostAudio ? 'checked' : ''} onchange="setPref('checkbox_host_audio', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>按需自动开启麦克风</div><small>检测到远端应用请求录音时自动开启本机麦克风透传</small></div>
+            <input class="p-switch" type="checkbox" aria-label="按需自动开启麦克风" ${s.autoMicrophoneOnDemand ? 'checked' : ''} onchange="setPref('checkbox_auto_microphone_on_demand', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>实时性能浮层</div><small>在串流画面展示帧率、解码耗时与丢包</small></div>
+            <input class="p-switch" type="checkbox" aria-label="实时性能浮层" ${s.perfOverlay ? 'checked' : ''} onchange="setPref('checkbox_enable_perf_overlay', this.checked)">
+          </div>
+        </div>
+      </div>
+      <div class="p-modal-foot">
+        <button class="p-btn p-primary" type="button" onclick="openModal('settings')">返回设置</button>
+      </div>`;
+    return;
+  }
+
+  if (state.modal === 'office') {
+    const s = state.settings;
+    modal.innerHTML = `
+      <div class="p-modal-head">
+        <h2>办公与剪贴板</h2>
+        <button class="p-icon-button" aria-label="返回设置" type="button" onclick="openModal('settings')">${ico('x', 19)}</button>
+      </div>
+      <div class="p-modal-body">
+        <div class="p-modal-group">
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>剪贴板隐私保护</div><small>自动忽略密码管理器标记及受系统保护的敏感剪贴板内容</small></div>
+            <input class="p-switch" type="checkbox" aria-label="剪贴板隐私保护" ${s.clipboardPrivacyFilter !== false ? 'checked' : ''} onchange="setPref('checkbox_clipboard_privacy_filter', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>虚拟文件跨屏延迟拖拽</div><small>按需流式传输远程拖拽或复制的文件，减少等待时间</small></div>
+            <input class="p-switch" type="checkbox" aria-label="虚拟文件跨屏延迟拖拽" ${s.virtualFileDrag !== false ? 'checked' : ''} onchange="setPref('checkbox_virtual_file_drag', this.checked)">
+          </div>
+          <div class="p-setting-row">
+            <div class="p-setting-copy"><div>后台画中画 (PiP)</div><small>切到后台或多任务分屏时保持悬浮串流窗口</small></div>
+            <input class="p-switch" type="checkbox" aria-label="后台画中画" ${s.pictureInPicture !== false ? 'checked' : ''} onchange="setPref('checkbox_picture_in_picture', this.checked)">
+          </div>
+        </div>
+      </div>
+      <div class="p-modal-foot">
+        <button class="p-btn p-primary" type="button" onclick="openModal('settings')">返回设置</button>
+      </div>`;
+  }
+}
+
+"""
+    html = html[:settings_start] + ios_settings_block + about_block + ios_submodals_block + html[modal_end:]
+
     html = html.replace("function openAppsModal(uuid) {", """let matteAppsSequence = 0;
 function openAppsModal(uuid) {
   const request = window.plBridgeInstance + '-' + ++matteAppsSequence;""")
@@ -176,6 +489,100 @@ function openAppsModal(uuid) {
 #piulink-app .p-hero-text { min-width: 0; }
 #piulink-app .p-device-art[aria-hidden="true"] { cursor: default; }
 #piulink-app button, #piulink-app [data-act] { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+#piulink-app .p-topbar-inner,
+#piulink-app .p-home-inner { max-width: 820px; width: 100%; margin: 0 auto; }
+#piulink-app .p-setting-copy { min-width: 0; flex: 1; }
+#piulink-app .p-setting-row select { flex: none; min-width: 112px; max-width: 48%; }
+#piulink-app .p-setting-slider-row { padding: 12px 0; border-bottom: 1px solid var(--line); }
+#piulink-app .p-setting-slider-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#piulink-app .p-port-pill {
+  flex: none; padding: 4px 10px; border-radius: 999px;
+  background: rgba(40, 83, 92, 0.12); color: var(--accent);
+  font-size: 12.5px; font-weight: 650; font-variant-numeric: tabular-nums;
+}
+#piulink-app .p-tab.is-active {
+  background: var(--piu-primary);
+  color: var(--piu-on-primary);
+  border-color: transparent;
+}
+#piulink-app .p-social-grid { align-items: stretch; }
+#piulink-app .p-social-pill { height: 100%; }
+#piulink-app .p-log-box {
+  min-height: 110px; padding: 10px 12px; border-radius: 12px;
+  background: var(--piu-input-bg); border: 1px solid var(--line);
+  font-size: 12px; line-height: 1.55; color: var(--ink); overflow: auto;
+}
+#piulink-app .p-log-box:empty::before { content: '暂无日志输出'; color: var(--muted); }
+#piulink-app.p-heavy-modal #p-modal {
+  min-height: min(520px, calc(100vh - 72px));
+  max-height: calc(100vh - 56px);
+}
+@media (min-width: 640px) {
+  #piulink-app.p-heavy-modal #p-modal {
+    max-width: 560px;
+    height: min(680px, calc(100vh - 56px));
+  }
+}
+#piulink-app[data-piu-theme="dark"] .p-tab.is-active {
+  background: var(--piu-primary);
+  color: var(--piu-on-primary);
+}
+#piulink-app[data-piu-theme="dark"] .p-modal-foot {
+  border-top-color: var(--line);
+  background: rgba(16, 27, 32, 0.44);
+}
+#piulink-app[data-piu-theme="dark"] .p-social-pill,
+#piulink-app[data-piu-theme="dark"] .p-about-card,
+#piulink-app[data-piu-theme="dark"] .p-banner {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--piu-glass-edge);
+  box-shadow: none;
+  color: var(--ink);
+}
+#piulink-app[data-piu-theme="dark"] .p-social-pill:hover,
+#piulink-app[data-piu-theme="dark"] .p-list-item:hover {
+  background: rgba(255, 255, 255, 0.11);
+}
+#piulink-app[data-piu-theme="dark"] .p-list-item.is-danger {
+  color: #f6b2ab;
+  background: rgba(163, 76, 73, 0.22);
+}
+#piulink-app[data-piu-theme="dark"] .p-switch { background: rgba(255, 255, 255, 0.22); }
+#piulink-app[data-piu-theme="dark"] .p-switch:checked { background: var(--piu-primary); }
+#piulink-app[data-piu-theme="dark"] .p-switch:checked::after { background: var(--piu-on-primary); }
+#piulink-app[data-piu-theme="dark"] .p-port-pill {
+  background: rgba(144, 195, 205, 0.16);
+  color: var(--accent);
+}
+@media (prefers-color-scheme: dark) {
+  #piulink-app[data-piu-theme="system"] .p-modal-foot {
+    border-top-color: var(--line);
+    background: rgba(16, 27, 32, 0.44);
+  }
+  #piulink-app[data-piu-theme="system"] .p-social-pill,
+  #piulink-app[data-piu-theme="system"] .p-about-card,
+  #piulink-app[data-piu-theme="system"] .p-banner {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: var(--piu-glass-edge);
+    box-shadow: none;
+    color: var(--ink);
+  }
+  #piulink-app[data-piu-theme="system"] .p-social-pill:hover,
+  #piulink-app[data-piu-theme="system"] .p-list-item:hover {
+    background: rgba(255, 255, 255, 0.11);
+  }
+  #piulink-app[data-piu-theme="system"] .p-list-item.is-danger {
+    color: #f6b2ab;
+    background: rgba(163, 76, 73, 0.22);
+  }
+  #piulink-app[data-piu-theme="system"] .p-switch { background: rgba(255, 255, 255, 0.22); }
+  #piulink-app[data-piu-theme="system"] .p-switch:checked { background: var(--piu-primary); }
+  #piulink-app[data-piu-theme="system"] .p-switch:checked::after { background: var(--piu-on-primary); }
+  #piulink-app[data-piu-theme="system"] .p-port-pill {
+    background: rgba(144, 195, 205, 0.16);
+    color: var(--accent);
+  }
+}
 """
     return html.replace("</style>", preview_style + "</style>", 1)
 

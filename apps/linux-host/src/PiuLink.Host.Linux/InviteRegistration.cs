@@ -55,15 +55,25 @@ internal sealed class InviteRegistration(string directory, HostState state)
     {
         string owner;
         string service;
+        bool existed;
         using (LockSettings())
         {
             if (!state.AllowPublicDirect)
                 throw new InvalidOperationException("Public direct connections are disabled. Enable public-direct before creating an invitation.");
             service = GetService();
-            if (!File.Exists(SecretPath)) WriteSettingsFile(SecretPath, InvitePublisher.NewOwner());
-            owner = File.ReadAllText(SecretPath);
+            existed = File.Exists(SecretPath);
+            owner = existed ? File.ReadAllText(SecretPath) : InvitePublisher.NewOwner();
         }
-        return (await InvitePublisher.PublishAsync(owner, token, service, state.ActiveHttpPort)).Link;
+        var published = await InvitePublisher.PublishAsync(owner, token, service, state.ActiveHttpPort);
+        if (!existed)
+        {
+            using (LockSettings())
+            {
+                if (state.AllowPublicDirect && !File.Exists(SecretPath))
+                    WriteSettingsFile(SecretPath, owner);
+            }
+        }
+        return published.Link;
     }
 
     public void Disable()
@@ -116,8 +126,8 @@ internal sealed class InviteRegistration(string directory, HostState state)
                     }
                     await InvitePublisher.PublishAsync(owner, token, service, state.ActiveHttpPort);
                 }
-                catch (Exception) when (!token.IsCancellationRequested)
-                { Console.Error.WriteLine("Invite registration failed. Retrying in 30 seconds."); }
+                catch (Exception error) when (!token.IsCancellationRequested)
+                { Console.Error.WriteLine($"Invite registration failed ({error.GetType().Name}). Retrying in 30 seconds."); }
             }
             await Task.Delay(TimeSpan.FromSeconds(30), token);
         }

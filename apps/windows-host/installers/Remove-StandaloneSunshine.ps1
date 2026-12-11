@@ -2,12 +2,19 @@
 param([switch]$PlanOnly)
 $ErrorActionPreference = 'Stop'
 
+function Get-PiuLinkSunshineMarkerPath {
+    Join-Path $env:ProgramData 'ATIPiu Labs\PiuLink Host\managed-standalone-sunshine.marker'
+}
+function Test-PiuLinkSunshineMarker {
+    Test-Path -LiteralPath (Get-PiuLinkSunshineMarkerPath) -PathType Leaf
+}
 function Get-InstalledProducts {
     @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue)
 }
 function Get-SunshineUninstallPlan {
-    param($Products)
+    param($Products, [bool]$HasMarker = (Test-PiuLinkSunshineMarker))
+    if (-not $HasMarker) { return }
     foreach ($product in $Products) {
         # Never select Tailscale or unrelated applications by substring.
         if ($product.DisplayName -ne 'Sunshine') { continue }
@@ -50,5 +57,7 @@ try {
         if ($process.ExitCode -notin @(0,1605,1614,3010)) { throw "Sunshine uninstall failed: $($process.ExitCode)" }
     }
     if (Get-InstalledProducts | Where-Object DisplayName -eq 'Sunshine') { throw 'Sunshine remains registered after uninstall.' }
-    'Completed. Sunshine removed (or absent); Tailscale preserved.' | Set-Content -LiteralPath $log
+    $markerPath = Get-PiuLinkSunshineMarkerPath
+    if (Test-Path -LiteralPath $markerPath -PathType Leaf) { Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue }
+    'Completed. Sunshine removed (or absent or preserved); Tailscale preserved.' | Set-Content -LiteralPath $log
 } catch { $_.Exception.Message | Set-Content -LiteralPath $log; exit 1 }

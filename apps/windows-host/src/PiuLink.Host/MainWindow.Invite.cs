@@ -101,8 +101,19 @@ public partial class MainWindow
             return (ready, activeSession);
         }
 
+        if (_inviteSession != null && _publishedInvite is null && _lastInviteError is not null)
+        {
+            DisableInvitation();
+        }
+
         if (_inviteSession == null)
         {
+            if (await EnsureHostReadyForInviteAsync(CancellationToken.None) is { } readyError)
+            {
+                InviteStatus.Text = readyError;
+                UpdateMatteHomeSummary();
+                return null;
+            }
             if (DeviceAccessRequested())
             {
                 EnableInvitation();
@@ -254,7 +265,7 @@ public partial class MainWindow
         InviteLinkFallback.Visibility = Visibility.Collapsed;
     }
 
-    private async Task MaintainInviteAsync(string owner, string service)
+    private async Task MaintainInviteAsync(string owner, string service, bool persistCredential = false)
     {
         if (StoreDistribution.IsStore) return;
         using var session = new CancellationTokenSource();
@@ -263,6 +274,21 @@ public partial class MainWindow
         Task? punch = null;
         _inviteAddressRegistered = _invitePunchRegistered = false;
         _lastInviteError = null;
+        var credentialPersisted = !persistCredential;
+
+        void PersistCredentialOnce()
+        {
+            if (credentialPersisted) return;
+            try
+            {
+                new WindowsCredentialStore().Write(InviteCredential, new(service == HostInvite.Base ? "enabled" : service, owner));
+                credentialPersisted = true;
+            }
+            catch (Exception ex)
+            {
+                _ = _log.WriteAsync("Invite credential save failed: " + ex.GetType().Name);
+            }
+        }
 
         StopInviteButton.Visibility = Visibility.Visible;
         InviteButton.IsEnabled = false;
@@ -274,13 +300,16 @@ public partial class MainWindow
             while (!token.IsCancellationRequested)
             {
                 var published = false;
+                var localHostPhase = false;
+                var configuredPort = PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort;
                 try
                 {
                     HostInvite invite;
                     if (access is not null)
                     {
-                        var configuredPort = PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort;
+                        localHostPhase = true;
                         var id = await HostInvite.ReadHostIdAsync(System.Net.IPAddress.Loopback, configuredPort, token);
+                        localHostPhase = false;
                         invite = HostInvite.FromOwner(owner, id, service)
                             .WithDeviceAccess(owner, access.HostKey, InvitePublisher.LocalCandidates(), configuredPort);
                         token.ThrowIfCancellationRequested();
@@ -288,6 +317,7 @@ public partial class MainWindow
                         try { access.Authority.SetInvitation(inviteSecret, DateTimeOffset.UtcNow.AddMinutes(2)); }
                         finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(inviteSecret); }
                         _publishedInvite = invite;
+                        PersistCredentialOnce();
                         UpdateOverviewQr(invite);
                         SetInviteButtonText("复制连接邀请");
                         InviteButton.IsEnabled = true;
@@ -316,11 +346,19 @@ public partial class MainWindow
                             continue;
                         }
                     }
-                    else invite = await InvitePublisher.PublishAsync(owner, token, service, PiuLink.Host.Core.Diagnostics.RustHostPortConfig.HttpPort);
+                    else
+                    {
+                        localHostPhase = true;
+                        var id = await HostInvite.ReadHostIdAsync(System.Net.IPAddress.Loopback, configuredPort, token);
+                        localHostPhase = false;
+                        invite = HostInvite.FromOwner(owner, id, service);
+                        await InvitePublisher.PublishPresenceAsync(owner, invite, token);
+                    }
                     token.ThrowIfCancellationRequested();
                     published = true;
                     retrySeconds = 2;
                     _inviteAddressRegistered = true;
+                    PersistCredentialOnce();
                     PreloginInviteBridge.Save(owner, service, access?.PublicEnabled == true);
                     if(punch == null || punch.IsCompleted)
                         punch = DirectInviteHost.RunAsync(owner,invite,ApprovePunchAsync,s => _log.WriteAsync(s),token,
@@ -346,15 +384,23 @@ public partial class MainWindow
                 }
                 catch (Exception error) when (!token.IsCancellationRequested)
                 {
-                    PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("signal", error);
+                    if (localHostPhase)
+                    {
+                        PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("host", error, port: configuredPort);
+                        _lastInviteError = $"未检测到本机串流引擎监听（端口 {configuredPort}），请确认 PiuLinkRustStream 服务已启动。";
+                        InviteStatus.Text = $"本机串流引擎未就绪（端口 {configuredPort}），{retrySeconds} 秒后自动重试，也可点击立即重试。";
+                    }
+                    else
+                    {
+                        PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("signal", error);
+                        _lastInviteError = "连接信令服务登记失败，请检查网络连接或代理设置后重试。";
+                        InviteStatus.Text = $"登记失败，请检查网络或代理设置。{retrySeconds} 秒后自动重试，也可点击立即重试。";
+                    }
                     _publishedInvite = null;
-                    _lastInviteError = error is System.IO.InvalidDataException
-                        ? "未检测到本机串流引擎监听，请确认 PiuLinkRustStream 服务已启动。"
-                        : "登记失败，请检查本机串流服务和网络后重试。";
                     UpdateOverviewQr(null);
                     HideInviteLink();
-                    InviteButton.IsEnabled = false;
-                    InviteStatus.Text = $"登记失败，请检查本机服务和网络。{retrySeconds} 秒后自动重试。";
+                    SetInviteButtonText("立即重试");
+                    InviteButton.IsEnabled = true;
                 }
                 var delaySeconds = published ? 30 : retrySeconds;
                 if (!published) retrySeconds = Math.Min(retrySeconds * 2, 30);

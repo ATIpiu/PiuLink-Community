@@ -268,17 +268,34 @@ fn parse_version_quad(version: &str) -> Option<[i32; 4]> {
     ])
 }
 
-fn resolve_peer_ip(host: &str) -> io::Result<IpAddr> {
+fn resolve_peer_addrs(host: &str) -> io::Result<Vec<SocketAddr>> {
     let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let clean = trimmed.split('%').next().unwrap_or(trimmed);
-    if let Ok(ip) = clean.parse::<IpAddr>() {
-        return Ok(ip);
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, 0)]);
     }
-    let addr = (clean, 48989u16)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Host resolution returned empty"))?;
-    Ok(addr.ip())
+    let resolved: Vec<SocketAddr> = if trimmed.contains('%') {
+        if let Ok(v6) = format!("[{trimmed}]:0").parse::<std::net::SocketAddrV6>() {
+            vec![SocketAddr::V6(v6)]
+        } else {
+            format!("[{trimmed}]:48989").to_socket_addrs()?.collect()
+        }
+    } else {
+        (trimmed, 48989u16).to_socket_addrs()?.collect()
+    };
+    let mut addrs = Vec::with_capacity(resolved.len());
+    for mut addr in resolved {
+        addr.set_port(0);
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Host resolution returned empty",
+        ));
+    }
+    Ok(addrs)
 }
 
 fn open_media_udp(channel: &Channel, network_handle: u64) -> io::Result<UdpSocket> {
@@ -348,6 +365,52 @@ pub(crate) fn start_connection_with_bitrate(params: StartParams, tuning: Option<
     result
 }
 
+fn classify_rtsp_error(error: &io::Error) -> i32 {
+    let msg = error.to_string();
+    if let Some(rest) = msg.split("failed with status ").nth(1) {
+        if let Some(code_str) = rest.split_whitespace().next() {
+            if let Ok(code) = code_str.parse::<i32>() {
+                if (100..=599).contains(&code) {
+                    return -code;
+                }
+            }
+        }
+    }
+    match error.kind() {
+        io::ErrorKind::TimedOut => -408,
+        io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable => -410,
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe => -411,
+        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported => {
+            if msg.contains("auth failed") || msg.contains("replay") {
+                -401
+            } else {
+                -412
+            }
+        }
+        _ => -400,
+    }
+}
+
+fn classify_control_error(error: &io::Error) -> i32 {
+    match error.kind() {
+        io::ErrorKind::TimedOut => -508,
+        io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::UnexpectedEof => -501,
+        io::ErrorKind::PermissionDenied
+        | io::ErrorKind::AddrInUse
+        | io::ErrorKind::AddrNotAvailable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::HostUnreachable => -502,
+        _ => -500,
+    }
+}
+
 fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<AtomicBool>) -> i32 {
     if stopped.load(Ordering::Acquire) {
         return -4;
@@ -369,8 +432,8 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
 
     // Stage 2: Name resolution
     platform::cl_stage_starting(STAGE_NAME_RESOLUTION);
-    let peer_ip = match resolve_peer_ip(&params.address) {
-        Ok(ip) => ip,
+    let peer_addrs = match resolve_peer_addrs(&params.address) {
+        Ok(addrs) => addrs,
         Err(_) => {
             platform::cl_stage_failed(STAGE_NAME_RESOLUTION, -2);
             return -2;
@@ -392,35 +455,53 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
 
     // Stage 4: RTSP handshake
     platform::cl_stage_starting(STAGE_RTSP_HANDSHAKE);
-    let rtsp_req = AndroidRtspRequest {
-        peer_ip,
-        session_url: params.rtsp_session_url.as_deref(),
-        key: &params.ri_aes_key,
-        version,
-        width: params.width,
-        height: params.height,
-        fps: params.fps,
-        bitrate_kbps: params.bitrate_kbps,
-        packet_size: params.packet_size,
-        streaming_remotely: params.streaming_remotely,
-        audio_configuration: params.audio_configuration,
-        supported_video_formats: params.supported_video_formats,
-        server_codec_modes: params.server_codec_modes,
-        client_refresh_rate_x100: params.client_refresh_rate_x100,
-        video_capabilities: params.video_capabilities,
-        color_space: params.color_space,
-        color_range: params.color_range,
-        client_encryption_flags: 0xFFFF_FFFF, // Modern ARM64/x86_64 devices have hardware AES
-        network_handle: net_handle,
-    };
-    let setup = match negotiate(&rtsp_req, stopped) {
-        Ok(s) => s,
-        Err(error) => {
-            eprintln!("Rust client RTSP negotiation failed: {error}");
+    let mut last_rtsp_err = None;
+    let mut setup_ok = None;
+    for peer_addr in peer_addrs {
+        let rtsp_req = AndroidRtspRequest {
+            peer_addr,
+            session_url: params.rtsp_session_url.as_deref(),
+            key: &params.ri_aes_key,
+            version,
+            width: params.width,
+            height: params.height,
+            fps: params.fps,
+            bitrate_kbps: params.bitrate_kbps,
+            packet_size: params.packet_size,
+            streaming_remotely: params.streaming_remotely,
+            audio_configuration: params.audio_configuration,
+            supported_video_formats: params.supported_video_formats,
+            server_codec_modes: params.server_codec_modes,
+            client_refresh_rate_x100: params.client_refresh_rate_x100,
+            video_capabilities: params.video_capabilities,
+            color_space: params.color_space,
+            color_range: params.color_range,
+            client_encryption_flags: 0xFFFF_FFFF, // Modern ARM64/x86_64 devices have hardware AES
+            network_handle: net_handle,
+        };
+        match negotiate(&rtsp_req, stopped) {
+            Ok(s) => {
+                setup_ok = Some(s);
+                break;
+            }
+            Err(error) => {
+                eprintln!("Rust client RTSP negotiation failed for {peer_addr}: {error}");
+                last_rtsp_err = Some(error);
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        }
+    }
+    let setup = match setup_ok {
+        Some(s) => s,
+        None => {
             let err = if stopped.load(Ordering::Acquire) {
                 -4
             } else {
-                -400
+                last_rtsp_err
+                    .as_ref()
+                    .map_or(-1, classify_rtsp_error)
             };
             platform::cl_stage_failed(STAGE_RTSP_HANDSHAKE, err);
             return err;
@@ -540,7 +621,11 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
                 platform::dr_cleanup();
             }
             eprintln!("Rust client control connection failed: {error}");
-            let err = if stopped.load(Ordering::Acquire) { -4 } else { -500 };
+            let err = if stopped.load(Ordering::Acquire) {
+                -4
+            } else {
+                classify_control_error(&error)
+            };
             platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, err);
             return err;
         }

@@ -85,6 +85,9 @@ public partial class MainWindow : Window
     private bool _displayInventoryRefreshAttempted;
     private bool _virtualDisplayBusy;
     private bool _sessionGuardianBusy;
+    private int _sessionGuardianFailureCount;
+    private DateTimeOffset _sessionGuardianNextAttemptUtc = DateTimeOffset.MinValue;
+    private string _trayIconSourceText = "PiuLink Host · Checking";
     private bool _tailscaleSignInInProgress;
     private bool _tailscaleSettingsBusy;
     private bool _sunshineConfigurationBusy;
@@ -124,7 +127,6 @@ public partial class MainWindow : Window
         InitializeComponent();
         ConfigureArtwork();
         InitializeUiEnhancements();
-        Loaded += (_, _) => RestoreInvite();
         Closed += (_, _) => _inviteSession?.Cancel();
         if (!_isUiPreview)
         {
@@ -294,6 +296,7 @@ public partial class MainWindow : Window
                 _windowRecoveryTimer.Start();
                 _sessionGuardianTimer.Start();
                 _pendingDisplaySettingsTimer.Start();
+                RestoreInvite();
                 await ConfigureMicrophoneDeviceAsync(automatic: true);
             }
             catch (Exception error)
@@ -358,14 +361,10 @@ public partial class MainWindow : Window
         }
         var blob = Convert.FromBase64String(key.Split(' ')[1]);
         var fingerprint = "SHA256:" + Convert.ToBase64String(SHA256.HashData(blob)).TrimEnd('=');
-        var approved = await Dispatcher.InvokeAsync(() =>
-        {
-            ShowFromTray();
-            var result = PiuLink.Desktop.DesktopDialog.Show(InteractionWindow,
-                $"手机“{request.DeviceName}”正在请求 SSH 终端连接。\n\n来源：{request.RemoteAddress}\n设备指纹：{fingerprint}\n\n允许后，这部手机可连接当前 Windows 账户的终端。仅在这是你的设备时允许。",
-                "PiuLink 终端连接", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
-            return result == MessageBoxResult.Yes;
-        });
+        var approved = await ShowModelessApprovalDialogAsync(
+            "PiuLink 终端连接",
+            $"手机“{request.DeviceName}”正在请求 SSH 终端连接。\n\n来源：{request.RemoteAddress}\n设备指纹：{fingerprint}\n\n允许后，这部手机可连接当前 Windows 账户的终端。仅在这是你的设备时允许。",
+            cancellationToken);
         if (!approved || cancellationToken.IsCancellationRequested) return false;
         var sshStatus = await SshTerminalSetup.ProbeAsync();
         if (sshStatus.OpenSsh != "已启动") await SshTerminalSetup.SetOpenSshAsync(true);
@@ -424,6 +423,7 @@ public partial class MainWindow : Window
         {
             LocalizeTrayItems(_trayIcon.ContextMenuStrip.Items);
         }
+        _trayIcon.Text = LocalizationService.Instance.TranslateLiteral(_trayIconSourceText);
     }
 
     private static void LocalizeDependencyObject(DependencyObject target)
@@ -470,11 +470,29 @@ public partial class MainWindow : Window
         }
     }
 
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Forms.ToolStripItem, string> TrayLiteralSources = new();
+
+    private static void SetTrayItemText(Forms.ToolStripItem item, string sourceText)
+    {
+        TrayLiteralSources.AddOrUpdate(item, sourceText);
+        item.Text = LocalizationService.Instance.TranslateLiteral(sourceText);
+    }
+
     private static void LocalizeTrayItems(Forms.ToolStripItemCollection items)
     {
         foreach (Forms.ToolStripItem item in items)
         {
-            item.Text = LocalizationService.Instance.TranslateLiteral(item.Text ?? string.Empty);
+            if (!TrayLiteralSources.TryGetValue(item, out var source))
+            {
+                source = item.Text ?? string.Empty;
+                TrayLiteralSources.AddOrUpdate(item, source);
+            }
+
+            var translated = LocalizationService.Instance.TranslateLiteral(source);
+            if (!string.Equals(item.Text, translated, StringComparison.Ordinal))
+            {
+                item.Text = translated;
+            }
             if (item is Forms.ToolStripMenuItem menuItem && menuItem.DropDownItems.Count > 0)
             {
                 LocalizeTrayItems(menuItem.DropDownItems);
@@ -532,8 +550,8 @@ public partial class MainWindow : Window
         ExportButton.IsEnabled = false;
         TailscaleGuideStatusText.Text = UiText("Checking");
         TailscaleGuideStatusDetail.Text = UiText("Checking whether Tailscale is installed…");
-        _trayNetworkStatus.Text = "Private network · Checking";
-        _traySunshineStatus.Text = "Streaming host · Checking";
+        SetTrayItemText(_trayNetworkStatus, "Private network · Checking");
+        SetTrayItemText(_traySunshineStatus, "Streaming host · Checking");
 
         foreach (var dot in new[]
                  {
@@ -757,8 +775,8 @@ public partial class MainWindow : Window
         LocalHostDiagnosisTitle.Text = "本机检查未完成";
         LocalHostDiagnosisTitle.SetResourceReference(TextBlock.ForegroundProperty, "ErrorBrush");
         LocalHostDiagnosisDetail.Text = "请重新检查，或打开运行日志查看失败原因。";
-        _trayNetworkStatus.Text = "Private network · Check failed";
-        _traySunshineStatus.Text = "Streaming host · Check failed";
+        SetTrayItemText(_trayNetworkStatus, "Private network · Check failed");
+        SetTrayItemText(_traySunshineStatus, "Streaming host · Check failed");
     }
 
     private (Forms.NotifyIcon Icon, Forms.ToolStripMenuItem Network, Forms.ToolStripMenuItem Sunshine,
@@ -993,17 +1011,22 @@ public partial class MainWindow : Window
 
     private void UpdateTrayStatus(HostSnapshot snapshot)
     {
-        _trayNetworkStatus.Text = snapshot.Tailscale.State == ComponentState.Ready
-            ? "Private network · Connected"
-            : "Private network · Needs attention";
-        _traySunshineStatus.Text = snapshot.Sunshine.State == ComponentState.Ready
-            ? "Streaming host · Running"
-            : snapshot.Sunshine.State == ComponentState.Missing
-                ? "Streaming host · Not installed"
-                : "Streaming host · Needs attention";
-        _trayIcon.Text = snapshot.IsReady
+        SetTrayItemText(
+            _trayNetworkStatus,
+            snapshot.Tailscale.State == ComponentState.Ready
+                ? "Private network · Connected"
+                : "Private network · Needs attention");
+        SetTrayItemText(
+            _traySunshineStatus,
+            snapshot.Sunshine.State == ComponentState.Ready
+                ? "Streaming host · Running"
+                : snapshot.Sunshine.State == ComponentState.Missing
+                    ? "Streaming host · Not installed"
+                    : "Streaming host · Needs attention");
+        _trayIconSourceText = snapshot.IsReady
             ? "PiuLink Host · Ready"
             : "PiuLink Host · Needs attention";
+        _trayIcon.Text = LocalizationService.Instance.TranslateLiteral(_trayIconSourceText);
         _trayFlyout?.RefreshFromHost();
     }
 
@@ -1053,7 +1076,7 @@ public partial class MainWindow : Window
         await ConfigureMicrophoneDeviceAsync(automatic: false);
 
     private void OpenMicrophoneSettings_Click(object sender, RoutedEventArgs e) =>
-        Process.Start(new ProcessStartInfo("ms-settings:sound") { UseShellExecute = true });
+        TryStartShellTarget("ms-settings:sound", MicrophoneDeviceStatus);
 
     private bool _microphoneSetupBusy;
     private async Task RefreshUsbInputDevicesAsync()
@@ -1660,10 +1683,10 @@ public partial class MainWindow : Window
     }
 
     private void OpenWakeDeviceManager_Click(object sender, RoutedEventArgs e) =>
-        Process.Start(new ProcessStartInfo("devmgmt.msc") { UseShellExecute = true });
+        TryStartShellTarget("devmgmt.msc");
 
     private void OpenWakePowerOptions_Click(object sender, RoutedEventArgs e) =>
-        Process.Start(new ProcessStartInfo("powercfg.cpl") { UseShellExecute = true });
+        TryStartShellTarget("powercfg.cpl");
 
     private static void StopPageMotion(UIElement page)
     {
@@ -1891,7 +1914,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        Process.Start(new ProcessStartInfo(licensePath) { UseShellExecute = true });
+        TryStartShellTarget(licensePath, SunshinePayloadStatusText);
     }
 
     private async void OpenSunshineSource_Click(object sender, RoutedEventArgs e)
@@ -1904,7 +1927,7 @@ public partial class MainWindow : Window
         var sourceUri = _sunshinePayloadStatus?.Manifest?.SourceUri;
         if (sourceUri is not null)
         {
-            Process.Start(new ProcessStartInfo(sourceUri.AbsoluteUri) { UseShellExecute = true });
+            TryStartShellTarget(sourceUri.AbsoluteUri, SunshinePayloadStatusText);
         }
     }
 
@@ -2116,7 +2139,8 @@ public partial class MainWindow : Window
             (SessionGuardianCheckBox.IsChecked != true && !SunshineSessionStateText.IsVisible &&
              !SaveSunshineConfigurationButton.IsVisible && !DisplayApplyStatusText.IsVisible &&
              !VirtualDisplayActionStatusText.IsVisible) ||
-            !_sunshineAuthenticated)
+            !_sunshineAuthenticated ||
+            DateTimeOffset.UtcNow < _sessionGuardianNextAttemptUtc)
         {
             return;
         }
@@ -2135,26 +2159,39 @@ public partial class MainWindow : Window
                 credential.Secret);
             if (_remoteDisplaySettingsBusy || _sunshineConfigurationBusy) return;
             RenderSunshineOverview(overview);
-            if (SessionGuardianCheckBox.IsChecked != true) return;
+            if (SessionGuardianCheckBox.IsChecked != true)
+            {
+                _sessionGuardianFailureCount = 0;
+                _sessionGuardianNextAttemptUtc = DateTimeOffset.MinValue;
+                return;
+            }
             var observation = _sessionGuardian.Observe(overview, DateTimeOffset.UtcNow);
             switch (observation.State)
             {
                 case SunshineSessionGuardState.Unknown:
+                    _sessionGuardianFailureCount = 0;
+                    _sessionGuardianNextAttemptUtc = DateTimeOffset.MinValue;
                     SessionGuardianStatusText.Text = LocalizationService.Instance.TranslateLiteral("Waiting for the engine to report the session state.");
                     SessionGuardianStatusText.Foreground = ResourceBrush("WarningBrush");
                     break;
 
                 case SunshineSessionGuardState.Ready:
+                    _sessionGuardianFailureCount = 0;
+                    _sessionGuardianNextAttemptUtc = DateTimeOffset.MinValue;
                     SessionGuardianStatusText.Text = "Ready. Session Guardian is watching for stale sessions.";
                     SessionGuardianStatusText.Foreground = ResourceBrush("SuccessBrush");
                     break;
 
                 case SunshineSessionGuardState.ActiveStream:
+                    _sessionGuardianFailureCount = 0;
+                    _sessionGuardianNextAttemptUtc = DateTimeOffset.MinValue;
                     SessionGuardianStatusText.Text = "An active client is protected. Automatic repair will never interrupt it.";
                     SessionGuardianStatusText.Foreground = ResourceBrush("PrimaryBrush");
                     break;
 
                 case SunshineSessionGuardState.GracePeriod:
+                    _sessionGuardianFailureCount = 0;
+                    _sessionGuardianNextAttemptUtc = DateTimeOffset.MinValue;
                     var remaining = Math.Max(
                         1,
                         (int)Math.Ceiling((_sessionGuardian.GracePeriod - observation.RetainedFor).TotalSeconds));
@@ -2165,6 +2202,8 @@ public partial class MainWindow : Window
                 case SunshineSessionGuardState.RecoveryRequired:
                     if (_remoteDisplaySettingsBusy || _sunshineConfigurationBusy) return;
                     await RecoverRetainedSessionAsync(credential, observation.ApplicationId);
+                    _sessionGuardianFailureCount = 0;
+                    _sessionGuardianNextAttemptUtc = DateTimeOffset.MinValue;
                     break;
             }
         }
@@ -2173,12 +2212,17 @@ public partial class MainWindow : Window
             _sessionGuardian.Reset();
             _sunshineOverview = null;
             ShowUnknownSessionState();
+            _sessionGuardianFailureCount++;
+            var cooldownSeconds = (int)Math.Min(300, 8 * Math.Pow(2, Math.Min(_sessionGuardianFailureCount - 1, 5)));
+            _sessionGuardianNextAttemptUtc = DateTimeOffset.UtcNow.AddSeconds(cooldownSeconds);
             if (SessionGuardianCheckBox.IsChecked == true)
             {
-                SessionGuardianStatusText.Text = "Session Guardian will retry when Sunshine becomes available.";
+                SessionGuardianStatusText.Text = exception is System.Net.Http.HttpRequestException or TaskCanceledException
+                    ? $"PiuLink Engine is unavailable. Retrying in {cooldownSeconds}s."
+                    : $"Automatic session recovery failed ({exception.Message}). Retrying in {cooldownSeconds}s.";
                 SessionGuardianStatusText.Foreground = ResourceBrush("WarningBrush");
             }
-            await _log.WriteAsync($"Session Guardian check failed: {DescribeExceptionForLog(exception)}");
+            await _log.WriteAsync($"Session Guardian check failed (attempt {_sessionGuardianFailureCount}, next retry in {cooldownSeconds}s): {DescribeExceptionForLog(exception)}");
         }
         finally
         {
@@ -3684,7 +3728,7 @@ public partial class MainWindow : Window
     }
 
     private void OpenWindowsDisplaySettings_Click(object sender, RoutedEventArgs e) =>
-        Process.Start(new ProcessStartInfo("ms-settings:display") { UseShellExecute = true });
+        TryStartShellTarget("ms-settings:display");
 
     private void OpenVirtualDisplaySetup_Click(object sender, RoutedEventArgs e)
     {
@@ -3945,10 +3989,7 @@ public partial class MainWindow : Window
     }
 
     private void OpenVddReleases_Click(object sender, RoutedEventArgs e) =>
-        Process.Start(new ProcessStartInfo(OfficialLinks.VirtualDisplayDriverReleases)
-        {
-            UseShellExecute = true
-        });
+        TryStartShellTarget(OfficialLinks.VirtualDisplayDriverReleases);
 
     private void RenderSunshineOverview(SunshineOverview overview)
     {
@@ -4485,10 +4526,7 @@ public partial class MainWindow : Window
     }
 
     private void DownloadTailscale_Click(object sender, RoutedEventArgs e) =>
-        Process.Start(new ProcessStartInfo(OfficialLinks.TailscaleWindowsDownload)
-        {
-            UseShellExecute = true
-        });
+        TryStartShellTarget(OfficialLinks.TailscaleWindowsDownload, TailscaleSignInStatusText);
 
     private async void CheckTailscaleInstallation_Click(object sender, RoutedEventArgs e) =>
         await RefreshAsync();
@@ -4511,10 +4549,7 @@ public partial class MainWindow : Window
             var result = await _tailscaleControl.ConnectAsync();
             if (result.AuthenticationUri is not null)
             {
-                Process.Start(new ProcessStartInfo(result.AuthenticationUri.AbsoluteUri)
-                {
-                    UseShellExecute = true
-                });
+                TryStartShellTarget(result.AuthenticationUri.AbsoluteUri, TailscaleSignInStatusText);
             }
 
             await RefreshAsync();
@@ -4554,5 +4589,126 @@ public partial class MainWindow : Window
         if (_desktop != null) { OpenIntegrated("Service"); Reveal(SunshineConnectButton); return; }
         StreamingNavButton.IsChecked = true;
         SunshineConnectButton.Focus();
+    }
+
+    private void TryStartShellTarget(string target, System.Windows.Controls.TextBlock? statusText = null)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(target) { UseShellExecute = true })?.Dispose();
+        }
+        catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+        {
+            if (statusText is not null)
+            {
+                statusText.Text = UiText($"Unable to open target: {exception.Message}");
+                statusText.Foreground = ResourceBrush("WarningBrush");
+            }
+            _ = _log.WriteAsync($"Failed to open '{target}': {exception.Message}");
+        }
+    }
+
+    private async Task<bool> ShowModelessApprovalDialogAsync(string title, string message, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Window? dialog = null;
+
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                tcs.TrySetResult(false);
+                return;
+            }
+
+            ShowFromTray();
+
+            var allowButton = new System.Windows.Controls.Button
+            {
+                Content = UiText("Allow"),
+                MinWidth = 88,
+                Padding = new Thickness(14, 6, 14, 6),
+                Margin = new Thickness(0, 0, 8, 0),
+                IsDefault = true
+            };
+            var denyButton = new System.Windows.Controls.Button
+            {
+                Content = UiText("Deny"),
+                MinWidth = 88,
+                Padding = new Thickness(14, 6, 14, 6),
+                IsCancel = true
+            };
+
+            var buttons = new System.Windows.Controls.StackPanel
+            {
+                Orientation = System.Windows.Controls.Orientation.Horizontal,
+                HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
+                Margin = new Thickness(0, 16, 0, 0)
+            };
+            buttons.Children.Add(allowButton);
+            buttons.Children.Add(denyButton);
+
+            var root = new System.Windows.Controls.StackPanel
+            {
+                Margin = new Thickness(20),
+                MaxWidth = 440
+            };
+            root.Children.Add(new System.Windows.Controls.TextBlock
+            {
+                Text = message,
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = ResourceBrush("TextBrush"),
+                FontSize = 13.5
+            });
+            root.Children.Add(buttons);
+
+            var ownerWindow = InteractionWindow is { IsVisible: true } ? InteractionWindow : (IsVisible ? this : null);
+            dialog = new Window
+            {
+                Title = UiText(title),
+                Owner = ownerWindow,
+                WindowStartupLocation = ownerWindow is not null ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
+                ResizeMode = ResizeMode.NoResize,
+                SizeToContent = SizeToContent.WidthAndHeight,
+                Background = ResourceBrush("BackgroundBrush"),
+                Foreground = ResourceBrush("TextBrush"),
+                Content = root,
+                ShowInTaskbar = false
+            };
+
+            allowButton.Click += (_, _) =>
+            {
+                tcs.TrySetResult(true);
+                dialog.Close();
+            };
+            denyButton.Click += (_, _) =>
+            {
+                tcs.TrySetResult(false);
+                dialog.Close();
+            };
+            dialog.Closed += (_, _) => tcs.TrySetResult(false);
+
+            dialog.Show();
+            dialog.Activate();
+        });
+
+        using var registration = cancellationToken.Register(() =>
+        {
+            _ = Dispatcher.InvokeAsync(() =>
+            {
+                if (dialog is not null && dialog.IsLoaded)
+                {
+                    dialog.Close();
+                }
+                tcs.TrySetResult(false);
+            });
+        });
+
+        return await tcs.Task.ConfigureAwait(false);
     }
 }

@@ -4,7 +4,14 @@ use jni::{
     sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE},
     JNIEnv,
 };
-use std::{ffi::c_int, io, ptr, sync::Arc};
+use std::{
+    ffi::c_int,
+    io, ptr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 pub fn bind_android_socket(network: u64, fd: c_int) -> io::Result<()> {
     if network == 0 {
@@ -56,10 +63,61 @@ fn throw_io(env: &mut JNIEnv<'_>, msg: &str) {
 }
 
 #[no_mangle]
+pub extern "system" fn pl_android_tunnel_cancel_create(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jlong {
+    Arc::into_raw(Arc::new(AtomicBool::new(false))) as jlong
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn pl_android_tunnel_cancel_signal(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    cancel_handle: jlong,
+) {
+    if cancel_handle != 0 {
+        (&*(cancel_handle as *const AtomicBool)).store(true, Ordering::Release);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn pl_android_tunnel_cancel_destroy(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    cancel_handle: jlong,
+) {
+    if cancel_handle != 0 {
+        drop(Arc::from_raw(cancel_handle as *const AtomicBool));
+    }
+}
+
+fn clone_cancel_token(cancel_handle: jlong) -> Option<Arc<AtomicBool>> {
+    if cancel_handle == 0 {
+        return None;
+    }
+    unsafe {
+        let ptr = cancel_handle as *const AtomicBool;
+        Arc::increment_strong_count(ptr);
+        Some(Arc::from_raw(ptr))
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn pl_android_tunnel_start<'local>(
+    env: JNIEnv<'local>,
+    class: JClass<'local>,
+    config_json: JString<'local>,
+) -> jlong {
+    pl_android_tunnel_start_cancellable(env, class, config_json, 0)
+}
+
+#[no_mangle]
+pub extern "system" fn pl_android_tunnel_start_cancellable<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     config_json: JString<'local>,
+    cancel_handle: jlong,
 ) -> jlong {
     let Ok(raw) = jstr(&mut env, &config_json) else {
         throw_io(&mut env, "invalid PiuLink tunnel configuration");
@@ -71,7 +129,8 @@ pub extern "system" fn pl_android_tunnel_start<'local>(
     };
     let ephemeral = input.role == Role::Source;
     let cfg = Config::from_input(input, ephemeral, 0);
-    match TunnelSession::start(cfg, None) {
+    let cancel = clone_cancel_token(cancel_handle);
+    match TunnelSession::start(cfg, cancel.as_deref()) {
         Ok(session) => Box::into_raw(Box::new(session)) as jlong,
         Err(err) => {
             throw_io(&mut env, &err);
@@ -82,11 +141,30 @@ pub extern "system" fn pl_android_tunnel_start<'local>(
 
 #[no_mangle]
 pub extern "system" fn pl_android_tunnel_start_on_network<'local>(
+    env: JNIEnv<'local>,
+    class: JClass<'local>,
+    config_json: JString<'local>,
+    iface_name: JString<'local>,
+    network_handle: jlong,
+) -> jlong {
+    pl_android_tunnel_start_on_network_cancellable(
+        env,
+        class,
+        config_json,
+        iface_name,
+        network_handle,
+        0,
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn pl_android_tunnel_start_on_network_cancellable<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     config_json: JString<'local>,
     iface_name: JString<'local>,
     network_handle: jlong,
+    cancel_handle: jlong,
 ) -> jlong {
     let (Ok(raw), Ok(iface)) = (jstr(&mut env, &config_json), jstr(&mut env, &iface_name)) else {
         throw_io(&mut env, "invalid PiuLink tunnel configuration");
@@ -105,7 +183,8 @@ pub extern "system" fn pl_android_tunnel_start_on_network<'local>(
     let handle_u64 = network_handle as u64;
     let binder: Arc<crate::SocketBinder> =
         Arc::new(move |fd: i32| bind_android_socket(handle_u64, fd as c_int));
-    match TunnelSession::start_on_network(cfg, &iface, binder, None) {
+    let cancel = clone_cancel_token(cancel_handle);
+    match TunnelSession::start_on_network(cfg, &iface, binder, cancel.as_deref()) {
         Ok(session) => Box::into_raw(Box::new(session)) as jlong,
         Err(err) => {
             throw_io(&mut env, &err);

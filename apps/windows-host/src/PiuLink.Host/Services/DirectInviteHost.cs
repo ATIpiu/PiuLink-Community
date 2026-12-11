@@ -97,7 +97,8 @@ internal static class DirectInviteHost
                             {
                                 foreach (var existing in running)
                                 {
-                                    if (!existing.Ready && string.Equals(existing.Fingerprint, offerFingerprint, StringComparison.OrdinalIgnoreCase))
+                                    if (string.Equals(existing.Fingerprint, offerFingerprint, StringComparison.OrdinalIgnoreCase)
+                                        && (!existing.Ready || running.Count >= 3))
                                     {
                                         existing.Cancel.Cancel();
                                     }

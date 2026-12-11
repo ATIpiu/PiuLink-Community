@@ -61,19 +61,24 @@ pub(super) fn open_with_first<S, F>(
     mut open: impl FnMut() -> Result<S>,
     mut first: impl FnMut(&mut S, Instant) -> Result<F>,
 ) -> Result<(S, F)> {
-    let mut source = open()?;
     let start = Instant::now();
-    match first(&mut source, start) {
-        Ok(frame) => Ok((source, frame)),
-        Err(error) if error.is::<DuplicationLost>() && start.elapsed() < Duration::from_secs(2) => {
-            // Release the old duplication before asking DXGI for the same output again.
-            drop(source);
-            eprintln!("Reopening Desktop Duplication before its first desktop frame: {error}");
-            let mut replacement = open()?;
-            let frame = first(&mut replacement, start)?;
-            Ok((replacement, frame))
+    let deadline = start + Duration::from_secs(2);
+    loop {
+        let mut source = open()?;
+        match first(&mut source, start) {
+            Ok(frame) => return Ok((source, frame)),
+            Err(error) if error.is::<DuplicationLost>() => {
+                // Release the old duplication before asking DXGI for the same output again.
+                drop(source);
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(error);
+                }
+                eprintln!("Reopening Desktop Duplication before its first desktop frame: {error}");
+                std::thread::sleep((deadline - now).min(Duration::from_millis(150)));
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -520,7 +525,7 @@ mod tests {
         for (failures, lost, expected_opens, expected_frame) in [
             (0, true, 1, Some(42)),
             (1, true, 2, Some(42)),
-            (2, true, 2, None),
+            (2, true, 3, Some(42)),
             (1, false, 1, None),
         ] {
             let device = Rc::new(());

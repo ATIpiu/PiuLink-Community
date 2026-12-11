@@ -1,8 +1,9 @@
 use crate::{
     net_iface::{V4IfaceAddr, V6IfaceAddr},
     stun::{
-        probe_binding, probe_stun_batch, resolve_ipv4_addr, resolve_ipv6_addr,
-        resolve_secondary_stun_v4, DEFAULT_STUN_DELAYS_MS, STUN_ALT_PORT, STUN_PRIMARY_PORT,
+        probe_binding, probe_stun_batch, resolve_fallback_stun_v6, resolve_ipv4_addr,
+        resolve_ipv6_addr, resolve_secondary_stun_v4, DEFAULT_STUN_DELAYS_MS, STUN_ALT_PORT,
+        STUN_PRIMARY_PORT,
     },
     transport::{UdpSocketFactory, UdpSocketLike},
     upnp::{try_map_port, UpnpLease},
@@ -85,6 +86,16 @@ pub struct ProbeResult {
     pub primary_stun_v4: Option<SocketAddr>,
 }
 
+async fn resolve_stun_v6_target(host: &str, extra_stun: &[String]) -> Option<SocketAddr> {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return resolve_fallback_stun_v6(extra_stun).await;
+    }
+    if let Some(addr) = resolve_ipv6_addr(host, STUN_PRIMARY_PORT).await {
+        return Some(addr);
+    }
+    resolve_fallback_stun_v6(extra_stun).await
+}
+
 pub async fn probe_nat_profile(
     factory: Arc<dyn UdpSocketFactory>,
     stun_host: Option<&str>,
@@ -112,7 +123,7 @@ pub async fn probe_nat_profile(
                 if let Some(ov) = stun_v6_override {
                     Some(ov)
                 } else if let Some(host) = stun_host {
-                    resolve_ipv6_addr(host, STUN_PRIMARY_PORT).await
+                    resolve_stun_v6_target(host, extra_stun).await
                 } else {
                     None
                 }
@@ -128,7 +139,7 @@ pub async fn probe_nat_profile(
         } else if let Some(host) = stun_host {
             tokio::join!(
                 resolve_ipv4_addr(host, STUN_PRIMARY_PORT),
-                resolve_ipv6_addr(host, STUN_PRIMARY_PORT),
+                resolve_stun_v6_target(host, extra_stun),
                 resolve_secondary_stun_v4(extra_stun, no_primary)
             )
         } else {

@@ -2,59 +2,7 @@
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:seekbar="http://schemas.moonlight-stream.com/apk/res/seekbar">
 
-    <!-- 1. 画面与超级屏幕 (Display, Codec & Super Screen) -->
-    <PreferenceCategory android:title="@string/settings_advanced_label"
-        android:key="category_advanced_settings">
-        <com.limelight.preferences.TvListPreference
-            android:key="video_format"
-            android:title="@string/title_video_format"
-            android:entries="@array/video_format_names"
-            android:entryValues="@array/video_format_values"
-            android:summary="@string/summary_video_format"
-            android:defaultValue="auto" />
-        <com.limelight.preferences.DetailCheckPreference
-            android:key="checkbox_enable_hdr"
-            android:title="@string/title_enable_hdr"
-            android:summary="@string/summary_enable_hdr"
-            android:defaultValue="false" />
-        <com.limelight.preferences.DetailCheckPreference
-            android:key="checkbox_full_range"
-            android:title="@string/title_full_range"
-            android:summary="@string/summary_full_range"
-            android:defaultValue="false" />
-        <com.limelight.preferences.DetailCheckPreference
-            android:key="checkbox_unlock_fps"
-            android:title="@string/title_unlock_fps"
-            android:summary="@string/summary_unlock_fps"
-            android:defaultValue="false" />
-        <com.limelight.preferences.DetailCheckPreference
-            android:key="checkbox_reduce_refresh_rate"
-            android:title="@string/title_checkbox_reduce_refresh_rate"
-            android:summary="@string/summary_checkbox_reduce_refresh_rate"
-            android:defaultValue="false" />
-        <com.limelight.preferences.DetailCheckPreference
-            android:key="checkbox_enable_perf_overlay"
-            android:title="@string/title_enable_perf_overlay"
-            android:summary="@string/summary_enable_perf_overlay"
-            android:defaultValue="false"/>
-        <com.limelight.preferences.DetailCheckPreference
-            android:key="checkbox_enable_post_stream_toast"
-            android:title="@string/title_enable_post_stream_toast"
-            android:summary="@string/summary_enable_post_stream_toast"
-            android:defaultValue="false"/>
-        <com.limelight.preferences.DetailCheckPreference
-            android:key="checkbox_disable_warnings"
-            android:title="@string/title_checkbox_disable_warnings"
-            android:summary="@string/summary_checkbox_disable_warnings"
-            android:defaultValue="false" />
-        <Preference android:key="check_updates" android:title="@string/check_for_update" />
-        <Preference
-            android:key="view_logs"
-            android:title="@string/view_logs_title"
-            android:summary="@string/view_logs_summary" />
-    </PreferenceCategory>
-
-    <!-- 2. 帧率与码率 (Frame Rate & Bitrate) -->
+    <!-- 1. 帧率与码率 (Frame Rate & Bitrate) -->
     <PreferenceCategory android:title="@string/settings_quality"
         android:key="category_basic_settings">
         <com.limelight.preferences.DetailCheckPreference
@@ -409,5 +357,57 @@
             android:title="@string/title_checkbox_enable_sops"
             android:summary="@string/summary_checkbox_enable_sops"
             android:defaultValue="true" />
+    </PreferenceCategory>
+
+    <!-- 8. 画面与超级屏幕 (Display, Codec & Super Screen) -->
+    <PreferenceCategory android:title="@string/settings_advanced_label"
+        android:key="category_advanced_settings">
+        <com.limelight.preferences.TvListPreference
+            android:key="video_format"
+            android:title="@string/title_video_format"
+            android:entries="@array/video_format_names"
+            android:entryValues="@array/video_format_values"
+            android:summary="@string/summary_video_format"
+            android:defaultValue="auto" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_enable_hdr"
+            android:title="@string/title_enable_hdr"
+            android:summary="@string/summary_enable_hdr"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_full_range"
+            android:title="@string/title_full_range"
+            android:summary="@string/summary_full_range"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_unlock_fps"
+            android:title="@string/title_unlock_fps"
+            android:summary="@string/summary_unlock_fps"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_reduce_refresh_rate"
+            android:title="@string/title_checkbox_reduce_refresh_rate"
+            android:summary="@string/summary_checkbox_reduce_refresh_rate"
+            android:defaultValue="false" />
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_enable_perf_overlay"
+            android:title="@string/title_enable_perf_overlay"
+            android:summary="@string/summary_enable_perf_overlay"
+            android:defaultValue="false"/>
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_enable_post_stream_toast"
+            android:title="@string/title_enable_post_stream_toast"
+            android:summary="@string/summary_enable_post_stream_toast"
+            android:defaultValue="false"/>
+        <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_disable_warnings"
+            android:title="@string/title_checkbox_disable_warnings"
+            android:summary="@string/summary_checkbox_disable_warnings"
+            android:defaultValue="false" />
+        <Preference android:key="check_updates" android:title="@string/check_for_update" />
+        <Preference
+            android:key="view_logs"
+            android:title="@string/view_logs_title"
+            android:summary="@string/view_logs_summary" />
     </PreferenceCategory>
 </PreferenceScreen>

@@ -1549,7 +1549,7 @@ pub fn start_invite(
 
     let client: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(7)))
+        .timeout_global(Some(Duration::from_secs(10)))
         .build()
         .into();
     let auth_hdr = format!("Bearer {room}");
@@ -1630,7 +1630,18 @@ pub fn start_invite(
         .header("Authorization", &auth_hdr)
         .content_type("application/json")
         .send(offer.as_slice())
-        .map_err(|_| "could not contact the invitation service".to_string())?
+        .map_err(|err| match err {
+            ureq::Error::StatusCode(403) => {
+                "主机的公网入口未开启。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试".to_string()
+            }
+            ureq::Error::StatusCode(404) => {
+                "邀请已关闭、已过期或主机离线。请在被控电脑检查邀请状态".to_string()
+            }
+            ureq::Error::StatusCode(429) => {
+                "主机正在建立其他直连，请稍后重试".to_string()
+            }
+            _ => "could not contact the invitation service".to_string(),
+        })?
         .into_body()
         .into_with_config()
         .limit(8192)

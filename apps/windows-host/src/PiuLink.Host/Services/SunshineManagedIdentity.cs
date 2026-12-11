@@ -61,14 +61,14 @@ internal sealed class SunshineManagedIdentity
         }
 
         // The Windows credential is the durable identity. An application/engine reinstall
-        // may remove executables, but must never rotate this secret. If Sunshine lost its
-        // local configuration, reapply the same credential to repair it.
-        var credential = TryRead() ?? CreateCredential();
-        _credentialStore.Write(
-            CredentialTarget,
-            new StoredCredential(credential.Username, credential.Secret));
+        // may remove executables, but must never rotate this secret. Only persist a newly
+        // generated credential after the elevated setup succeeds so a cancelled UAC prompt
+        // or failed service script never leaves an orphan credential behind.
+        var existingCredential = TryRead();
+        var credential = existingCredential ?? CreateCredential();
+        var errorLogPath = Path.Combine(Path.GetTempPath(), $"piulink-sunshine-provision-{Guid.NewGuid():N}.log");
 
-        var script = BuildProvisioningScript(sunshinePath, credential);
+        var script = BuildProvisioningScript(sunshinePath, credential, errorLogPath);
         var encodedScript = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
         var powershellPath = Path.Combine(
             Environment.SystemDirectory,
@@ -99,16 +99,28 @@ internal sealed class SunshineManagedIdentity
             }
 
             await process.WaitForExitAsync(cancellationToken);
-            return process.ExitCode == 0
-                ? new SunshineProvisionResult(
+            if (process.ExitCode == 0)
+            {
+                if (existingCredential is null)
+                {
+                    _credentialStore.Write(
+                        CredentialTarget,
+                        new StoredCredential(credential.Username, credential.Secret));
+                }
+                return new SunshineProvisionResult(
                     true,
                     false,
                     "Sunshine is now controlled by your PiuLink device identity.",
-                    credential)
-                : new SunshineProvisionResult(
-                    false,
-                    false,
-                    $"Sunshine secure setup exited with code {process.ExitCode}.");
+                    credential);
+            }
+
+            var detail = TryReadErrorDetail(errorLogPath);
+            return new SunshineProvisionResult(
+                false,
+                false,
+                string.IsNullOrWhiteSpace(detail)
+                    ? $"Sunshine secure setup exited with code {process.ExitCode}."
+                    : $"Sunshine secure setup failed ({process.ExitCode}): {detail}");
         }
         catch (Win32Exception exception) when (exception.NativeErrorCode == 1223)
         {
@@ -116,6 +128,24 @@ internal sealed class SunshineManagedIdentity
                 false,
                 true,
                 "Sunshine secure setup was cancelled before elevation.");
+        }
+        finally
+        {
+            try { if (File.Exists(errorLogPath)) File.Delete(errorLogPath); } catch { }
+        }
+    }
+
+    private static string? TryReadErrorDetail(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            var text = File.ReadAllText(path, Encoding.UTF8).Trim();
+            return text.Length > 240 ? text[..240] : text;
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -127,7 +157,8 @@ internal sealed class SunshineManagedIdentity
 
     private static string BuildProvisioningScript(
         string sunshinePath,
-        SunshineDeviceCredential credential)
+        SunshineDeviceCredential credential,
+        string errorLogPath)
     {
         static string Quote(string value) => $"'{value.Replace("'", "''", StringComparison.Ordinal)}'";
 
@@ -146,28 +177,37 @@ internal sealed class SunshineManagedIdentity
         return string.Join(
             Environment.NewLine,
             "$ErrorActionPreference = 'Stop'",
-            "$service = Get-Service -Name 'PiuLinkStreamService' -ErrorAction Stop",
-            "if ($service.Status -ne 'Stopped') { Stop-Service -Name 'PiuLinkStreamService' -Force -ErrorAction Stop }",
+            $"$errorLogPath = {Quote(errorLogPath)}",
             "try {",
-            $"  $configPath = {Quote(configPath)}",
-            "  $configDirectory = Split-Path -Parent $configPath",
-            "  [System.IO.Directory]::CreateDirectory($configDirectory) | Out-Null",
-            "  $lines = if ([System.IO.File]::Exists($configPath)) { [System.IO.File]::ReadAllLines($configPath) } else { @() }",
-            // Keep the existing Sunshine device state and paired certificates in their own file.
-            "  $credentialPath = Join-Path $configDirectory 'piulink-control-credentials.json'",
-            "  $temporary = Join-Path $configDirectory ([Guid]::NewGuid().ToString('N') + '.tmp')",
+            "  $service = @('PiuLinkStreamService', 'SunshineService', 'sunshinesvc') | ForEach-Object { Get-Service -Name $_ -ErrorAction SilentlyContinue } | Select-Object -First 1",
+            "  if ($null -eq $service) { throw 'No PiuLinkStreamService or Sunshine Windows service was found.' }",
+            "  $serviceName = $service.Name",
+            "  if ($service.Status -ne 'Stopped') { Stop-Service -Name $serviceName -Force -ErrorAction Stop }",
             "  try {",
-            $"    [IO.File]::WriteAllText($temporary, {Quote(verifier)}, [Text.UTF8Encoding]::new($false))",
-            "    if ([IO.File]::Exists($credentialPath)) { [IO.File]::Replace($temporary, $credentialPath, [System.Management.Automation.Language.NullString]::Value) }",
-            "    else { [IO.File]::Move($temporary, $credentialPath) }",
-            "  } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }",
-            "  $lines = @($lines | Where-Object { $_ -notmatch '^\\s*(system_tray|address_family|credentials_file)\\s*=' })",
-            "  $updatedConfig = (@($lines) + 'system_tray = false' + 'address_family = both' + ('credentials_file = ' + $credentialPath)) -join [Environment]::NewLine",
-            "  $updatedConfig += [Environment]::NewLine",
-            "  [System.IO.File]::WriteAllText($configPath, $updatedConfig, [System.Text.UTF8Encoding]::new($false))",
+            $"    $configPath = {Quote(configPath)}",
+            "    $configDirectory = Split-Path -Parent $configPath",
+            "    [System.IO.Directory]::CreateDirectory($configDirectory) | Out-Null",
+            "    $lines = if ([System.IO.File]::Exists($configPath)) { [System.IO.File]::ReadAllLines($configPath) } else { @() }",
+            // Keep the existing Sunshine device state and paired certificates in their own file.
+            "    $credentialPath = Join-Path $configDirectory 'piulink-control-credentials.json'",
+            "    $temporary = Join-Path $configDirectory ([Guid]::NewGuid().ToString('N') + '.tmp')",
+            "    try {",
+            $"      [IO.File]::WriteAllText($temporary, {Quote(verifier)}, [Text.UTF8Encoding]::new($false))",
+            "      if ([IO.File]::Exists($credentialPath)) { [IO.File]::Replace($temporary, $credentialPath, [System.Management.Automation.Language.NullString]::Value) }",
+            "      else { [IO.File]::Move($temporary, $credentialPath) }",
+            "    } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }",
+            "    $lines = @($lines | Where-Object { $_ -notmatch '^\\s*(system_tray|address_family|credentials_file)\\s*=' })",
+            "    $updatedConfig = (@($lines) + 'system_tray = false' + 'address_family = both' + ('credentials_file = ' + $credentialPath)) -join [Environment]::NewLine",
+            "    $updatedConfig += [Environment]::NewLine",
+            "    [System.IO.File]::WriteAllText($configPath, $updatedConfig, [System.Text.UTF8Encoding]::new($false))",
+            "  }",
+            "  finally {",
+            "    Start-Service -Name $serviceName -ErrorAction Stop",
+            "  }",
             "}",
-            "finally {",
-            "  Start-Service -Name 'PiuLinkStreamService' -ErrorAction Stop",
+            "catch {",
+            "  [System.IO.File]::WriteAllText($errorLogPath, $_.Exception.Message, [Text.UTF8Encoding]::new($false))",
+            "  exit 1",
             "}");
     }
 }

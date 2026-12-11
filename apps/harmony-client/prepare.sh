@@ -16,6 +16,7 @@ git apply "$port/invite-ux.patch"
 git apply "$port/direct-desktop-launcher.patch"
 "${PYTHON:-python3}" "$port/prepare-key-mapping.py" "$PWD"
 git apply "$port/host-devices.patch"
+git apply "$port/settings-unification.patch"
 cp -- "$port/UsbCompanionMicrophone.ets" "$port/DeviceAccess.ets" entry/src/main/ets/service/
 cp -- "$port/AccessPrompt.ets" entry/src/main/ets/components/
 core="$port/../../engines/rust/integration"

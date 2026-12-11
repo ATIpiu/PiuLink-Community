@@ -301,6 +301,7 @@ public final class DirectInviteTunnel {
         try (Response result = client.newCall(request).execute()) {
             int status = result.code();
             if (status == 404) throw new FileNotFoundException("P2P host offline");
+            if (status == 403 && "open".equals(route)) throw new PublicDirectDisabled();
             if (status >= 502 && status <= 504) throw new HostInvite.ServiceUnavailable(status);
             if (status != 200) throw new IOException("P2P " + route + " HTTP " + status);
             if (result.body() == null) throw new IOException("P2P " + route + " returned an empty reply");
@@ -404,6 +405,8 @@ public final class DirectInviteTunnel {
                     if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
                     if (unavailable instanceof java.io.FileNotFoundException) throw unavailable;
                     if (isFatalPunchFailure(unavailable)) {
+                        publicDirect = confirmPublicDirectStatus(invite, cert, publicDirect);
+                        if ("disabled".equals(publicDirect)) throw new PublicDirectDisabled();
                         throw new PunchUnsuccessful("enabled".equals(publicDirect), unavailable);
                     }
                     LimeLog.info("PiuLink direct bearer unavailable (" + unavailable.getMessage() + "); retrying the system route");
@@ -448,24 +451,28 @@ public final class DirectInviteTunnel {
                 || lower.contains("disabled");
     }
 
+    private static String confirmPublicDirectStatus(HostInvite invite, X509Certificate cert, String current) {
+        if (invite.hostKey == null) return current;
+        try {
+            OkHttpClient diagnostic = signaling.newBuilder().callTimeout(2, TimeUnit.SECONDS).build();
+            JSONObject reply = postOnce("identity", signalingRequest("identity", invite, null), diagnostic);
+            if (MessageDigest.isEqual(cert.getEncoded(), Base64.decode(reply.getString("cert"), Base64.DEFAULT))) {
+                return reply.optString("publicDirect");
+            }
+        } catch (Exception ignored) {
+            // Older or unavailable signaling cannot confirm the current Host setting.
+        }
+        return current;
+    }
+
     private static Session startTransport(String config, HostInvite invite, X509Certificate cert, String publicDirect)
             throws IOException, InterruptedException {
         try {
             return NativeTunnel.start(config);
         } catch (Exception failure) {
             if (Thread.currentThread().isInterrupted() || failure instanceof InterruptedException) throw new InterruptedException();
-            if (invite.hostKey != null) {
-                try {
-                    OkHttpClient diagnostic = signaling.newBuilder().callTimeout(2, TimeUnit.SECONDS).build();
-                    JSONObject reply = postOnce("identity", signalingRequest("identity", invite, null), diagnostic);
-                    if (MessageDigest.isEqual(cert.getEncoded(), Base64.decode(reply.getString("cert"), Base64.DEFAULT))) {
-                        publicDirect = reply.optString("publicDirect");
-                    }
-                } catch (Exception ignored) {
-                    // Older or unavailable signaling cannot confirm the current Host setting.
-                }
-                if ("disabled".equals(publicDirect)) throw new PublicDirectDisabled();
-            }
+            publicDirect = confirmPublicDirectStatus(invite, cert, publicDirect);
+            if ("disabled".equals(publicDirect)) throw new PublicDirectDisabled();
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
             throw new PunchUnsuccessful("enabled".equals(publicDirect), failure);
         }
