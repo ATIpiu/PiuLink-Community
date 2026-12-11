@@ -241,6 +241,7 @@
                     [owner->_plMatteWeb updateConnecting:YES message:@"正在建立 P2P 连接…" hostID:host.uuid];
                     [owner plConnectHost:host usingRoute:nil p2pOnly:YES];
                 } else {
+                    PLConnectionFailureDetail(@"resolve", @"unreachable", @"LanRouteRecoveryFailed", 0, -1, 0);
                     [owner plFinishWebConnection];
                     [owner->_plMatteWeb toast:@"未收到已配对主机的有效响应。"];
                 }
@@ -276,6 +277,8 @@
                 if (!owner || attempt.cancelled || generation != owner->_plWebRouteGeneration ||
                     owner->_plWebRouteAttempt != attempt) return;
                 if (!found.uuid.length || [expectedID caseInsensitiveCompare:found.uuid] != NSOrderedSame) {
+                    PLConnectionFailureDetail(@"host", found ? @"rejected" : @"unreachable",
+                        found ? @"HostIdMismatch" : @"HostDiscoverFailed", 0, -1, 0);
                     [owner plFinishWebConnection];
                     [owner->_plMatteWeb toast:found ? @"保存的路线返回了另一台主机。" : error ?: @"未收到有效的主机响应。"];
                     return;
@@ -306,6 +309,7 @@
                 return;
             }
             if (![response isStatusOk] || ![response getAppList]) {
+                PLConnectionFailureDetail(@"host", @"protocol", @"AppListFailed", 0, -1, (int)response.statusCode);
                 [owner->_plMatteWeb updateApps:@{@"uuid":host.uuid, @"request":request, @"error":response.statusMessage ?: @"无法读取应用列表。"}];
                 return;
             }

@@ -166,16 +166,24 @@ public sealed partial class MainWindow
             }
             if (approvalDialog is { } current)
             {
-                if (active?.Id != shownApproval || verified is null || !host.IsRunning)
+                if (active?.Id != shownApproval || !host.IsRunning)
                 {
                     approvalLifetime?.Cancel();
                     if (current.IsVisible) current.Close();
                 }
                 return;
             }
-            if (closed || !host.IsRunning || verified is null || active is null || active.Id == shownApproval) return;
-            // The status menu brings this window forward before presenting a modal approval.
-            if (!IsActive || WindowState == WindowState.Minimized) return;
+            if (closed || !host.IsRunning || active is null || active.Id == shownApproval) return;
+            if (verified is null && !updating)
+            {
+                await UpdateAsync(host.ReadDeviceAccessAsync, null);
+                if (closed || !host.IsRunning || host.PendingAccessApproval?.Id != active.Id) return;
+            }
+            // Bring PiuLink forward so background/hidden/minimized macOS hosts still surface approval requests.
+            if (!IsActive || WindowState == WindowState.Minimized || !IsVisible)
+            {
+                RevealMacWindow(bringAppToFront: true);
+            }
 
             shownApproval = active.Id;
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
@@ -194,20 +202,21 @@ public sealed partial class MainWindow
             var deny = new Button { Content = "拒绝", IsCancel = true, IsDefault = true };
             var allow = new Button { Content = "仅允许本次", Classes = { "connect" } };
             bool hasPassword = verified?.HasPassword == true;
+            bool canTrust = active.CanTrust && verified is not null;
             var trust = new Button
             {
                 Content = hasPassword ? "验证密码并信任设备" : "在本机确认并信任设备",
-                IsVisible = active.CanTrust
+                IsVisible = canTrust
             };
             var verifyPasswordBox = new SecureEntryTextBox
             {
                 PasswordChar = '●',
                 MaxLength = 128,
                 Watermark = "输入本机连接密码",
-                IsVisible = active.CanTrust && hasPassword
+                IsVisible = canTrust && hasPassword
             };
             var verifyPasswordPrompt = HostHint("长期信任此设备需输入本机连接密码确认。");
-            verifyPasswordPrompt.IsVisible = active.CanTrust && hasPassword;
+            verifyPasswordPrompt.IsVisible = canTrust && hasPassword;
             var ownerFeedback = HostHint("");
             ownerFeedback.IsVisible = false;
             deny.Click += (_, _) => dialog.Close("deny");

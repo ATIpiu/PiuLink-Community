@@ -696,6 +696,13 @@ function hostTrustedModal() {
 function prompt() {
   const info = state.prompt || {};
   const auth = state.modal === 'authorization';
+  if (auth && info.waiting) {
+    return '<div class="p-modal-body">' +
+      '<div class="p-banner">' + glyph('LoaderCircle', 17, 'p-spinner') +
+      '<span><strong>' + esc(info.host) + '</strong><small> · 指纹 ' + esc(info.fingerprint) + '…</small></span></div>' +
+      '<p>' + esc(info.message).replace(/\n/g, '<br>') + '</p></div>' +
+      foot(withAction('cancel-startup', '取消等待', null, 'p-btn p-ghost'));
+  }
   return '<div class="p-modal-body">'+(auth?'<div class="p-banner">'+glyph('Shield')+'<span><strong>'+esc(info.host)+'</strong><small> · 指纹 '+esc(info.fingerprint)+'…</small></span></div>':'')+
     '<p>'+esc(info.message).replace(/\n/g,'<br>')+'</p>' + (auth?
       '<form id="p-auth-form"><label class="p-form-field" for="p-auth-password">连接密码</label><input class="p-field" id="p-auth-password" name="password" maxlength="128" type="password" autocomplete="off" required></form>' : '')+'</div>'+

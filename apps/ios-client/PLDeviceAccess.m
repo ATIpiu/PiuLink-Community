@@ -1,4 +1,5 @@
 #import "PLDeviceAccess.h"
+#import "PLDiagnostics.h"
 #import "Database/TemporaryHost.h"
 #import "Crypto/CryptoManager.h"
 #import "Network/PiuLinkInvite.h"
@@ -73,10 +74,12 @@
         NSError *error = nil;
         MobileAccessInvite *invite = link.length ? MobileParseAccessInvite(link, &error) : nil;
         if (error || (invite && [invite.hostID caseInsensitiveCompare:request.hostID] != NSOrderedSame)) {
+            PLConnectionFailureDetail(@"auth", @"invalid", @"InviteHostMismatch", 0, -1, (int)error.code);
             [request fail:@"邀请与目标电脑不匹配。"]; return;
         }
         NSString *saved = pairedCertificate.length ? MobileCertificatePin(pairedCertificate, &error) : nil;
         if (error || (invite.hostKey.length && saved.length && ![saved isEqual:invite.hostKey])) {
+            PLConnectionFailureDetail(@"auth", @"tls", @"HostKeyMismatch", 0, -1, (int)error.code);
             [request fail:@"主机身份与保存的配对记录不符。"]; return;
         }
         if (invite.lanOnly) {
@@ -93,6 +96,7 @@
                 }
             }
             if (!allowed) {
+                PLConnectionFailureDetail(@"auth", @"rejected", @"LanOnlyRouteMismatch", 0, -1, 0);
                 [request fail:@"这台主机的邀请仅用于指定的局域网地址和端口。"];
                 return;
             }
@@ -109,7 +113,10 @@
             return;
         }
         request.pin = MobileReadAccessPin(request.address, &error);
-        if (error || request.pin.length != 64) { [request fail:@"无法读取主机标识。"]; return; }
+        if (error || request.pin.length != 64) {
+            PLConnectionFailureDetail(@"auth", @"unreachable", @"ReadAccessPinFailed", PLDefaultCompanionPort, -1, (int)error.code);
+            [request fail:@"无法读取主机标识。"]; return;
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (attempt.cancelled) return;
             UIAlertController *dialog = [UIAlertController alertControllerWithTitle:@"首次通过 IP 连接"
@@ -182,6 +189,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
             self.companionPort = PLResolveEnrollmentCompanionPort(self.address, self.httpsPort, self.hostID, self.pin,
                 certificate, key, hint, &error);
             if (!self.companionPort) {
+                PLConnectionFailureDetail(@"auth", @"unreachable", @"ResolveCompanionPortFailed", self.httpsPort, -1, (int)error.code);
                 [self fail:@"无法验证主机的服务端口。请核对主机标识和连接地址。"];
                 return;
             }
@@ -190,17 +198,21 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 (unsigned)(self.httpsPort ?: PLDefaultGameStreamHTTPSPort), (unsigned)self.companionPort);
         }
         if (self.attempt.cancelled) return;
+        NSTimeInterval authStarted = NSDate.date.timeIntervalSinceReferenceDate;
         MobileAccessGrant *grant = MobileAuthorizeDevice(self.address, self.companionPort, self.pin,
             certificate, key, [PLDeviceSigner new], UIDevice.currentDevice.name, password, self.secret, once, &error);
+        int elapsedMs = (int)MAX(0, (NSDate.date.timeIntervalSinceReferenceDate - authStarted) * 1000.0);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.attempt.cancelled) return;
             if (error) {
                 if ([error.domain isEqualToString:PLMobileBridgeErrorDomain] &&
                     error.code == PLMobileBridgeErrorDeviceAccessUnreachable) {
+                    PLConnectionFailureDetail(@"auth", @"unreachable", @"CompanionUnreachable", self.companionPort, elapsedMs, (int)error.code);
                     [self fail:[NSString stringWithFormat:@"无法连接主机的设备授权服务（TCP %u）。请检查电脑上的 PiuLink 主机是否正在运行。",
                         (unsigned)self.companionPort]];
                     Log(LOG_W, @"Protected device access service not reachable on TCP %u", (unsigned)self.companionPort);
                 } else {
+                    PLConnectionFailureDetail(@"auth", @"tls", @"AuthorizeExchangeFailed", self.companionPort, elapsedMs, (int)error.code);
                     [self fail:@"设备授权未完成。请检查主机上的授权状态后重试。"];
                     Log(LOG_W, @"Protected device authorization exchange failed on TCP %u", (unsigned)self.companionPort);
                 }
@@ -208,10 +220,12 @@ static NSString *PLConfirmedHostPin(NSString *text) {
             }
             if ([grant.status isEqual:@"Authorized"] && grant.certificate.length && grant.permit.length) {
                 if (self.host.serverCert.length && ![self.host.serverCert isEqual:grant.certificate]) {
+                    PLConnectionFailureDetail(@"auth", @"tls", @"PeerCertChanged", self.companionPort, elapsedMs, 0);
                     [self fail:@"配对期间主机证书已改变。"]; return;
                 }
                 if (![self.gameStreamRoute isEqualToString:self.host.activeAddress] ||
                     [self.hostID caseInsensitiveCompare:self.host.uuid] != NSOrderedSame || self.httpsPort != self.host.httpsPort) {
+                    PLConnectionFailureDetail(@"auth", @"invalid", @"HostRouteChanged", self.companionPort, elapsedMs, 0);
                     [self fail:@"主机地址已变更。请重新连接。"];
                     return;
                 }
@@ -223,7 +237,16 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 self.done(grant); return;
             }
             BOOL unanswered = [grant.status isEqual:@"ApprovalTimedOut"] || [grant.status isEqual:@"ApprovalInterrupted"];
-            if (!unanswered && ![grant.status isEqual:@"PasswordRequired"] && ![grant.status isEqual:@"PasswordRejected"]) {
+            if (unanswered) {
+                PLConnectionFailureDetail(@"auth",
+                    [grant.status isEqual:@"ApprovalTimedOut"] ? @"timeout" : @"protocol",
+                    grant.status, self.companionPort, elapsedMs, 0);
+            } else if ([grant.status isEqual:@"PasswordRejected"]) {
+                PLConnectionFailureDetail(@"auth", @"rejected", @"PasswordRejected", self.companionPort, elapsedMs, 0);
+            } else if (![grant.status isEqual:@"PasswordRequired"]) {
+                PLConnectionFailureDetail(@"auth",
+                    [grant.status isEqual:@"Unavailable"] ? @"offline" : @"rejected",
+                    grant.status.length ? grant.status : @"AuthRejected", self.companionPort, elapsedMs, 0);
                 [self fail:[grant.status isEqual:@"Declined"] ? @"主机没有允许本次连接。" : @"主机未授权此设备。"]; return;
             }
             NSString *detail = unanswered ? @"未收到主机授权。可输入密码继续，或再次请求主机授权。" :

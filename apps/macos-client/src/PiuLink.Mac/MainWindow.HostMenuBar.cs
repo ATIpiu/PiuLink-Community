@@ -66,11 +66,12 @@ public sealed partial class MainWindow
         return menu;
     }
 
-    internal void RevealMacWindow()
+    internal void RevealMacWindow(bool bringAppToFront = false)
     {
         if (closed) return;
         if (!IsVisible) Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        if (bringAppToFront && OperatingSystem.IsMacOS()) HostMenuBar.ActivateApplication();
         Activate();
     }
 
@@ -196,7 +197,7 @@ public sealed partial class MainWindow
             {
                 CancelDockAttention();
                 if (snapshot.PendingApproval.HasValue && !owner.IsActive)
-                    dockAttention = SendAppKitInteger(AppKitApplication(), sel_registerName("requestUserAttention:"), NSInformationalRequest);
+                    dockAttention = SendAppKitInteger(AppKitApplication(), sel_registerName("requestUserAttention:"), NSCriticalRequest);
             }
             state = snapshot;
             Apply();
@@ -319,17 +320,30 @@ public sealed partial class MainWindow
             dockAttention = 0;
         }
 
+        internal static void ActivateApplication()
+        {
+            if (!OperatingSystem.IsMacOS()) return;
+            try
+            {
+                SendAppKitBool(AppKitApplication(), sel_registerName("activateIgnoringOtherApps:"), 1);
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+        }
+
         private static nint AppKitApplication() =>
             SendAppKitObject(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
 
         private const string ObjC = "/usr/lib/libobjc.A.dylib";
-        private const int NSInformationalRequest = 10;
+        private const int NSCriticalRequest = 0;
         [DllImport(ObjC)] private static extern nint objc_getClass(string name);
         [DllImport(ObjC)] private static extern nint sel_registerName(string name);
         [DllImport(ObjC, EntryPoint = "objc_msgSend")]
         private static extern nint SendAppKitObject(nint receiver, nint selector);
         [DllImport(ObjC, EntryPoint = "objc_msgSend")]
         private static extern nint SendAppKitInteger(nint receiver, nint selector, nint value);
+        [DllImport(ObjC, EntryPoint = "objc_msgSend")]
+        private static extern void SendAppKitBool(nint receiver, nint selector, byte value);
         [DllImport(ObjC, EntryPoint = "objc_msgSend")]
         private static extern void SendAppKitVoid(nint receiver, nint selector, nint value);
     }

@@ -145,9 +145,16 @@ internal static class DiagnosticUpload
             var space = line.IndexOf(' ');
             if (space < 1 || !DateTimeOffset.TryParse(line[..space], out var stamp)) return null;
             var message = line[(space + 1)..];
-            var code = message.StartsWith("Operation failed: ", StringComparison.Ordinal) ||
-                       message.StartsWith("Could not save stream preferences: ", StringComparison.Ordinal) ? "app.error" :
-                       message.EndsWith(" client started", StringComparison.Ordinal) ? "app.start" : null;
+            var code = message.EndsWith(" client started", StringComparison.Ordinal) ? "app.start" :
+                       message.StartsWith("One-time owner approval result", StringComparison.Ordinal) ||
+                       message.StartsWith("Host rejected ", StringComparison.Ordinal) ? "connect.auth" :
+                       message.StartsWith("External P2P ", StringComparison.Ordinal) ||
+                       message.StartsWith("P2P ", StringComparison.Ordinal) ? "connect.p2p" :
+                       message.StartsWith("New connection failed", StringComparison.Ordinal) ? "connect.host" :
+                       message.StartsWith("Operation failed: ", StringComparison.Ordinal) ||
+                       message.StartsWith("Could not ", StringComparison.Ordinal) ||
+                       message.Contains(" failed", StringComparison.OrdinalIgnoreCase) ||
+                       message.Contains("timed out", StringComparison.OrdinalIgnoreCase) ? "app.error" : null;
             return code == null ? null : new(stamp.ToUnixTimeSeconds(), code);
         }
         try {

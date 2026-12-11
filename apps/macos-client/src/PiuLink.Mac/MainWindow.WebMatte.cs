@@ -710,8 +710,32 @@ public sealed partial class MainWindow
             _ => canRequestOwner ? "输入连接密码，或请求电脑主人在 Host 上确认本次连接。" : "请输入 Host 的连接密码。",
         };
         return AskWebPromptAsync("authorization",
-            new { Host = SelectedHost().DisplayName, Fingerprint = fingerprint, Message = message, CanRequestOwner = canRequestOwner },
+            new { Host = SelectedHost().DisplayName, Fingerprint = fingerprint, Message = message, CanRequestOwner = canRequestOwner, Waiting = false },
             canRequestOwner);
+    }
+
+    private void ShowWebAuthorizationWaiting(string fingerprint, bool once)
+    {
+        if (!CanShowWebMattePrompt) return;
+        webPrompt = new
+        {
+            Host = SelectedHost().DisplayName,
+            Fingerprint = fingerprint,
+            Message = once
+                ? "正在等待被控电脑确认… 请在 PiuLink Host 上点击「允许本次」或「信任」。"
+                : "正在核验连接密码…",
+            CanRequestOwner = false,
+            Waiting = true,
+            Once = once,
+        };
+        OpenWebModal("authorization");
+    }
+
+    private void ClearWebAuthorizationWaiting()
+    {
+        if (webPromptResult != null || webModal != "authorization") return;
+        webPrompt = null;
+        OpenWebModal("");
     }
 
     private async Task<(string? Password, bool Once)?> AskWebPromptAsync(string modal, object prompt, bool canRequestOwner)

@@ -129,6 +129,43 @@ function openAppsModal(uuid) {
     html = html.replace("if (res.uuid && res.uuid !== state.apps.uuid) return;",
                         "if (res.uuid !== state.apps.uuid || (state.apps.request && res.request && res.request !== state.apps.request)) return;")
     html = html.replace("function triggerScanQr() {\n  closeModal();", "function triggerScanQr() {")
+    html = html.replace(
+        "  else if (act === 'open-remark') {\n"
+        "    const dev = state.devices.find(x => x.uuid === uuid);\n"
+        "    state.remarkInput = dev && dev.remark ? dev.remark : '';\n"
+        "    openModal('edit_remark');\n"
+        "  }",
+        "  else if (act === 'open-remark') {\n"
+        "    state.actionUuid = uuid;\n"
+        "    const dev = state.devices.find(x => x.uuid && x.uuid.toLowerCase() === uuid.toLowerCase());\n"
+        "    state.remarkInput = dev && dev.remark ? dev.remark : '';\n"
+        "    openModal('edit_remark');\n"
+        "  }"
+    )
+    html = html.replace(
+        "function saveRemark() {\n"
+        "  const el = document.getElementById('remark-input');\n"
+        "  const val = el ? el.value : '';\n"
+        "  if (native()) native().setRemark(state.actionUuid, val);\n"
+        "  openModal('device_actions');\n"
+        "  showToast('备注已更新');\n"
+        "}",
+        "function saveRemark() {\n"
+        "  const el = document.getElementById('remark-input');\n"
+        "  const val = (el ? el.value : '').trim();\n"
+        "  const target = (state.actionUuid || '').toLowerCase();\n"
+        "  const dev = state.devices.find(x => x.uuid && x.uuid.toLowerCase() === target);\n"
+        "  if (dev) dev.remark = val;\n"
+        "  if (native()) native().setRemark(state.actionUuid, val);\n"
+        "  renderHome();\n"
+        "  openModal('device_actions');\n"
+        "  showToast('备注已更新');\n"
+        "}"
+    )
+    html = html.replace(
+        "      if (state.modal === 'discovering') renderModal();",
+        "      if (state.modal === 'discovering' || state.modal === 'device_actions') renderModal();"
+    )
     preview_style = """
 #piulink-app .p-top-new { width: 40px; padding: 0; justify-content: center; }
 #piulink-app .p-lan-discover { width: auto; min-height: 38px; padding: 0 9px; white-space: nowrap; }
@@ -138,6 +175,7 @@ function openAppsModal(uuid) {
 #piulink-app .p-hero-sub { margin-block: 5px 0; }
 #piulink-app .p-hero-text { min-width: 0; }
 #piulink-app .p-device-art[aria-hidden="true"] { cursor: default; }
+#piulink-app button, #piulink-app [data-act] { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 """
     return html.replace("</style>", preview_style + "</style>", 1)
 

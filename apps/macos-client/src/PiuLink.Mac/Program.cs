@@ -11,6 +11,9 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        PiuLink.Diagnostics.DiagnosticUpload.Initialize(
+            DesktopPlatform.Logs,
+            OperatingSystem.IsMacOS() ? "macos-client" : "linux-client");
         if (OperatingSystem.IsMacOS())
         {
             if (args.FirstOrDefault() == "--probe-host")

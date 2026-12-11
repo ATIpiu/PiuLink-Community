@@ -840,13 +840,43 @@ public sealed partial class MainWindow : Window
             status.Text = decision.Value.Once
                 ? "正在等待被控电脑确认。请在 PiuLink Host 中处理「远程连接请求」。"
                 : "正在核验连接密码…";
+            if (OperatingSystem.IsMacOS()) ShowWebAuthorizationWaiting(target.Fingerprint[..16], decision.Value.Once);
             if (OperatingSystem.IsMacOS() && decision.Value.Once)
                 await LocalLog.WriteAsync($"Requesting one-time owner approval from {endpoint.MoonlightTarget}");
-            result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, token);
+            var authStarted = Stopwatch.GetTimestamp();
+            try
+            {
+                result = await target.AuthorizeAsync(decision.Value.Password, decision.Value.Once, token);
+            }
+            finally
+            {
+                if (OperatingSystem.IsMacOS()) ClearWebAuthorizationWaiting();
+            }
+            var authElapsed = Stopwatch.GetElapsedTime(authStarted);
+            if (result.Status is "ApprovalTimedOut" or "ApprovalInterrupted" or "PasswordRejected")
+            {
+                var authReason = result.Status switch
+                {
+                    "ApprovalTimedOut" => "timeout",
+                    "ApprovalInterrupted" => "protocol",
+                    _ => "rejected"
+                };
+                PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("auth", reason: authReason,
+                    port: endpoint.Port, elapsed: authElapsed);
+            }
             if (OperatingSystem.IsMacOS() && decision.Value.Once)
                 await LocalLog.WriteAsync($"One-time owner approval result for {endpoint.MoonlightTarget}: {result.Status}");
         }
         if (result.Status != "Authorized" || result.LaunchPermit == null)
+        {
+            var finalReason = result.Status switch
+            {
+                "Unavailable" => "offline",
+                "ApprovalTimedOut" => "timeout",
+                "ApprovalInterrupted" => "protocol",
+                _ => "rejected"
+            };
+            PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("auth", reason: finalReason, port: endpoint.Port);
             throw new IOException(result.Status switch
             {
                 "Declined" => "主机没有允许本次连接。",
@@ -855,6 +885,7 @@ public sealed partial class MainWindow : Window
                 "Unavailable" => "主机暂时无法登记此设备，请稍后重试。",
                 _ => "主机未授权此设备。"
             });
+        }
         if (OperatingSystem.IsMacOS()) await LocalLog.WriteAsync($"Device authorization completed for {endpoint.MoonlightTarget}");
         if (host.AccessHostKey != target.Fingerprint)
         {

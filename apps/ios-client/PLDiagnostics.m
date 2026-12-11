@@ -139,9 +139,35 @@ static NSString *reasonForErrorCode(int errorCode) {
     }
 }
 
+static NSString *validatedReason(NSString *reason) {
+    static NSSet<NSString *> *allowed;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        allowed = [NSSet setWithArray:@[
+            @"timeout", @"tls", @"dns", @"refused", @"offline",
+            @"unreachable", @"unknown", @"invalid", @"protocol", @"rejected"
+        ]];
+    });
+    return (reason.length && [allowed containsObject:reason]) ? reason : @"unknown";
+}
+
+void PLConnectionFailureDetail(NSString *stage, NSString *reason, NSString *symbol, int port, int elapsedMs, int errorCode) {
+    if (!stage.length) return;
+    NSMutableDictionary *entry = [@{
+        @"time": @(nowSeconds()),
+        @"code": [@"connect." stringByAppendingString:stage],
+        @"reason": validatedReason(reason),
+    } mutableCopy];
+    NSString *cleanSymbol = sanitizeSymbol(symbol, nil);
+    if (cleanSymbol.length > 0) entry[@"symbol"] = cleanSymbol;
+    if (port > 0 && port <= 65535) entry[@"port"] = @(port);
+    if (elapsedMs >= 0 && elapsedMs <= 86400000) entry[@"elapsedMs"] = @(elapsedMs);
+    if (errorCode != 0) entry[@"value"] = @(errorCode);
+    appendEvents(@[entry]);
+}
+
 void PLConnectionFailed(NSString *stage, int errorCode) {
-    appendEvents(@[@{@"time":@(nowSeconds()), @"code":[@"connect." stringByAppendingString:stage],
-        @"reason":reasonForErrorCode(errorCode), @"value":@(errorCode)}]);
+    PLConnectionFailureDetail(stage, reasonForErrorCode(errorCode), nil, 0, -1, errorCode);
 }
 
 static PLReporter *reporter;
