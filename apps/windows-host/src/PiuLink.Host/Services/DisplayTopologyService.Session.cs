@@ -273,11 +273,25 @@ internal static partial class DisplayTopologyService
     internal static System.Drawing.Rectangle? CaptureBounds(string? captureKey)
     {
         if (captureKey == null) return null;
-        foreach (var path in ReadActive().Paths) {
+        var (paths, modes) = ReadActive();
+        foreach (var path in paths) {
             if (OutputKey(GetTargetName(path).DevicePath) != captureKey) continue;
             var source = GetSourceName(path);
-            return System.Windows.Forms.Screen.AllScreens.FirstOrDefault(s =>
-                string.Equals(s.DeviceName, source, StringComparison.OrdinalIgnoreCase))?.Bounds;
+            if (!string.IsNullOrWhiteSpace(source)) {
+                var devMode = new DevMode { Size = (ushort)System.Runtime.InteropServices.Marshal.SizeOf<DevMode>() };
+                if (EnumDisplaySettings(source, -1, ref devMode) && devMode.PelsWidth > 0 && devMode.PelsHeight > 0) {
+                    return new System.Drawing.Rectangle(devMode.PositionX, devMode.PositionY, (int)devMode.PelsWidth, (int)devMode.PelsHeight);
+                }
+            }
+            if (path.Source.ModeIndex < modes.Length && modes[path.Source.ModeIndex].Type == 1) {
+                var mode = modes[path.Source.ModeIndex];
+                var width = (int)(mode.Data0 & 0xFFFFFFFF);
+                var height = (int)(mode.Data0 >> 32);
+                if (width > 0 && height > 0) {
+                    return new System.Drawing.Rectangle(mode.X, mode.Y, width, height);
+                }
+            }
+            return null;
         }
         return null;
     }

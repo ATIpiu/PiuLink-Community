@@ -5,14 +5,15 @@ namespace PiuLink.Host.Core.Diagnostics;
 public sealed class SunshineProbe
 {
     public const string IndependentSunshine = "Waiting for independent Sunshine";
-    private static readonly string[] KnownServiceNames = ["PiuLinkStreamService", "SunshineService", "sunshinesvc"];
+    private static readonly string[] PiuLinkServiceNames = ["PiuLinkStreamService"];
+    private static readonly string[] LegacyServiceNames = ["SunshineService", "sunshinesvc"];
     private readonly IProcessRunner _processRunner;
     private readonly Func<string?> _executableLocator;
 
     public SunshineProbe(IProcessRunner processRunner, Func<string?>? executableLocator = null)
     {
         _processRunner = processRunner;
-        _executableLocator = executableLocator ?? (() => ExecutableLocator.FindBundledRustHost() ?? ExecutableLocator.FindSunshine());
+        _executableLocator = executableLocator ?? (() => ExecutableLocator.FindBundledRustHost() ?? ExecutableLocator.FindBundledSunshine());
     }
 
     public async Task<ComponentHealth> CheckAsync(CancellationToken cancellationToken = default)
@@ -25,7 +26,11 @@ public sealed class SunshineProbe
 
         var rustHost = string.Equals(Path.GetFileName(executable), "piulink-stream-host.exe", StringComparison.OrdinalIgnoreCase);
         var label = rustHost ? "PiuLink Rust Host" : "Sunshine";
-        foreach (var serviceName in rustHost ? new[] { "PiuLinkRustStream" } : KnownServiceNames)
+        string? piulinkRunning = null;
+        bool piulinkAutoStart = false;
+        string? piulinkStopped = null;
+
+        foreach (var serviceName in rustHost ? new[] { "PiuLinkRustStream" } : PiuLinkServiceNames)
         {
             var result = await _processRunner.RunAsync(
                 "sc.exe",
@@ -56,16 +61,75 @@ public sealed class SunshineProbe
                     ["qc", serviceName],
                     TimeSpan.FromSeconds(5),
                     cancellationToken);
-                var autoStart = configuration.Succeeded &&
+                piulinkAutoStart = configuration.Succeeded &&
                     configuration.StandardOutput.Contains("AUTO_START", StringComparison.OrdinalIgnoreCase);
-                return new ComponentHealth(
-                    label,
-                    ComponentState.Ready,
-                    autoStart ? "Service running · starts with Windows" : "Service running",
-                    autoStart ? serviceName : $"{serviceName}; automatic start was not detected");
+                piulinkRunning = serviceName;
+                break;
             }
 
-            return new ComponentHealth(label, ComponentState.NeedsAttention, "Installed; service not running", serviceName);
+            piulinkStopped ??= serviceName;
+        }
+
+        string? legacyRunning = null;
+        string? legacyStopped = null;
+        if (!rustHost)
+        {
+            foreach (var serviceName in LegacyServiceNames)
+            {
+                var result = await _processRunner.RunAsync(
+                    "sc.exe",
+                    ["query", serviceName],
+                    TimeSpan.FromSeconds(5),
+                    cancellationToken);
+
+                if (!result.Succeeded)
+                {
+                    continue;
+                }
+
+                if (result.StandardOutput.Contains("RUNNING", StringComparison.OrdinalIgnoreCase))
+                {
+                    legacyRunning = serviceName;
+                    break;
+                }
+
+                legacyStopped ??= serviceName;
+            }
+        }
+
+        if (legacyRunning is not null)
+        {
+            var detail = piulinkRunning is not null
+                ? $"Stop or disable {legacyRunning} so {piulinkRunning} can operate without port conflicts."
+                : $"PiuLink requires PiuLinkStreamService; stop or remove standalone {legacyRunning}.";
+            return new ComponentHealth(
+                label,
+                ComponentState.NeedsAttention,
+                $"Legacy {legacyRunning} service conflict",
+                detail);
+        }
+
+        if (piulinkRunning is not null)
+        {
+            return new ComponentHealth(
+                label,
+                ComponentState.Ready,
+                piulinkAutoStart ? "Service running · starts with Windows" : "Service running",
+                piulinkAutoStart ? piulinkRunning : $"{piulinkRunning}; automatic start was not detected");
+        }
+
+        if (piulinkStopped is not null)
+        {
+            return new ComponentHealth(label, ComponentState.NeedsAttention, "Installed; service not running", piulinkStopped);
+        }
+
+        if (legacyStopped is not null)
+        {
+            return new ComponentHealth(
+                label,
+                ComponentState.NeedsAttention,
+                "Installed; PiuLink service not found",
+                $"Legacy service {legacyStopped} is present, but PiuLinkStreamService is missing.");
         }
 
         return new ComponentHealth(

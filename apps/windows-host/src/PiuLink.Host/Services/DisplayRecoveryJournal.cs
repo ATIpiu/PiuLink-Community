@@ -621,11 +621,7 @@ internal static class DisplayRecoveryJournal
                     }
                     catch (Exception) { }
                 }
-                var processes = Process.GetProcessesByName("PiuLink.Engine")
-                    .Concat(Process.GetProcessesByName("sunshine"))
-                    .Concat(Process.GetProcessesByName("piulink-stream-host")).ToArray();
-                var engineDead = active is null && processes.Length == 0;
-                foreach (var process in processes) process.Dispose();
+                var engineDead = active is null && !IsPiuLinkEngineRunning();
                 pollMilliseconds = PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(
                     active, entry.Phase, DateTimeOffset.UtcNow - entry.ExpiresAt);
                 if (active == true) {
@@ -692,4 +688,159 @@ internal static class DisplayRecoveryJournal
             else await Task.Run(() => wake.WaitOne(pollMilliseconds));
         }
     }
+
+    private static bool IsPiuLinkEngineRunning()
+    {
+        if (IsServiceRunning("PiuLinkStreamService") || IsServiceRunning("PiuLinkRustStream"))
+        {
+            return true;
+        }
+
+        var engineRoots = new[]
+        {
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "engine")),
+            Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ATIPiu Labs", "PiuLink Host", "engine"))
+        };
+
+        foreach (var processName in new[] { "piulink-stream-host", "PiuLink.Engine", "sunshine" })
+        {
+            Process[] processes;
+            try
+            {
+                processes = Process.GetProcessesByName(processName);
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+
+            try
+            {
+                foreach (var process in processes)
+                {
+                    var path = TryGetProcessImagePath(process);
+                    if (string.IsNullOrWhiteSpace(path))
+                    {
+                        continue;
+                    }
+
+                    var fullPath = Path.GetFullPath(path);
+                    if (engineRoots.Any(root => fullPath.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return true;
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var process in processes)
+                {
+                    process.Dispose();
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsServiceRunning(string serviceName)
+    {
+        const uint ScManagerConnect = 0x0001;
+        const uint ServiceQueryStatus = 0x0004;
+        const int ScStatusProcessInfo = 0;
+        const uint ServiceRunning = 4;
+
+        var scm = OpenSCManagerW(null, null, ScManagerConnect);
+        if (scm == IntPtr.Zero) return false;
+        try
+        {
+            var service = OpenServiceW(scm, serviceName, ServiceQueryStatus);
+            if (service == IntPtr.Zero) return false;
+            try
+            {
+                var status = new ServiceStatusProcess();
+                if (!QueryServiceStatusEx(service, ScStatusProcessInfo, ref status,
+                        System.Runtime.InteropServices.Marshal.SizeOf<ServiceStatusProcess>(), out _))
+                {
+                    return false;
+                }
+
+                return status.dwCurrentState == ServiceRunning && status.dwProcessId != 0;
+            }
+            finally
+            {
+                CloseServiceHandle(service);
+            }
+        }
+        finally
+        {
+            CloseServiceHandle(scm);
+        }
+    }
+
+    private static string? TryGetProcessImagePath(Process process)
+    {
+        const uint ProcessQueryLimitedInformation = 0x1000;
+        var handle = OpenProcess(ProcessQueryLimitedInformation, false, process.Id);
+        if (handle != IntPtr.Zero)
+        {
+            try
+            {
+                var buffer = new char[1024];
+                var size = buffer.Length;
+                if (QueryFullProcessImageNameW(handle, 0, buffer, ref size) && size > 0)
+                {
+                    return new string(buffer, 0, size);
+                }
+            }
+            finally
+            {
+                CloseHandle(handle);
+            }
+        }
+
+        try
+        {
+            return process.MainModule?.FileName;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct ServiceStatusProcess
+    {
+        public uint dwServiceType;
+        public uint dwCurrentState;
+        public uint dwControlsAccepted;
+        public uint dwWin32ExitCode;
+        public uint dwServiceSpecificExitCode;
+        public uint dwCheckPoint;
+        public uint dwWaitHint;
+        public uint dwProcessId;
+        public uint dwServiceFlags;
+    }
+
+    [System.Runtime.InteropServices.DllImport("advapi32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenSCManagerW(string? machineName, string? databaseName, uint desiredAccess);
+
+    [System.Runtime.InteropServices.DllImport("advapi32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenServiceW(IntPtr scManager, string serviceName, uint desiredAccess);
+
+    [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool QueryServiceStatusEx(IntPtr service, int infoLevel, ref ServiceStatusProcess buffer, int bufferSize, out int bytesNeeded);
+
+    [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool CloseServiceHandle(IntPtr handle);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, int processId);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, [System.Runtime.InteropServices.Out] char[] exeName, ref int size);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
 }

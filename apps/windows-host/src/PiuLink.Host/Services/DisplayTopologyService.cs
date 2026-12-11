@@ -228,8 +228,8 @@ internal static partial class DisplayTopologyService
             Supplied | Apply | NoOptimization | AllowChanges | ForceModeEnumeration));
         var actual = ReadActive();
         foreach (var path in actual.Paths) {
-            if (snapshot.Scales.TryGetValue(GetTargetName(path).DevicePath, out var scale) &&
-                !SetDisplayScale(GetSourceName(path), scale)) return false;
+            if (snapshot.Scales.TryGetValue(GetTargetName(path).DevicePath, out var scale))
+                _ = SetDisplayScale(GetSourceName(path), scale);
         }
         if (snapshot.TargetNames.All(availableByName.Contains)) {
             if (!LayoutMatches(actual.Paths, actual.Modes, snapshot)) return false;
@@ -763,12 +763,13 @@ internal static partial class DisplayTopologyService
         {
             var mode = new DevMode { Size = (ushort)Marshal.SizeOf<DevMode>() };
             if (!EnumDisplaySettings(displayName, index, ref mode)) break;
-            if (mode.PelsWidth == width && mode.PelsHeight == height && mode.BitsPerPel >= 32 && mode.DisplayFrequency == fps)
+            if (mode.PelsWidth == width && mode.PelsHeight == height && mode.BitsPerPel >= 32 &&
+                Math.Abs((int)mode.DisplayFrequency - fps) <= 1)
                 candidates.Add(mode);
         }
         if (candidates.Count == 0) return false;
 
-        // Only the exact client-selected mode is eligible.
+        // Only the exact (or 1Hz-rounded, e.g. 59/119Hz) client-selected mode is eligible.
         var selected = candidates
             .OrderBy(mode => Math.Abs((int)mode.DisplayFrequency - fps))
             .ThenByDescending(mode => mode.DisplayFrequency)
@@ -778,7 +779,7 @@ internal static partial class DisplayTopologyService
         if (ChangeDisplaySettingsEx(displayName, ref selected, IntPtr.Zero, 0, IntPtr.Zero) != 0) return false;
         var actual = new DevMode { Size = (ushort)Marshal.SizeOf<DevMode>() };
         return EnumDisplaySettings(displayName, -1, ref actual) && actual.PelsWidth == width &&
-            actual.PelsHeight == height && actual.DisplayFrequency == fps;
+            actual.PelsHeight == height && Math.Abs((int)actual.DisplayFrequency - fps) <= 1;
     }
 
     internal static DisplayScale DecodeDisplayScale(int minimumRelative, int currentRelative, int maximumRelative)
