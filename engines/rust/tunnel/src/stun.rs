@@ -18,6 +18,13 @@ const DOMESTIC_STUN_FALLBACKS: &[(&str, u16)] = &[
     ("stun.chat.bilibili.com", 3478),
 ];
 
+const IPV6_STUN_FALLBACKS: &[(&str, u16)] = &[
+    ("stun.cloudflare.com", 3478),
+    ("stun.l.google.com", 19302),
+    ("stun.miwifi.com", 3478),
+    ("stun.chat.bilibili.com", 3478),
+];
+
 pub fn build_binding_request(txid: [u8; 12]) -> [u8; 20] {
     let mut req = [0u8; 20];
     req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
@@ -227,6 +234,50 @@ pub async fn resolve_secondary_stun_v4(extra_stun: &[String], primary_ip: IpAddr
         }
         match tokio::time::timeout(remaining, set.join_next()).await {
             Ok(Some(Ok(Some(addr)))) if addr.ip() != primary_ip => {
+                set.abort_all();
+                return Some(addr);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    set.abort_all();
+    None
+}
+
+async fn resolve_extra_stun_v6(extra_stun: &[String]) -> Option<SocketAddr> {
+    for entry in extra_stun.iter().take(8) {
+        if let Ok(addr) = entry.parse::<SocketAddr>() {
+            if addr.port() != 0 && addr.is_ipv6() && usable(addr.ip()) {
+                return Some(addr);
+            }
+        } else if let Some((h, p_str)) = entry.rsplit_once(':') {
+            if let Some(port) = p_str.parse::<u16>().ok().filter(|port| *port != 0) {
+                if let Some(addr) = resolve_ipv6_addr(h.trim_matches(['[', ']']), port).await {
+                    return Some(addr);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub async fn resolve_fallback_stun_v6(extra_stun: &[String]) -> Option<SocketAddr> {
+    if let Some(candidate) = resolve_extra_stun_v6(extra_stun).await {
+        return Some(candidate);
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for &(host, port) in IPV6_STUN_FALLBACKS {
+        set.spawn(async move { resolve_ipv6_addr(host, port).await });
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, set.join_next()).await {
+            Ok(Some(Ok(Some(addr)))) => {
                 set.abort_all();
                 return Some(addr);
             }

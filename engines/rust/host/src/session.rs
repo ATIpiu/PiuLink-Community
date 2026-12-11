@@ -449,14 +449,20 @@ impl Sessions {
         if registry.stopping || registry.launching {
             return Ok(None);
         }
-        let retained = registry
+        registry.launching = true;
+        let mut reservation = LaunchReservation {
+            registry: &self.registry,
+            active: true,
+        };
+        let mut retained = registry
             .application
             .as_ref()
             .filter(|a| !a.done.load(Ordering::Acquire))
             .cloned();
-        // The cloned listener still has one RTSP accept loop at a time.
-        // Protected display preparation retains its exclusive lease.
-        let (app_id, shared_desktop) = if let Some(current) = registry.active().next() {
+        let can_share_current = || {
+            let Some(current) = registry.active().next() else {
+                return None;
+            };
             if prepared_display
                 || launch.is_some()
                 || retained.as_ref().is_some_and(|app| app.owner != owner)
@@ -464,19 +470,71 @@ impl Sessions {
                     !s.playing.load(Ordering::Acquire) || s.stop.flag().load(Ordering::Acquire)
                 })
             {
+                return None;
+            }
+            let group = current.desktop.as_ref().and_then(Weak::upgrade)?;
+            let (lease, route) = DesktopLease::share(group)?;
+            Some((current.app_id, Some((lease, route, current.encoder))))
+        };
+        let mut preempted_app_id = None;
+        let (app_id, shared_desktop) = if let Some(shared) = can_share_current() {
+            shared
+        } else {
+            let same_owner_active = registry.active().next().is_some()
+                && registry.active().all(|s| s.owner == owner)
+                && retained.as_ref().is_none_or(|app| app.owner == owner);
+            let same_owner_retained = registry.active().next().is_none()
+                && launch.is_some()
+                && retained.as_ref().is_some_and(|app| app.owner == owner);
+            if same_owner_active || same_owner_retained {
+                let streams = registry
+                    .active()
+                    .map(|s| {
+                        preempted_app_id.get_or_insert(s.app_id);
+                        s.stop.request();
+                        s.done.clone()
+                    })
+                    .collect::<Vec<_>>();
+                let stop_retained = if launch.is_some() {
+                    retained.as_ref().inspect(|app| {
+                        app.stop.store(true, Ordering::Release);
+                    })
+                } else {
+                    None
+                };
+                drop(registry);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while streams.iter().any(|done| !done.load(Ordering::Acquire))
+                    || stop_retained.is_some_and(|app| !app.done.load(Ordering::Acquire))
+                {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(None);
+                    }
+                    thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                registry = self.registry.lock().unwrap();
+                let retired = registry.prune_finished_active();
+                if !retired.is_empty() {
+                    drop(registry);
+                    drop(retired);
+                    registry = self.registry.lock().unwrap();
+                }
+                if registry.stopping || registry.active().next().is_some() {
+                    return Ok(None);
+                }
+                retained = registry
+                    .application
+                    .as_ref()
+                    .filter(|a| !a.done.load(Ordering::Acquire))
+                    .cloned();
+            } else if registry.active().next().is_some() {
                 return Ok(None);
             }
-            let Some(group) = current.desktop.as_ref().and_then(Weak::upgrade) else {
-                return Ok(None);
-            };
-            let Some((lease, route)) = DesktopLease::share(group) else {
-                return Ok(None);
-            };
-            (current.app_id, Some((lease, route, current.encoder)))
-        } else {
             match (launch, &retained) {
                 (Some(app), None) => (app.id, None),
                 (None, Some(app)) if app.owner == owner => (app.id, None),
+                (None, None) if preempted_app_id.is_some() => (preempted_app_id.unwrap(), None),
                 _ => return Ok(None),
             }
         };
@@ -507,12 +565,7 @@ impl Sessions {
             .context("RTSP listener closed")?
             .try_clone()?;
         let port = listener.local_addr()?.port();
-        registry.launching = true;
         drop(registry);
-        let mut reservation = LaunchReservation {
-            registry: &self.registry,
-            active: true,
-        };
         if !local_playback {
             if let Some(sinks) = &self.audio_sinks {
                 crate::audio_route::require_silent_output(sinks)?;

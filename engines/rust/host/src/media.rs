@@ -932,60 +932,73 @@ impl Capture {
                 DesktopSource::Gdi { .. } => None,
             };
             let has_later_source = source_idx + 1 < sources.len();
-            for input in preferred.into_iter().chain([EncoderInput::Standard]) {
-                ensure!(
-                    deadline.is_none_or(|end| Instant::now() < end),
-                    "capture request expired"
-                );
-                let mut capture = match Self::spawn(
-                    spawn_mode, executable, capture_source, wake_idle_desktop, secure_desktop, input, deadline,
-                ) {
-                    Ok(capture) => capture,
-                    Err(error) => {
-                        eprintln!("Starting desktop encoder: {error}");
-                        continue;
+            let max_attempts = if secure_desktop && has_later_source && !matches!(capture_source, DesktopSource::Gdi { .. }) {
+                3
+            } else {
+                1
+            };
+            for attempt in 0..max_attempts {
+                if attempt > 0 {
+                    if deadline.is_some_and(|end| end.saturating_duration_since(Instant::now()) <= Duration::from_millis(2000)) {
+                        break;
                     }
-                };
-                let timeout = deadline.map_or(CAPTURE_START_TIMEOUT, |end| {
-                    let remaining = end.saturating_duration_since(Instant::now());
-                    let per_source = if secure_desktop && has_later_source {
-                        remaining
-                            .saturating_sub(Duration::from_millis(1200))
-                            .max(Duration::from_millis(800))
-                            .min(Duration::from_millis(2200))
-                    } else {
-                        CAPTURE_START_TIMEOUT
-                    };
-                    // Leave time to open the same source with legacy input if
-                    // this resolution fails despite a successful hardware probe.
-                    per_source.min(if matches!(input, EncoderInput::Hardware(_)) {
-                        remaining / 2
-                    } else {
-                        remaining
-                    })
-                });
-                if let Ok(frame) = capture.frames.recv_timeout(timeout) {
-                    capture.first = Some(frame);
-                    eprintln!("Video encoder selected: {} {}", m.encoder.name(), m.codec.format());
-                    let color = capture_source.color(m);
-                    eprintln!(
-                        "Video capture route: {} ({}) / {:?}, {}-bit, {} range",
-                        capture_source.route(),
-                        if matches!(input, EncoderInput::Shared(_)) {
-                            "shared GPU"
-                        } else if matches!(capture_source, DesktopSource::Native { .. }) {
-                            "local GPU"
-                        } else {
-                            "raw capture"
-                        },
-                        color.standard,
-                        color.bit_depth,
-                        if color.full_range { "full" } else { "limited" },
+                    thread::sleep(Duration::from_millis(200));
+                }
+                for input in preferred.clone().into_iter().chain([EncoderInput::Standard]) {
+                    ensure!(
+                        deadline.is_none_or(|end| Instant::now() < end),
+                        "capture request expired"
                     );
-                    if let Some(hardware) = capture.hardware {
-                        eprintln!("FFmpeg hardware frame input: {hardware:?}");
+                    let mut capture = match Self::spawn(
+                        spawn_mode, executable, capture_source, wake_idle_desktop, secure_desktop, input, deadline,
+                    ) {
+                        Ok(capture) => capture,
+                        Err(error) => {
+                            eprintln!("Starting desktop encoder: {error}");
+                            continue;
+                        }
+                    };
+                    let timeout = deadline.map_or(CAPTURE_START_TIMEOUT, |end| {
+                        let remaining = end.saturating_duration_since(Instant::now());
+                        let per_source = if secure_desktop && has_later_source {
+                            remaining
+                                .saturating_sub(Duration::from_millis(1200))
+                                .max(Duration::from_millis(800))
+                                .min(Duration::from_millis(2200))
+                        } else {
+                            CAPTURE_START_TIMEOUT
+                        };
+                        // Leave time to open the same source with legacy input if
+                        // this resolution fails despite a successful hardware probe.
+                        per_source.min(if matches!(input, EncoderInput::Hardware(_)) {
+                            remaining / 2
+                        } else {
+                            remaining
+                        })
+                    });
+                    if let Ok(frame) = capture.frames.recv_timeout(timeout) {
+                        capture.first = Some(frame);
+                        eprintln!("Video encoder selected: {} {}", m.encoder.name(), m.codec.format());
+                        let color = capture_source.color(m);
+                        eprintln!(
+                            "Video capture route: {} ({}) / {:?}, {}-bit, {} range",
+                            capture_source.route(),
+                            if matches!(input, EncoderInput::Shared(_)) {
+                                "shared GPU"
+                            } else if matches!(capture_source, DesktopSource::Native { .. }) {
+                                "local GPU"
+                            } else {
+                                "raw capture"
+                            },
+                            color.standard,
+                            color.bit_depth,
+                            if color.full_range { "full" } else { "limited" },
+                        );
+                        if let Some(hardware) = capture.hardware {
+                            eprintln!("FFmpeg hardware frame input: {hardware:?}");
+                        }
+                        return Ok(capture);
                     }
-                    return Ok(capture);
                 }
             }
         }
@@ -1679,9 +1692,9 @@ impl CaptureRecovery {
             let live = live.clone();
             let attempt_deadline = deadline.min(
                 now + Duration::from_secs(if display_changed || secure_desktop_active() {
-                    4
+                    6
                 } else {
-                    2
+                    5
                 }),
             );
             match thread::Builder::new()
@@ -1760,35 +1773,36 @@ pub fn stream(
         video_socket.try_clone().context("cloning video socket")?,
     )?;
     let feeds = desktop.map(crate::session::DesktopLease::feeds);
+    let spawn_prewarm = |gen: u64, prewarm_mode: Mode| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let prewarm_output = output.map(str::to_owned);
+        let prewarm_method = capture_method.map(str::to_owned);
+        let prewarm_adapter = capture_adapter.map(str::to_owned);
+        let prewarm_feeds = feeds.cloned();
+        thread::Builder::new()
+            .name("piulink-capture-prewarm".into())
+            .spawn(move || {
+                let result = Capture::start_with_notice(
+                    prewarm_mode,
+                    prewarm_output.as_deref(),
+                    prewarm_method.as_deref(),
+                    prewarm_adapter.as_deref(),
+                    None,
+                    true,
+                    prewarm_feeds.as_ref(),
+                    |_| Ok(()),
+                );
+                let _ = tx.send(result);
+            })
+            .ok()
+            .map(|_| (gen, rx))
+    };
     let mut prewarm: Option<(u64, mpsc::Receiver<Result<(Capture, crate::input::PointerTarget)>>)> =
         match feeds {
             Some(f) => f.try_display_generation()?.map(|g| *g),
             None => Some(0),
         }
-        .and_then(|gen| {
-            let (tx, rx) = mpsc::sync_channel(1);
-            let prewarm_output = output.map(str::to_owned);
-            let prewarm_method = capture_method.map(str::to_owned);
-            let prewarm_adapter = capture_adapter.map(str::to_owned);
-            let prewarm_feeds = feeds.cloned();
-            thread::Builder::new()
-                .name("piulink-capture-prewarm".into())
-                .spawn(move || {
-                    let result = Capture::start_with_notice(
-                        mode,
-                        prewarm_output.as_deref(),
-                        prewarm_method.as_deref(),
-                        prewarm_adapter.as_deref(),
-                        None,
-                        true,
-                        prewarm_feeds.as_ref(),
-                        |_| Ok(()),
-                    );
-                    let _ = tx.send(result);
-                })
-                .ok()
-                .map(|_| (gen, rx))
-        });
+        .and_then(|gen| spawn_prewarm(gen, mode));
     let mut cursor = cursor::Session::begin();
     while !stop.load(Ordering::Acquire) && !last.expired() {
         while !stop.load(Ordering::Acquire) {
@@ -1920,7 +1934,17 @@ pub fn stream(
                             }
                             Err(mpsc::TryRecvError::Disconnected) => {}
                         }
+                    } else if let Some(respawned) = spawn_prewarm(display_generation, mode) {
+                        prewarm = Some(respawned);
+                        drop(generation_guard);
+                        loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
+                        continue;
                     }
+                } else if let Some(respawned) = spawn_prewarm(display_generation, mode) {
+                    prewarm = Some(respawned);
+                    drop(generation_guard);
+                    loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
+                    continue;
                 }
                 let (started, target) = match ready_capture {
                     Some(pair) => pair,

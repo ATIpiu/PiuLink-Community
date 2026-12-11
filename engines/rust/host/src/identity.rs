@@ -5,20 +5,13 @@ use fs2::FileExt;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::RsaPrivateKey;
-#[cfg(windows)]
 use rustls::client::danger::HandshakeSignatureValid;
-#[cfg(windows)]
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
 use rustls::pki_types::CertificateDer;
-#[cfg(windows)]
 use rustls::pki_types::UnixTime;
-#[cfg(windows)]
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::ServerConfig;
-#[cfg(not(windows))]
-use rustls::{server::WebPkiClientVerifier, RootCertStore};
-#[cfg(windows)]
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use serde_json::{json, Value};
 use std::{
@@ -37,7 +30,8 @@ use crate::paired_clients::{self, enabled, migrate_legacy};
 #[cfg(windows)]
 use crate::{admin_credentials, admin_password, windows_credentials::WindowsVault};
 #[cfg(windows)]
-use std::{collections::HashSet, os::windows::fs::MetadataExt};
+use std::os::windows::fs::MetadataExt;
+use std::collections::HashSet;
 
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,14 +77,12 @@ struct CachedProfile {
     tls: Option<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)>,
 }
 
-#[cfg(windows)]
 #[derive(Debug)]
 struct PinnedClientVerifier {
     trusted: HashSet<Vec<u8>>,
     algs: WebPkiSupportedAlgorithms,
 }
 
-#[cfg(windows)]
 impl PinnedClientVerifier {
     fn verify_spki_fallback(
         &self,
@@ -128,7 +120,6 @@ impl PinnedClientVerifier {
     }
 }
 
-#[cfg(windows)]
 impl ClientCertVerifier for PinnedClientVerifier {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         &[]
@@ -562,11 +553,12 @@ impl Identity {
     ) -> Result<(Arc<ServerConfig>, Vec<CertificateDer<'static>>)> {
         let trusted = collect_trusted_certs(&self.state()?, access_enabled)?;
         ensure!(!trusted.is_empty(), "no authorized clients");
-        let mut roots = RootCertStore::empty();
-        for cert in &trusted {
-            roots.add(cert.clone())?;
-        }
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+        let trusted_set: HashSet<Vec<u8>> =
+            trusted.iter().map(|c| c.as_ref().to_vec()).collect();
+        let verifier = Arc::new(PinnedClientVerifier {
+            trusted: trusted_set,
+            algs: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        });
         let tls = ServerConfig::builder()
             .with_client_cert_verifier(verifier)
             .with_cert_resolver(self.resolver.clone());

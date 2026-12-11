@@ -356,7 +356,7 @@ impl PortableHost {
                 let mut pending = self.pending_session.lock().unwrap();
                 let owner = owner_der.context("missing authenticated owner")?;
                 if pending.as_ref().is_some_and(|p| !p.stream.stopped.load(Ordering::Acquire)
-                    && (p.owner != owner || path == "/launch")) {
+                    && p.owner != owner) {
                     (409, "<root status_code=\"409\" status_message=\"session busy\"/>".into())
                 } else if !self.reserve_session_key(&ri_key) {
                     (400, "<root status_code=\"400\" status_message=\"new session key required\"/>".into())

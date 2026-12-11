@@ -216,7 +216,39 @@ impl LiveCapture {
             .map_err(|_| anyhow::anyhow!("capture change in progress"))?;
         let opened = self.current()?;
         ensure!(display_changed || opened.output.is_some(), "capture has no stable display identity");
-        self.replace_before(opened, deadline)
+        let secure_desktop = crate::media::secure_desktop_active();
+        let mut last_err = match self.replace_before(opened.clone(), deadline) {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        if secure_desktop {
+            let fallback = Opened {
+                output: None,
+                ..opened.clone()
+            };
+            let retry_interval = Duration::from_millis(250);
+            while Instant::now() < deadline {
+                if opened.output.is_some() {
+                    match self.replace_before(fallback.clone(), deadline) {
+                        Ok(()) => return Ok(()),
+                        Err(err) => last_err = err,
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(retry_interval));
+                if Instant::now() >= deadline {
+                    break;
+                }
+                match self.replace_before(opened.clone(), deadline) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => last_err = err,
+                }
+            }
+        }
+        Err(last_err)
     }
 
     fn replace_before(&self, opened: Opened, deadline: Instant) -> Result<()> {

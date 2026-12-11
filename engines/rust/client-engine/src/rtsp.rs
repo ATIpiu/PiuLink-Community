@@ -18,7 +18,7 @@ const MAX_MESSAGE: usize = 128 * 1024;
 const DATE: (&str, &str) = ("If-Modified-Since", "Thu, 01 Jan 1970 00:00:00 GMT");
 
 pub struct AndroidRtspRequest<'a> {
-    pub peer_ip: std::net::IpAddr,
+    pub peer_addr: SocketAddr,
     pub session_url: Option<&'a str>,
     pub key: &'a [u8; 16],
     pub version: [i32; 4],
@@ -103,14 +103,14 @@ pub fn negotiate(
     let local_route = match req.streaming_remotely {
         0 => true,
         1 => false,
-        _ => is_private_ip(req.peer_ip),
+        _ => is_private_ip(req.peer_addr.ip()),
     };
     let mut packet_size = (req.packet_size & !15).max(512);
     if !local_route && packet_size > 1024 {
         packet_size = 1024;
     }
 
-    let (rtsp_peer, encrypted_rtsp) = resolve_rtsp_peer(req.peer_ip, req.session_url, legacy_enet)?;
+    let (rtsp_peer, encrypted_rtsp) = resolve_rtsp_peer(req.peer_addr, req.session_url, legacy_enet)?;
     let authority = rtsp_peer.to_string();
     let base_target = if legacy_enet {
         if req.bitrate_kbps >= 15_000 && (local_route || channels == 2) {
@@ -419,12 +419,13 @@ pub(crate) fn verified_lan_route(
 }
 
 fn resolve_rtsp_peer(
-    peer_ip: std::net::IpAddr,
+    mut peer_addr: SocketAddr,
     url: Option<&str>,
     legacy_enet: bool,
 ) -> io::Result<(SocketAddr, bool)> {
     let Some(url) = url.filter(|s| !s.trim().is_empty()) else {
-        return Ok((SocketAddr::new(peer_ip, 48010), false));
+        peer_addr.set_port(48010);
+        return Ok((peer_addr, false));
     };
     let (scheme, rest) = url
         .split_once("://")
@@ -449,7 +450,33 @@ fn resolve_rtsp_peer(
             .and_then(|(_, p)| p.parse::<u16>().ok())
             .unwrap_or(48010)
     };
-    Ok((SocketAddr::new(peer_ip, port.max(1)), encrypted))
+    peer_addr.set_port(port.max(1));
+    Ok((peer_addr, encrypted))
+}
+
+fn cleartext_rtsp_message_len(reply: &[u8]) -> io::Result<Option<usize>> {
+    let Some(pos) = reply.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Ok(None);
+    };
+    let header_end = pos + 4;
+    let headers = std::str::from_utf8(&reply[..pos])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid RTSP header"))?;
+    let mut content_length = 0usize;
+    for line in headers.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("Content-Length") {
+                content_length = value.trim().parse::<usize>().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Invalid RTSP Content-Length")
+                })?;
+                break;
+            }
+        }
+    }
+    let total = header_end
+        .checked_add(content_length)
+        .filter(|&len| len <= MAX_MESSAGE)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RTSP reply too large"))?;
+    Ok((reply.len() >= total).then_some(total))
 }
 
 struct RtspClient<'a> {
@@ -581,7 +608,15 @@ impl RtspClient<'_> {
             loop {
                 check_deadline(self.stopped, deadline)?;
                 match stream.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        if reply.is_empty() && !reused {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "Empty RTSP reply",
+                            ));
+                        }
+                        break;
+                    }
                     Ok(n) if n <= MAX_MESSAGE - reply.len() => reply.extend_from_slice(&buf[..n]),
                     Ok(_) => {
                         return Err(io::Error::new(
@@ -625,6 +660,11 @@ impl RtspClient<'_> {
                     }
                     if reply.len() >= size + rtsp_record::HEADER {
                         reply.truncate(size + rtsp_record::HEADER);
+                        break;
+                    }
+                } else if self.key.is_none() {
+                    if let Some(total) = cleartext_rtsp_message_len(&reply)? {
+                        reply.truncate(total);
                         break;
                     }
                 }

@@ -29,6 +29,18 @@ const TERMINATION_EXT: u16 = 0x0109;
 const TERMINATION_LEGACY: u16 = 0x0100;
 const UTF8_CHANNEL: u8 = 6;
 
+fn is_transient_udp_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+    ) || matches!(err.raw_os_error(), Some(10054 | 10061 | 111))
+}
+
 pub enum IncomingControl {
     Rumble {
         controller: u16,
@@ -132,7 +144,15 @@ impl ControlStream {
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while !stopped.load(Ordering::Acquire) && Instant::now() < deadline {
-            match host.service()?.map(Event::no_ref) {
+            let event = match host.service() {
+                Ok(ev) => ev.map(Event::no_ref),
+                Err(ref err) if is_transient_udp_error(err) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            match event {
                 Some(EventNoRef::Connect { peer: p, .. }) if p == peer => {
                     let mode = if encrypted {
                         ControlMode::V2 {
@@ -291,7 +311,12 @@ impl ControlStream {
         }
 
         for _ in 0..32 {
-            match self.host.service()?.map(Event::no_ref) {
+            let event = match self.host.service() {
+                Ok(ev) => ev.map(Event::no_ref),
+                Err(ref err) if is_transient_udp_error(err) => break,
+                Err(err) => return Err(err),
+            };
+            match event {
                 Some(EventNoRef::Disconnect { peer, .. }) if peer == self.peer => {
                     on_event(IncomingControl::Terminated(-1));
                     return Ok(());

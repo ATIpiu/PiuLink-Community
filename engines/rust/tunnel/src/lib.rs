@@ -217,9 +217,9 @@ impl Config {
         }
         if self.startup_timeout.is_zero() {
             self.startup_timeout = if bound_bearer {
-                Duration::from_secs(18)
+                Duration::from_secs(28)
             } else {
-                Duration::from_secs(24)
+                Duration::from_secs(30)
             };
         }
         if self.idle_timeout.is_zero() {
