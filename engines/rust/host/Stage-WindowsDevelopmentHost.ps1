@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory)][string]$Ffmpeg,
     [string]$VendorCodecsDirectory,
     [Parameter(Mandatory)][string]$Dumpbin,
-    [Parameter(Mandatory)][string]$Destination
+    [Parameter(Mandatory)][string]$Destination,
+    [string]$UsbDevicesDirectory
 )
 $ErrorActionPreference = 'Stop'
 $codecSource = Split-Path (Resolve-Path -LiteralPath $Ffmpeg)
@@ -58,6 +59,18 @@ if ($ViGEmBusInstaller) {
     Copy-Item -LiteralPath $installer -Destination (Join-Path $scripts.FullName 'vigembus_installer.exe')
 }
 $codecDir = New-Item -ItemType Directory -Path (Join-Path $Destination 'codecs')
+if ($UsbDevicesDirectory) {
+    $source = (Resolve-Path -LiteralPath $UsbDevicesDirectory).Path
+    $notices = Join-Path $source 'licenses/piulink-usb-devices'
+    if (!(Test-Path -LiteralPath (Join-Path $notices 'NOTICE.md') -PathType Leaf)) {
+        throw 'The USB device runtime must include its notices in licenses/piulink-usb-devices.'
+    }
+    Copy-Item -LiteralPath (Join-Path $source 'piulink_usb_devices.dll') -Destination $Destination
+    $licenses = New-Item -ItemType Directory -Force -Path (Join-Path $Destination 'licenses')
+    Copy-Item -LiteralPath $notices -Destination $licenses.FullName -Recurse
+} else {
+    & (Join-Path $PSScriptRoot 'native/usb-devices/Build.ps1') -OutputDirectory $Destination
+}
 if ($VendorCodecsDirectory) {
     $vendorDir = New-Item -ItemType Directory -Path (Join-Path $codecDir.FullName 'vendor')
     Get-ChildItem -LiteralPath $vendor -File | Copy-Item -Destination $vendorDir.FullName

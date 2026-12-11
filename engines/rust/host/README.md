@@ -100,6 +100,12 @@ Rust 通过 Windows 枚举已连接的活动显示器，并保留旧引擎的显
 
 打包 ViGEmBus 驱动安装功能时，向暂存脚本传入 `-ViGEmBusInstaller`，使用 [安装验收记录](audit/vigembus-install/README.md) 指定的签名版本。
 
+Windows x64 暂存脚本会从 `native/usb-devices` 编译 `piulink_usb_devices.dll`。已有该 DLL 及其 `licenses/piulink-usb-devices` 目录时，可用 `-UsbDevicesDirectory` 复用构建结果。USB/IP 麦克风和原生 DualSense 使用本机已启用的 usbip-win2 控制器。控制端可在串流设置选择 USB/IP 麦克风和原生 DualSense。Windows 应用从录音端点 **PiuLink USB Microphone** 收音。手柄在客户端输入到达后作为 USB HID 设备枚举。
+
+已配对客户端通过 HTTPS `/serverinfo` 的 `PiuLinkGamepadModes` 读取当前 Host 支持的型号，选择原生 DualSense 后，在 `/launch` 或 `/resume` 传入 `gamepad=ds5`。选择 USB/IP 麦克风后，在串流中手动开启共享。活动会话使用 Companion 的 `POST /v1/displays/input-status` 查询 `virtualMicrophoneUse`，返回的 `backends` 列出可用后端，`backend` 表示当前打开的后端。仅需能力列表时可传 `capabilitiesOnly=true`。
+
+打开麦克风时，客户端在已配对 TLS 连接上向 `GET /v1/microphone` 发送会话租约以及 `X-PiuLink-Microphone-Backend: usbip`，等待 HTTP 101 回应确认同一后端，再发送 16 kHz、16 位单声道 PCM。Host 转换为 UAC1 的 48 kHz 单声道。USB/IP 模式的 `active` 表示 Windows 应用已经打开 USB 录音接口。
+
 Windows 服务 `PiuLinkRustStream` 自动启动。用户登录物理控制台后，服务在该用户的会话启动串流进程。首次连接仍需通过原配对证书、桌面访问授权和显示选择。当前服务版支持 IPv4、物理屏和 H.264 SDR 桌面。
 
 ### Windows 原配对客户端重启验收（2026-11-29）
