@@ -2187,6 +2187,16 @@ fn App() -> Element {
                     main { id: "p-home",
                         HomeContent { state }
                         HomeFooterBar { state }
+                        div { class: "p-home-skill-hint",
+                            span { "遇到问题了？用 AI 导出诊断 Skill 试着自己解决一下（上传日志前会先征求同意并供检查隐私）" }
+                            button {
+                                r#type: "button",
+                                class: "p-home-skill-link",
+                                title: "导出便携式 AI 诊断 Skill 包 (piulink-diagnose-skill.zip)",
+                                onclick: move |_| trigger_export_skill(state),
+                                "导出诊断 Skill"
+                            }
+                        }
                     }
 
                     if modal_open {
@@ -2609,21 +2619,6 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                             Icon { kind: IconKind::QrCode, size: 15 }
                             span { "查看邀请" }
                         }
-                    }
-                }
-            }
-
-            div { class: "p-host-skill-note",
-                div { class: "p-host-skill-note-title", "遇到问题了？用 AI 导出诊断 Skill 试着自己解决一下" }
-                div { class: "p-host-skill-note-desc", "Skill 支持自动上传诊断日志，上传前会先征求你的同意，并让你检查是否包含个人隐私内容。" }
-                div { class: "p-host-skill-note-actions",
-                    button {
-                        r#type: "button",
-                        class: "p-btn p-secondary p-compact-pill",
-                        title: "导出便携式 AI 诊断 Skill 包 (piulink-diagnose-skill.zip)",
-                        onclick: move |_| trigger_export_skill(state),
-                        Icon { kind: IconKind::ArrowDownToLine, size: 13 }
-                        span { "导出诊断 Skill" }
                     }
                 }
             }

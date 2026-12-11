@@ -681,34 +681,40 @@ html, body, #main {
 #piulink-demo .p-host-row-btn span { flex: 1; min-width: 0; }
 #piulink-demo .p-host-row-btn svg:last-child { color: var(--muted); transition: transform .18s ease; }
 #piulink-demo .p-host-row-btn:hover svg:last-child { transform: translateX(2px); }
-.p-host-skill-note {
+.p-home-skill-hint {
+  flex: none;
   display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 10px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: rgba(40, 83, 92, 0.08);
-  border: 1px solid rgba(40, 83, 92, 0.18);
-}
-.p-host-skill-note-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink);
-  line-height: 1.4;
-}
-.p-host-skill-note-desc {
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  width: 100%;
+  max-width: min(1280px, 100%);
+  margin-inline: auto;
+  padding: 0 0 12px;
+  background: transparent;
+  border: none;
   font-size: 11.5px;
+  line-height: 1.5;
   color: var(--muted);
-  line-height: 1.45;
+  opacity: 0.72;
+  text-align: center;
 }
-.p-host-skill-note-actions {
-  display: flex;
-  justify-content: flex-end;
+.p-home-skill-link {
+  appearance: none;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-weight: 500;
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
 }
-#piulink-demo[data-piu-theme="dark"] .p-host-skill-note {
-  background: rgba(45, 212, 191, 0.09);
-  border-color: rgba(45, 212, 191, 0.22);
+.p-home-skill-link:hover {
+  opacity: 1;
+  color: var(--ink);
 }
 
 /* D03 Invite Modal & QR */
