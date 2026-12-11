@@ -22,6 +22,7 @@ internal sealed class UsbMicrophoneOutput : IMicrophoneOutput
     public string Backend => "usbip";
     public bool InUse { get { lock (_gate) return _handle != IntPtr.Zero && _api.Alive(_handle) == 1 && _api.Requested(_handle) == 1; } }
     internal static bool Available() => Native.Value is { } api && (api.Probe() & 1u) != 0;
+    internal static bool HasRuntime => Native.Value is not null;
 
     private static Api? Load()
     {

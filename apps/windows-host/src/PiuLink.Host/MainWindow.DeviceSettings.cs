@@ -583,6 +583,9 @@ public partial class MainWindow
                     ? "已随附安装包，可在下方点击安装虚拟麦克风"
                     : "尚未签名捆绑，等待微软 WHCP 认证签名";
 
+        if (!string.IsNullOrWhiteSpace(UsbInputDeviceStatus?.Text))
+            micStatus += "  " + UsbInputDeviceStatus.Text;
+
         bool tailscaleReady = _snapshot?.Tailscale.State == Core.Models.ComponentState.Ready;
         string? tailscaleIp = _snapshot?.TailscaleIp;
 

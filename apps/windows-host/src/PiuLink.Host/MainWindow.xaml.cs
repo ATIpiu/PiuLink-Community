@@ -262,6 +262,7 @@ public partial class MainWindow : Window
                     _snapshot = await _diagnostics.CheckAsync();
                     Render(_snapshot);
                     LoadVirtualDisplayStatus();
+                    await RefreshUsbInputDevicesAsync();
                 }
                 catch { }
                 UpdateMatteHomeSummary();
@@ -1055,6 +1056,16 @@ public partial class MainWindow : Window
         Process.Start(new ProcessStartInfo("ms-settings:sound") { UseShellExecute = true });
 
     private bool _microphoneSetupBusy;
+    private async Task RefreshUsbInputDevicesAsync()
+    {
+        var status = await Task.Run(() => UsbMicrophoneOutput.Available()
+            ? "USB/IP is ready for the microphone and native DualSense."
+            : UsbMicrophoneOutput.HasRuntime
+                ? "USB/IP needs a running usbip-win2 controller and its usbip.exe tool."
+                : "The USB/IP device component is missing from this Host runtime.");
+        UsbInputDeviceStatus.Text = LocalizationService.Instance.TranslateLiteral(status);
+    }
+
     private async Task ConfigureMicrophoneDeviceAsync(bool automatic)
     {
         if (_microphoneSetupBusy) return;
@@ -1062,6 +1073,7 @@ public partial class MainWindow : Window
         InstallMicrophoneDeviceButton.IsEnabled = false;
         string Tr(string message) => LocalizationService.Instance.TranslateLiteral(message);
         try {
+            await RefreshUsbInputDevicesAsync();
             const string ready = "Ready. Streaming switches the default recording input to PiuLink and restores it on disconnect.";
             if (VirtualMicrophoneDevice.HasNativeDriver && await Task.Run(RemoteMicrophoneOutput.HasDedicatedPair)) {
                 MicrophoneDeviceStatus.Text = Tr(ready);

@@ -6513,7 +6513,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                 }
 
                 section { class: "p-modal-group",
-                    div { class: "p-modal-group-title", "远端麦克风回传驱动 (PiuLinkMic)" }
+                    div { class: "p-modal-group-title", "远程麦克风与 USB/IP 手柄" }
                     p { class: "p-note", style: "margin-top: 0;", "状态：{host.mic_status}" }
                     div { class: "p-inline-actions", style: "margin-top: 8px;",
                         if host.mic_has_package && !host.mic_ready {
@@ -6522,7 +6522,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                 class: "p-btn p-primary",
                                 disabled: busy || !host.ready,
                                 onclick: move |_| { spawn_host_action(state, "installMic", "已完成虚拟麦克风安装"); },
-                                "安装虚拟麦克风"
+                                "安装 PiuLinkMic（WASAPI）"
                             }
                         }
                         button {

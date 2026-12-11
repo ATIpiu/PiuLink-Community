@@ -303,8 +303,9 @@ public partial class MainWindow
         management.Header = "本机管理";
         var microphone = Disclosure(HostSymbol.Microphone, Stack(
             Row("麦克风驱动", InstallMicrophoneDeviceButton, MicrophoneDeviceStatus),
+            Row("USB/IP 麦克风与 DualSense", ActionButton("重新检测", async (_, _) => await RefreshUsbInputDevicesAsync()), UsbInputDeviceStatus),
             Row("系统声音", ActionButton("声音设置", OpenMicrophoneSettings_Click))));
-        microphone.Header = "远程麦克风";
+        microphone.Header = "远程麦克风与手柄";
         var terminal = Disclosure(HostSymbol.Terminal, Stack(
             Row("Windows 用户名", SshUsernameBox), Row("终端端口", SshPortBox),
             Row("终端账号", ActionButton("保存", SaveSshDefaults_Click)),

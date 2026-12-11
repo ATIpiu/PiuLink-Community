@@ -1500,11 +1500,12 @@
                   <art:HostArtwork Symbol="Microphone" Width="18" Height="18" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 </Border>
                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
-                  <TextBlock Text="远端麦克风回传驱动" FontSize="13.5" FontWeight="SemiBold" />
+                  <TextBlock Text="远程麦克风与手柄" FontSize="13.5" FontWeight="SemiBold" />
                   <TextBlock x:Name="MicrophoneDeviceStatus" Text="正在检测虚拟麦克风…" Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
+                  <TextBlock x:Name="UsbInputDeviceStatus" Foreground="{DynamicResource MutedBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,0" />
                 </StackPanel>
                 <WrapPanel Grid.Column="2" VerticalAlignment="Center">
-                  <Button x:Name="InstallMicrophoneDeviceButton" Content="Install virtual microphone"
+                  <Button x:Name="InstallMicrophoneDeviceButton" Content="Install PiuLinkMic (WASAPI)"
                           Style="{StaticResource PrimaryCompactPillStyle}" Click="InstallMicrophoneDevice_Click" Margin="0,0,8,0" />
                   <Button Content="声音设置" Style="{StaticResource CompactPillButtonStyle}" Click="OpenMicrophoneSettings_Click" />
                 </WrapPanel>
