@@ -1662,7 +1662,8 @@ fn App() -> Element {
                                     }
                                 }
                                 Err(err) => {
-                                    std::thread::spawn(|| settings::record_event("app.error"));
+                                    let detail = err.clone();
+                                    std::thread::spawn(move || settings::record_event_detail("app.error", detail));
                                     s.local_host_error = err.clone();
                                     drop(s);
                                     announce(state, err);
@@ -1702,7 +1703,8 @@ fn App() -> Element {
                                     announce(state, notice);
                                 }
                                 Err(err) => {
-                                    std::thread::spawn(|| settings::record_event("app.error"));
+                                    let detail = err.clone();
+                                    std::thread::spawn(move || settings::record_event_detail("app.error", detail));
                                     match kind {
                                         HostUpdateKind::Password => s.host_pwd_error = err.clone(),
                                         HostUpdateKind::Public | HostUpdateKind::Port => {

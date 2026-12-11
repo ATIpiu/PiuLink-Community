@@ -17,7 +17,8 @@ const LOG_LIMIT: u64 = 256 * 1024;
 const SEGMENT_LIMIT: u64 = 8 * 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 const DIAGNOSTIC_EVENTS: &str = include_str!("../../../../../services/diagnostics/events.txt");
-const ENDPOINT: &str = "https://atipiu.org:8443/piulink/v1/diagnostics";
+const PRIMARY_ENDPOINT: &str = "https://blog.atipiu.org/piulink/v1/diagnostics";
+const FALLBACK_ENDPOINT: &str = "https://atipiu.org:8443/piulink/v1/diagnostics";
 
 pub(super) fn directory() -> Result<PathBuf, String> {
     Ok(system::local_app_data()?
@@ -27,13 +28,17 @@ pub(super) fn directory() -> Result<PathBuf, String> {
 }
 
 pub(super) fn record(code: &str) {
+    record_detail(code, "");
+}
+
+pub(super) fn record_detail(code: &str, detail: &str) {
     if !allowed_code(code) {
         return;
     }
-    let _ = record_inner(code);
+    let _ = record_inner(code, detail);
 }
 
-fn record_inner(code: &str) -> Result<(), String> {
+fn record_inner(code: &str, detail: &str) -> Result<(), String> {
     let directory = directory()?;
     create_log_directory(&directory)?;
     let now = OffsetDateTime::now_utc();
@@ -44,10 +49,18 @@ fn record_inner(code: &str) -> Result<(), String> {
         now.day()
     );
     let timestamp = now.format(&Rfc3339).map_err(|_| "无法格式化日志时间。")?;
-    let row = serde_json::json!({
-        "ts": timestamp, "level": if code == "app.error" || code.starts_with("connect.") { "ERR" } else { "INFO" },
-        "event": code, "module": "native-client"
-    }).to_string() + "\r\n";
+    let trimmed = detail.trim();
+    let bounded_detail: String = trimmed.chars().take(1024).collect();
+    let mut obj = serde_json::json!({
+        "ts": timestamp,
+        "level": if code == "app.error" || code.starts_with("connect.") { "ERR" } else { "INFO" },
+        "event": code,
+        "module": "native-client"
+    });
+    if !bounded_detail.is_empty() {
+        obj["detail"] = serde_json::Value::String(bounded_detail);
+    }
+    let row = obj.to_string() + "\r\n";
     for segment in 0..32 {
         let path = directory.join(format!("{stem}-{segment:02}.jsonl"));
         if fs::symlink_metadata(&path).is_ok_and(|metadata| !plain(&metadata)) {
@@ -513,12 +526,20 @@ pub(super) fn preview_json(version: &str, input: &str) -> Result<String, String>
 
 pub(super) fn upload(version: &str, input: &str) -> Result<String, String> {
     let payload = build_report_value(version, input)?;
-    upload_value(&payload, ENDPOINT)
+    upload_with_fallback(&payload)
 }
 
 pub(super) fn upload_preview(preview: &str) -> Result<String, String> {
     let payload: serde_json::Value = serde_json::from_str(preview).map_err(|_| "诊断预览已失效，请重新预览。")?;
-    upload_value(&payload, ENDPOINT)
+    upload_with_fallback(&payload)
+}
+
+fn upload_with_fallback(payload: &serde_json::Value) -> Result<String, String> {
+    match upload_value(payload, PRIMARY_ENDPOINT) {
+        Ok(receipt) => Ok(receipt),
+        Err(primary_err) => upload_value(payload, FALLBACK_ENDPOINT)
+            .map_err(|fallback_err| format!("{primary_err}（备用端口：{fallback_err}）")),
+    }
 }
 
 fn upload_value(payload: &serde_json::Value, endpoint: &str) -> Result<String, String> {
@@ -536,11 +557,11 @@ fn upload_value(payload: &serde_json::Value, endpoint: &str) -> Result<String, S
         .post(endpoint)
         .header("Content-Type", "application/json")
         .send(data.as_slice())
-        .map_err(|_| "无法连接诊断服务器。")?;
+        .map_err(|err| format!("无法连接诊断服务器（{err}）。"))?;
     match response.status().as_u16() {
         429 => return Err("提交过于频繁，请稍后重试。".into()),
         201 => {}
-        _ => return Err("服务器未确认接收，请稍后重试。".into()),
+        status => return Err(format!("诊断服务器返回 HTTP {status}，请稍后重试。")),
     }
     let mut receipt = String::new();
     response

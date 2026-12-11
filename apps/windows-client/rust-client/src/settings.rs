@@ -590,6 +590,10 @@ pub(crate) fn record_event(code: &str) {
     logs::record(code);
 }
 
+pub(crate) fn record_event_detail(code: &str, detail: impl AsRef<str>) {
+    logs::record_detail(code, detail.as_ref());
+}
+
 pub(crate) unsafe fn open(owner: HWND, executable: &Path) -> Result<(), String> {
     open_panel(owner, executable, Page::Appearance, Context::Settings).map(|_| ())
 }

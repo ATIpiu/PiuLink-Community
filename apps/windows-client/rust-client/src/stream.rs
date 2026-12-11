@@ -293,7 +293,7 @@ fn run_stream(
     let announcement = match request.paired_route {
         Some(peer) => peer.advertisement(),
         None => match stream_advertisement_cancellable(&address, Some(cancel))
-            .inspect_err(|_| log_failure(cancel, "connect.host"))
+            .inspect_err(|err| log_failure(cancel, "connect.host", format!("host: {err}")))
         {
             Ok(announcement) => announcement,
             Err(error) if request.report_route_failure => {
@@ -337,7 +337,7 @@ fn run_stream(
             cancel,
             request.on_progress,
         )
-        .inspect_err(|_| log_failure(cancel, "connect.auth"))
+        .inspect_err(|err| log_failure(cancel, "connect.auth", format!("auth: {err}")))
     };
     let permit = authorize()?;
     cancelled(cancel)?;
@@ -346,7 +346,7 @@ fn run_stream(
         Some(host) => host,
         None => {
             newly_paired = PairedHost::from_advertisement(&announcement)
-                .inspect_err(|_| log_failure(cancel, "connect.pair"))?;
+                .inspect_err(|err| log_failure(cancel, "connect.pair", format!("pair: {err}")))?;
             &newly_paired
         }
     };
@@ -371,7 +371,7 @@ fn run_stream(
     }
     (request.on_progress)("正在准备主机显示器…");
     let inventory = Inventory::read(host, port, Instant::now() + Duration::from_secs(15), cancel)
-        .inspect_err(|_| log_failure(cancel, "connect.control"))?;
+        .inspect_err(|err| log_failure(cancel, "connect.control", format!("inventory: {err}")))?;
     let prepare = |permit: Option<&str>| {
         Lease::prepare(
             host,
@@ -399,7 +399,7 @@ fn run_stream(
     drop(permit);
     let lease = prepared
         .map_err(PrepareError::message)
-        .inspect_err(|_| log_failure(cancel, "connect.control"))?;
+        .inspect_err(|err| log_failure(cancel, "connect.control", format!("lease_prepare: {err}")))?;
     if let Some(control) = request.reconfigure {
         control.publish_displays(
             inventory
@@ -426,8 +426,8 @@ fn run_stream(
     );
     let released = lease.finish();
     match (outcome, released) {
-        (Ok(PlaybackEnd::Closed | PlaybackEnd::Reconfigure(_)), Err(_)) => {
-            log_failure(cancel, "connect.control");
+        (Ok(PlaybackEnd::Closed | PlaybackEnd::Reconfigure(_)), Err(err)) => {
+            log_failure(cancel, "connect.control", format!("lease_finish: {err}"));
             Err("串流已结束，未能确认主机恢复了显示器设置。".into())
         }
         (outcome, _) => outcome,
@@ -463,7 +463,7 @@ fn playback(
         request.reconfigure_app_id,
         request.app_id,
     )
-    .inspect_err(|_| log_failure(cancel, "connect.rtsp"))?;
+    .inspect_err(|err| log_failure(cancel, "connect.rtsp", format!("rtsp_negotiate: {err}")))?;
     let application = parameters.application.clone();
     let recovery = || {
         let mut peer = RecoveryPeer::from_host(lease.host);
@@ -477,7 +477,7 @@ fn playback(
     drop(parameters);
     let startup = session
         .startup(&mut pipe, cancel)
-        .inspect_err(|_| log_failure(cancel, "connect.frame"))?;
+        .inspect_err(|err| log_failure(cancel, "connect.frame", format!("startup_frame: {err}")))?;
     if matches!(startup, StartOutcome::Interrupted) {
         return if request.auto_reconnect {
             Ok(PlaybackEnd::Interrupted(recovery()))
@@ -510,7 +510,7 @@ fn playback(
                     break Ok(PlaybackEnd::Interrupted(recovery()));
                 }
                 Ok(Some(exit)) => {
-                    log_failure(cancel, "connect.ended");
+                    log_failure(cancel, "connect.ended", format!("player_exit: {exit}"));
                     break Err(format!("播放器异常退出（{exit}）。"));
                 }
                 Ok(None) => {
@@ -713,9 +713,9 @@ fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
-fn log_failure(cancel: &AtomicBool, code: &str) {
+fn log_failure(cancel: &AtomicBool, code: &str, detail: impl AsRef<str>) {
     if !cancel.load(Ordering::Acquire) {
-        crate::settings::record_event(code);
+        crate::settings::record_event_detail(code, detail);
     }
 }
 
