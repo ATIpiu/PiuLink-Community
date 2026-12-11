@@ -73,7 +73,7 @@ public sealed partial class HostCompanionClient
         // The user may need to answer the macOS permission prompt before the Host starts its idle timeout.
         await pcm.ReadExactlyAsync(frame, token).ConfigureAwait(false);
         using var opening = CancellationTokenSource.CreateLinkedTokenSource(token);
-        opening.CancelAfter(TimeSpan.FromSeconds(8));
+        opening.CancelAfter(TimeSpan.FromSeconds(backend == "usbip" ? 25 : 8));
         using var request = new HttpRequestMessage(HttpMethod.Get, HttpsEndpoint(control.Endpoint, control.CompanionPort, "/v1/microphone"));
         request.Headers.Connection.Add("Upgrade");
         request.Headers.Upgrade.ParseAdd(protocol);

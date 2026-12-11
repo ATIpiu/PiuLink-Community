@@ -8,7 +8,8 @@ param(
     [string]$VendorCodecsDirectory,
     [Parameter(Mandatory)][string]$Dumpbin,
     [Parameter(Mandatory)][string]$Destination,
-    [string]$UsbDevicesDirectory
+    [string]$UsbDevicesDirectory,
+    [switch]$SkipUsbDevices
 )
 $ErrorActionPreference = 'Stop'
 $codecSource = Split-Path (Resolve-Path -LiteralPath $Ffmpeg)
@@ -68,7 +69,7 @@ if ($UsbDevicesDirectory) {
     Copy-Item -LiteralPath (Join-Path $source 'piulink_usb_devices.dll') -Destination $Destination
     $licenses = New-Item -ItemType Directory -Force -Path (Join-Path $Destination 'licenses')
     Copy-Item -LiteralPath $notices -Destination $licenses.FullName -Recurse
-} else {
+} elseif (-not $SkipUsbDevices) {
     & (Join-Path $PSScriptRoot 'native/usb-devices/Build.ps1') -OutputDirectory $Destination
 }
 if ($VendorCodecsDirectory) {

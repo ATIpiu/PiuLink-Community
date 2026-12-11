@@ -91,11 +91,11 @@ int32_t piulink_usb_alive(void *p) {
 }
 int32_t piulink_usb_pcm_requested(void *p) {
     auto lease=static_cast<device_lease*>(p);
-    return piulink_usb_alive(p) && lease->microphone && lease->microphone->stats().capturing;
+    try { return piulink_usb_alive(p) && lease->microphone && lease->microphone->stats().capturing; } catch (...) { return 0; }
 }
 int32_t piulink_usb_pcm(void *p,const int16_t *samples,uint32_t frames) {
     auto lease=static_cast<device_lease*>(p);
-    return piulink_usb_alive(p) && lease->microphone && lease->microphone->accept_pcm(samples,frames);
+    try { return samples && piulink_usb_alive(p) && lease->microphone && lease->microphone->accept_pcm(samples,frames); } catch (...) { return 0; }
 }
 int32_t piulink_usb_pad(void *p,uint32_t buttons,uint8_t lt,uint8_t rt,int16_t lx,int16_t ly,int16_t rx,int16_t ry) {
     auto lease=static_cast<device_lease*>(p);
