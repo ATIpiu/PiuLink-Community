@@ -525,7 +525,10 @@ impl Host {
                         status_message = Some(audio_route::NO_SILENT_OUTPUT);
                         (503, format!("<{field}>0</{field}>"))
                     }
-                    Some(Err(_)) => (400, format!("<{field}>0</{field}>")),
+                    Some(Err(error)) => {
+                        eprintln!("Host {path} failed with 400: {error:#}");
+                        (400, format!("<{field}>0</{field}>"))
+                    }
                 }
             }
             "/cancel" => match self.sessions.cancel(

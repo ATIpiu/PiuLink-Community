@@ -394,3 +394,38 @@ func TestV3PeerFallsBackOnV2Exchange(t *testing.T) {
 		t.Fatal("v2/exchange did not wake v3 poller")
 	}
 }
+
+func TestV2OpenRejectsWhenPublicDirectDisabled(t *testing.T) {
+	now := time.Now()
+	owner := strings.Repeat("a", 64)
+	hostID := "12345678-1234-1234-1234-123456789abc"
+	room := roomKey(owner, hostID)
+	d := &directory{
+		rooms: map[string]entry{room: {until: now.Add(time.Minute)}},
+		now:   func() time.Time { return now },
+	}
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	cert := base64.StdEncoding.EncodeToString(server.Certificate().Raw)
+
+	s := &punchState{
+		calls: map[string]*call{},
+		hosts: map[string]hostPoll{
+			room: {cert: cert, until: now.Add(time.Minute), publicDirect: "disabled"},
+		},
+	}
+
+	reqBody, _ := json.Marshal(offer{
+		ID:        strings.Repeat("1", 32),
+		Time:      now.Unix(),
+		Cert:      cert,
+		Wrapped:   "d3JhcHBlZA==",
+		Signature: "c2ln",
+	})
+	req := httptest.NewRequest("POST", prefix+"v2/open", bytes.NewReader(reqBody))
+	w := httptest.NewRecorder()
+	s.serve(w, req, room, d)
+	if w.Code != 403 {
+		t.Fatalf("v2/open when publicDirect=disabled got %d, want 403", w.Code)
+	}
+}

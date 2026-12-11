@@ -610,7 +610,7 @@ public class AddComputerManually extends ThemedActivity {
 
     private void connectRoute(com.limelight.computers.ConnectionHistory host, com.limelight.computers.ConnectionHistory.Route route) {
         hostText.setText(route.value);
-        submitAddress(route.value, com.limelight.computers.HostInvite.parseUri(route.value) != null, host.uuid);
+        submitAddress(route.value, false, host.uuid);
     }
 
     private void showHistory() {

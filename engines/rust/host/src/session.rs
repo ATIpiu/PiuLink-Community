@@ -935,6 +935,7 @@ impl Transport {
                 Err(e) => return Err(e.into()),
             };
             if HostAddress::from(from) != peer {
+                eprintln!("Ignored RTSP connection from unexpected peer {from} (expected {peer:?})");
                 continue;
             }
             let _ = socket.set_nodelay(true);

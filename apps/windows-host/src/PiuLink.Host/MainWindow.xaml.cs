@@ -124,7 +124,6 @@ public partial class MainWindow : Window
         InitializeComponent();
         ConfigureArtwork();
         InitializeUiEnhancements();
-        Loaded += (_, _) => RestoreInvite();
         Closed += (_, _) => _inviteSession?.Cancel();
         if (!_isUiPreview)
         {
@@ -294,6 +293,7 @@ public partial class MainWindow : Window
                 _windowRecoveryTimer.Start();
                 _sessionGuardianTimer.Start();
                 _pendingDisplaySettingsTimer.Start();
+                RestoreInvite();
                 await ConfigureMicrophoneDeviceAsync(automatic: true);
             }
             catch (Exception error)

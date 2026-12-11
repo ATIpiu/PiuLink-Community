@@ -872,7 +872,11 @@ impl RtspResponse {
             fields,
             body: Vec::new(),
         };
-        if r.get("cseq").and_then(|v| v.parse::<u32>().ok()) != Some(seq) {
+        if let Some(raw_cseq) = r.get("cseq") {
+            if raw_cseq.parse::<u32>().ok() != Some(seq) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "RTSP CSeq mismatch"));
+            }
+        } else if status == 200 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "RTSP CSeq mismatch"));
         }
         Ok((r, &msg[end + 4..]))

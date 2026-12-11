@@ -188,6 +188,10 @@ func (s *punchState) serve(w http.ResponseWriter, r *http.Request, key string, d
 			w.WriteHeader(404)
 			return
 		}
+		if host.publicDirect == "disabled" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		if existing := s.calls[o.ID]; existing != nil {
 			// The opening reply can be lost after allocation. Only an identical
 			// signed request in the same room may recover its source ticket.

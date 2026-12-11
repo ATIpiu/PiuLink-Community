@@ -59,7 +59,7 @@ internal static class MacHostP2pInvite
         }
 
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var running = new List<Task>();
+        var running = new List<ActiveOffer>();
         var seen = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         var certificate = Convert.ToBase64String(identity.RawData);
         var publishAfter = DateTimeOffset.MinValue;
@@ -75,7 +75,14 @@ internal static class MacHostP2pInvite
         {
             while (!token.IsCancellationRequested)
             {
-                running.RemoveAll(task => task.IsCompleted);
+                for (int i = running.Count - 1; i >= 0; i--)
+                {
+                    if (running[i].Task.IsCompleted)
+                    {
+                        running[i].Cancel.Dispose();
+                        running.RemoveAt(i);
+                    }
+                }
                 bool waited = false;
                 try
                 {
@@ -105,7 +112,23 @@ internal static class MacHostP2pInvite
                         if (job is { Ticket.Length: > 0 and <= 512, Offer.Id.Length: 32 } &&
                             job.Offer.Id.All(char.IsAsciiHexDigit) && job.Offer.Time >= now - 65 && job.Offer.Time <= now + 45 &&
                             seen.Count < 256 && seen.TryAdd(job.Offer.Id, now))
-                            running.Add(RunOfferAsync(job, invite, identity, sidecar, runtime, invitationId, lifetime.Token));
+                        {
+                            var offerFingerprint = TryOfferFingerprint(job.Offer.Cert);
+                            if (offerFingerprint is not null)
+                            {
+                                foreach (var existing in running)
+                                {
+                                    if (string.Equals(existing.Fingerprint, offerFingerprint, StringComparison.OrdinalIgnoreCase)
+                                        && running.Count >= MaxTunnels - 1)
+                                    {
+                                        existing.Cancel.Cancel();
+                                    }
+                                }
+                            }
+                            var slot = new ActiveOffer(offerFingerprint, lifetime.Token);
+                            slot.Task = RunOfferAsync(job, invite, identity, sidecar, runtime, invitationId, slot.Cancel.Token);
+                            running.Add(slot);
+                        }
                     }
                 }
                 catch (Exception error) when (!token.IsCancellationRequested && error is HttpRequestException or OperationCanceledException or JsonException)
@@ -122,7 +145,29 @@ internal static class MacHostP2pInvite
         {
             lifetime.Cancel();
             SetReady(false);
-            await Task.WhenAll(running).ConfigureAwait(false);
+            await Task.WhenAll(running.Select(slot => slot.Task)).ConfigureAwait(false);
+            foreach (var slot in running) slot.Cancel.Dispose();
+        }
+    }
+
+    private sealed class ActiveOffer(string? fingerprint, CancellationToken parent)
+    {
+        public string? Fingerprint { get; } = fingerprint;
+        public CancellationTokenSource Cancel { get; } = CancellationTokenSource.CreateLinkedTokenSource(parent);
+        public Task Task { get; set; } = Task.CompletedTask;
+    }
+
+    private static string? TryOfferFingerprint(string? certBase64)
+    {
+        if (certBase64 is not { Length: > 0 and <= 3000 }) return null;
+        try
+        {
+            using var cert = new X509Certificate2(Convert.FromBase64String(certBase64));
+            return Convert.ToHexString(SHA256.HashData(cert.RawData)).ToLowerInvariant();
+        }
+        catch
+        {
+            return null;
         }
     }
 

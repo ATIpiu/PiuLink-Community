@@ -91,8 +91,19 @@ impl Mode {
     }
     pub fn check_launch(self, requested: Option<&str>) -> Result<Self> {
         if let Some(mode) = requested {
+            let exact = format!("{}x{}x{}", self.width, self.height, self.fps);
+            let aligned_matches = {
+                let mut parts = mode.split('x');
+                match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                    (Some(w), Some(h), Some(f), None) => match (w.parse::<u32>(), h.parse::<u32>(), f.parse::<u32>()) {
+                        (Ok(w), Ok(h), Ok(f)) => w == self.width && (h & !1) == self.height && f == self.fps,
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            };
             ensure!(
-                mode == format!("{}x{}x{}", self.width, self.height, self.fps),
+                mode == exact || aligned_matches,
                 "announced mode differs from launch"
             );
         }

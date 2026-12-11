@@ -348,6 +348,52 @@ pub(crate) fn start_connection_with_bitrate(params: StartParams, tuning: Option<
     result
 }
 
+fn classify_rtsp_error(error: &io::Error) -> i32 {
+    let msg = error.to_string();
+    if let Some(rest) = msg.split("failed with status ").nth(1) {
+        if let Some(code_str) = rest.split_whitespace().next() {
+            if let Ok(code) = code_str.parse::<i32>() {
+                if (100..=599).contains(&code) {
+                    return -code;
+                }
+            }
+        }
+    }
+    match error.kind() {
+        io::ErrorKind::TimedOut => -408,
+        io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable => -410,
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe => -411,
+        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported => {
+            if msg.contains("auth failed") || msg.contains("replay") {
+                -401
+            } else {
+                -412
+            }
+        }
+        _ => -400,
+    }
+}
+
+fn classify_control_error(error: &io::Error) -> i32 {
+    match error.kind() {
+        io::ErrorKind::TimedOut => -508,
+        io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::UnexpectedEof => -501,
+        io::ErrorKind::PermissionDenied
+        | io::ErrorKind::AddrInUse
+        | io::ErrorKind::AddrNotAvailable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::HostUnreachable => -502,
+        _ => -500,
+    }
+}
+
 fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<AtomicBool>) -> i32 {
     if stopped.load(Ordering::Acquire) {
         return -4;
@@ -420,7 +466,7 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
             let err = if stopped.load(Ordering::Acquire) {
                 -4
             } else {
-                -400
+                classify_rtsp_error(&error)
             };
             platform::cl_stage_failed(STAGE_RTSP_HANDSHAKE, err);
             return err;
@@ -540,7 +586,11 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
                 platform::dr_cleanup();
             }
             eprintln!("Rust client control connection failed: {error}");
-            let err = if stopped.load(Ordering::Acquire) { -4 } else { -500 };
+            let err = if stopped.load(Ordering::Acquire) {
+                -4
+            } else {
+                classify_control_error(&error)
+            };
             platform::cl_stage_failed(STAGE_CONTROL_STREAM_START, err);
             return err;
         }

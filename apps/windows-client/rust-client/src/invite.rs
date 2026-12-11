@@ -182,6 +182,12 @@ fn request<T: DeserializeOwned>(
     check(cancelled)?;
     let reply = match response {
         Ok(reply) if reply.status().is_success() => reply,
+        Err(ureq::Error::StatusCode(403)) => {
+            return Err(
+                "主机的公网入口未开启。请在对方电脑上开启「允许公网直连」，或在同一局域网重试。"
+                    .into(),
+            );
+        }
         Err(ureq::Error::StatusCode(404)) => {
             return Err("邀请已关闭、已过期或主机离线。请在被控电脑检查邀请状态。".into());
         }

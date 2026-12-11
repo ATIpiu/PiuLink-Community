@@ -114,8 +114,7 @@ public partial class MainWindow
         if (_inviteSession != null) return;
         var service = InvitePreferences.Service;
         var owner = InvitePublisher.NewOwner();
-        new WindowsCredentialStore().Write(InviteCredential, new(service == HostInvite.Base ? "enabled" : service, owner));
-        _ = MaintainInviteAsync(owner, service);
+        _ = MaintainInviteAsync(owner, service, persistCredential: true);
     }
     internal async Task<string?> EnsureHostReadyForInviteAsync(CancellationToken token)
     {

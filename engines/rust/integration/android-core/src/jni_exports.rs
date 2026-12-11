@@ -1260,12 +1260,44 @@ mod native_tunnel_jni {
     };
 
     #[no_mangle]
+    pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeCreateCancelToken(
+        env: JNIEnv<'_>,
+        class: JClass<'_>,
+    ) -> jlong {
+        piulink_tunnel::android_jni::pl_android_tunnel_cancel_create(env, class)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeSignalCancelToken(
+        env: JNIEnv<'_>,
+        class: JClass<'_>,
+        cancel_handle: jlong,
+    ) {
+        piulink_tunnel::android_jni::pl_android_tunnel_cancel_signal(env, class, cancel_handle)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeDestroyCancelToken(
+        env: JNIEnv<'_>,
+        class: JClass<'_>,
+        cancel_handle: jlong,
+    ) {
+        piulink_tunnel::android_jni::pl_android_tunnel_cancel_destroy(env, class, cancel_handle)
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_com_limelight_piulink_NativeTunnel_nativeStart<'local>(
         env: JNIEnv<'local>,
         class: JClass<'local>,
         config_json: JString<'local>,
+        cancel_handle: jlong,
     ) -> jlong {
-        piulink_tunnel::android_jni::pl_android_tunnel_start(env, class, config_json)
+        piulink_tunnel::android_jni::pl_android_tunnel_start_cancellable(
+            env,
+            class,
+            config_json,
+            cancel_handle,
+        )
     }
 
     #[no_mangle]
@@ -1275,13 +1307,15 @@ mod native_tunnel_jni {
         config_json: JString<'local>,
         iface_name: JString<'local>,
         network_handle: jlong,
+        cancel_handle: jlong,
     ) -> jlong {
-        piulink_tunnel::android_jni::pl_android_tunnel_start_on_network(
+        piulink_tunnel::android_jni::pl_android_tunnel_start_on_network_cancellable(
             env,
             class,
             config_json,
             iface_name,
             network_handle,
+            cancel_handle,
         )
     }
 
