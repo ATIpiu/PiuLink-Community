@@ -114,7 +114,7 @@ pub(super) fn negotiate<'a>(
     let (channels, mask) = audio(&settings.audio_configuration)?;
     let resume = status.current == app_id;
     let verb = if resume { "resume" } else { "launch" };
-    let result = if resume { "resume" } else { "gamesession" };
+    let mut result = if resume { "resume" } else { "gamesession" };
     let hdr = if settings.enable_hdr {
         "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0"
     } else {
@@ -147,11 +147,21 @@ pub(super) fn negotiate<'a>(
         "{verb}?appid={app_id}&mode={}x{}x{}&additionalStates=1&sops=1&rikey={}&rikeyid={}{}&localAudioPlayMode={audio_mode}&continuousAudio=1&surroundAudioInfo={surround}&remoteControllersBitmap=1&gcmap=1&gcpersist=1{gamepad_query}{display_query}&corever=1",
         mode.width, mode.height, mode.fps, *key_hex, *key_id, hdr,
     ));
-    let response = host.game_request_cancellable(
+    let mut response = host.game_request_cancellable(
         &request,
         Instant::now() + Duration::from_secs(20),
         Some(cancel),
     )?;
+    if resume && is_resume_rejected(&response) {
+        let _ = end_other_app(host, cancel);
+        let launch_request = Zeroizing::new(request.replacen("resume?", "launch?", 1));
+        response = host.game_request_cancellable(
+            &launch_request,
+            Instant::now() + Duration::from_secs(20),
+            Some(cancel),
+        )?;
+        result = "gamesession";
+    }
     let xml = successful_xml(&response)?;
     let root = xml.root_element();
     if node(root, result) != Some("1") {
@@ -440,6 +450,17 @@ fn session_url(
     }
     peer.set_port(48010);
     Some(format!("rtspru://{peer}"))
+}
+
+fn is_resume_rejected(response: &HttpResponse) -> bool {
+    if response.status == 503 {
+        return true;
+    }
+    let Ok(doc) = read_xml(&response.body) else {
+        return false;
+    };
+    let root = doc.root_element();
+    root.attribute("status_code") == Some("503") || node(root, "resume") == Some("0")
 }
 
 fn successful_xml(response: &HttpResponse) -> Result<Document<'_>, String> {
