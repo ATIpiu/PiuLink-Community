@@ -746,19 +746,20 @@ html, body, #main {
 .p-host-qr-secondary-row { display: flex; align-items: center; justify-content: center; gap: 12px; width: 100%; }
 #piulink-demo .p-host-qr-secondary-row .p-btn { width: auto; min-height: 34px; font-size: 12.5px; padding: 6px 12px; }
 .p-host-status-grid {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px;
-  margin-bottom: 12px;
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px;
+  margin-bottom: 10px;
 }
 @media (max-width: 600px) { .p-host-status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .p-host-stat {
-  padding: 8px 10px; border-radius: 12px;
+  padding: 6px 9px; border-radius: 10px;
   background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge);
   min-width: 0;
+  display: flex; align-items: baseline; justify-content: space-between; gap: 6px;
 }
-.p-host-stat small { display: block; font-size: 10.5px; color: var(--muted); }
+.p-host-stat small { display: block; font-size: 10.5px; color: var(--muted); white-space: nowrap; }
 .p-host-stat strong {
-  display: block; font-size: 12px; font-weight: 600; color: var(--ink);
-  margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  display: block; font-size: 11.5px; font-weight: 600; color: var(--ink);
+  margin-top: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
 /* Monitor Artwork (Light + Dark) */
@@ -1207,9 +1208,9 @@ html, body, #main {
   box-shadow: 0 28px 72px rgba(10, 22, 28, 0.30);
   animation: p-matte-sheet .2s cubic-bezier(.22, 1, .36, 1) both;
 }
-#p-modal.p-modal-wide { width: min(740px, 100%); }
+#p-modal.p-modal-wide { width: min(760px, 100%); height: min(700px, calc(100vh - 48px)); }
 #p-modal.p-modal-qr { width: min(380px, 100%); }
-#p-modal-content { display: flex; flex-direction: column; min-height: 0; max-height: 100%; }
+#p-modal-content { display: flex; flex-direction: column; min-height: 0; height: 100%; max-height: 100%; }
 .p-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 15px; padding: 20px 24px 10px; flex: none; }
 .p-modal-head h2 { font-size: 18px; font-weight: 600; line-height: 1.3; }
 .p-modal-body { padding: 8px 24px 20px; overflow: auto; flex: 1; min-height: 0; scrollbar-width: thin; }
@@ -1241,7 +1242,7 @@ html, body, #main {
 .p-about-meta h3 { font-size: 15.5px; font-weight: 600; margin-bottom: 2px; }
 .p-about-meta p { color: var(--muted); font-size: 12px; }
 .p-social-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; margin-top: 6px;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 6px;
 }
 #piulink-demo .p-social-card {
   display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px 12px; border-radius: var(--piu-radius-control);
@@ -1325,12 +1326,12 @@ html, body, #main {
 .p-port-row .p-field { width: 126px; padding: 7px 10px; }
 
 .p-tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
-.p-tab {
+#piulink-demo .p-tab {
   padding: 6px 12px; min-height: 30px; border-radius: 999px;
   background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge); color: var(--muted); font-size: 12px; font-weight: 500;
 }
-.p-tab:hover { background: var(--piu-glass-hover); color: var(--ink); }
-.p-tab.is-active { background: var(--piu-primary); border-color: var(--piu-primary); color: var(--piu-on-primary); }
+#piulink-demo .p-tab:hover { background: var(--piu-glass-hover); color: var(--ink); }
+#piulink-demo .p-tab.is-active { background: var(--piu-primary); border-color: var(--piu-primary); color: var(--piu-on-primary); font-weight: 600; }
 
 .p-badge {
   display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
@@ -1388,7 +1389,7 @@ html, body, #main {
 }
 
 .p-log-box {
-  max-height: 200px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+  min-height: 110px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all;
   padding: 12px; border-radius: 12px; background: var(--piu-input-bg); border: 1px solid var(--piu-input-border);
   font: 11.5px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--ink);
   user-select: text; margin: 8px 0;

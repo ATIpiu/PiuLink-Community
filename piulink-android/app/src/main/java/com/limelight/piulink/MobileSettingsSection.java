@@ -74,6 +74,9 @@ public enum MobileSettingsSection {
             original.removePreference(child);
             if ("bottom_shortcut_mode".equals(child.getKey()) || "checkbox_shortcut_rail".equals(child.getKey()) ||
                     "multiselect_shortcut_rail_actions".equals(child.getKey())) continue;
+            if (this == ADVANCED && ("check_updates".equals(child.getKey()) || "view_logs".equals(child.getKey()))) {
+                continue;
+            }
             if (this == TOUCH && "edit_shortcut_rail_chords".equals(child.getKey())) {
                 child = StreamLayoutSettings.create(screen.getPreferenceManager(), context);
                 groups.computeIfAbsent(R.string.detail_shortcuts_group, label -> new ArrayList<>()).add(0, child);

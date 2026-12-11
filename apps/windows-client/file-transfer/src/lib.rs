@@ -13,6 +13,8 @@ pub use directory::{
     MAX_DIRECTORY_BYTES,
 };
 
+pub mod virtual_drag;
+
 #[cfg(windows)]
 use std::os::windows::{
     ffi::{OsStrExt, OsStringExt},

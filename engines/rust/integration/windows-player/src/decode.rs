@@ -52,6 +52,7 @@ pub type Nv12Frame = DecodedFrame<Nv12>;
 pub type P010Frame = DecodedFrame<P010>;
 
 mod chroma444;
+mod d3d11va_hevc;
 mod h264_sps;
 pub use chroma444::{Decoder444, Packed444Format, Packed444Frame};
 

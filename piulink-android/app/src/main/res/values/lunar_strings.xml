@@ -24,4 +24,22 @@
     <string name="settings_detail_display_hint">Adjust monitors, resolution and refresh rate from Screen settings while streaming.</string>
     <string name="settings_quality_fixed">Fixed bitrate</string>
     <string name="settings_chip_smart_res">Smart Resolution</string>
+    <string name="settings_group_display">Display &amp; Codec</string>
+    <string name="settings_group_input">Touch &amp; Keyboard</string>
+    <string name="settings_group_audio_gamepad">Audio &amp; Controllers</string>
+    <string name="settings_group_appearance">Appearance &amp; Experience</string>
+    <string name="settings_group_tools">Tools &amp; Help</string>
+    <string name="settings_row_quality_bitrate">Quality &amp; Bitrate</string>
+    <string name="settings_row_codec_advanced">Video Codec &amp; Advanced</string>
+    <string name="settings_row_touch_pointer">Touch &amp; Pointer</string>
+    <string name="settings_row_shortcuts_mapping">Shortcuts &amp; Key Mapping</string>
+    <string name="settings_row_sound_channels">Audio &amp; Channels</string>
+    <string name="settings_row_external_gamepad">External Controllers</string>
+    <string name="settings_row_virtual_gamepad">On-screen Gamepad</string>
+    <string name="settings_row_host_options">Host Options</string>
+    <string name="settings_row_appearance_theme">Appearance &amp; Theme</string>
+    <string name="settings_row_perf_overlay">Performance Overlay</string>
+    <string name="settings_row_pip">Picture-in-Picture (PiP)</string>
+    <string name="settings_row_view_logs">View &amp; Upload Logs</string>
+    <string name="settings_row_tailscale">Tailscale Mesh</string>
 </resources>

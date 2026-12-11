@@ -9,16 +9,18 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.preference.PreferenceManager;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.Space;
 import android.widget.TextView;
 
+import com.limelight.BuildConfig;
 import com.limelight.R;
 import com.limelight.preferences.LogActivity;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -31,42 +33,42 @@ import java.util.Arrays;
 import java.util.function.IntConsumer;
 
 /**
- * AirBuddy / iPadOS Control-Center Bento Settings Overview:
- * combines an interactive Quality Studio card, live-illuminating quick toggle tiles,
- * inline quick-flip mode tiles, a 2x2 spatial category Bento grid, and a quick-launch pill dock.
+ * Calm, cohesive mobile settings overview:
+ * 1 top Quality & Bitrate summary card + 5 uniform Inset Grouped List cards matching desktop PiuLink.
  */
-final class MobileSettingsOverview extends LinearLayout {
+public final class MobileSettingsOverview extends LinearLayout {
     private final Activity activity;
-    private final LinearLayout features, categories;
+    private final LinearLayout leftColumn, rightColumn;
     private final QualityModeBar modes;
     private final View quality, presetRow;
     private final HorizontalScrollView fixedPresetScroll;
     private final LinearLayout fixedPresetRow;
     private final TextView bitrate, resChip, fpsChip;
-    private final TextView soundValue, touchValue, gamepadValue, codecValue, themeValue, hwPadValue;
-    private final View perfTile, pipTile;
-    private final ImageView perfIcon, pipIcon;
-    private final TextView perfState, pipState;
+    private final TextView codecValue, touchValue, soundValue, hwPadValue,
+            gamepadValue, hostValue, themeValue, versionValue;
+    private final CheckBox perfSwitch, pipSwitch;
+    private final View perfRow, pipRow;
     private final String[] modeValues;
     private static final int[] QUICK_BITRATES_KBPS = {10_000, 20_000, 35_000, 60_000, 100_000};
     private final Button[] quickBitrateChips = new Button[QUICK_BITRATES_KBPS.length];
     private int columns;
 
-    MobileSettingsOverview(Activity activity, IntConsumer open, View[] sections) {
+    public MobileSettingsOverview(Activity activity, IntConsumer open, View[] sections) {
         super(activity);
         this.activity = activity;
         setOrientation(VERTICAL);
         setGravity(Gravity.TOP);
         setPadding(0, 0, 0, dp(24));
-        features = column();
-        categories = column();
-        addView(features);
-        addView(categories);
+        leftColumn = column();
+        rightColumn = column();
+        addView(leftColumn);
+        addView(rightColumn);
 
-        // 1. Hero Quality & Frame Rate Studio Bento Card (section 0)
+        // 1. 画面与编码 (Display & Codec) — aligns heading top with right column
+        addSectionHeading(leftColumn, R.string.settings_group_display, true);
         LinearLayout studioCard = (LinearLayout) activity.getLayoutInflater()
-                .inflate(R.layout.settings_quality_card, features, false);
-        features.addView(studioCard);
+                .inflate(R.layout.settings_quality_card, leftColumn, false);
+        leftColumn.addView(studioCard);
         quality = sections[0] = studioCard.findViewById(R.id.settingsQualityEntry);
         bitrate = studioCard.findViewById(R.id.settingsBitrateValue);
         resChip = studioCard.findViewById(R.id.settingsResolutionChip);
@@ -104,7 +106,7 @@ final class MobileSettingsOverview extends LinearLayout {
             modes.addView(choice, new LayoutParams(0, -2, 1));
         }
 
-        // Inline Fixed-Bitrate Preset Chips (visible when Auto Bitrate is OFF, avoiding slider popup!)
+        // Inline Fixed-Bitrate Preset Chips (visible when Auto Bitrate is OFF)
         fixedPresetScroll = new HorizontalScrollView(activity);
         fixedPresetScroll.setHorizontalScrollBarEnabled(false);
         fixedPresetScroll.setPaddingRelative(dp(16), dp(2), dp(16), dp(4));
@@ -139,91 +141,55 @@ final class MobileSettingsOverview extends LinearLayout {
         }
         studioCard.addView(fixedPresetScroll, new LayoutParams(-1, -2));
 
-        // 2. Bento Row 1: Interactive Touch & Audio Mode Tiles (with inline quick-cycle pills!)
-        LinearLayout modePair = bentoPairRow(features, 12);
-        touchValue = bentoFeatureTile(modePair, R.drawable.ic_settings_touch,
-                R.string.settings_touch, 3, open, sections, this::flipTouchMode);
-        modePair.addView(new Space(activity), new LayoutParams(dp(10), dp(1)));
-        soundValue = bentoFeatureTile(modePair, R.drawable.ic_settings_sound,
-                R.string.settings_sound, 1, open, sections, this::cycleAudioMode);
+        // Video codec & advanced picture card directly under studioCard (no duplicate quality row)
+        LinearLayout displayCard = createGroupCard(leftColumn);
+        ((LayoutParams) displayCard.getLayoutParams()).topMargin = dp(10);
+        codecValue = addSectionRow(displayCard, R.string.settings_row_codec_advanced, 7, false, open, sections);
 
-        // 3. Bento Row 2: Live Control-Center Quick Toggles (Instant Apple Emerald Illumination!)
-        LinearLayout liveTogglePair = bentoPairRow(features, 10);
-        ImageView[] perfIconOut = new ImageView[1];
-        TextView[] perfStateOut = new TextView[1];
-        perfTile = liveToggleTile(liveTogglePair, R.drawable.ic_stream_stats,
-                R.string.title_enable_perf_overlay, "checkbox_enable_perf_overlay", false, perfIconOut, perfStateOut);
-        perfIcon = perfIconOut[0];
-        perfState = perfStateOut[0];
+        // 2. 触控与键盘 (Touch & Keyboard)
+        addSectionHeading(leftColumn, R.string.settings_group_input, false);
+        LinearLayout inputCard = createGroupCard(leftColumn);
+        touchValue = addSectionRow(inputCard, R.string.settings_row_touch_pointer, 3, true, open, sections);
+        addActionRow(inputCard, R.string.settings_row_shortcuts_mapping, false, false,
+                () -> new KeyMappingEditor(activity).show());
 
-        liveTogglePair.addView(new Space(activity), new LayoutParams(dp(10), dp(1)));
+        // 3. 外观与体验 (Appearance & Experience) — balanced in left column
+        addSectionHeading(leftColumn, R.string.settings_group_appearance, false);
+        LinearLayout appearanceCard = createGroupCard(leftColumn);
+        themeValue = addSectionRow(appearanceCard, R.string.settings_row_appearance_theme, 6, true, open, sections);
+        View[] perfRowOut = new View[1];
+        perfSwitch = addSwitchRow(appearanceCard, R.string.settings_row_perf_overlay,
+                "checkbox_enable_perf_overlay", false, true, perfRowOut);
+        perfRow = perfRowOut[0];
+        View[] pipRowOut = new View[1];
+        pipSwitch = addSwitchRow(appearanceCard, R.string.settings_row_pip,
+                "checkbox_enable_pip", true, false, pipRowOut);
+        pipRow = pipRowOut[0];
 
-        ImageView[] pipIconOut = new ImageView[1];
-        TextView[] pipStateOut = new TextView[1];
-        pipTile = liveToggleTile(liveTogglePair, R.drawable.ic_stream_pip,
-                R.string.detail_pip, "checkbox_enable_pip", true, pipIconOut, pipStateOut);
-        pipIcon = pipIconOut[0];
-        pipState = pipStateOut[0];
+        // 4. 声音与手柄 (Audio & Controllers) — aligns heading top with left column
+        addSectionHeading(rightColumn, R.string.settings_group_audio_gamepad, true);
+        LinearLayout audioGamepadCard = createGroupCard(rightColumn);
+        soundValue = addSectionRow(audioGamepadCard, R.string.settings_row_sound_channels, 1, true, open, sections);
+        hwPadValue = addSectionRow(audioGamepadCard, R.string.settings_row_external_gamepad, 2, true, open, sections);
+        gamepadValue = addSectionRow(audioGamepadCard, R.string.settings_row_virtual_gamepad, 4, true, open, sections);
+        hostValue = addSectionRow(audioGamepadCard, R.string.settings_row_host_options, 5, false, open, sections);
 
-        // 4. Spatial Category Bento Grid (Right / Bottom Column)
-        addSectionHeading(categories, R.string.settings_display_group, true);
-        LinearLayout displayPair = bentoPairRow(categories, 0);
-        codecValue = bentoCategoryTile(displayPair, R.drawable.ic_computer,
-                R.string.settings_advanced_label, 7, open, sections);
-        displayPair.addView(new Space(activity), new LayoutParams(dp(10), dp(1)));
-        themeValue = bentoCategoryTile(displayPair, R.drawable.ic_settings,
-                R.string.settings_appearance, 6, open, sections);
-
-        addSectionHeading(categories, R.string.settings_devices_group, false);
-        LinearLayout controllerPair = bentoPairRow(categories, 0);
-        hwPadValue = bentoCategoryTile(controllerPair, R.drawable.ic_play,
-                R.string.settings_hardware_pad, 2, open, sections);
-        controllerPair.addView(new Space(activity), new LayoutParams(dp(10), dp(1)));
-        gamepadValue = bentoCategoryTile(controllerPair, R.drawable.ic_shortcut_keys,
-                R.string.settings_overlay_pad, 4, open, sections);
-
-        // 5. Host, Key-Mapping & Diagnostics Compact Grouped Card
-        addSectionHeading(categories, R.string.settings_client_group, false);
-        View hostRow = insetActionRow(R.string.settings_host_label, R.drawable.bg_detail_row_first, true, () -> open.accept(5));
-        sections[5] = hostRow;
-        categories.addView(hostRow, new LayoutParams(-1, -2));
-        categories.addView(insetActionRow(R.string.edit_key_mapping, R.drawable.bg_detail_row_middle, true,
-                () -> new KeyMappingEditor(activity).show()), new LayoutParams(-1, -2));
-        categories.addView(insetActionRow(R.string.view_logs_title, R.drawable.bg_detail_row_last, false,
-                () -> activity.startActivity(new Intent(activity, LogActivity.class))), new LayoutParams(-1, -2));
-
-        // 6. Tactile 2x2 Quick-Launch Pill Dock
-        LinearLayout dockRow1 = bentoPairRow(categories, 12);
-        dockRow1.addView(dockPill(R.string.check_for_update,
-                () -> activity.startActivity(new Intent(activity, UpdateActivity.class))), new LayoutParams(0, -2, 1));
-        dockRow1.addView(new Space(activity), new LayoutParams(dp(10), dp(1)));
-        dockRow1.addView(dockPill(R.string.open_tailscale,
-                () -> TailscaleLauncher.openAppOrPlayStore(activity)), new LayoutParams(0, -2, 1));
-
-        LinearLayout dockRow2 = bentoPairRow(categories, 8);
-        dockRow2.addView(dockPill(R.string.settings_connection_guide,
-                () -> activity.startActivity(new Intent(activity, SetupActivity.class))), new LayoutParams(0, -2, 1));
-        dockRow2.addView(new Space(activity), new LayoutParams(dp(10), dp(1)));
-        dockRow2.addView(dockPill(R.string.beginner_guide,
-                () -> activity.startActivity(new Intent(activity, BeginnerGuideActivity.class))), new LayoutParams(0, -2, 1));
+        // 5. 工具与帮助 (Tools & Help)
+        addSectionHeading(rightColumn, R.string.settings_group_tools, false);
+        LinearLayout toolsCard = createGroupCard(rightColumn);
+        addActionRow(toolsCard, R.string.settings_row_view_logs, false, true,
+                () -> activity.startActivity(new Intent(activity, LogActivity.class)));
+        versionValue = addActionRow(toolsCard, R.string.check_for_update, true, true,
+                () -> activity.startActivity(new Intent(activity, UpdateActivity.class)));
+        addActionRow(toolsCard, R.string.settings_row_tailscale, false, true,
+                () -> TailscaleLauncher.openAppOrPlayStore(activity));
+        addActionRow(toolsCard, R.string.settings_connection_guide, false, true,
+                () -> activity.startActivity(new Intent(activity, SetupActivity.class)));
+        addActionRow(toolsCard, R.string.beginner_guide, false, false,
+                () -> activity.startActivity(new Intent(activity, BeginnerGuideActivity.class)));
     }
 
-    private void flipTouchMode() {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
-        boolean next = !prefs.getBoolean("checkbox_touchscreen_trackpad", true);
-        prefs.edit().putBoolean("checkbox_touchscreen_trackpad", next).apply();
-        refresh(true);
-    }
-
-    private void cycleAudioMode() {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
-        String current = prefs.getString("list_audio_config", "2");
-        String next = "2".equals(current) ? "51" : ("51".equals(current) ? "71" : "2");
-        prefs.edit().putString("list_audio_config", next).apply();
-        refresh(true);
-    }
-
-    void refresh() {
+    public void refresh() {
         refresh(false);
     }
 
@@ -268,13 +234,13 @@ final class MobileSettingsOverview extends LinearLayout {
             quickBitrateChips[i].setTextColor(ContextCompat.getColor(activity, active ? R.color.piulink_on_accent : R.color.piulink_text_primary));
         }
 
-        soundValue.setText(PreferenceConfiguration.getAudioConfigurationLabel(activity));
-        touchValue.setText(prefs.touchscreenTrackpad ? R.string.settings_touch_trackpad : R.string.settings_touch_direct);
-        gamepadValue.setText(prefs.onscreenController ? R.string.settings_on_state : R.string.settings_off_state);
-        hwPadValue.setText(prefs.multiController ? R.string.detail_separate_pads : R.string.detail_one_pad);
-
         String rawCodec = store.getString("video_format", "auto");
         codecValue.setText(MobileSettingsSection.ADVANCED.option(activity, rawCodec, activity.getText(R.string.detail_auto)));
+        touchValue.setText(prefs.touchscreenTrackpad ? R.string.settings_touch_trackpad : R.string.settings_touch_direct);
+        soundValue.setText(PreferenceConfiguration.getAudioConfigurationLabel(activity));
+        hwPadValue.setText(prefs.multiController ? R.string.detail_separate_pads : R.string.detail_one_pad);
+        gamepadValue.setText(prefs.onscreenController ? R.string.settings_on_state : R.string.settings_off_state);
+        hostValue.setText(prefs.playHostAudio ? R.string.detail_both_devices : R.string.detail_client_only);
 
         String rawTheme = store.getString("display_theme", "dark");
         String[] themeNames = getResources().getStringArray(R.array.display_theme_names);
@@ -282,195 +248,19 @@ final class MobileSettingsOverview extends LinearLayout {
         int themeIdx = Arrays.asList(themeValues).indexOf(rawTheme);
         themeValue.setText(themeIdx >= 0 && themeIdx < themeNames.length ? themeNames[themeIdx] : rawTheme);
 
-        bindLiveToggleState(perfTile, perfIcon, perfState, store.getBoolean("checkbox_enable_perf_overlay", false));
-        bindLiveToggleState(pipTile, pipIcon, pipState, store.getBoolean("checkbox_enable_pip", true));
-    }
+        boolean perfOn = store.getBoolean("checkbox_enable_perf_overlay", false);
+        perfSwitch.setChecked(perfOn);
+        perfRow.setContentDescription(activity.getString(R.string.settings_row_perf_overlay) + " · "
+                + activity.getString(perfOn ? R.string.settings_on_state : R.string.settings_off_state));
 
-    private void bindLiveToggleState(View tile, ImageView icon, TextView state, boolean on) {
-        tile.setActivated(on);
-        GradientDrawable surface = new GradientDrawable();
-        surface.setCornerRadius(dp(18));
-        surface.setColor(ContextCompat.getColor(activity, on ? R.color.piulink_surface_secondary : R.color.piulink_surface));
-        surface.setStroke(Math.max(1, dp(1)),
-                ContextCompat.getColor(activity, on ? R.color.airbuddy_input_rim : R.color.airbuddy_glass_rim_subtle));
-        tile.setBackground(surface);
+        boolean pipOn = store.getBoolean("checkbox_enable_pip", true);
+        pipSwitch.setChecked(pipOn);
+        pipRow.setContentDescription(activity.getString(R.string.settings_row_pip) + " · "
+                + activity.getString(pipOn ? R.string.settings_on_state : R.string.settings_off_state));
 
-        state.setText(on ? R.string.settings_on_state : R.string.settings_off_state);
-        state.setTextColor(ContextCompat.getColor(activity, on ? R.color.piulink_text_primary : R.color.piulink_text_secondary));
-        icon.setColorFilter(ContextCompat.getColor(activity, on ? R.color.piulink_on_accent : R.color.piulink_text_secondary));
-        GradientDrawable badge = new GradientDrawable();
-        badge.setCornerRadius(dp(11));
-        badge.setColor(ContextCompat.getColor(activity, on ? R.color.piulink_blue : R.color.piulink_surface_secondary));
-        badge.setStroke(Math.max(1, dp(1)),
-                ContextCompat.getColor(activity, on ? R.color.piulink_blue : R.color.airbuddy_input_rim));
-        icon.setBackground(badge);
-    }
-
-    private LinearLayout bentoPairRow(LinearLayout parent, int topMarginDp) {
-        LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(HORIZONTAL);
-        row.setGravity(Gravity.TOP);
-        row.setBaselineAligned(false);
-        LayoutParams lp = new LayoutParams(-1, -2);
-        lp.topMargin = dp(topMarginDp);
-        parent.addView(row, lp);
-        return row;
-    }
-
-    private TextView bentoFeatureTile(LinearLayout parent, int icon, int title, int index,
-                                      IntConsumer open, View[] sections, Runnable quickCycle) {
-        LinearLayout entry = column();
-        entry.setMinimumHeight(dp(102));
-        entry.setGravity(Gravity.TOP | Gravity.START);
-        entry.setPaddingRelative(dp(15), dp(14), dp(13), dp(14));
-        entry.setBackgroundResource(R.drawable.bg_detail_row_single);
-        entry.setClipToOutline(true);
-        applyRippleForeground(entry);
-        entry.setFocusable(true);
-        FluidMotion.installPressSpring(entry, 0.972f);
-        entry.setOnClickListener(v -> open.accept(index));
-
-        LinearLayout topRow = new LinearLayout(activity);
-        topRow.setOrientation(HORIZONTAL);
-        topRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        ImageView glyph = squircleGlyph(icon, R.color.piulink_blue);
-        topRow.addView(glyph, new LayoutParams(dp(34), dp(34)));
-        topRow.addView(new Space(activity), new LayoutParams(0, dp(1), 1));
-
-        TextView flipChip = label(11.5f, R.color.piulink_text_secondary);
-        flipChip.setText("⇄");
-        flipChip.setGravity(Gravity.CENTER);
-        flipChip.setBackgroundResource(R.drawable.bg_frosted_action_pill);
-        flipChip.setMinWidth(dp(30));
-        flipChip.setMinHeight(dp(26));
-        flipChip.setPadding(dp(8), dp(2), dp(8), dp(2));
-        flipChip.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-        FluidMotion.installPressSpring(flipChip);
-        flipChip.setOnClickListener(v -> quickCycle.run());
-        topRow.addView(flipChip, new LayoutParams(-2, -2));
-
-        entry.addView(topRow, new LayoutParams(-1, -2));
-
-        TextView name = label(15f, R.color.piulink_text_primary);
-        name.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        name.setText(title);
-        name.setMaxLines(1);
-        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        name.setPadding(0, dp(10), 0, 0);
-        entry.addView(name);
-
-        TextView value = label(12.5f, R.color.piulink_text_secondary);
-        value.setMaxLines(1);
-        value.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        value.setPadding(0, dp(2), 0, 0);
-        entry.addView(value);
-
-        parent.addView(entry, new LayoutParams(0, -2, 1));
-        sections[index] = entry;
-        return value;
-    }
-
-    private View liveToggleTile(LinearLayout parent, int icon, int titleRes, String prefKey,
-                                boolean defaultVal, ImageView[] iconOut, TextView[] stateOut) {
-        LinearLayout tile = column();
-        tile.setMinimumHeight(dp(94));
-        tile.setGravity(Gravity.TOP | Gravity.START);
-        tile.setPaddingRelative(dp(15), dp(13), dp(13), dp(13));
-        tile.setBackgroundResource(R.drawable.bg_detail_row_single);
-        tile.setClipToOutline(true);
-        applyRippleForeground(tile);
-        tile.setFocusable(true);
-        FluidMotion.installPressSpring(tile, 0.968f);
-
-        ImageView glyph = squircleGlyph(icon, R.color.piulink_text_secondary);
-        int pad = dp(8);
-        glyph.setPadding(pad, pad, pad, pad);
-        tile.addView(glyph, new LayoutParams(dp(34), dp(34)));
-
-        TextView name = label(14.5f, R.color.piulink_text_primary);
-        name.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        name.setText(activity.getString(titleRes).trim());
-        name.setMaxLines(1);
-        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        name.setPadding(0, dp(9), 0, 0);
-        tile.addView(name);
-
-        TextView state = label(12f, R.color.piulink_text_secondary);
-        state.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        state.setPadding(0, dp(2), 0, 0);
-        tile.addView(state);
-
-        tile.setOnClickListener(v -> {
-            SharedPreferences store = PreferenceManager.getDefaultSharedPreferences(activity);
-            boolean next = !store.getBoolean(prefKey, defaultVal);
-            store.edit().putBoolean(prefKey, next).apply();
-            refresh(true);
-        });
-
-        iconOut[0] = glyph;
-        stateOut[0] = state;
-        parent.addView(tile, new LayoutParams(0, -2, 1));
-        return tile;
-    }
-
-    private TextView bentoCategoryTile(LinearLayout parent, int icon, int titleRes, int sectionIndex,
-                                       IntConsumer open, View[] sections) {
-        LinearLayout tile = column();
-        tile.setMinimumHeight(dp(94));
-        tile.setGravity(Gravity.TOP | Gravity.START);
-        tile.setPaddingRelative(dp(15), dp(13), dp(13), dp(13));
-        tile.setBackgroundResource(R.drawable.bg_detail_row_single);
-        tile.setClipToOutline(true);
-        applyRippleForeground(tile);
-        tile.setFocusable(true);
-        FluidMotion.installPressSpring(tile, 0.972f);
-        tile.setOnClickListener(v -> open.accept(sectionIndex));
-
-        LinearLayout top = new LinearLayout(activity);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView glyph = squircleGlyph(icon, R.color.piulink_text_primary);
-        top.addView(glyph, new LayoutParams(dp(32), dp(32)));
-        top.addView(new Space(activity), new LayoutParams(0, dp(1), 1));
-        ImageView arrow = new ImageView(activity);
-        arrow.setImageResource(R.drawable.ic_section_next);
-        arrow.setColorFilter(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
-        arrow.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-        top.addView(arrow, new LayoutParams(dp(12), dp(12)));
-        tile.addView(top, new LayoutParams(-1, -2));
-
-        TextView name = label(14.5f, R.color.piulink_text_primary);
-        name.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        name.setText(titleRes);
-        name.setMaxLines(1);
-        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        name.setPadding(0, dp(9), 0, 0);
-        tile.addView(name);
-
-        TextView value = label(12f, R.color.piulink_text_secondary);
-        value.setMaxLines(1);
-        value.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        value.setPadding(0, dp(2), 0, 0);
-        tile.addView(value);
-
-        parent.addView(tile, new LayoutParams(0, -2, 1));
-        sections[sectionIndex] = tile;
-        return value;
-    }
-
-    private ImageView squircleGlyph(int iconRes, int tintColorRes) {
-        ImageView glyph = new ImageView(activity);
-        glyph.setImageResource(iconRes);
-        glyph.setColorFilter(ContextCompat.getColor(activity, tintColorRes));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(10));
-        bg.setColor(ContextCompat.getColor(activity, R.color.piulink_surface_secondary));
-        bg.setStroke(Math.max(1, dp(1)), ContextCompat.getColor(activity, R.color.airbuddy_input_rim));
-        glyph.setBackground(bg);
-        int pad = dp(7);
-        glyph.setPadding(pad, pad, pad, pad);
-        glyph.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-        return glyph;
+        if (versionValue != null) {
+            versionValue.setText("v" + BuildConfig.VERSION_NAME);
+        }
     }
 
     private void addSectionHeading(LinearLayout parent, int titleRes, boolean first) {
@@ -484,24 +274,67 @@ final class MobileSettingsOverview extends LinearLayout {
         parent.addView(heading, lp);
     }
 
-    private View insetActionRow(int titleRes, int bgRes, boolean showBottomDivider, Runnable action) {
-        LinearLayout wrapper = column();
-        wrapper.setBackgroundResource(bgRes);
-        wrapper.setClipToOutline(true);
-        applyRippleForeground(wrapper);
-        wrapper.setFocusable(true);
-        FluidMotion.installPressSpring(wrapper, 0.98f);
-        wrapper.setOnClickListener(v -> action.run());
+    private LinearLayout createGroupCard(LinearLayout parent) {
+        LinearLayout card = column();
+        card.setBackgroundResource(R.drawable.bg_detail_row_single);
+        card.setClipToOutline(true);
+        parent.addView(card, new LayoutParams(-1, -2));
+        return card;
+    }
 
+    private void addDivider(LinearLayout card) {
+        View divider = new View(activity);
+        divider.setBackgroundColor(ContextCompat.getColor(activity, R.color.airbuddy_inner_divider));
+        LayoutParams divParams = new LayoutParams(-1, 1);
+        divParams.setMarginStart(dp(16));
+        divParams.setMarginEnd(dp(16));
+        card.addView(divider, divParams);
+    }
+
+    private TextView addSectionRow(LinearLayout card, int titleRes, int sectionIndex,
+                                   boolean showBottomDivider, IntConsumer open, View[] sections) {
+        View[] rowOut = new View[1];
+        TextView value = addNavigationRow(card, titleRes, true, showBottomDivider, () -> open.accept(sectionIndex), rowOut);
+        sections[sectionIndex] = rowOut[0];
+        return value;
+    }
+
+    private TextView addActionRow(LinearLayout card, int titleRes, boolean showValue,
+                                  boolean showBottomDivider, Runnable action) {
+        return addNavigationRow(card, titleRes, showValue, showBottomDivider, action, null);
+    }
+
+    private TextView addNavigationRow(LinearLayout card, int titleRes, boolean showValue,
+                                      boolean showBottomDivider, Runnable action, View[] rowOut) {
         LinearLayout line = new LinearLayout(activity);
+        line.setOrientation(HORIZONTAL);
         line.setGravity(Gravity.CENTER_VERTICAL);
-        line.setMinimumHeight(dp(50));
-        line.setPaddingRelative(dp(16), dp(12), dp(14), dp(12));
+        line.setMinimumHeight(dp(52));
+        line.setPaddingRelative(dp(16), dp(12), dp(16), dp(12));
+        applyRippleForeground(line);
+        line.setFocusable(true);
+        line.setClickable(true);
+        FluidMotion.installPressSpring(line, 0.985f);
+        line.setOnClickListener(v -> action.run());
 
         TextView name = label(15f, R.color.piulink_text_primary);
         name.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         name.setText(titleRes);
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.END);
         line.addView(name, new LayoutParams(0, -2, 1));
+
+        TextView value = null;
+        if (showValue) {
+            value = label(13.5f, R.color.piulink_text_secondary);
+            value.setMaxLines(1);
+            value.setEllipsize(TextUtils.TruncateAt.END);
+            value.setGravity(Gravity.END);
+            LayoutParams valueLp = new LayoutParams(-2, -2);
+            valueLp.setMarginStart(dp(12));
+            valueLp.setMarginEnd(dp(8));
+            line.addView(value, valueLp);
+        }
 
         ImageView arrow = new ImageView(activity);
         arrow.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -509,36 +342,62 @@ final class MobileSettingsOverview extends LinearLayout {
         arrow.setColorFilter(ContextCompat.getColor(activity, R.color.piulink_text_secondary));
         line.addView(arrow, new LayoutParams(dp(13), dp(13)));
 
-        wrapper.addView(line, new LayoutParams(-1, -2));
-
-        if (showBottomDivider) {
-            View divider = new View(activity);
-            divider.setBackgroundColor(ContextCompat.getColor(activity, R.color.airbuddy_inner_divider));
-            LayoutParams divParams = new LayoutParams(-1, 1);
-            divParams.setMarginStart(dp(16));
-            divParams.setMarginEnd(dp(16));
-            wrapper.addView(divider, divParams);
+        card.addView(line, new LayoutParams(-1, -2));
+        if (rowOut != null) {
+            rowOut[0] = line;
         }
-        return wrapper;
+        if (showBottomDivider) {
+            addDivider(card);
+        }
+        return value;
     }
 
-    private Button dockPill(int titleRes, Runnable action) {
-        Button pill = new Button(activity);
-        pill.setText(titleRes);
-        pill.setAllCaps(false);
-        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        pill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        pill.setTextColor(ContextCompat.getColor(activity, R.color.piulink_text_primary));
-        pill.setBackgroundResource(R.drawable.bg_frosted_action_pill);
-        pill.setMinHeight(dp(44));
-        pill.setMinimumHeight(dp(44));
-        pill.setPaddingRelative(dp(12), dp(6), dp(12), dp(6));
-        pill.setSingleLine(true);
-        pill.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        pill.setStateListAnimator(null);
-        FluidMotion.installPressSpring(pill);
-        pill.setOnClickListener(v -> action.run());
-        return pill;
+    private CheckBox addSwitchRow(LinearLayout card, int titleRes, String prefKey,
+                                  boolean defaultVal, boolean showBottomDivider, View[] rowOut) {
+        LinearLayout line = new LinearLayout(activity);
+        line.setOrientation(HORIZONTAL);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        line.setMinimumHeight(dp(52));
+        line.setPaddingRelative(dp(16), dp(12), dp(16), dp(12));
+        applyRippleForeground(line);
+        line.setFocusable(true);
+        line.setClickable(true);
+        FluidMotion.installPressSpring(line, 0.985f);
+
+        TextView name = label(15f, R.color.piulink_text_primary);
+        name.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        name.setText(titleRes);
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        line.addView(name, new LayoutParams(0, -2, 1));
+
+        CheckBox toggle = new CheckBox(activity);
+        toggle.setButtonDrawable(null);
+        toggle.setBackgroundResource(R.drawable.bg_ios_capsule_switch);
+        toggle.setMinWidth(dp(42));
+        toggle.setMinHeight(dp(24));
+        toggle.setClickable(false);
+        toggle.setFocusable(false);
+        toggle.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LayoutParams toggleLp = new LayoutParams(dp(42), dp(24));
+        toggleLp.setMarginStart(dp(12));
+        line.addView(toggle, toggleLp);
+
+        line.setOnClickListener(v -> {
+            SharedPreferences store = PreferenceManager.getDefaultSharedPreferences(activity);
+            boolean next = !store.getBoolean(prefKey, defaultVal);
+            store.edit().putBoolean(prefKey, next).apply();
+            refresh(true);
+        });
+
+        card.addView(line, new LayoutParams(-1, -2));
+        if (rowOut != null) {
+            rowOut[0] = line;
+        }
+        if (showBottomDivider) {
+            addDivider(card);
+        }
+        return toggle;
     }
 
     private void applyRippleForeground(View view) {
@@ -568,11 +427,11 @@ final class MobileSettingsOverview extends LinearLayout {
         if (count != columns) {
             columns = count;
             setOrientation(wide ? HORIZONTAL : VERTICAL);
-            features.setLayoutParams(new LayoutParams(wide ? 0 : -1, -2, wide ? 1 : 0));
+            leftColumn.setLayoutParams(new LayoutParams(wide ? 0 : -1, -2, wide ? 1 : 0));
             LayoutParams right = new LayoutParams(wide ? 0 : -1, -2, wide ? 1 : 0);
             right.setMarginStart(wide ? dp(22) : 0);
             right.topMargin = wide ? 0 : dp(16);
-            categories.setLayoutParams(right);
+            rightColumn.setLayoutParams(right);
         }
         super.onMeasure(width, height);
     }

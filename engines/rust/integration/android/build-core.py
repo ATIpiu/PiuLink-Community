@@ -102,6 +102,12 @@ def main() -> None:
         env[f"CC_{triple_under}"] = clang_bin
         env[f"AR_{triple_under}"] = ar_bin
         env[f"CARGO_TARGET_{triple_upper}_LINKER"] = clang_bin
+        if abi in ("arm64-v8a", "x86_64"):
+            flags_key = f"CARGO_TARGET_{triple_upper}_RUSTFLAGS"
+            existing_flags = env.get(flags_key, "").strip()
+            page_flag = "-C link-arg=-Wl,-z,max-page-size=16384"
+            if page_flag not in existing_flags:
+                env[flags_key] = f"{existing_flags} {page_flag}".strip()
 
         cmd = [
             str(cargo),

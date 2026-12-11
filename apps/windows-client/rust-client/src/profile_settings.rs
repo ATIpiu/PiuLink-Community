@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 /// Preferences shared with the stored Windows StreamProfile JSON format.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -23,6 +27,10 @@ pub struct StreamExtras {
     pub gamepad_deadzone_percent: u8,
     pub display_scale_percent: u16,
     pub hold_quality_on_loss: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_privacy_filter: bool,
+    #[serde(default = "default_true")]
+    pub virtual_file_drag: bool,
 }
 
 impl Default for StreamExtras {
@@ -46,6 +54,8 @@ impl Default for StreamExtras {
             gamepad_deadzone_percent: 7,
             display_scale_percent: 0,
             hold_quality_on_loss: false,
+            clipboard_privacy_filter: true,
+            virtual_file_drag: true,
         }
     }
 }

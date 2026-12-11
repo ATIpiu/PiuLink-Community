@@ -5,16 +5,39 @@
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSArray *codecs = @[@"auto", @"neverh265", @"forceh265", @"forceav1"];
     NSUInteger codec = prefs.preferredCodec;
+    NSString *colorRange = [defaults stringForKey:@"PiuLink.ColorRange"];
+    if (![@[@"auto", @"limited", @"full"] containsObject:colorRange]) colorRange = @"auto";
+    NSString *captureSystemKeys = [defaults stringForKey:@"PiuLink.CaptureSystemKeys"];
+    if (![@[@"never", @"fullscreen", @"always"] containsObject:captureSystemKeys]) captureSystemKeys = @"fullscreen";
+    BOOL clipboardPrivacyFilter = [defaults objectForKey:@"PiuLink.ClipboardPrivacyFilter"] == nil ||
+        [defaults boolForKey:@"PiuLink.ClipboardPrivacyFilter"];
+    BOOL virtualFileDrag = [defaults objectForKey:@"PiuLink.VirtualFileDrag"] == nil ||
+        [defaults boolForKey:@"PiuLink.VirtualFileDrag"];
+    NSInteger deadzone = [defaults objectForKey:@"PiuLink.GamepadDeadzonePercent"] == nil
+        ? 7 : MAX(0, MIN(30, [defaults integerForKey:@"PiuLink.GamepadDeadzonePercent"]));
+    BOOL pictureInPicture = [defaults objectForKey:@"PiuLink.PictureInPictureOnBackground"] == nil ||
+        [defaults boolForKey:@"PiuLink.PictureInPictureOnBackground"];
     return @{
         @"resolution": [NSString stringWithFormat:@"%@x%@", prefs.width, prefs.height],
         @"fps": prefs.framerate.stringValue ?: @"60",
         @"maxFps": @(UIScreen.mainScreen.maximumFramesPerSecond),
         @"bitrateKbps": prefs.bitrate ?: @20000,
         @"autoBitrate": @(PLBitrateMode(defaults) != 0),
+        @"defaultPort": @48989,
+        @"colorRange": colorRange,
+        @"holdQualityOnLoss": @([defaults boolForKey:@"PiuLink.HoldQualityOnLoss"]),
         @"smartDisplay": @([defaults boolForKey:@"PiuLink.MatteSmartDisplay"]),
         @"trackpad": @(!prefs.absoluteTouchMode),
         @"absMouse": @(prefs.absoluteTouchMode),
         @"localCursor": @([defaults boolForKey:@"PiuLink.MatteLocalCursor"]),
+        @"captureSystemKeys": captureSystemKeys,
+        @"clipboardPrivacyFilter": @(clipboardPrivacyFilter),
+        @"virtualFileDrag": @(virtualFileDrag),
+        @"swapGamepadFaceButtons": @(prefs.swapABXYButtons),
+        @"gamepadDeadzonePercent": @(deadzone),
+        @"backgroundGamepad": @([defaults boolForKey:@"PiuLink.BackgroundGamepad"]),
+        @"autoMicrophoneOnDemand": @([defaults boolForKey:@"PiuLink.AutoMicrophoneOnDemand"]),
+        @"pictureInPicture": @(pictureInPicture),
         @"hostAudio": @(prefs.playAudioOnPC),
         @"videoFormat": codec < codecs.count ? codecs[codec] : @"auto",
         @"hdr": @(prefs.enableHdr),
@@ -37,11 +60,35 @@
         @"matte_reduced_motion": PLMatteReducedMotionPreference,
         @"checkbox_smart_display": @"PiuLink.MatteSmartDisplay",
         @"checkbox_local_cursor": @"PiuLink.MatteLocalCursor",
+        @"checkbox_hold_quality_on_loss": @"PiuLink.HoldQualityOnLoss",
+        @"checkbox_clipboard_privacy_filter": @"PiuLink.ClipboardPrivacyFilter",
+        @"checkbox_virtual_file_drag": @"PiuLink.VirtualFileDrag",
+        @"checkbox_background_gamepad": @"PiuLink.BackgroundGamepad",
+        @"checkbox_auto_microphone_on_demand": @"PiuLink.AutoMicrophoneOnDemand",
+        @"checkbox_picture_in_picture": @"PiuLink.PictureInPictureOnBackground",
     };
     NSString *preference = booleans[key];
     if (preference) {
         [defaults setBool:[key isEqualToString:@"matte_transparent"] ? !flag : flag forKey:preference];
         [_plHomeBackdrop refreshAppearance];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
+    if ([key isEqualToString:@"list_color_range"]) {
+        if (![@[@"auto", @"limited", @"full"] containsObject:stringValue]) return;
+        [defaults setObject:stringValue forKey:@"PiuLink.ColorRange"];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
+    if ([key isEqualToString:@"list_capture_system_keys"]) {
+        if (![@[@"never", @"fullscreen", @"always"] containsObject:stringValue]) return;
+        [defaults setObject:stringValue forKey:@"PiuLink.CaptureSystemKeys"];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
+    if ([key isEqualToString:@"list_gamepad_deadzone"]) {
+        NSInteger deadzone = MAX(0, MIN(30, stringValue.integerValue));
+        [defaults setInteger:deadzone forKey:@"PiuLink.GamepadDeadzonePercent"];
         [_plMatteWeb updateSettings:[self plWebSettings]];
         return;
     }
@@ -70,6 +117,7 @@
         prefs.preferredCodec = (int)index;
     } else if ([key isEqualToString:@"checkbox_touchscreen_trackpad"]) prefs.absoluteTouchMode = !flag;
     else if ([key isEqualToString:@"checkbox_absolute_mouse_mode"]) prefs.absoluteTouchMode = flag;
+    else if ([key isEqualToString:@"checkbox_swap_gamepad_face_buttons"]) prefs.swapABXYButtons = flag;
     else if ([key isEqualToString:@"checkbox_host_audio"]) prefs.playAudioOnPC = flag;
     else if ([key isEqualToString:@"checkbox_enable_hdr"]) prefs.enableHdr = flag;
     else if ([key isEqualToString:@"checkbox_enable_perf_overlay"]) prefs.statsOverlay = flag;

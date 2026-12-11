@@ -73,7 +73,7 @@
 +        NSDictionary<NSString *, NSString *> *segmentTitles = @{
 +            @"Auto": @"自动", @"Custom": @"自定", @"Full": @"全屏", @"Safe Area": @"安全区",
 +            @"Lowest Latency": @"最低延迟", @"Smoothest Video": @"画面流畅",
-+            @"No": @"关", @"Yes": @"开", @"Off": @"关闭", @"Simple": @"简洁", @"Single": @"单手柄",
++            @"No": @"关", @"Yes": @"开", @"Off": @"关闭", @"On": @"开启", @"Disabled": @"关闭", @"Enabled": @"开启", @"Simple": @"简洁", @"Single": @"单手柄", @"Multi": @"多手柄", @"Default": @"默认", @"Native": @"原生",
 +            @"Touchpad": @"触控板", @"Touchscreen": @"直接触控",
 +            @"Unsupported on this device": @"此设备不支持",
 +        };

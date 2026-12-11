@@ -74,7 +74,7 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
          "for(const method of %@) bridge[method]=(...args)=>window.webkit.messageHandlers.piulink.postMessage({instance,method,args});"
          "bridge.getSettingsJson=()=>JSON.stringify(prefs);"
          "Object.defineProperty(window,'PiuLinkNative',{value:Object.freeze(bridge)});"
-         "window.plSetSettings=value=>{prefs=value;if(typeof loadSettingsFromNative==='function')loadSettingsFromNative();if(typeof renderModal==='function' && typeof state!=='undefined' && ['settings','quality','input','audio','about'].includes(state.modal))renderModal();};"
+         "window.plSetSettings=value=>{prefs=value;if(typeof loadSettingsFromNative==='function')loadSettingsFromNative();if(typeof renderModal==='function' && typeof state!=='undefined' && ['settings','quality','input','audio','office','about'].includes(state.modal))renderModal();};"
          "})();", initial, methods];
     [content addUserScript:[[WKUserScript alloc] initWithSource:script injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
     self = [super initWithFrame:CGRectZero configuration:configuration];

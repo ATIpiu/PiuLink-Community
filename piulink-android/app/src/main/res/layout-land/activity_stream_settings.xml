@@ -6,6 +6,7 @@
     android:orientation="vertical">
 
     <LinearLayout
+        android:id="@+id/settings_toolbar"
         android:layout_width="match_parent"
         android:layout_height="@dimen/piulink_toolbar_height"
         android:gravity="center_vertical"

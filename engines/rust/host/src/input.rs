@@ -12,6 +12,8 @@ mod key_scan;
 mod policy;
 #[path = "input_mouse_buttons.rs"]
 mod mouse_buttons;
+#[path = "input_uipi.rs"]
+mod input_uipi;
 #[path = "dxgi_sdr/thread_desktop.rs"]
 mod thread_desktop;
 use policy::{HORIZONTAL_WHEEL, VERTICAL_WHEEL};
@@ -145,6 +147,8 @@ pub struct SessionInput {
     needs_recovery: bool,
     last_rejection: Option<Instant>,
     desktop: InputDesktop,
+    uipi_probe: input_uipi::UipiTargetProbe,
+    uipi_diagnostics: input_uipi::UipiDiagnosticTracker,
     pub gamepads: crate::gamepad::Gamepads,
 }
 
@@ -582,6 +586,36 @@ impl SessionInput {
         std::mem::take(&mut self.cursor_toggled)
     }
 
+    #[allow(dead_code)]
+    pub fn uipi_blocked(&self) -> bool {
+        self.uipi_diagnostics.is_blocked()
+    }
+
+    #[allow(dead_code)]
+    pub fn uipi_blocked_count(&self) -> u64 {
+        self.uipi_diagnostics.blocked_count()
+    }
+
+    #[allow(dead_code)]
+    pub fn uipi_status(&self) -> input_uipi::UipiDiagnosticStatus {
+        self.uipi_diagnostics.status()
+    }
+
+    fn probe_uipi_on_non_secure(&mut self, now: Instant) -> bool {
+        if self.desktop.is_secure() {
+            return false;
+        }
+        if let Some(block) = self.uipi_probe.check_cursor_point() {
+            if let Some(message) = self.uipi_diagnostics.record_blocked(now, block) {
+                eprintln!("{message}");
+            }
+            true
+        } else {
+            self.uipi_diagnostics.record_allowed();
+            false
+        }
+    }
+
     pub fn new(settings: Settings) -> Self {
         let mut input = Self::default();
         input.policy = policy::Policy::new(settings.controls);
@@ -726,6 +760,9 @@ impl SessionInput {
                 result = with_broker_preference(retry_broker, || self.input(body));
             }
         }
+        if result.is_ok() {
+            let _ = self.probe_uipi_on_non_secure(Instant::now());
+        }
         self.input_result(result)
     }
 
@@ -752,7 +789,12 @@ impl SessionInput {
                     self.needs_recovery = true;
                 }
                 let now = Instant::now();
-                if self.last_rejection.is_none_or(|previous| now - previous >= Duration::from_secs(5)) {
+                let uipi_blocked = self.probe_uipi_on_non_secure(now);
+                if !uipi_blocked
+                    && self
+                        .last_rejection
+                        .is_none_or(|previous| now - previous >= Duration::from_secs(5))
+                {
                     eprintln!("Input: {error}; releases will be retried on the next input");
                     self.last_rejection = Some(now);
                 }
@@ -1218,5 +1260,17 @@ mod tests {
         assert!(seq.accept(2000));
         assert!(!seq.accept(5));
         assert!(seq.accept(1999));
+    }
+
+    #[test]
+    fn secure_desktop_skips_uipi_probe_and_keeps_counter_zero() {
+        let mut input = SessionInput::default();
+        assert!(!input.uipi_blocked());
+        assert_eq!(input.uipi_blocked_count(), 0);
+        input.desktop.secure_desktop = true;
+        assert!(!input.probe_uipi_on_non_secure(Instant::now()));
+        assert!(!input.uipi_blocked());
+        assert_eq!(input.uipi_blocked_count(), 0);
+        assert_eq!(input.uipi_status(), input_uipi::UipiDiagnosticStatus::default());
     }
 }
