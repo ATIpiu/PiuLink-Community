@@ -553,7 +553,9 @@ fn control(
         let (events, microphone_updates) = std::sync::mpsc::channel::<(&'static str, String)>();
         let (demand_events, demand_updates) = mpsc::channel();
         let confirmed = &demand_confirmed;
-        if settings.extras.auto_microphone_on_demand && !lease.id.is_empty() {
+        // The USB recording endpoint appears only after a manual share attaches it.
+        // Until then Windows can only report demand for the existing WASAPI endpoint.
+        if settings.extras.auto_microphone_on_demand && settings.extras.microphone_backend != "usbip" && !lease.id.is_empty() {
             let stop = &stop_probing;
             scope.spawn(move || microphone::demand::poll(lease, demand_events, confirmed, stop));
         }
@@ -567,6 +569,7 @@ fn control(
                     &stop_capture,
                     automatic.then_some(confirmed),
                     foundation.zip(port),
+                    &settings.extras.microphone_backend,
                     |device| {
                         let detail = if foundation.is_some() {
                             "正在发送麦克风音频（Sunshine 未提供接收回执）".into()

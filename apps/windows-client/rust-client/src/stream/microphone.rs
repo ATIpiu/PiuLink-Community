@@ -23,6 +23,7 @@ pub(super) enum Failure {
     VirtualInput,
     SecureConnection,
     LocalCapture,
+    UnsupportedBackend,
     Disconnected,
 }
 
@@ -37,6 +38,7 @@ impl Failure {
             Self::LocalCapture => {
                 "无法使用本机麦克风，请检查 Windows 权限、默认录音设备和静音设置。"
             }
+            Self::UnsupportedBackend => "主机未确认所选麦克风接收方式。请检查主机驱动或改为由主机选择。",
             Self::Disconnected => "麦克风连接已断开，请重试。",
         }
     }
@@ -47,13 +49,14 @@ pub(super) fn run(
     cancel: &AtomicBool,
     demand: Option<&AtomicBool>,
     foundation: Option<(&foundation::Session, u16)>,
+    requested_backend: &str,
     ready: impl FnOnce(String),
 ) -> Result<(), Failure> {
     let stopped = || {
         cancel.load(Ordering::Acquire)
             || demand.is_some_and(|active| !active.load(Ordering::Acquire))
     };
-    let result = share(lease, cancel, foundation, stopped, ready);
+    let result = share(lease, cancel, foundation, requested_backend, stopped, ready);
     if stopped() {
         return Ok(());
     }
@@ -64,11 +67,25 @@ fn share(
     lease: &Lease<'_>,
     cancel: &AtomicBool,
     foundation: Option<(&foundation::Session, u16)>,
+    requested_backend: &str,
     stopped: impl Fn() -> bool,
     ready: impl FnOnce(String),
 ) -> Result<(), Failure> {
     if stopped() {
         return Ok(());
+    }
+    if !requested_backend.is_empty() {
+        if foundation.is_some() || !matches!(requested_backend, "usbip" | "wasapi") {
+            return Err(Failure::UnsupportedBackend);
+        }
+        let request = serde_json::json!({"sessionId": lease.id, "action":"virtualMicrophoneUse", "capabilitiesOnly":true});
+        let reply = super::display::post(lease, "/v1/displays/input-status", &request, 1024,
+            Instant::now() + Duration::from_secs(4), Some(cancel)).map_err(|_| Failure::SecureConnection)?;
+        if reply.status != 200 { return Err(Failure::UnsupportedBackend); }
+        let status: serde_json::Value = super::display::parse(&reply.body).map_err(|_| Failure::UnsupportedBackend)?;
+        if !status["backends"].as_array().is_some_and(|list| list.iter().any(|item| item.as_str() == Some(requested_backend))) {
+            return Err(Failure::UnsupportedBackend);
+        }
     }
     let mut transport: Box<dyn Transport + '_> = match foundation {
         Some((session, port)) => {
@@ -76,7 +93,7 @@ fn share(
             peer.set_port(port);
             Box::new(foundation::Sender::open(session, peer)?)
         }
-        None => Box::new(wire::Transport::open(lease.host, lease.port, &lease.id, cancel)?),
+        None => Box::new(wire::Transport::open(lease.host, lease.port, &lease.id, requested_backend, cancel)?),
     };
     if stopped() {
         return Ok(());

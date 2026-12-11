@@ -113,7 +113,7 @@ fn paired_foundation_host_negotiates_its_privacy_mode_without_companion_lease() 
                 match phase {
                     0 | 2 => {
                         assert!(url.starts_with("/serverinfo?"));
-                        (200, format!("<root status_code=\"200\"><uniqueid>{HOST_ID}</uniqueid><PairStatus>1</PairStatus><currentgame>0</currentgame><state>SUNSHINE_SERVER_FREE</state><FoundationPhysicalScreenModes>1</FoundationPhysicalScreenModes><VddCapabilityVersion>1</VddCapabilityVersion><PiuLinkGamepadModes>auto,x360,ds4</PiuLinkGamepadModes></root>"))
+                        (200, format!("<root status_code=\"200\"><uniqueid>{HOST_ID}</uniqueid><PairStatus>1</PairStatus><currentgame>0</currentgame><state>SUNSHINE_SERVER_FREE</state><FoundationPhysicalScreenModes>1</FoundationPhysicalScreenModes><VddCapabilityVersion>1</VddCapabilityVersion><PiuLinkGamepadModes>auto,x360,ds4,ds5</PiuLinkGamepadModes></root>"))
                     }
                     1 => {
                         assert!(url.starts_with("/applist?"));
@@ -122,7 +122,7 @@ fn paired_foundation_host_negotiates_its_privacy_mode_without_companion_lease() 
                     _ => {
                         assert!(url.starts_with("/launch?"));
                         assert!(url.contains("&physicalScreenMode=off&"));
-                        assert!(url.contains("&gamepad=ds4&"));
+                        assert!(url.contains("&gamepad=ds5&"));
                         assert!(!url.contains("piulinkPrepared"));
                         (200, format!("<root status_code=\"200\"><gamesession>1</gamesession><sessionUrl0>{RTSP}</sessionUrl0></root>"))
                     }
@@ -134,7 +134,7 @@ fn paired_foundation_host_negotiates_its_privacy_mode_without_companion_lease() 
     assert_eq!(launch::foundation_display_support(&host, &cancel).unwrap(), Some(true));
     let lease = Lease::foundation(&host, peer.port(), true);
     let mut settings = StreamSettings::default();
-    settings.extras.host_gamepad = "ds4".into();
+    settings.extras.host_gamepad = "ds5".into();
     let prompts = PromptBridge { send: &|_, _| panic!("unexpected prompt"), sequence: AtomicU64::new(1) };
     let launch = launch::negotiate(&lease, "localhost", "Desktop", &settings, Mode::parse(&settings).unwrap(),
         "Desktop", &prompts, &cancel, None, None).unwrap();

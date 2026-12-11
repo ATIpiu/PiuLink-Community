@@ -3,6 +3,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <Compile Include="../../src/PiuLink.Host/Services/UsbMicrophoneOutput.cs" Link="UsbMicrophoneOutput.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/RemoteMicrophoneOutput.cs" Link="RemoteMicrophoneOutput.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/VirtualMicrophoneDevice.cs" Link="VirtualMicrophoneDevice.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/SessionMicrophoneRoute.cs" Link="SessionMicrophoneRoute.cs" />

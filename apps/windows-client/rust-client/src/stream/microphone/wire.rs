@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 const PROTOCOL: &str = "piulink-microphone-v1";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
+// Allow for the Host’s first USB device enumeration and post-attach session check.
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(25);
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_LIMIT: usize = 8 * 1024;
 const MAX_IN_FLIGHT: u64 = 20;
@@ -31,6 +33,7 @@ impl Transport {
         host: &PairedHost,
         port: u16,
         session_id: &str,
+        backend: &str,
         cancel: &AtomicBool,
     ) -> Result<Self, Failure> {
         let session = Uuid::parse_str(session_id).map_err(|_| Failure::InactiveSession)?;
@@ -42,15 +45,21 @@ impl Transport {
         let mut stream = host
             .connect_tls(port, Instant::now() + OPEN_TIMEOUT, Some(cancel))
             .map_err(|_| Failure::SecureConnection)?;
+        stream.sock.set_deadline(Instant::now() + UPGRADE_TIMEOUT);
+        let selection = match backend {
+            "" => String::new(),
+            "usbip" | "wasapi" => format!("X-PiuLink-Microphone-Backend: {backend}\r\n"),
+            _ => return Err(Failure::UnsupportedBackend),
+        };
         let request = format!(
             "GET /v1/microphone HTTP/1.1\r\nHost: {peer}\r\nConnection: Upgrade\r\n\
-             Upgrade: {PROTOCOL}\r\nX-PiuLink-Session: {session}\r\n\r\n"
+             Upgrade: {PROTOCOL}\r\nX-PiuLink-Session: {session}\r\n{selection}\r\n"
         );
         stream
             .write_all(request.as_bytes())
             .and_then(|()| stream.flush())
             .map_err(disconnected)?;
-        let device_name = read_upgrade(&mut stream)?;
+        let device_name = read_upgrade(&mut stream, backend)?;
         let (mut connection, socket) = stream.into_parts();
         let socket = socket.into_inner();
         socket.set_nodelay(true).map_err(disconnected)?;
@@ -148,7 +157,7 @@ impl Transport {
     }
 }
 
-fn read_upgrade(input: &mut impl Read) -> Result<String, Failure> {
+fn read_upgrade(input: &mut impl Read, backend: &str) -> Result<String, Failure> {
     let mut header = Vec::with_capacity(256);
     while header.len() < HEADER_LIMIT {
         let mut byte = [0];
@@ -158,13 +167,13 @@ fn read_upgrade(input: &mut impl Read) -> Result<String, Failure> {
         }
         header.push(byte[0]);
         if header.ends_with(b"\r\n\r\n") {
-            return parse_upgrade(&header);
+            return parse_upgrade(&header, backend);
         }
     }
     Err(Failure::Disconnected)
 }
 
-fn parse_upgrade(header: &[u8]) -> Result<String, Failure> {
+fn parse_upgrade(header: &[u8], backend: &str) -> Result<String, Failure> {
     let mut fields = [httparse::EMPTY_HEADER; 16];
     let mut response = httparse::Response::new(&mut fields);
     if !response
@@ -198,6 +207,10 @@ fn parse_upgrade(header: &[u8]) -> Result<String, Failure> {
     {
         return Err(Failure::Disconnected);
     }
+    let acknowledged = field("X-PiuLink-Microphone-Backend").ok();
+    if !backend.is_empty() && acknowledged != Some(backend.as_bytes()) {
+        return Err(Failure::UnsupportedBackend);
+    }
     let name = STANDARD
         .decode(field("X-PiuLink-Input")?)
         .map_err(|_| Failure::Disconnected)?;
@@ -210,7 +223,7 @@ fn parse_upgrade(header: &[u8]) -> Result<String, Failure> {
     {
         return Err(Failure::Disconnected);
     }
-    Ok(name)
+    Ok(if acknowledged == Some(b"usbip") { format!("{name}（USB/IP）") } else { name })
 }
 
 fn disconnected(_: io::Error) -> Failure {
@@ -242,12 +255,16 @@ mod tests {
     fn upgrade_requires_a_single_valid_device_name_and_matching_protocol() {
         let text = fixture_response("PiuLink 虚拟麦克风");
         assert_eq!(
-            read_upgrade(&mut text.as_bytes()).unwrap(),
+            read_upgrade(&mut text.as_bytes(), "").unwrap(),
             "PiuLink 虚拟麦克风"
         );
+        assert_eq!(read_upgrade(&mut text.as_bytes(), "usbip"), Err(Failure::UnsupportedBackend));
+        let usb = text.replace("X-PiuLink-Input:", "X-PiuLink-Microphone-Backend: usbip\r\nX-PiuLink-Input:");
+        assert_eq!(read_upgrade(&mut usb.as_bytes(), "usbip").unwrap(), "PiuLink 虚拟麦克风（USB/IP）");
+        assert_eq!(read_upgrade(&mut usb.as_bytes(), "wasapi"), Err(Failure::UnsupportedBackend));
         let invalid = fixture_response("name\nforged status");
         assert_eq!(
-            read_upgrade(&mut invalid.as_bytes()),
+            read_upgrade(&mut invalid.as_bytes(), ""),
             Err(Failure::Disconnected)
         );
         let duplicate = text.replace(
@@ -255,21 +272,31 @@ mod tests {
             "Connection: Upgrade\r\nConnection: Upgrade",
         );
         assert_eq!(
-            read_upgrade(&mut duplicate.as_bytes()),
+            read_upgrade(&mut duplicate.as_bytes(), ""),
             Err(Failure::Disconnected)
         );
         assert_eq!(
-            read_upgrade(&mut b"HTTP/1.1 404 Not Found\r\n\r\n".as_slice()),
+            read_upgrade(&mut b"HTTP/1.1 404 Not Found\r\n\r\n".as_slice(), ""),
             Err(Failure::UpdateHost)
         );
         assert_eq!(
-            read_upgrade(&mut b"HTTP/1.1 503 Unavailable\r\n\r\n".as_slice()),
+            read_upgrade(&mut b"HTTP/1.1 503 Unavailable\r\n\r\n".as_slice(), ""),
             Err(Failure::VirtualInput)
         );
     }
 
     #[test]
     fn pinned_tls_uses_host_upgrade_and_exchanges_android_pcm_frames() {
+        loopback_roundtrip("", Duration::ZERO);
+    }
+
+    #[test]
+    #[ignore = "includes a simulated slow Windows USB enumeration"]
+    fn slow_usb_attachment_survives_the_network_connect_deadline() {
+        loopback_roundtrip("usbip", OPEN_TIMEOUT + Duration::from_millis(500));
+    }
+
+    fn loopback_roundtrip(backend: &'static str, attach_delay: Duration) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let (host, config) = paired_fixture(addr, ID);
@@ -294,8 +321,14 @@ mod tests {
             assert!(header.contains(&format!(
                 "Upgrade: {PROTOCOL}\r\nX-PiuLink-Session: {ID}\r\n"
             )));
+            let mut response = fixture_response("Fixture virtual input");
+            if !backend.is_empty() {
+                assert!(header.contains(&format!("X-PiuLink-Microphone-Backend: {backend}\r\n")));
+                thread::sleep(attach_delay);
+                response = response.replace("X-PiuLink-Input:", &format!("X-PiuLink-Microphone-Backend: {backend}\r\nX-PiuLink-Input:"));
+            }
             tls.get_mut()
-                .write_all(fixture_response("Fixture virtual input").as_bytes())
+                .write_all(response.as_bytes())
                 .unwrap();
             let mut frame = [0; FRAME_BYTES];
             for index in 0..6u8 {
@@ -313,8 +346,8 @@ mod tests {
             );
         });
         let mut transport =
-            Transport::open(&host, addr.port(), ID, &AtomicBool::new(false)).unwrap();
-        assert_eq!(transport.take_device_name(), "Fixture virtual input");
+            Transport::open(&host, addr.port(), ID, backend, &AtomicBool::new(false)).unwrap();
+        assert_eq!(transport.take_device_name(), if backend == "usbip" { "Fixture virtual input（USB/IP）" } else { "Fixture virtual input" });
         assert!(!transport.started());
         for index in 0..6u8 {
             transport.send(&[index; FRAME_BYTES]).unwrap();

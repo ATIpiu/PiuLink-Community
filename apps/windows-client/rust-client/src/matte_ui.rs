@@ -1150,6 +1150,7 @@ fn persist_draft_settings(mut state: Signal<MatteUiState>) {
     };
     let mut defaults = stgs.clone();
     defaults.extras.host_gamepad.clear();
+    defaults.extras.microphone_backend.clear();
     let _ = crate::devices::save_default_stream_settings(&defaults);
     let Some(dev_id) = dev_id else {
         return;
@@ -5469,6 +5470,19 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                 },
                             }
                         }
+                        label { class: "p-setting-row",
+                            span { "主机麦克风接收方式" }
+                            select {
+                                value: stgs.extras.microphone_backend.clone(),
+                                onchange: move |e| {
+                                    state.write().draft_settings.extras.microphone_backend = e.value();
+                                    persist_draft_settings(state);
+                                },
+                                option { value: "", "由主机选择" }
+                                option { value: "wasapi", "Windows 虚拟音频（WASAPI）" }
+                                option { value: "usbip", "USB/IP 虚拟麦克风（需在会话中手动开启）" }
+                            }
+                        }
                         if !gamepad_modes.is_empty() {
                             label { class: "p-setting-row",
                                 span { "主机模拟手柄类型" }
@@ -5480,7 +5494,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                     },
                                     option { value: "", "沿用主机设置" }
                                     for mode in gamepad_modes {
-                                        option { value: mode, {match mode { "x360" => "Xbox 360", "ds4" => "DualShock 4", _ => "自动识别" }} }
+                                        option { value: mode, {match mode { "x360" => "Xbox 360", "ds4" => "DualShock 4", "ds5" => "DualSense（USB/IP）", _ => "自动识别" }} }
                                     }
                                 }
                             }

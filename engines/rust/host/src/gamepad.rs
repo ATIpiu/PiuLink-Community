@@ -19,12 +19,14 @@ enum Model {
     Auto,
     Xbox,
     DualShock,
+    DualSense,
 }
 
-const SUPPORTED_MODELS: [(&str, Model); 3] = [
+const SUPPORTED_MODELS: [(&str, Model); 4] = [
     ("auto", Model::Auto),
     ("x360", Model::Xbox),
     ("ds4", Model::DualShock),
+    ("ds5", Model::DualSense),
 ];
 
 fn configured_model(name: Option<&str>) -> Model {
@@ -70,17 +72,21 @@ impl Settings {
         }
     }
     pub fn client_modes(self) -> &'static str {
-        if self.enabled && self.client_override && Client::connect().is_ok() {
-            "auto,x360,ds4"
-        } else {
-            "none"
+        if !self.enabled || !self.client_override { return "none"; }
+        Self::available_modes(Client::connect().is_ok(), crate::usb_gamepad::available())
+    }
+
+    fn available_modes(vigem: bool, usb: bool) -> &'static str {
+        match (vigem, usb) {
+            (true, true) => "auto,x360,ds4,ds5",
+            (true, false) => "auto,x360,ds4",
+            (false, true) => "auto,ds5",
+            (false, false) => "none",
         }
     }
 
     pub fn for_client(mut self, declared: Option<&str>) -> Self {
         // Sunshine Foundation carries this session preference on /launch and /resume.
-        // ViGEm implements Xbox 360 and DS4. Preserve the configured backend for
-        // other values, including DS5, which requires a different device transport.
         if self.client_override {
             if let Some((_, model)) = SUPPORTED_MODELS.iter().find(|(name, _)| Some(*name) == declared) {
                 self.model = *model;
@@ -94,12 +100,12 @@ impl Settings {
     }
 
     fn touch_feature_flags(self, driver_available: impl FnOnce() -> bool) -> u8 {
-        if self.enabled && self.model != Model::Xbox && driver_available() { 2 } else { 0 }
+        if self.enabled && matches!(self.model, Model::Auto | Model::DualShock) && driver_available() { 2 } else { 0 }
     }
     fn dualshock(self, kind: u8, caps: u16) -> bool {
         match (self.model, kind) {
             (Model::DualShock, _) | (Model::Auto, 2) => true,
-            (Model::Xbox, _) | (Model::Auto, 1) => false,
+            (Model::Xbox | Model::DualSense, _) | (Model::Auto, 1) => false,
             _ => (self.motion_as_ds4 && caps & 0x30 != 0) || (self.touch_as_ds4 && caps & 8 != 0),
         }
     }
@@ -263,6 +269,7 @@ impl Gamepads {
 }
 
 enum Device {
+    DualSense(crate::usb_gamepad::DualSense),
     Xbox {
         target: TargetHandle<Xbox360, Ready>,
         notifications: Option<NotificationReceiver<X360Notification>>,
@@ -313,7 +320,10 @@ impl Pad {
                 notifications,
             }
         };
-        Ok(Self {
+        Ok(Self::with_device(device))
+    }
+    fn with_device(device: Device) -> Self {
+        Self {
             device,
             state: State::default(),
             motors: [0; 2],
@@ -323,7 +333,7 @@ impl Pad {
             back_released: false,
             retry_at: None,
             gone: false,
-        })
+        }
     }
     fn send(&mut self, settings: Settings, now: Instant) {
         let mut state = self.state;
@@ -334,6 +344,10 @@ impl Pad {
             state.buttons |= GUIDE;
         }
         let result = match &mut self.device {
+            Device::DualSense(target) => {
+                self.gone = !target.update(state);
+                return;
+            }
             Device::Xbox { target, .. } => target.update(&report::x360(state)),
             Device::DualShock {
                 target,
@@ -412,6 +426,7 @@ impl Pad {
     fn feedback(&mut self, index: u16, output: &mpsc::Sender<Feedback>) {
         for _ in 0..4 {
             let message = match &self.device {
+                Device::DualSense(target) => target.feedback(),
                 Device::Xbox { notifications, .. } => notifications
                     .as_ref()
                     .and_then(|rx| rx.try_recv().ok())
@@ -485,7 +500,8 @@ mod tests {
     fn client_gamepad_preference_is_local_to_each_session_and_respects_host_policy() {
         let host = Settings::read("gamepad=x360");
         assert!(host.for_client(Some("ds4")).dualshock(1, 0));
-        assert!(!host.for_client(Some("ds5")).dualshock(2, 0));
+        assert!(host.for_client(Some("ds5")).model == Model::DualSense);
+        assert_eq!(host.for_client(Some("ds5")).touch_feature_flags(|| panic!("DS5 has no touch producer")), 0);
         assert!(!host.for_client(None).dualshock(2, 0));
         let fixed = Settings::read("gamepad=ds4\nclient_gamepad_override=disabled");
         assert!(fixed.for_client(Some("x360")).dualshock(1, 0));
@@ -517,11 +533,15 @@ mod tests {
 
     #[test]
     fn windows_gamepad_options_use_the_same_list_for_configuration() {
-        assert_eq!(SUPPORTED_MODELS.map(|(name, _)| name), ["auto", "x360", "ds4"]);
+        assert_eq!(Settings::available_modes(false, false), "none");
+        assert_eq!(Settings::available_modes(true, false), "auto,x360,ds4");
+        assert_eq!(Settings::available_modes(false, true), "auto,ds5");
+        assert_eq!(Settings::available_modes(true, true), "auto,x360,ds4,ds5");
+        assert_eq!(SUPPORTED_MODELS.map(|(name, _)| name), ["auto", "x360", "ds4", "ds5"]);
         for (name, expected) in SUPPORTED_MODELS {
             assert!(Settings::read(&format!("gamepad={name}")).model == expected);
         }
-        for config in ["", "gamepad=X360", "gamepad=ds5", "gamepad=invalid"] {
+        for config in ["", "gamepad=X360", "gamepad=invalid"] {
             assert!(Settings::read(config).model == Model::Auto);
         }
     }
@@ -671,6 +691,14 @@ impl Arrival {
     }
 }
 
+fn release_vigem(pads: &mut [Option<Pad>]) {
+    for slot in pads {
+        if slot.as_ref().is_some_and(|pad| !matches!(pad.device, Device::DualSense(_))) {
+            *slot = None;
+        }
+    }
+}
+
 fn run(
     settings: Settings,
     queue: mpsc::Receiver<(usize, Event)>,
@@ -681,7 +709,7 @@ fn run(
     let mut pads: [Option<Pad>; MAX_PADS] = std::array::from_fn(|_| None);
     let mut arrivals = [Arrival::default(); MAX_PADS];
     let mut connection = None;
-    let mut failed_until = None;
+    let mut failed_until = [None; MAX_PADS];
     while !stop.load(Ordering::Acquire) {
         if overflow.swap(false, Ordering::AcqRel) {
             pads.fill_with(|| None);
@@ -698,21 +726,31 @@ fn run(
                 let arrival = &mut arrivals[index];
                 let attach = arrival.observe(event);
                 let now = Instant::now();
-                if attach && pads[index].is_none() && failed_until.is_none_or(|until| now >= until)
+                if attach && pads[index].is_none() && failed_until[index].is_none_or(|until| now >= until)
                 {
                     let ds4 = settings.dualshock(arrival.kind, arrival.capabilities);
                     let opened = (|| -> Result<Pad> {
+                        if settings.model == Model::DualSense {
+                            return Ok(Pad::with_device(Device::DualSense(crate::usb_gamepad::DualSense::open(index)?)));
+                        }
                         if connection.is_none() {
-                            connection = Some(Client::connect()?);
+                            match Client::connect() {
+                                Ok(client) => connection = Some(client),
+                                Err(_) if settings.model == Model::Auto && crate::usb_gamepad::available() => {
+                                    return Ok(Pad::with_device(Device::DualSense(crate::usb_gamepad::DualSense::open(index)?)));
+                                }
+                                Err(error) => return Err(error.into()),
+                            }
                         }
                         Pad::open(connection.as_ref().unwrap(), ds4)
                     })();
                     match opened {
                         Ok(mut pad) => {
-                            failed_until = None;
+                            failed_until[index] = None;
+                            let motion = matches!(pad.device, Device::DualShock { .. });
                             pad.send(settings, Instant::now());
                             pads[index] = Some(pad);
-                            if ds4 {
+                            if motion {
                                 for kind in [1, 2] {
                                     let _ = output.send(Feedback::Motion {
                                         index: index as u16,
@@ -726,12 +764,12 @@ fn run(
                                 error.downcast_ref::<ClientError>(),
                                 Some(ClientError::Bus(BusError::DeviceGone { .. }))
                             ) {
-                                pads.fill_with(|| None);
+                                release_vigem(&mut pads);
                                 connection.take();
                             }
                             // A driver/PnP fault is isolated from desktop, audio, and keyboard.
                             eprintln!("Opening Windows gamepad: {error}");
-                            failed_until = Some(Instant::now() + Duration::from_secs(1));
+                            failed_until[index] = Some(Instant::now() + Duration::from_secs(1));
                         }
                     }
                 }
@@ -748,11 +786,16 @@ fn run(
             if let Some(pad) = pad {
                 pad.tick(settings, now);
                 pad.feedback(index as u16, &output);
-                reconnect |= pad.gone;
+                reconnect |= pad.gone && !matches!(pad.device, Device::DualSense(_));
+            }
+        }
+        for slot in &mut pads {
+            if slot.as_ref().is_some_and(|pad| matches!(&pad.device, Device::DualSense(device) if pad.gone || !device.alive())) {
+                *slot = None;
             }
         }
         if reconnect {
-            pads.fill_with(|| None);
+            release_vigem(&mut pads);
             connection.take();
         }
     }

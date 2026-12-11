@@ -305,7 +305,7 @@ fn server_info_until(
     };
     Ok(ServerInfo {
         current,
-        gamepad_modes: ["auto", "x360", "ds4"].into_iter().filter(|mode| {
+        gamepad_modes: ["auto", "x360", "ds4", "ds5"].into_iter().filter(|mode| {
             node(root, "PiuLinkGamepadModes").is_some_and(|list| list.split(',').any(|item| item.trim() == *mode))
         }).collect(),
         foundation_physical_modes: node(root, "FoundationPhysicalScreenModes") == Some("1"),

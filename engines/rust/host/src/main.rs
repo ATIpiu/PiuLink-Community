@@ -108,6 +108,8 @@ mod fec;
 #[cfg(windows)]
 mod gamepad;
 #[cfg(windows)]
+mod usb_gamepad;
+#[cfg(windows)]
 mod gamepad_report;
 #[cfg(windows)]
 mod gamestream_warning;

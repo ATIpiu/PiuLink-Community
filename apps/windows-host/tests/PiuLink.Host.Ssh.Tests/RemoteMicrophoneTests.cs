@@ -20,8 +20,20 @@ internal static class RemoteMicrophoneTests
         public void Dispose() { }
     }
 
+    private static void CheckUsbPcmConversion()
+    {
+        short? previous = null;
+        short[] first = new short[6], second = new short[3];
+        UsbMicrophoneOutput.Upsample([0x48, 0xf4, 0xb8, 0x0b], first, ref previous); // -3000 to 3000
+        UsbMicrophoneOutput.Upsample([0x48, 0xf4], second, ref previous);
+        if (!first.SequenceEqual(new short[] { -3000, -3000, -3000, -1000, 1000, 3000 }) ||
+            !second.SequenceEqual(new short[] { 1000, -1000, -3000 }) || previous != -3000)
+            throw new Exception("USB microphone sample rate conversion did not preserve amplitude and frame continuity.");
+    }
+
     public static async Task Run(bool deviceTest)
     {
+        CheckUsbPcmConversion();
         using var hostCert = CompanionContractTests.Certificate("Microphone Host");
         using var clientCert = CompanionContractTests.Certificate("Microphone Client");
         using var server = new DisplayCompanionServer(_ => Task.FromResult<SunshineDisplayState?>(null),
@@ -36,6 +48,7 @@ internal static class RemoteMicrophoneTests
         int ensured = 0;
         server.EnsureMicrophone = (peer, id) => { if (peer == owner && id == session) ensured++; };
         server.OpenMicrophone = () => sink;
+        server.UsbMicrophoneSupported = () => false;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var token = timeout.Token;
         using var listener = new TcpListener(IPAddress.Loopback, 0);

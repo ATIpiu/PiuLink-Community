@@ -10,6 +10,8 @@ namespace PiuLink.Host.Services;
 internal interface IMicrophoneOutput : IDisposable
 {
     string RecordingDeviceName { get; }
+    string Backend => "wasapi";
+    bool InUse => false;
     void WriteFrame(byte[] frame);
 }
 

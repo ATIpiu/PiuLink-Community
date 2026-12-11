@@ -783,14 +783,19 @@ mod tests {
 
     #[test]
     fn custom_default_port_preserves_persisted_and_explicit_48989_targets() {
-        struct RestoreCache(u16);
-        impl Drop for RestoreCache {
-            fn drop(&mut self) {
-                CUSTOM_PORT_CACHE.store(self.0, Ordering::Release);
-            }
+        // This setting is process-wide. Other harness threads must keep their own default.
+        const CHILD: &str = "PIULINK_TEST_CUSTOM_PORT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = std::thread::current();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.name().unwrap()])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
         }
-        let prev = CUSTOM_PORT_CACHE.swap(50000, Ordering::AcqRel);
-        let _guard = RestoreCache(prev);
+        CUSTOM_PORT_CACHE.store(50000, Ordering::Release);
 
         assert_eq!(configured_default_port(), 50000);
         // Bare user input adopts configured custom port.

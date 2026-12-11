@@ -75,6 +75,10 @@ public sealed class DisplayCompanionServer : IDisposable
     internal Func<bool> MicrophoneSupported { get; set; } = RemoteMicrophoneOutput.HasDedicatedPair;
     internal Action<string, string>? EnsureMicrophone { get; set; }
     internal Func<IMicrophoneOutput> OpenMicrophone { get; set; } = RemoteMicrophoneOutput.Open;
+    internal Func<bool> UsbMicrophoneSupported { get; set; } = UsbMicrophoneOutput.Available;
+    internal Func<IMicrophoneOutput> OpenUsbMicrophone { get; set; } = UsbMicrophoneOutput.Open;
+    private sealed record MicrophoneSession(string Owner, string Lease, IMicrophoneOutput Device);
+    private volatile MicrophoneSession? _activeMicrophone;
     internal sealed record SessionDisplayCommand(string SessionId, string Action, string? Key, int? ExpectedCount,
         int? Width = null, int? Height = null, int? Fps = null);
     internal sealed record SessionDisplayState(DisplayTopologyService.SessionOutput[] Outputs, int? VirtualCount,
@@ -261,11 +265,13 @@ public sealed class DisplayCompanionServer : IDisposable
                     !headers.TryGetValue("Connection", out var connection) || !connection.Equals("Upgrade", StringComparison.OrdinalIgnoreCase) ||
                     !headers.TryGetValue("X-PiuLink-Session", out var session) || !Guid.TryParseExact(session, "D", out _))
                     await WriteResponseAsync(stream, 400, new { error = "invalid_microphone_request" }, readTimeout.Token);
+                else if (headers.TryGetValue("X-PiuLink-Microphone-Backend", out var requested) && requested is not ("usbip" or "wasapi"))
+                    await WriteResponseAsync(stream, 400, new { error = "unsupported_microphone_backend" }, readTimeout.Token);
                 else
                 {
                     client.NoDelay = true;
                     var owner = DisplayRequestContext.Owner.Value!;
-                    await Task.Run(() => HandleMicrophoneAsync(tls, owner, session, shutdown), shutdown);
+                    await Task.Run(() => HandleMicrophoneAsync(tls, owner, session, requested, shutdown), shutdown);
                 }
                 return;
             }
@@ -583,8 +589,19 @@ public sealed class DisplayCompanionServer : IDisposable
             }
             if (action.GetString() == "virtualMicrophoneUse") {
                 var status = await Task.Run(() => {
-                    var supported = MicrophoneSupported();
-                    return new { supported, active = supported && probe() };
+                    bool wasapi;
+                    try { wasapi = MicrophoneSupported(); }
+                    catch (Exception error) when (error is IOException or InvalidOperationException or System.Runtime.InteropServices.COMException) { wasapi = false; }
+                    var usb = UsbMicrophoneSupported();
+                    var current = _activeMicrophone;
+                    var opened = current != null && current.Owner == owner && current.Lease.Equals(session, StringComparison.OrdinalIgnoreCase)
+                        ? current.Device : null;
+                    var backends = new List<string>(2);
+                    if (wasapi) backends.Add("wasapi");
+                    if (usb) backends.Add("usbip");
+                    bool capabilitiesOnly = root.TryGetProperty("capabilitiesOnly", out var only) && only.ValueKind == JsonValueKind.True;
+                    var active = !capabilitiesOnly && (opened?.Backend == "usbip" ? opened.InUse : wasapi && probe());
+                    return new { supported = backends.Count > 0, active, backends, backend = opened?.Backend };
                 }, token).WaitAsync(token);
                 await WriteResponseAsync(stream, 200, status, token);
             } else {
@@ -856,11 +873,12 @@ public sealed class DisplayCompanionServer : IDisposable
         return tailnet ? autoPairTailnet : autoPairLan && IsPrivatePeer(address);
     }
 
-    private async Task HandleMicrophoneAsync(Stream stream, string owner, string session, CancellationToken shutdown)
+    private async Task HandleMicrophoneAsync(Stream stream, string owner, string session, string? requested, CancellationToken shutdown)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
         using var opening = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
-        opening.CancelAfter(TimeSpan.FromSeconds(8));
+        // First USB attachment may spend eight seconds enumerating the recording endpoint.
+        opening.CancelAfter(TimeSpan.FromSeconds(20));
         if (!await IsCurrentSession(opening.Token))
         {
             await WriteResponseAsync(stream, 403, new { error = "microphone_session_inactive" }, shutdown);
@@ -874,7 +892,14 @@ public sealed class DisplayCompanionServer : IDisposable
         try
         {
             IMicrophoneOutput output;
-            try { output = OpenMicrophone(); }
+            try {
+                if (requested == "usbip") output = OpenUsbMicrophone();
+                else if (requested == "wasapi") output = OpenMicrophone();
+                else {
+                    try { output = OpenMicrophone(); }
+                    catch (Exception) when (UsbMicrophoneSupported()) { output = OpenUsbMicrophone(); }
+                }
+            }
             catch (Exception)
             {
                 await WriteResponseAsync(stream, 503, new { error = "virtual_microphone_unavailable" }, opening.Token);
@@ -882,12 +907,17 @@ public sealed class DisplayCompanionServer : IDisposable
             }
             using (output)
             {
-                try { EnsureMicrophone?.Invoke(owner, session); }
+                if (!await IsCurrentSession(opening.Token)) {
+                    await WriteResponseAsync(stream, 403, new { error = "microphone_session_inactive" }, opening.Token);
+                    return;
+                }
+                _activeMicrophone = new(owner, session, output);
+                try { if (output.Backend == "wasapi") EnsureMicrophone?.Invoke(owner, session); }
                 catch (Exception) { /* Keep audio transport available even if default-role switching fails. */ }
                 var encodedName = Convert.ToBase64String(Encoding.UTF8.GetBytes(output.RecordingDeviceName));
                 await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 101 Switching Protocols\r\n" +
                     "Connection: Upgrade\r\nUpgrade: piulink-microphone-v1\r\n" +
-                    $"X-PiuLink-Input: {encodedName}\r\n\r\n"), opening.Token);
+                    $"X-PiuLink-Microphone-Backend: {output.Backend}\r\nX-PiuLink-Input: {encodedName}\r\n\r\n"), opening.Token);
                 var monitor = MonitorSessionAsync();
                 try
                 {
@@ -912,7 +942,7 @@ public sealed class DisplayCompanionServer : IDisposable
                 finally { lifetime.Cancel(); await monitor; }
             }
         }
-        finally { _microphone.Release(); }
+        finally { _activeMicrophone = null; _microphone.Release(); }
 
         async Task<bool> IsCurrentSession(CancellationToken token)
         {
