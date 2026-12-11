@@ -12,6 +12,8 @@ public class CompanionContractTest {
     @Test public void explicitMicrophoneBackendsRequirePairedHostSupport() throws Exception {
         JSONObject legacy = new JSONObject().put("active", true);
         assertNull(SessionInputHints.microphoneSupported(legacy, null));
+        assertTrue(SessionInputHints.microphoneDemand(legacy, null));
+        assertFalse(SessionInputHints.microphoneDemand(legacy, "usbip"));
         assertEquals(Boolean.FALSE, SessionInputHints.microphoneSupported(legacy, "usbip"));
         JSONObject offered = new JSONObject().put("supported", true).put("backends", new JSONArray().put("usbip"));
         assertEquals(Boolean.TRUE, SessionInputHints.microphoneSupported(offered, "usbip"));

@@ -96,6 +96,8 @@ public final class RemoteMicrophone {
                 String authority = (address.contains(":") ? "[" + address + "]" : address) + ":" + port;
                 InputStream input = tls.getInputStream();
                 OutputStream output = tls.getOutputStream();
+                // A fresh host USB audio endpoint may need driver enumeration before the upgrade.
+                tls.setSoTimeout(25000);
                 MicrophoneWire.Destination device = MicrophoneWire.open(input, output, session, authority, requestedBackend);
                 tls.setSoTimeout(5000);
                 if (!stopped) capture(input, output, device);

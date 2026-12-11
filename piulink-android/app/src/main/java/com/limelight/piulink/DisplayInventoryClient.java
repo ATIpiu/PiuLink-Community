@@ -624,8 +624,9 @@ final class DisplayInventoryClient {
         return active;
     }
 
-    static JSONObject inputGeometry(Context context, String host, String sessionId, String action, com.limelight.nvstream.http.NvHTTP paired, String hostId) throws Exception {
+    static JSONObject inputGeometry(Context context, String host, String sessionId, String action, com.limelight.nvstream.http.NvHTTP paired, String hostId, boolean capabilitiesOnly) throws Exception {
         JSONObject request = new JSONObject().put("sessionId", sessionId).put("action", action);
+        if (capabilitiesOnly) request.put("capabilitiesOnly", true);
         return postSession(context, host, "/v1/displays/input-status", request, 2200, paired, hostId);
     }
 

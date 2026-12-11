@@ -95,7 +95,7 @@ public final class SessionInputHints {
                 boolean unsupported = false;
                 try {
                     point = DisplayInventoryClient.inputGeometry(context, host, session,
-                            caret ? "viewportCaret" : "viewportPointer", paired(), hostId).optJSONObject(caret ? "caret" : "pointer");
+                            caret ? "viewportCaret" : "viewportPointer", paired(), hostId, false).optJSONObject(caret ? "caret" : "pointer");
                 } catch (DisplayInventoryClient.SessionError ex) {
                     unsupported = unavailable(ex.reason);
                 } catch (Exception ignored) { }
@@ -118,7 +118,8 @@ public final class SessionInputHints {
 
     private org.json.JSONObject read(String action) {
         try {
-            return DisplayInventoryClient.inputGeometry(context, host, session, action, paired(), hostId);
+            return DisplayInventoryClient.inputGeometry(context, host, session, action, paired(), hostId,
+                    "usbip".equals(requestedMicrophoneBackend) && "virtualMicrophoneUse".equals(action));
         }
         catch (DisplayInventoryClient.SessionError error) {
             if (unavailable(error.reason)) ui.post(() -> {
@@ -163,6 +164,11 @@ public final class SessionInputHints {
         return false;
     }
 
+    static boolean microphoneDemand(org.json.JSONObject status, String requestedBackend) {
+        // The USB endpoint is attached by manual sharing. Demand from another endpoint cannot start it.
+        return !"usbip".equals(requestedBackend) && status != null && status.optBoolean("active");
+    }
+
     private final Runnable poll = new Runnable() {
         public void run() {
             if (!running) return;
@@ -172,7 +178,7 @@ public final class SessionInputHints {
                 Boolean supported = microphoneSupported(status, requestedMicrophoneBackend);
                 ui.post(() -> {
                     if (!running || generation != epoch) return;
-                    listener.microphoneUse(status != null && status.optBoolean("active"), supported, true);
+                    listener.microphoneUse(microphoneDemand(status, requestedMicrophoneBackend), supported, true);
                     if (!microphonePollUnsupported) ui.postDelayed(this, status == null ? 3000 : 1200);
                 });
             });
