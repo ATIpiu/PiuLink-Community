@@ -1,43 +1,43 @@
 {
   "win-suite": {
-    "version": "0.2.288",
-    "tag": "windows-0.2.288",
-    "name": "PiuLink-Windows-0.2.288-win-x64.exe",
-    "bytes": 87089011,
-    "sha256": "01e975e531acff52801b97b37f31be95681d3b292f148e48fbf4b11b4ece82cd",
-    "mapSha256": "89a040b5e740f9da1f03f9ea21ff02683cb8bd90a3c501ae17abd9f7c06008af"
+    "version": "0.2.289",
+    "tag": "windows-0.2.289",
+    "name": "PiuLink-Windows-0.2.289-win-x64.exe",
+    "bytes": 87534201,
+    "sha256": "192fdace4011d69b1aaa6ebc764b1971aa6dc9c99a4e2e708fa5d4eb349d3f19",
+    "mapSha256": "51ec6e082b5ad428e30cb732dd8db0504877801aaabc80f680e49b989529e83a"
   },
   "win-client": {
-    "version": "0.2.288",
-    "tag": "windows-0.2.288",
-    "name": "PiuLink-Windows-0.2.288-win-x64.exe",
-    "bytes": 87089011,
-    "sha256": "01e975e531acff52801b97b37f31be95681d3b292f148e48fbf4b11b4ece82cd",
-    "mapSha256": "89a040b5e740f9da1f03f9ea21ff02683cb8bd90a3c501ae17abd9f7c06008af"
+    "version": "0.2.289",
+    "tag": "windows-0.2.289",
+    "name": "PiuLink-Windows-0.2.289-win-x64.exe",
+    "bytes": 87534201,
+    "sha256": "192fdace4011d69b1aaa6ebc764b1971aa6dc9c99a4e2e708fa5d4eb349d3f19",
+    "mapSha256": "51ec6e082b5ad428e30cb732dd8db0504877801aaabc80f680e49b989529e83a"
   },
   "win-host": {
-    "version": "0.2.288",
-    "tag": "windows-0.2.288",
-    "name": "PiuLink-Windows-0.2.288-win-x64.exe",
-    "bytes": 87089011,
-    "sha256": "01e975e531acff52801b97b37f31be95681d3b292f148e48fbf4b11b4ece82cd",
-    "mapSha256": "89a040b5e740f9da1f03f9ea21ff02683cb8bd90a3c501ae17abd9f7c06008af"
+    "version": "0.2.289",
+    "tag": "windows-0.2.289",
+    "name": "PiuLink-Windows-0.2.289-win-x64.exe",
+    "bytes": 87534201,
+    "sha256": "192fdace4011d69b1aaa6ebc764b1971aa6dc9c99a4e2e708fa5d4eb349d3f19",
+    "mapSha256": "51ec6e082b5ad428e30cb732dd8db0504877801aaabc80f680e49b989529e83a"
   },
   "android-client": {
-    "version": "0.3.384",
-    "tag": "android-0.3.384",
-    "name": "PiuLink-Android-0.3.384-nonRoot-universal-release.apk",
-    "bytes": 27967620,
-    "sha256": "611c5fb78cb4c79e13945a2c1eb622ac91151700ec5c425173aa143df9e1906c",
-    "mapSha256": "1d0df9a3de4937e68755f056e2f49991f06c65cd8bb92da8f1cb16bc06750fc7"
+    "version": "0.3.385",
+    "tag": "android-0.3.385",
+    "name": "PiuLink-Android-0.3.385-nonRoot-universal-release.apk",
+    "bytes": 28238292,
+    "sha256": "7396dd729d4d1dedb8be0eade2c0ef10c9f26e6766af9970d2fc5ab13ce9a6b0",
+    "mapSha256": "ff8f4aa7055b54023ca4527da75ebfaeaa54ca4435459a10d4c73c8d5775aabd"
   },
   "android-arm64": {
-    "version": "0.3.384",
-    "tag": "android-0.3.384",
-    "name": "PiuLink-Android-0.3.384-nonRoot-arm64-v8a-release.apk",
-    "bytes": 9280315,
-    "sha256": "e733cc9de36bc5db82341e01177455a26b81f3c788c91b3560518418e7d99b34",
-    "mapSha256": "52947f3909cad740293047fdaf3deae8c8d2a25fb0f27c9e950ea94e58aa4a6c"
+    "version": "0.3.385",
+    "tag": "android-0.3.385",
+    "name": "PiuLink-Android-0.3.385-nonRoot-arm64-v8a-release.apk",
+    "bytes": 9361899,
+    "sha256": "3f744321c0e5a44a006a17d07823fefb433fae5ddeb4a0f0ef6b95a1f6c8020a",
+    "mapSha256": "0d41410f0732b512d889ab850aa31f9271a1908f7728e330e99192aa7715d145"
   },
   "mac-arm64": {
     "version": "0.1.32",
