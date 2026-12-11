@@ -2,9 +2,10 @@ use crate::engine_config::option;
 use crate::gamepad_report::{self as report, Ds4Report, Event, State, BACK, GUIDE, MAX_PADS};
 use anyhow::Result;
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -96,11 +97,25 @@ impl Settings {
     }
 
     pub fn feature_flags(self) -> u8 {
-        self.touch_feature_flags(|| Client::connect().is_ok())
+        self.touch_feature_flags(
+            || Client::connect().is_ok(),
+            crate::usb_gamepad::supports_extended_input,
+        )
     }
 
-    fn touch_feature_flags(self, driver_available: impl FnOnce() -> bool) -> u8 {
-        if self.enabled && matches!(self.model, Model::Auto | Model::DualShock) && driver_available() { 2 } else { 0 }
+    fn touch_feature_flags(self, vigem: impl FnOnce() -> bool, usb: impl FnOnce() -> bool) -> u8 {
+        let supported = self.enabled
+            && match self.model {
+                Model::Auto => vigem() || usb(),
+                Model::DualShock => vigem(),
+                Model::DualSense => usb(),
+                Model::Xbox => false,
+            };
+        if supported {
+            2
+        } else {
+            0
+        }
     }
     fn dualshock(self, kind: u8, caps: u16) -> bool {
         match (self.model, kind) {
@@ -121,9 +136,14 @@ pub enum Feedback {
         left: u16,
         right: u16,
     },
-    Light { index: u16, color: [u8; 3] },
-    Motion { index: u16, kind: u8 },
-    #[allow(dead_code)]
+    Light {
+        index: u16,
+        color: [u8; 3],
+    },
+    Motion {
+        index: u16,
+        kind: u8,
+    },
     AdaptiveTriggers {
         index: u16,
         event_flags: u8,
@@ -193,17 +213,100 @@ impl Default for Gamepads {
         Self::new(Settings::default())
     }
 }
+#[derive(Default)]
+struct InputQueue {
+    events: Mutex<VecDeque<(usize, Event)>>,
+    ready: Condvar,
+}
+
+impl InputQueue {
+    fn push(&self, slot: usize, event: Event) {
+        let mut queue = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        queue.push_back((slot, event));
+        if queue.len() > 128 {
+            // Attachment can take seconds. Preserve each slot's final lifecycle and button state
+            // without detaching a device solely because motion or stick samples arrived quickly.
+            #[derive(Default)]
+            struct Pending {
+                remove: bool,
+                arrival: Option<Event>,
+                state: Option<Event>,
+                touched: bool,
+                motion: [Option<Event>; 2],
+                battery: Option<Event>,
+            }
+            let mut slots: [Pending; MAX_PADS] = std::array::from_fn(|_| Pending::default());
+            for (id, sample) in queue.drain(..) {
+                let pending = &mut slots[id];
+                match sample {
+                    Event::Remove => {
+                        *pending = Pending {
+                            remove: true,
+                            ..Pending::default()
+                        }
+                    }
+                    Event::Arrive { .. } => pending.arrival = Some(sample),
+                    Event::State(_) => pending.state = Some(sample),
+                    Event::Touch { .. } => pending.touched = true,
+                    Event::Motion {
+                        kind: k @ 1..=2, ..
+                    } => pending.motion[usize::from(k - 1)] = Some(sample),
+                    Event::Motion { .. } => (),
+                    Event::Battery { .. } => pending.battery = Some(sample),
+                }
+            }
+            for (id, pending) in slots.into_iter().enumerate() {
+                if pending.remove {
+                    queue.push_back((id, Event::Remove));
+                }
+                let cancel = pending.touched.then_some(Event::Touch {
+                    kind: 7,
+                    id: 0,
+                    xy: [0.; 2],
+                });
+                for item in [
+                    pending.arrival,
+                    pending.state,
+                    cancel,
+                    pending.motion[0],
+                    pending.motion[1],
+                    pending.battery,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    queue.push_back((id, item));
+                }
+            }
+        }
+        self.ready.notify_one();
+    }
+    fn next(&self, stop: &AtomicBool) -> Option<(usize, Event)> {
+        let lock = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut lock, _) = self
+            .ready
+            .wait_timeout_while(lock, Duration::from_millis(8), |queue| {
+                queue.is_empty() && !stop.load(Ordering::Acquire)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if stop.load(Ordering::Acquire) {
+            None
+        } else {
+            lock.pop_front()
+        }
+    }
+}
+
 struct Worker {
-    input: Option<mpsc::SyncSender<(usize, Event)>>,
+    input: Arc<InputQueue>,
     feedback: mpsc::Receiver<Feedback>,
-    overflow: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.input.take();
+        self.input.ready.notify_one();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -225,22 +328,20 @@ impl Gamepads {
             if !matches!(event, Event::Arrive { .. } | Event::State(_)) {
                 return;
             }
-            let (input, pending) = mpsc::sync_channel(128);
+            let input = Arc::new(InputQueue::default());
+            let pending = input.clone();
             let (feedback, returned) = mpsc::channel();
-            let overflow = Arc::new(AtomicBool::new(false));
-            let reset = overflow.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = stop.clone();
             let settings = self.settings;
             match thread::Builder::new()
                 .name("piulink-gamepads".into())
-                .spawn(move || run(settings, pending, feedback, reset, stopped))
+                .spawn(move || run(settings, pending, feedback, stopped))
             {
                 Ok(thread) => {
                     self.worker = Some(Worker {
-                        input: Some(input),
+                        input,
                         feedback: returned,
-                        overflow,
                         stop,
                         thread: Some(thread),
                     })
@@ -252,16 +353,7 @@ impl Gamepads {
             }
         }
         let worker = self.worker.as_ref().unwrap();
-        match worker.input.as_ref().unwrap().try_send((index, event)) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(_)) => {
-                // Overflow should never leave a pressed button latched.
-                worker.overflow.store(true, Ordering::Release);
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                self.worker.take();
-            }
-        }
+        worker.input.push(index, event);
     }
     pub fn feedback(&self) -> Option<Feedback> {
         self.worker.as_ref()?.feedback.try_recv().ok()
@@ -284,6 +376,7 @@ enum Device {
 
 struct Pad {
     device: Device,
+    arrival: Arrival,
     state: State,
     motors: [u8; 2],
     color: [u8; 3],
@@ -295,6 +388,46 @@ struct Pad {
 }
 
 impl Pad {
+    fn allocate(
+        slot: usize,
+        connection: &mut Option<Client>,
+        settings: Settings,
+        arrival: Arrival,
+    ) -> Result<Self> {
+        let usb_pad = || {
+            crate::usb_gamepad::DualSense::open(slot)
+                .map(|pad| Self::with_device(Device::DualSense(pad)))
+        };
+        if settings.model == Model::DualSense {
+            return usb_pad();
+        }
+        let prefer_usb = arrival.prefers_usb(settings);
+        let attempted = prefer_usb && crate::usb_gamepad::available();
+        if attempted {
+            if let Ok(pad) = usb_pad() {
+                return Ok(pad);
+            }
+        }
+        let vigem = (|| -> Result<Self> {
+            if connection.is_none() {
+                *connection = Some(Client::connect()?);
+            }
+            Self::open(
+                connection.as_ref().unwrap(),
+                settings.dualshock(arrival.kind, arrival.capabilities),
+            )
+        })();
+        if vigem.is_err()
+            && settings.model == Model::Auto
+            && !attempted
+            && crate::usb_gamepad::available()
+        {
+            if let Ok(pad) = usb_pad() {
+                return Ok(pad);
+            }
+        }
+        vigem
+    }
     fn open(bus: &Client, ds4: bool) -> Result<Self> {
         let timeout = Duration::from_secs(1);
         let device = if ds4 {
@@ -325,6 +458,7 @@ impl Pad {
     fn with_device(device: Device) -> Self {
         Self {
             device,
+            arrival: Arrival::default(),
             state: State::default(),
             motors: [0; 2],
             color: [0; 3],
@@ -392,6 +526,10 @@ impl Pad {
                 self.state = state;
             }
             _ => {
+                if let Device::DualSense(target) = &self.device {
+                    self.gone |= !target.send_event(event, self.arrival.capabilities);
+                    return;
+                }
                 let Device::DualShock { state, .. } = &mut self.device else {
                     return;
                 };
@@ -423,7 +561,30 @@ impl Pad {
             self.send(settings, now);
         }
     }
+    fn announce_motion(&self, index: u16, output: &mpsc::Sender<Feedback>) {
+        for (kind, flag) in [(1, 0x10), (2, 0x20)] {
+            let enabled = match &self.device {
+                Device::DualShock { .. } => true,
+                Device::DualSense(target) => {
+                    target.extended() && self.arrival.capabilities & flag != 0
+                }
+                Device::Xbox { .. } => false,
+            };
+            if enabled {
+                let _ = output.send(Feedback::Motion { index, kind });
+            }
+        }
+    }
+
     fn feedback(&mut self, index: u16, output: &mpsc::Sender<Feedback>) {
+        let native = matches!(self.device, Device::DualSense(_));
+        if let Device::DualSense(target) = &self.device {
+            if let Some(effects) = target.adaptive_triggers(index) {
+                if self.arrival.dualsense() {
+                    let _ = output.send(effects);
+                }
+            }
+        }
         for _ in 0..4 {
             let message = match &self.device {
                 Device::DualSense(target) => target.feedback(),
@@ -444,11 +605,16 @@ impl Pad {
             let Some((motors, color)) = message else {
                 break;
             };
-            if motors != self.motors {
+            if motors != self.motors
+                && (!native || !self.arrival.announced || self.arrival.capabilities & 2 != 0)
+            {
                 let _ = output.send(Feedback::Rumble { index, motors });
                 self.motors = motors;
             }
-            if let Some(color) = color.filter(|color| *color != self.color) {
+            if let Some(color) = color.filter(|color| {
+                *color != self.color
+                    && (!native || !self.arrival.announced || self.arrival.capabilities & 0x80 != 0)
+            }) {
                 let _ = output.send(Feedback::Light { index, color });
                 self.color = color;
             }
@@ -463,10 +629,17 @@ mod tests {
     #[test]
     fn touch_capability_requires_a_reachable_virtual_controller_driver() {
         let auto = Settings::read("gamepad=auto");
-        assert_eq!(auto.touch_feature_flags(|| false), 0);
-        assert_eq!(auto.touch_feature_flags(|| true), 2);
+        assert_eq!(auto.touch_feature_flags(|| false, || false), 0);
+        assert_eq!(auto.touch_feature_flags(|| true, || false), 2);
+        assert_eq!(auto.touch_feature_flags(|| false, || true), 2);
         for config in ["gamepad=x360", "controller=disabled"] {
-            assert_eq!(Settings::read(config).touch_feature_flags(|| panic!("probe unnecessary")), 0);
+            assert_eq!(
+                Settings::read(config).touch_feature_flags(
+                    || panic!("probe unnecessary"),
+                    || panic!("probe unnecessary")
+                ),
+                0
+            );
         }
     }
 
@@ -477,9 +650,13 @@ mod tests {
         assert!(slot.observe(Event::Arrive { kind: 2, capabilities: 0x0438 }));
         // A failed first allocation leaves no Pad. A State message carries no type.
         assert!(slot.observe(Event::State(State::default())));
+        assert!(slot.dualsense());
+        assert!(slot.prefers_usb(settings));
+        assert!(!slot.prefers_usb(Settings::read("gamepad=x360")));
         assert!(settings.dualshock(slot.kind, slot.capabilities));
         assert!(!slot.observe(Event::Remove));
         assert!(slot.observe(Event::State(State::default())));
+        assert!(!slot.dualsense());
         assert!(!settings.dualshock(slot.kind, slot.capabilities));
     }
 
@@ -501,7 +678,11 @@ mod tests {
         let host = Settings::read("gamepad=x360");
         assert!(host.for_client(Some("ds4")).dualshock(1, 0));
         assert!(host.for_client(Some("ds5")).model == Model::DualSense);
-        assert_eq!(host.for_client(Some("ds5")).touch_feature_flags(|| panic!("DS5 has no touch producer")), 0);
+        assert_eq!(
+            host.for_client(Some("ds5"))
+                .touch_feature_flags(|| panic!("DS5 does not use ViGEm"), || true),
+            2
+        );
         assert!(!host.for_client(None).dualshock(2, 0));
         let fixed = Settings::read("gamepad=ds4\nclient_gamepad_override=disabled");
         assert!(fixed.for_client(Some("x360")).dualshock(1, 0));
@@ -529,6 +710,120 @@ mod tests {
                 0x19, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29
             ]
         );
+    }
+
+    #[test]
+    fn sustained_input_during_attach_preserves_identity_release_and_neutral_state() {
+        let q = InputQueue::default();
+        q.push(
+            6,
+            Event::Arrive {
+                kind: 2,
+                capabilities: 0x400,
+            },
+        );
+        q.push(
+            6,
+            Event::State(State {
+                buttons: 0x1000,
+                ..Default::default()
+            }),
+        );
+        q.push(
+            5,
+            Event::Arrive {
+                kind: 1,
+                capabilities: 0,
+            },
+        );
+        q.push(5, Event::Remove);
+        for _ in 0..2000 {
+            q.push(
+                6,
+                Event::Motion {
+                    kind: 2,
+                    axes: [1.; 3],
+                },
+            );
+        }
+        q.push(6, Event::State(State::default()));
+        let pending = q.events.lock().unwrap();
+        assert!(pending.len() <= 128);
+        assert!(pending.iter().any(|e| matches!(
+            e,
+            (
+                6,
+                Event::Arrive {
+                    capabilities: 0x400,
+                    ..
+                }
+            )
+        )));
+        assert!(!pending
+            .iter()
+            .any(|e| matches!(e, (6, Event::Remove) | (5, Event::Arrive { .. }))));
+        assert!(pending.iter().any(|e| matches!(e, (5, Event::Remove))));
+        assert!(matches!(pending.back(),Some((6,Event::State(s))) if s.buttons==0));
+    }
+
+    #[test]
+    fn native_dualsense_delivers_only_negotiated_input_and_feedback() {
+        for enabled in [false, true] {
+            crate::usb_gamepad::tests::extended_roundtrip(
+                |target| {
+                    let mut pad = Pad::with_device(Device::DualSense(target));
+                    pad.arrival = Arrival {
+                        announced: true,
+                        kind: 2,
+                        capabilities: if enabled { 0x04fa } else { 0 },
+                    };
+                    let settings = Settings::default();
+                    pad.apply(
+                        Event::Touch {
+                            kind: 1,
+                            id: 19,
+                            xy: [0.25, 0.75],
+                        },
+                        settings,
+                    );
+                    pad.apply(
+                        Event::Motion {
+                            kind: 2,
+                            axes: [3., 4., 5.],
+                        },
+                        settings,
+                    );
+                    pad.apply(
+                        Event::Battery {
+                            kind: 3,
+                            percentage: 72,
+                        },
+                        settings,
+                    );
+                    let (send, recv) = mpsc::channel();
+                    pad.announce_motion(7, &send);
+                    pad.feedback(7, &send);
+                    let messages: Vec<_> = recv.try_iter().map(Feedback::payload).collect();
+                    if !enabled {
+                        assert!(messages.is_empty());
+                        return;
+                    }
+                    assert_eq!(
+                        messages.iter().map(|m| m.0).collect::<Vec<_>>(),
+                        [0x5501, 0x5501, 0x5503, 0x010b, 0x5502]
+                    );
+                    assert_eq!(messages[0].1[4], 1);
+                    assert_eq!(messages[1].1[4], 2);
+                    let effect = messages[2].1;
+                    assert_eq!(&effect[..5], &[7, 0, 12, 0xa0, 0xab]);
+                    assert_eq!(&effect[5..15], &(0xa1..=0xaa).collect::<Vec<_>>());
+                    assert_eq!(&effect[15..25], &(0xac..=0xb5).collect::<Vec<_>>());
+                    pad.feedback(7, &send);
+                    assert!(recv.try_recv().is_err());
+                },
+                enabled,
+            );
+        }
     }
 
     #[test]
@@ -670,15 +965,28 @@ mod tests {
 
 #[derive(Clone, Copy, Default)]
 struct Arrival {
+    announced: bool,
     kind: u8,
     capabilities: u16,
 }
 
 impl Arrival {
+    fn dualsense(self) -> bool {
+        self.kind == 2 && self.capabilities & (0x0200 | 0x0400) != 0
+    }
+
+    fn prefers_usb(self, settings: Settings) -> bool {
+        settings.model == Model::Auto && self.dualsense()
+    }
+
     fn observe(&mut self, event: Event) -> bool {
         match event {
             Event::Arrive { kind, capabilities } => {
-                *self = Self { kind, capabilities };
+                *self = Self {
+                    kind,
+                    capabilities,
+                    announced: true,
+                };
                 true
             }
             Event::State(_) => true,
@@ -701,9 +1009,8 @@ fn release_vigem(pads: &mut [Option<Pad>]) {
 
 fn run(
     settings: Settings,
-    queue: mpsc::Receiver<(usize, Event)>,
+    queue: Arc<InputQueue>,
     output: mpsc::Sender<Feedback>,
-    overflow: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
     let mut pads: [Option<Pad>; MAX_PADS] = std::array::from_fn(|_| None);
@@ -711,53 +1018,48 @@ fn run(
     let mut connection = None;
     let mut failed_until = [None; MAX_PADS];
     while !stop.load(Ordering::Acquire) {
-        if overflow.swap(false, Ordering::AcqRel) {
-            pads.fill_with(|| None);
-            // The dropped event may have detached or replaced a slot.
-            arrivals.fill(Arrival::default());
-            while queue.try_recv().is_ok() {}
-        }
-        match queue.recv_timeout(Duration::from_millis(8)) {
-            Ok((index, Event::Remove)) => {
+        match queue.next(&stop) {
+            Some((index, Event::Remove)) => {
+                failed_until[index] = None;
                 pads[index].take();
                 arrivals[index].observe(Event::Remove);
             }
-            Ok((index, event)) => {
+            Some((index, event)) => {
                 let arrival = &mut arrivals[index];
+                let first_arrival = !arrival.announced && matches!(event, Event::Arrive { .. });
                 let attach = arrival.observe(event);
+                // A state packet may provision a legacy pad before full arrival metadata.
+                // Keep it usable if the preferred native device cannot be attached.
+                if first_arrival && arrival.prefers_usb(settings) {
+                    if let Some(pad) = pads[index].as_mut() {
+                        if !matches!(pad.device, Device::DualSense(_))
+                            && crate::usb_gamepad::available()
+                        {
+                            if let Ok(native) = crate::usb_gamepad::DualSense::open(index) {
+                                let mut next = Pad::with_device(Device::DualSense(native));
+                                next.state = pad.state;
+                                next.send(settings, Instant::now());
+                                *pad = next;
+                            }
+                        }
+                    }
+                }
+                if let Some(pad) = pads[index].as_mut() {
+                    if first_arrival && matches!(pad.device, Device::DualSense(_)) {
+                        pad.arrival = *arrival;
+                        pad.announce_motion(index as u16, &output);
+                    }
+                }
                 let now = Instant::now();
                 if attach && pads[index].is_none() && failed_until[index].is_none_or(|until| now >= until)
                 {
-                    let ds4 = settings.dualshock(arrival.kind, arrival.capabilities);
-                    let opened = (|| -> Result<Pad> {
-                        if settings.model == Model::DualSense {
-                            return Ok(Pad::with_device(Device::DualSense(crate::usb_gamepad::DualSense::open(index)?)));
-                        }
-                        if connection.is_none() {
-                            match Client::connect() {
-                                Ok(client) => connection = Some(client),
-                                Err(_) if settings.model == Model::Auto && crate::usb_gamepad::available() => {
-                                    return Ok(Pad::with_device(Device::DualSense(crate::usb_gamepad::DualSense::open(index)?)));
-                                }
-                                Err(error) => return Err(error.into()),
-                            }
-                        }
-                        Pad::open(connection.as_ref().unwrap(), ds4)
-                    })();
-                    match opened {
+                    match Pad::allocate(index, &mut connection, settings, *arrival) {
                         Ok(mut pad) => {
                             failed_until[index] = None;
-                            let motion = matches!(pad.device, Device::DualShock { .. });
+                            pad.arrival = *arrival;
                             pad.send(settings, Instant::now());
+                            pad.announce_motion(index as u16, &output);
                             pads[index] = Some(pad);
-                            if motion {
-                                for kind in [1, 2] {
-                                    let _ = output.send(Feedback::Motion {
-                                        index: index as u16,
-                                        kind,
-                                    });
-                                }
-                            }
                         }
                         Err(error) => {
                             if matches!(
@@ -777,8 +1079,7 @@ fn run(
                     pad.apply(event, settings);
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            None => {}
         }
         let now = Instant::now();
         let mut reconnect = false;

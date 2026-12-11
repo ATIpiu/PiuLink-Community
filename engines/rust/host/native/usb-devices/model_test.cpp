@@ -96,10 +96,49 @@ void controller_case(bool replaced){
     model.pad(0x1001,255,32,-32768,32767,32767,-32768);
     auto input=peer.submit(4,true,64);
     check(input.size()==64 && input[0]==1 && input[1]==0 && input[2]==0 && input[3]==255 && input[4]==255 && input[5]==255 && input[8]==0x20,"buttons/hat/triggers/axes");
+    check(input[33]==0x80 && input[37]==0x80,"no phantom touch at attach");
+    model.touch(1,42,0.5f,1.f); model.touch(1,170,1.f,0.f);
+    model.motion(1,0.f,9.80665f,0.f); model.motion(2,-10.f,0.f,10.f);
+    model.battery(3,75);
+    auto read_extended = [&] {
+        const auto bytes = peer.submit(4,true,64);
+        AlkDs5ExtendedInput decoded{};
+        decoded.struct_size=sizeof(decoded); decoded.abi=ALK_DS5_CORE_ABI_VERSION;
+        check(alk_ds5_parse_input_report_ex(bytes.data(),bytes.size(),&decoded)==ALK_DS5_OK,"extended HID input decode");
+        return decoded;
+    };
+    auto extended=read_extended();
+    check(extended.touch[0].active && extended.touch[1].active &&
+        extended.touch[0].contact_id!=extended.touch[1].contact_id &&
+        extended.touch[0].x==960 && extended.touch[0].y==943 && extended.touch[1].x==1920,"two independent contacts");
+    check(extended.motion.gyro[0]==-164 && extended.motion.gyro[2]==164 &&
+        extended.motion.accelerometer[1]==8192 && extended.motion.sensor_timestamp!=0,"motion units and sensor clock");
+    check(extended.battery.level_steps==8 && extended.battery.charging_state==1,"charging battery");
+    model.touch(2,42,0.f,0.f); model.touch(3,170,.25f,.5f);
+    extended=read_extended();
+    check(!extended.touch[0].active && extended.touch[1].active && extended.touch[1].x==480,"move and independent release");
+    model.touch(7,0,0.f,0.f); model.battery(5,255); extended=read_extended();
+    check(!extended.touch[1].active && extended.battery.full && extended.battery.level_steps==10,"cancel and full charge");
     std::vector<uint8_t> out(48);out[0]=2;out[1]=1;out[2]=4;out[3]=17;out[4]=99;out[45]=6;out[46]=7;out[47]=8;
     peer.submit(3,false,out.size(),{},out);
     std::array<uint8_t,5> feedback{};check(model.feedback(feedback.data()) && feedback==std::array<uint8_t,5>{17,99,6,7,8},"rumble/RGB");
     check(!model.feedback(feedback.data()),"feedback consumed once");
+    std::array<uint8_t,23> effects{};
+    check(!model.triggers(effects.data()),"motor and light output do not set trigger flags");
+    out.assign(48,0); out[0]=2; out[1]=8;
+    for (unsigned i=0; i<11; ++i) out[22+i]=uint8_t(0xa0+i);
+    peer.submit(3,false,out.size(),{},out);
+    out[1]=4; for (unsigned i=0; i<11; ++i) out[11+i]=uint8_t(0xb0+i);
+    peer.submit(3,false,out.size(),{},out);
+    check(model.triggers(effects.data()) && effects[0]==12 &&
+        std::equal(effects.begin()+1,effects.begin()+12,out.begin()+22) &&
+        std::equal(effects.begin()+12,effects.end(),out.begin()+11),"coalesced side-specific raw effects");
+    check(!model.feedback(feedback.data()) && !model.triggers(effects.data()),"independent feedback consumed once");
+    peer.submit(3,false,out.size(),{},out); check(!model.triggers(effects.data()),"unchanged effect suppressed");
+    out[1]=8; std::fill_n(out.begin()+22,11,0);
+    peer.submit(0,false,out.size(),{0x21,9,2,2,0,0,48,0},out);
+    check(model.triggers(effects.data()) && effects[0]==8 &&
+        std::all_of(effects.begin()+1,effects.begin()+12,[](auto v){return v==0;}),"left-only SET_REPORT clear");
     peer.replaced=replaced;t.detach();check(peer.detaches==(replaced?0u:1u),"preserve replacement port owner");
 }
 }
@@ -109,7 +148,7 @@ int main(){
         auto flags=piulink_usb_probe();
         check(!piulink_usb_open(9,0) && !piulink_usb_open(1,16),"invalid devices declined");
         if(!flags)check(!piulink_usb_open(1,0) && !piulink_usb_open(2,0),"unavailable driver");
-        std::printf("PASS localhost USB/IP import, UAC1 demand, 500 Hz PCM and full-ring recovery; DS5 input and rumble/RGB; owned detach, reused port preserved; actual machine probe=%u\n",flags);
+        std::printf("PASS localhost USB/IP import, UAC1 demand, 500 Hz PCM and full-ring recovery; DS5 two contacts, gyro, accel, battery, raw trigger effects, rumble/RGB; owned detach, reused port preserved; actual machine probe=%u\n",flags);
         return 0;
     } catch(const std::exception &e){std::fprintf(stderr,"FAILED: %s\n",e.what());return 1;}
 }

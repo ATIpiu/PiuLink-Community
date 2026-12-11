@@ -1,4 +1,5 @@
-use crate::gamepad_report::State;
+use crate::gamepad::Feedback;
+use crate::gamepad_report::{Event, State};
 use anyhow::{anyhow, Result};
 use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr::NonNull, sync::OnceLock};
 use windows_sys::Win32::{
@@ -9,7 +10,15 @@ use windows_sys::Win32::{
     },
 };
 
+struct Extended {
+    touch: unsafe extern "C" fn(*mut c_void, u8, u32, f32, f32) -> i32,
+    motion: unsafe extern "C" fn(*mut c_void, u8, f32, f32, f32) -> i32,
+    battery: unsafe extern "C" fn(*mut c_void, u8, u8) -> i32,
+    triggers: unsafe extern "C" fn(*mut c_void, *mut u8) -> i32,
+}
+
 struct Api {
+    extended: Option<Extended>,
     probe: unsafe extern "C" fn() -> u32,
     open: unsafe extern "C" fn(u32, u32) -> *mut c_void,
     alive: unsafe extern "C" fn(*mut c_void) -> i32,
@@ -41,6 +50,14 @@ fn api() -> Option<&'static Api> {
             }
             let loaded = (|| {
                 Some(Api {
+                    extended: (|| {
+                        Some(Extended {
+                            touch: symbol!("piulink_usb_pad_touch"),
+                            motion: symbol!("piulink_usb_pad_motion"),
+                            battery: symbol!("piulink_usb_pad_battery"),
+                            triggers: symbol!("piulink_usb_pad_triggers"),
+                        })
+                    })(),
                     probe: symbol!("piulink_usb_probe"),
                     open: symbol!("piulink_usb_open"),
                     alive: symbol!("piulink_usb_alive"),
@@ -61,6 +78,10 @@ fn api() -> Option<&'static Api> {
 
 pub fn available() -> bool {
     api().is_some_and(|api| (unsafe { (api.probe)() } & 2) != 0)
+}
+
+pub fn supports_extended_input() -> bool {
+    api().is_some_and(|api| api.extended.is_some() && (unsafe { (api.probe)() } & 2) != 0)
 }
 
 pub struct DualSense {
@@ -85,6 +106,56 @@ impl DualSense {
             (self.api.update)(self.handle.as_ptr(), state.buttons, lt, rt, lx, ly, rx, ry) == 1
         }
     }
+    pub fn extended(&self) -> bool {
+        self.api.extended.is_some()
+    }
+
+    pub fn send_event(&self, event: Event, capabilities: u16) -> bool {
+        let Some(api) = &self.api.extended else {
+            return true;
+        };
+        let raw = self.handle.as_ptr();
+        unsafe {
+            match event {
+                Event::Touch {
+                    kind,
+                    id,
+                    xy: [x, y],
+                } if capabilities & 8 != 0 => (api.touch)(raw, kind, id, x, y) == 1,
+                Event::Motion {
+                    kind,
+                    axes: [x, y, z],
+                } if (kind == 1 && capabilities & 0x10 != 0)
+                    || (kind == 2 && capabilities & 0x20 != 0) =>
+                {
+                    (api.motion)(raw, kind, x, y, z) == 1
+                }
+                Event::Battery { kind, percentage } if capabilities & 0x40 != 0 => {
+                    (api.battery)(raw, kind, percentage) == 1
+                }
+                _ => true,
+            }
+        }
+    }
+
+    pub fn adaptive_triggers(&self, index: u16) -> Option<Feedback> {
+        let api = self.api.extended.as_ref()?;
+        let mut raw = [0u8; 23];
+        if unsafe { (api.triggers)(self.handle.as_ptr(), raw.as_mut_ptr()) } != 1
+            || raw[0] & 0x0c == 0
+        {
+            return None;
+        }
+        Some(Feedback::AdaptiveTriggers {
+            index,
+            event_flags: raw[0] & 0x0c,
+            type_left: raw[1],
+            left: raw[2..12].try_into().unwrap(),
+            type_right: raw[12],
+            right: raw[13..23].try_into().unwrap(),
+        })
+    }
+
     pub fn feedback(&self) -> Option<([u8; 2], Option<[u8; 3]>)> {
         let mut data = [0; 5];
         if unsafe { (self.api.feedback)(self.handle.as_ptr(), data.as_mut_ptr()) } == 1 {
@@ -104,7 +175,7 @@ impl Drop for DualSense {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[derive(Default)]
@@ -112,6 +183,10 @@ mod tests {
         last: Option<State>,
         closed: bool,
         feedback_pending: bool,
+        trigger_pending: bool,
+        touched: Option<(u8, u32, f32, f32)>,
+        moved: Option<(u8, f32, f32, f32)>,
+        charge: Option<(u8, u8)>,
     }
 
     unsafe extern "C" fn probe() -> u32 {
@@ -150,7 +225,63 @@ mod tests {
     unsafe extern "C" fn close(handle: *mut c_void) {
         (*handle.cast::<Fixture>()).closed = true;
     }
+    unsafe extern "C" fn touch(p: *mut c_void, kind: u8, id: u32, x: f32, y: f32) -> i32 {
+        (*p.cast::<Fixture>()).touched = Some((kind, id, x, y));
+        1
+    }
+    unsafe extern "C" fn motion(p: *mut c_void, kind: u8, x: f32, y: f32, z: f32) -> i32 {
+        (*p.cast::<Fixture>()).moved = Some((kind, x, y, z));
+        1
+    }
+    unsafe extern "C" fn battery(p: *mut c_void, kind: u8, percentage: u8) -> i32 {
+        (*p.cast::<Fixture>()).charge = Some((kind, percentage));
+        1
+    }
+    unsafe extern "C" fn triggers(p: *mut c_void, out: *mut u8) -> i32 {
+        if !std::mem::take(&mut (*p.cast::<Fixture>()).trigger_pending) {
+            return 0;
+        }
+        let mut raw = [0u8; 23];
+        raw[0] = 12;
+        for (index, b) in raw[1..].iter_mut().enumerate() {
+            *b = 0xa0 + index as u8;
+        }
+        out.copy_from_nonoverlapping(raw.as_ptr(), raw.len());
+        1
+    }
+
+    pub(crate) fn extended_roundtrip(run: impl FnOnce(DualSense), enabled: bool) {
+        static EXTENDED_API: Api = Api {
+            extended: Some(Extended {
+                touch,
+                motion,
+                battery,
+                triggers,
+            }),
+            probe,
+            open,
+            alive,
+            update,
+            feedback,
+            close,
+        };
+        let mut fixture = Fixture {
+            trigger_pending: true,
+            feedback_pending: true,
+            ..Default::default()
+        };
+        run(DualSense {
+            api: &EXTENDED_API,
+            handle: NonNull::from(&mut fixture).cast(),
+        });
+        assert_eq!(fixture.touched, enabled.then_some((1, 19, 0.25, 0.75)));
+        assert_eq!(fixture.moved, enabled.then_some((2, 3., 4., 5.)));
+        assert_eq!(fixture.charge, enabled.then_some((3, 72)));
+        assert!(fixture.closed);
+    }
+
     static API: Api = Api {
+        extended: None,
         probe,
         open,
         alive,

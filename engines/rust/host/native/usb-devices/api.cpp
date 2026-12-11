@@ -106,4 +106,24 @@ int32_t piulink_usb_feedback(void *p,uint8_t out[5]) {
     auto lease=static_cast<device_lease*>(p);
     try { return out && piulink_usb_alive(p) && lease->pad && lease->pad->feedback(out); } catch (...) { return 0; }
 }
+namespace {
+template<typename Function> int32_t with_pad(void *p, Function call) {
+    auto *lease = static_cast<device_lease*>(p);
+    try {
+        return lease && lease->pad && lease->alive() && call(*lease->pad);
+    } catch (...) { return 0; }
+}
+}
+int32_t piulink_usb_pad_touch(void *p,uint8_t event,uint32_t pointer,float x,float y) {
+    return with_pad(p,[&](auto &pad) { pad.touch(event,pointer,x,y); return true; });
+}
+int32_t piulink_usb_pad_motion(void *p,uint8_t kind,float x,float y,float z) {
+    return with_pad(p,[&](auto &pad) { pad.motion(kind,x,y,z); return true; });
+}
+int32_t piulink_usb_pad_battery(void *p,uint8_t kind,uint8_t percentage) {
+    return with_pad(p,[&](auto &pad) { pad.battery(kind,percentage); return true; });
+}
+int32_t piulink_usb_pad_triggers(void *p,uint8_t out[23]) {
+    return out && with_pad(p,[&](auto &pad) { return pad.triggers(out); });
+}
 void piulink_usb_close(void *p) { delete static_cast<device_lease*>(p); }
