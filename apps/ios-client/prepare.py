@@ -110,8 +110,13 @@ def main():
         apply_patch("bonjour-lan-probe")
         apply_patch("paired-lan-port-recovery")
         apply_patch("dualsense-capability")
+        import plistlib
+        info = checkout / "Limelight/Limelight-Info.plist"
+        info_data = plistlib.loads(info.read_bytes())
+        info_data["NSMicrophoneUsageDescription"] = "点按共享麦克风后，PiuLink 将本机声音发送给当前配对的串流主机。"
+        info.write_bytes(plistlib.dumps(info_data, sort_keys=False))
         for name in ("PLAndroidTheme.h", "PLAndroidHome.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
-                     "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m",
+                     "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m", "PLHostDevices.h", "PLHostDevices.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m",
                      "PLPictureInPicture.h", "PLPreparedResume.h", "PLSendFile.h", "PLMatteWebHome.h", "PLMatteWebActions.inc"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
@@ -137,6 +142,7 @@ def main():
                    line.replace("PLUpdate.m", "PLKeyMappings.m").replace("504C55504454", "504C4B45594D"),
                    line.replace("PLUpdate.m", "PLMobileBridge.m").replace("504C55504454", "504C4D4F424C"),
                    line.replace("PLUpdate.m", "PLStreamEngine.m").replace("504C55504454", "504C5354524D"),
+                   line.replace("PLUpdate.m", "PLHostDevices.m").replace("504C55504454", "504C48444556"),
                    line.replace("PLUpdate.m", "PLInviteScanner.m").replace("504C55504454", "504C51525343")]
                   if "PLUpdate.m" in line else [line])]
         # Set the iOS build number in the editable project as well as CI.
@@ -218,6 +224,7 @@ def main():
         )
         stream_vc.write_bytes(vc_text.encode("utf-8"))
         apply_patch("live-session-video-mode")
+        apply_patch("host-devices")
         if not args.sources_only:
             if sys.platform != "darwin":
                 parser.error("Building the iOS transport requires Xcode. Use --sources-only to inspect the sources.")

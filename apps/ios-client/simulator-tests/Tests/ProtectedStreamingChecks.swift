@@ -43,6 +43,12 @@ final class ProtectedStreamingChecks: XCTestCase {
 
         let streamMenu = app.buttons["piulink.stream.menu"].firstMatch
         XCTAssertTrue(streamMenu.waitForExistence(timeout: 35), app.debugDescription)
+        streamMenu.tap()
+        app.buttons["piulink.stream.tab.input"].tap()
+        let microphone = app.buttons["piulink.stream.microphone"]
+        XCTAssertTrue(microphone.waitForExistence(timeout: 10))
+        XCTAssertEqual(microphone.label, "共享本机麦克风")
+        app.buttons["piulink.stream.close"].tap()
         // Touch the stream until the headless Host acknowledges the real control packet.
         // The runner independently checks the first video and non-silent audio callbacks.
         for _ in 0..<10 {
