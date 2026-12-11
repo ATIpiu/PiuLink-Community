@@ -37,7 +37,7 @@ if (args.FirstOrDefault() == "stream" && Environment.GetEnvironmentVariable("PIU
     }
     if (helperMode == "missing-pipe") await Task.Delay(Timeout.InfiniteTimeSpan);
     if (Environment.GetEnvironmentVariable("PIULINK_TEST_CODEC_RECORD") is { } resultPath)
-        await File.WriteAllTextAsync(resultPath, Environment.GetEnvironmentVariable("PIULINK_CODEC_POLICY") ?? "");
+        await File.WriteAllTextAsync(resultPath, $"{Environment.GetEnvironmentVariable("PIULINK_CODEC_POLICY")}|{Environment.GetEnvironmentVariable("PIULINK_HOST_GAMEPAD")}");
     if (Environment.GetEnvironmentVariable("PIULINK_TEST_AUTO_RATE_RECORD") is { } autoRatePath)
         await File.WriteAllTextAsync(autoRatePath,
             Environment.GetEnvironmentVariable("PIULINK_AUTO_BITRATE_HOLD_QUALITY_ON_LOSS") ?? "<missing>");
@@ -57,6 +57,7 @@ if (args is ["--game-stream-shutdown"])
 if (args is ["--linux-pulse-microphone-loopback"])
 {
     await GameStreamHostProbeTests.MicrophoneLoopback(null, linuxPulse: true);
+    await GameStreamHostProbeTests.MicrophoneLoopback(null, linuxPulse: true, backend: "usbip");
     Console.WriteLine("Private PulseAudio capture, 500 Hz PCM, paired TLS/ACK and recording cancellation passed.");
     return 0;
 }
@@ -90,7 +91,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Direct GameStream cancel keeps the paired HTTPS route and confirms idle", CompanionTests.VerifyGameStreamShutdown),
     ("Direct GameStream app list uses the paired HTTPS route", CompanionTests.VerifyGameStreamAppList),
     ("Headless GameStream probe reads only the existing paired identity and HTTPS app list", GameStreamHostProbeTests.Run),
-    ("Qt child receives the selected codec policy", TestQtCodecEnvironment),
+    ("Qt child receives the selected codec and validated per-host gamepad policy", TestQtCodecEnvironment),
     ("Local protected device signer is used only when the established Qt signer fails", TestProtectedDeviceSigner),
     ("External Qt receives only the lease selected for its exact endpoint", TestExternalDisplayLease),
     ("Loss hold setting remains opt-in across saved profiles and reaches Qt", TestHoldQualityOnLossSetting),
@@ -184,6 +185,8 @@ static async Task TestQtCodecEnvironment()
     var result = Path.Combine(Path.GetTempPath(), "piulink-codec-" + Guid.NewGuid().ToString("N"));
     var previous = Environment.GetEnvironmentVariable("PIULINK_TEST_CODEC_RECORD");
     var previousMode = Environment.GetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER");
+    var inheritedGamepad = Environment.GetEnvironmentVariable("PIULINK_HOST_GAMEPAD");
+    Environment.SetEnvironmentVariable("PIULINK_HOST_GAMEPAD", "ds4");
     Environment.SetEnvironmentVariable("PIULINK_TEST_CODEC_RECORD", result);
     Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", "pipe-ready");
     try
@@ -191,8 +194,9 @@ static async Task TestQtCodecEnvironment()
         var engine = new MoonlightQtCommandService(Path.Combine(AppContext.BaseDirectory,
             "PiuLink.Client.Core.Tests" + (OperatingSystem.IsWindows() ? ".exe" : "")));
         var profile = StreamProfile.Default with { Resolution = "1920x1080", VideoCodec = "auto" };
-        foreach (var (host, settings, expected) in new[] { ("100.64.0.10", profile, "efficiency"),
-                 ("192.168.1.10", profile, "balanced"), ("100.64.0.10", profile with { VideoCodec = "H.264" }, "balanced") })
+        foreach (var (host, settings, expected) in new[] { ("100.64.0.10", profile, "efficiency|"),
+                 ("192.168.1.10", profile with { HostGamepad = "ds5" }, "balanced|ds5"),
+                 ("100.64.0.10", profile with { VideoCodec = "H.264", HostGamepad = "unsupported" }, "balanced|") })
         {
             await using var child = await engine.LaunchStreamAsync(HostEndpoint.Parse(host), "Desktop", settings);
             Equal(expected, await File.ReadAllTextAsync(result));
@@ -200,6 +204,7 @@ static async Task TestQtCodecEnvironment()
     }
     finally
     {
+        Environment.SetEnvironmentVariable("PIULINK_HOST_GAMEPAD", inheritedGamepad);
         Environment.SetEnvironmentVariable("PIULINK_TEST_CODEC_RECORD", previous);
         Environment.SetEnvironmentVariable("PIULINK_TEST_STREAM_HELPER", previousMode);
         File.Delete(result);

@@ -154,9 +154,13 @@ internal static class GameStreamHostProbeTests
         await Task.WhenAll(publicServer, pairedServer);
     }
 
-    public static Task MicrophoneLoopback() => MicrophoneLoopback(null);
+    public static async Task MicrophoneLoopback()
+    {
+        await MicrophoneLoopback(null);
+        await MicrophoneLoopback(null, backend: "usbip");
+    }
 
-    public static async Task MicrophoneLoopback(Stream? recorded, bool linuxPulse = false)
+    public static async Task MicrophoneLoopback(Stream? recorded, bool linuxPulse = false, string backend = "auto")
     {
         if (linuxPulse && (!OperatingSystem.IsLinux() || Environment.GetEnvironmentVariable("PULSE_SOURCE") != "fixture_output.monitor" ||
             Environment.GetEnvironmentVariable("PULSE_SERVER")?.StartsWith("unix:/var/tmp/piulink-client-pulse.", StringComparison.Ordinal) != true))
@@ -193,7 +197,9 @@ internal static class GameStreamHostProbeTests
             while (await reader.ReadLineAsync(token) is { Length: > 0 } line) headers.Add(line);
             if (!headers.Contains("X-PiuLink-Session: " + lease) || !headers.Contains("Upgrade: piulink-microphone-v1"))
                 throw new Exception("Missing active lease or protocol.");
-            await tls.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: piulink-microphone-v1\r\nX-PiuLink-Input: " +
+            if (headers.Contains("X-PiuLink-Microphone-Backend: usbip") != (backend == "usbip")) throw new Exception("Unexpected microphone backend request.");
+            await tls.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: piulink-microphone-v1\r\n" +
+                (backend == "usbip" ? "X-PiuLink-Microphone-Backend: usbip\r\n" : "") + "X-PiuLink-Input: " +
                 Convert.ToBase64String(Encoding.UTF8.GetBytes(device)) + "\r\n\r\n"), token);
             byte[] incoming = new byte[640];
             for (int i = 0; linuxPulse ? toneFrames < 6 || i % 5 != 1 : i < 6; i++)
@@ -231,8 +237,8 @@ internal static class GameStreamHostProbeTests
                 if (name != device || Volatile.Read(ref acceptedFrames) < 1) throw new Exception("Reported sharing before the Host acknowledged.");
                 acks++;
             }
-            if (linuxPulse) await companion.StreamLinuxMicrophoneAsync(control, lease, Acknowledged, stop.Token);
-            else await companion.StreamMicrophoneAsync(control, lease, capture, Acknowledged, token);
+            if (linuxPulse) await companion.StreamLinuxMicrophoneAsync(control, lease, Acknowledged, stop.Token, backend);
+            else await companion.StreamMicrophoneAsync(control, lease, capture, Acknowledged, token, backend);
         }
         catch (Exception) when (linuxPulse && stop.IsCancellationRequested && !token.IsCancellationRequested) { }
         catch (EndOfStreamException) when (!linuxPulse) { }

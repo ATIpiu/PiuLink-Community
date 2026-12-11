@@ -527,6 +527,8 @@ function settings() {
       choice('bitrate','视频码率',s.bitrate,[10000,20000,40000,80000].map(kbps=>[kbps,kbps/1000+' Mbps']))+
       choice('bitrateMode','码率模式',s.bitrateMode,[['fixed','固定'],['balanced','均衡'],['quality','画质优先'],['stable','稳定优先']])+
       choice('codec','视频编码',s.codec,['auto','H.264','HEVC','AV1'])+
+      choice('hostGamepad','主机手柄类型',s.hostGamepad || 'default',[['default','主机默认'],['ds5','DualSense（USB/IP）'],['ds4','DualShock 4'],['x360','Xbox 360']])+
+      choice('hostMicrophone','主机麦克风后端',s.hostMicrophone || 'auto',[['auto','主机默认'],['usbip','USB/IP 麦克风'],['wasapi','Windows 虚拟音频']])+
       toggle('hdr','高动态范围画面（HDR）',s.hdr)+toggle('yuv444','4:4:4 色度采样',s.yuv444))+
       group('音频与输入',
         choice('displayMode','窗口模式',s.displayMode,[['windowed','窗口'],['fullscreen','全屏'],['borderless','无边框']])+

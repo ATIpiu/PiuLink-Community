@@ -16,6 +16,42 @@ def insert(path, anchor, replacement):
         raise ValueError(f"Unrecognized Qt receiver at {path}")
     path.write_bytes(data.replace(anchor, replacement))
 
+def prepare_stream_devices(app):
+    network = app / "backend/nvhttp.cpp"
+    anchor = '    riKeyId = qFromBigEndian(riKeyId);'
+    insert(network, anchor, anchor + """
+    QString gamepadQuery;
+    const QString requested = qEnvironmentVariable("PIULINK_HOST_GAMEPAD");
+    if (!m_ServerCert.isNull() && (requested == "ds5" || requested == "ds4" || requested == "x360")) {
+        try {
+            // Use the same pinned TLS connection as launch. Discovery over plain HTTP
+            // cannot establish supported device modes.
+            QScopedPointer<QNetworkReply> reply(openConnection(m_BaseUrlHttps, "serverinfo", nullptr, FAST_FAIL_TIMEOUT_MS, NVLL_ERROR));
+            if (reply->sslConfiguration().peerCertificate() == m_ServerCert) {
+                const auto caps = QString::fromUtf8(reply->readAll());
+                verifyResponseStatus(caps);
+                if (getXmlString(caps, "PairStatus") == "1" &&
+                    getXmlString(caps, "PiuLinkGamepadModes").split(',').contains(requested)) {
+                    gamepadQuery = "&gamepad=" + requested;
+                }
+            }
+        } catch (...) {
+            qWarning() << "Could not confirm the requested host gamepad mode; using host default";
+        }
+    }""")
+    gamepad = app / "streaming/input/gamepad.cpp"
+    anchor = "        // If this is a PlayStation controller that doesn't have a touchpad button mapped,"
+    # Insert before a stable SDL decision; both native and shared receivers use it.
+    insert(gamepad, anchor, """        if (SDL_GameControllerGetType(state->controller) == SDL_CONTROLLER_TYPE_PS5 &&
+            vendorId == 0x054c && (productId == 0x0ce6 || productId == 0x0df2)) {
+            capabilities |= 0x0400; // Foundation native DualSense identity; no audio claim.
+        }
+
+""" + anchor)
+    anchor = '"&gcpersist="+QString::number(persistGameControllersOnDisconnect ? 1 : 0)+'
+    insert(network, anchor, anchor + "gamepadQuery+")
+
+
 def prepare(root):
     app = root / "app"
     dest = app / "device-access"
@@ -29,6 +65,7 @@ def prepare(root):
         extern int piulinkAccessCommand(const QStringList&);
         return piulinkAccessCommand(app.arguments());
     }""")
+    prepare_stream_devices(app)
     anchor = "                                   LiGetLaunchUrlQueryParameters(),"
     insert(app / "backend/nvhttp.cpp", anchor, """                                   (qEnvironmentVariableIsEmpty("PIULINK_DISPLAY_LEASE") ? QString() :
                                     "&piulinkPrepared=" + QString::fromLatin1(QUrl::toPercentEncoding(qEnvironmentVariable("PIULINK_DISPLAY_LEASE"))))+

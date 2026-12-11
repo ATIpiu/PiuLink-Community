@@ -46,6 +46,8 @@ public sealed partial class MainWindow : Window
     private readonly ComboBox bitrateMode = LabeledOptions(("fixed", "固定"), ("balanced", "自动 · 均衡"),
         ("stable", "自动 · 稳定"), ("quality", "自动 · 画质"));
     private readonly ComboBox displayMode = LabeledOptions(("windowed", "窗口"), ("fullscreen", "全屏"), ("borderless", "无边框窗口"));
+    private readonly ComboBox hostGamepad = LabeledOptions(("default", "主机默认"), ("x360", "Xbox 360"), ("ds4", "DualShock 4"), ("ds5", "DualSense（USB/IP）"));
+    private readonly ComboBox hostMicrophone = LabeledOptions(("auto", "主机默认"), ("wasapi", "Windows 虚拟音频"), ("usbip", "USB/IP 麦克风"));
     private readonly ComboBox codec = LabeledOptions(("auto", "自动"), ("H.264", "H.264（兼容）"), ("HEVC", "HEVC"), ("AV1", "AV1"));
     private readonly ComboBox audioMode = LabeledOptions(("stereo", "立体声"), ("5.1-surround", "5.1 环绕声"), ("7.1-surround", "7.1 环绕声"));
     private readonly CheckBox hdr = new() { Content = "高动态范围画面（HDR）" };
@@ -261,6 +263,7 @@ public sealed partial class MainWindow : Window
             options.Children.Add(Label("声道", audioMode));
             options.Children.Add(Flow(audioOnHost, muteOnBlur));
             options.Children.Add(Flow(desktopMouse, multipleGamepads));
+            options.Children.Add(Flow(Label("主机手柄类型", hostGamepad), Label("主机麦克风后端", hostMicrophone)));
             options.Children.Add(Flow(keyMappingsButton));
             options.Children.Add(sharedRustReceiver);
             options.Children.Add(new TextBlock { Classes = { "hint" },
@@ -1046,7 +1049,7 @@ public sealed partial class MainWindow : Window
             activeClientStreamProcess = process;
             var firstFrame = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             using var liveMode = reportLiveMode && control is not null
-                ? new LiveModeSession(this, host.Id, companion, control, lease!, process.Id, process.StandardOutput, firstFrame) : null;
+                ? new LiveModeSession(this, host.Id, companion, control, lease!, profile.HostMicrophone, process.Id, process.StandardOutput, firstFrame) : null;
             if (bundledMac && liveMode == null)
                 _ = LiveModeSession.ObserveOutputAsync(process.StandardOutput, firstFrame, null, lifetime.Token);
             receiverMayBeRunning = true;
@@ -1094,7 +1097,7 @@ public sealed partial class MainWindow : Window
                 status.Text = $"{EngineName} 正在运行。本次串流设置未能保存。";
                 await LocalLog.WriteAsync("Could not save stream preferences: " + error.Message);
             }
-            await using var linuxMic = OperatingSystem.IsLinux() ? new LinuxMicrophoneSession(this, companion, control, lease, bundledLinux) : null;
+            await using var linuxMic = OperatingSystem.IsLinux() ? new LinuxMicrophoneSession(this, companion, control, lease, bundledLinux, profile.HostMicrophone) : null;
             liveMode?.EnableSaving();
             if (canUseClipboard && control is not null && !string.IsNullOrEmpty(lease))
                 await WaitForStreamWithClipboardAsync(exit, companion.OpenClipboard(control, lease));
@@ -1189,6 +1192,8 @@ public sealed partial class MainWindow : Window
         SelectOption(bitrateMode, profile.AutoBitrate ? profile.AutoBitratePreference : "fixed");
         SelectOption(displayMode, profile.DisplayMode);
         SelectOption(codec, profile.VideoCodec);
+        SelectOption(hostGamepad, profile.HostGamepad);
+        SelectOption(hostMicrophone, profile.HostMicrophone);
         SelectOption(audioMode, profile.AudioConfiguration);
         hdr.IsChecked = profile.EnableHdr;
         yuv444.IsChecked = profile.EnableYuv444;
@@ -1216,6 +1221,8 @@ public sealed partial class MainWindow : Window
             AutoBitratePreference = rate is null or "fixed" ? previous.AutoBitratePreference : rate,
             DisplayMode = OptionValue(displayMode.SelectedItem)!,
             VideoCodec = OptionValue(codec.SelectedItem)!,
+            HostGamepad = OptionValue(hostGamepad.SelectedItem) ?? "default",
+            HostMicrophone = OptionValue(hostMicrophone.SelectedItem) ?? "auto",
             AudioConfiguration = OptionValue(audioMode.SelectedItem)!,
             EnableHdr = hdr.IsChecked == true,
             EnableYuv444 = desktopParity ? yuv444.IsChecked == true : host.StreamSettings?.EnableYuv444 ?? false,

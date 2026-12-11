@@ -43,6 +43,9 @@ public sealed record StreamProfile(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool MacClipboardOptIn { get; init; }
 
+    public string HostGamepad { get; init; } = "default";
+    public string HostMicrophone { get; init; } = "auto";
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool? MacSharedRustReceiver { get; init; }
 

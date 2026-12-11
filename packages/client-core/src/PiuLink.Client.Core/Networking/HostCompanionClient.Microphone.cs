@@ -12,7 +12,7 @@ public sealed partial class HostCompanionClient
     public static bool LinuxMicrophoneCaptureAvailable => OperatingSystem.IsLinux() && File.Exists(LinuxCaptureExecutable);
 
     public async Task StreamLinuxMicrophoneAsync(GameStreamSessionControl control, string lease,
-        Action<string> acknowledged, CancellationToken token)
+        Action<string> acknowledged, CancellationToken token, string backend = "auto")
     {
         token.ThrowIfCancellationRequested();
         if (!LinuxMicrophoneCaptureAvailable)
@@ -32,7 +32,7 @@ public sealed partial class HostCompanionClient
         using var cancelled = token.Register(Stop);
         try
         {
-            await StreamMicrophoneAsync(control, lease, capture.StandardOutput.BaseStream, acknowledged, token).ConfigureAwait(false);
+            await StreamMicrophoneAsync(control, lease, capture.StandardOutput.BaseStream, acknowledged, token, backend).ConfigureAwait(false);
         }
         catch (EndOfStreamException e) when (!token.IsCancellationRequested)
         {
@@ -45,22 +45,27 @@ public sealed partial class HostCompanionClient
         }
     }
 
-    public async Task<bool> SupportsMicrophoneAsync(GameStreamSessionControl control, string lease, CancellationToken token)
+    public async Task<bool> SupportsMicrophoneAsync(GameStreamSessionControl control, string lease, CancellationToken token, string backend = "auto")
     {
         if (!Guid.TryParseExact(lease, "D", out _)) return false;
         using var request = new HttpRequestMessage(HttpMethod.Post, HttpsEndpoint(control.Endpoint, control.CompanionPort, "/v1/displays/input-status"))
-        { Content = JsonContent.Create(new { sessionId = lease, action = "virtualMicrophoneUse" }) };
+        { Content = JsonContent.Create(new { sessionId = lease, action = "virtualMicrophoneUse", capabilitiesOnly = true }) };
         // The Companion HTTP/1.1 reader requires a known Content-Length.
         await request.Content.LoadIntoBufferAsync(8192).ConfigureAwait(false);
         using var response = await control.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.OK) return false;
         using var json = JsonDocument.Parse(await ReadBounded(response, 1024, token).ConfigureAwait(false));
-        return json.RootElement.TryGetProperty("supported", out var supported) && supported.ValueKind == JsonValueKind.True;
+        var root = json.RootElement;
+        if (!root.TryGetProperty("supported", out var supported) || supported.ValueKind != JsonValueKind.True) return false;
+        if (backend == "auto") return true;
+        return backend is "wasapi" or "usbip" && root.TryGetProperty("backends", out var values) &&
+            values.ValueKind == JsonValueKind.Array && values.EnumerateArray().Any(v => v.ValueKind == JsonValueKind.String && v.GetString() == backend);
     }
 
-    public async Task StreamMicrophoneAsync(GameStreamSessionControl control, string lease, Stream pcm, Action<string> acknowledged, CancellationToken token)
+    public async Task StreamMicrophoneAsync(GameStreamSessionControl control, string lease, Stream pcm, Action<string> acknowledged, CancellationToken token, string backend = "auto")
     {
         if (!Guid.TryParseExact(lease, "D", out _)) throw new IOException("麦克风需要有效的串流会话。");
+        if (backend is not ("auto" or "wasapi" or "usbip")) throw new ArgumentException("未知的主机麦克风后端。", nameof(backend));
         const string protocol = "piulink-microphone-v1";
         const int frameBytes = 640; // 20 ms, 16 kHz signed 16-bit little-endian mono PCM.
         byte[] frame = new byte[frameBytes];
@@ -73,12 +78,15 @@ public sealed partial class HostCompanionClient
         request.Headers.Connection.Add("Upgrade");
         request.Headers.Upgrade.ParseAdd(protocol);
         request.Headers.Add("X-PiuLink-Session", lease);
+        if (backend != "auto") request.Headers.Add("X-PiuLink-Microphone-Backend", backend);
         using var response = await control.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, opening.Token).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.SwitchingProtocols ||
             !response.Headers.Connection.Contains("Upgrade", StringComparer.OrdinalIgnoreCase) ||
             response.Headers.Upgrade.SingleOrDefault()?.Name != protocol ||
             !response.Headers.TryGetValues("X-PiuLink-Input", out var inputs) || inputs.SingleOrDefault() is not { Length: > 0 and <= 1368 } input)
             throw new IOException("主机未接受麦克风回传。请确认虚拟输入设备、串流会话与主机权限。");
+        if (backend != "auto" && (!response.Headers.TryGetValues("X-PiuLink-Microphone-Backend", out var actual) || actual.SingleOrDefault() != backend))
+            throw new IOException("主机没有确认所选麦克风后端。");
         string device = new UTF8Encoding(false, true).GetString(Convert.FromBase64String(input));
         if (string.IsNullOrWhiteSpace(device) || device.Length > 256 ||
             device.Any(c => char.IsControl(c) || c is >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069'))

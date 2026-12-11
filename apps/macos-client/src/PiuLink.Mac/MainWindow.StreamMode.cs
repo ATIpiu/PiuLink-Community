@@ -73,6 +73,7 @@ public sealed partial class MainWindow
         private string micState = "off";
         private string micDetail = "正在确认主机虚拟麦克风。";
         private bool micAvailable;
+        private readonly string microphoneBackend;
         private CancellationTokenSource? activeMicrophone;
         private static string CaptureHelper => Path.Combine(DesktopPlatform.MacHelpers, "PiuLinkMicrophoneCapture");
         private bool hudVisible;
@@ -100,10 +101,11 @@ public sealed partial class MainWindow
         private readonly object ipcLock = new();
 
         public LiveModeSession(MainWindow owner, Guid hostId, HostCompanionClient companion, GameStreamSessionControl control,
-            string lease, int receiverPid, StreamReader output, TaskCompletionSource<bool> firstFrame)
+            string lease, string microphoneBackend, int receiverPid, StreamReader output, TaskCompletionSource<bool> firstFrame)
         {
             this.owner = owner;
             this.hostId = hostId;
+            this.microphoneBackend = microphoneBackend;
             this.companion = companion;
             this.control = control;
             this.lease = lease;
@@ -142,7 +144,7 @@ public sealed partial class MainWindow
                     probe.CancelAfter(TimeSpan.FromSeconds(2));
                     try
                     {
-                        if (await companion.SupportsMicrophoneAsync(control, lease, probe.Token))
+                        if (await companion.SupportsMicrophoneAsync(control, lease, probe.Token, microphoneBackend))
                         {
                             micAvailable = true;
                             break;
@@ -168,6 +170,10 @@ public sealed partial class MainWindow
         {
             try
             {
+                using var probe = CancellationTokenSource.CreateLinkedTokenSource(capture.Token);
+                probe.CancelAfter(TimeSpan.FromSeconds(3));
+                if (!await companion.SupportsMicrophoneAsync(control, lease, probe.Token, microphoneBackend))
+                    throw new IOException("主机未确认所选麦克风后端，请检查设置或改用主机默认。");
                 using var process = new System.Diagnostics.Process
                 {
                     StartInfo = new(CaptureHelper) { UseShellExecute = false, RedirectStandardOutput = true }
@@ -187,7 +193,7 @@ public sealed partial class MainWindow
                             micState = "on";
                             micDetail = $"主机已收到本机音频 · {device}";
                             RefreshMicrophone();
-                        }), capture.Token);
+                        }), capture.Token, microphoneBackend);
                 }
                 catch (EndOfStreamException)
                 {

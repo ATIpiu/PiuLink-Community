@@ -26,17 +26,19 @@ public sealed partial class MainWindow
         private readonly HostCompanionClient companion;
         private readonly GameStreamSessionControl? control;
         private readonly string lease;
+        private readonly string microphoneBackend;
         private readonly CancellationTokenSource lifetime;
         private CancellationTokenSource? recording;
         private Task captureTask = Task.CompletedTask;
 
         internal LinuxMicrophoneSession(MainWindow owner, HostCompanionClient companion, GameStreamSessionControl? control,
-            string lease, bool bundledReceiver)
+            string lease, bool bundledReceiver, string microphoneBackend)
         {
             this.owner = owner;
             this.companion = companion;
             this.control = control;
             this.lease = lease;
+            this.microphoneBackend = microphoneBackend;
             lifetime = CancellationTokenSource.CreateLinkedTokenSource(owner.lifetime.Token);
             owner.linuxMicrophone = this;
             owner.linuxMicPanel.IsVisible = true;
@@ -76,14 +78,14 @@ public sealed partial class MainWindow
             {
                 using var probe = CancellationTokenSource.CreateLinkedTokenSource(capture.Token);
                 probe.CancelAfter(TimeSpan.FromSeconds(5));
-                if (!await companion.SupportsMicrophoneAsync(peer, lease, probe.Token))
+                if (!await companion.SupportsMicrophoneAsync(peer, lease, probe.Token, microphoneBackend))
                     throw new IOException("主机尚未为本次串流启用虚拟麦克风。启用后可以重试。");
                 SetState("停止共享麦克风", "等待主机确认收到本机音频。", true);
                 await companion.StreamLinuxMicrophoneAsync(peer, lease, device => Dispatcher.UIThread.Post(() =>
                 {
                     if (recording == capture && !capture.IsCancellationRequested)
                         SetState("停止共享麦克风", $"主机已收到本机音频 · {device}", true);
-                }), capture.Token);
+                }), capture.Token, microphoneBackend);
             }
             catch (Exception) when (capture.IsCancellationRequested) { }
             catch (Exception e) { finalDetail = e is OperationCanceledException ? "主机没有及时确认麦克风。" : e.Message; }

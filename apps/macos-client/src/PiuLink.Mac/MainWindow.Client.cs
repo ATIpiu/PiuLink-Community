@@ -497,7 +497,8 @@ public sealed partial class MainWindow
             ClientPresets(resolution, ("720p", "1280x720"), ("1080p", "1920x1080"), ("1440p", "2560x1440"), ("4K", "3840x2160")),
             Label("帧率", fps), ClientPresets(fps, ("30", "30"), ("60", "60"), ("90", "90"), ("120", "120")));
         var encoding = ClientCard("编码与码率", Label("视频编码", codec), Label("码率模式", bitrateMode), Label("码率 Kbps", bitrate));
-        var output = ClientCard("窗口与声音", Label("窗口模式", displayMode), Label("声道", audioMode), keyMappings,
+        var output = ClientCard("窗口与声音", Label("窗口模式", displayMode), Label("声道", audioMode),
+            Label("首选主机手柄", hostGamepad), Label("主机麦克风后端", hostMicrophone), keyMappings,
             new TextBlock { Classes = { "hint" }, Text = "串流快捷键：Ctrl+Alt+Shift+Q 退出串流 · Ctrl+Alt+Shift+Z 释放鼠标" });
         var toggles = new WrapPanel { Orientation = Orientation.Horizontal };
         foreach (var toggle in new[] { hdr, yuv444, vsync, framePacing, audioOnHost, muteOnBlur, desktopMouse, multipleGamepads, macClipboard })

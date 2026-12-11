@@ -146,6 +146,7 @@ public sealed partial class MainWindow
             Stream = new
             {
                 Resolution = Text(resolution), Fps = Text(fps), Bitrate = Text(bitrate), BitrateMode = Text(bitrateMode),
+                HostGamepad = Text(hostGamepad), HostMicrophone = Text(hostMicrophone),
                 Codec = Text(codec), DisplayMode = Text(displayMode), AudioMode = Text(audioMode),
                 Hdr = hdr.IsChecked == true, Yuv444 = yuv444.IsChecked == true,
                 DesktopMouse = desktopMouse.IsChecked == true, Vsync = vsync.IsChecked == true,
@@ -776,6 +777,8 @@ public sealed partial class MainWindow
             BitrateKbps = Integer("bitrate", profile.BitrateKbps),
             DisplayMode = Value("displayMode", profile.DisplayMode),
             VideoCodec = Value("codec", profile.VideoCodec),
+            HostGamepad = Value("hostGamepad", profile.HostGamepad),
+            HostMicrophone = Value("hostMicrophone", profile.HostMicrophone),
             AudioConfiguration = Value("audioMode", profile.AudioConfiguration),
             EnableHdr = Flag("hdr", profile.EnableHdr), EnableYuv444 = Flag("yuv444", profile.EnableYuv444),
             DesktopMouseMode = Flag("desktopMouse", profile.DesktopMouseMode), EnableVsync = Flag("vsync", profile.EnableVsync),

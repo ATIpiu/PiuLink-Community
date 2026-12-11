@@ -1477,6 +1477,7 @@ internal static class CompanionTests
     public static async Task CompanionJsonHasContentLength()
     {
         var received = new HashSet<string>();
+        bool legacy = true;
         string lease = Guid.NewGuid().ToString("D");
         using var client = new HttpClient(new Handler(async request =>
         {
@@ -1488,12 +1489,16 @@ internal static class CompanionTests
             Check(body.RootElement.GetProperty("sessionId").GetString() == lease, "payload carries the active lease");
             received.Add(path);
             return path.EndsWith("/input-status", StringComparison.Ordinal)
-                ? new(HttpStatusCode.OK) { Content = new StringContent("""{"supported":true}""") }
+                ? new(HttpStatusCode.OK) { Content = new StringContent(legacy ? """{"supported":true}""" : """{"supported":true,"backends":["usbip"]}""") }
                 : new(HttpStatusCode.NotFound);
         }));
         using var control = new GameStreamSessionControl(new HostEndpoint("127.0.0.1", 47989), "fixture", null, client);
         using var companion = new HostCompanionClient();
         Check(await companion.SupportsMicrophoneAsync(control, lease, default), "Host microphone available");
+        Check(!await companion.SupportsMicrophoneAsync(control, lease, default, "usbip"), "legacy Host cannot confirm USB/IP");
+        legacy = false;
+        Check(await companion.SupportsMicrophoneAsync(control, lease, default, "usbip"), "authenticated USB/IP capability");
+        Check(!await companion.SupportsMicrophoneAsync(control, lease, default, "wasapi"), "absent backend is not requested");
         await companion.ReadLiveSessionModesAsync(control, lease, default);
         Check(received.SetEquals(["/v1/displays/input-status", "/v1/displays/session"]), "both requests were checked");
     }
