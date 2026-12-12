@@ -128,11 +128,15 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "git push $Remote HEAD:$Branch failed." }
 
         if (-not $SkipWatch) {
-            $headSha = (& git rev-parse HEAD).Trim()
+            $headShaRaw = & git rev-parse HEAD
+            if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD failed.' }
+            $headSha = ($headShaRaw | Out-String).Trim()
             $runId = ''
             for ($attempt = 0; $attempt -lt 12; $attempt++) {
                 Start-Sleep -Seconds 3
-                $runs = (& gh run list -R ATIpiu/PiuLink-Community --workflow=website.yml --branch $Branch --limit 5 --json databaseId,headSha) | ConvertFrom-Json
+                $runsRaw = & gh run list -R ATIpiu/PiuLink-Community --workflow=website.yml --branch $Branch --limit 5 --json databaseId,headSha
+                if ($LASTEXITCODE -ne 0) { throw 'gh run list failed.' }
+                $runs = $runsRaw | ConvertFrom-Json
                 $matched = $runs | Where-Object { $_.headSha -eq $headSha } | Select-Object -First 1
                 if ($matched) { $runId = [string]$matched.databaseId; break }
             }

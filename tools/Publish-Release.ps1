@@ -49,6 +49,14 @@ function Initialize-ToolchainEnvironment {
         (Join-Path $env:USERPROFILE 'miniforge3'),
         (Join-Path $env:USERPROFILE 'miniconda3')
     )
+    if (-not (Get-Command cmake.exe -CommandType Application -ErrorAction SilentlyContinue) -and $env:LOCALAPPDATA) {
+        $wingetCmake = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages\Kitware.CMake*\*\bin\cmake.exe') -File -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($wingetCmake) {
+            $candidates += $wingetCmake.DirectoryName
+        }
+    }
     $prepend = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
     $env:PATH = (($prepend + $cleanedEntries) | Select-Object -Unique) -join ';'
 
@@ -522,16 +530,24 @@ if (-not $SkipPush) {
     Push-Location $RepoRoot
     try {
         & git add updates/channels.json updates/maps/ sites/downloads/src/catalog.js sites/downloads/src/device.js sites/downloads/src/Experience.jsx sites/downloads/src/release-integrity.json README.md
+        if ($LASTEXITCODE -ne 0) { throw 'git add failed.' }
         $pending = & git diff --cached --name-only
         if ($pending) {
             & git commit -m "chore(release): publish $($selectedTags -join ' & ') catalog and website"
             if ($LASTEXITCODE -ne 0) { throw 'git commit failed.' }
         }
-        & git push origin HEAD:main
-        if ($LASTEXITCODE -ne 0) { throw 'git push failed.' }
+        $pushRemote = 'origin'
+        $communityUrl = & git remote get-url community 2>$null
+        if ($LASTEXITCODE -eq 0 -and $communityUrl -match 'ATIpiu/PiuLink-Community') {
+            $pushRemote = 'community'
+        }
+        & git push $pushRemote HEAD:main
+        if ($LASTEXITCODE -ne 0) { throw "git push $pushRemote HEAD:main failed." }
 
         Start-Sleep -Seconds 3
-        $runId = (& gh run list -R ATIpiu/PiuLink-Community --workflow=website.yml --branch main --limit 1 --json databaseId --jq '.[0].databaseId').Trim()
+        $runIdRaw = & gh run list -R ATIpiu/PiuLink-Community --workflow=website.yml --branch main --limit 1 --json databaseId --jq '.[0].databaseId'
+        if ($LASTEXITCODE -ne 0) { throw 'gh run list failed.' }
+        $runId = ($runIdRaw | Out-String).Trim()
         if ($runId) {
             & gh run watch $runId -R ATIpiu/PiuLink-Community --exit-status
             if ($LASTEXITCODE -ne 0) { throw 'website.yml workflow failed.' }
