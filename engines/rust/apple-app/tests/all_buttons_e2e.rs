@@ -330,3 +330,231 @@ fn security_and_regression_invariants_hold() {
         .dispatch_ios_command("openExternalUrl", &json!({ "url": "file:///etc/passwd" }))
         .ok);
 }
+
+#[test]
+fn embedded_macos_matte_html_contains_all_canonical_icons_and_theme() {
+    let icons = piulink_apple_app::markup::build_canonical_icons();
+    assert!(
+        icons.len() >= 45,
+        "expected >= 45 canonical SVG icons, got {}",
+        icons.len()
+    );
+    for required in ["Mark", "Star", "Monitor", "Settings2", "QrCode", "Shield", "Terminal", "Power"] {
+        assert!(
+            icons.contains_key(required),
+            "missing canonical icon `{required}`"
+        );
+    }
+
+    let html = piulink_apple_app::markup::build_macos_matte_html().unwrap();
+    assert!(!html.contains("/* PIULINK_CANONICAL_THEME */"));
+    assert!(!html.contains("/* PIULINK_CANONICAL_ICONS */"));
+    assert!(html.len() > 120_000, "unexpectedly small Matte HTML: {}", html.len());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn real_jsc_clicks_every_matte_button_and_dispatches_to_rust() {
+    let jsc = std::path::Path::new(
+        "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc",
+    );
+    if !jsc.exists() {
+        return;
+    }
+
+    let html = piulink_apple_app::markup::build_macos_matte_html().unwrap();
+    let script_start = html.find("<script>").expect("missing <script>") + "<script>".len();
+    let script_end = html.rfind("</script>").expect("missing </script>");
+    let js = &html[script_start..script_end];
+
+    let mut actions = extract_quoted_tokens(&html, "data-action=\"", '"');
+    actions.extend(extract_quoted_tokens(&html, "withAction('", '\''));
+    actions.extend(extract_quoted_tokens(&html, "withAction(\"", '"'));
+    let cmds = extract_quoted_tokens(&html, "data-cmd=\"", '"');
+    let host_toggles = extract_quoted_tokens(&html, "data-host-toggle=\"", '"');
+
+    let actions_json = serde_json::to_string(&actions.into_iter().collect::<Vec<_>>()).unwrap();
+    let cmds_json = serde_json::to_string(&cmds.into_iter().collect::<Vec<_>>()).unwrap();
+    let toggles_json = serde_json::to_string(&host_toggles.into_iter().collect::<Vec<_>>()).unwrap();
+
+    let runner = format!(
+        r##"
+const emitted = [];
+const listeners = {{ document: {{}}, window: {{}} }};
+class FakeClassList {{
+  constructor() {{ this.set = new Set(); }}
+  add(...xs) {{ xs.forEach(x => this.set.add(x)); }}
+  remove(...xs) {{ xs.forEach(x => this.set.delete(x)); }}
+  toggle(x, f) {{ if (f === undefined) {{ if (this.set.has(x)) this.set.delete(x); else this.set.add(x); }} else if (f) this.set.add(x); else this.set.delete(x); }}
+  contains(x) {{ return this.set.has(x); }}
+}}
+class FakeElement {{
+  constructor(tag, id="", attrs={{}}) {{
+    this.tagName = tag.toUpperCase(); this.id = id; this.dataset = {{}}; this.attrs = {{ ...attrs }};
+    for (const [k, v] of Object.entries(attrs)) {{
+      if (k.startsWith("data-")) this.dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = v;
+    }}
+    this.classList = new FakeClassList();
+    this.style = {{ setProperty() {{}}, removeProperty() {{}} }};
+    this._innerHTML = ""; this.textContent = ""; this.value = "192.168.1.50";
+    this.checked = false; this.disabled = false; this.children = []; this.parentElement = null;
+    this.scrollTop = 0; this.scrollLeft = 0; this.selectionStart = 0; this.selectionEnd = 0;
+  }}
+  set innerHTML(v) {{ this._innerHTML = String(v); }}
+  get innerHTML() {{ return this._innerHTML; }}
+  addEventListener() {{}}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); if (k.startsWith("data-")) this.dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = String(v); }}
+  getAttribute(k) {{ return this.attrs[k] ?? null; }}
+  removeAttribute(k) {{ delete this.attrs[k]; }}
+  contains(o) {{ return o === this; }}
+  matches() {{ return false; }}
+  focus() {{}} blur() {{}} select() {{}} setSelectionRange() {{}} scrollIntoView() {{}} remove() {{}}
+  appendChild(c) {{ this.children.push(c); c.parentElement = this; return c; }}
+  querySelector(sel) {{ return sel.startsWith("#") ? getById(sel.slice(1)) : new FakeElement("input"); }}
+  querySelectorAll() {{ return []; }}
+  closest(sel) {{
+    if (sel.includes("[data-action]") && this.dataset.action) return this;
+    if (sel.includes("[data-cmd]") && this.dataset.cmd) return this;
+    if (sel.includes("[data-host-toggle]") && this.dataset.hostToggle) return this;
+    if (sel === "button" && this.tagName === "BUTTON") return this;
+    return this.parentElement ? this.parentElement.closest(sel) : null;
+  }}
+  getBoundingClientRect() {{ return {{ x: 0, y: 0, width: 100, height: 40 }}; }}
+}}
+const byId = new Map();
+function getById(id) {{ if (!byId.has(id)) byId.set(id, new FakeElement("div", id)); return byId.get(id); }}
+globalThis.window = globalThis;
+window.webkit = {{ messageHandlers: {{ piulink: {{ postMessage(m) {{ emitted.push(m); }} }} }} }};
+window.matchMedia = () => ({{ matches: false, addEventListener() {{}}, removeEventListener() {{}} }});
+window.requestAnimationFrame = fn => {{ try {{ fn(0); }} catch (e) {{}} return 1; }};
+window.cancelAnimationFrame = () => {{}};
+window.setTimeout = () => 1; window.clearTimeout = () => {{}};
+window.setInterval = () => 1; window.clearInterval = () => {{}};
+window.addEventListener = (ev, fn) => {{ (listeners.window[ev] ||= []).push(fn); }};
+window.navigator = {{ clipboard: {{ readText: async () => "192.168.1.9:48989", writeText: async () => {{}} }}, userAgent: "Mac" }};
+window.getComputedStyle = () => ({{ fontFamily: "system-ui", backgroundColor: "transparent", backdropFilter: "none" }});
+window.URL = {{ createObjectURL: () => "blob:1", revokeObjectURL: () => {{}} }};
+globalThis.document = {{
+  documentElement: new FakeElement("html"), body: new FakeElement("body"), activeElement: null,
+  getElementById: getById,
+  querySelector(sel) {{ return sel.startsWith("#") ? getById(sel.slice(1)) : new FakeElement("div"); }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return new FakeElement(tag); }},
+  addEventListener(ev, fn) {{ (listeners.document[ev] ||= []).push(fn); }}
+}};
+{js}
+window.PiuLinkRender({{
+  theme: "dark", transparent: true, reducedMotion: false, busy: false, status: "就绪",
+  defaultPort: 48989, customPort: null, selectedId: "dev-1",
+  devices: [{{
+    id: "dev-1", name: "Mac Studio", remark: "主力", address: "192.168.1.50:48989",
+    favorite: true, paired: true, online: true, wakeMac: "AA:BB:CC:DD:EE:FF",
+    canSsh: true, canWake: true, canTransfer: true, hasRoutes: true,
+    routes: [{{ id: "r1", label: "局域网", address: "192.168.1.50:48989", preferred: true, useP2p: false }}],
+    history: [{{ address: "192.168.1.50:48989", connectedAt: "2026-12-12 10:00" }}],
+    apps: [{{ id: 1, name: "Desktop", running: false }}]
+  }}],
+  liveStream: {{
+    active: true, available: true, busy: false, muted: false, micState: "off",
+    hud: false, localCursor: true, compact: false, fullscreen: false,
+    autoBitrate: true, bitrateKbps: 20000, ceilingKbps: 50000,
+    currentWidth: 2560, currentHeight: 1440, currentFps: 120,
+    resolutions: ["1920x1080", "2560x1440"], fpsOptions: [60, 120, 144],
+    canCreateVirtualDisplay: true, windowsSuperScreen: false,
+    outputs: [{{ key: "disp-1", name: "Studio Display", active: true, virtual: false, capture: true, captureAllowed: true, removeAllowed: false }}],
+    telemetry: {{ fps: 120, renderedFps: 120, receivedMbps: 18.4, lossPercent: 0, rttMs: 2.1 }}
+  }},
+  host: {{
+    installed: true, running: true, port: 48989, hasPassword: true, passwordEnabled: true,
+    inviteActive: true, inviteLink: "https://atipiu.org/piulink/join#test",
+    addresses: ["192.168.1.50:48989"],
+    pendingApproval: {{ id: "req-1", deviceName: "iPhone 16 Pro", fingerprint: "abc123" }},
+    authorizedDevices: [{{ id: "auth-1", name: "iPhone 16 Pro", enabled: true, trusted: true }}],
+    inputAccessAllowed: true, screenAccessAllowed: true
+  }},
+  hostSettings: {{
+    available: true, running: true, port: 48989, autoStart: true, silentStart: false,
+    publicDirect: false, sessionGuardian: true, openSshEnabled: true,
+    hasPassword: true, passwordEnabled: true,
+    devices: [{{ id: "auth-1", name: "iPhone 16 Pro", enabled: true, trusted: true }}]
+  }},
+  settings: {{ width: 1920, height: 1080, fps: 120, bitrateKbps: 20000, autoBitrate: true, codec: "hevc" }},
+  logs: "PiuLink ready.\n",
+  updates: {{ currentVersion: "0.2.296", latestVersion: "0.2.296", status: "已是最新" }},
+  diagnostics: {{ summary: "一切正常" }}
+}});
+let clickErrors = [];
+for (const act of {actions_json}) {{
+  const btn = new FakeElement("button", "", {{
+    "data-action": act, "data-id": "dev-1", "data-route-id": "r1", "data-tab": "stream",
+    "data-scope": "host", "data-theme": "dark", "data-cmd": "toggle-hud",
+    "data-val": "20000", "data-mode": "2560x1440@120", "data-app-id": "1",
+    "data-display-id": "disp-1", "data-address": "192.168.1.50:48989"
+  }});
+  const ev = {{ target: btn, preventDefault() {{}}, stopPropagation() {{}} }};
+  for (const fn of (listeners.document["click"] || [])) {{
+    try {{ fn(ev); }} catch (e) {{ clickErrors.push(act + ": " + String(e)); }}
+  }}
+}}
+for (const cmd of {cmds_json}) {{
+  const btn = new FakeElement("button", "", {{ "data-action": "live-cmd", "data-cmd": cmd, "data-val": "20000", "data-id": "auth-1" }});
+  const ev = {{ target: btn, preventDefault() {{}}, stopPropagation() {{}} }};
+  for (const fn of (listeners.document["click"] || [])) {{
+    try {{ fn(ev); }} catch (e) {{ clickErrors.push("cmd:" + cmd + ": " + String(e)); }}
+  }}
+}}
+for (const t of {toggles_json}) {{
+  const btn = new FakeElement("button", "", {{ "data-host-toggle": t }});
+  const ev = {{ target: btn, preventDefault() {{}}, stopPropagation() {{}} }};
+  for (const fn of (listeners.document["click"] || [])) {{
+    try {{ fn(ev); }} catch (e) {{ clickErrors.push("toggle:" + t + ": " + String(e)); }}
+  }}
+}}
+print(JSON.stringify({{ clickErrors, emitted }}));
+"##
+    );
+
+    let tmp_js = std::env::temp_dir().join(format!("piulink_jsc_e2e_{}.js", std::process::id()));
+    std::fs::write(&tmp_js, runner).unwrap();
+    let out = std::process::Command::new(jsc).arg(&tmp_js).output().unwrap();
+    let _ = std::fs::remove_file(&tmp_js);
+    assert!(
+        out.status.success(),
+        "jsc exited with {:?}: stdout={} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("invalid JSON from jsc");
+    let click_errors = parsed["clickErrors"].as_array().unwrap();
+    assert!(click_errors.is_empty(), "JS click errors: {click_errors:?}");
+    let emitted = parsed["emitted"].as_array().unwrap();
+    assert!(emitted.len() >= 50, "expected >= 50 emitted postMessages, got {}", emitted.len());
+
+    // Now pipe EVERY emitted postMessage JSON straight into Rust's C ABI!
+    unsafe {
+        let app = pl_apple_app_create(0);
+        let seed = CString::new(
+            r#"{"action":"save-new","name":"Seed","address":"192.168.1.50","port":"48989"}"#,
+        )
+        .unwrap();
+        let seed_resp = pl_apple_app_dispatch_mac_json(app, seed.as_ptr());
+        pl_apple_app_free_string(seed_resp);
+
+        for raw in emitted {
+            let msg_str = raw.as_str().expect("postMessage must be JSON string");
+            let c_msg = CString::new(msg_str).unwrap();
+            let resp_ptr = pl_apple_app_dispatch_mac_json(app, c_msg.as_ptr());
+            assert!(!resp_ptr.is_null());
+            let resp_str = CStr::from_ptr(resp_ptr).to_str().unwrap().to_owned();
+            pl_apple_app_free_string(resp_ptr);
+            let resp_val: Value = serde_json::from_str(&resp_str).unwrap();
+            let message = resp_val["message"].as_str().unwrap_or("");
+            assert!(
+                !message.contains("未知操作") && !message.contains("未知子命令"),
+                "Rust rejected real JS postMessage `{msg_str}` as unknown: {resp_str}"
+            );
+        }
+        pl_apple_app_destroy(app);
+    }
+}

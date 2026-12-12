@@ -675,6 +675,7 @@ async fn run_punch_loop(
     let mut best_win: Option<WonCandidate> = None;
     let mut converge_at: Option<tokio::time::Instant> = None;
     let mut confirming: Option<(usize, SocketAddr, tokio::time::Instant, u8)> = None;
+    let mut source_acked: Option<(usize, SocketAddr)> = None;
     let mut host_acked: Option<(usize, SocketAddr)> = None;
     let mut tx_seq: u64 = 1;
 
@@ -894,7 +895,7 @@ async fn run_punch_loop(
                             let src_anchor = probe.profile.v4_anchor.unwrap();
                             let host_anchor = r_hello.nat.v4_anchor.unwrap();
                             let host_residual_wait = 15u64;
-                            let src_wait = host_residual_wait;
+                            let src_wait = compute_start_after(local_sig_rtt, r_hello.signal_rtt_ms);
                             let sync = StageSyncPayload {
                                 stage: 1,
                                 mode: SyncMode::DualPredict,
@@ -1130,6 +1131,17 @@ async fn run_punch_loop(
                                 1200
                             };
                             stage_timer = tokio::time::Instant::now() + Duration::from_millis(stage0_ms);
+                            if role == Role::Source && !h.fingerprint.is_empty() {
+                                if let Some((win_idx, win_peer)) = source_acked {
+                                    abort_all(&mut stage0_tasks).await;
+                                    abort_all(&mut spray_tasks).await;
+                                    return Ok(WinResult::Won {
+                                        sock_idx: win_idx,
+                                        peer: win_peer,
+                                        fingerprint: h.fingerprint,
+                                    });
+                                }
+                            }
                             remote_hello = Some(h);
                         }
                     }
@@ -1424,7 +1436,8 @@ async fn run_punch_loop(
                                         .filter(|fp| !fp.is_empty())
                                         .map(str::to_owned)
                                     else {
-                                        // Wait for Host's signaling Hello so we never return an empty TLS fingerprint.
+                                        // Record ConfirmAck and wait for Host's signaling Hello so we never return an empty TLS fingerprint.
+                                        source_acked = Some((win_idx, win_peer));
                                         continue;
                                     };
                                     abort_all(&mut stage0_tasks).await;

@@ -757,6 +757,68 @@ impl AppleAppController {
                 self.state.host_settings.authorized_devices.retain(|d| d.id != id);
                 DispatchResult::ok(cmd, "已移除设备。")
             }
+            "save-host-port" => {
+                let port = payload
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        payload
+                            .get("value")
+                            .and_then(Value::as_str)
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                    })
+                    .unwrap_or(0);
+                if port > u16::MAX as u64 || !Self::host_port_valid(port as u16) {
+                    let msg = "请输入 1029–65514 之间且与 PiuLink 服务无冲突的端口。";
+                    self.state.form_error = Some(msg.into());
+                    return DispatchResult::err(cmd, msg);
+                }
+                self.state.host_settings.port = port as u16;
+                DispatchResult::ok(cmd, format!("已应用主机端口 {port}。"))
+            }
+            "set-password" => {
+                let enabled = payload.get("flag").and_then(Value::as_bool).unwrap_or(true);
+                let pwd = payload
+                    .get("password")
+                    .or_else(|| payload.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if enabled && !pwd.is_empty() && pwd.len() < 8 {
+                    let msg = "连接密码至少需要 8 位字符。";
+                    self.state.form_error = Some(msg.into());
+                    return DispatchResult::err(cmd, msg);
+                }
+                if !pwd.is_empty() {
+                    self.state.host_settings.password_hash_set = true;
+                }
+                self.state.host_settings.password_enabled = enabled;
+                self.state.host_settings.has_password =
+                    self.state.host_settings.password_enabled && self.state.host_settings.password_hash_set;
+                DispatchResult::ok(cmd, "已更新主机连接密码设置。")
+            }
+            "set-mode" | "select-mode" => {
+                let spec = payload
+                    .get("mode")
+                    .or_else(|| payload.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let Some((w, h, fps)) = Self::parse_live_mode(spec) else {
+                    self.state.form_error = Some("画面分辨率或帧率格式无效。".into());
+                    return DispatchResult::err(cmd, "画面分辨率或帧率格式无效。");
+                };
+                self.state.live_stream.current_width = w;
+                self.state.live_stream.current_height = h;
+                if let Some(f) = fps {
+                    self.state.live_stream.current_fps = f;
+                }
+                DispatchResult::ok(cmd, format!("已切换串流模式 {w}x{h}@{}。", self.state.live_stream.current_fps))
+            }
+            "set-language" => {
+                if let Some(lang) = payload.get("value").and_then(Value::as_str) {
+                    self.state.prefs.insert("language".into(), Value::String(lang.to_owned()));
+                }
+                DispatchResult::ok(cmd, "已更新界面语言。")
+            }
             "refresh" | "open-console" | "open-inbox" | "open-logs" | "open-screen-access"
             | "recheck-permissions" | "request-input-access" | "mic-settings" | "send-files"
             | "view-current-password" => DispatchResult::ok(cmd, format!("已执行主机命令 {cmd}。")),

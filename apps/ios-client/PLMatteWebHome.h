@@ -141,6 +141,12 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     [self activateFallback:@"navigation"];
 }
 
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    if (navigation != _navigation) return;
+    NSLog(@"PiuLink Matte commit error: %@ %ld", error.domain, (long)error.code);
+    [self activateFallback:@"navigation"];
+}
+
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     [self activateFallback:@"WebContent process"];
     if (_retried) return;
@@ -202,8 +208,8 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 
 - (void)applySelectedComputer {
     if (!_selectedComputer.length || !_loaded) return;
-    [self callPage:@"if (state.devices.some(device => device.uuid === id)) { "
-                   "state.selectedUuid = id; renderHome(); }"
+    [self callPage:@"const match = state.devices.find(device => device.uuid && device.uuid.toLowerCase() === id.toLowerCase()); "
+                   "if (match) { state.selectedUuid = match.uuid; renderHome(); }"
           arguments:@{@"id": _selectedComputer}];
 }
 
@@ -222,7 +228,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 
 - (void)showAddressError:(NSString *)message {
     [self callPage:@"if (state.modal === 'new_conn') { state.addressError = error; renderModal(); }"
-          arguments:@{@"error": message}];
+          arguments:@{@"error": message ?: @""}];
 }
 - (void)closeNewConnection {
     [self callPage:@"if (state.modal === 'new_conn') closeModal();" arguments:@{}];

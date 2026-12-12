@@ -186,8 +186,13 @@
 }
 
 - (void)plWebCancelConnection {
-    if (!_plWebRouteAttempt) return;
+    if (!_plWebRouteAttempt && !_plWebConnectID.length && !_awaitingAccess && !_plWebAccessAnswer) return;
+    PLDeviceAccessAnswer pendingAnswer = _plWebAccessAnswer;
+    _plWebAccessAnswer = nil;
+    if (pendingAnswer) pendingAnswer(nil, NO, YES);
     [self plFinishWebConnection];
+    _plWebAccessAttempt = nil;
+    _awaitingAccess = NO;
     _plResolvingRoute = NO;
     ++_plWebRouteGeneration;
     [_discMan startDiscovery];
@@ -203,7 +208,7 @@
             [PiuLinkInvite closeForAttempt:attempt];
         });
     }
-    if (_plWebAccessAttempt && _plWebAccessAttempt == attempt) {
+    if (_plWebAccessAttempt && (!attempt || _plWebAccessAttempt == attempt)) {
         _plWebAccessAttempt = nil;
         _awaitingAccess = NO;
     }
@@ -215,8 +220,13 @@
 }
 
 - (void)plCompleteWebConnection {
-    [PiuLinkInvite completeAttempt:_plWebRouteAttempt];
+    NSProgress *attempt = _plWebRouteAttempt;
+    [PiuLinkInvite completeAttempt:attempt];
     _plWebRouteAttempt = nil;
+    if (_plWebAccessAttempt && (!attempt || _plWebAccessAttempt == attempt)) {
+        _plWebAccessAttempt = nil;
+        _awaitingAccess = NO;
+    }
     [self plFinishWebConnection];
 }
 
@@ -439,7 +449,10 @@
 
     TemporaryHost *host = [self plWebHost:args.firstObject];
     if (!host) return;
-    if ([command isEqualToString:@"connectDesktop"]) { [self plWebConnectHost:host p2pOnly:[args[1] boolValue]]; }
+    if ([command isEqualToString:@"connectDesktop"]) {
+        BOOL p2pOnly = [args[1] isKindOfClass:NSNumber.class] && [args[1] boolValue];
+        [self plWebConnectHost:host p2pOnly:p2pOnly];
+    }
     else if ([command isEqualToString:@"openDeviceRoutes"]) [self plShowRoutesForHost:host];
     else if ([command isEqualToString:@"loadApps"]) [self plWebLoadApps:host request:args[1]];
     else if ([command isEqualToString:@"selectHost"]) {
@@ -454,6 +467,12 @@
         else [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
         [self plRefreshHostCards];
     } else if ([command isEqualToString:@"removeComputer"]) {
+        if (_plWebConnectID.length && [_plWebConnectID caseInsensitiveCompare:host.uuid] == NSOrderedSame) {
+            [self plWebCancelConnection];
+        }
+        if (_plPreferredHomeHostID.length && [_plPreferredHomeHostID caseInsensitiveCompare:host.uuid] == NSOrderedSame) {
+            _plPreferredHomeHostID = nil;
+        }
         [_discMan removeHostFromDiscovery:host];
         [[[DataManager alloc] init] removeHost:host];
         [PiuLinkInvite saveLink:nil uuid:host.uuid];
@@ -485,9 +504,13 @@
         if (!running || !host.serverCert.length) { [_plMatteWeb toast:@"没有可退出的应用。"]; return; }
         _selectedHost = host;
         [self appLongClicked:running view:_plMatteWeb];
-    } else if ([command isEqualToString:@"launchApp"] && [args[1] isKindOfClass:NSNumber.class] && host.serverCert.length) {
+    } else if ([command isEqualToString:@"launchApp"]) {
+        if (!host.serverCert.length) { [_plMatteWeb toast:@"启动应用前请先配对电脑。"]; return; }
+        NSInteger targetId = [args[1] isKindOfClass:NSNumber.class] ? [args[1] integerValue] :
+            ([args[1] isKindOfClass:NSString.class] ? [args[1] integerValue] : 0);
+        if (targetId <= 0) { [_plMatteWeb toast:@"应用标识无效，请刷新应用列表。"]; return; }
         for (TemporaryApp *app in host.appList) {
-            if (app.id.integerValue == [args[1] integerValue] && !app.hidden && host.state == StateOnline) {
+            if (app.id.integerValue == targetId && !app.hidden && host.state == StateOnline) {
                 _selectedHost = host;
                 [self appClicked:app view:_plMatteWeb];
                 return;
