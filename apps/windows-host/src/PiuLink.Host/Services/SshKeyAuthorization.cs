@@ -38,7 +38,7 @@ internal static class SshKeyAuthorization
     public static string Validate(string value)
     {
         var key = value.Trim();
-        if (!Regex.IsMatch(key, @"\Assh-rsa [A-Za-z0-9+/]+={0,2}(?: [A-Za-z0-9_-]+)?\z") || key.Length > 2048)
+        if (!Regex.IsMatch(key, @"\Assh-rsa [A-Za-z0-9+/]+={0,2}(?: [A-Za-z0-9_.@+-]{1,80})?\z") || key.Length > 2048)
             throw new ArgumentException("请粘贴手机“设备授权”中生成的完整 SSH 公钥。");
         var blob = Convert.FromBase64String(key.Split(' ')[1]);
         if (blob.Length < 256 || blob.Length > 1024 || blob.Length < 11 ||

@@ -863,7 +863,7 @@ impl FileTransfers {
 struct FileSendRequest {
     peer_id: String,
     path: PathBuf,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::displays::deserialize_null_default")]
     directory: bool,
 }
 

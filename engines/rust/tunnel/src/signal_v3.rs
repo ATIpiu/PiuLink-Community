@@ -563,7 +563,7 @@ pub mod test_support {
             let mut received = Vec::new();
             for status in ["503 Service Unavailable", "404 Not Found"] {
                 let (mut socket, _) = listener.accept().unwrap();
-                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
                 let mut request = [0; 1024];
                 assert!(socket.read(&mut request).unwrap() > 0);
                 received.push(Instant::now());

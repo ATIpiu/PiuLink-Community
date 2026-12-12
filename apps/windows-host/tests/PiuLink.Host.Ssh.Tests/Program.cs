@@ -125,8 +125,11 @@ using (var rsa = System.Security.Cryptography.RSA.Create(3072))
     }
     Field(Encoding.ASCII.GetBytes("ssh-rsa")); Field(parameters.Exponent!);
     Field(new byte[] { 0 }.Concat(parameters.Modulus!).ToArray());
-    var key = "ssh-rsa " + Convert.ToBase64String(blob.ToArray()) + " PiuLink-phone";
+    var baseKey = "ssh-rsa " + Convert.ToBase64String(blob.ToArray());
+    var key = baseKey + " PiuLink-phone";
     if (SshKeyAuthorization.Validate(key) != key) throw new Exception("Valid device key rejected");
+    var userHostKey = baseKey + " user@host.local+1";
+    if (SshKeyAuthorization.Validate(userHostKey) != userHostKey) throw new Exception("Valid user@host SSH key comment rejected");
 }
 Console.WriteLine("PASS: RSA device key accepted; multiline, options and command injection rejected.");
 

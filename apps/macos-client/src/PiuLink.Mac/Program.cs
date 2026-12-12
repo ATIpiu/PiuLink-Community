@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
@@ -11,6 +12,7 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        ConfigureLinuxOpenSsl();
         PiuLink.Diagnostics.DiagnosticUpload.Initialize(
             DesktopPlatform.Logs,
             OperatingSystem.IsMacOS() ? "macos-client" : "linux-client");
@@ -28,6 +30,25 @@ internal static class Program
         if (OperatingSystem.IsLinux()) builder.UseManagedSystemDialogs();
         return builder.StartWithClassicDesktopLifetime(args);
     }
+
+    private static void ConfigureLinuxOpenSsl()
+    {
+        if (!OperatingSystem.IsLinux() ||
+            !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CLR_OPENSSL_VERSION_OVERRIDE")))
+            return;
+        string multiarch = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
+            ? "/usr/lib/aarch64-linux-gnu"
+            : "/usr/lib/x86_64-linux-gnu";
+        if (!File.Exists(Path.Combine(multiarch, "libssl.so.3")) &&
+            File.Exists(Path.Combine(multiarch, "libssl.so.4")))
+        {
+            setenv("CLR_OPENSSL_VERSION_OVERRIDE", "4", 1);
+            Environment.SetEnvironmentVariable("CLR_OPENSSL_VERSION_OVERRIDE", "4");
+        }
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int setenv(string name, string value, int overwrite);
 }
 
 public sealed partial class App : Application

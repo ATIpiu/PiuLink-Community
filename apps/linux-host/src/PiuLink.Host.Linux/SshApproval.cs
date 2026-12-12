@@ -27,7 +27,7 @@ internal sealed class SshApproval(HostState state)
     {
         if (device.Length is < 1 or > 80 || device.Any(char.IsControl) ||
             key.Length is < 32 or > 2048 ||
-            !Regex.IsMatch(key, @"\A(?:ssh-rsa|ssh-ed25519) [A-Za-z0-9+/]+={0,2}(?: [A-Za-z0-9_-]{1,80})?\z"))
+            !Regex.IsMatch(key, @"\A(?:ssh-rsa|ssh-ed25519) [A-Za-z0-9+/]+={0,2}(?: [A-Za-z0-9_.@+-]{1,80})?\z"))
             throw new ArgumentException("Invalid SSH key or device name.");
         if (!_slot.Wait(0)) return false;
         try
