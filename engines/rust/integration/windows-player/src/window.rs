@@ -358,7 +358,7 @@ struct State {
     windowed: Cell<Option<WINDOWPLACEMENT>>,
     compact: Cell<Option<CompactWindow>>,
     controls: Arc<Controls>,
-    chrome: RefCell<Option<Chrome>>,
+    chrome: RefCell<Option<std::rc::Rc<Chrome>>>,
     show_toolbar: Cell<bool>,
     hovered: Cell<Button>,
     pressed: Cell<Button>,
@@ -880,7 +880,7 @@ pub fn run() -> io::Result<()> {
         } else {
             None
         };
-        state.chrome.replace(Some(Chrome::new(window)));
+        state.chrome.replace(Some(std::rc::Rc::new(Chrome::new(window))));
         SetWindowLongPtrW(window, GWLP_USERDATA, (&*state as *const State) as isize);
         Chrome::apply(window);
         start_wait_animation(window);
@@ -993,6 +993,23 @@ unsafe extern "system" fn wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        wndproc_inner(window, message, wparam, lparam)
+    })) {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("PiuLink player: recovered from panic in window callback (msg=0x{message:04x})");
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+    }
+}
+
+unsafe fn wndproc_inner(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     let Some(state) = (GetWindowLongPtrW(window, GWLP_USERDATA) as *const State).as_ref() else {
         return DefWindowProcW(window, message, wparam, lparam);
     };
@@ -1054,7 +1071,7 @@ unsafe extern "system" fn wndproc(
             return DefWindowProcW(window, message, wparam, lparam);
         }
         WM_DPICHANGED => {
-            state.chrome.replace(Some(Chrome::new(window)));
+            state.chrome.replace(Some(std::rc::Rc::new(Chrome::new(window))));
             if let Some(next) = (lparam as *const RECT).as_ref() {
                 SetWindowPos(
                     window,
@@ -1071,7 +1088,9 @@ unsafe extern "system" fn wndproc(
             if message == WM_SIZE {
                 if wparam == SIZE_MINIMIZED as usize {
                     state.change_microphone(false);
-                    state.stats_hud.borrow_mut().hide();
+                    if let Ok(mut hud) = state.stats_hud.try_borrow_mut() {
+                        hud.hide();
+                    }
                 }
                 state
                     .controls
@@ -1150,10 +1169,14 @@ unsafe extern "system" fn wndproc(
         }
         SESSION_ENDED if wparam == 1 && state.auto_reconnect => {
             state.playing.set(false);
-            state.stats_hud.borrow_mut().hide();
+            if let Ok(mut hud) = state.stats_hud.try_borrow_mut() {
+                hud.hide();
+            }
             state.update_system_keys(window);
             state.release(window);
-            state.surface.borrow_mut().take();
+            if let Ok(mut surface) = state.surface.try_borrow_mut() {
+                surface.take();
+            }
             state.last_gpu_present.set(None);
             state.last_chrome_layout.set(None);
             if let Ok(mut picture) = state.picture.lock() {
@@ -1173,7 +1196,9 @@ unsafe extern "system" fn wndproc(
         SESSION_ENDED if !state.playing.get() || wparam != 0 => {
             KillTimer(window, SPINNER);
             state.playing.set(false);
-            state.stats_hud.borrow_mut().hide();
+            if let Ok(mut hud) = state.stats_hud.try_borrow_mut() {
+                hud.hide();
+            }
             state.update_system_keys(window);
             if let Some(pad) = state.virtual_pad.borrow().as_ref() {
                 pad.set_enabled(false);
@@ -1190,7 +1215,9 @@ unsafe extern "system" fn wndproc(
             if state.failure.get().is_none() {
                 state.failure.set(Some(description));
             }
-            state.surface.borrow_mut().take();
+            if let Ok(mut surface) = state.surface.try_borrow_mut() {
+                surface.take();
+            }
             state.last_gpu_present.set(None);
             state.last_chrome_layout.set(None);
             state.release(window);
@@ -1203,11 +1230,17 @@ unsafe extern "system" fn wndproc(
             state.stop.store(true, Ordering::Release);
             state.update_system_keys(window);
             state.release(window);
-            state.surface.borrow_mut().take();
+            if let Ok(mut surface) = state.surface.try_borrow_mut() {
+                surface.take();
+            }
             state.last_gpu_present.set(None);
             state.last_chrome_layout.set(None);
-            state.paint_buffer.borrow_mut().release();
-            state.stats_hud.borrow_mut().destroy();
+            if let Ok(mut buffer) = state.paint_buffer.try_borrow_mut() {
+                buffer.release();
+            }
+            if let Ok(mut hud) = state.stats_hud.try_borrow_mut() {
+                hud.destroy();
+            }
             DestroyWindow(window);
         }
         WM_DESTROY => PostQuitMessage(0),
@@ -2013,7 +2046,9 @@ impl State {
         if self.surface.borrow().is_some() && self.last_gpu_present.get() == Some(key) {
             return true;
         }
-        let mut surface = self.surface.borrow_mut();
+        let Ok(mut surface) = self.surface.try_borrow_mut() else {
+            return false;
+        };
         if surface.is_none() {
             let color = picture.format.color(self.full_color_range);
             *surface = VideoSurface::new(window, area, color).ok();
@@ -2048,7 +2083,7 @@ impl State {
             return false;
         };
         let rect = client_area(window);
-        let chrome = self.chrome.borrow();
+        let chrome = self.chrome.borrow().clone();
         let fullscreen = self.windowed.get().is_some();
         let viewport = chrome
             .as_ref()
@@ -2112,7 +2147,7 @@ impl State {
 
     unsafe fn paint(&self, window: HWND, print_dc: HDC) {
         let rect = client_area(window);
-        let chrome = self.chrome.borrow();
+        let chrome = self.chrome.borrow().clone();
         let fullscreen = self.windowed.get().is_some();
         let viewport = chrome
             .as_ref()
@@ -2156,17 +2191,16 @@ impl State {
             .map(|frame| letterbox(viewport, frame.width as i32, frame.height as i32));
         let mut hud_rendered = false;
         if print_dc.is_null() {
-            if let (Some(skin), Some((panel, lines))) = (chrome.as_ref(), stats.as_ref()) {
+            if let (Some(skin), Some((panel, lines))) = (chrome.as_deref(), stats.as_ref()) {
                 if self.controls.painting.load(Ordering::Relaxed) {
-                    hud_rendered = self
-                        .stats_hud
-                        .borrow_mut()
-                        .update(window, skin, *panel, lines);
-                } else {
-                    self.stats_hud.borrow_mut().hide();
+                    if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
+                        hud_rendered = hud.update(window, skin, *panel, lines);
+                    }
+                } else if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
+                    hud.hide();
                 }
-            } else {
-                self.stats_hud.borrow_mut().hide();
+            } else if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
+                hud.hide();
             }
         }
         let overlays = [
@@ -2204,7 +2238,12 @@ impl State {
         }
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
-        let mut buffer = self.paint_buffer.borrow_mut();
+        let Ok(mut buffer) = self.paint_buffer.try_borrow_mut() else {
+            if print_dc.is_null() {
+                EndPaint(window, &update);
+            }
+            return;
+        };
         let dc = buffer.acquire(screen_dc, width, height);
         if let Some(skin) = chrome.as_ref().filter(|_| !fullscreen) {
             skin.paint_title(

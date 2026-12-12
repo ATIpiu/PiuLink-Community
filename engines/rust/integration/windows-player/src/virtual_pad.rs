@@ -109,7 +109,9 @@ impl VirtualPad {
                 DestroyWindow(window);
                 return Err(io::Error::last_os_error());
             }
-            state.borrow_mut().position(window);
+            if let Ok(mut overlay) = state.try_borrow_mut() {
+                overlay.position(window);
+            }
         }
         Ok(Self { window, state })
     }
@@ -119,10 +121,11 @@ impl VirtualPad {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        let mut state = self.state.borrow_mut();
-        state.enabled = enabled;
-        unsafe {
-            state.position(self.window);
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.enabled = enabled;
+            unsafe {
+                state.position(self.window);
+            }
         }
     }
 }
@@ -545,6 +548,20 @@ fn report<'a>(contacts: impl Iterator<Item = &'a Contact>) -> VirtualPadState {
 }
 
 unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        window_proc_inner(window, message, wparam, lparam)
+    })) {
+        Ok(result) => result,
+        Err(_) => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+unsafe fn window_proc_inner(
     window: HWND,
     message: u32,
     wparam: WPARAM,
