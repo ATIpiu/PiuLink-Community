@@ -43,6 +43,7 @@
     <string name="why_seekbar_osc_opacity">调低后屏幕手柄更透明，可以看到更多游戏内容。</string>
     <string name="why_checkbox_enable_sops">允许主机为游戏调整适合串流的设置，实际效果取决于主机是否支持。</string>
     <string name="why_checkbox_host_audio">打开时，对方电脑旁的人也能听见声音。需要安静使用时关闭。</string>
+    <string name="why_auto_unlock_credentials">使用 Android KeyStore 在本机加密保存电脑锁屏 PIN 或密码；远控开始时如检测到主机锁屏，将自动输入并回车解锁。</string>
     <string name="why_checkbox_enable_pip">切到别的手机应用时，远程画面可缩成小窗继续观看。</string>
     <string name="why_list_background_timeout">决定应用切到后台多久后结束连接。时间越短，越省流量，也越可能需要重新连接。</string>
     <string name="why_show_reminder_dialogs">控制操作前是否显示提醒。关闭某条提醒后，下次会直接继续。</string>

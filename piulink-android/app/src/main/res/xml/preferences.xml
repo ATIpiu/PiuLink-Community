@@ -352,6 +352,10 @@
             android:title="@string/precheck_saved_hosts"
             android:summary="@string/precheck_saved_hosts_summary"
             android:defaultValue="true" />
+        <Preference
+            android:key="auto_unlock_credentials"
+            android:title="@string/settings_auto_unlock_title"
+            android:summary="@string/settings_auto_unlock_summary_unset" />
         <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_enable_sops"
             android:title="@string/title_checkbox_enable_sops"

@@ -455,7 +455,7 @@ public sealed class DisplayCompanionServer : IDisposable
                     DisplayRequestContext.Mode.Value = width.HasValue ? $"{width}x{height}x{DisplayRequestContext.FramesPerSecond.Value ?? 60}" : "";
                     DisplayRequestContext.RequestId.Value = root.TryGetProperty("requestId", out var requestId)
                         && Guid.TryParse(requestId.GetString(), out var id) ? id.ToString() : Guid.NewGuid().ToString();
-                    if (DisplayRequestContext.FramesPerSecond.Value is < 30 or > 480) throw new JsonException("Invalid refresh rate");
+                    if (DisplayRequestContext.FramesPerSecond.Value is < 10 or > 480) throw new JsonException("Invalid refresh rate");
                     if (gatherWindows && (exclusive || string.IsNullOrWhiteSpace(deviceId) || _selectWithWindows is null))
                     {
                         await WriteResponseAsync(stream, 400, new { error = "invalid_window_target" }, cancellationToken);
@@ -748,8 +748,13 @@ public sealed class DisplayCompanionServer : IDisposable
                     .Prepend(logical)
                     .ToArray();
             }
+            var fallbackVirtualModes = VirtualResolutions
+                .SelectMany(size => VirtualRefreshRates.Select(fps => new DisplayTopologyService.DisplayMode(size.Width, size.Height, fps)))
+                .ToArray();
             var modesByTarget = candidates.Where(display => display.IsVirtual).ToDictionary(display => display.DeviceId,
-                display => display.DeviceId == ManagedVirtualDisplayId && managed?.AliasTarget == null ? Array.Empty<DisplayTopologyService.DisplayMode>() : ReadModes(display));
+                display => display.DeviceId == ManagedVirtualDisplayId && managed?.AliasTarget == null
+                    ? fallbackVirtualModes
+                    : ReadModes(display));
             Dictionary<string, string>? sessionOutputKeys = null;
             if (SessionDisplays != null)
             {

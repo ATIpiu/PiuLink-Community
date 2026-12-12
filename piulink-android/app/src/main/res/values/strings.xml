@@ -621,6 +621,14 @@
     <string name="pcview_auto_unlock_saved">Auto-unlock password saved.</string>
     <string name="pcview_auto_unlock_cleared">Auto-unlock password cleared.</string>
     <string name="pcview_auto_unlock_save_failed">Could not save auto-unlock password.</string>
+    <string name="settings_auto_unlock_title">Lock-screen auto-unlock</string>
+    <string name="settings_auto_unlock_summary_no_hosts">No paired computers yet. Pair a computer first.</string>
+    <string name="settings_auto_unlock_summary_unset">Not configured. Tap to set a lock-screen PIN or password for a paired computer.</string>
+    <string name="settings_auto_unlock_summary_configured">%1$d of %2$d paired computers configured</string>
+    <string name="settings_auto_unlock_no_hosts">No paired computers available.</string>
+    <string name="settings_auto_unlock_choose_host">Choose computer</string>
+    <string name="settings_auto_unlock_status_saved">Configured</string>
+    <string name="settings_auto_unlock_status_unset">Not set</string>
     <string name="mic_host_unavailable">This host has no available virtual microphone.</string>
     <string name="gamepad_mode_title">Requested host gamepad</string>
     <string name="gamepad_mode_host">Use host settings</string>

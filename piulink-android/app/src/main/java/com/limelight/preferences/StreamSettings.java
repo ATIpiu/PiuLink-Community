@@ -548,6 +548,15 @@ public class StreamSettings extends ThemedActivity {
                 });
             }
 
+            Preference autoUnlock = findPreference("auto_unlock_credentials");
+            if (autoUnlock != null) {
+                autoUnlock.setSummary(AutoUnlockDialog.summary(getActivity()));
+                autoUnlock.setOnPreferenceClickListener(preference -> {
+                    AutoUnlockDialog.showForSavedHosts(getActivity(), () ->
+                            autoUnlock.setSummary(AutoUnlockDialog.summary(getActivity())));
+                    return true;
+                });
+            }
             Preference inviteRoute = findPreference(com.limelight.utils.NetHelper.DIRECT_INVITE_NETWORK);
             if (inviteRoute != null) inviteRoute.setOnPreferenceChangeListener((preference, value) -> {
                 com.limelight.piulink.InviteVpnChoice.noteChoice(preference.getContext());

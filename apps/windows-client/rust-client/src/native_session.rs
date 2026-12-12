@@ -198,7 +198,8 @@ impl PairedHost {
         }
         let mut addr = self.peer;
         addr.set_port(port);
-        let mut socket = DeadlineSocket::connect(addr, deadline)?.with_cancel(cancel);
+        let mut socket =
+            DeadlineSocket::connect_retry_refused(addr, deadline, cancel)?.with_cancel(cancel);
         let hostname = self.endpoint.server_name()?;
         let mut connection = rustls::ClientConnection::new(self.config.clone(), hostname)
             .map_err(|_| "无法初始化安全连接。".to_owned())?;

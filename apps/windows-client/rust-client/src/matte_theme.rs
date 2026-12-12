@@ -32,11 +32,15 @@ html, body, #main {
   --piu-surface-elevated: rgba(255, 255, 255, 0.92);
   --piu-input-bg: rgba(255, 255, 255, 0.72);
   --piu-input-border: rgba(84, 113, 123, 0.22);
-  --piu-error: #a4443c;
-  --piu-error-bg: rgba(244, 231, 225, 0.84);
+  --piu-btn-secondary-bg: rgba(40, 83, 92, 0.08);
+  --piu-btn-secondary-hover: rgba(40, 83, 92, 0.15);
+  --piu-btn-secondary-border: rgba(40, 83, 92, 0.22);
+  --piu-error: #8f2d26;
+  --piu-error-bg: rgba(164, 68, 60, 0.13);
+  --piu-error-border: rgba(164, 68, 60, 0.28);
   --piu-focus: #427e8e;
   --piu-disabled-bg: #d2e1e5;
-  --piu-disabled-text: #768b93;
+  --piu-disabled-text: #4d646d;
   --piu-shadow: 0 10px 28px rgba(30, 58, 65, 0.09);
   --piu-shadow-soft: 0 6px 18px rgba(30, 58, 65, 0.05);
   --piu-window-wash: linear-gradient(135deg, rgba(255, 255, 255, 0.56) 0%, rgba(247, 250, 248, 0.48) 45%, rgba(238, 245, 244, 0.42) 100%);
@@ -75,8 +79,12 @@ html, body, #main {
   --piu-surface-elevated: rgba(26, 42, 50, 0.95);
   --piu-input-bg: rgba(16, 27, 32, 0.72);
   --piu-input-border: rgba(255, 255, 255, 0.16);
+  --piu-btn-secondary-bg: rgba(255, 255, 255, 0.09);
+  --piu-btn-secondary-hover: rgba(255, 255, 255, 0.16);
+  --piu-btn-secondary-border: rgba(255, 255, 255, 0.18);
   --piu-error: #f2aaa2;
   --piu-error-bg: rgba(164, 68, 60, 0.24);
+  --piu-error-border: rgba(242, 170, 162, 0.28);
   --piu-focus: #a5d5df;
   --piu-disabled-bg: #2d434b;
   --piu-disabled-text: #8da4ab;
@@ -105,8 +113,12 @@ html, body, #main {
     --piu-surface-elevated: rgba(26, 42, 50, 0.95);
     --piu-input-bg: rgba(16, 27, 32, 0.72);
     --piu-input-border: rgba(255, 255, 255, 0.16);
+    --piu-btn-secondary-bg: rgba(255, 255, 255, 0.09);
+    --piu-btn-secondary-hover: rgba(255, 255, 255, 0.16);
+    --piu-btn-secondary-border: rgba(255, 255, 255, 0.18);
     --piu-error: #f2aaa2;
     --piu-error-bg: rgba(164, 68, 60, 0.24);
+    --piu-error-border: rgba(242, 170, 162, 0.28);
     --piu-focus: #a5d5df;
     --piu-disabled-bg: #2d434b;
     --piu-disabled-text: #8da4ab;
@@ -279,8 +291,9 @@ html, body, #main {
   padding: 5px 13px;
   border-radius: 999px;
   background: var(--piu-glass);
-  border: 1px solid var(--piu-glass-edge);
+  border: 1px solid var(--piu-btn-secondary-border);
   box-shadow: var(--piu-shadow-soft);
+  color: var(--ink);
   font-size: 12.5px;
   font-weight: 500;
 }
@@ -367,23 +380,26 @@ html, body, #main {
   padding: 6px 14px;
   border-radius: 999px;
   background: var(--piu-glass);
-  border: 1px solid var(--piu-glass-edge);
+  border: 1px solid var(--piu-btn-secondary-border);
   box-shadow: var(--piu-shadow-soft);
+  color: var(--ink);
   font-size: 13px;
   font-weight: 500;
 }
 #piulink-demo .p-homebar [data-act="new"]:hover { background: var(--piu-glass-hover); }
 .p-homebar [data-act="settings"] {
   background: var(--piu-glass);
-  border: 1px solid var(--piu-glass-edge);
+  border: 1px solid var(--piu-btn-secondary-border);
+  color: var(--ink);
   border-radius: 50%;
 }
 .p-settings-split { position: relative; display: inline-flex; align-items: center; padding-bottom: 6px; margin-bottom: -6px; }
 #piulink-demo .p-settings-trigger {
   display: inline-flex; align-items: center; gap: 6px;
   min-height: 32px; padding: 5px 11px; border-radius: 999px;
-  background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge);
+  background: var(--piu-glass-soft); border: 1px solid var(--piu-btn-secondary-border);
   box-shadow: var(--piu-shadow-soft);
+  color: var(--ink);
   font-size: 12.5px; font-weight: 500;
 }
 #piulink-demo .p-settings-trigger:hover { background: var(--piu-glass-hover); }
@@ -948,8 +964,8 @@ html, body, #main {
 #piulink-demo .p-host-entry {
   display: inline-flex; align-items: center; justify-content: flex-start; gap: 8px;
   width: auto; margin-top: 0; padding: 8px 12px; border-radius: 11px;
-  background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge);
-  text-align: left; color: var(--muted);
+  background: var(--piu-glass-soft); border: 1px solid var(--piu-btn-secondary-border);
+  text-align: left; color: var(--ink);
 }
 #piulink-demo .p-host-entry:hover { background: var(--piu-glass-hover); color: var(--ink); }
 .p-community-strip {
@@ -967,8 +983,8 @@ html, body, #main {
   padding: 5px 11px;
   border-radius: 999px;
   background: var(--piu-glass-soft);
-  border: 1px solid var(--piu-glass-edge);
-  color: var(--muted);
+  border: 1px solid var(--piu-btn-secondary-border);
+  color: var(--ink);
   font-size: 12px;
   font-weight: 500;
 }
@@ -1012,17 +1028,18 @@ html, body, #main {
 #piulink-demo .p-primary { background: var(--piu-primary); color: var(--piu-on-primary); }
 #piulink-demo .p-primary:hover:not(:disabled) { background: var(--piu-primary-hover); color: var(--piu-on-primary); }
 #piulink-demo .p-primary:disabled { background: var(--piu-disabled-bg); color: var(--piu-disabled-text); opacity: 1; }
-#piulink-demo .p-secondary { background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge); color: var(--ink); }
-#piulink-demo .p-secondary:hover:not(:disabled) { background: var(--piu-glass-hover); }
+#piulink-demo .p-secondary { background: var(--piu-btn-secondary-bg); border: 1px solid var(--piu-btn-secondary-border); color: var(--ink); }
+#piulink-demo .p-secondary:hover:not(:disabled) { background: var(--piu-btn-secondary-hover); }
 #piulink-demo .p-ghost { background: transparent; color: var(--ink); }
-.p-icon-button { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; flex: none; background: transparent; }
+#piulink-demo .p-ghost:hover:not(:disabled) { background: var(--piu-btn-secondary-bg); }
+.p-icon-button { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; flex: none; background: transparent; color: var(--ink); }
 #p-feature-menu {
-  background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge); border-radius: 50%;
+  background: var(--piu-glass-soft); border: 1px solid var(--piu-btn-secondary-border); border-radius: 50%;
   -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
 }
-.p-text-button { display: inline-flex; align-items: center; gap: 6px; padding: 6px 8px; background: var(--piu-glass-soft); border-radius: 8px; font-weight: 600; }
-.p-text-button:hover { background: var(--piu-glass-hover); }
-#piulink-demo .p-danger { background: var(--piu-error-bg); color: var(--piu-error); }
+.p-text-button { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; background: var(--piu-btn-secondary-bg); border: 1px solid var(--piu-btn-secondary-border); border-radius: 8px; color: var(--ink); font-weight: 600; }
+.p-text-button:hover:not(:disabled) { background: var(--piu-btn-secondary-hover); }
+#piulink-demo .p-danger { background: var(--piu-error-bg); border: 1px solid var(--piu-error-border); color: var(--piu-error); }
 #piulink-demo .p-danger:hover { filter: brightness(0.96); }
 .p-wide { width: 100%; margin-top: 15px; }
 
@@ -1328,9 +1345,9 @@ html, body, #main {
 .p-tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
 #piulink-demo .p-tab {
   padding: 6px 12px; min-height: 30px; border-radius: 999px;
-  background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge); color: var(--muted); font-size: 12px; font-weight: 500;
+  background: var(--piu-btn-secondary-bg); border: 1px solid var(--piu-btn-secondary-border); color: var(--ink); font-size: 12px; font-weight: 500;
 }
-#piulink-demo .p-tab:hover { background: var(--piu-glass-hover); color: var(--ink); }
+#piulink-demo .p-tab:hover { background: var(--piu-btn-secondary-hover); color: var(--ink); }
 #piulink-demo .p-tab.is-active { background: var(--piu-primary); border-color: var(--piu-primary); color: var(--piu-on-primary); font-weight: 600; }
 
 .p-badge {

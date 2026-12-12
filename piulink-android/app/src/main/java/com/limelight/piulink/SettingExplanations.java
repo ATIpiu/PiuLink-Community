@@ -50,6 +50,7 @@ final class SettingExplanations {
             case "seekbar_osc_opacity": return R.string.why_seekbar_osc_opacity;
             case "checkbox_enable_sops": return R.string.why_checkbox_enable_sops;
             case "checkbox_host_audio": return R.string.why_checkbox_host_audio;
+            case "auto_unlock_credentials": return R.string.why_auto_unlock_credentials;
             case "checkbox_enable_pip": return R.string.why_checkbox_enable_pip;
             case "list_background_timeout": return R.string.why_list_background_timeout;
             case "show_reminder_dialogs": return R.string.why_show_reminder_dialogs;

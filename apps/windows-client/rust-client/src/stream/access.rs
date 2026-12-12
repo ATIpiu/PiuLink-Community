@@ -146,6 +146,9 @@ pub(super) fn authorize(
             progress,
         )?;
     }
+    if reply.status == "RouteDisabled" {
+        return Err("对方主机未开启远程/公网邀请访问，请在对方 PiuLink 中开启后重试。".into());
+    }
     let permit = reply
         .permit
         .ok_or("主机未批准本次连接。请在对方电脑批准，或使用连接密码。")?;

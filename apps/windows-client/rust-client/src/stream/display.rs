@@ -168,7 +168,7 @@ impl Inventory {
                     })
                     || display.modes.as_ref().is_some_and(|modes| {
                         modes.iter().any(|mode| {
-                            mode.width < 100 || mode.height < 100 || !(30..=480).contains(&mode.fps)
+                            mode.width < 100 || mode.height < 100 || !(10..=480).contains(&mode.fps)
                         })
                     })
             })
@@ -511,10 +511,7 @@ pub(super) fn check_status(status: u16) -> Result<(), String> {
 }
 
 fn scale(value: u16) -> bool {
-    matches!(
-        value,
-        100 | 125 | 150 | 175 | 200 | 225 | 250 | 300 | 350 | 400 | 450 | 500
-    )
+    (100..=500).contains(&value)
 }
 
 #[cfg(test)]

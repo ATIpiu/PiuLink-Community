@@ -227,8 +227,11 @@ public class NvConnection {
         if (bytes.length == 4) {
             int b0 = bytes[0] & 0xFF;
             int b1 = bytes[1] & 0xFF;
-            // CGNAT / Tailscale 100.64.0.0/10
-            return b0 == 100 && (b1 & 0xC0) == 64;
+            int b2 = bytes[2] & 0xFF;
+            // CGNAT / Tailscale 100.64.0.0/10, EasyTier 10.126.126.0/24, ZeroTier/EasyTier 10.144.0.0/16
+            return (b0 == 100 && (b1 & 0xC0) == 64)
+                    || (b0 == 10 && b1 == 126 && b2 == 126)
+                    || (b0 == 10 && b1 == 144);
         }
         if (bytes.length == 16) {
             // Tailscale IPv6 ULA fd7a:115c:a1e0::/48

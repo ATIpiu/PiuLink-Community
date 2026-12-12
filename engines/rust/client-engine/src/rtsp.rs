@@ -79,6 +79,17 @@ fn is_private_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+fn is_virtual_overlay_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            // CGNAT / Tailscale (100.64.0.0/10) and common EasyTier/ZeroTier virtual subnets.
+            (a == 100 && (b & 0xc0) == 64) || (a == 10 && b == 126 && c == 126) || (a == 10 && b == 144)
+        }
+        std::net::IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
 pub fn negotiate(
     req: &AndroidRtspRequest<'_>,
     stopped: &AtomicBool,
@@ -106,7 +117,7 @@ pub fn negotiate(
         _ => is_private_ip(req.peer_addr.ip()),
     };
     let mut packet_size = (req.packet_size & !15).max(512);
-    if !local_route && packet_size > 1024 {
+    if (!local_route || is_virtual_overlay_ip(req.peer_addr.ip())) && packet_size > 1024 {
         packet_size = 1024;
     }
 

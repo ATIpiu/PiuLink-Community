@@ -306,4 +306,12 @@
     <string name="microphone_backend_title">主機麥克風後端</string>
     <string name="microphone_backend_summary">使用主機預設設定，或只將聲音傳送至指定的虛擬麥克風後端。</string>
     <string name="mic_destination_backend">正在共用至 %1$s（%2$s）</string>
+    <string name="settings_auto_unlock_title">鎖屏無感喚醒（自動解鎖）</string>
+    <string name="settings_auto_unlock_summary_no_hosts">暫無已配對主機，請先在首頁配對電腦</string>
+    <string name="settings_auto_unlock_summary_unset">未配置，點擊為已配對電腦設置鎖屏 PIN 或密碼</string>
+    <string name="settings_auto_unlock_summary_configured">已為 %1$d/%2$d 台已配對主機配置解鎖密碼</string>
+    <string name="settings_auto_unlock_no_hosts">暫無已配對主機，請先配對電腦。</string>
+    <string name="settings_auto_unlock_choose_host">選擇要配置的主機</string>
+    <string name="settings_auto_unlock_status_saved">已配置</string>
+    <string name="settings_auto_unlock_status_unset">未設置</string>
 </resources>

@@ -725,7 +725,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         populateComputerMenu(menu, computer);
         com.limelight.utils.TouchActions.show(this, computerMenuTitle(computer), menu, this::computerActionIcon,
                 DELETE_ID, this::startComputerUpdates, CONNECTION_METHODS_ID, TERMINAL_ID, TEST_NETWORK_ID,
-                WOL_ID, RESUME_ID, DELETE_ID);
+                UNLOCK_CREDENTIAL_ID, WOL_ID, RESUME_ID, DELETE_ID);
     }
 
     private int computerActionIcon(int id) {
@@ -750,6 +750,9 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         if (computer.details.pairState == PairState.PAIRED && computer.details.uuid != null) {
             menu.add(Menu.NONE, AUTO_MIC_ID, 5, R.string.auto_mic_host_setting).setCheckable(true)
                     .setChecked(Game.autoMicEnabled(this, computer.details.uuid));
+        }
+        if (computer.details.uuid != null &&
+                (computer.details.pairState == PairState.PAIRED || computer.details.serverCert != null)) {
             menu.add(Menu.NONE, UNLOCK_CREDENTIAL_ID, 6, R.string.pcview_menu_auto_unlock);
         }
 
@@ -1392,35 +1395,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
     }
 
     private void showAutoUnlockDialog(final ComputerDetails details) {
-        if (details == null || details.uuid == null) return;
-        final boolean hasSaved = com.limelight.preferences.UnlockCredentialStore.has(this, details.uuid, details.serverCert);
-        final android.widget.EditText input = new android.widget.EditText(this);
-        input.setSingleLine(true);
-        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        input.setHint(hasSaved ? R.string.pcview_auto_unlock_hint_saved : R.string.pcview_auto_unlock_hint_empty);
-        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
-        android.widget.FrameLayout container = new android.widget.FrameLayout(this);
-        container.setPadding(pad, pad / 2, pad, 0);
-        container.addView(input);
-        android.app.AlertDialog.Builder builder = new android.app.AlertDialog.Builder(this)
-                .setTitle(R.string.pcview_menu_auto_unlock)
-                .setMessage(hasSaved ? R.string.pcview_auto_unlock_desc_saved : R.string.pcview_auto_unlock_desc_empty)
-                .setView(container)
-                .setPositiveButton(android.R.string.ok, (d, w) -> {
-                    String value = input.getText().toString();
-                    if (com.limelight.preferences.UnlockCredentialStore.isValidCredential(value)) {
-                        boolean ok = com.limelight.preferences.UnlockCredentialStore.save(this, details.uuid, details.serverCert, value);
-                        Toast.makeText(this, ok ? R.string.pcview_auto_unlock_saved : R.string.pcview_auto_unlock_save_failed, Toast.LENGTH_SHORT).show();
-                    }
-                })
-                .setNegativeButton(android.R.string.cancel, null);
-        if (hasSaved) {
-            builder.setNeutralButton(R.string.pcview_auto_unlock_clear, (d, w) -> {
-                com.limelight.preferences.UnlockCredentialStore.clear(this, details.uuid);
-                Toast.makeText(this, R.string.pcview_auto_unlock_cleared, Toast.LENGTH_SHORT).show();
-            });
-        }
-        builder.show();
+        com.limelight.preferences.AutoUnlockDialog.show(this, details, null);
     }
 
     private void removeComputer(ComputerDetails details) {

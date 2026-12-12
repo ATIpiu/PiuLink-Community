@@ -182,7 +182,9 @@ internal sealed class DeviceAccessCoordinator
             foreach (var address in adapter.GetIPProperties().UnicastAddresses)
             {
                 if (!Normalize(address.Address).Equals(local)) continue;
-                if (adapter.Description.Contains("Tailscale", StringComparison.OrdinalIgnoreCase) && IsTailscale(peer))
+                if (IsTailscale(peer) && (adapter.Description.Contains("Tailscale", StringComparison.OrdinalIgnoreCase) ||
+                    (peer.AddressFamily == local.AddressFamily &&
+                     new IPNetwork(MaskNetwork(local, address.PrefixLength), address.PrefixLength).Contains(peer))))
                     return false;
                 if (peer.AddressFamily == local.AddressFamily && IsPrivate(peer) &&
                     new IPNetwork(MaskNetwork(local, address.PrefixLength), address.PrefixLength).Contains(peer))

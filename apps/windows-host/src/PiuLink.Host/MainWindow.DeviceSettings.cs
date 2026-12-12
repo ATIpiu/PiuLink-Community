@@ -542,12 +542,14 @@ public partial class MainWindow
         bool hasPassword = false;
         bool publicEnabled = false;
         string? hostFingerprint = null;
+        int? authorizedDeviceCount = null;
         try
         {
             var access = GetDeviceAccess();
             hasPassword = access.Authority.HasPassword;
             publicEnabled = access.PublicEnabled;
             hostFingerprint = access.HostKey.Length >= 16 ? access.HostKey[..16] : access.HostKey;
+            authorizedDeviceCount = access.Authority.GetDevices().Length;
         }
         catch { }
 
@@ -610,7 +612,7 @@ public partial class MainWindow
             port,
             addresses,
             hostFingerprint,
-            _knownAuthorizedDeviceCount,
+            authorizedDeviceCount,
             autoStart,
             silentStart,
             recoverWindows,

@@ -43,6 +43,7 @@
     <string name="why_seekbar_osc_opacity">Lower opacity lets more of the game show through the on-screen controls.</string>
     <string name="why_checkbox_enable_sops">Allow supported hosts to adjust game settings for streaming.</string>
     <string name="why_checkbox_host_audio">Also play sound at the computer. Turn it off when the room should stay quiet.</string>
+    <string name="why_auto_unlock_credentials">Encrypt and store the host lock-screen PIN or password in Android KeyStore so streaming can unlock a locked PC automatically.</string>
     <string name="why_checkbox_enable_pip">Keep watching in a small window when switching phone apps.</string>
     <string name="why_list_background_timeout">Choose how long a background connection stays open. A shorter timeout saves data but may require reconnecting.</string>
     <string name="why_show_reminder_dialogs">Choose whether an action shows a reminder before proceeding.</string>

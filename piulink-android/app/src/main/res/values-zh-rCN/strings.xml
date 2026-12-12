@@ -598,6 +598,14 @@
     <string name="pcview_auto_unlock_saved">已加密保存锁屏自动解锁密码。</string>
     <string name="pcview_auto_unlock_cleared">已清除锁屏自动解锁密码。</string>
     <string name="pcview_auto_unlock_save_failed">保存解锁密码失败。</string>
+    <string name="settings_auto_unlock_title">锁屏无感唤醒（自动解锁）</string>
+    <string name="settings_auto_unlock_summary_no_hosts">暂无已配对主机，请先在首页配对电脑</string>
+    <string name="settings_auto_unlock_summary_unset">未配置，点击为已配对电脑设置锁屏 PIN 或密码</string>
+    <string name="settings_auto_unlock_summary_configured">已为 %1$d/%2$d 台已配对主机配置解锁密码</string>
+    <string name="settings_auto_unlock_no_hosts">暂无已配对主机，请先配对电脑。</string>
+    <string name="settings_auto_unlock_choose_host">选择要配置的主机</string>
+    <string name="settings_auto_unlock_status_saved">已配置</string>
+    <string name="settings_auto_unlock_status_unset">未设置</string>
     <string name="mic_host_unavailable">这台主机当前没有可用的虚拟麦克风。</string>
     <string name="gamepad_mode_title">请求的主机手柄型号</string>
     <string name="gamepad_mode_host">使用主机设置</string>

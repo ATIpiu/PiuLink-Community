@@ -509,6 +509,18 @@ public partial class MainWindow
             if (_displayCompanion.Start()) return true;
             Thread.Sleep(150);
         }
+        _ = Task.Run(async () =>
+        {
+            for (var attempt = 0; attempt < 30 && !_displayCompanion.IsListening; attempt++)
+            {
+                await Task.Delay(1000).ConfigureAwait(false);
+                if (_displayCompanion.Start())
+                {
+                    _ = _log.WriteAsync($"Display companion recovered and listening on TCP {DisplayCompanionServer.Port}.");
+                    return;
+                }
+            }
+        });
         return false;
     }
 }

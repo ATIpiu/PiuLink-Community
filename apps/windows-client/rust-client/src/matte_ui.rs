@@ -1725,6 +1725,8 @@ fn App() -> Element {
                             s.auth_devices_loading = false;
                             match result {
                                 Ok(list) => {
+                                    s.local_host.authorized_device_count =
+                                        Some(u32::try_from(list.len()).unwrap_or(u32::MAX));
                                     s.auth_devices = list;
                                     s.auth_devices_error.clear();
                                     drop(s);

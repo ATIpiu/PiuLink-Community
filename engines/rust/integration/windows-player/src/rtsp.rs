@@ -14,6 +14,16 @@ const POLL: Duration = Duration::from_millis(250);
 const MAX_MESSAGE: usize = 128 * 1024;
 const DATE: (&str, &str) = ("If-Modified-Since", "Thu, 01 Jan 1970 00:00:00 GMT");
 
+fn is_virtual_overlay_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            (a == 100 && (b & 0xc0) == 64) || (a == 10 && b == 126 && c == 126) || (a == 10 && b == 144)
+        }
+        std::net::IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
 pub struct SetupRequest<'a> {
     pub peer: SocketAddr,
     pub session_url: &'a str,
@@ -318,7 +328,7 @@ pub(crate) fn negotiate_with_microphone(request: &SetupRequest<'_>, stopped: &At
         height: request.height as i32,
         fps: i32::from(request.fps),
         bitrate: request.bitrate_kbps as i32,
-        packet_size: if request.local { 1392 } else { 1024 },
+        packet_size: if request.local && !is_virtual_overlay_ip(peer.ip()) { 1392 } else { 1024 },
         encryption_header: 32,
         refresh_rate: i32::from(request.fps) * 100,
         color_space: if request.hdr { 2 } else { 1 },

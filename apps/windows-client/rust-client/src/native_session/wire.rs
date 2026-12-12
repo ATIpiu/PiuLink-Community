@@ -77,6 +77,36 @@ impl<'a> DeadlineSocket<'a> {
         })
     }
 
+    pub fn connect_retry_refused(
+        addr: SocketAddr,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
+        for delay_ms in [150u64, 300] {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("串流操作已取消。".into());
+            }
+            match TcpStream::connect_timeout(&addr, remaining(deadline).map_err(io_error)?) {
+                Ok(socket) => {
+                    return Ok(Self {
+                        socket,
+                        deadline,
+                        cancel: None,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                    let wait = Duration::from_millis(delay_ms);
+                    if Instant::now() + wait >= deadline {
+                        return Err(io_error(err));
+                    }
+                    std::thread::sleep(wait);
+                }
+                Err(err) => return Err(io_error(err)),
+            }
+        }
+        Self::connect(addr, deadline)
+    }
+
     pub(crate) fn with_cancel<'b>(self, cancel: Option<&'b AtomicBool>) -> DeadlineSocket<'b> {
         DeadlineSocket {
             socket: self.socket,

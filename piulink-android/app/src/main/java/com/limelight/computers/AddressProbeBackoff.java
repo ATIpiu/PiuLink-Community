@@ -6,7 +6,7 @@ import java.util.Map;
 /** Keeps repeated background probes from hammering an address that is known to be unreachable. */
 final class AddressProbeBackoff {
     static final long INITIAL_DELAY_MS = 5_000;
-    static final long MAX_DELAY_MS = 5 * 60_000;
+    static final long MAX_DELAY_MS = 30_000;
     static final int FAILURES_BEFORE_BACKOFF = 2;
 
     interface Clock {

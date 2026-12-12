@@ -43,6 +43,7 @@
     <string name="why_seekbar_osc_opacity">調低后屏幕手柄更透明，可以看到更多游戲內容。</string>
     <string name="why_checkbox_enable_sops">允許主機為游戲調整適合串流的設置，實際效果取決于主機是否支持。</string>
     <string name="why_checkbox_host_audio">打開時，對方電腦旁的人也能聽見聲音。需要安靜使用時關閉。</string>
+    <string name="why_auto_unlock_credentials">使用 Android KeyStore 在本機加密保存電腦鎖屏 PIN 或密碼；遠控開始時如檢測到主機鎖屏，將自動輸入並回車解鎖。</string>
     <string name="why_checkbox_enable_pip">切到別的手機應用時，遠程畫面可縮成小窗繼續觀看。</string>
     <string name="why_list_background_timeout">決定應用切到后臺多久后結束連接。時間越短，越省流量，也越可能需要重新連接。</string>
     <string name="why_show_reminder_dialogs">控制操作前是否顯示提醒。關閉某條提醒后，下次會直接繼續。</string>

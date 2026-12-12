@@ -49,15 +49,33 @@ internal static class PairedDisplaySecurity
         return ReadPairedFingerprints()?.Contains(peerHash) == true;
     }
 
+    private static string ReadStateText()
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using var stream = new FileStream(StateFile, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream);
+                return reader.ReadToEnd();
+            }
+            catch (IOException) when (attempt < 3)
+            {
+                Thread.Sleep(25);
+            }
+        }
+    }
+
     private static Dictionary<string, List<string>> ReadTrustedDevices()
     {
-        using var state = JsonDocument.Parse(File.ReadAllText(StateFile));
+        using var state = JsonDocument.Parse(ReadStateText());
         return PairedDeviceTrust.Read(state.RootElement.GetProperty("root"));
     }
 
     public static List<string> PairingIds(string fingerprint)
     {
-        using var state = JsonDocument.Parse(File.ReadAllText(StateFile));
+        using var state = JsonDocument.Parse(ReadStateText());
         if (IsRustHost)
             return PairedDeviceTrust.ReadIdsForRemoval(state.RootElement.GetProperty("root"), fingerprint);
         var ids = new List<string>();
@@ -77,7 +95,7 @@ internal static class PairedDisplaySecurity
         {
             if (IsRustHost) return ReadTrustedDevices().Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
             var fingerprints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using var state = JsonDocument.Parse(File.ReadAllText(StateFile));
+            using var state = JsonDocument.Parse(ReadStateText());
             foreach (var device in state.RootElement.GetProperty("root").GetProperty("named_devices").EnumerateArray())
             {
                 if (device.TryGetProperty("enabled", out var enabled) &&

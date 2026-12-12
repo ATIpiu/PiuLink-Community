@@ -823,7 +823,7 @@ impl Worker {
         if let Some(handoff) = self.prelogin_handoff_event.as_ref() {
             unsafe { SetEvent(handoff.as_raw_handle()) };
             if let Some(bridge) = self.prelogin_bridge.as_ref() {
-                if unsafe { WaitForSingleObject(bridge.process.as_raw_handle(), 300) } == WAIT_OBJECT_0 {
+                if unsafe { WaitForSingleObject(bridge.process.as_raw_handle(), 1500) } == WAIT_OBJECT_0 {
                     drop(self.prelogin_bridge.take());
                 }
             }
