@@ -225,7 +225,14 @@ impl Receiver {
             self.reassembly
                 .retain(|_, set| now.duration_since(set.started) < TTL);
             if self.reassembly.len() >= MAX_PENDING {
-                return None;
+                if let Some(oldest_key) = self
+                    .reassembly
+                    .iter()
+                    .min_by_key(|(_, set)| set.started)
+                    .map(|(&k, _)| k)
+                {
+                    self.reassembly.remove(&oldest_key);
+                }
             }
         }
         let set = self.reassembly.entry(message).or_insert_with(|| Pending {

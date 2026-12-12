@@ -814,21 +814,30 @@ impl Sessions {
     }
 
     pub(crate) fn cancel(&self, owner: &[u8]) -> bool {
-        let mut registry = self.registry.lock().unwrap();
-        registry.reap();
-        if let Some(active) = &registry.active {
-            if active.owner != owner {
-                return false;
+        let active = {
+            let mut registry = self.registry.lock().unwrap();
+            registry.reap();
+            if let Some(active) = &registry.active {
+                if active.owner != owner {
+                    return false;
+                }
+                registry.last_launch = None;
+                registry.active.take()
+            } else {
+                if registry
+                    .last_launch
+                    .as_ref()
+                    .is_some_and(|previous| previous.owner != owner)
+                {
+                    return false;
+                }
+                registry.last_launch = None;
+                None
             }
-            active.stop.store(true, Ordering::Release);
-        } else if registry
-            .last_launch
-            .as_ref()
-            .is_some_and(|previous| previous.owner != owner)
-        {
-            return false;
+        };
+        if let Some(active) = active {
+            active.stop();
         }
-        registry.last_launch = None;
         true
     }
 
@@ -949,11 +958,9 @@ impl Mode {
     }
 
     fn supported(self) -> bool {
-        (64..=3840).contains(&self.width)
-            && self.width % 2 == 0
-            && (64..=2160).contains(&self.height)
-            && self.height % 2 == 0
-            && (1..=240).contains(&self.fps)
+        let within_4k = ((64..=3840).contains(&self.width) && (64..=2160).contains(&self.height))
+            || ((64..=2160).contains(&self.width) && (64..=3840).contains(&self.height));
+        within_4k && self.width % 2 == 0 && self.height % 2 == 0 && (1..=240).contains(&self.fps)
     }
 
     fn negotiate(self, body: &str, codecs: CodecSupport) -> Result<Offer, u16> {
@@ -1137,12 +1144,12 @@ impl Session {
             let request = match Request::parse(&message, &self.id) {
                 Ok(request) => request,
                 Err(_) => {
-                    send_record(
+                    let _ = send_record(
                         &mut socket,
                         &self.key,
                         &mut outgoing,
                         "RTSP/1.0 400 BAD REQUEST\r\n\r\n",
-                    )?;
+                    );
                     continue;
                 }
             };
@@ -1558,7 +1565,11 @@ fn send_video(
                             "partial video datagram",
                         ))
                     }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            || error.kind() == io::ErrorKind::Interrupted
+                            || error.raw_os_error() == Some(libc::ENOBUFS) =>
+                    {
                         if require_complete {
                             return Ok(false);
                         }
@@ -1608,6 +1619,7 @@ impl<'a> Request<'a> {
             "invalid SDP length"
         );
         if let Some(id) = field("Session") {
+            let id = id.split(';').next().unwrap_or(id).trim();
             ensure!(id == session, "wrong RTSP session");
         }
         Ok(Self {

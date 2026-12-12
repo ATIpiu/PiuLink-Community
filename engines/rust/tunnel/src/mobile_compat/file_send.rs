@@ -85,10 +85,11 @@ pub(crate) fn send(
     mut progress: impl FnMut(u64, u64),
 ) -> Result<(), FileSendError> {
     send_active(&active)?;
-    let is_loopback = request
-        .host
-        .parse::<IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback());
+    let normalized_host = request.host.trim().trim_matches(['[', ']']);
+    let is_loopback = normalized_host.eq_ignore_ascii_case("localhost")
+        || normalized_host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
     let tunnel_port = match (request.tunnel_file_port, is_loopback) {
         (0, false) => None,
         (port, true)
@@ -126,12 +127,16 @@ pub(crate) fn send(
     let (config, client_der) =
         pinned_tls_config(&pin, request.client_certificate_pem, request.client_key_pem)?;
     let device_id = format!("ios-{}", hex_upper(&Sha256::digest(client_der)));
-    let device_name: String = request
-        .device_name
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(64)
-        .collect();
+    let mut device_name = String::new();
+    let mut utf16_units = 0usize;
+    for character in request.device_name.chars().filter(|character| !character.is_control()) {
+        let len = character.len_utf16();
+        if utf16_units + len > 80 {
+            break;
+        }
+        device_name.push(character);
+        utf16_units += len;
+    }
     let body = serde_json::to_vec(&FileGrantRequest {
         device_id: &device_id,
         device_name: if device_name.trim().is_empty() {

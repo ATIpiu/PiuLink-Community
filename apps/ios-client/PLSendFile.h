@@ -122,7 +122,7 @@ static const char PLFilePickerDelegateKey = 0;
                 [coordinator coordinateReadingItemAtURL:url options:0 error:&error byAccessor:^(NSURL *readableURL) {
                     if (!readableURL.isFileURL || !PLFileSendActive((__bridge void *)state)) return;
                     char *rawError = NULL;
-                    transferResult = pl_mobile_send_file(address.UTF8String, companionPort, state.initialTunnelPort,
+                    transferResult = pl_mobile_send_file(normalized.UTF8String, companionPort, state.initialTunnelPort,
                         self.serverCertificate.bytes, self.serverCertificate.length, certificate.bytes, certificate.length,
                         key.bytes, key.length, deviceName.UTF8String, readableURL.fileSystemRepresentation,
                         PLFileSendActive, PLFileSendProgress, (__bridge void *)state, &rawError);

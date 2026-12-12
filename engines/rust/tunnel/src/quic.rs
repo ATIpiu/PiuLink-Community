@@ -133,14 +133,15 @@ impl AsyncUdpSocket for Socket {
             return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
         };
         let mut received = 0;
-        for (buf, meta) in bufs.iter_mut().zip(meta) {
+        let mut idx = 0;
+        while idx < bufs.len() && idx < meta.len() {
             match rx.poll_recv(cx) {
                 Poll::Ready(Some(packet)) => {
-                    if packet.len() > buf.len() || packet.is_empty() {
-                        break;
+                    if packet.len() > bufs[idx].len() || packet.is_empty() {
+                        continue;
                     }
-                    buf[..packet.len()].copy_from_slice(&packet);
-                    *meta = RecvMeta {
+                    bufs[idx][..packet.len()].copy_from_slice(&packet);
+                    meta[idx] = RecvMeta {
                         addr: self.peer,
                         len: packet.len(),
                         stride: packet.len(),
@@ -148,6 +149,7 @@ impl AsyncUdpSocket for Socket {
                         dst_ip: Some(self.local.ip()),
                     };
                     received += 1;
+                    idx += 1;
                 }
                 Poll::Ready(None) if received == 0 => {
                     return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));

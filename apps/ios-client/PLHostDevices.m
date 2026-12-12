@@ -311,8 +311,11 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     if (_current) [self finish:_current message:@"共享本机麦克风"];
 }
 - (NSString *)hostHeader {
-    return [_address containsString:@":"] ? [NSString stringWithFormat:@"[%@]:%u",_address,_port]
-                                          : [NSString stringWithFormat:@"%@:%u",_address,_port];
+    if ([_address containsString:@":"]) {
+        NSString *safe = [_address stringByReplacingOccurrencesOfString:@"%" withString:@"%25"];
+        return [NSString stringWithFormat:@"[%@]:%u", safe, _port];
+    }
+    return [NSString stringWithFormat:@"%@:%u", _address, _port];
 }
 - (NSArray *)backends:(PLMicWire *)wire {
     if (![wire open:_address port:_port certificate:_certificate]) return nil;
@@ -341,6 +344,7 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     if (![headers[@"upgrade"] isEqual:@"piulink-microphone-v1"] || ![[headers[@"connection"] lowercaseString] isEqual:@"upgrade"] ||
         (![backend isEqual:@"auto"] && ![headers[@"x-piulink-microphone-backend"] isEqual:backend])) return nil;
     NSData *name = [[NSData alloc] initWithBase64EncodedString:headers[@"x-piulink-input"] ?: @"" options:0];
+    if (!name.length) return nil;
     NSString *device = [[NSString alloc] initWithData:name encoding:NSUTF8StringEncoding];
     if (!device.length || device.length > 256 || [device rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return nil;
     return device;

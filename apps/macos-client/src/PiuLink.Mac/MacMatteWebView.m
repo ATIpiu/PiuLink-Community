@@ -100,6 +100,7 @@ void PiuLinkMatteSetState(void *handle, const char *state) {
     PLMatteWebView *view = (__bridge PLMatteWebView *)handle;
     if (!view.bridge.committed) return;
     NSString *json = [NSString stringWithUTF8String:state];
+    if (!json) return;
     WKNavigation *navigation = view.bridge.navigation;
     [view evaluateJavaScript:[NSString stringWithFormat:@"window.PiuLinkRender(%@)", json] completionHandler:^(id result, NSError *error) {
         PLMatteController *bridge = view.bridge;

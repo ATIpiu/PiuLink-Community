@@ -142,7 +142,7 @@ static BOOL parse_geometry(const char *width, const char *height, const char *fp
                            Geometry *geometry, unsigned *refresh) {
     return parse_decimal(width, 3840, &geometry->width) && geometry->width >= 320 && geometry->width % 2 == 0
         && parse_decimal(height, 2160, &geometry->height) && geometry->height >= 240 && geometry->height % 2 == 0
-        && parse_decimal(fps, 120, refresh) && *refresh >= 24;
+        && parse_decimal(fps, 240, refresh) && *refresh >= 24;
 }
 
 static BOOL same_geometry(Geometry first, Geometry second) {

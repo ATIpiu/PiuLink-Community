@@ -456,6 +456,8 @@
     } else if ([command isEqualToString:@"removeComputer"]) {
         [_discMan removeHostFromDiscovery:host];
         [[[DataManager alloc] init] removeHost:host];
+        [PiuLinkInvite saveLink:nil uuid:host.uuid];
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:[PLDeviceAccess marker:host]];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:PLHostRemarkKey(host)];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plSavedRoutesKey:host]];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:[self plRouteHistoryKey:host]];

@@ -1418,12 +1418,17 @@ async fn run_punch_loop(
                         if role == Role::Source {
                             if let Some((win_idx, win_peer, _, _)) = confirming {
                                 if sock_idx == win_idx && src == win_peer {
+                                    let Some(fp) = remote_hello
+                                        .as_ref()
+                                        .map(|h| h.fingerprint.as_str())
+                                        .filter(|fp| !fp.is_empty())
+                                        .map(str::to_owned)
+                                    else {
+                                        // Wait for Host's signaling Hello so we never return an empty TLS fingerprint.
+                                        continue;
+                                    };
                                     abort_all(&mut stage0_tasks).await;
                                     abort_all(&mut spray_tasks).await;
-                                    let fp = remote_hello
-                                        .as_ref()
-                                        .map(|h| h.fingerprint.clone())
-                                        .unwrap_or_default();
                                     return Ok(WinResult::Won {
                                         sock_idx: win_idx,
                                         peer: win_peer,

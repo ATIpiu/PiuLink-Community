@@ -131,6 +131,14 @@ int submit(void*, const uint8_t* bytes, size_t size, int32_t type, int32_t numbe
     return DR_OK;
 }
 
+void flushQueueForIdr()
+{
+    std::lock_guard<std::mutex> lock(queueMutex);
+    frames.clear();
+    assembling.reset();
+    waitingForKeyframe = true;
+}
+
 void resetQueue()
 {
     std::lock_guard<std::mutex> lock(queueMutex);
@@ -349,7 +357,7 @@ void piulinkRequestIdrFrame()
         LiRequestIdrFrame();
         return;
     }
-    resetQueue();
+    flushQueueForIdr();
     pl_client_engine_request_idr();
 }
 

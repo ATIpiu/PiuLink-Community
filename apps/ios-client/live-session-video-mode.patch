@@ -243,7 +243,8 @@
 -        BOOL canRestore = saved && detected.physicalDesktop;
 +        BOOL canRestore = saved && detected.physicalDesktop && !detected.isEnabled;
          PLWindowsSuperScreenState *windows = canRestore ? PLRestoreWindowsPhysicalMode(session, detected, saved) : detected;
-         NSArray<PLLiveMacOutput *> *outputs = windows ? nil : [session read:NULL];
+-        NSArray<PLLiveMacOutput *> *outputs = windows ? nil : [session read:NULL];
++        NSArray<PLLiveMacOutput *> *outputs = (windows && windows.superScreenAvailable) ? nil : [session read:NULL];
          dispatch_async(dispatch_get_main_queue(), ^{
 @@ -762,8 +807,9 @@
  - (void)resizeWindowsPhysicalDisplay:(NSString *)output mode:(NSDictionary *)mode {

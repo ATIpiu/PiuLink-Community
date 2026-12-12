@@ -547,7 +547,7 @@ function settings() {
     if (tab === 'updates') tab = 'stream';
   }
   if (scope === 'host') {
-    return '<div class="p-modal-body">' + scopeSwitch + renderHostSettingsBody() + '</div>' + foot(close());
+    return '<div class="p-modal-body">' + scopeSwitch + renderHostSettingsBody() + formError() + '</div>' + foot(close());
   }
 
   const tabs = [['stream','画面与连接'],['appearance','外观体验'],['diagnostics','日志与诊断']]
@@ -729,7 +729,9 @@ function liveStreamModal() {
   const resList = ls.resolutions || ['1280x720', '1920x1080', '2560x1440', '3840x2160'];
   const fpsList = ls.fpsOptions || [30, 60, 90, 120, 144, 165];
   const outputs = ls.outputs || [];
-  const curRes = ls.currentW && ls.currentH ? (ls.currentW + 'x' + ls.currentH) : '1920x1080';
+  const curW = ls.currentWidth || ls.currentW;
+  const curH = ls.currentHeight || ls.currentH;
+  const curRes = curW && curH ? (curW + 'x' + curH) : '1920x1080';
   const curFps = ls.currentFps || 60;
   const telHtml = tel
     ? '<div class="p-summary-box">实时遥测：' + esc(tel.fps) + ' / ' + esc(tel.renderedFps) + ' FPS · ' + esc(tel.receivedMbps) + ' Mb/s · 丢帧 ' + esc(tel.lossPercent) + '% · RTT ' + esc(tel.rttMs) + ' ms</div>'
@@ -1079,7 +1081,11 @@ document.addEventListener('submit', event => {
   if(event.target.id==='p-new-form') {
     let addr = String(newAddress || '').trim();
     const port = String(newPort || '').trim();
-    if (newMode === 'manual' && port && addr && !addr.includes('://') && !addr.includes(':')) addr = addr + ':' + port;
+    if (newMode === 'manual' && port && addr && !addr.includes('://')) {
+      if (addr.startsWith('[') && addr.endsWith(']')) addr = addr + ':' + port;
+      else if (addr.indexOf(':') !== addr.lastIndexOf(':') && !addr.includes('[')) addr = '[' + addr + ']:' + port;
+      else if (!addr.includes(':')) addr = addr + ':' + port;
+    }
     msg('save-new',{name:newName,address:addr});
   }
   if(event.target.id==='p-route-form') msg('route-add',{name:routeName,address:routeAddress,tunnel:routeTunnel});

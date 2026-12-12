@@ -489,11 +489,17 @@ pub fn classify_v4_nat(
 
     // Port-preserving symmetric NAT: first destination preserves local port, subsequent vary.
     if p1.port() == local.port() && p2.port() != p1.port() {
-        let step = p3
-            .map(|x| signed_port_diff(p2.port(), x.port()))
-            .filter(|&d| (1..=16).contains(&d))
-            .unwrap_or(1);
-        return (NatKind::SymPortPreserve, step as i16, hint);
+        match p3.map(|x| signed_port_diff(p2.port(), x.port())) {
+            Some(d) if (1..=16).contains(&d) || (-16..=-1).contains(&d) => {
+                return (NatKind::SymPortPreserve, d as i16, hint);
+            }
+            Some(_) => {
+                return (NatKind::SymHard, 0, hint);
+            }
+            None => {
+                return (NatKind::SymPortPreserve, 1, hint);
+            }
+        }
     }
 
     let d12 = signed_port_diff(p1.port(), p2.port());

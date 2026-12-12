@@ -36,7 +36,7 @@ internal static class MacHostP2pInvite
         using var identity = X509Certificate2.CreateFromPemFile(Path.Combine(profile, "host.pem"), Path.Combine(profile, "host-key.pem"));
         using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
-            Timeout = TimeSpan.FromSeconds(6), MaxResponseContentBufferSize = 4096
+            Timeout = TimeSpan.FromSeconds(6), MaxResponseContentBufferSize = 16384
         };
         var sidecar = Path.Combine(AppContext.BaseDirectory, "piulink-direct");
         if (!File.Exists(sidecar)) throw new IOException("找不到 P2P 传输组件。");

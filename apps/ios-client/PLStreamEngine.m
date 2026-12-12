@@ -85,8 +85,13 @@ static int submitFragment(void *context, const uint8_t *bytes, size_t size, int3
             timelinePositionUs = 0;
             hasFirstFrame = true;
         }
-        uint32_t offset = (uint32_t)number - timelineFrameNumber;
-        assembling->unit.presentationTimeUs = timelinePositionUs + (uint64_t)offset * 1000000 / frameRate;
+        int32_t signedOffset = (int32_t)((uint32_t)number - timelineFrameNumber);
+        if (signedOffset < 0) {
+            timelineFrameNumber = (uint32_t)number;
+            timelinePositionUs = lastPresentationUs;
+            signedOffset = 0;
+        }
+        assembling->unit.presentationTimeUs = timelinePositionUs + (uint64_t)(uint32_t)signedOffset * 1000000 / frameRate;
         lastPresentedFrameNumber = (uint32_t)number;
         lastPresentationUs = assembling->unit.presentationTimeUs;
         assembling->unit.bufferList = assembling->entries;

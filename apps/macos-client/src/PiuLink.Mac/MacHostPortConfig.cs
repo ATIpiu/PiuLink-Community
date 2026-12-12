@@ -12,7 +12,7 @@ internal static class MacHostPortConfig
     internal const int CompanionPort = 48011;
     internal const int FileTransferPort = 48012;
     internal const int PrivateCompanionPort = 48013;
-    internal const int MinimumHttpPort = 1024;
+    internal const int MinimumHttpPort = 1029;
     internal const int MaximumHttpPort = 65514;
 
     internal static bool IsValid(int port) =>

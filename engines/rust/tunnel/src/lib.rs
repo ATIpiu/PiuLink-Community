@@ -335,9 +335,17 @@ pub fn service_base(value: &str, allow_http_loopback: bool) -> Result<String, St
     }
     let uri = ureq::http::Uri::try_from(value)
         .map_err(|_| "invalid HTTPS invitation service".to_string())?;
+    if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return Err("invalid HTTPS invitation service".into());
+    }
     let scheme = uri.scheme_str().unwrap_or("");
     let host = uri.host().unwrap_or("");
-    let ok_scheme = scheme == "https" || (allow_http_loopback && scheme == "http");
+    let is_loopback_host = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let ok_scheme = scheme == "https" || (allow_http_loopback && scheme == "http" && is_loopback_host);
     if !ok_scheme || host.is_empty() || uri.path() != "/piulink/" {
         return Err("invalid HTTPS invitation service".into());
     }
@@ -841,7 +849,26 @@ async fn write_ice(
         let Some(packet) = packet else {
             break;
         };
-        if connection.send(&packet).await.is_err() {
+        if let Err(err) = connection.send(&packet).await {
+            let transient = matches!(
+                &err,
+                webrtc_util::Error::Io(io_err)
+                    if io_err.0.kind() == io::ErrorKind::WouldBlock
+                        || io_err.0.kind() == io::ErrorKind::Interrupted
+                        || {
+                            #[cfg(unix)]
+                            {
+                                io_err.0.raw_os_error() == Some(libc::ENOBUFS)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                false
+                            }
+                        }
+            );
+            if transient {
+                continue;
+            }
             break;
         }
     }

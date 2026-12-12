@@ -56,7 +56,7 @@ struct DeviceSigner {
     }
 
     private static func readQr(_ path: String) throws -> String? {
-        let url = URL(fileURLWithPath: path)
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
         let size = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         guard size.isRegularFile == true, let bytes = size.fileSize, (1...24_000_000).contains(bytes),
               let source = CGImageSourceCreateWithURL(url as CFURL, nil),

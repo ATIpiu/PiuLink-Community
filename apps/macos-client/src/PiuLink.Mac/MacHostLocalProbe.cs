@@ -43,7 +43,17 @@ internal static class MacHostLocalProbe
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(3));
-        using var request = new HttpRequestMessage(HttpMethod.Get, new UriBuilder("http", host, port, "/serverinfo").Uri);
+        Uri uri;
+        try
+        {
+            string cleanHost = host.Contains('%') ? host[..host.IndexOf('%')] : host;
+            uri = new UriBuilder("http", cleanHost, port, "/serverinfo").Uri;
+        }
+        catch (Exception error) when (error is UriFormatException or ArgumentOutOfRangeException)
+        {
+            return MacHostLocalConnection.Unreachable;
+        }
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         request.Headers.ConnectionClose = true;
         try
         {

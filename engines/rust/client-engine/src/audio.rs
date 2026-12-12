@@ -21,6 +21,12 @@ pub struct AudioReceiver {
 
 impl AudioReceiver {
     pub fn open(opus: &NegotiatedOpus, key: Option<(&[u8; 16], u32)>) -> io::Result<Self> {
+        if opus.channels == 0 || opus.channels > opus.mapping.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Opus channel count",
+            ));
+        }
         let codec = OpusMultistreamDecoder::new(
             opus.sample_rate,
             opus.channels,
@@ -168,18 +174,18 @@ impl Block {
         {
             return;
         }
-        let Some(sample) = self.slots.iter().flatten().next() else {
+        let Some(size) = self.slots.iter().flatten().map(Vec::len).max() else {
             return;
         };
-        let size = sample.len();
-        if self.slots.iter().flatten().any(|s| s.len() != size) {
+        if size == 0 || size > MAX_PACKET {
             return;
         }
         let marks = self.slots.each_ref().map(|s| u8::from(s.is_none()));
-        let mut storage = self
-            .slots
-            .each_ref()
-            .map(|s| s.clone().unwrap_or_else(|| vec![0; size]));
+        let mut storage = self.slots.each_ref().map(|s| {
+            let mut buf = s.clone().unwrap_or_default();
+            buf.resize(size, 0);
+            buf
+        });
         let ptrs = storage.each_mut().map(Vec::as_mut_ptr);
         if unsafe { recovery::pl_audio_recover(ptrs.as_ptr(), marks.as_ptr(), size as u32) } < 0 {
             return;

@@ -482,6 +482,7 @@ impl SignalV3Client {
         };
         tokio::spawn(async move {
             let mut after_seq = 0u32;
+            let mut last_peer_env_seq = 0u32;
             let mut seen_any_v3 = false;
             while !this.stopping.load(Ordering::Acquire) {
                 match this
@@ -498,12 +499,16 @@ impl SignalV3Client {
                             seen_any_v3 = true;
                         }
                         for (seq, env) in batch.events {
-                            if seq > after_seq {
-                                after_seq = seq;
-                            }
                             if !env.verify(&this.key, &this.id, peer_role) {
                                 continue;
                             }
+                            if seq > after_seq {
+                                after_seq = seq;
+                            }
+                            if env.seq <= last_peer_env_seq {
+                                continue;
+                            }
+                            last_peer_env_seq = env.seq;
                             seen_any_v3 = true;
                             let parsed = match env.kind.as_str() {
                                 "hello" => serde_json::from_str::<HelloPayload>(&env.body)

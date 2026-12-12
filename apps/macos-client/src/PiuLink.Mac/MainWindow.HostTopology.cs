@@ -97,15 +97,17 @@ public partial class MainWindow
             preview.IsVisible = drawMap && scale > 0;
             map.IsVisible = preview.IsVisible;
 
+            int displayIndex = 0;
             int physicalIndex = 0;
             foreach (var (display, isVirtual) in sorted)
             {
+                displayIndex++;
                 string name;
-                if (isVirtual) name = $"#{physicalIndex + 1} {VirtualDisplayName(display.Id)}";
+                if (isVirtual) name = $"#{displayIndex} {VirtualDisplayName(display.Id)}";
                 else
                 {
                     physicalIndex++;
-                    name = display.Main ? $"#{physicalIndex} 主屏幕" : $"#{physicalIndex} 物理屏幕 {physicalIndex}";
+                    name = display.Main ? $"#{displayIndex} 主屏幕" : $"#{displayIndex} 物理屏幕 {physicalIndex}";
                 }
                 bool isTarget = display.Id == target;
                 var detail = $"{display.Width} × {display.Height}";

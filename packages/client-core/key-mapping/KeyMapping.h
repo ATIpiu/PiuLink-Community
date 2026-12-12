@@ -63,12 +63,13 @@ static inline PLMappedKey pl_key_mapping_event(PLKeyMapping *map, uint8_t source
     uint8_t target = map->held[source];
     if (down) {
         if (target) {
-            event.send = 0;
-            return event;
+            // Allow OS key auto-repeat when this physical key is already the active holder.
+            event.send = 1;
+        } else {
+            target = map->destination[source] ? map->destination[source] : source;
+            map->held[source] = target;
+            event.send = (map->owners[target]++ == 0);
         }
-        target = map->destination[source] ? map->destination[source] : source;
-        map->held[source] = target;
-        event.send = (map->owners[target]++ == 0);
     } else {
         if (!target) {
             event.send = 0;

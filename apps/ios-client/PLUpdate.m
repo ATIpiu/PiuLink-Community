@@ -34,12 +34,14 @@ void PLCheckUpdate(UIViewController *owner) {
         NSString *json = MobilePrepareConfirmedUpdate(@"ios-client", self.version, cache.path, seed.path ?: @"",
             self.confirmedVersion, self.confirmedSha256, &error);
         if (scoped) [seed stopAccessingSecurityScopedResource];
-        NSDictionary *result = json ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error] : nil;
+        id parsed = json ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error] : nil;
+        NSDictionary *result = [parsed isKindOfClass:NSDictionary.class] ? parsed : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!result[@"path"]) { [self message:error.localizedDescription ?: @"无法准备 IPA。"]; return; }
+            NSString *path = [result[@"path"] isKindOfClass:NSString.class] ? result[@"path"] : nil;
+            if (!path.length) { [self message:error.localizedDescription ?: @"无法准备 IPA。"]; return; }
             UIViewController *owner = self.owner;
             if (!owner.view.window) return;
-            NSURL *file = [NSURL fileURLWithPath:result[@"path"]];
+            NSURL *file = [NSURL fileURLWithPath:path];
             UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[file] applicationActivities:nil];
             share.popoverPresentationController.sourceView = owner.view;
             share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(owner.view.bounds), CGRectGetMidY(owner.view.bounds), 1, 1);
@@ -54,7 +56,9 @@ void PLCheckUpdate(UIViewController *owner) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSError *error = nil;
         NSString *json = MobileCheckUpdate(@"ios-client",self.version,&error);
-        NSDictionary *release = json && ![json isEqualToString:@"null"] ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error] : nil;
+        id parsed = json && ![json.stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet isEqualToString:@"null"]
+            ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error] : nil;
+        NSDictionary *release = [parsed isKindOfClass:NSDictionary.class] ? parsed : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!release) { [self message:error.localizedDescription ?: @"当前已是最新版本。"]; return; }
             self.confirmedVersion = release[@"version"];

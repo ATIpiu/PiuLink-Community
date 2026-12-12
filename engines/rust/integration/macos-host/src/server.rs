@@ -2647,7 +2647,7 @@ impl Host {
             },
             ("POST", "/v1/displays/select") => {
                 if self.sessions.busy() {
-                    return Ok((409, json!({"error": "stream_active"})));
+                    return Ok((409, json!({"error": "stream_active", "retrySamePermit": protected})));
                 }
                 let inventory = match self.capture_inventory() {
                     Ok(inventory) => inventory,
@@ -2666,18 +2666,25 @@ impl Host {
                         json!({"error": "display_preparing", "retrySamePermit": protected}),
                     ));
                 }
-                let authorized = match prepared.permit.as_ref() {
-                    Some(permit) if protected => {
-                        self.authority.reserve(permit, channel, prepared.request)
-                            && self.authority.consume(permit, channel, prepared.request)
+                let already_prepared = access.pending_display.as_ref().is_some_and(|lease| {
+                    lease.request == prepared.request
+                        && lease.display == prepared.display
+                        && lease.matches_channel(channel)
+                });
+                if !already_prepared {
+                    let authorized = match prepared.permit.as_ref() {
+                        Some(permit) if protected => {
+                            self.authority.reserve(permit, channel, prepared.request)
+                                && self.authority.consume(permit, channel, prepared.request)
+                        }
+                        None => !protected,
+                        _ => false,
+                    };
+                    if !authorized {
+                        return Ok((403, json!({"error": "device_authorization_required"})));
                     }
-                    None => !protected,
-                    _ => false,
-                };
-                if !authorized {
-                    return Ok((403, json!({"error": "device_authorization_required"})));
+                    access.prepare(prepared.request, channel, prepared.display);
                 }
-                access.prepare(prepared.request, channel, prepared.display);
                 (
                     200,
                     json!({"status": "ready", "requestId": prepared.request.to_string()}),
@@ -2784,8 +2791,8 @@ impl Host {
         }
         let inventory = match self.capture_inventory() {
             Ok(inventory) => inventory,
-            Err(error) => {
-                eprintln!("Session display inventory unavailable: {error:#}");
+            Err(err) => {
+                eprintln!("Session display inventory unavailable: {err:#}");
                 return Ok(error(503, "output_unavailable"));
             }
         };

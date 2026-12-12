@@ -23,7 +23,7 @@ static NSString *PLConnectionFromQRCode(NSString *text) {
             [Utils gameStreamRoutesForAddress:link preferLegacy:NO].count ? link : nil;
     }
     NSURLComponents *url = [NSURLComponents componentsWithString:[link substringToIndex:fragment.location]];
-    if (![url.scheme isEqualToString:@"https"] || !url.host.length ||
+    if (![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length ||
         url.user || url.password || url.query || ![url.percentEncodedPath isEqualToString:@"/piulink/join"]) {
         return nil;
     }

@@ -179,7 +179,7 @@ pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
         }
     }
     Ok(AccessInvite {
-        host_id: parts[1].to_owned(),
+        host_id: host_uuid.to_string(),
         host_key: parts[2].to_owned(),
         secret: parts[3].to_owned(),
         hints: parts[4].to_owned(),
@@ -403,7 +403,7 @@ pub fn authorize_device_at(
     name: &str,
     password: &str,
     secret: &str,
-    mut once: bool,
+    once: bool,
 ) -> Result<AccessGrant, String> {
     let (tls_cfg, client_cert_der) = pinned_tls_config(pin, cert_pem, key_pem)?;
     let invite_bytes = if !secret.is_empty() {
@@ -417,17 +417,6 @@ pub fn authorize_device_at(
     // Stable error carried by the mobile C ABI before any authorization exchange.
     let mut sock = connect_tcp(host, companion_port, Duration::from_secs(5))
         .map_err(|_| "device_access_unreachable".to_owned())?;
-    if password.is_empty() {
-        if let (Ok(SocketAddr::V4(l)), Ok(SocketAddr::V4(p))) =
-            (sock.local_addr(), sock.peer_addr())
-        {
-            let lo = l.ip().octets();
-            let po = p.ip().octets();
-            if lo[0] == 192 && lo[1] == 168 && po[0] == 192 && po[1] == 168 && lo[2] == po[2] {
-                once = true;
-            }
-        }
-    }
     let timeout = if once {
         Duration::from_secs(32)
     } else {
@@ -620,7 +609,13 @@ fn decode_display_inventory(body: &[u8]) -> Result<DisplayInventory, String> {
     let managed_virtual = value
         .managed_virtual_display
         .filter(|display| display.enabled && desktop_id(&display.device_id.to_ascii_lowercase()))
-        .map(|display| display.device_id.to_ascii_lowercase());
+        .map(|display| {
+            display
+                .device_id
+                .to_ascii_lowercase()
+                .trim_matches(['{', '}'])
+                .to_owned()
+        });
     let mut seen = std::collections::HashSet::new();
     let mut selected_device_id = String::new();
     let mut displays = Vec::new();
@@ -635,16 +630,12 @@ fn decode_display_inventory(body: &[u8]) -> Result<DisplayInventory, String> {
     };
     for (index, row) in value.displays.into_iter().enumerate() {
         let id = row.device_id.to_ascii_lowercase();
-        if !desktop_id(&id) || !seen.insert(id.trim_matches(['{', '}']).to_owned()) {
+        let canonical_id = id.trim_matches(['{', '}']).to_owned();
+        if !desktop_id(&id) || !seen.insert(canonical_id.clone()) {
             return Err(invalid());
         }
-        if row.is_selected {
-            if !selected_device_id.is_empty() {
-                return Err(invalid());
-            }
-            selected_device_id = id.clone();
-        }
-        let managed_virtual = row.is_virtual && managed_virtual.as_deref() == Some(&id);
+        let managed_virtual =
+            row.is_virtual && managed_virtual.as_deref() == Some(canonical_id.as_str());
         let width = row.width.unwrap_or(0);
         let height = row.height.unwrap_or(0);
         let active = id.starts_with("macos:")
@@ -653,6 +644,12 @@ fn decode_display_inventory(body: &[u8]) -> Result<DisplayInventory, String> {
                 .is_some_and(|area| area.width > 0 && area.height > 0);
         if !managed_virtual && (!active || width == 0 || height == 0) {
             continue;
+        }
+        if row.is_selected {
+            if !selected_device_id.is_empty() {
+                return Err(invalid());
+            }
+            selected_device_id = id.clone();
         }
         let mut name = label(row.name);
         if name.is_empty() {
@@ -899,6 +896,26 @@ fn mac_session_display_operation(
         .collect())
 }
 
+fn is_local_session_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    let trimmed = trimmed.split('%').next().unwrap_or(trimmed);
+    match trimmed.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            let [a, b, ..] = ip.octets();
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn mac_session_displays(
     host: &str,
@@ -910,9 +927,7 @@ pub fn mac_session_displays(
     expected: &str,
     target: &str,
 ) -> Result<Vec<MacLiveOutput>, String> {
-    if !host
-        .parse::<std::net::Ipv4Addr>()
-        .is_ok_and(|ip| ip.is_private() || ip.is_loopback())
+    if !is_local_session_host(host)
         || companion_port == 0
         || session.len() != 36
         || !Uuid::parse_str(session).is_ok_and(|id| !id.is_nil())
@@ -995,6 +1010,12 @@ impl WindowsDesktopMode {
     fn valid(self) -> bool {
         (320..=8192).contains(&self.width) && self.width % 2 == 0
             && (240..=8192).contains(&self.height) && self.height % 2 == 0
+            && (self.fps == 0 || (15..=480).contains(&self.fps))
+    }
+
+    fn valid_current(self) -> bool {
+        (320..=8192).contains(&self.width)
+            && (240..=8192).contains(&self.height)
             && (self.fps == 0 || (15..=480).contains(&self.fps))
     }
 }
@@ -1083,7 +1104,7 @@ fn decode_windows_super_screen(body: &[u8], exclusive: bool, managed: bool) -> R
     };
     let physical_desktop = desktop_source
         .filter(|desktop| {
-            desktop.key == capture_key && desktop.current.valid() && desktop.modes.len() <= 2048
+            desktop.key == capture_key && desktop.current.valid_current() && desktop.modes.len() <= 2048
         })
         .map(|mut desktop| {
             desktop.modes.retain(|mode| mode.valid());
@@ -1127,7 +1148,7 @@ pub fn windows_super_screen(
     session: &str,
     change: Option<WindowsDisplayChange<'_>>,
 ) -> Result<WindowsSuperScreenState, String> {
-    if !host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_private() || ip.is_loopback())
+    if !is_local_session_host(host)
         || companion_port == 0
         || session.len() != 36
         || !Uuid::parse_str(session).is_ok_and(|id| !id.is_nil())

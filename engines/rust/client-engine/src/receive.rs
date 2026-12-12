@@ -291,9 +291,10 @@ impl Shard {
         }
         if index < sources {
             let last_source = index + 1 == sources;
+            let expected_size = max_size - ((RTP + EXTENSION) - header);
             if (nv[8] & START != 0) != (index == 0)
                 || (nv[8] & END != 0) != last_source
-                || (packet.len() != max_size && !(block == last && last_source))
+                || (packet.len() != expected_size && !(block == last && last_source))
             {
                 return None;
             }

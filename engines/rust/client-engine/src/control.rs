@@ -514,6 +514,11 @@ fn encrypt_v1_input(
         prefix[6..].copy_from_slice(&tag);
         if ct.len() >= 16 {
             iv.copy_from_slice(&ct[ct.len() - 16..]);
+        } else {
+            // Increment 128-bit counter so <16-byte input packets never reuse a GCM nonce.
+            let mut n = u128::from_be_bytes(**iv);
+            n = n.wrapping_add(1);
+            iv.copy_from_slice(&n.to_be_bytes());
         }
     } else {
         let sealed_len = (clear.len() / 16 + 1) * 16;

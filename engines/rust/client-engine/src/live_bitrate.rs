@@ -122,7 +122,7 @@ impl LiveBitrate {
             eprintln!("PiuLink live bitrate control unavailable: host returned no encoder rate");
             return;
         }
-        self.applied = kbps;
+        self.applied = kbps.min(self.cap);
         eprintln!("PiuLink live bitrate host confirmed {kbps} kbps (operation {op})");
     }
 }

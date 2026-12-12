@@ -155,6 +155,9 @@ impl Packetizer {
         if fec_percent > 255 {
             return Err(invalid("invalid negotiated FEC percentage"));
         }
+        if min_fec > 255 {
+            return Err(invalid("invalid negotiated minimum FEC shard count"));
+        }
         let cipher = VideoCipher::new(video_key).ok_or_else(|| invalid("invalid video key"))?;
         Ok(Self {
             codec,

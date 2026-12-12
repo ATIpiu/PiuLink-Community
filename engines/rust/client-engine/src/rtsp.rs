@@ -472,17 +472,20 @@ fn cleartext_rtsp_message_len(reply: &[u8]) -> io::Result<Option<usize>> {
     let header_end = pos + 4;
     let headers = std::str::from_utf8(&reply[..pos])
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid RTSP header"))?;
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     for line in headers.split("\r\n").skip(1) {
         if let Some((name, value)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("Content-Length") {
-                content_length = value.trim().parse::<usize>().map_err(|_| {
+                content_length = Some(value.trim().parse::<usize>().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "Invalid RTSP Content-Length")
-                })?;
+                })?);
                 break;
             }
         }
     }
+    let Some(content_length) = content_length else {
+        return Ok(None);
+    };
     let total = header_end
         .checked_add(content_length)
         .filter(|&len| len <= MAX_MESSAGE)

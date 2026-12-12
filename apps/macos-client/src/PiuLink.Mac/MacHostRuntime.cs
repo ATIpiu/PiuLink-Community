@@ -47,7 +47,7 @@ internal sealed record MacHostInvitation(Guid Id, Guid HostId, string HostFinger
         var room = owner is null ? Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant()
             : HostInvite.FromOwner(owner, HostId).Room;
         string hint = address ?? string.Empty;
-        if (!IsExternal && HttpPort is int port and not (MacHostPortConfig.DefaultHttpPort or MacHostPortConfig.LegacyHttpPort))
+        if (!IsExternal && HttpPort is int port and not MacHostPortConfig.DefaultHttpPort)
             hint = MacHostPortConfig.FormatEndpoint(hint, port);
         var invite = new HostInvite(room, HostId, HostKey: HostFingerprint, AccessSecret: secret, LocalHints: hint);
         return HostInvite.Parse(invite.Link) ?? throw new IOException("主机无法生成有效的邀请链接。");
@@ -971,7 +971,7 @@ internal sealed class MacHostRuntime : IDisposable
             TimeSpan.FromSeconds(9), cancellationToken).ConfigureAwait(false);
         if (reply.Displays is not { Length: <= 4 } screens ||
             screens.Any(screen => screen is null || screen.Id == 0 || screen.Width is < 320 or > 3840 ||
-                screen.Height is < 240 or > 2160 || screen.Fps is < 24 or > 120) ||
+                screen.Height is < 240 or > 2160 || screen.Fps is < 24 or > 240) ||
             screens.Select(screen => screen.Id).Distinct().Count() != screens.Length)
             throw new IOException("主机返回了无效的虚拟显示器列表。");
         return reply;
@@ -1261,7 +1261,7 @@ internal sealed class MacHostRuntime : IDisposable
                 request.Completion.TrySetResult(reply);
             }
             else if (JsonSerializer.Deserialize<FileProgress>(json, ReplyJsonOptions) is { } bytes &&
-                bytes.Sent >= 0 && bytes.Sent <= bytes.Total && bytes.Total <= 2_147_483_648)
+                bytes.Sent >= 0 && bytes.Sent <= bytes.Total && bytes.Total <= 17_179_869_184)
                 request.Progress?.Report((bytes.Sent, bytes.Total));
         }
         catch (JsonException error)

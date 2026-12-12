@@ -119,6 +119,7 @@ pub(crate) struct Output {
     input: Option<ChildStdin>,
     child: Helper,
     routed: bool,
+    pending: Vec<u8>,
 }
 
 impl Output {
@@ -167,6 +168,7 @@ impl Output {
             input: Some(input),
             child,
             routed: route.is_some(),
+            pending: Vec::new(),
         })
     }
 
@@ -178,18 +180,49 @@ impl Output {
 impl FrameSink for Output {
     fn write_frame(&mut self, frame: &[u8; FRAME_BYTES]) -> io::Result<()> {
         let input = self.input.as_mut().ok_or_else(missing_pipe)?;
-        match input.write(frame) {
-            Ok(written) if written == frame.len() => Ok(()),
-            // A backed-up renderer drops the latest frame instead of blocking
-            // the TLS worker or adding another queue of delayed speech.
-            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(()),
-            // Do not split a PCM frame across writes after a partial write.
-            Ok(_) => Err(io::Error::new(
-                ErrorKind::WriteZero,
-                "microphone renderer accepted a partial frame",
-            )),
-            Err(error) => Err(error),
+        // First drain any remainder from an earlier partial non-blocking write
+        // (macOS PIPE_BUF is 512 bytes < FRAME_BYTES = 640, so writes near pipe-full
+        // legitimately return partial counts such as 256 bytes).
+        while !self.pending.is_empty() {
+            match input.write(&self.pending) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        ErrorKind::WriteZero,
+                        "microphone renderer closed pipe",
+                    ));
+                }
+                Ok(written) => {
+                    self.pending.drain(..written);
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error),
+            }
         }
+        let mut offset = 0;
+        while offset < frame.len() {
+            match input.write(&frame[offset..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        ErrorKind::WriteZero,
+                        "microphone renderer closed pipe",
+                    ));
+                }
+                Ok(written) => {
+                    offset += written;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if offset > 0 {
+                        // Preserve the unwritten tail of an already-started frame to keep PCM alignment.
+                        self.pending.extend_from_slice(&frame[offset..]);
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 }
 

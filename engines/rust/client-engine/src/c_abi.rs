@@ -284,7 +284,7 @@ pub unsafe extern "C" fn pl_client_engine_start_with_bitrate(
     let Some(app_version) = opt_cstr(c.app_version) else {
         return -1;
     };
-    ACTIVE_C_SESSION.store(true, std::sync::atomic::Ordering::Release);
+    let prev_active = ACTIVE_C_SESSION.swap(true, std::sync::atomic::Ordering::AcqRel);
     let rc = session::start_connection_with_bitrate(StartParams {
         address,
         app_version,
@@ -305,7 +305,9 @@ pub unsafe extern "C" fn pl_client_engine_start_with_bitrate(
         color_space: c.color_space,
         color_range: c.color_range,
     }, (0..=2).contains(&tuning).then_some(tuning));
-    if rc != 0 {
+    if rc == -2 {
+        ACTIVE_C_SESSION.store(prev_active, std::sync::atomic::Ordering::Release);
+    } else if rc != 0 {
         ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
     }
     rc

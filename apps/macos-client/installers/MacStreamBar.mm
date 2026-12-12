@@ -942,7 +942,8 @@ void handleIncomingJsonLine(NSData* lineData) {
                     hasMuted = true;
                     gUiState.muted = mutedValue;
                 }
-                gUiState.micAvailable = [dict[@"micAvailable"] boolValue];
+                if ([dict[@"micAvailable"] isKindOfClass:[NSNumber class]])
+                    gUiState.micAvailable = [dict[@"micAvailable"] boolValue];
                 if ([dict[@"mic"] isKindOfClass:[NSString class]])
                     gUiState.mic = [dict[@"mic"] UTF8String];
                 if ([dict[@"micDetail"] isKindOfClass:[NSString class]])
@@ -979,8 +980,8 @@ void handleIncomingJsonLine(NSData* lineData) {
             {
                 std::lock_guard<std::mutex> lock(gStateMutex);
                 gUiState.displays.clear();
-                gUiState.canCreateVirtual = [dict[@"canCreateVirtual"] boolValue];
-                gUiState.canChangeMode = [dict[@"canChangeMode"] boolValue];
+                gUiState.canCreateVirtual = [dict[@"canCreateVirtual"] isKindOfClass:[NSNumber class]] && [dict[@"canCreateVirtual"] boolValue];
+                gUiState.canChangeMode = [dict[@"canChangeMode"] isKindOfClass:[NSNumber class]] && [dict[@"canChangeMode"] boolValue];
                 NSArray* items = dict[@"items"];
                 if ([items isKindOfClass:[NSArray class]]) {
                     for (id entry in items) {
@@ -992,7 +993,7 @@ void handleIncomingJsonLine(NSData* lineData) {
                         if ([d[@"virtual"] isKindOfClass:[NSNumber class]]) item.isVirtual = [d[@"virtual"] boolValue];
                         if ([d[@"capture"] isKindOfClass:[NSNumber class]]) item.isCapture = [d[@"capture"] boolValue];
                         if ([d[@"active"] isKindOfClass:[NSNumber class]]) item.isActive = [d[@"active"] boolValue];
-                        item.captureAllowed = [d[@"captureAllowed"] boolValue];
+                        item.captureAllowed = [d[@"captureAllowed"] isKindOfClass:[NSNumber class]] && [d[@"captureAllowed"] boolValue];
                         gUiState.displays.push_back(std::move(item));
                     }
                 }
@@ -2553,16 +2554,17 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
     wakeCocoaEventLoop();
 
     @autoreleasepool {
+        auto finite = [](double v) { return std::isfinite(v) ? v : 0.0; };
         writeJsonLine(@{
             @"type": @"telemetry",
-            @"fps": @(fps),
-            @"renderedFps": @(renderedFps),
-            @"receivedMbps": @(receivedMbps),
-            @"lossPercent": @(lossPercent),
-            @"rttMs": @(rttMs),
-            @"hostMs": @(hostMs),
-            @"decodeMs": @(decodeMs),
-            @"renderMs": @(renderMs),
+            @"fps": @(finite(fps)),
+            @"renderedFps": @(finite(renderedFps)),
+            @"receivedMbps": @(finite(receivedMbps)),
+            @"lossPercent": @(finite(lossPercent)),
+            @"rttMs": @(finite(rttMs)),
+            @"hostMs": @(finite(hostMs)),
+            @"decodeMs": @(finite(decodeMs)),
+            @"renderMs": @(finite(renderMs)),
             @"targetKbps": @(targetKbps),
             @"autoBitrateActive": @(autoBitrateActive),
             @"bitrateAck": @(bitrateAck),

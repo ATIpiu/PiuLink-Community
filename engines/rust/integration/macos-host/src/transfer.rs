@@ -230,7 +230,7 @@ impl<'a> TransferSocket<'a> {
     fn retry(error: &io::Error) -> bool {
         matches!(
             error.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
         )
     }
 }
@@ -833,16 +833,26 @@ fn safe_name(name: &str) -> String {
     if start.len() != clean.len() {
         clean.drain(..clean.len() - start.len());
     }
-    let mut budget = 220;
-    let mut length = 0;
-    for character in clean.chars() {
-        if character.len_utf8() > budget {
-            break;
+    if clean.len() > 220 {
+        let ext = clean
+            .rfind('.')
+            .filter(|&dot| dot > 0 && clean.len() - dot <= 32)
+            .map(|dot| clean[dot..].to_owned());
+        let suffix = ext.as_deref().unwrap_or("");
+        let mut budget = 220usize.saturating_sub(suffix.len());
+        let stem_end = clean.len() - suffix.len();
+        let mut length = 0;
+        for character in clean[..stem_end].chars() {
+            if character.len_utf8() > budget {
+                break;
+            }
+            budget -= character.len_utf8();
+            length += character.len_utf8();
         }
-        budget -= character.len_utf8();
-        length += character.len_utf8();
+        let mut truncated = clean[..length].to_owned();
+        truncated.push_str(suffix);
+        clean = truncated;
     }
-    clean.truncate(length);
     clean.truncate(
         clean
             .trim_end_matches(|character: char| character.is_whitespace() || character == '.')
