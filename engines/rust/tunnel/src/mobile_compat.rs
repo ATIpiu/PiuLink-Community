@@ -1005,6 +1005,7 @@ fn windows_display_capabilities(body: &[u8]) -> Result<(bool, bool), String> {
     struct Inventory {
         exclusive_display: bool,
         supports_session_displays: bool,
+        #[allow(dead_code)]
         supports_session_output_keys: Option<bool>,
         managed_virtual_display: Option<ManagedDisplay>,
     }
