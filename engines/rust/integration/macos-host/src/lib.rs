@@ -134,13 +134,21 @@ pub fn run_host() -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 pub fn host_exit_status(error: &anyhow::Error) -> u8 {
-    match (
-        error.downcast_ref::<server::RequiredListener>(),
-        error.downcast_ref::<io::Error>(),
-    ) {
-        (Some(listener), Some(source)) if source.kind() == io::ErrorKind::AddrInUse => {
-            listener.occupied_status()
-        }
+    let listener = error
+        .downcast_ref::<server::RequiredListener>()
+        .or_else(|| {
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<server::RequiredListener>())
+        });
+    let addr_in_use = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<io::Error>(),
+            Some(io) if io.kind() == io::ErrorKind::AddrInUse
+        )
+    });
+    match listener {
+        Some(listener) if addr_in_use => listener.occupied_status(),
         _ => 1,
     }
 }
@@ -284,5 +292,32 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn host_exit_status_reads_wrapped_addr_in_use_through_error_chain() {
+        use anyhow::Context;
+
+        for (listener, expected) in [
+            (server::RequiredListener::GameStreamHttp, 80),
+            (server::RequiredListener::GameStreamTls, 81),
+            (server::RequiredListener::Companion, 82),
+        ] {
+            let err = Err::<(), _>(io::Error::from(io::ErrorKind::AddrInUse))
+                .context("binding ::")
+                .context(listener)
+                .unwrap_err();
+            assert_eq!(host_exit_status(&err), expected);
+        }
+
+        let other_io = Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied))
+            .context("binding ::")
+            .context(server::RequiredListener::GameStreamHttp)
+            .unwrap_err();
+        assert_eq!(host_exit_status(&other_io), 1);
+
+        let bare_addr_in_use = anyhow::Error::from(io::Error::from(io::ErrorKind::AddrInUse));
+        assert_eq!(host_exit_status(&bare_addr_in_use), 1);
     }
 }

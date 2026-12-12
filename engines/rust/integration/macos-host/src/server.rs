@@ -116,6 +116,8 @@ impl std::fmt::Display for RequiredListener {
     }
 }
 
+impl std::error::Error for RequiredListener {}
+
 struct Options {
     profile: PathBuf,
     capture: PathBuf,
