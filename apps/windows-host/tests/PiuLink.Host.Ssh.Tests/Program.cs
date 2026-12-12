@@ -32,6 +32,19 @@ void CheckFaultArchive()
     } finally { directory.Delete(recursive: true); }
 }
 CheckFaultArchive();
+void CheckCorruptedJournalRead()
+{
+    var directory = Directory.CreateTempSubdirectory("piulink-corrupt-journal-");
+    try {
+        string path = Path.Combine(directory.FullName, "transaction.json");
+        foreach (var bad in new[] { "", "{\"Owner\":", "not-json" }) {
+            File.WriteAllText(path, bad);
+            if (DisplayRecoveryJournal.ReadFromPath(path) != null)
+                throw new Exception($"Corrupted journal content should return null: {bad}");
+        }
+    } finally { directory.Delete(recursive: true); }
+}
+CheckCorruptedJournalRead();
 if (args is ["--journal-only"]) { Console.WriteLine("PASS display recovery journal ownership and durable archive"); return; }
 
 var legacyRoot = Directory.CreateTempSubdirectory("piulink-legacy-scope-");

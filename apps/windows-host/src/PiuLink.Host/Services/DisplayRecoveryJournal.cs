@@ -87,14 +87,20 @@ internal static class DisplayRecoveryJournal
             Save(current with { Phase = "Ready", CaptureKey = captureKey, PreparedDeviceId = deviceId, Exclusive = exclusive, TransientRoute = transientRoute });
         }
     }
-    public static Entry? Read()
+    public static Entry? Read() => ReadFromPath(JournalPath);
+
+    internal static Entry? ReadFromPath(string path)
     {
         for (int attempt = 0; ; attempt++) {
             try {
-                using var stream = new FileStream(JournalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 return JsonSerializer.Deserialize<Entry>(stream, Json);
             } catch (FileNotFoundException) { return null; }
             catch (DirectoryNotFoundException) { return null; }
+            catch (JsonException error) {
+                Trace.TraceWarning($"Ignoring corrupted display recovery journal '{path}': {error.Message}");
+                return null;
+            }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException && attempt < 6) {
                 Thread.Sleep(25);
             }

@@ -21,6 +21,7 @@ internal sealed class SshApproval(HostState state)
             return request?.ExpiresAt > DateTimeOffset.UtcNow ? request : null;
         }
         catch (FileNotFoundException) { return null; }
+        catch (JsonException) { return null; }
     }
 
     internal async Task<bool> RequestAsync(string key, string device, string address, CancellationToken shutdown)
