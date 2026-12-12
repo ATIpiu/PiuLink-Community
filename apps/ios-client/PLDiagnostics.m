@@ -209,7 +209,45 @@ static NSString *descriptionWithEnvironment(NSString *description) {
     return description.length == 0 ? environment : [NSString stringWithFormat:@"%@\n%@", description, environment];
 }
 
+static NSString *sanitizeDiagnosticDescription(NSString *input) {
+    if (!input.length) return @"";
+    NSMutableString *clean = [NSMutableString stringWithCapacity:input.length];
+    for (NSUInteger i = 0; i < input.length; i++) {
+        unichar ch = [input characterAtIndex:i];
+        if ((ch < 0x20 && ch != '\n' && ch != '\r' && ch != '\t') || ch == 0x7f) {
+            continue;
+        }
+        [clean appendFormat:@"%C", ch];
+    }
+    NSArray<NSArray<NSString *> *> *rules = @[
+        @[@"(?i)(?:https?|piulink)://[^\\s\"'<>]+", @"[url]"],
+        @[@"(?i)\\b(password|passwd|pwd|secret|token|permit|pin|authorization)\\s*([:=])\\s*[^\\s,;\"'&]+", @"$1$2[redacted]"],
+        @[@"\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d{1,5})?\\b", @"[ip]"],
+        @[@"(?i)\\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[a-z0-9._-]+)?\\b", @"[ip]"],
+        @[@"(?:/Users/|/var/mobile/|/private/var/)[^\\s\"']+", @"[path]"],
+    ];
+    NSString *out = clean;
+    for (NSArray<NSString *> *rule in rules) {
+        NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:rule[0] options:0 error:nil];
+        if (re) {
+            out = [re stringByReplacingMatchesInString:out options:0 range:NSMakeRange(0, out.length) withTemplate:rule[1]];
+        }
+    }
+    return [out stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+static BOOL diagnosticUploadInFlight = NO;
+
+static UIViewController *topPresenterFor(UIViewController *owner) {
+    UIViewController *top = owner;
+    while (top.presentedViewController && !top.presentedViewController.isBeingDismissed) {
+        top = top.presentedViewController;
+    }
+    return top;
+}
+
 static void showUploadForm(UIViewController *owner, NSString *draft) {
+    if (!owner.viewIfLoaded.window || diagnosticUploadInFlight) return;
     UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"上传诊断日志？"
         message:@"用了什么设备和功能？当时做了什么？遇到了什么？\n例如：iPad 打开 P2P 邀请，切换网络后提示连接超时。\n描述与系统版本、架构和 CPU 核心数随日志摘要发送，请勿填写密码、配对码或私人邀请链接。"
         preferredStyle:UIAlertControllerStyleAlert];
@@ -219,17 +257,26 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
         field.text = draft;
     }];
     __weak UIAlertController *form = confirm;
+    __weak UIViewController *weakOwner = owner;
     [confirm addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [confirm addAction:[UIAlertAction actionWithTitle:@"上传" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        UIViewController *strongOwner = weakOwner;
+        if (!strongOwner || diagnosticUploadInFlight) return;
         NSString *entered = form.textFields.firstObject.text ?: @"";
-        NSString *description = [entered stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *description = sanitizeDiagnosticDescription(entered);
         if (description.length > 500) {
             UIAlertController *tooLong = [UIAlertController alertControllerWithTitle:@"无法上传"
                 message:@"请将描述控制在 500 字以内。" preferredStyle:UIAlertControllerStyleAlert];
             [tooLong addAction:[UIAlertAction actionWithTitle:@"返回编辑" style:UIAlertActionStyleDefault handler:^(UIAlertAction *retry) {
-                showUploadForm(owner, entered);
+                UIViewController *retryOwner = weakOwner;
+                if (retryOwner) showUploadForm(retryOwner, entered);
             }]];
-            dispatch_async(dispatch_get_main_queue(), ^{ if (owner.view.window) [owner presentViewController:tooLong animated:YES completion:nil]; });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIViewController *target = topPresenterFor(weakOwner);
+                if (target.viewIfLoaded.window && !target.presentedViewController) {
+                    [target presentViewController:tooLong animated:YES completion:nil];
+                }
+            });
             return;
         }
         NSMutableArray *events;
@@ -252,11 +299,18 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
             UIAlertController *tooLong = [UIAlertController alertControllerWithTitle:@"无法上传"
                 message:@"请将描述控制在 500 字以内，并缩短描述以符合报告大小限制。" preferredStyle:UIAlertControllerStyleAlert];
             [tooLong addAction:[UIAlertAction actionWithTitle:@"返回编辑" style:UIAlertActionStyleDefault handler:^(UIAlertAction *retry) {
-                showUploadForm(owner, entered);
+                UIViewController *retryOwner = weakOwner;
+                if (retryOwner) showUploadForm(retryOwner, entered);
             }]];
-            dispatch_async(dispatch_get_main_queue(), ^{ if (owner.view.window) [owner presentViewController:tooLong animated:YES completion:nil]; });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIViewController *target = topPresenterFor(weakOwner);
+                if (target.viewIfLoaded.window && !target.presentedViewController) {
+                    [target presentViewController:tooLong animated:YES completion:nil];
+                }
+            });
             return;
         }
+        diagnosticUploadInFlight = YES;
         [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
         NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
         cfg.HTTPShouldSetCookies = NO;
@@ -268,21 +322,28 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
             BOOL accepted = !error && [(NSHTTPURLResponse *)response statusCode] == 201 &&
                 idText.length == 20 && [idText rangeOfString:@"^[a-f0-9]{20}$" options:NSRegularExpressionSearch].location != NSNotFound;
             dispatch_async(dispatch_get_main_queue(), ^{
+                diagnosticUploadInFlight = NO;
                 UIAlertController *result = [UIAlertController alertControllerWithTitle:accepted ? @"上传成功" : @"上传失败"
                     message:accepted ? [@"报告编号  " stringByAppendingString:idText] : @"请稍后重试，本机记录已保留。"
                     preferredStyle:UIAlertControllerStyleAlert];
                 [result addAction:[UIAlertAction actionWithTitle:accepted ? @"好" : @"关闭" style:UIAlertActionStyleCancel handler:nil]];
                 if (!accepted) {
                     [result addAction:[UIAlertAction actionWithTitle:@"返回重试" style:UIAlertActionStyleDefault handler:^(UIAlertAction *retry) {
-                        showUploadForm(owner, entered);
+                        UIViewController *retryOwner = weakOwner;
+                        if (retryOwner) showUploadForm(retryOwner, entered);
                     }]];
                 }
-                if (owner.view.window) [owner presentViewController:result animated:YES completion:nil];
+                UIViewController *target = topPresenterFor(weakOwner);
+                if (target.viewIfLoaded.window && !target.presentedViewController) {
+                    [target presentViewController:result animated:YES completion:nil];
+                }
             });
         }] resume];
         [session finishTasksAndInvalidate];
     }]];
-    [owner presentViewController:confirm animated:YES completion:nil];
+    if (!owner.presentedViewController) {
+        [owner presentViewController:confirm animated:YES completion:nil];
+    }
 }
 
 void PLConfirmDiagnosticUpload(UIViewController *owner) {

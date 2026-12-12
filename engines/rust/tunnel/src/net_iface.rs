@@ -430,6 +430,7 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn first_physical_ipv4() -> Option<Ipv4Addr> {
     let Net::Ifs(ifs) = Net::new(None) else {
         return None;

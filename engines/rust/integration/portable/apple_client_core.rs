@@ -110,21 +110,31 @@ impl PlAppleKeyMapping {
             held
         };
 
+        let mut physical = key_modifier_bit(source);
         let mut remote = 0u8;
-        let mut mask = 0u8;
-        for (i, &dst) in self.destination.iter().enumerate() {
-            if dst != 0 {
-                mask |= key_modifier_bit(i as u8) | key_modifier_bit(dst);
-            }
-        }
-        for &held_code in &self.held {
+        for (i, &held_code) in self.held.iter().enumerate().skip(1) {
             if held_code != 0 {
+                physical |= key_modifier_bit(i as u8);
                 remote |= key_modifier_bit(held_code);
             }
         }
         event.key = target;
-        event.modifiers = (modifiers & !mask) | (remote & mask);
+        event.modifiers = (modifiers & !physical) | remote;
+        if target != source {
+            event.modifiers = (event.modifiers & !0x10) | key_extended_bit(target);
+            event.flags = 0;
+        }
         event
+    }
+}
+
+fn key_extended_bit(key: u8) -> u8 {
+    if (0x21..=0x28).contains(&key)
+        || matches!(key, 0x2c..=0x2e | 0x5b..=0x5d | 0x6f | 0x90 | 0xa3 | 0xa5)
+    {
+        0x10
+    } else {
+        0
     }
 }
 

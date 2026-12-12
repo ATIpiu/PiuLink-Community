@@ -2664,7 +2664,10 @@ impl Host {
                 }
             }
             ("GET", "/v1/displays") => match self.capture_inventory() {
-                Ok(inventory) => (200, inventory.response(&self.identity.id, fallback)),
+                Ok(inventory) => {
+                    let selected = self.sessions.active_display().or(fallback);
+                    (200, inventory.response(&self.identity.id, selected))
+                }
                 Err(error) => {
                     eprintln!("Display inventory unavailable: {error}");
                     (503, json!({"error": "display_inventory_unavailable"}))

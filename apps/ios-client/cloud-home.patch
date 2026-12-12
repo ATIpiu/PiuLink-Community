@@ -682,7 +682,7 @@
 +#endif
 @@ -2048 +2309 @@
 -    [self.navigationController setNavigationBarHidden:NO animated:NO];
-+    [self.navigationController setNavigationBarHidden:_selectedHost == nil animated:NO];
++    if (!_plHome.hidden && !_awaitingAccess && !_plRestartStream) _selectedHost = nil; [self.navigationController setNavigationBarHidden:(!_plHome.hidden || _selectedHost == nil) animated:NO];
 @@ -2304,0 +2566 @@
 +    [self.navigationController setNavigationBarHidden:NO animated:NO];
 --- a/Limelight/ViewControllers/SettingsViewController.m

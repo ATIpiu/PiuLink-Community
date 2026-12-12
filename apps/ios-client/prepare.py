@@ -129,7 +129,7 @@ def main():
         rust_staged = checkout / "PiuLinkRust"
         staged = rust_staged / "integration"
         shutil.copytree(rust_root / "integration", staged, ignore=shutil.ignore_patterns("target", "__pycache__", "*.pyc"))
-        for sibling in ("client-core", "client-engine", "tunnel"):
+        for sibling in ("apple-app", "client-core", "client-engine", "tunnel"):
             shutil.copytree(rust_root / sibling, rust_staged / sibling, ignore=shutil.ignore_patterns("target", "__pycache__", "*.pyc"))
         subprocess.run([sys.executable, staged / "portable/client.py", "ios",
                         checkout / "moonlight-common/moonlight-common-c/src"], check=True)
@@ -225,6 +225,7 @@ def main():
         stream_vc.write_bytes(vc_text.encode("utf-8"))
         apply_patch("live-session-video-mode")
         apply_patch("host-devices")
+        apply_patch("apple-audit-fixes")
         if not args.sources_only:
             if sys.platform != "darwin":
                 parser.error("Building the iOS transport requires Xcode. Use --sources-only to inspect the sources.")

@@ -17,6 +17,8 @@
         ? 7 : MAX(0, MIN(30, [defaults integerForKey:@"PiuLink.GamepadDeadzonePercent"]));
     BOOL pictureInPicture = [defaults objectForKey:@"PiuLink.PictureInPictureOnBackground"] == nil ||
         [defaults boolForKey:@"PiuLink.PictureInPictureOnBackground"];
+    NSString *theme = [defaults stringForKey:@"PiuLink.MatteTheme"];
+    if (![@[@"light", @"dark", @"system"] containsObject:theme]) theme = @"light";
     return @{
         @"resolution": [NSString stringWithFormat:@"%@x%@", prefs.width, prefs.height],
         @"fps": prefs.framerate.stringValue ?: @"60",
@@ -42,6 +44,7 @@
         @"videoFormat": codec < codecs.count ? codecs[codec] : @"auto",
         @"hdr": @(prefs.enableHdr),
         @"perfOverlay": @(prefs.statsOverlay),
+        @"theme": theme,
         @"transparent": @(!PLMatteSolid()),
         @"reducedMotion": @(PLMatteReducedMotion()),
         @"version": [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"",
@@ -71,6 +74,12 @@
     if (preference) {
         [defaults setBool:[key isEqualToString:@"matte_transparent"] ? !flag : flag forKey:preference];
         [_plHomeBackdrop refreshAppearance];
+        [_plMatteWeb updateSettings:[self plWebSettings]];
+        return;
+    }
+    if ([key isEqualToString:@"matte_theme"]) {
+        if (![@[@"light", @"dark", @"system"] containsObject:stringValue]) return;
+        [defaults setObject:stringValue forKey:@"PiuLink.MatteTheme"];
         [_plMatteWeb updateSettings:[self plWebSettings]];
         return;
     }
@@ -204,6 +213,8 @@
     _plWebRouteAttempt = nil;
     if (attempt) {
         [attempt cancel];
+        _plResolvingRoute = NO;
+        ++_plWebRouteGeneration;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             [PiuLinkInvite closeForAttempt:attempt];
         });
@@ -238,8 +249,10 @@
         MainFrameViewController *owner = weakSelf;
         if (!owner || attempt.cancelled || owner->_plWebRouteAttempt != attempt || host != owner->_selectedHost) return;
         owner->_plWebAccessAnswer = answer;
+        NSString *defaultPrompt = @"输入连接密码，或请电脑主人授权。";
+        NSString *errorText = (detail.length && ![detail isEqualToString:defaultPrompt]) ? detail : @"";
         [owner->_plMatteWeb updatePairing:@{@"mode":@"access", @"title":PLHostDisplayName(host) ?: @"配对与授权",
-            @"error":detail ?: @"", @"message":@"输入连接密码，或请电脑主人授权。"}];
+            @"error":errorText, @"message":defaultPrompt}];
     };
 }
 
@@ -259,8 +272,9 @@
     _plDesktopHostID = host.uuid;
     [_plMatteWeb updateConnecting:YES message:@"正在连接…" hostID:host.uuid];
     BOOL hostBusy = host.currentGame.length && ![host.currentGame isEqualToString:@"0"];
-    if ([NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.MatteSmartDisplay"]) {
-        if (hostBusy || ![self plCanChooseDisplayForHost:host]) {
+    BOOL pairedHost = host.pairState == PairStatePaired && host.serverCert.length > 0;
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"PiuLink.MatteSmartDisplay"] && pairedHost && !hostBusy) {
+        if (![self plCanChooseDisplayForHost:host]) {
             [self plFinishWebConnection];
             [_plMatteWeb toast:@"当前无法开启隔离隐私桌面。请检查主机能力或结束现有串流。"];
             return;
@@ -375,8 +389,11 @@
             NSMutableArray *items = [NSMutableArray array];
             for (TemporaryApp *app in [host.appList.allObjects sortedArrayUsingSelector:@selector(compareName:)]) {
                 if (app.hidden || app.id.integerValue <= 0) continue;
+                BOOL isDesktop = [app.name caseInsensitiveCompare:@"Desktop"] == NSOrderedSame ||
+                    [app.name isEqualToString:@"桌面"];
                 [items addObject:@{@"id":@(app.id.integerValue), @"name":app.name ?: @"",
-                    @"hdr":@(app.hdrSupported), @"running":@([app.id isEqualToString:host.currentGame])}];
+                    @"hdr":@(app.hdrSupported), @"running":@([app.id isEqualToString:host.currentGame]),
+                    @"desktop":@(isDesktop)}];
             }
             [owner->_plMatteWeb updateApps:@{@"uuid":host.uuid, @"request":request, @"items":items}];
         });
@@ -472,6 +489,9 @@
         }
         if (_plPreferredHomeHostID.length && [_plPreferredHomeHostID caseInsensitiveCompare:host.uuid] == NSOrderedSame) {
             _plPreferredHomeHostID = nil;
+        }
+        if (_selectedHost == host) {
+            _selectedHost = nil;
         }
         [_discMan removeHostFromDiscovery:host];
         [[[DataManager alloc] init] removeHost:host];

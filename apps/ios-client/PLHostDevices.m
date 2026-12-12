@@ -100,19 +100,45 @@ static BOOL PLMicWait(dispatch_semaphore_t signal) {
     }, NW_PARAMETERS_DEFAULT_CONFIGURATION);
     nw_endpoint_t endpoint = nw_endpoint_create_host(address.UTF8String, [@(port).stringValue UTF8String]);
     nw_connection_t c = nw_connection_create(endpoint, parameters);
-    self.connection = c;
-    if (self.cancelled) { nw_connection_cancel(c); return NO; }
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block BOOL connected = NO;
+    __block BOOL signaled = NO;
     nw_connection_set_queue(c, events);
     nw_connection_set_state_changed_handler(c, ^(nw_connection_state_t state, nw_error_t error) {
-        if (state == nw_connection_state_ready) { connected = YES; dispatch_semaphore_signal(ready); }
-        else if (state == nw_connection_state_failed || state == nw_connection_state_cancelled) dispatch_semaphore_signal(ready);
+        if (signaled) return;
+        if (state == nw_connection_state_ready) {
+            connected = YES;
+            signaled = YES;
+            dispatch_semaphore_signal(ready);
+        } else if (state == nw_connection_state_waiting ||
+                   state == nw_connection_state_failed ||
+                   state == nw_connection_state_cancelled) {
+            signaled = YES;
+            dispatch_semaphore_signal(ready);
+        }
     });
-    nw_connection_start(c);
-    return PLMicWait(ready) && connected;
+    @synchronized (self) {
+        if (self.cancelled) {
+            nw_connection_cancel(c);
+            return NO;
+        }
+        self.connection = c;
+        nw_connection_start(c);
+    }
+    BOOL ok = PLMicWait(ready) && connected && !self.cancelled;
+    if (!ok) {
+        nw_connection_cancel(c);
+    }
+    return ok;
 }
-- (void)cancel { self.cancelled = YES; nw_connection_t c = self.connection; if (c) nw_connection_cancel(c); }
+- (void)cancel {
+    nw_connection_t c = nil;
+    @synchronized (self) {
+        self.cancelled = YES;
+        c = self.connection;
+    }
+    if (c) nw_connection_cancel(c);
+}
 - (void)dealloc { [self cancel]; }
 - (BOOL)write:(NSData *)data {
     nw_connection_t c = self.connection;

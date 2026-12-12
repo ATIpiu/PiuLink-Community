@@ -52,7 +52,7 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
     WKNavigation *_navigation;
     NSString *_bridgeInstance;
     BOOL _loaded;
-    BOOL _retried;
+    NSTimeInterval _lastTerminateUptime;
     NSString *_selectedComputer;
     NSArray<NSDictionary *> *_computers;
     NSDictionary *_settings;
@@ -149,8 +149,9 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     [self activateFallback:@"WebContent process"];
-    if (_retried) return;
-    _retried = YES;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (_lastTerminateUptime > 0 && (now - _lastTerminateUptime) < 10.0) return;
+    _lastTerminateUptime = now;
     _navigation = [self loadFileURL:_page allowingReadAccessToURL:_page];
 }
 
@@ -225,6 +226,9 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 }
 
 - (void)updateConnecting:(BOOL)connecting message:(NSString *)message hostID:(NSString *)hostID {
+    if (connecting && hostID.length) {
+        [self selectComputer:hostID];
+    }
     [self callPage:@"window.onConnectingState(connecting, message, device);" arguments:@{
         @"connecting": @(connecting), @"message": message ?: @"", @"device": hostID ?: @""}];
 }

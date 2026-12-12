@@ -18,6 +18,7 @@
 @property (strong) TemporaryHost *host;
 @property (copy) NSString *address, *gameStreamRoute, *hostID, *pin, *secret;
 @property (nonatomic) uint16_t httpsPort, companionPort, unpairedPortHint;
+@property (nonatomic) BOOL retriedWithoutSecret, completed;
 @property (copy) void (^done)(MobileAccessGrant *);
 @property (copy) PLDeviceAccessChallenge challenge;
 @property (strong) NSProgress *attempt;
@@ -65,7 +66,7 @@
     request.httpsPort = host.httpsPort;
     NSData *pairedCertificate = host.serverCert;
     NSDictionary *discovered = host.companionPortDiscoveryHint;
-    if (!pairedCertificate.length && [request.gameStreamRoute isEqual:discovered[@"route"]]) {
+    if (host.pairState != PairStatePaired && [request.gameStreamRoute isEqual:discovered[@"route"]]) {
         request.unpairedPortHint = [discovered[@"port"] unsignedShortValue];
     }
     NSString *link = [PiuLinkInvite savedLink:host.uuid];
@@ -101,7 +102,11 @@
                 return;
             }
         }
-        request.secret = invite.secret;
+        BOOL isLoopback = [request.address isEqualToString:@"127.0.0.1"] ||
+            [request.address isEqualToString:@"::1"] ||
+            [request.address caseInsensitiveCompare:@"localhost"] == NSOrderedSame;
+        // Already-paired hosts on direct LAN routes must not present a stale 120s invitation secret.
+        request.secret = (saved.length && !isLoopback) ? nil : invite.secret;
         request.pin = saved.length ? saved : invite.hostKey;
         if (request.pin.length) { [request submit:nil once:NO]; return; }
         uint16_t httpPort = [Utils addressPortStringToPort:request.gameStreamRoute];
@@ -122,9 +127,9 @@
             UIAlertController *dialog = [UIAlertController alertControllerWithTitle:@"首次通过 IP 连接"
                 message:[NSString stringWithFormat:@"请与 %@ 的电脑首页核对主机标识 %@。", host.name, [request.pin substringToIndex:16]]
                 preferredStyle:UIAlertControllerStyleAlert];
-            [dialog addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){ completion(nil); }]];
+            [dialog addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){ [request finishWithGrant:nil]; }]];
             [dialog addAction:[UIAlertAction actionWithTitle:@"标识一致" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){ [request submit:nil once:NO]; }]];
-            [presenter presentViewController:dialog animated:YES completion:nil];
+            [request presentDialog:dialog];
         });
     });
 }
@@ -133,6 +138,34 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     if (value.length != 64 || [value rangeOfCharacterFromSet:
         [NSCharacterSet characterSetWithCharactersInString:@"0123456789ABCDEF"].invertedSet].location != NSNotFound) return nil;
     return value;
+}
+
+- (void)finishWithGrant:(MobileAccessGrant *)grant {
+    if (self.completed) return;
+    self.completed = YES;
+    void (^callback)(MobileAccessGrant *) = self.done;
+    self.done = nil;
+    if (callback) callback(grant);
+}
+
+- (void)presentDialog:(UIAlertController *)dialog {
+    UIViewController *presenter = self.presenter;
+    if (!presenter) { [self finishWithGrant:nil]; return; }
+    void (^show)(void) = ^{
+        if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
+        if (!presenter.viewIfLoaded.window || presenter.presentedViewController) {
+            [self finishWithGrant:nil];
+            return;
+        }
+        [presenter presentViewController:dialog animated:YES completion:nil];
+    };
+    UIViewController *presented = presenter.presentedViewController;
+    id<UIViewControllerTransitionCoordinator> transition = presented.transitionCoordinator ?: presenter.transitionCoordinator;
+    if (presented && presented.isBeingDismissed && transition &&
+        [transition animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) { show(); }]) {
+        return;
+    }
+    show();
 }
 
 - (void)promptForCustomPortPin {
@@ -152,12 +185,12 @@ static NSString *PLConfirmedHostPin(NSString *text) {
         }];
         __weak UITextField *weakField = dialog.textFields.firstObject;
         [dialog addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel
-            handler:^(UIAlertAction *action) { self.done(nil); }]];
+            handler:^(UIAlertAction *action) { [self finishWithGrant:nil]; }]];
         UIAlertAction *verify = [UIAlertAction actionWithTitle:@"验证并连接" style:UIAlertActionStyleDefault
             handler:^(UIAlertAction *action) {
                 self.pin = PLConfirmedHostPin(weakField.text);
                 if (self.pin.length) [self submit:nil once:NO];
-                else self.done(nil);
+                else [self finishWithGrant:nil];
             }];
         verify.enabled = NO;
         __weak UIAlertAction *weakVerify = verify;
@@ -165,7 +198,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
             weakVerify.enabled = PLConfirmedHostPin(weakField.text) != nil;
         }] forControlEvents:UIControlEventEditingChanged];
         [dialog addAction:verify];
-        [self.presenter presentViewController:dialog animated:YES completion:nil];
+        [self presentDialog:dialog];
     });
 }
 
@@ -173,8 +206,8 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.attempt.cancelled) return;
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"连接未完成" message:message preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){ self.done(nil); }]];
-        [self.presenter presentViewController:alert animated:YES completion:nil];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){ [self finishWithGrant:nil]; }]];
+        [self presentDialog:alert];
     });
 }
 - (void)submit:(NSString *)password once:(BOOL)once {
@@ -184,8 +217,8 @@ static NSString *PLConfirmedHostPin(NSString *text) {
         NSData *certificate = [CryptoManager readCertFromFile];
         NSData *key = [CryptoManager readKeyFromFile];
         if (!self.companionPort) {
-            // A saved certificate always uses the authenticated GameStream route.
-            uint16_t hint = self.host.serverCert.length ? 0 : self.unpairedPortHint;
+            // A paired host always uses the authenticated GameStream route; unpaired or revoked hosts may use the discovered companion port hint.
+            uint16_t hint = self.host.pairState == PairStatePaired ? 0 : self.unpairedPortHint;
             self.companionPort = PLResolveEnrollmentCompanionPort(self.address, self.httpsPort, self.hostID, self.pin,
                 certificate, key, hint, &error);
             if (!self.companionPort) {
@@ -234,8 +267,17 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 grant.gameStreamHTTPSPort = self.httpsPort;
                 Log(LOG_I, @"Protected device authorization accepted on companion port %u", (unsigned)self.companionPort);
                 [NSUserDefaults.standardUserDefaults setBool:YES forKey:[PLDeviceAccess marker:self.host]];
-                self.done(grant); return;
+                [self finishWithGrant:grant]; return;
             }
+            if ([grant.status isEqual:@"InviteRequired"] && self.host.serverCert.length &&
+                self.secret.length && !self.retriedWithoutSecret) {
+                // Retry once without a stale saved invitation secret so paired devices can use password or owner approval.
+                self.retriedWithoutSecret = YES;
+                self.secret = nil;
+                [self submit:password once:once];
+                return;
+            }
+            BOOL initialProofRecovery = !password.length && !once && [grant.status isEqual:@"ProofRejected"];
             BOOL unanswered = [grant.status isEqual:@"ApprovalTimedOut"] || [grant.status isEqual:@"ApprovalInterrupted"];
             if (unanswered) {
                 PLConnectionFailureDetail(@"auth",
@@ -243,17 +285,23 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                     grant.status, self.companionPort, elapsedMs, 0);
             } else if ([grant.status isEqual:@"PasswordRejected"]) {
                 PLConnectionFailureDetail(@"auth", @"rejected", @"PasswordRejected", self.companionPort, elapsedMs, 0);
-            } else if (![grant.status isEqual:@"PasswordRequired"]) {
+            } else if (![grant.status isEqual:@"PasswordRequired"] && !initialProofRecovery) {
                 PLConnectionFailureDetail(@"auth",
                     [grant.status isEqual:@"Unavailable"] ? @"offline" : @"rejected",
                     grant.status.length ? grant.status : @"AuthRejected", self.companionPort, elapsedMs, 0);
-                [self fail:[grant.status isEqual:@"Declined"] ? @"主机没有允许本次连接。" : @"主机未授权此设备。"]; return;
+                NSString *failureMessage = [grant.status isEqual:@"Declined"]
+                    ? @"主机没有允许本次连接。"
+                    : [grant.status isEqual:@"InviteRequired"]
+                        ? @"主机的邀请已过期或不可用，请在主机重新生成邀请后再试。"
+                        : @"主机未授权此设备。";
+                [self fail:failureMessage]; return;
             }
             NSString *detail = unanswered ? @"未收到主机授权。可输入密码继续，或再次请求主机授权。" :
+                initialProofRecovery ? @"设备身份需要重新验证。请输入连接密码，或请电脑主人授权。" :
                 [grant.status isEqual:@"PasswordRejected"] ? @"密码不正确。可重试，或请电脑主人授权。" : @"输入连接密码，或请电脑主人授权。";
             if (self.challenge) {
                 self.challenge(detail, ^(NSString *password, BOOL requestApproval, BOOL cancelled) {
-                    if (cancelled) self.done(nil);
+                    if (cancelled) [self finishWithGrant:nil];
                     else [self submit:password once:requestApproval];
                 });
                 return;
@@ -267,11 +315,12 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 field.accessibilityIdentifier = @"piulink.connectionPassword";
             }];
             __weak UIAlertController *weakAlert = alert;
-            [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){ self.done(nil); }]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){ [self finishWithGrant:nil]; }]];
             [alert addAction:[UIAlertAction actionWithTitle:@"请求主机授权" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){ [self submit:nil once:YES]; }]];
             UIAlertAction *usePassword = [UIAlertAction actionWithTitle:@"使用密码" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){
                 NSString *password = weakAlert.textFields.firstObject.text;
                 if (password.length) [self submit:password once:NO];
+                else [self finishWithGrant:nil];
             }];
             UITextField *passwordField = alert.textFields.firstObject;
             usePassword.enabled = NO;
@@ -281,7 +330,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
                 weakUsePassword.enabled = weakPasswordField.text.length > 0;
             }] forControlEvents:UIControlEventEditingChanged];
             [alert addAction:usePassword];
-            [self.presenter presentViewController:alert animated:YES completion:nil];
+            [self presentDialog:alert];
         });
     });
 }

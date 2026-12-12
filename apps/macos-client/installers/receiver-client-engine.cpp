@@ -110,13 +110,17 @@ int submit(void*, const uint8_t* bytes, size_t size, int32_t type, int32_t numbe
     if (type != BUFFER_TYPE_PICDATA) {
         return DR_OK;
     }
-    if ((waitingForKeyframe && kind != FRAME_TYPE_IDR) || frames.size() >= maxQueuedFrames) {
-        if (frames.size() >= maxQueuedFrames) {
-            frames.clear();
-        }
+    if (waitingForKeyframe && kind != FRAME_TYPE_IDR) {
         assembling.reset();
-        waitingForKeyframe = true;
         return DR_NEED_IDR;
+    }
+    if (frames.size() >= maxQueuedFrames) {
+        frames.clear();
+        if (kind != FRAME_TYPE_IDR) {
+            assembling.reset();
+            waitingForKeyframe = true;
+            return DR_NEED_IDR;
+        }
     }
     if (!haveFirstFrame) {
         firstFrameNumber = static_cast<uint32_t>(number);

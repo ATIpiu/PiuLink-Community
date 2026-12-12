@@ -409,6 +409,15 @@ impl Sessions {
         self.display
     }
 
+    pub(crate) fn active_display(&self) -> Option<u32> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        registry
+            .active
+            .as_ref()
+            .map(|active| active.capture_state.lock().unwrap().output.display)
+    }
+
     /// The caller serializes display mutations with session admission.
     pub(crate) fn display_in_use(&self, id: u32) -> bool {
         let mut registry = self.registry.lock().unwrap();

@@ -33,6 +33,29 @@
     NSError *failure = nil;
     NSData *existing = [NSData dataWithContentsOfURL:fileURL options:0 error:&failure];
     if (!existing && [failure.domain isEqualToString:NSCocoaErrorDomain] && failure.code == NSFileReadNoSuchFileError) {
+        NSURL *legacyQtURL = [dir URLByAppendingPathComponent:@"qt-device-key.bin" isDirectory:NO];
+        NSURL *legacyProofURL = [dir URLByAppendingPathComponent:@"device-proof-key.bin" isDirectory:NO];
+        NSData *legacyQt = [NSData dataWithContentsOfURL:legacyQtURL options:0 error:nil];
+        if (legacyQt.length) {
+            CFErrorRef legacyDecodeError = NULL;
+            SecKeyRef legacyKey = SecKeyCreateWithData((__bridge CFDataRef)legacyQt, (__bridge CFDictionaryRef)baseAttrs, &legacyDecodeError);
+            if (legacyDecodeError) CFRelease(legacyDecodeError);
+            if (legacyKey) {
+                CFRelease(legacyKey);
+                if (link(legacyQtURL.fileSystemRepresentation, fileURL.fileSystemRepresentation) == 0 || errno == EEXIST) {
+                    existing = [NSData dataWithContentsOfURL:fileURL options:0 error:&failure] ?: legacyQt;
+                } else {
+                    existing = legacyQt;
+                }
+            }
+        }
+        if (!existing && [[NSFileManager defaultManager] fileExistsAtPath:legacyProofURL.path]) {
+            // Let DeviceSigner.swift perform the one-time raw-scalar -> X9.63 migration instead of rotating keys.
+            if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:errSecItemNotFound userInfo:nil];
+            return NO;
+        }
+    }
+    if (!existing && [failure.domain isEqualToString:NSCocoaErrorDomain] && failure.code == NSFileReadNoSuchFileError) {
         NSDictionary *genAttrs = @{
             (__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
             (__bridge id)kSecAttrKeySizeInBits: @256,
@@ -76,41 +99,43 @@
     if (error) *error = failure ?: [NSError errorWithDomain:NSOSStatusErrorDomain code:errSecNotAvailable userInfo:nil];
     return NO;
 #else
-    NSData *tag = [@"labs.atipiu.piulink.access.v1" dataUsingEncoding:NSUTF8StringEncoding];
-    NSDictionary *query = @{
-        (__bridge id)kSecClass: (__bridge id)kSecClassKey,
-        (__bridge id)kSecAttrApplicationTag: tag,
-        (__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
-        (__bridge id)kSecAttrKeyClass: (__bridge id)kSecAttrKeyClassPrivate,
-        (__bridge id)kSecAttrTokenID: (__bridge id)kSecAttrTokenIDSecureEnclave,
-        (__bridge id)kSecReturnRef: @YES
-    };
-    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, (CFTypeRef *)&_key);
-    if (status == errSecSuccess) return YES;
-    if (status != errSecItemNotFound) {
-        if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:status userInfo:nil];
-        return NO;
-    }
-    CFErrorRef failure = NULL;
-    SecAccessControlRef policy = SecAccessControlCreateWithFlags(NULL,
-        kSecAttrAccessibleWhenUnlockedThisDeviceOnly, kSecAccessControlPrivateKeyUsage, &failure);
-    if (policy) {
-        NSDictionary *attrs = @{
+    @synchronized ([PLAppleDeviceKey class]) {
+        NSData *tag = [@"labs.atipiu.piulink.access.v1" dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassKey,
+            (__bridge id)kSecAttrApplicationTag: tag,
             (__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
-            (__bridge id)kSecAttrKeySizeInBits: @256,
+            (__bridge id)kSecAttrKeyClass: (__bridge id)kSecAttrKeyClassPrivate,
             (__bridge id)kSecAttrTokenID: (__bridge id)kSecAttrTokenIDSecureEnclave,
-            (__bridge id)kSecPrivateKeyAttrs: @{
-                (__bridge id)kSecAttrApplicationTag: tag,
-                (__bridge id)kSecAttrIsPermanent: @YES,
-                (__bridge id)kSecAttrAccessControl: (__bridge id)policy
-            }
+            (__bridge id)kSecReturnRef: @YES
         };
-        _key = SecKeyCreateRandomKey((__bridge CFDictionaryRef)attrs, &failure);
-        CFRelease(policy);
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, (CFTypeRef *)&_key);
+        if (status == errSecSuccess) return YES;
+        if (status != errSecItemNotFound) {
+            if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:status userInfo:nil];
+            return NO;
+        }
+        CFErrorRef failure = NULL;
+        SecAccessControlRef policy = SecAccessControlCreateWithFlags(NULL,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly, kSecAccessControlPrivateKeyUsage, &failure);
+        if (policy) {
+            NSDictionary *attrs = @{
+                (__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+                (__bridge id)kSecAttrKeySizeInBits: @256,
+                (__bridge id)kSecAttrTokenID: (__bridge id)kSecAttrTokenIDSecureEnclave,
+                (__bridge id)kSecPrivateKeyAttrs: @{
+                    (__bridge id)kSecAttrApplicationTag: tag,
+                    (__bridge id)kSecAttrIsPermanent: @YES,
+                    (__bridge id)kSecAttrAccessControl: (__bridge id)policy
+                }
+            };
+            _key = SecKeyCreateRandomKey((__bridge CFDictionaryRef)attrs, &failure);
+            CFRelease(policy);
+        }
+        NSError *cause = CFBridgingRelease(failure);
+        if (!_key && error) *error = cause ?: [NSError errorWithDomain:NSOSStatusErrorDomain code:errSecNotAvailable userInfo:nil];
+        return _key != NULL;
     }
-    NSError *cause = CFBridgingRelease(failure);
-    if (!_key && error) *error = cause ?: [NSError errorWithDomain:NSOSStatusErrorDomain code:errSecNotAvailable userInfo:nil];
-    return _key != NULL;
 #endif
 }
 - (NSData *)publicKey:(NSError **)error {

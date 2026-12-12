@@ -231,9 +231,19 @@ pub(crate) fn send(
         send_active(&active)?;
         return Err("The file transfer stopped before sending the complete file.".into());
     }
-    // The TLS writer has accepted every byte. A flush failure can leave the receiver
-    // with the whole file and no way to return the receipt.
-    stream.flush().map_err(|_| FileSendError::SaveUnconfirmed)?;
+    // Every plaintext byte has been encrypted and flushed out of rustls's user-space buffer.
+    // Refresh the deadline before calling TcpStream::flush so a slow final chunk cannot trip
+    // a spurious timeout, and fall through to the in-flight receipt grace check if cancelled.
+    stream.sock.deadline = Instant::now() + IDLE;
+    if let Err(error) = stream.flush() {
+        if stream.conn.wants_write() {
+            send_active(&active)?;
+            return Err("The file transfer stopped before sending the complete file.".into());
+        }
+        if error.kind() != io::ErrorKind::ConnectionAborted || active() {
+            return Err(FileSendError::SaveUnconfirmed);
+        }
+    }
     progress(size, size);
 
     stream.sock.deadline = Instant::now() + SAVE_TIMEOUT;
@@ -253,6 +263,18 @@ pub(crate) fn send(
         (Ok(()), [0]) => Err("The host did not save the selected file.".into()),
         _ => Err(FileSendError::SaveUnconfirmed),
     }
+}
+
+fn flush_tls(stream: &mut StreamOwned<ClientConnection, TransferSocket<'_>>) -> io::Result<()> {
+    while stream.conn.wants_write() {
+        match stream.conn.write_tls(&mut stream.sock) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn write_payload(
@@ -275,6 +297,7 @@ fn write_payload(
     stream.write_all(device.as_bytes())?;
     stream.write_all(token.as_bytes())?;
     stream.write_all(name.as_bytes())?;
+    flush_tls(stream)?;
     let mut chunk = [0; 65536];
     let mut sent = 0;
     let mut reported = Instant::now();
@@ -283,6 +306,7 @@ fn write_payload(
         file.read_exact(&mut chunk[..length])?;
         stream.sock.deadline = Instant::now() + IDLE;
         stream.write_all(&chunk[..length])?;
+        flush_tls(stream)?;
         sent += length as u64;
         if sent < size && reported.elapsed() >= POLL {
             progress(sent, size);

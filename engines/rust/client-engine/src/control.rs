@@ -30,15 +30,39 @@ const TERMINATION_LEGACY: u16 = 0x0100;
 const UTF8_CHANNEL: u8 = 6;
 
 fn is_transient_udp_error(err: &io::Error) -> bool {
-    matches!(
+    if matches!(
         err.kind(),
         io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionRefused
             | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
             | io::ErrorKind::WouldBlock
             | io::ErrorKind::TimedOut
             | io::ErrorKind::Interrupted
-    ) || matches!(err.raw_os_error(), Some(10054 | 10061 | 111))
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ENOBUFS
+                | libc::EHOSTDOWN
+                | libc::ENETDOWN
+                | libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::ECONNREFUSED
+        )
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(10054 | 10061 | 10051 | 10065)) {
+        return true;
+    }
+    false
 }
 
 pub enum IncomingControl {
@@ -448,9 +472,14 @@ impl ControlStream {
         else {
             return Err(io::Error::other("V2 unavailable"));
         };
-        let len = u16::try_from(body.len()).map_err(|_| io::Error::other("Control msg too big"))?;
+        if body.len() > 32_768 {
+            return Err(io::Error::other("Control msg too big"));
+        }
+        let len = body.len() as u16;
         let seq = *sequence;
-        *sequence = seq.wrapping_add(1);
+        let next = seq
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "Control sequence exhausted"))?;
         let mut record = vec![0u8; 24];
         record.extend_from_slice(&kind.to_le_bytes());
         record.extend_from_slice(&len.to_le_bytes());
@@ -458,6 +487,7 @@ impl ControlStream {
         if !media_crypto::control_packet(&self.key[..], *sunshine, false, true, seq, &mut record) {
             return Err(io::Error::other("Control encrypt failed"));
         }
+        *sequence = next;
         let wire_ch = if channel == UTF8_CHANNEL && !*sunshine {
             0
         } else {
@@ -514,11 +544,6 @@ fn encrypt_v1_input(
         prefix[6..].copy_from_slice(&tag);
         if ct.len() >= 16 {
             iv.copy_from_slice(&ct[ct.len() - 16..]);
-        } else {
-            // Increment 128-bit counter so <16-byte input packets never reuse a GCM nonce.
-            let mut n = u128::from_be_bytes(**iv);
-            n = n.wrapping_add(1);
-            iv.copy_from_slice(&n.to_be_bytes());
         }
     } else {
         let sealed_len = (clear.len() / 16 + 1) * 16;

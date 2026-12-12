@@ -112,14 +112,24 @@ impl LiveBitrate {
         Some(command)
     }
 
+    pub fn note_manual_set(&mut self, kbps: i32) {
+        if (500..=500_000).contains(&kbps) {
+            self.applied = kbps.min(self.cap);
+            self.pending = None;
+            self.unavailable = false;
+        }
+    }
+
     pub fn acknowledge(&mut self, op: i32, kbps: i32) {
         if !self.pending.is_some_and(|(expected, _)| expected == op) {
             return;
         }
         self.pending = None;
         if !(500..=500_000).contains(&kbps) {
-            self.unavailable = true;
-            eprintln!("PiuLink live bitrate control unavailable: host returned no encoder rate");
+            if self.applied == 0 {
+                self.unavailable = true;
+                eprintln!("PiuLink live bitrate control unavailable: host returned no encoder rate");
+            }
             return;
         }
         self.applied = kbps.min(self.cap);

@@ -379,13 +379,35 @@ def integrate(src, platform):
         def unix_control_extension(text):
             if "LiSendPiuLinkControl(" in text:
                 return text
+            text = once(
+                text,
+                '#include "Limelight-internal.h"\n',
+                '#include "Limelight-internal.h"\n#include <pthread.h>\nstatic pthread_mutex_t plControlExtMutex = PTHREAD_MUTEX_INITIALIZER;\nstatic bool plControlExtActive = false;\n',
+            )
+            text = once(
+                text,
+                "int stopControlStream(void) {\n    stopping = true;\n",
+                "int stopControlStream(void) {\n    pthread_mutex_lock(&plControlExtMutex);\n    plControlExtActive = false;\n    encryptedControlStream = false;\n    stopping = true;\n    pthread_mutex_unlock(&plControlExtMutex);\n",
+            )
+            text = once(
+                text,
+                "    return 0;\n}\n\nbool LiGetCurrentHostDisplayHdrMode(void) {",
+                "    pthread_mutex_lock(&plControlExtMutex);\n    plControlExtActive = true;\n    pthread_mutex_unlock(&plControlExtMutex);\n    return 0;\n}\n\nbool LiGetCurrentHostDisplayHdrMode(void) {",
+            )
             return text + """
 int LiSendPiuLinkControl(int operation, int value) {
-    if (operation < 0 || operation > 4 || !encryptedControlStream || !IS_SUNSHINE()) {
+    if (operation < 0 || operation > 4 || !IS_SUNSHINE()) {
+        return -1;
+    }
+    pthread_mutex_lock(&plControlExtMutex);
+    if (!plControlExtActive || stopping || !encryptedControlStream || peer == NULL || client == NULL) {
+        pthread_mutex_unlock(&plControlExtMutex);
         return -1;
     }
     uint32_t payload[2] = { LE32((uint32_t)operation), LE32((uint32_t)value) };
-    return sendMessageAndForget(0x55A0, sizeof(payload), payload, 0, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -1;
+    int rc = sendMessageAndForget(0x55A0, sizeof(payload), payload, 0, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -1;
+    pthread_mutex_unlock(&plControlExtMutex);
+    return rc;
 }
 """
         replacements["ControlStream.c"] = unix_control_extension

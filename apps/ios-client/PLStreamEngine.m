@@ -20,6 +20,8 @@ static Frame *frames[maxFrames];
 static size_t frameCount;
 static Frame *assembling;
 static bool needsKeyframe;
+static bool hasDiscardedFrame;
+static int32_t discardedFrameNumber;
 static bool hasFirstFrame;
 static uint32_t timelineFrameNumber;
 static uint64_t timelinePositionUs;
@@ -42,6 +44,10 @@ static void freeFrame(Frame *frame) {
 static void resetFrames(void) {
     for (size_t i = 0; i < frameCount; i++) freeFrame(frames[i]);
     frameCount = 0;
+    if (assembling) {
+        discardedFrameNumber = assembling->unit.frameNumber;
+        hasDiscardedFrame = true;
+    }
     freeFrame(assembling);
     assembling = NULL;
     needsKeyframe = true;
@@ -54,6 +60,10 @@ static int submitFragment(void *context, const uint8_t *bytes, size_t size, int3
          type != BUFFER_TYPE_VPS)) return DR_NEED_IDR;
 
     pthread_mutex_lock(&frameLock);
+    if (hasDiscardedFrame) {
+        if (number == discardedFrameNumber) goto needKeyframe;
+        hasDiscardedFrame = false;
+    }
     if (!assembling || assembling->unit.frameNumber != number) {
         freeFrame(assembling);
         assembling = calloc(1, sizeof(*assembling));
@@ -79,7 +89,13 @@ static int submitFragment(void *context, const uint8_t *bytes, size_t size, int3
     assembling->unit.fullLength += (int)size;
 
     if (type == BUFFER_TYPE_PICDATA) {
-        if ((needsKeyframe && kind != FRAME_TYPE_IDR) || frameCount == maxFrames) goto needKeyframe;
+        if (needsKeyframe && kind != FRAME_TYPE_IDR) goto needKeyframe;
+        if (frameCount == maxFrames) {
+            if (kind != FRAME_TYPE_IDR) goto needKeyframe;
+            // Preserve the freshly received IDR keyframe while dropping stale queued frames.
+            for (size_t i = 0; i < frameCount; i++) freeFrame(frames[i]);
+            frameCount = 0;
+        }
         if (!hasFirstFrame) {
             timelineFrameNumber = (uint32_t)number;
             timelinePositionUs = 0;
@@ -188,6 +204,7 @@ int PLStartRustSession(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION config,
     int (*initPcm)(int, int), void (*playPcm)(const int16_t *, size_t), void (*cleanupPcm)(void)) {
     pthread_mutex_lock(&frameLock);
     resetFrames();
+    hasDiscardedFrame = false;
     hasFirstFrame = false;
     frameRate = (unsigned)MAX(1, config->fps);
     colorSpace = (uint8_t)config->colorSpace;
@@ -291,7 +308,12 @@ bool PLPollRustVideoFrame(VIDEO_FRAME_HANDLE *handle, PDECODE_UNIT *unit) {
 
 void PLCompleteRustVideoFrame(VIDEO_FRAME_HANDLE handle, int status) {
     freeFrame(handle);
-    if (status != DR_OK && PLRustSessionActive()) PLRequestIdrFrame();
+    if (status != DR_OK && PLRustSessionActive()) {
+        pthread_mutex_lock(&frameLock);
+        resetFrames();
+        pthread_mutex_unlock(&frameLock);
+        pl_client_engine_request_idr();
+    }
 }
 
 int PLPendingRustVideoFrames(void) {

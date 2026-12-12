@@ -600,7 +600,7 @@ diff --git a/Limelight/Input/StreamView.m b/Limelight/Input/StreamView.m
 diff --git a/Limelight/ViewControllers/SWRevealViewController.m b/Limelight/ViewControllers/SWRevealViewController.m
 --- a/Limelight/ViewControllers/SWRevealViewController.m
 +++ b/Limelight/ViewControllers/SWRevealViewController.m
-@@ -1393,7 +1393,21 @@
+@@ -1393,7 +1393,22 @@
      if (@available(iOS 14.0, *)) {
          [self setNeedsUpdateOfPrefersPointerLocked];
      }

@@ -24,8 +24,8 @@ use rustls::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{BufReader, ErrorKind, Read, Write},
-    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
+    io::{self, BufReader, ErrorKind, Read, Write},
+    net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream, ToSocketAddrs},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -189,16 +189,109 @@ pub fn parse_access_invite(link: &str) -> Result<AccessInvite, String> {
 
 pub const DEFAULT_COMPANION_PORT: u16 = 48011;
 
+struct DeadlineStream {
+    sock: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    fn new(sock: TcpStream, deadline: Instant) -> Self {
+        Self { sock, deadline }
+    }
+
+    fn apply_timeout(&self, read: bool) -> io::Result<()> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        if read {
+            self.sock.set_read_timeout(Some(remaining))
+        } else {
+            self.sock.set_write_timeout(Some(remaining))
+        }
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.apply_timeout(true)?;
+        self.sock.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.apply_timeout(false)?;
+        self.sock.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.apply_timeout(false)?;
+        self.sock.flush()
+    }
+}
+
+fn resolve_ipv6_scope_id(zone: &str) -> Option<u32> {
+    if zone.is_empty() || zone.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+        return None;
+    }
+    if let Ok(num) = zone.parse::<u32>() {
+        return Some(num);
+    }
+    #[cfg(unix)]
+    {
+        let cstr = std::ffi::CString::new(zone).ok()?;
+        let idx = unsafe { libc::if_nametoindex(cstr.as_ptr()) };
+        if idx != 0 {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn parse_literal_socket_addr(host: &str, port: u16) -> Option<SocketAddr> {
+    if host.is_empty() || host.trim() != host {
+        return None;
+    }
+    let (bare, bracketed) = if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if !inner.contains(':') || inner.contains('[') || inner.contains(']') {
+            return None;
+        }
+        (inner, true)
+    } else if host.contains('[') || host.contains(']') {
+        return None;
+    } else {
+        (host, false)
+    };
+    if let Some((ip_part, zone)) = bare.split_once('%') {
+        let v6: Ipv6Addr = ip_part.parse().ok()?;
+        let scope_id = resolve_ipv6_scope_id(zone)?;
+        return Some(SocketAddr::V6(SocketAddrV6::new(v6, port, 0, scope_id)));
+    }
+    let ip: IpAddr = bare.parse().ok()?;
+    if bracketed && !ip.is_ipv6() {
+        return None;
+    }
+    Some(SocketAddr::new(ip, port))
+}
+
 fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
     if port == 0 {
         return Err("invalid Host port".into());
     }
-    let addr_text = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    let addrs: Vec<SocketAddr> = addr_text
+    if let Some(addr) = parse_literal_socket_addr(host, port) {
+        return connect_resolved(&[addr], timeout);
+    }
+    if host.is_empty()
+        || host.trim() != host
+        || host.contains(':')
+        || host.contains('%')
+        || host.contains('[')
+        || host.contains(']')
+    {
+        return Err("invalid Host route".into());
+    }
+    let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
         .collect();
@@ -232,12 +325,12 @@ pub fn read_access_pin_at(host: &str, companion_port: u16) -> Result<String, Str
     } else {
         companion_port
     };
-    let mut sock = connect_tcp(host, port, Duration::from_secs(3))?;
-    let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = sock.set_write_timeout(Some(Duration::from_secs(3)));
-    sock.write_all(&[2]).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let sock = connect_tcp(host, port, deadline.saturating_duration_since(Instant::now()))?;
+    let mut stream = DeadlineStream::new(sock, deadline);
+    stream.write_all(&[2]).map_err(|e| e.to_string())?;
     let mut pin = [0u8; 64];
-    sock.read_exact(&mut pin).map_err(|e| e.to_string())?;
+    stream.read_exact(&mut pin).map_err(|e| e.to_string())?;
     let s = std::str::from_utf8(&pin).map_err(|_| "invalid Host key".to_string())?;
     if !valid_pin(s) {
         return Err("invalid Host key".into());
@@ -415,34 +508,40 @@ pub fn authorize_device_at(
         Zeroizing::new(Vec::new())
     };
     // Stable error carried by the mobile C ABI before any authorization exchange.
-    let mut sock = connect_tcp(host, companion_port, Duration::from_secs(5))
+    let sock = connect_tcp(host, companion_port, Duration::from_secs(5))
         .map_err(|_| "device_access_unreachable".to_owned())?;
     let timeout = if once {
         Duration::from_secs(32)
     } else {
         Duration::from_secs(8)
     };
-    let _ = sock.set_read_timeout(Some(timeout));
-    let _ = sock.set_write_timeout(Some(timeout));
-    sock.write_all(&[1]).map_err(|e| e.to_string())?;
+    let mut stream = DeadlineStream::new(sock, Instant::now() + timeout);
+    stream.write_all(&[1]).map_err(|e| e.to_string())?;
 
     let server_name = ServerName::try_from("piulink").unwrap();
     let conn = ClientConnection::new(tls_cfg, server_name).map_err(|e| e.to_string())?;
-    let mut tls = StreamOwned::new(conn, sock);
+    let mut tls = StreamOwned::new(conn, stream);
 
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct Challenge {
-        #[serde(alias = "nonce")]
-        nonce: String,
+        #[serde(alias = "nonce", default)]
+        nonce: Option<String>,
     }
     let challenge: Challenge = read_access_msg(&mut tls).map_err(|e| e.to_string())?;
-    if !valid_pin(&challenge.nonce) {
+    let Some(nonce) = challenge.nonce else {
+        return Ok(AccessGrant {
+            status: "Unavailable".into(),
+            method: String::new(),
+            certificate: Vec::new(),
+            permit: String::new(),
+        });
+    };
+    if !valid_pin(&nonce) {
         return Err("Host has no active device challenge".into());
     }
     let transcript = format!(
-        "piulink-device-access-v1\n{pin}\n{}\n{}",
-        challenge.nonce,
+        "piulink-device-access-v1\n{pin}\n{nonce}\n{}",
         hex_upper(&Sha256::digest(&client_cert_der))
     );
     let sig = sign_fn(transcript.as_bytes())?;
@@ -467,9 +566,7 @@ pub fn authorize_device_at(
     tls.flush().map_err(|e| e.to_string())?;
 
     if once {
-        tls.sock
-            .set_read_timeout(Some(OWNER_APPROVAL_RESPONSE_TIMEOUT))
-            .map_err(|err| err.to_string())?;
+        tls.sock.deadline = Instant::now() + OWNER_APPROVAL_RESPONSE_TIMEOUT;
     }
     let wait_start = Instant::now();
     match read_access_msg::<AccessReply, _>(&mut tls) {
@@ -695,18 +792,21 @@ fn pinned_http_call(
         return Err("invalid Host route".into());
     }
     let (config, _) = pinned_tls_config(pin, cert_pem, key_pem)?;
-    let sock = connect_tcp(host, port, timeout)?;
-    sock.set_read_timeout(Some(timeout))
-        .map_err(|e| e.to_string())?;
-    sock.set_write_timeout(Some(timeout))
-        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + timeout;
+    let sock = connect_tcp(host, port, deadline.saturating_duration_since(Instant::now()))?;
+    let stream = DeadlineStream::new(sock, deadline);
     let conn = ClientConnection::new(config, ServerName::try_from("piulink").unwrap())
         .map_err(|e| e.to_string())?;
-    let mut tls = StreamOwned::new(conn, sock);
-    let host_hdr = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
+    let mut tls = StreamOwned::new(conn, stream);
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let host_hdr = if bare_host.contains(':') {
+        let ip_only = bare_host.split('%').next().unwrap_or(bare_host);
+        format!("[{ip_only}]:{port}")
     } else {
-        format!("{host}:{port}")
+        format!("{bare_host}:{port}")
     };
     let method = if payload.is_some() { "POST" } else { "GET" };
     let content = payload.map_or_else(String::new, |body| {
@@ -897,22 +997,26 @@ fn mac_session_display_operation(
 }
 
 fn is_local_session_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_matches(['[', ']']);
-    let trimmed = trimmed.split('%').next().unwrap_or(trimmed);
-    match trimmed.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => {
+    let Some(addr) = parse_literal_socket_addr(host, 1) else {
+        return false;
+    };
+    match addr {
+        SocketAddr::V4(v4) => {
+            let ip = v4.ip();
             let [a, b, ..] = ip.octets();
             ip.is_private()
                 || ip.is_loopback()
                 || ip.is_link_local()
                 || (a == 100 && (64..=127).contains(&b))
         }
-        Ok(IpAddr::V6(ip)) => {
-            ip.is_loopback()
-                || (ip.segments()[0] & 0xfe00) == 0xfc00
-                || (ip.segments()[0] & 0xffc0) == 0xfe80
+        SocketAddr::V6(v6) => {
+            let ip = v6.ip();
+            let link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+            if v6.scope_id() != 0 && !link_local {
+                return false;
+            }
+            ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 || link_local
         }
-        Err(_) => false,
     }
 }
 
@@ -991,6 +1095,8 @@ struct WindowsPhysicalDesktop {
     key: String,
     current: WindowsDesktopMode,
     modes: Vec<WindowsDesktopMode>,
+    #[serde(default, rename = "resizeStreamAllowed", skip_serializing)]
+    resize_stream_allowed: Option<bool>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
@@ -1026,6 +1132,7 @@ fn windows_display_capabilities(body: &[u8]) -> Result<(bool, bool), String> {
     struct Inventory {
         exclusive_display: bool,
         supports_session_displays: bool,
+        #[allow(dead_code)]
         supports_session_output_keys: Option<bool>,
         managed_virtual_display: Option<ManagedDisplay>,
     }
@@ -1047,11 +1154,18 @@ fn windows_display_capabilities(body: &[u8]) -> Result<(bool, bool), String> {
 
 fn decode_windows_super_screen(body: &[u8], exclusive: bool, managed: bool) -> Result<WindowsSuperScreenState, String> {
     #[derive(Deserialize)]
+    struct EncodedVideo {
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        fps: u32,
+    }
+    #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Reply {
         create_status: Option<String>,
         outputs: Vec<Output>,
-        encoded_video: Option<MacEncodedMode>,
+        encoded_video: Option<EncodedVideo>,
         capture_desktop: Option<WindowsPhysicalDesktop>,
         virtual_desktop: Option<WindowsPhysicalDesktop>,
     }
@@ -1072,7 +1186,7 @@ fn decode_windows_super_screen(body: &[u8], exclusive: bool, managed: bool) -> R
             || !(240..=8192).contains(&video.height)
             || video.width % 2 != 0
             || video.height % 2 != 0
-            || !(15..=480).contains(&video.fps)
+            || !(video.fps == 0 || (15..=480).contains(&video.fps))
         {
             return Err(invalid());
         }
@@ -1099,7 +1213,12 @@ fn decode_windows_super_screen(body: &[u8], exclusive: bool, managed: bool) -> R
     }
     let (desktop_source, uses_virtual_resize) = match reply.capture_desktop {
         Some(desktop) => (Some(desktop), false),
-        None if capture.virtual_display => (reply.virtual_desktop, true),
+        None if capture.virtual_display => (
+            reply
+                .virtual_desktop
+                .filter(|d| d.resize_stream_allowed == Some(true)),
+            true,
+        ),
         None => (None, false),
     };
     let physical_desktop = desktop_source
@@ -1113,13 +1232,23 @@ fn decode_windows_super_screen(body: &[u8], exclusive: bool, managed: bool) -> R
             desktop
         });
     let video_reported = reply.encoded_video.is_some();
-    let video = reply.encoded_video.unwrap_or_else(|| {
-        physical_desktop.as_ref().map(|d| MacEncodedMode {
-            width: d.current.width,
-            height: d.current.height,
-            fps: d.current.fps,
-        }).unwrap_or(MacEncodedMode { width: 0, height: 0, fps: 0 })
-    });
+    let video = reply
+        .encoded_video
+        .map(|v| MacEncodedMode {
+            width: v.width,
+            height: v.height,
+            fps: v.fps,
+        })
+        .unwrap_or_else(|| {
+            physical_desktop
+                .as_ref()
+                .map(|d| MacEncodedMode {
+                    width: d.current.width,
+                    height: d.current.height,
+                    fps: d.current.fps,
+                })
+                .unwrap_or(MacEncodedMode { width: 0, height: 0, fps: 0 })
+        });
     Ok(WindowsSuperScreenState {
         enabled: exclusive,
         super_screen_available: managed && reply.create_status.as_deref() == Some("managed"),
@@ -1222,7 +1351,11 @@ fn windows_super_screen_on_route(
             return Ok(after);
         }
         Some(WindowsDisplayChange::StreamMode { key, fps }) => {
-            if !(15..=240).contains(&fps) || before.output_key != key || !before.video_reported {
+            if !(15..=240).contains(&fps)
+                || before.output_key != key
+                || !before.video_reported
+                || before.video.fps == 0
+            {
                 return Err("The selected frame rate is unavailable".into());
             }
             if before.video.fps == fps {
@@ -1581,13 +1714,27 @@ pub fn start_invite(
         #[serde(with = "b64_bytes")]
         cert: Vec<u8>,
         #[serde(default)]
-        public_direct: String,
+        public_direct: Option<String>,
     }
+    let map_invite_error = |err: ureq::Error| -> String {
+        match err {
+            ureq::Error::StatusCode(403) => {
+                "主机的公网入口未开启。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试".to_string()
+            }
+            ureq::Error::StatusCode(404) => {
+                "邀请已关闭、已过期或主机离线。请在被控电脑检查邀请状态".to_string()
+            }
+            ureq::Error::StatusCode(429) => {
+                "主机正在建立其他直连，请稍后重试".to_string()
+            }
+            _ => "could not contact the invitation service".to_string(),
+        }
+    };
     let peer: PeerIdentity = client
         .post(&format!("{base}v2/identity"))
         .header("Authorization", &auth_hdr)
         .send_empty()
-        .map_err(|_| "could not contact the invitation service".to_string())?
+        .map_err(&map_invite_error)?
         .into_body()
         .into_with_config()
         .limit(8192)
@@ -1604,7 +1751,7 @@ pub fn start_invite(
     {
         return Err("Host certificate differs from the invitation".into());
     }
-    if !details.host_key.is_empty() && peer.public_direct == "disabled" {
+    if !details.host_key.is_empty() && peer.public_direct.as_deref() == Some("disabled") {
         return Err("主机的公网入口未开启。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试".into());
     }
     let host_pub = RsaPublicKey::from_public_key_der(parsed_cert.public_key().raw)
@@ -1651,18 +1798,7 @@ pub fn start_invite(
         .header("Authorization", &auth_hdr)
         .content_type("application/json")
         .send(offer.as_slice())
-        .map_err(|err| match err {
-            ureq::Error::StatusCode(403) => {
-                "主机的公网入口未开启。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试".to_string()
-            }
-            ureq::Error::StatusCode(404) => {
-                "邀请已关闭、已过期或主机离线。请在被控电脑检查邀请状态".to_string()
-            }
-            ureq::Error::StatusCode(429) => {
-                "主机正在建立其他直连，请稍后重试".to_string()
-            }
-            _ => "could not contact the invitation service".to_string(),
-        })?
+        .map_err(&map_invite_error)?
         .into_body()
         .into_with_config()
         .limit(8192)
@@ -1697,7 +1833,7 @@ pub fn start_invite(
     );
 
     TunnelSession::start(cfg, None).map_err(|_| {
-        if !details.host_key.is_empty() && peer.public_direct == "enabled" {
+        if !details.host_key.is_empty() && peer.public_direct.as_deref() == Some("enabled") {
             "主机报告公网入口已开启，但本次 P2P 打洞未成功。请尝试切换网络，并检查当前网络是否允许 UDP".into()
         } else {
             "本次 P2P 打洞未成功，暂时无法确认主机公网入口状态。请在被控电脑检查「允许公网直连」".into()

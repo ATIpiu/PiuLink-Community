@@ -111,17 +111,39 @@ impl VideoFrameProgress {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartState {
+    Pending,
+    Started,
+    Aborted,
+}
+
+fn wait_until_started(gate: &(std::sync::Mutex<StartState>, std::sync::Condvar)) -> bool {
+    let Ok(mut state) = gate.0.lock() else {
+        return false;
+    };
+    while *state == StartState::Pending {
+        let Ok(next) = gate.1.wait(state) else {
+            return false;
+        };
+        state = next;
+    }
+    *state == StartState::Started
+}
+
 struct SharedTelemetry {
     video_progress: Mutex<Option<(u64, u64)>>,
     rtt_packed: AtomicU64,
     piulink_acks: [AtomicI32; 5],
     video_frames_seen: AtomicU32,
     video_frames_decoded: AtomicU32,
+    decode_needs_idr: AtomicBool,
     bitrate_sample: Option<Mutex<Option<VideoRateSample>>>,
     sunshine: bool,
     modern_gen5: bool,
     feature_flags: u32,
     pen_buttons: Mutex<u8>,
+    pad_states: Mutex<[(i16, i32); 16]>,
     absolute_pointer: Mutex<AbsolutePointer>,
 }
 
@@ -277,7 +299,7 @@ fn resolve_peer_addrs(host: &str) -> io::Result<Vec<SocketAddr>> {
         if let Ok(v6) = format!("[{trimmed}]:0").parse::<std::net::SocketAddrV6>() {
             vec![SocketAddr::V6(v6)]
         } else {
-            format!("[{trimmed}]:48989").to_socket_addrs()?.collect()
+            (trimmed, 48989u16).to_socket_addrs()?.collect()
         }
     } else {
         (trimmed, 48989u16).to_socket_addrs()?.collect()
@@ -417,7 +439,10 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
     }
     let net_handle = network_handle();
 
-    if params.height & 1 != 0 {
+    if params.width > 1 && params.width & 1 != 0 {
+        params.width &= !1;
+    }
+    if params.height > 1 && params.height & 1 != 0 {
         params.height &= !1;
     }
     let Some(version) = parse_version_quad(&params.app_version) else {
@@ -684,20 +709,24 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
         ],
         video_frames_seen: AtomicU32::new(0),
         video_frames_decoded: AtomicU32::new(0),
+        decode_needs_idr: AtomicBool::new(false),
         bitrate_sample: live_bitrate.as_ref().map(|_| Mutex::new(None)),
         sunshine: version[3] < 0,
         modern_gen5: version[0] >= 5,
         feature_flags: setup.sunshine_feature_flags,
         pen_buttons: Mutex::new(0),
+        pad_states: Mutex::new([(0, 0); 16]),
         absolute_pointer: Mutex::new(AbsolutePointer::default()),
     });
     let terminated_latch = Arc::new(AtomicBool::new(false));
+    let start_gate = Arc::new((Mutex::new(StartState::Pending), std::sync::Condvar::new()));
 
     // Spawn Video Receiver Thread
     let video_stop = Arc::clone(stopped);
     let video_cmd = cmd_tx.clone();
     let video_tel = Arc::clone(&telemetry);
     let video_term = Arc::clone(&terminated_latch);
+    let video_gate = Arc::clone(&start_gate);
     let v_ping_token = setup.video.ping;
     let codec = setup.codec;
     let is_hdr_stream = (setup.negotiated_video_format & 0x2200) != 0;
@@ -715,6 +744,7 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
                 video_cmd,
                 video_tel,
                 video_term,
+                video_gate,
             );
         })
         .expect("spawn pl-video-rx");
@@ -741,10 +771,19 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
     let ctrl_stop = Arc::clone(stopped);
     let ctrl_tel = Arc::clone(&telemetry);
     let ctrl_term = Arc::clone(&terminated_latch);
+    let ctrl_gate = Arc::clone(&start_gate);
     let control_thread = thread::Builder::new()
         .name("pl-control".into())
         .spawn(move || {
-            run_control_loop(&mut control, cmd_rx, ctrl_stop, ctrl_tel, ctrl_term, live_bitrate);
+            run_control_loop(
+                &mut control,
+                cmd_rx,
+                ctrl_stop,
+                ctrl_tel,
+                ctrl_term,
+                ctrl_gate,
+                live_bitrate,
+            );
         })
         .expect("spawn pl-control");
 
@@ -760,10 +799,18 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
     }
 
     if stopped.load(Ordering::Acquire) {
+        if let Ok(mut state) = start_gate.0.lock() {
+            *state = StartState::Aborted;
+            start_gate.1.notify_all();
+        }
         stop_active_session();
         return -4;
     }
     platform::cl_connection_started();
+    if let Ok(mut state) = start_gate.0.lock() {
+        *state = StartState::Started;
+        start_gate.1.notify_all();
+    }
     0
 }
 
@@ -784,13 +831,12 @@ fn run_video_loop(
     cmd_tx: CommandSender,
     telemetry: Arc<SharedTelemetry>,
     terminated: Arc<AtomicBool>,
+    start_gate: Arc<(Mutex<StartState>, std::sync::Condvar)>,
 ) {
     let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(4);
-    let decode_needs_idr = Arc::new(AtomicBool::new(false));
     let first_frame_decoded = Arc::new(AtomicBool::new(false));
 
     let dec_stopped = Arc::clone(&stopped);
-    let dec_needs_idr = Arc::clone(&decode_needs_idr);
     let dec_first_decoded = Arc::clone(&first_frame_decoded);
     let dec_telemetry = Arc::clone(&telemetry);
     let dec_cmd_tx = cmd_tx.clone();
@@ -842,8 +888,8 @@ fn run_video_loop(
                 }
                 if failed_idr || !submitted_picture {
                     wait_idr = true;
-                    dec_needs_idr.store(true, Ordering::Release);
-                    let _ = dec_cmd_tx.try_send(SessionCommand::RequestIdr);
+                    dec_telemetry.decode_needs_idr.store(true, Ordering::Release);
+                    let _ = dec_cmd_tx.enqueue(SessionCommand::RequestIdr, true);
                 } else {
                     dec_first_decoded.store(true, Ordering::Release);
                     dec_telemetry
@@ -868,15 +914,18 @@ fn run_video_loop(
     while !stopped.load(Ordering::Acquire) {
         if decode_thread.is_finished() || (!first_frame_decoded.load(Ordering::Acquire)
             && started.elapsed() >= Duration::from_secs(12)) {
-            if !stopped.load(Ordering::Acquire) && !terminated.swap(true, Ordering::AcqRel) {
+            if wait_until_started(&start_gate)
+                && !stopped.load(Ordering::Acquire)
+                && !terminated.swap(true, Ordering::AcqRel)
+            {
                 platform::cl_connection_terminated_async(if any_traffic { -101 } else { -100 });
             }
             break;
         }
-        if decode_needs_idr.swap(false, Ordering::AcqRel) {
+        if telemetry.decode_needs_idr.swap(false, Ordering::AcqRel) {
             needs_idr = true;
             receiver.require_keyframe();
-            let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+            let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
             last_idr_req = Instant::now();
         }
         if let Some(sample) = &telemetry.bitrate_sample {
@@ -908,7 +957,7 @@ fn run_video_loop(
             last_ping = Instant::now();
         }
         if needs_idr && last_idr_req.elapsed() >= Duration::from_millis(250) {
-            let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+            let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
             last_idr_req = Instant::now();
         }
 
@@ -916,6 +965,12 @@ fn run_video_loop(
             Ok(n) if n > 0 => {
                 any_traffic = true;
                 let recv_ms = monotonic_millis();
+                if telemetry.decode_needs_idr.swap(false, Ordering::AcqRel) {
+                    needs_idr = true;
+                    receiver.require_keyframe();
+                    let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
+                    last_idr_req = Instant::now();
+                }
                 let ev = receiver.push(&mut dgram[..n]);
                 if !matches!(ev, ReceiveEvent::Discarded) {
                     if let Some(seen) = receiver.latest_seen_frame() {
@@ -926,12 +981,6 @@ fn run_video_loop(
                             }
                         }
                     }
-                }
-                if decode_needs_idr.swap(false, Ordering::AcqRel) {
-                    needs_idr = true;
-                    receiver.require_keyframe();
-                    let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
-                    last_idr_req = Instant::now();
                 }
                 match ev {
                     ReceiveEvent::Frame(unit) => {
@@ -967,13 +1016,19 @@ fn run_video_loop(
                             }
                         }
                         if disconnected {
+                            if wait_until_started(&start_gate)
+                                && !stopped.load(Ordering::Acquire)
+                                && !terminated.swap(true, Ordering::AcqRel)
+                            {
+                                platform::cl_connection_terminated_async(-101);
+                            }
                             break;
                         }
                         if !queued {
                             needs_idr = true;
                             receiver.require_keyframe();
                             if last_idr_req.elapsed() >= Duration::from_millis(120) {
-                                let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+                                let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
                                 last_idr_req = Instant::now();
                             }
                         }
@@ -981,14 +1036,17 @@ fn run_video_loop(
                     ReceiveEvent::NeedKeyframe => {
                         needs_idr = true;
                         if last_idr_req.elapsed() >= Duration::from_millis(120) {
-                            let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+                            let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
                             last_idr_req = Instant::now();
                         }
                     }
                     ReceiveEvent::Pending | ReceiveEvent::Discarded => {}
                 }
             }
-            _ => {}
+            Err(ref err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            _ => {
+                thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 
@@ -1015,11 +1073,15 @@ fn run_audio_loop(
             send_media_ping(&sock, ping_token.as_ref(), &mut ping_seq);
             last_ping = Instant::now();
         }
-        if let Ok(n) = sock.recv(&mut pkt) {
-            if n > 0 {
+        match sock.recv(&mut pkt) {
+            Ok(n) if n > 0 => {
                 receiver.push(&pkt[..n], |pcm| {
                     audio_sink.play_sample(pcm);
                 });
+            }
+            Err(ref err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            _ => {
+                thread::sleep(Duration::from_millis(5));
             }
         }
     }
@@ -1031,12 +1093,15 @@ fn run_control_loop(
     stopped: Arc<AtomicBool>,
     telemetry: Arc<SharedTelemetry>,
     terminated: Arc<AtomicBool>,
+    start_gate: Arc<(Mutex<StartState>, std::sync::Condvar)>,
     mut live_bitrate: Option<LiveBitrate>,
 ) {
     let mut last_rtt_update = Instant::now();
     let started = last_rtt_update;
     let mut pending_cmd: Option<SessionCommand> = None;
     let mut sending_text: Option<(String, usize)> = None;
+    let mut manual_op1_inflight = 0usize;
+    let mut manual_op2_inflight = 0usize;
     while !stopped.load(Ordering::Acquire) {
         let seen = telemetry.video_frames_seen.load(Ordering::Relaxed);
         let decoded = telemetry.video_frames_decoded.load(Ordering::Acquire);
@@ -1049,10 +1114,16 @@ fn run_control_loop(
         );
 
         let mut flushed = false;
+        let mut send_fatal = false;
         for _ in 0..128 {
             if let Some((text, cursor)) = sending_text.as_mut() {
                 let packet = utf8_input_packet(text, cursor);
-                let _ = control.send_input(&packet, 6, true);
+                if let Err(err) = control.send_input(&packet, 6, true) {
+                    if err.kind() == io::ErrorKind::BrokenPipe {
+                        send_fatal = true;
+                        break;
+                    }
+                }
                 flushed = true;
                 if *cursor == text.len() {
                     sending_text = None;
@@ -1063,23 +1134,40 @@ fn run_control_loop(
                 break;
             };
             cmd_rx.pending.fetch_sub(1, Ordering::Relaxed);
-            match cmd {
-                SessionCommand::Utf8Text(text) => { sending_text = Some((text, 0)); }
+            let send_res = match cmd {
+                SessionCommand::Utf8Text(text) => {
+                    sending_text = Some((text, 0));
+                    Ok(())
+                }
                 SessionCommand::Input {
                     bytes,
                     channel,
                     reliable,
                 } => {
-                    let _ = control.send_input(&bytes, channel, reliable);
                     flushed = true;
+                    control.send_input(&bytes, channel, reliable)
                 }
                 SessionCommand::PiuLink { op, value } => {
-                    let _ = control.send_piulink_control(op, value);
                     flushed = true;
+                    let res = control.send_piulink_control(op, value);
+                    if res.is_ok() {
+                        if op == 1 {
+                            manual_op1_inflight = manual_op1_inflight.saturating_add(1);
+                        } else if op == 2 && value != 2 {
+                            manual_op2_inflight = manual_op2_inflight.saturating_add(1);
+                        }
+                    }
+                    res
                 }
                 SessionCommand::RequestIdr => {
-                    let _ = control.request_idr();
                     flushed = true;
+                    control.request_idr()
+                }
+            };
+            if let Err(err) = send_res {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    send_fatal = true;
+                    break;
                 }
             }
         }
@@ -1087,52 +1175,61 @@ fn run_control_loop(
             control.flush();
         }
 
-        let mut remote_terminated = None;
-        if control
-            .service(|ev| match ev {
-                IncomingControl::Rumble {
-                    controller,
-                    low,
-                    high,
-                } => platform::cl_rumble(controller, low, high),
-                IncomingControl::RumbleTriggers {
-                    controller,
-                    left,
-                    right,
-                } => platform::cl_rumble_triggers(controller, left, right),
-                IncomingControl::MotionState {
-                    controller,
-                    motion_type,
-                    rate_hz,
-                } => platform::cl_set_motion_event_state(controller, motion_type, rate_hz),
-                IncomingControl::ControllerLed {
-                    controller,
-                    r,
-                    g,
-                    b,
-                } => platform::cl_set_controller_led(controller, r, g, b),
-                IncomingControl::HdrMode { enabled, metadata } => {
-                    platform::cl_set_hdr_mode(enabled, metadata.as_ref().map(|m| &m[..]));
-                }
-                IncomingControl::PiuLinkAck { op, value } => {
-                    if let Some(rate) = &mut live_bitrate {
-                        rate.acknowledge(op as i32, value);
+        let mut remote_terminated = if send_fatal { Some(-1) } else { None };
+        if remote_terminated.is_none()
+            && control
+                .service(|ev| match ev {
+                    IncomingControl::Rumble {
+                        controller,
+                        low,
+                        high,
+                    } => platform::cl_rumble(controller, low, high),
+                    IncomingControl::RumbleTriggers {
+                        controller,
+                        left,
+                        right,
+                    } => platform::cl_rumble_triggers(controller, left, right),
+                    IncomingControl::MotionState {
+                        controller,
+                        motion_type,
+                        rate_hz,
+                    } => platform::cl_set_motion_event_state(controller, motion_type, rate_hz),
+                    IncomingControl::ControllerLed {
+                        controller,
+                        r,
+                        g,
+                        b,
+                    } => platform::cl_set_controller_led(controller, r, g, b),
+                    IncomingControl::HdrMode { enabled, metadata } => {
+                        platform::cl_set_hdr_mode(enabled, metadata.as_ref().map(|m| &m[..]));
                     }
-                    if let Some(slot) = telemetry.piulink_acks.get(op as usize) {
-                        slot.store(value, Ordering::Release);
+                    IncomingControl::PiuLinkAck { op, value } => {
+                        if op == 2 && manual_op2_inflight > 0 && (0..=2).contains(&value) {
+                            manual_op2_inflight -= 1;
+                        } else if op == 1 && manual_op1_inflight > 0 {
+                            manual_op1_inflight -= 1;
+                            if let Some(rate) = &mut live_bitrate {
+                                rate.note_manual_set(value);
+                            }
+                        } else if let Some(rate) = &mut live_bitrate {
+                            rate.acknowledge(op as i32, value);
+                        }
+                        if let Some(slot) = telemetry.piulink_acks.get(op as usize) {
+                            slot.store(value, Ordering::Release);
+                        }
                     }
-                }
-                IncomingControl::Terminated(code) => {
-                    remote_terminated = Some(code);
-                }
-            })
-            .is_err()
+                    IncomingControl::Terminated(code) => {
+                        remote_terminated = Some(code);
+                    }
+                })
+                .is_err()
         {
             remote_terminated = Some(-1);
         }
 
         if let Some(code) = remote_terminated {
-            if !stopped.load(Ordering::Acquire)
+            if wait_until_started(&start_gate)
+                && !stopped.load(Ordering::Acquire)
                 && terminated
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
@@ -1201,8 +1298,9 @@ pub fn estimated_rtt_info() -> i64 {
 }
 
 pub fn request_idr() {
-    with_session((), |tx, _| {
-        let _ = tx.try_send(SessionCommand::RequestIdr);
+    with_session((), |tx, tel| {
+        tel.decode_needs_idr.store(true, Ordering::Release);
+        let _ = tx.enqueue(SessionCommand::RequestIdr, true);
     });
 }
 
@@ -1216,7 +1314,7 @@ pub fn send_piulink_control(op: i32, value: i32) -> i32 {
         }
         tel.piulink_acks[op as usize].store(-1, Ordering::Release);
         if tx
-            .try_send(SessionCommand::PiuLink { op, value })
+            .enqueue(SessionCommand::PiuLink { op, value }, true)
             .is_ok()
         {
             0
@@ -1399,12 +1497,28 @@ pub fn send_multi_controller(
             gamepad::pl_pad_write(pkt.as_mut_ptr(), pkt.len(), gen, tel.sunshine, &pad)
         };
         if slot >= 0 {
+            let slot_idx = (slot as usize) % 16;
+            let state_changed = tel
+                .pad_states
+                .lock()
+                .map(|states| states[slot_idx] != (active_mask, button_flags))
+                .unwrap_or(true);
             let len = if gen >= 5 { 34 } else { 28 };
-            let _ = tx.try_send(SessionCommand::Input {
-                bytes: pkt[..len].to_vec(),
-                channel: 0x10 + slot as u8,
-                reliable: true,
-            });
+            if tx
+                .enqueue(
+                    SessionCommand::Input {
+                        bytes: pkt[..len].to_vec(),
+                        channel: 0x10 + slot as u8,
+                        reliable: true,
+                    },
+                    state_changed,
+                )
+                .is_ok()
+            {
+                if let Ok(mut states) = tel.pad_states.lock() {
+                    states[slot_idx] = (active_mask, button_flags);
+                }
+            }
         }
     });
 }
@@ -1438,11 +1552,14 @@ pub fn send_touch_event(
         pkt[32..36].copy_from_slice(&minor.to_le_bytes());
         let reliable = !matches!(event_type, 0x00 | 0x03); // HOVER or MOVE
         if tx
-            .try_send(SessionCommand::Input {
-                bytes: pkt.to_vec(),
-                channel: 4, // CTRL_CHANNEL_TOUCH
+            .enqueue(
+                SessionCommand::Input {
+                    bytes: pkt.to_vec(),
+                    channel: 4, // CTRL_CHANNEL_TOUCH
+                    reliable,
+                },
                 reliable,
-            })
+            )
             .is_ok()
         {
             0
@@ -1469,13 +1586,11 @@ pub fn send_pen_event(
         if tel.feature_flags & 0x01 == 0 {
             return LI_ERR_UNSUPPORTED;
         }
-        let buttons_changed = if let Ok(mut prev) = tel.pen_buttons.lock() {
-            let changed = *prev != pen_buttons;
-            *prev = pen_buttons;
-            changed
-        } else {
-            true
-        };
+        let buttons_changed = tel
+            .pen_buttons
+            .lock()
+            .map(|prev| *prev != pen_buttons)
+            .unwrap_or(true);
         let mut pkt = [0u8; 36];
         pkt[0..4].copy_from_slice(&32u32.to_be_bytes());
         pkt[4..8].copy_from_slice(&0x5500_0003u32.to_le_bytes());
@@ -1493,13 +1608,19 @@ pub fn send_pen_event(
         pkt[32..36].copy_from_slice(&minor.to_le_bytes());
         let reliable = !matches!(event_type, 0x00 | 0x03) || buttons_changed;
         if tx
-            .try_send(SessionCommand::Input {
-                bytes: pkt.to_vec(),
-                channel: 5, // CTRL_CHANNEL_PEN
+            .enqueue(
+                SessionCommand::Input {
+                    bytes: pkt.to_vec(),
+                    channel: 5, // CTRL_CHANNEL_PEN
+                    reliable,
+                },
                 reliable,
-            })
+            )
             .is_ok()
         {
+            if let Ok(mut prev) = tel.pen_buttons.lock() {
+                *prev = pen_buttons;
+            }
             0
         } else {
             -1
@@ -1524,11 +1645,19 @@ pub fn send_controller_arrival(
             pkt[9] = ctype;
             pkt[10..12].copy_from_slice(&capabilities.to_le_bytes());
             pkt[12..16].copy_from_slice(&supported_buttons.to_le_bytes());
-            let _ = tx.try_send(SessionCommand::Input {
-                bytes: pkt.to_vec(),
-                channel: 0x10 + slot,
-                reliable: true,
-            });
+            if tx
+                .enqueue(
+                    SessionCommand::Input {
+                        bytes: pkt.to_vec(),
+                        channel: 0x10 + slot,
+                        reliable: true,
+                    },
+                    true,
+                )
+                .is_err()
+            {
+                return -1;
+            }
         }
         0
     });
@@ -1562,11 +1691,14 @@ pub fn send_controller_touch(
         pkt[24..28].copy_from_slice(&pressure.to_le_bytes());
         let reliable = !matches!(event_type, 0x00 | 0x03);
         if tx
-            .try_send(SessionCommand::Input {
-                bytes: pkt.to_vec(),
-                channel: 0x10 + slot,
+            .enqueue(
+                SessionCommand::Input {
+                    bytes: pkt.to_vec(),
+                    channel: 0x10 + slot,
+                    reliable,
+                },
                 reliable,
-            })
+            )
             .is_ok()
         {
             0
@@ -1628,11 +1760,14 @@ pub fn send_controller_battery(
         pkt[9] = battery_state;
         pkt[10] = battery_percentage;
         if tx
-            .try_send(SessionCommand::Input {
-                bytes: pkt.to_vec(),
-                channel: 0x10 + slot,
-                reliable: true,
-            })
+            .enqueue(
+                SessionCommand::Input {
+                    bytes: pkt.to_vec(),
+                    channel: 0x10 + slot,
+                    reliable: true,
+                },
+                true,
+            )
             .is_ok()
         {
             0

@@ -433,10 +433,55 @@ function openModal(kind) {''', 1)
 """
     html = html[:settings_start] + ios_settings_block + about_block + ios_submodals_block + html[modal_end:]
 
+    html = html.replace(
+        "function getMobileTheme() {\n"
+        "  try { return localStorage.getItem('piulink_theme') || 'light'; } catch (e) { return 'light'; }\n"
+        "}\n\n"
+        "function setMobileTheme(val) {\n"
+        "  const next = ['light', 'dark', 'system'].includes(val) ? val : 'light';\n"
+        "  try { localStorage.setItem('piulink_theme', next); } catch (e) {}\n"
+        "  applyThemeFlags();\n"
+        "}",
+        "function getMobileTheme() {\n"
+        "  const saved = state && state.settings && state.settings.theme;\n"
+        "  if (['light', 'dark', 'system'].includes(saved)) return saved;\n"
+        "  try { return localStorage.getItem('piulink_theme') || 'light'; } catch (e) { return 'light'; }\n"
+        "}\n\n"
+        "function setMobileTheme(val) {\n"
+        "  const next = ['light', 'dark', 'system'].includes(val) ? val : 'light';\n"
+        "  state.settings.theme = next;\n"
+        "  try { localStorage.setItem('piulink_theme', next); } catch (e) {}\n"
+        "  applyThemeFlags();\n"
+        "  setPref('matte_theme', next);\n"
+        "}"
+    )
+    html = html.replace(
+        "function setPref(key, val) {\n"
+        "  if (native()) native().setPref(key, String(val));\n"
+        "  loadSettingsFromNative();\n"
+        "  renderModal();\n"
+        "}",
+        "function setPref(key, val) {\n"
+        "  if (native()) native().setPref(key, String(val));\n"
+        "  if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.piulink) return;\n"
+        "  loadSettingsFromNative();\n"
+        "  renderModal();\n"
+        "}"
+    )
+    html = html.replace(
+        "  const entry = state.appsCache[primary.uuid];\n"
+        "  const now = Date.now();\n"
+        "  if (entry && (entry.inFlight || (now - entry.fetchedAt < 45000))) return;",
+        "  if (state.modal === 'apps' && state.apps.uuid === primary.uuid && state.apps.loading) return;\n"
+        "  const entry = state.appsCache[primary.uuid];\n"
+        "  const now = Date.now();\n"
+        "  if (entry && (entry.inFlight || (now - entry.fetchedAt < 45000))) return;"
+    )
     html = html.replace("function openAppsModal(uuid) {", """let matteAppsSequence = 0;
 function openAppsModal(uuid) {
   const request = window.plBridgeInstance + '-' + ++matteAppsSequence;""")
-    html = html.replace("search: '', uuid };", "search: '', uuid, request };")
+    html = html.replace("search: '', uuid };",
+                        "search: '', uuid, request };\n  state.appsCache[uuid] = { items: cachedItems, fetchedAt: cached ? cached.fetchedAt : 0, inFlight: true };")
     html = html.replace("if (native() && native().loadApps) native().loadApps(uuid);",
                         "if (native() && native().loadApps) native().loadApps(uuid, request);")
     html = html.replace("if (res.uuid && res.uuid !== state.apps.uuid) return;",
@@ -513,14 +558,15 @@ function openAppsModal(uuid) {
   font-size: 12px; line-height: 1.55; color: var(--ink); overflow: auto;
 }
 #piulink-app .p-log-box:empty::before { content: '暂无日志输出'; color: var(--muted); }
+#piulink-app #p-modal { max-height: 100%; }
 #piulink-app.p-heavy-modal #p-modal {
-  min-height: min(520px, calc(100vh - 72px));
-  max-height: calc(100vh - 56px);
+  min-height: min(520px, 100%);
+  max-height: 100%;
 }
 @media (min-width: 640px) {
   #piulink-app.p-heavy-modal #p-modal {
     max-width: 560px;
-    height: min(680px, calc(100vh - 56px));
+    height: min(680px, 100%);
   }
 }
 #piulink-app[data-piu-theme="dark"] .p-tab.is-active {
