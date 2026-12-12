@@ -2646,7 +2646,7 @@ impl Host {
                 }
             },
             ("POST", "/v1/displays/select") => {
-                if self.sessions.busy() {
+                if !self.sessions.can_prepare_for(certificate) {
                     return Ok((409, json!({"error": "stream_active"})));
                 }
                 let inventory = match self.capture_inventory() {
@@ -5464,7 +5464,20 @@ mod tests {
             .unwrap();
         drop(identity);
 
-        let identity = prepare_profile(&host_profile).unwrap();
+        let mut identity = None;
+        for _ in 0..20 {
+            match prepare_profile(&host_profile) {
+                Ok(reopened) => {
+                    identity = Some(reopened);
+                    break;
+                }
+                Err(err) if err.to_string().contains("os error 35") => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(err) => panic!("prepare_profile failed: {err:#}"),
+            }
+        }
+        let identity = identity.expect("reopen host profile after dropping identity");
         assert_eq!(
             identity.tls_for_mode(false).unwrap().1,
             [legacy_cert.clone()]

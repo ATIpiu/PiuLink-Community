@@ -357,7 +357,8 @@ public sealed class DisplayCompanionServer : IDisposable
                     if (!root.TryGetProperty("transport", out var transport) || transport.GetString() != "tls-v2") {
                         await WriteResponseAsync(stream, 409, new { error = "transfer_update_required" }, cancellationToken); return;
                     }
-                    int? receiverPort = root.TryGetProperty("receiverPort", out var advertisedPort)
+                    int? receiverPort = root.TryGetProperty("receiverPort", out var advertisedPort) &&
+                                        advertisedPort.ValueKind != JsonValueKind.Null
                         ? advertisedPort.GetInt32() : null;
                     if (!FileTransferPairRequest.ValidReceiverPort(receiverPort)) throw new JsonException();
                     var directoryV1 = receiverPort is not null &&
@@ -845,6 +846,7 @@ public sealed class DisplayCompanionServer : IDisposable
 
     private static bool IsValidOptionalPositiveInt(JsonElement root, string propertyName) =>
         !root.TryGetProperty(propertyName, out var value) ||
+        value.ValueKind == JsonValueKind.Null ||
         (value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number) && number > 0);
 
     private static bool IsSupportedVirtualResolution(int width, int height) =>

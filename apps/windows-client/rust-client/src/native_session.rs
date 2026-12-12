@@ -35,7 +35,19 @@ pub(crate) const COMPANION_PORT: u16 = 48011;
 pub(crate) fn probe_port(address: &str, timeout: Duration) -> Result<Duration, String> {
     let endpoint = Endpoint::parse(address)?;
     let start = Instant::now();
-    let _connection = endpoint.connect(start + timeout)?;
+    let mut stream = endpoint.connect(start + timeout)?;
+    let response = wire::request(
+        &mut stream,
+        &endpoint.authority(endpoint.port),
+        "GET",
+        "/serverinfo",
+        &[],
+        &[],
+        XML_LIMIT,
+    )?;
+    require_success(&response)?;
+    let xml = parse_xml(&response.body)?;
+    let _ = success_root(&xml)?;
     Ok(start.elapsed())
 }
 

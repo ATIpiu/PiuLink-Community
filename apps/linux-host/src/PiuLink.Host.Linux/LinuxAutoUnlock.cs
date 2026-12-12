@@ -263,11 +263,14 @@ internal static class LinuxAutoUnlock
 
         private static string? CurrentSessionId(Api api)
         {
-            var id = api.sd_pid_get_session(0, out var raw) >= 0 && raw != IntPtr.Zero
+            if (api.sd_uid_get_display(api.getuid(), out var raw) >= 0 && raw != IntPtr.Zero)
+            {
+                var displayId = TakeOwnedString(api, raw);
+                if (!string.IsNullOrEmpty(displayId)) return displayId;
+            }
+            var id = api.sd_pid_get_session(0, out raw) >= 0 && raw != IntPtr.Zero
                 ? TakeOwnedString(api, raw)
-                : api.sd_uid_get_display(api.getuid(), out raw) >= 0 && raw != IntPtr.Zero
-                    ? TakeOwnedString(api, raw)
-                    : null;
+                : null;
             if (string.IsNullOrEmpty(id)) return null;
             var inherited = Environment.GetEnvironmentVariable("XDG_SESSION_ID");
             if (!string.IsNullOrEmpty(inherited) && inherited != id) return null;

@@ -7,6 +7,12 @@ export PIULINK_DATA="$base"
 export PIULINK_ENGINE_CONFIG="$base/config/sunshine"
 export PIULINK_SESSION_MODE
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+if [[ -z "${CLR_OPENSSL_VERSION_OVERRIDE:-}" ]]; then
+    openssl_triplet=$(uname -m)-linux-gnu
+    if [[ ! -e "/usr/lib/$openssl_triplet/libssl.so.3" && -e "/usr/lib/$openssl_triplet/libssl.so.4" ]]; then
+        export CLR_OPENSSL_VERSION_OVERRIDE=4
+    fi
+fi
 mode_file="$base/config/session-mode"
 PIULINK_SESSION_MODE=$(cat "$mode_file" 2>/dev/null || printf desktop)
 export PIULINK_CAPTURE_BACKEND=x11

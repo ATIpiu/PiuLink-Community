@@ -145,8 +145,8 @@ internal sealed class Companion(HostState state)
                     var requestId = ReadString(body, "requestId");
                     if (requestId is not null && !Guid.TryParseExact(requestId, "D", out _)) throw new InvalidDataException();
                     if (display is null) { await ReplyAsync(stream, 503, new { error = "display_unavailable" }, token); break; }
-                    var exclusive = ReadFlag(body, "exclusive");
-                    if ((id is not null && id != display.DeviceId) || ReadFlag(body, "gatherWindows") ||
+                    var exclusive = ReadFlag(body, "exclusive") == true;
+                    if ((id is not null && id != display.DeviceId) || ReadFlag(body, "gatherWindows") == true ||
                         (exclusive && !display.IsVirtual) ||
                         (ReadNumber(body, "width") is int width && width != display.Width) ||
                         (ReadNumber(body, "height") is int height && height != display.Height) ||
@@ -253,8 +253,8 @@ internal sealed class Companion(HostState state)
 
     private static string? ReadString(JsonElement data, string key) =>
         data.TryGetProperty(key, out var value) ? value.GetString() : null;
-    private static bool ReadFlag(JsonElement data, string key) =>
-        data.TryGetProperty(key, out var value) && value.GetBoolean();
+    private static bool? ReadFlag(JsonElement data, string key) =>
+        data.TryGetProperty(key, out var value) && value.ValueKind != JsonValueKind.Null ? value.GetBoolean() : null;
     private static int? ReadNumber(JsonElement data, string key) =>
         data.TryGetProperty(key, out var value) && value.ValueKind != JsonValueKind.Null ? value.GetInt32() : null;
 

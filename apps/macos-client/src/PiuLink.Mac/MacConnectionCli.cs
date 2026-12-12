@@ -16,7 +16,7 @@ internal static class MacConnectionCli
     };
 
     private sealed record ProbeResult(int BasePort, MacHostLocalConnection ServerInfo,
-        bool Https, bool Rtsp, bool Companion);
+        bool Https, bool Rtsp, bool Companion, int CompanionPort);
 
     internal static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error)
     {
@@ -63,7 +63,7 @@ internal static class MacConnectionCli
             await output.WriteLineAsync($"基准端口 {port} · /serverinfo {info}").ConfigureAwait(false);
             await output.WriteLineAsync($"TCP {MacHostPortConfig.Https(port)} HTTPS · {Listener(result.Https)}").ConfigureAwait(false);
             await output.WriteLineAsync($"TCP {MacHostPortConfig.Rtsp(port)} RTSP · {Listener(result.Rtsp)}").ConfigureAwait(false);
-            await output.WriteLineAsync($"TCP {MacHostPortConfig.CompanionPort} 伴随服务 · {Listener(result.Companion)}").ConfigureAwait(false);
+            await output.WriteLineAsync($"TCP {result.CompanionPort} 伴随服务 · {Listener(result.Companion)}").ConfigureAwait(false);
             if (result.ServerInfo == MacHostLocalConnection.StatusUnavailable) return 0;
         }
         return 2;
@@ -131,13 +131,15 @@ internal static class MacConnectionCli
 
     private static async Task<ProbeResult> ProbeAsync(string host, int port, Guid? expectedHost, CancellationToken token)
     {
-        var info = MacHostLocalProbe.CheckAsync(host, port, expectedHost, token);
+        var info = MacHostLocalProbe.CheckWithCompanionPortAsync(host, port, expectedHost, token);
         var https = ConnectAsync(host, MacHostPortConfig.Https(port), token);
         var rtsp = ConnectAsync(host, MacHostPortConfig.Rtsp(port), token);
-        var companion = ConnectAsync(host, MacHostPortConfig.CompanionPort, token);
-        await Task.WhenAll(info, https, rtsp, companion).ConfigureAwait(false);
-        return new(port, await info.ConfigureAwait(false), await https.ConfigureAwait(false),
-            await rtsp.ConfigureAwait(false), await companion.ConfigureAwait(false));
+        await Task.WhenAll(info, https, rtsp).ConfigureAwait(false);
+        var (serverInfo, advertisedCompanionPort) = await info.ConfigureAwait(false);
+        int companionPort = advertisedCompanionPort ?? MacHostPortConfig.CompanionPort;
+        bool companion = await ConnectAsync(host, companionPort, token).ConfigureAwait(false);
+        return new(port, serverInfo, await https.ConfigureAwait(false),
+            await rtsp.ConfigureAwait(false), companion, companionPort);
     }
 
     private static async Task<bool> ConnectAsync(string host, int port, CancellationToken token)

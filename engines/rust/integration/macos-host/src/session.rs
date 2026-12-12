@@ -431,8 +431,22 @@ impl Sessions {
         self.codecs
     }
 
+    #[cfg(test)]
     pub(crate) fn busy(&self) -> bool {
         self.current_application().is_some()
+    }
+
+    pub(crate) fn can_prepare_for(&self, owner: &[u8]) -> bool {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        let Some(active) = registry.active.as_ref() else {
+            return true;
+        };
+        !registry.stopping
+            && active.owner == owner
+            && registry.last_launch.as_ref().is_some_and(|launch| {
+                launch.owner == owner && launch.resumable.load(Ordering::Acquire)
+            })
     }
 
     pub(crate) fn current_application(&self) -> Option<i32> {
