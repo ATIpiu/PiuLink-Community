@@ -109,8 +109,10 @@ public class NvHTTP {
         final X509Certificate pinned = serverCert;
         connection.setSSLSocketFactory(sslSocketFactory);
         connection.setHostnameVerifier((hostname, session) -> {
-            try { return pinned.equals(session.getPeerCertificates()[0]); }
-            catch (SSLPeerUnverifiedException error) { return false; }
+            try {
+                java.security.cert.Certificate[] peerCerts = session.getPeerCertificates();
+                return peerCerts.length > 0 && pinned.equals(peerCerts[0]);
+            } catch (SSLPeerUnverifiedException error) { return false; }
         });
     }
 
@@ -413,8 +415,10 @@ public class NvHTTP {
                 .followRedirects(false)
                 .callTimeout(3, TimeUnit.SECONDS)
                 .hostnameVerifier((host, session) -> {
-                    try { return serverCert.equals(session.getPeerCertificates()[0]); }
-                    catch (javax.net.ssl.SSLPeerUnverifiedException e) { return false; }
+                    try {
+                        java.security.cert.Certificate[] peerCerts = session.getPeerCertificates();
+                        return peerCerts.length > 0 && serverCert.equals(peerCerts[0]);
+                    } catch (javax.net.ssl.SSLPeerUnverifiedException e) { return false; }
                 }).build();
         return getComputerDetails(openHttpConnectionToString(pinned, getHttpsUrl(false), "serverinfo"));
     }
@@ -522,24 +526,32 @@ public class NvHTTP {
                 PairState.PAIRED : PairState.NOT_PAIRED;
     }
     
+    private static int parseInt(String value, int fallback) {
+        if (value == null) return fallback;
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
+    private static long parseLong(String value, long fallback) {
+        if (value == null) return fallback;
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
     public long getMaxLumaPixelsH264(String serverInfo) throws XmlPullParserException, IOException {
         // MaxLumaPixelsH264 wasn't present on old GFE versions
-        String str = getXmlString(serverInfo, "MaxLumaPixelsH264", false);
-        if (str != null) {
-            return Long.parseLong(str);
-        } else {
-            return 0;
-        }
+        return parseLong(getXmlString(serverInfo, "MaxLumaPixelsH264", false), 0);
     }
     
     public long getMaxLumaPixelsHEVC(String serverInfo) throws XmlPullParserException, IOException {
         // MaxLumaPixelsHEVC wasn't present on old GFE versions
-        String str = getXmlString(serverInfo, "MaxLumaPixelsHEVC", false);
-        if (str != null) {
-            return Long.parseLong(str);
-        } else {
-            return 0;
-        }
+        return parseLong(getXmlString(serverInfo, "MaxLumaPixelsHEVC", false), 0);
     }
 
     // Possible meaning of bits
@@ -552,12 +564,7 @@ public class NvHTTP {
     // Bit 11: ???
     public long getServerCodecModeSupport(String serverInfo) throws XmlPullParserException, IOException {
         // ServerCodecModeSupport wasn't present on old GFE versions
-        String str = getXmlString(serverInfo, "ServerCodecModeSupport", false);
-        if (str != null) {
-            return Long.parseLong(str);
-        } else {
-            return 0;
-        }
+        return parseLong(getXmlString(serverInfo, "ServerCodecModeSupport", false), 0);
     }
     
     public String getGpuType(String serverInfo) throws XmlPullParserException, IOException {
@@ -595,7 +602,7 @@ public class NvHTTP {
 
     public int getHttpsPort(String serverInfo) {
         try {
-            return Integer.parseInt(getXmlString(serverInfo, "HttpsPort", true));
+            return parseInt(getXmlString(serverInfo, "HttpsPort", true), DEFAULT_HTTPS_PORT);
         } catch (XmlPullParserException e) {
             e.printStackTrace();
             return DEFAULT_HTTPS_PORT;
@@ -609,7 +616,7 @@ public class NvHTTP {
         // This is an extension which is not present in GFE. It is present for Sunshine to be able
         // to support dynamic HTTP WAN ports without requiring the user to manually enter the port.
         try {
-            return Integer.parseInt(getXmlString(serverInfo, "ExternalPort", true));
+            return parseInt(getXmlString(serverInfo, "ExternalPort", true), baseUrlHttp.port());
         } catch (XmlPullParserException e) {
             // Expected on non-Sunshine servers
             return baseUrlHttp.port();

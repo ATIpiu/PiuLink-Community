@@ -245,7 +245,7 @@ final class DisplayInventoryClient {
 
     private static Inventory fetchOnce(Context context, String hostUuid, String host, Network directNetwork) throws Exception {
         if (host == null || host.trim().isEmpty()) throw new IOException("Host address is missing");
-        HttpURLConnection connection = openCompanion(context, host, "/v1/displays", directNetwork, null, hostUuid);
+        HttpURLConnection connection = openCompanion(context, NetHelper.stripIpv6Zone(host), "/v1/displays", directNetwork, null, hostUuid);
         connection.setRequestMethod("GET");
         connection.setConnectTimeout(PEER_CONNECT_TIMEOUT_MS);
         connection.setReadTimeout(5000);
@@ -437,7 +437,7 @@ final class DisplayInventoryClient {
                        int width, int height, boolean gatherWindows,
                        int scalePercent, int fps, String requestId, String permit, Network network) throws Exception {
         if (host == null || host.trim().isEmpty()) throw new IOException("Host address is missing");
-        HttpURLConnection connection = openCompanion(context, host, "/v1/displays/select", network, null, hostUuid);
+        HttpURLConnection connection = openCompanion(context, NetHelper.stripIpv6Zone(host), "/v1/displays/select", network, null, hostUuid);
         connection.setRequestMethod("POST");
         connection.setConnectTimeout(PEER_CONNECT_TIMEOUT_MS);
         connection.setReadTimeout(25000);
@@ -715,6 +715,7 @@ final class DisplayInventoryClient {
 
     private static HttpURLConnection openCompanion(Context context, String host, String path, Network network,
             com.limelight.nvstream.http.NvHTTP paired, String hostId) throws Exception {
+        host = NetHelper.stripIpv6Zone(host);
         if (paired == null) {
             com.limelight.nvstream.http.ComputerDetails computer = pairedComputer(context, hostId, host);
             hostId = computer.uuid;

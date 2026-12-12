@@ -297,175 +297,183 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message == ACTIVATE {
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        let popup = GetLastActivePopup(hwnd);
-        if popup != hwnd && !popup.is_null() && IsWindowVisible(popup) != 0 {
-            SetForegroundWindow(popup);
-        } else {
-            SetForegroundWindow(hwnd);
-            if wparam == 1 {
-                PostMessageW(hwnd, OPEN_LOCAL_ACCESS, 0, 0);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if message == ACTIVATE {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
             }
-        }
-        return 0;
-    }
-    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
-    if message == WM_DROPFILES {
-        let files = files::DroppedFiles::from_message(wparam);
-        if let Some(state) = state.as_ref() {
-            if let Ok(mut view) = state.model.try_borrow_mut() {
-                view.send_dropped_files(files);
-            }
-        }
-        return 0;
-    }
-    if message == WM_DESTROY {
-        PostQuitMessage(0);
-        return 0;
-    }
-    if let Some(state) = state.as_ref() {
-        if message == COMPLETE {
-            complete_worker(hwnd, &state.model);
-            return 0;
-        }
-        if message == OPEN_CONNECTION_HISTORY {
-            connection_history::show_pending_history(hwnd, &state.model);
-            return 0;
-        }
-        if matches!(
-            message,
-            settings::APPEARANCE_CHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED
-        ) {
-            let appearance = Appearance::load();
-            let dark = appearance.dark();
-            let colors = style::Colors::load(dark);
-            let changed = if let Ok(mut brushes) = state.brushes.try_borrow_mut() {
-                let changed = brushes.colors != colors;
-                if changed {
-                    *brushes = Brushes::new(colors);
-                }
-                changed
+            let popup = GetLastActivePopup(hwnd);
+            if popup != hwnd && !popup.is_null() && IsWindowVisible(popup) != 0 {
+                SetForegroundWindow(popup);
             } else {
-                false
-            };
-            if changed {
-                style::apply_caption(hwnd, colors, dark);
+                SetForegroundWindow(hwnd);
+                if wparam == 1 {
+                    PostMessageW(hwnd, OPEN_LOCAL_ACCESS, 0, 0);
+                }
+            }
+            return 0;
+        }
+        let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+        if message == WM_DROPFILES {
+            let files = files::DroppedFiles::from_message(wparam);
+            if let Some(state) = state.as_ref() {
+                if let Ok(mut view) = state.model.try_borrow_mut() {
+                    view.send_dropped_files(files);
+                }
+            }
+            return 0;
+        }
+        if message == WM_DESTROY {
+            PostQuitMessage(0);
+            return 0;
+        }
+        if message == WM_ERASEBKGND {
+            return 1;
+        }
+        if message == WM_GETMINMAXINFO {
+            let info = &mut *(lparam as *mut MINMAXINFO);
+            let ratio = GetDpiForWindow(hwnd).max(96) as i32;
+            info.ptMinTrackSize.x = 830 * ratio / 96;
+            info.ptMinTrackSize.y = 660 * ratio / 96;
+            return 0;
+        }
+        if let Some(state) = state.as_ref() {
+            if message == COMPLETE {
+                complete_worker(hwnd, &state.model);
+                return 0;
+            }
+            if message == OPEN_CONNECTION_HISTORY {
+                connection_history::show_pending_history(hwnd, &state.model);
+                return 0;
+            }
+            if matches!(
+                message,
+                settings::APPEARANCE_CHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED
+            ) {
+                let appearance = Appearance::load();
+                let dark = appearance.dark();
+                let colors = style::Colors::load(dark);
+                let changed = if let Ok(mut brushes) = state.brushes.try_borrow_mut() {
+                    let changed = brushes.colors != colors;
+                    if changed {
+                        *brushes = Brushes::new(colors);
+                    }
+                    changed
+                } else {
+                    false
+                };
+                if changed {
+                    style::apply_caption(hwnd, colors, dark);
+                }
+                if let Ok(mut model) = state.model.try_borrow_mut() {
+                    model.appearance = appearance;
+                    model.animate_connection = presentation::animations_enabled();
+                    model.layout();
+                }
+            }
+            if message == WM_NCACTIVATE {
+                if let Ok(brushes) = state.brushes.try_borrow() {
+                    style::apply_caption_border(hwnd, brushes.colors, wparam != 0);
+                }
+            }
+            if matches!(
+                message,
+                WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
+            ) {
+                if let Ok(brushes) = state.brushes.try_borrow() {
+                    return presentation::control_color(
+                        &brushes,
+                        message,
+                        wparam as HDC,
+                        lparam as HWND,
+                    ) as isize;
+                }
+            }
+            if message == WM_DPICHANGED {
+                let rect = &*(lparam as *const windows_sys::Win32::Foundation::RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                if let Ok(mut model) = state.model.try_borrow_mut() {
+                    model.layout();
+                }
+                return 0;
             }
             if let Ok(mut model) = state.model.try_borrow_mut() {
-                model.appearance = appearance;
-                model.animate_connection = presentation::animations_enabled();
-                model.layout();
-            }
-        }
-        if message == WM_NCACTIVATE {
-            if let Ok(brushes) = state.brushes.try_borrow() {
-                style::apply_caption_border(hwnd, brushes.colors, wparam != 0);
-            }
-        }
-        if matches!(
-            message,
-            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
-        ) {
-            if let Ok(brushes) = state.brushes.try_borrow() {
-                return presentation::control_color(
-                    &brushes,
-                    message,
-                    wparam as HDC,
-                    lparam as HWND,
-                ) as isize;
-            }
-        }
-        if let Ok(mut state) = state.model.try_borrow_mut() {
-            match message {
-                WM_SIZE => {
-                    state.layout();
-                    return 0;
-                }
-                WM_TIMER if wparam == STREAM_SETTINGS_TIMER => {
-                    state.refresh_stream_settings();
-                    state.tick_connection_progress();
-                    return 0;
-                }
-                WM_TIMER if wparam == UI_ANIM_TIMER => {
-                    state.tick_ui_springs();
-                    return 0;
-                }
-                WM_TIMER if wparam == LOCAL_HOST_TIMER => {
-                    if state.page == Page::Home && IsIconic(hwnd) == 0 {
-                        state.poll_local_host();
+                match message {
+                    WM_SIZE => {
+                        model.layout();
+                        return 0;
                     }
-                    return 0;
-                }
-                WM_TIMER if wparam == COPY_FEEDBACK_TIMER => {
-                    KillTimer(hwnd, COPY_FEEDBACK_TIMER);
-                    state.copied_feedback = false;
-                    state.sync_local_host_controls();
-                    return 0;
-                }
-                WM_ERASEBKGND => return 1,
-                WM_PAINT => {
-                    state.paint();
-                    return 0;
-                }
-                WM_DRAWITEM => {
-                    if state.draw_item(&*(lparam as *const DRAWITEMSTRUCT)) {
-                        return 1;
+                    WM_TIMER if wparam == STREAM_SETTINGS_TIMER => {
+                        model.refresh_stream_settings();
+                        model.tick_connection_progress();
+                        return 0;
                     }
-                }
-                WM_GETMINMAXINFO => {
-                    let info = &mut *(lparam as *mut MINMAXINFO);
-                    let ratio = GetDpiForWindow(hwnd).max(96) as i32;
-                    info.ptMinTrackSize.x = 830 * ratio / 96;
-                    info.ptMinTrackSize.y = 660 * ratio / 96;
-                    return 0;
-                }
-                WM_DPICHANGED => {
-                    let rect = &*(lparam as *const windows_sys::Win32::Foundation::RECT);
-                    SetWindowPos(
-                        hwnd,
-                        null_mut(),
-                        rect.left,
-                        rect.top,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                    state.layout();
-                    return 0;
-                }
-                WM_COMMAND
-                    if lparam != 0
-                        || (wparam as u16 == IDCANCEL as u16 && state.connection_banner) =>
-                {
-                    state.command(wparam as u16, (wparam >> 16) as u16);
-                    // A modal dialog may have dispatched COMPLETE while this model was borrowed.
-                    // Revisit the receive queue after the command returns to the outer message loop.
-                    PostMessageW(hwnd, COMPLETE, 0, 0);
-                    return 0;
-                }
-                OPEN_LOCAL_ACCESS => {
-                    state.open_local_access();
-                    return 0;
-                }
-                WM_CLOSE => {
-                    if state.is_busy() {
-                        state.closing = true;
-                        state.cancel_jobs();
-                        state.sync_worker_ui();
-                        state.status("正在关闭客户端服务…");
-                    } else {
-                        DestroyWindow(hwnd);
+                    WM_TIMER if wparam == UI_ANIM_TIMER => {
+                        model.tick_ui_springs();
+                        return 0;
                     }
-                    return 0;
+                    WM_TIMER if wparam == LOCAL_HOST_TIMER => {
+                        if model.page == Page::Home && IsIconic(hwnd) == 0 {
+                            model.poll_local_host();
+                        }
+                        return 0;
+                    }
+                    WM_TIMER if wparam == COPY_FEEDBACK_TIMER => {
+                        KillTimer(hwnd, COPY_FEEDBACK_TIMER);
+                        model.copied_feedback = false;
+                        model.sync_local_host_controls();
+                        return 0;
+                    }
+                    WM_PAINT => {
+                        model.paint();
+                        return 0;
+                    }
+                    WM_DRAWITEM => {
+                        if model.draw_item(&*(lparam as *const DRAWITEMSTRUCT)) {
+                            return 1;
+                        }
+                    }
+                    WM_COMMAND
+                        if lparam != 0
+                            || (wparam as u16 == IDCANCEL as u16 && model.connection_banner) =>
+                    {
+                        model.command(wparam as u16, (wparam >> 16) as u16);
+                        // A modal dialog may have dispatched COMPLETE while this model was borrowed.
+                        // Revisit the receive queue after the command returns to the outer message loop.
+                        PostMessageW(hwnd, COMPLETE, 0, 0);
+                        return 0;
+                    }
+                    OPEN_LOCAL_ACCESS => {
+                        model.open_local_access();
+                        return 0;
+                    }
+                    WM_CLOSE => {
+                        if model.is_busy() {
+                            model.closing = true;
+                            model.cancel_jobs();
+                            model.sync_worker_ui();
+                            model.status("正在关闭客户端服务…");
+                        } else {
+                            drop(model);
+                            DestroyWindow(hwnd);
+                        }
+                        return 0;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
-    }
-    DefWindowProcW(hwnd, message, wparam, lparam)
+        DefWindowProcW(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
 }
 
 struct Window {

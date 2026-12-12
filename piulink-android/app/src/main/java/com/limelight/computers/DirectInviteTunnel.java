@@ -113,7 +113,7 @@ public final class DirectInviteTunnel {
             return session.alive() && preferPhysical == NetHelper.preferPhysicalInviteNetwork(ctx)
                     && (visibleDefault == null || java.util.Objects.equals(defaultNetwork, visibleDefault))
                     && (boundNetwork == null || visibleDefault == null
-                            || cm.getNetworkCapabilities(boundNetwork) != null);
+                            || (cm != null && cm.getNetworkCapabilities(boundNetwork) != null));
         }
     }
 
@@ -247,8 +247,9 @@ public final class DirectInviteTunnel {
     }
     /** Return the private listener for this paired host, never the phone's receiver port. */
     public static int fileTransferPort(String address, String hostId) {
+        if (address == null || hostId == null) return 0;
         for (Path path : sessions.values()) {
-            if (address.equals(path.address.address) && path.hostId.equalsIgnoreCase(hostId)) {
+            if (address.equals(path.address.address) && path.hostId.equalsIgnoreCase(hostId) && path.session.alive()) {
                 return (int) path.session.fileTransferLocalPort();
             }
         }
@@ -272,8 +273,8 @@ public final class DirectInviteTunnel {
             .callTimeout(9, TimeUnit.SECONDS).build();
 
     private static JSONObject post(String route, HostInvite invite, JSONObject body) throws IOException, JSONException, InterruptedException {
-        Request request = signalingRequest(route, invite, body);
         for (int attempt = 1; ; attempt++) {
+            Request request = signalingRequest(route, invite, body);
             try {
                 return postOnce(route, request, signaling);
             } catch (FileNotFoundException offline) {
@@ -286,6 +287,7 @@ public final class DirectInviteTunnel {
                 if (!HostInvite.isTransient(failure)) throw failure;
                 if (attempt == 3) throw new IOException("P2P " + route + " unavailable after 3 attempts", failure);
                 LimeLog.info("PiuLink P2P retrying " + route + " after a network interruption");
+                Thread.sleep(750L * attempt);
             }
         }
     }
@@ -390,7 +392,7 @@ public final class DirectInviteTunnel {
             Network defaultNetwork = NetHelper.activeNetwork(cm);
             boolean preferPhysical = NetHelper.preferPhysicalInviteNetwork(ctx);
             Network network = NetHelper.allowedInviteNetwork(ctx);
-            LinkProperties link = network == null ? null : cm.getLinkProperties(network);
+            LinkProperties link = cm == null || network == null ? null : cm.getLinkProperties(network);
             if (progress != null) progress.accept(com.limelight.R.string.connection_register_punch);
             String config = openConfiguration(ctx, invite, cert, key, listener);
             if (progress != null) progress.accept(com.limelight.R.string.connection_probe_punch);
@@ -411,8 +413,8 @@ public final class DirectInviteTunnel {
                     }
                     LimeLog.info("PiuLink direct bearer unavailable (" + unavailable.getMessage() + "); retrying the system route");
                     network = null;
-                    route = Route.DIRECT_FAILED;
                     session = startTransport(openConfiguration(ctx, invite, cert, key, listener), invite, cert, publicDirect);
+                    route = NetHelper.isActiveNetworkVpn(ctx) ? Route.DIRECT_FAILED : Route.SYSTEM;
                 }
             } else {
                 network = null;
@@ -532,7 +534,7 @@ public final class DirectInviteTunnel {
     static void pauseRetainedPaths(ConnectivityManager manager, P2pKeepAliveService.Bearer defaultBearer) {
         retained.values().forEach(entry -> {
             Path path = entry.path;
-            P2pKeepAliveService.Bearer bearer = path.boundNetwork == null ? defaultBearer
+            P2pKeepAliveService.Bearer bearer = path.boundNetwork == null || manager == null ? defaultBearer
                     : P2pKeepAliveService.Bearer.classify(manager.getNetworkCapabilities(path.boundNetwork));
             if (bearer == P2pKeepAliveService.Bearer.NON_WIFI && stopPath(path.key, path)) {
                 LimeLog.info("PiuLink paused a non-Wi-Fi P2P path at its background traffic limit");
@@ -565,6 +567,7 @@ public final class DirectInviteTunnel {
             } catch (IOException failure) {
                 entry.retryAt = SystemClock.elapsedRealtime() + RECONNECT_BACKOFF_MS;
                 LimeLog.warning("PiuLink background P2P reconnect failed: " + failure.getClass().getSimpleName());
+                return false;
             }
             // A later maintenance pass checks the traffic budget again before starting another attempt.
             return true;

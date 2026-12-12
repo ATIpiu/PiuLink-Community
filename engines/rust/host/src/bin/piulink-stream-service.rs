@@ -551,6 +551,7 @@ struct Worker {
     prelogin: bool,
     user_signed_in: bool,
     prelogin_owner: Option<String>,
+    prelogin_local_app_data: Option<std::path::PathBuf>,
     stop_event: OwnedHandle,
     child: Option<Child>,
     display_broker: Option<OwnedDisplayBroker>,
@@ -707,6 +708,7 @@ impl Worker {
             prelogin: false,
             user_signed_in: true,
             prelogin_owner: None,
+            prelogin_local_app_data: None,
             stop_event,
             child: Some(child),
             display_broker,
@@ -752,6 +754,7 @@ impl Worker {
             prelogin: true,
             user_signed_in: false,
             prelogin_owner,
+            prelogin_local_app_data: Some(local_app_data),
             stop_event,
             child: Some(child),
             display_broker,
@@ -926,7 +929,37 @@ impl Drop for Worker {
         drop(child); // Reap the job, including any remaining capture or application processes.
         if !clean {
             // Use the original account even if another console user is now active.
-            if let Ok(repair) = Child::start(&self.token, "--recover-worker-state") {
+            let repair = if let Some(local_app_data) = self.prelogin_local_app_data.as_ref() {
+                let extra_env = [
+                    ("LOCALAPPDATA", local_app_data.as_os_str()),
+                    ("PIULINK_PROFILE_LOCALAPPDATA", local_app_data.as_os_str()),
+                ];
+                std::env::current_exe()
+                    .ok()
+                    .map(|exe| exe.with_file_name("piulink-stream-host.exe"))
+                    .and_then(|exe| {
+                        Child::start_ex(
+                            &self.token,
+                            &exe,
+                            "--recover-worker-state",
+                            "winsta0\\Winlogon",
+                            &extra_env,
+                        )
+                        .or_else(|_| {
+                            Child::start_ex(
+                                &self.token,
+                                &exe,
+                                "--recover-worker-state",
+                                "winsta0\\default",
+                                &extra_env,
+                            )
+                        })
+                        .ok()
+                    })
+            } else {
+                Child::start(&self.token, "--recover-worker-state").ok()
+            };
+            if let Some(repair) = repair {
                 unsafe { WaitForSingleObject(repair.process.as_raw_handle(), 4000) };
             }
         }

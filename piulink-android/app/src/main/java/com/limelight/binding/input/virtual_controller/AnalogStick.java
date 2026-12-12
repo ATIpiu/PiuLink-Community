@@ -299,6 +299,7 @@ public class AnalogStick extends VirtualControllerElement {
             }
             // up event (revoke touch)
             case MotionEvent.ACTION_CANCEL:
+            case MotionEvent.ACTION_POINTER_UP:
             case MotionEvent.ACTION_UP: {
                 setPressed(false);
                 break;

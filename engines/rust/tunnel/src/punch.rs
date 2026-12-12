@@ -696,20 +696,6 @@ async fn run_punch_loop(
         *tx_seq += 16;
 
         tasks.push(tokio::spawn(async move {
-            if is_wan_v4 {
-                let _ = sock.set_ttl_v4(3);
-                let frame = PunchFrame {
-                    kind: FrameKind::Ping,
-                    stage: 0,
-                    flags: 1,
-                    tx_id: base_tx,
-                    cand_id,
-                    send_ts_ms: started.elapsed().as_millis() as u32,
-                };
-                let _ = sock.send_to(&frame.encode(&crypto), target).await;
-                tokio::time::sleep(Duration::from_millis(6)).await;
-                let _ = sock.set_ttl_v4(64);
-            }
             let schedule_ms = if is_wan_v4 {
                 &[0u64, 100, 260, 520, 900, 1400, 2200, 3400, 4800][..]
             } else {
@@ -764,10 +750,19 @@ async fn run_punch_loop(
             if let Some((sidx, peer, ref mut next_send, ref mut count)) = confirming {
                 if tokio::time::Instant::now() >= *next_send {
                     if *count >= 12 {
-                        // Timed out confirming, clear and allow other path
-                        confirming = None;
-                        best_win = None;
-                        converge_at = None;
+                        // Host transitions to data plane immediately after sending ConfirmAck,
+                        // so lost ConfirmAck would otherwise strand Source until deadline.
+                        abort_all(&mut stage0_tasks).await;
+                        abort_all(&mut spray_tasks).await;
+                        let fp = remote_hello
+                            .as_ref()
+                            .map(|h| h.fingerprint.clone())
+                            .unwrap_or_default();
+                        return Ok(WinResult::Won {
+                            sock_idx: sidx,
+                            peer,
+                            fingerprint: fp,
+                        });
                     } else {
                         let frame = PunchFrame {
                             kind: FrameKind::Confirm,

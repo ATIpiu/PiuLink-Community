@@ -127,7 +127,7 @@ public final class RemoteMicrophone {
         if (network != null) network.bindSocket(socket);
         socket.setTcpNoDelay(true);
         socket.setSendBufferSize(8192);
-        socket.connect(new InetSocketAddress(host, port), 5000);
+        socket.connect(new InetSocketAddress(NetHelper.stripIpv6Zone(host), port), 5000);
         socket.setSoTimeout(10000);
     }
 

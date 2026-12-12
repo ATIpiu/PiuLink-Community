@@ -297,7 +297,12 @@ pub(crate) fn negotiate_with_microphone(request: &SetupRequest<'_>, stopped: &At
         let reply = rtsp.setup("streamid=mic/0/0", Some(session));
         match reply {
             Ok(response) => {
-                if response.get("session").and_then(|s| s.split(';').next()) != Some(session) {
+                if response
+                    .get("session")
+                    .and_then(|s| s.split(';').next())
+                    .map(str::trim)
+                    != Some(session)
+                {
                     eprintln!("RTSP SETUP session mismatch for streamid=mic/0/0");
                     None
                 } else {

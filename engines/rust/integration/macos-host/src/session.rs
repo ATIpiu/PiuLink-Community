@@ -663,6 +663,28 @@ impl Sessions {
         let fingerprint: [u8; 32] = Sha256::digest(&key[..]).into();
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
+        if let LaunchApplication::Resume(id) = &application {
+            ensure!(
+                registry.last_launch.as_ref().is_some_and(|launch| {
+                    launch.owner == owner
+                        && launch.application == *id
+                        && launch.resumable.load(Ordering::Acquire)
+                }),
+                "no session to resume"
+            );
+            if !registry.stopping
+                && registry
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.owner == owner)
+            {
+                let stale = registry.active.take().unwrap();
+                drop(registry);
+                stale.stop();
+                registry = self.registry.lock().unwrap();
+                registry.reap();
+            }
+        }
         ensure!(
             !registry.stopping && registry.active.is_none(),
             "Host is already streaming"

@@ -215,6 +215,7 @@ public class DigitalButton extends VirtualControllerElement {
                 return true;
             }
             case MotionEvent.ACTION_CANCEL:
+            case MotionEvent.ACTION_POINTER_UP:
             case MotionEvent.ACTION_UP: {
                 setPressed(false);
                 onReleaseCallback();

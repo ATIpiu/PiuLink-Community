@@ -87,6 +87,12 @@ impl VideoColor {
 }
 
 pub struct D3dPresenter {
+    window: HWND,
+    color: VideoColor,
+    inner: Option<PresenterInner>,
+}
+
+struct PresenterInner {
     chain: IDXGISwapChain3,
     renderer: VideoProcessor,
     size: (u32, u32),
@@ -104,6 +110,127 @@ impl D3dPresenter {
         if window.0.is_null() {
             return Err(Error::from(E_INVALIDARG));
         }
+        let inner = PresenterInner::new(window, size, color)?;
+        let presenter = Self {
+            window,
+            color,
+            inner: Some(inner),
+        };
+        presenter.configure_color_space()?;
+        Ok(presenter)
+    }
+
+    /// Display packed two-plane NV12 for SDR or packed P010 for HDR10.
+    pub fn present(&mut self, data: &[u8], source: (u32, u32), target: (u32, u32)) -> Result<()> {
+        self.present_with_vsync(data, source, target, true)
+    }
+
+    pub fn present_with_vsync(
+        &mut self,
+        data: &[u8],
+        source: (u32, u32),
+        target: (u32, u32),
+        vsync: bool,
+    ) -> Result<()> {
+        validate_size(target)?;
+        match self.present_inner(data, source, target, vsync) {
+            Ok(()) => Ok(()),
+            Err(err) if is_device_lost(err.code()) => {
+                unsafe {
+                    // Drop the old swap chain before creating a replacement on the same HWND.
+                    self.inner = None;
+                    self.inner = Some(PresenterInner::new(self.window, target, self.color)?);
+                }
+                self.configure_color_space()?;
+                self.present_inner(data, source, target, vsync)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn present_inner(
+        &mut self,
+        data: &[u8],
+        source: (u32, u32),
+        target: (u32, u32),
+        vsync: bool,
+    ) -> Result<()> {
+        let needs_color_space = {
+            let inner = self
+                .inner
+                .as_mut()
+                .ok_or_else(|| Error::from(E_UNEXPECTED))?;
+            unsafe {
+                if target != inner.size {
+                    inner.chain.ResizeBuffers(
+                        0,
+                        target.0,
+                        target.1,
+                        DXGI_FORMAT_UNKNOWN,
+                        if inner.allow_tearing {
+                            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+                        } else {
+                            DXGI_SWAP_CHAIN_FLAG(0)
+                        },
+                    )?;
+                    inner.size = target;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if needs_color_space {
+            self.configure_color_space()?;
+        }
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| Error::from(E_UNEXPECTED))?;
+        unsafe {
+            let back_buffer: ID3D11Texture2D = inner.chain.GetBuffer(0)?;
+            inner.renderer.blit(data, source, target, &back_buffer)?;
+            let present_flags = if !vsync && inner.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            inner.chain.Present(u32::from(vsync), present_flags).ok()
+        }
+    }
+
+    /// Recheck after the viewport changes monitors or Windows toggles HDR.
+    pub fn configure_color_space(&self) -> Result<()> {
+        let Some(inner) = self.inner.as_ref() else {
+            return Err(Error::from(E_UNEXPECTED));
+        };
+        let (_, _, _, space) = inner.renderer.color.format();
+        unsafe {
+            match inner.chain.CheckColorSpaceSupport(space) {
+                Ok(support)
+                    if support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 == 0 =>
+                {
+                    if inner.renderer.color.hdr() {
+                        return Ok(());
+                    }
+                    return Err(Error::from(DXGI_ERROR_UNSUPPORTED));
+                }
+                Ok(_) => {}
+                Err(err) if err.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => return Ok(()),
+                Err(err) => return Err(err),
+            }
+            match inner.chain.SetColorSpace1(space) {
+                Ok(()) => Ok(()),
+                Err(err) if err.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => Ok(()),
+                Err(_) if inner.renderer.color.hdr() => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
+    }
+}
+
+impl PresenterInner {
+    unsafe fn new(window: HWND, size: (u32, u32), color: VideoColor) -> Result<Self> {
         let renderer = VideoProcessor::new(color)?;
         if let Ok(dxgi_device1) = renderer.device.cast::<IDXGIDevice1>() {
             let _ = dxgi_device1.SetMaximumFrameLatency(1);
@@ -152,78 +279,23 @@ impl D3dPresenter {
             )?
             .cast()?;
         factory.MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER)?;
-        let presenter = Self {
+        Ok(Self {
             chain,
             renderer,
             size,
             allow_tearing,
-        };
-        presenter.configure_color_space()?;
-        Ok(presenter)
+        })
     }
+}
 
-    /// Display packed two-plane NV12 for SDR or packed P010 for HDR10.
-    pub fn present(&mut self, data: &[u8], source: (u32, u32), target: (u32, u32)) -> Result<()> {
-        self.present_with_vsync(data, source, target, true)
-    }
-
-    pub fn present_with_vsync(
-        &mut self,
-        data: &[u8],
-        source: (u32, u32),
-        target: (u32, u32),
-        vsync: bool,
-    ) -> Result<()> {
-        validate_size(target)?;
-        unsafe {
-            if target != self.size {
-                self.chain.ResizeBuffers(
-                    0,
-                    target.0,
-                    target.1,
-                    DXGI_FORMAT_UNKNOWN,
-                    if self.allow_tearing {
-                        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-                    } else {
-                        DXGI_SWAP_CHAIN_FLAG(0)
-                    },
-                )?;
-                self.size = target;
-                self.configure_color_space()?;
-            }
-            let back_buffer: ID3D11Texture2D = self.chain.GetBuffer(0)?;
-            self.renderer.blit(data, source, target, &back_buffer)?;
-            let present_flags = if !vsync && self.allow_tearing {
-                DXGI_PRESENT_ALLOW_TEARING
-            } else {
-                DXGI_PRESENT(0)
-            };
-            self.chain.Present(u32::from(vsync), present_flags).ok()
-        }
-    }
-
-    /// Recheck after the viewport changes monitors or Windows toggles HDR.
-    pub fn configure_color_space(&self) -> Result<()> {
-        let (_, _, _, space) = self.renderer.color.format();
-        unsafe {
-            if self.renderer.color.hdr() {
-                let output = self.chain.GetContainingOutput()?.cast::<IDXGIOutput6>()?;
-                if output.GetDesc1()?.ColorSpace != space {
-                    return Err(Error::new(
-                        DXGI_ERROR_UNSUPPORTED,
-                        "HDR is inactive on the video viewport's display",
-                    ));
-                }
-            }
-            if self.chain.CheckColorSpaceSupport(space)?
-                & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32
-                == 0
-            {
-                return Err(Error::from(DXGI_ERROR_UNSUPPORTED));
-            }
-            self.chain.SetColorSpace1(space)
-        }
-    }
+fn is_device_lost(hr: windows::core::HRESULT) -> bool {
+    matches!(
+        hr,
+        DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
 }
 
 struct VideoProcessor {
@@ -247,9 +319,38 @@ struct ProcessorResources {
 impl VideoProcessor {
     unsafe fn new(color: VideoColor) -> Result<Self> {
         let (device, context) = hardware_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT)?;
+        let video: ID3D11VideoDevice = device.cast()?;
+        let video_context: ID3D11VideoContext1 = context.cast()?;
+        let (input_format, input_space, output_format, output_space) = color.format();
+        let rate = DXGI_RATIONAL {
+            Numerator: 60,
+            Denominator: 1,
+        };
+        let enumerator = video.CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: rate,
+            InputWidth: 128,
+            InputHeight: 128,
+            OutputFrameRate: rate,
+            OutputWidth: 128,
+            OutputHeight: 128,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        })?;
+        if !enumerator
+            .cast::<ID3D11VideoProcessorEnumerator1>()?
+            .CheckVideoProcessorFormatConversion(
+                input_format,
+                input_space,
+                output_format,
+                output_space,
+            )?
+            .as_bool()
+        {
+            return Err(Error::from(DXGI_ERROR_UNSUPPORTED));
+        }
         Ok(Self {
-            video: device.cast()?,
-            video_context: context.cast()?,
+            video,
+            video_context,
             device,
             context,
             color,

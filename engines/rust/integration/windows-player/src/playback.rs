@@ -144,6 +144,7 @@ pub fn play(
     let mut decode_count = 0;
     let mut needs_idr = true;
     let mut host_hdr = None;
+    let mut pending_hdr: Option<DecodedFrames> = None;
     let mut clock = Timeline::default();
     let mut video_data = [0; 4096];
     let mut audio_data = [0; 4096];
@@ -165,6 +166,14 @@ pub fn play(
                 io::ErrorKind::Unsupported,
                 "The host capture display is not in HDR mode",
             ));
+        }
+        if host_hdr == Some(true) {
+            if let Some(pending) = pending_hdr.take() {
+                if pending.present(hooks, true)? {
+                    control.mark_video_decoded();
+                    last_frame = Some(Instant::now());
+                }
+            }
         }
         let now = Instant::now();
         let elapsed = now.duration_since(rate_sample);
@@ -280,6 +289,21 @@ pub fn play(
                                 burst_err = Some(io::Error::new(io::ErrorKind::Unsupported, error));
                                 break;
                             }
+                            Err(error)
+                                if decoder.is_native_d3d11va()
+                                    && is_dxgi_device_lost_hresult(error.code()) =>
+                            {
+                                // Native D3D11VA already rebuilt its device and cleared DPB;
+                                // request a fresh IDR instead of falling back to software MF.
+                                needs_idr = true;
+                                if let Err(err) = control.request_keyframe() {
+                                    burst_err = Some(err);
+                                    break;
+                                }
+                                control.flush();
+                                last_idr = Instant::now();
+                                DecodedFrames::None
+                            }
                             Err(_) if decoder.uses_d3d11() => {
                                 // A stream profile or device state can fail after MFT setup.
                                 match SessionDecoder::open(profile, request, false) {
@@ -305,15 +329,19 @@ pub fn play(
                                 break;
                             }
                         };
-                        match decoded.present(hooks, host_hdr == Some(true)) {
-                            Ok(true) => {
-                                control.mark_video_decoded();
-                                last_frame = Some(Instant::now());
-                            }
-                            Ok(false) => {}
-                            Err(err) => {
-                                burst_err = Some(err);
-                                break;
+                        if hdr && host_hdr.is_none() && decoded.is_hdr_pending() {
+                            pending_hdr = Some(decoded);
+                        } else {
+                            match decoded.present(hooks, host_hdr == Some(true)) {
+                                Ok(true) => {
+                                    control.mark_video_decoded();
+                                    last_frame = Some(Instant::now());
+                                }
+                                Ok(false) => {}
+                                Err(err) => {
+                                    burst_err = Some(err);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -391,6 +419,10 @@ impl SessionDecoder {
         }
     }
 
+    fn is_native_d3d11va(&self) -> bool {
+        matches!(self, Self::Yuv444(decoder) if decoder.is_native_d3d11va())
+    }
+
     fn push(&mut self, sample: &[u8], timestamp: i64) -> windows::core::Result<DecodedFrames> {
         match self {
             Self::Sdr(decoder) => decoder.push(sample, timestamp).map(DecodedFrames::Sdr),
@@ -408,6 +440,16 @@ enum DecodedFrames {
 }
 
 impl DecodedFrames {
+    fn is_hdr_pending(&self) -> bool {
+        match self {
+            Self::Hdr(frames) => !frames.is_empty(),
+            Self::Yuv444(frames) => frames
+                .first()
+                .is_some_and(|frame| frame.format == Packed444Format::Y410),
+            Self::Sdr(_) | Self::None => false,
+        }
+    }
+
     fn present(self, hooks: &mut impl PlaybackHooks, host_hdr: bool) -> io::Result<bool> {
         match self {
             Self::Sdr(frames) => deliver(frames, |frame| hooks.frame(frame)),
@@ -423,6 +465,20 @@ impl DecodedFrames {
             Self::Yuv444(_) | Self::Hdr(_) | Self::None => Ok(false),
         }
     }
+}
+
+fn is_dxgi_device_lost_hresult(hr: windows::core::HRESULT) -> bool {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    };
+    matches!(
+        hr,
+        DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
 }
 
 fn deliver<T>(frames: Vec<T>, mut present: impl FnMut(T) -> io::Result<()>) -> io::Result<bool> {

@@ -22,6 +22,8 @@ import java.security.cert.X509Certificate;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -96,7 +98,7 @@ public class NvConnection {
 
     private ConnectionContext context;
     private static Semaphore connectionAllowed = new Semaphore(1);
-    private static final Object sessionControl = new Object();
+    private static final ReentrantLock sessionControl = new ReentrantLock();
     private volatile boolean stopRequested;
     private volatile boolean ownsConnectionPermit;
     private boolean ownsHostSession;
@@ -167,32 +169,58 @@ public class NvConnection {
         if (ownsConnectionPermit) MoonBridge.interruptConnection();
 
         // Moonlight-core is not thread-safe with respect to connection start and stop, so
-        // we must not invoke that functionality in parallel.
-        synchronized (sessionControl) {
-            if (!ownsConnectionPermit) return;
+        // we must not invoke that functionality in parallel. Avoid blocking indefinitely
+        // if startup is still in flight on a slow network call.
+        boolean acquired = false;
+        try {
+            acquired = sessionControl.tryLock(3, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (acquired) {
             try {
-                synchronized (MoonBridge.class) {
-                    MoonBridge.stopConnection();
-                    MoonBridge.setNetworkHandle(0);
-                    MoonBridge.cleanupBridge();
-                }
-                if (endSession && ownsHostSession) {
-                    try {
-                        NvHTTP http = new NvHTTP(context.serverAddress, context.httpsPort,
-                                uniqueId, context.serverCert, cryptoProvider);
-                        if (directLanNetworkHandle != 0) {
-                            NetHelper.bindToDirectLocalNetwork(appContext, http, context.serverAddress.address);
-                        }
-                        http.quitAppIfCurrent(selectedHostAppId);
-                    } catch (IOException | XmlPullParserException error) {
-                        LimeLog.warning("Stream stopped; Host session cleanup failed: " + error.getMessage());
-                    }
-                }
+                finishStop(endSession);
             } finally {
-                ownsHostSession = false;
-                ownsConnectionPermit = false;
-                connectionAllowed.release();
+                sessionControl.unlock();
             }
+            return;
+        }
+        Thread cleanup = new Thread(() -> {
+            sessionControl.lock();
+            try {
+                finishStop(endSession);
+            } finally {
+                sessionControl.unlock();
+            }
+        }, "PiuLinkStopCleanup");
+        cleanup.setDaemon(true);
+        cleanup.start();
+    }
+
+    private void finishStop(boolean endSession) {
+        if (!ownsConnectionPermit) return;
+        try {
+            synchronized (MoonBridge.class) {
+                MoonBridge.stopConnection();
+                MoonBridge.setNetworkHandle(0);
+                MoonBridge.cleanupBridge();
+            }
+            if (endSession && ownsHostSession) {
+                try {
+                    NvHTTP http = new NvHTTP(context.serverAddress, context.httpsPort,
+                            uniqueId, context.serverCert, cryptoProvider);
+                    if (directLanNetworkHandle != 0) {
+                        NetHelper.bindToDirectLocalNetwork(appContext, http, context.serverAddress.address);
+                    }
+                    http.quitAppIfCurrent(selectedHostAppId);
+                } catch (IOException | XmlPullParserException error) {
+                    LimeLog.warning("Stream stopped; Host session cleanup failed: " + error.getMessage());
+                }
+            }
+        } finally {
+            ownsHostSession = false;
+            ownsConnectionPermit = false;
+            connectionAllowed.release();
         }
     }
 
@@ -261,6 +289,9 @@ public class NvConnection {
             return StreamConfiguration.STREAM_CFG_LOCAL;
         }
         ConnectivityManager connMgr = (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (connMgr == null) {
+            return StreamConfiguration.STREAM_CFG_AUTO;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             Network activeNetwork = connMgr.getActiveNetwork();
             if (activeNetwork != null) {
@@ -652,7 +683,8 @@ public class NvConnection {
             context.connListener = connectionListener;
             task = new java.util.concurrent.FutureTask<>(() -> {
                 connectionAllowed.acquire();
-                synchronized (sessionControl) {
+                sessionControl.lock();
+                try {
                     if (stopRequested) {
                         connectionAllowed.release();
                         return false;
@@ -670,6 +702,8 @@ public class NvConnection {
                             connectionAllowed.release();
                         }
                     }
+                } finally {
+                    sessionControl.unlock();
                 }
             });
             prelaunchTask = task;
@@ -723,7 +757,8 @@ public class NvConnection {
                     }
                 }
 
-                synchronized (sessionControl) {
+                sessionControl.lock();
+                try {
                 if (pending == null) {
                     if (stopRequested) { connectionAllowed.release(); return; }
                     ownsConnectionPermit = true;
@@ -735,8 +770,7 @@ public class NvConnection {
 
                 if (pending == null) {
                     try {
-                        boolean appStarted;
-                        synchronized (sessionControl) { appStarted = startApp(); }
+                        boolean appStarted = startApp();
                         if (!appStarted) {
                             context.connListener.launchFailed(appName, null);
                             return;
@@ -810,6 +844,8 @@ public class NvConnection {
                         connectionAllowed.release();
                     }
                 }
+                } finally {
+                    sessionControl.unlock();
                 }
             }
         }).start();

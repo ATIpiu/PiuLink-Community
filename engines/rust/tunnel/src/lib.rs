@@ -841,10 +841,51 @@ async fn write_ice(
         let Some(packet) = packet else {
             break;
         };
-        if connection.send(&packet).await.is_err() {
+        if let Err(err) = connection.send(&packet).await {
+            if is_transient_udp_send_error(&err) {
+                continue;
+            }
             break;
         }
     }
+}
+
+fn is_transient_udp_send_error(err: &webrtc_util::Error) -> bool {
+    let webrtc_util::Error::Io(io_err) = err else {
+        return matches!(
+            err,
+            webrtc_util::Error::ErrPacketTooBig
+                | webrtc_util::Error::ErrBufferFull
+                | webrtc_util::Error::ErrTimeout
+        );
+    };
+    let io_err = &io_err.0;
+    if matches!(
+        io_err.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        io_err.raw_os_error(),
+        Some(10035 | 10040 | 10051 | 10054 | 10055 | 10065)
+    ) {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if matches!(io_err.raw_os_error(), Some(40 | 51 | 55 | 65)) {
+        return true;
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+    if matches!(io_err.raw_os_error(), Some(90 | 101 | 105 | 113)) {
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ use piulink_windows_player::{
 use serde::Deserialize;
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, Read},
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     os::windows::ffi::OsStrExt,
@@ -339,12 +339,26 @@ impl Drop for PaintBuffer {
     }
 }
 
+#[link(name = "imm32")]
+extern "system" {
+    fn ImmAssociateContext(hwnd: HWND, himc: isize) -> isize;
+}
+
+#[derive(Clone, Copy)]
+enum HotkeyAction {
+    Close,
+    Release,
+    OpenMenu,
+    ToggleFullscreen,
+}
+
 struct State {
     stop: Arc<AtomicBool>,
     picture: FrameSlot,
     input: mpsc::Sender<Input>,
     keys: RefCell<BTreeSet<u8>>,
     shortcut_keys: RefCell<BTreeSet<u8>>,
+    hotkey_keys: RefCell<BTreeMap<u8, HotkeyAction>>,
     mapping: RefCell<KeyMap>,
     buttons: RefCell<BTreeSet<u8>>,
     mouse: Cell<Option<(i32, i32)>>,
@@ -352,6 +366,8 @@ struct State {
     absolute_clip: AbsoluteClip,
     pointer_region_override: Cell<Option<bool>>,
     pointer_lock_suspended: Cell<bool>,
+    menu_open: Cell<bool>,
+    pending_close: Cell<bool>,
     fullscreen_pointer_lock: bool,
     pointer_video_size: Cell<Option<(u32, u32)>>,
     absolute: Cell<bool>,
@@ -763,6 +779,7 @@ fn new_state(
         input,
         keys: RefCell::new(BTreeSet::new()),
         shortcut_keys: RefCell::new(BTreeSet::new()),
+        hotkey_keys: RefCell::new(BTreeMap::new()),
         mapping: RefCell::new(mapping),
         buttons: RefCell::new(BTreeSet::new()),
         mouse: Cell::new(None),
@@ -770,6 +787,8 @@ fn new_state(
         absolute_clip: AbsoluteClip::default(),
         pointer_region_override: Cell::new(None),
         pointer_lock_suspended: Cell::new(false),
+        menu_open: Cell::new(false),
+        pending_close: Cell::new(false),
         fullscreen_pointer_lock: config.display_mode == "fullscreen",
         pointer_video_size: Cell::new(None),
         absolute: Cell::new(config.desktop_mouse_mode),
@@ -871,6 +890,7 @@ pub fn run() -> io::Result<()> {
         if window.is_null() {
             return Err(io::Error::last_os_error());
         }
+        ImmAssociateContext(window, 0);
         let gamepad_input = if config.show_virtual_gamepad {
             VirtualPad::create(window, false).ok().map(|pad| {
                 let input = pad.input();
@@ -973,7 +993,9 @@ pub fn run() -> io::Result<()> {
         });
         let mut message = MSG::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&message);
+            if !(state.playing.get() && matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)) {
+                TranslateMessage(&message);
+            }
             DispatchMessageW(&message);
         }
         state.stop.store(true, Ordering::Release);
@@ -1168,6 +1190,9 @@ unsafe fn wndproc_inner(
             DestroyWindow(window);
         }
         SESSION_ENDED if wparam == 1 && state.auto_reconnect => {
+            if state.menu_open.get() {
+                EndMenu();
+            }
             state.playing.set(false);
             if let Ok(mut hud) = state.stats_hud.try_borrow_mut() {
                 hud.hide();
@@ -1194,6 +1219,9 @@ unsafe fn wndproc_inner(
             }
         }
         SESSION_ENDED if !state.playing.get() || wparam != 0 => {
+            if state.menu_open.get() {
+                EndMenu();
+            }
             KillTimer(window, SPINNER);
             state.playing.set(false);
             if let Ok(mut hud) = state.stats_hud.try_borrow_mut() {
@@ -1228,6 +1256,11 @@ unsafe fn wndproc_inner(
                 state.user_closed.set(true);
             }
             state.stop.store(true, Ordering::Release);
+            if state.menu_open.get() {
+                state.pending_close.set(true);
+                EndMenu();
+                return 0;
+            }
             state.update_system_keys(window);
             state.release(window);
             if let Ok(mut surface) = state.surface.try_borrow_mut() {
@@ -1254,6 +1287,7 @@ unsafe fn wndproc_inner(
             state.update_system_keys(window);
             state.release(window);
             state.shortcut_keys.borrow_mut().clear();
+            state.hotkey_keys.borrow_mut().clear();
         }
         WM_CAPTURECHANGED => {
             state.release_buttons();
@@ -1283,6 +1317,9 @@ unsafe fn wndproc_inner(
             return DefWindowProcW(window, message, wparam, lparam);
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | SYSTEM_KEY => {
+            if wparam == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_PROCESSKEY as usize {
+                return 0;
+            }
             if message == SYSTEM_KEY
                 && (!state.controls.focused.load(Ordering::Relaxed)
                     || state.compact.get().is_some())
@@ -1322,33 +1359,48 @@ unsafe fn wndproc_inner(
             ) {
                 return 0;
             }
-            if wparam == VK_ESCAPE as usize && !state.playing.get() {
-                if released {
-                    PostMessageW(window, WM_CLOSE, 0, 0);
+            if released {
+                if let Some(action) = state.hotkey_keys.borrow_mut().remove(&code) {
+                    match action {
+                        HotkeyAction::Close => {
+                            PostMessageW(window, WM_CLOSE, 0, 0);
+                        }
+                        HotkeyAction::Release => state.release(window),
+                        HotkeyAction::OpenMenu => state.open_menu(window),
+                        HotkeyAction::ToggleFullscreen => state.toggle_fullscreen(window),
+                    }
+                    return 0;
                 }
+            } else if state.hotkey_keys.borrow().contains_key(&code) {
+                return 0;
+            }
+            let hotkey = if state.keys.borrow().contains(&code) {
+                None
+            } else if wparam == VK_ESCAPE as usize && !state.playing.get() {
+                Some(HotkeyAction::Close)
             } else if code == b'Z'
                 && modifiers & 7 == 7
                 && state.playing.get()
                 && !state.absolute.get()
             {
-                if released {
-                    state.release(window);
-                }
+                Some(HotkeyAction::Release)
             } else if code == b'O' && modifiers & 7 == 7 && state.playing.get() {
-                if released {
-                    state.open_menu(window);
-                }
+                Some(HotkeyAction::OpenMenu)
             } else if wparam == VK_F11 as usize && state.playing.get() {
-                if released {
-                    state.toggle_fullscreen(window);
-                }
+                Some(HotkeyAction::ToggleFullscreen)
             } else if wparam == VK_ESCAPE as usize
                 && GetKeyState(VK_CONTROL as i32) < 0
                 && GetKeyState(VK_MENU as i32) < 0
             {
-                if released {
-                    PostMessageW(window, WM_CLOSE, 0, 0);
+                Some(HotkeyAction::Close)
+            } else {
+                None
+            };
+            if let Some(action) = hotkey {
+                if !released {
+                    state.hotkey_keys.borrow_mut().insert(code, action);
                 }
+                return 0;
             } else if state.playing.get() && !state.view_only() && released {
                 if state.keys.borrow_mut().remove(&code) {
                     state.map_key(code, released, modifiers, 0);
@@ -1619,8 +1671,14 @@ impl State {
             });
         let compact = Some(self.compact.get().is_some());
         let view_only = Some(self.view_only());
+        self.menu_open.set(true);
         let action = stream_bar::native_menu(window, &state, anchor, microphone, compact, view_only);
+        self.menu_open.set(false);
         self.pointer_lock_suspended.set(false);
+        if self.pending_close.replace(false) {
+            PostMessageW(window, WM_CLOSE, 0, 0);
+            return;
+        }
         self.update_system_keys(window);
         match action.kind {
             1 => self.toggle_fullscreen(window),
@@ -2113,13 +2171,12 @@ impl State {
         if let (Some(skin), Some(panel)) = (chrome.as_ref(), stats_panel) {
             if let Ok(info) = self.controls.performance.lock() {
                 let lines = info.lines(frame.width, frame.height);
-                let _ = self
-                    .stats_hud
-                    .borrow_mut()
-                    .update(window, skin, panel, &lines);
+                if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
+                    let _ = hud.update(window, skin, panel, &lines);
+                }
             }
-        } else {
-            self.stats_hud.borrow_mut().hide();
+        } else if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
+            hud.hide();
         }
         let overlays = [toolbar, None, mic_panel];
         let layout = ChromeLayout {
@@ -2514,11 +2571,18 @@ impl Bitmap {
         };
         match frame.format {
             PictureFormat::Nv12 => {
-                let (y, uv) = frame.bytes.split_at(width * height);
-                for (row, luma) in y.chunks_exact(width).enumerate() {
-                    let chroma = &uv[(row / 2) * width..(row / 2 + 1) * width];
-                    for (pair, uv) in luma.chunks_exact(2).zip(chroma.chunks_exact(2)) {
-                        pixels.extend(pair.iter().map(|&y| convert(y, uv[0], uv[1])));
+                let y_len = width.saturating_mul(height);
+                if frame.bytes.len() >= y_len {
+                    let (y, uv) = frame.bytes.split_at(y_len);
+                    let chroma_rows = if width > 0 { uv.len() / width } else { 0 };
+                    if chroma_rows > 0 {
+                        for (row, luma) in y.chunks_exact(width).enumerate() {
+                            let chroma_row = (row / 2).min(chroma_rows - 1);
+                            let chroma = &uv[chroma_row * width..(chroma_row + 1) * width];
+                            for (pair, uv) in luma.chunks_exact(2).zip(chroma.chunks_exact(2)) {
+                                pixels.extend(pair.iter().map(|&y| convert(y, uv[0], uv[1])));
+                            }
+                        }
                     }
                 }
             }

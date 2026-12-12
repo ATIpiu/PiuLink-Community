@@ -103,35 +103,42 @@ thread_local! {
 }
 
 unsafe extern "system" fn shortcut(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        let event = &*(lparam as *const KBDLLHOOKSTRUCT);
-        let accepted = CAPTURE.with(|capture| {
-            let mut capture = capture.borrow_mut();
-            let Some((target, state)) = capture.as_mut() else {
-                return false;
-            };
-            let window = target.load(Ordering::Acquire) as HWND;
-            if window.is_null() || GetForegroundWindow() != window {
-                *state = KeyState::default();
-                return false;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        if code == HC_ACTION as i32 {
+            let event = &*(lparam as *const KBDLLHOOKSTRUCT);
+            let accepted = CAPTURE.with(|capture| {
+                let Ok(mut capture) = capture.try_borrow_mut() else {
+                    return false;
+                };
+                let Some((target, state)) = capture.as_mut() else {
+                    return false;
+                };
+                let window = target.load(Ordering::Acquire) as HWND;
+                if window.is_null() || GetForegroundWindow() != window {
+                    *state = KeyState::default();
+                    return false;
+                }
+                let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let alt = event.flags & LLKHF_ALTDOWN != 0;
+                if !state.intercepts(event.vkCode as u16, down, alt) {
+                    return false;
+                }
+                let options = 1
+                    | (event.scanCode & 255) << 16
+                    | u32::from(event.flags & LLKHF_EXTENDED != 0) << 24
+                    | u32::from(alt) << 29
+                    | u32::from(!down) << 31;
+                PostMessageW(window, SYSTEM_KEY, event.vkCode as usize, options as LPARAM) != 0
+            });
+            if accepted {
+                return 1;
             }
-            let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let alt = event.flags & LLKHF_ALTDOWN != 0;
-            if !state.intercepts(event.vkCode as u16, down, alt) {
-                return false;
-            }
-            let options = 1
-                | (event.scanCode & 255) << 16
-                | u32::from(event.flags & LLKHF_EXTENDED != 0) << 24
-                | u32::from(alt) << 29
-                | u32::from(!down) << 31;
-            PostMessageW(window, SYSTEM_KEY, event.vkCode as usize, options as LPARAM) != 0
-        });
-        if accepted {
-            return 1;
         }
+        CallNextHookEx(null_mut(), code, wparam, lparam)
+    })) {
+        Ok(result) => result,
+        Err(_) => unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) },
     }
-    CallNextHookEx(null_mut(), code, wparam, lparam)
 }
 
 #[derive(Default)]

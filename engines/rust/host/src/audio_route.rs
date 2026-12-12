@@ -315,7 +315,7 @@ impl Route {
         let ownership = self.ownership.clone();
         ownership
             .state
-            .acquire(key.clone(), || self.acquire_output(channels))?;
+            .acquire(key.clone(), || display_context::com(|| self.acquire_output(channels)))?;
         Ok(AudioRouteLease { ownership, key, format_revision: 0 })
     }
 
@@ -961,12 +961,19 @@ impl OutputLease {
         // The format is owned independently of the default roles. Restore it
         // even when a previous speaker for one role is still unavailable.
         if let Some(format) = pending.format {
-            let current = device_format(&policy, &pending.target)?;
-            if format.owns(&current) && current != format.original {
-                apply_format(&policy, &pending.target, &format.original)?;
-                ensure!(
-                    device_format(&policy, &pending.target)? == format.original,
-                    "virtual output format restoration incomplete"
+            if display_context::is_active(&devices, &pending.target)? {
+                let current = device_format(&policy, &pending.target)?;
+                if format.owns(&current) && current != format.original {
+                    apply_format(&policy, &pending.target, &format.original)?;
+                    ensure!(
+                        device_format(&policy, &pending.target)? == format.original,
+                        "virtual output format restoration incomplete"
+                    );
+                }
+            } else {
+                eprintln!(
+                    "Audio: skipping format restoration for unplugged target {}",
+                    pending.target
                 );
             }
         }
@@ -1044,7 +1051,7 @@ fn restore_roles(
 impl Drop for OutputLease {
     fn drop(&mut self) {
         if self.owned {
-            if let Err(e) = self.restore() {
+            if let Err(e) = display_context::com(|| self.restore()) {
                 eprintln!("Audio: output restoration pending: {e}");
                 if let Ok(Some(Pending { generation: Some(id), .. })) = self.pending() {
                     schedule_restoration(self.path.clone(), id);

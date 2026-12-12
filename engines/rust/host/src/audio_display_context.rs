@@ -114,8 +114,20 @@ impl Journal {
             .create(true)
             .truncate(false)
             .open(directory.join("display-context.lock"))?;
-        lock.try_lock_exclusive()
-            .context("display audio recovery is already running")?;
+        let mut attempts = 0;
+        loop {
+            match lock.try_lock_exclusive() {
+                Ok(()) => break,
+                Err(err) if attempts < 50 => {
+                    attempts += 1;
+                    thread::sleep(std::time::Duration::from_millis(20));
+                    let _ = err;
+                }
+                Err(err) => {
+                    return Err(err).context("display audio recovery is already running");
+                }
+            }
+        }
         Ok(Self { _lock: lock, path })
     }
 
@@ -296,7 +308,7 @@ fn observed_changes(
     Ok(changes)
 }
 
-fn is_active(devices: &Devices, id: &str) -> Result<bool> {
+pub(super) fn is_active(devices: &Devices, id: &str) -> Result<bool> {
     let id = windows::core::HSTRING::from(id);
     endpoint_availability(unsafe {
         devices

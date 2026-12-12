@@ -507,15 +507,25 @@ impl Host {
                         client, Some(app), &q, peer, local, output, settings, prepared_display,
                     )
                 };
-                let result = match &self.gate {
-                    Some(gate) => {
-                        gate.launch(q.get("piulinkprepared"), client, peer, q.get("mode"), start)
-                    }
-                    None => Some(start(None)),
+                let confirmed = match &self.gate {
+                    Some(gate) => gate.launch_checked(
+                        q.get("piulinkprepared"),
+                        client,
+                        peer,
+                        q.get("mode"),
+                        |output| {
+                            start(output).and_then(|pending| {
+                                pending.map(session::Launch::wait).transpose()
+                            })
+                        },
+                    ),
+                    None => Some(
+                        start(None).and_then(|pending| {
+                            pending.map(session::Launch::wait).transpose()
+                        }),
+                    ),
                 };
                 let field = if resume { "resume" } else { "gamesession" };
-                let confirmed = result
-                    .map(|r| r.and_then(|pending| pending.map(session::Launch::wait).transpose()));
                 match confirmed {
                     None => {
                         eprintln!("Host {path} rejected with 403: approval gate denied ({peer:?})");

@@ -267,6 +267,7 @@ struct MatteUiState {
     error: String,
     active_cancel: Option<Arc<AtomicBool>>,
     active_reconfigure: Option<Arc<ReconfigureControl>>,
+    active_stream: Option<Arc<AtomicBool>>,
     pending_prompt: Option<PendingPrompt>,
 
     // Add / Edit inputs
@@ -400,6 +401,7 @@ impl MatteUiState {
             error: String::new(),
             active_cancel: None,
             active_reconfigure: None,
+            active_stream: None,
             pending_prompt: None,
             new_conn_tab: NewConnTab::Invite,
             new_invite_input: String::new(),
@@ -582,6 +584,7 @@ impl MatteUiState {
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
+        self.active_reconfigure = None;
         self.pending_prompt = None;
         self.connecting = false;
         self.busy = false;
@@ -605,29 +608,35 @@ impl Drop for InstanceMutex {
 unsafe extern "system" fn activation_proc(
     hwnd: HWND, message: u32, wparam: usize, lparam: isize, id: usize, data: usize,
 ) -> isize {
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
-    let sender = data as *mut tokio_mpsc::UnboundedSender<UiEvent>;
-    if message == crate::window::ACTIVATE {
-        if wparam == 1 { let _ = (*sender).send(UiEvent::OpenHostAccess); }
-        return 0;
-    }
-    if message == WM_NCDESTROY {
-        windows_sys::Win32::UI::WindowsAndMessaging::RemovePropW(hwnd, WINDOW_MARKER);
-        RemoveWindowSubclass(hwnd, Some(activation_proc), id);
-        drop(Box::from_raw(sender));
-    }
-    DefSubclassProc(hwnd, message, wparam, lparam)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
+        let sender = data as *mut tokio_mpsc::UnboundedSender<UiEvent>;
+        if message == crate::window::ACTIVATE {
+            if wparam == 1 { let _ = (*sender).send(UiEvent::OpenHostAccess); }
+            return 0;
+        }
+        if message == WM_NCDESTROY {
+            windows_sys::Win32::UI::WindowsAndMessaging::RemovePropW(hwnd, WINDOW_MARKER);
+            RemoveWindowSubclass(hwnd, Some(activation_proc), id);
+            drop(Box::from_raw(sender));
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| windows_sys::Win32::UI::Shell::DefSubclassProc(hwnd, message, wparam, lparam))
 }
 
 const WINDOW_MARKER: windows_sys::core::PCWSTR = windows_sys::w!("PiuLink.NativeController.Window");
 
 unsafe extern "system" fn find_controller(hwnd: HWND, result: isize) -> i32 {
-    if !windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(hwnd, WINDOW_MARKER).is_null() {
-        *(result as *mut HWND) = hwnd;
-        return 0;
-    }
-    1
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(hwnd, WINDOW_MARKER).is_null() {
+            *(result as *mut HWND) = hwnd;
+            return 0;
+        }
+        1
+    }))
+    .unwrap_or(1)
 }
 
 fn install_activation_handler(hwnd: HWND, tx: tokio_mpsc::UnboundedSender<UiEvent>) {
@@ -1197,7 +1206,7 @@ fn start_stream(
     route_id: Option<Uuid>,
 ) {
     let mut s = state.write();
-    if s.busy {
+    if s.busy || s.active_stream.as_ref().is_some_and(|running| running.load(Ordering::Acquire)) {
         return;
     }
     let dev = s.devices.iter().find(|d| d.target() == target).cloned();
@@ -1209,8 +1218,10 @@ fn start_stream(
     let privacy = s.privacy_target.as_deref() == Some(target.as_str());
     let cancel = Arc::new(AtomicBool::new(false));
     let reconfigure = Arc::new(ReconfigureControl::default());
+    let stream_running = Arc::new(AtomicBool::new(true));
     s.active_cancel = Some(cancel.clone());
     s.active_reconfigure = Some(reconfigure.clone());
+    s.active_stream = Some(stream_running.clone());
     s.busy = true;
     s.connecting = true;
     s.connect_serial = s.connect_serial.wrapping_add(1);
@@ -1223,6 +1234,13 @@ fn start_stream(
     let tx = s.tx.clone();
     let serial = s.connect_serial;
     std::thread::spawn(move || {
+        struct StreamGuard(Arc<AtomicBool>);
+        impl Drop for StreamGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = StreamGuard(stream_running);
         let prompt_tx = tx.clone();
         let status_tx = tx.clone();
         let activity_tx = tx.clone();
@@ -1456,6 +1474,7 @@ fn App() -> Element {
                                 let mut s = state.write();
                                 s.active_cancel = None;
                                 s.active_reconfigure = None;
+                                s.active_stream = None;
                                 s.pending_prompt = None;
                                 if s.modal == ModalKind::AuthPrompt {
                                     s.modal = ModalKind::None;
@@ -1465,8 +1484,11 @@ fn App() -> Element {
                                 s.progress = 0.0;
                                 s.connection_text.clear();
                                 match result {
-                                    Ok(Reply::StreamClosed | Reply::StreamReadyToReconfigure(_)) => {
+                                    Ok(Reply::StreamClosed) => {
                                         notice = Some("串流会话已结束".to_string());
+                                    }
+                                    Ok(Reply::StreamReadyToReconfigure(_)) => {
+                                        notice = Some("串流配置已更新，请重新连接".to_string());
                                     }
                                     Ok(Reply::Cancelled) => {
                                         notice = Some("已取消连接".to_string());

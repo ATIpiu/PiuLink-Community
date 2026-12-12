@@ -117,7 +117,11 @@ pub fn negotiate(
         _ => is_private_ip(req.peer_addr.ip()),
     };
     let mut packet_size = (req.packet_size & !15).max(512);
-    if (!local_route || is_virtual_overlay_ip(req.peer_addr.ip())) && packet_size > 1024 {
+    if (!local_route
+        || is_virtual_overlay_ip(req.peer_addr.ip())
+        || (req.streaming_remotely == -1 && req.peer_addr.ip().is_loopback()))
+        && packet_size > 1024
+    {
         packet_size = 1024;
     }
 
@@ -620,10 +624,19 @@ impl RtspClient<'_> {
                 check_deadline(self.stopped, deadline)?;
                 match stream.read(&mut buf) {
                     Ok(0) => {
-                        if reply.is_empty() && !reused {
+                        if reply.is_empty() {
+                            if !reused {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "Empty RTSP reply",
+                                ));
+                            }
+                            break;
+                        }
+                        if self.key.is_some() {
                             return Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
-                                "Empty RTSP reply",
+                                "Truncated encrypted RTSP reply",
                             ));
                         }
                         break;

@@ -133,31 +133,61 @@ impl Gate {
         mode: Option<&String>,
         start: impl FnOnce(Option<String>) -> T,
     ) -> Option<T> {
-        let mut grants = self.0.lock().unwrap();
-        let owner = <[u8; 32]>::from(Sha256::digest(cert));
-        let now = Instant::now();
-        let permitted = grants.permit.as_ref().is_some_and(|p| {
-            id.is_some_and(|requested| p.id.eq_ignore_ascii_case(requested))
-                && p.address == address
-                && p.expires > now
-                && p.owner == owner
-        });
-        let prepared = grants.display.as_ref().is_some_and(|l| {
-            id.is_some_and(|requested| l.id.eq_ignore_ascii_case(requested))
-                && l.owner == owner
-                && l.ready
-                && l.expires > now
-                && (l.mode.is_empty() || Some(&l.mode) == mode)
-        });
-        if !permitted || !prepared {
-            eprintln!(
-                "Host launch gate rejected (403): permitted={permitted}, prepared={prepared}, request_id={id:?}, mode={mode:?}"
-            );
-            return None;
+        self.launch_checked(id, cert, address, mode, |output| {
+            Ok::<_, std::convert::Infallible>(Some(start(output)))
+        })
+        .map(|res| res.unwrap().unwrap())
+    }
+
+    pub fn launch_checked<T, E>(
+        &self,
+        id: Option<&String>,
+        cert: &[u8],
+        address: HostAddress,
+        mode: Option<&String>,
+        start: impl FnOnce(Option<String>) -> std::result::Result<Option<T>, E>,
+    ) -> Option<std::result::Result<Option<T>, E>> {
+        let (permit, display, output) = {
+            let mut grants = self.0.lock().unwrap();
+            let owner = <[u8; 32]>::from(Sha256::digest(cert));
+            let now = Instant::now();
+            let permitted = grants.permit.as_ref().is_some_and(|p| {
+                let address_matches = p.address == address
+                    || (p.address.ip().is_ipv4() != address.ip().is_ipv4());
+                id.is_some_and(|requested| p.id.eq_ignore_ascii_case(requested))
+                    && address_matches
+                    && p.expires > now
+                    && p.owner == owner
+            });
+            let prepared = grants.display.as_ref().is_some_and(|l| {
+                id.is_some_and(|requested| l.id.eq_ignore_ascii_case(requested))
+                    && l.owner == owner
+                    && l.ready
+                    && l.expires > now
+                    && (l.mode.is_empty() || Some(&l.mode) == mode)
+            });
+            if !permitted || !prepared {
+                eprintln!(
+                    "Host launch gate rejected (403): permitted={permitted}, prepared={prepared}, request_id={id:?}, mode={mode:?}"
+                );
+                return None;
+            }
+            let permit = grants.permit.take()?;
+            let display = grants.display.take()?;
+            let output = display.output.clone();
+            (permit, display, output)
+        };
+        let outcome = start(output);
+        if !matches!(outcome, Ok(Some(_))) {
+            let mut grants = self.0.lock().unwrap();
+            if grants.permit.is_none() {
+                grants.permit = Some(permit);
+            }
+            if grants.display.is_none() {
+                grants.display = Some(display);
+            }
         }
-        grants.permit = None;
-        let output = grants.display.take()?.output;
-        Some(start(output))
+        Some(outcome)
     }
 }
 

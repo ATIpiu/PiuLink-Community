@@ -4,8 +4,9 @@ use std::{array, io, ptr};
 use windows::{
     core::GUID,
     Win32::{
+        Foundation::RPC_E_CHANGED_MODE,
         Media::Audio::*,
-        System::Com::{CoCreateInstance, CLSCTX_ALL},
+        System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED},
     },
 };
 use zeroize::Zeroizing;
@@ -171,7 +172,29 @@ impl Block {
     }
 }
 
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init() -> windows::core::Result<Self> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == RPC_E_CHANGED_MODE {
+            Ok(Self(false))
+        } else {
+            hr.ok().map(|()| Self(true))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 struct Output {
+    _com: ComGuard,
     client: IAudioClient,
     render: IAudioRenderClient,
     capacity: u32,
@@ -192,7 +215,7 @@ impl Output {
             dwChannelMask: mask,
             SubFormat: IEEE_FLOAT,
         };
-        // The playback thread has already initialized COM for Media Foundation.
+        let com = ComGuard::init()?;
         unsafe {
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let endpoint = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
@@ -203,7 +226,7 @@ impl Output {
             let capacity = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
-            Ok(Self { client, render, capacity, channels })
+            Ok(Self { _com: com, client, render, capacity, channels })
         }
     }
 

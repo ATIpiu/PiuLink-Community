@@ -2037,7 +2037,7 @@ pub fn stream(
                 }
             }
             if capture_generation != display_generation {
-                capture_recovery.schedule(&live, received_frame + Duration::from_secs(8), true)?;
+                capture_recovery.schedule(&live, Instant::now() + Duration::from_secs(8), true)?;
                 drop(generation_guard);
                 loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
                 continue;

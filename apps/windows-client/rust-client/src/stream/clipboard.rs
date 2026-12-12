@@ -131,29 +131,31 @@ fn poll(
         if received.applied {
             cursor.local = Some(sequence);
         }
-    } else if !non_text && cursor.remote.is_some_and(|last| last != received.sequence) {
-        if let Some(text) = &received.text {
-            let result = prompts
-                .ask(
-                    "clipboard",
-                    "",
-                    "",
-                    "",
-                    cursor.local,
-                    Some(text),
-                    cancel,
-                    Some(Instant::now() + REQUEST_TIME),
-                )
-                .map_err(|_| ())?;
-            let Some(sequence) = result.sequence else {
-                return Ok(true);
-            };
-            if result.applied {
-                cursor.local = Some(sequence);
+    } else {
+        if !non_text && cursor.remote.is_some_and(|last| last != received.sequence) {
+            if let Some(text) = &received.text {
+                let result = prompts
+                    .ask(
+                        "clipboard",
+                        "",
+                        "",
+                        "",
+                        cursor.local,
+                        Some(text),
+                        cancel,
+                        Some(Instant::now() + REQUEST_TIME),
+                    )
+                    .map_err(|_| ())?;
+                let Some(sequence) = result.sequence else {
+                    return Ok(true);
+                };
+                if result.applied {
+                    cursor.local = Some(sequence);
+                }
             }
         }
+        cursor.remote = Some(received.sequence);
     }
-    cursor.remote = Some(received.sequence);
     Ok(true)
 }
 
