@@ -273,13 +273,18 @@ internal sealed class FileTransferServer : IDisposable
                 var item = new FileInfo(target);
                 if (!item.Exists || (item.Attributes & FileAttributes.ReparsePoint) != 0 ||
                     item.Length != new FileInfo(temporary).Length) continue;
-                static byte[] Hash(string path) {
-                    using var file = File.OpenRead(path);
-                    return System.Security.Cryptography.SHA256.HashData(file);
+                static byte[]? Hash(string path) {
+                    if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+                    {
+                        using var file = File.OpenRead(path);
+                        return System.Security.Cryptography.SHA256.HashData(file);
+                    }
+                    return TryHashUnixRegularFile(path);
                 }
                 incomingHash ??= Hash(temporary);
+                if (incomingHash is null) continue;
                 try {
-                    if (!incomingHash.AsSpan().SequenceEqual(Hash(target))) continue;
+                    if (Hash(target) is not { } existingHash || !incomingHash.AsSpan().SequenceEqual(existingHash)) continue;
                 } catch (FileNotFoundException) { index--; continue; }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
                 if (canCommit?.Invoke() == false) throw new UnauthorizedAccessException();
@@ -288,6 +293,32 @@ internal sealed class FileTransferServer : IDisposable
             }
         }
         throw new IOException("Too many duplicate files.");
+    }
+
+    private static byte[]? TryHashUnixRegularFile(string path)
+    {
+        const int oRdonly = 0;
+        int oNonblock = OperatingSystem.IsMacOS() ? 0x0004 : 0x0800;
+        int oNofollow = OperatingSystem.IsMacOS()
+            ? 0x0100
+            : System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64
+                ? 0x8000
+                : 0x20000;
+        int fd = UnixFileInterop.open(path, oRdonly | oNonblock | oNofollow, 0);
+        if (fd < 0) return null;
+        using var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)fd, ownsHandle: true);
+        if (UnixFileInterop.lseek(handle, 0, 1 /* SEEK_CUR */) < 0) return null;
+        using var file = new FileStream(handle, FileAccess.Read);
+        return System.Security.Cryptography.SHA256.HashData(file);
+    }
+
+    private static partial class UnixFileInterop
+    {
+        [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+        internal static extern int open(string pathname, int flags, int mode);
+
+        [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+        internal static extern long lseek(Microsoft.Win32.SafeHandles.SafeFileHandle fd, long offset, int whence);
     }
 
     public void Dispose()
