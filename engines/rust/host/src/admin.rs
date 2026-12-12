@@ -454,6 +454,7 @@ fn handle<R: BufRead>(
     };
     let mutation_rejection = || -> Result<Option<Response>> {
         if !origins_allowed()? {
+            eprintln!("Host admin mutation rejected with 403: disallowed Origin/Referer on {req_path:?}");
             return Ok(Some((403, json!({"status":false})).into()));
         }
         if let Some(token) = field("X-CSRF-Token")? {
@@ -530,6 +531,7 @@ fn handle<R: BufRead>(
         return Ok(match req_path {
             Some("/api/csrf-token") => {
                 if !origins_allowed()? {
+                    eprintln!("Host admin /api/csrf-token rejected with 403: disallowed Origin/Referer");
                     return Ok((403, json!({"status":false})).into());
                 }
                 let token = tokens.issue(csrf::scope(&state))?;
@@ -545,6 +547,7 @@ fn handle<R: BufRead>(
                 )
             }
             Some("/api/config") if host.sessions.is_stopping() => {
+                eprintln!("Host admin /api/config returned 503: sessions stopping/restarting");
                 (503, json!({"status":false,"error":"restarting"}))
             }
             Some("/api/config") => (200, host.catalog.configuration()?),
@@ -815,6 +818,7 @@ fn serve_connection(
     let connection = ServerConnection::new(tls)?;
     let mut stream = StreamOwned::new(connection, socket);
     let Response(code, response) = if host.sessions.is_stopping() {
+        eprintln!("Host admin connection returned 503: sessions stopping/restarting");
         (503, json!({"status": false, "error": "restarting"})).into()
     } else {
         handle(host, tokens, &mut BufReader::new(&mut stream), restart, credentials)

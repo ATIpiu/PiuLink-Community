@@ -447,6 +447,10 @@ impl Sessions {
             registry = self.registry.lock().unwrap();
         }
         if registry.stopping || registry.launching {
+            eprintln!(
+                "Session launch rejected (503): registry stopping={} launching={}",
+                registry.stopping, registry.launching
+            );
             return Ok(None);
         }
         registry.launching = true;
@@ -509,6 +513,7 @@ impl Sessions {
                 {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
+                        eprintln!("Session launch rejected (503): preemption wait timed out");
                         return Ok(None);
                     }
                     thread::sleep(remaining.min(Duration::from_millis(10)));
@@ -521,6 +526,11 @@ impl Sessions {
                     registry = self.registry.lock().unwrap();
                 }
                 if registry.stopping || registry.active().next().is_some() {
+                    eprintln!(
+                        "Session launch rejected (503): after preemption wait stopping={} active={}",
+                        registry.stopping,
+                        registry.active().next().is_some()
+                    );
                     return Ok(None);
                 }
                 retained = registry
@@ -529,13 +539,22 @@ impl Sessions {
                     .filter(|a| !a.done.load(Ordering::Acquire))
                     .cloned();
             } else if registry.active().next().is_some() {
+                eprintln!("Session launch rejected (503): another owner session is already active");
                 return Ok(None);
             }
             match (launch, &retained) {
                 (Some(app), None) => (app.id, None),
                 (None, Some(app)) if app.owner == owner => (app.id, None),
                 (None, None) if preempted_app_id.is_some() => (preempted_app_id.unwrap(), None),
-                _ => return Ok(None),
+                _ => {
+                    eprintln!(
+                        "Session launch rejected (503): state mismatch launch={} retained_present={} preempted={}",
+                        launch.is_some(),
+                        retained.is_some(),
+                        preempted_app_id.is_some()
+                    );
+                    return Ok(None);
+                }
             }
         };
         let continuous = continuous_audio(q.get("continuousaudio").map(String::as_str))?;
@@ -601,8 +620,19 @@ impl Sessions {
             });
             let desktop = DesktopLease::new(route, mode_lease);
             // Display preparation may activate a monitor before the first session probes it.
-            let Ok(Some(encoder)) = crate::codec::select(video) else {
-                return Ok(None);
+            let encoder = match crate::codec::select(video) {
+                Ok(Some(encoder)) => encoder,
+                Ok(None) => {
+                    eprintln!(
+                        "Session launch rejected (503): codec::select returned None (preferred={:?}, hevc={}, av1={})",
+                        video.encoder, video.hevc, video.av1
+                    );
+                    return Ok(None);
+                }
+                Err(error) => {
+                    eprintln!("Session launch rejected (503): codec::select failed: {error:?}");
+                    return Ok(None);
+                }
             };
             (desktop, encoder)
         };
@@ -639,6 +669,7 @@ impl Sessions {
         registry.launching = false;
         reservation.active = false;
         if registry.stopping {
+            eprintln!("Session launch rejected (503): registry entered stopping state during setup");
             return Ok(None);
         }
         ensure!(

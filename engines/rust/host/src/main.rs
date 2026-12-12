@@ -392,6 +392,7 @@ impl Host {
         let (code, body) = match path {
             "/piulink/auto-unlock" if method_is_post => {
                 if !authenticated {
+                    eprintln!("Host /piulink/auto-unlock rejected with 403: unauthenticated client ({peer:?})");
                     (403, String::new())
                 } else {
                     const MAX_UNLOCK_BODY: usize = 1024;
@@ -435,7 +436,10 @@ impl Host {
             {
                 (200, "<paired>1</paired>".into())
             }
-            "/pair" => (403, "<paired>0</paired>".into()),
+            "/pair" => {
+                eprintln!("Host /pair rejected with 403 ({peer:?})");
+                (403, "<paired>0</paired>".into())
+            }
             "/unpair" => (200, String::new()),
             "/applist" if authenticated => {
                 let mut body = String::new();
@@ -461,6 +465,7 @@ impl Host {
                 return Ok(());
             }
             "/applist" | "/appasset" | "/launch" | "/resume" | "/cancel" if !authenticated => {
+                eprintln!("Host {path} rejected with 403: unauthenticated client ({peer:?})");
                 (403, String::new())
             }
             "/launch" | "/resume" => {
@@ -512,7 +517,10 @@ impl Host {
                 let confirmed = result
                     .map(|r| r.and_then(|pending| pending.map(session::Launch::wait).transpose()));
                 match confirmed {
-                    None => (403, String::new()),
+                    None => {
+                        eprintln!("Host {path} rejected with 403: approval gate denied ({peer:?})");
+                        (403, String::new())
+                    }
                     Some(Ok(Some(port))) => (
                         200,
                         format!(
@@ -520,8 +528,12 @@ impl Host {
                             local.with_port(port)
                         ),
                     ),
-                    Some(Ok(_)) => (503, format!("<{field}>0</{field}>")),
+                    Some(Ok(_)) => {
+                        eprintln!("Host {path} failed with 503: session launch returned no RTSP port ({peer:?})");
+                        (503, format!("<{field}>0</{field}>"))
+                    }
                     Some(Err(error)) if error.is::<audio_route::SilentOutputUnavailable>() => {
+                        eprintln!("Host {path} failed with 503: silent audio output unavailable ({peer:?})");
                         status_message = Some(audio_route::NO_SILENT_OUTPUT);
                         (503, format!("<{field}>0</{field}>"))
                     }
@@ -535,8 +547,14 @@ impl Host {
                 owner.context("unpaired cancel")?, Duration::from_secs(4),
             ) {
                 session::CancelOutcome::Finished => (200, "<cancel>1</cancel>".into()),
-                session::CancelOutcome::StillStopping => (503, "<cancel>0</cancel><cancelpending>1</cancelpending>".into()),
-                session::CancelOutcome::NotOwner => (403, String::new()),
+                session::CancelOutcome::StillStopping => {
+                    eprintln!("Host /cancel returned 503: session still stopping ({peer:?})");
+                    (503, "<cancel>0</cancel><cancelpending>1</cancelpending>".into())
+                }
+                session::CancelOutcome::NotOwner => {
+                    eprintln!("Host /cancel rejected with 403: caller is not session owner ({peer:?})");
+                    (403, String::new())
+                }
             },
             _ => (404, String::new()),
         };
