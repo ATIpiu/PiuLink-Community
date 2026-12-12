@@ -149,9 +149,9 @@ def gamepad_profile_entitlements(profile):
     return result
 
 
-def sign_host(bundle, identity, gamepad_profile):
+def sign_host(bundle, identity, gamepad_profile, hardened_runtime=False):
     if gamepad_profile is None:
-        sign(bundle, identity)
+        sign(bundle, identity, hardened_runtime=hardened_runtime)
         return
     profile_path, profile, entitlements = gamepad_profile
     shutil.copy2(profile_path, bundle / "Contents/embedded.provisionprofile")
@@ -159,7 +159,7 @@ def sign_host(bundle, identity, gamepad_profile):
         staging = Path(staging)
         entitlement_file = staging / "host.entitlements"
         entitlement_file.write_bytes(plistlib.dumps(entitlements))
-        sign(bundle, identity, "--entitlements", entitlement_file)
+        sign(bundle, identity, "--entitlements", entitlement_file, hardened_runtime=hardened_runtime)
         certificate_prefix = staging / "signing-cert"
         run("codesign", "-d", f"--extract-certificates={certificate_prefix}", bundle)
         if (staging / "signing-cert0").read_bytes() not in profile["DeveloperCertificates"]:
@@ -214,7 +214,7 @@ def give_apphost_build_uuid(executable):
     raise RuntimeError(f"Missing valid LC_UUID in {executable}")
 
 
-def build_capture(bundle, capture, arch, identity):
+def build_capture(bundle, capture, arch, identity, hardened_runtime=False):
     library = capture.with_name(svt_av1.LIBRARY)
     notices = bundle / "Contents/Resources/ThirdParty/SVT-AV1"
     with tempfile.TemporaryDirectory(prefix="piulink-av1-") as temporary:
@@ -233,13 +233,13 @@ def build_capture(bundle, capture, arch, identity):
         raise RuntimeError("PiuLinkCapture is missing its local SVT-AV1 library reference.")
     strip_macho_debug(library)
     strip_macho_debug(capture)
-    sign(library, identity)
-    sign(capture, identity, "--identifier", "labs.atipiu.piulink.mac.capture")
+    sign(library, identity, hardened_runtime=hardened_runtime)
+    sign(capture, identity, "--identifier", "labs.atipiu.piulink.mac.capture", hardened_runtime=hardened_runtime)
     run("codesign", "--verify", "--strict", library)
     run("codesign", "--verify", "--strict", capture)
 
 
-def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, preview_virtual_displays, opus_archive):
+def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, preview_virtual_displays, opus_archive, hardened_runtime=False):
     target = f"{'aarch64' if arch == 'arm64' else arch}-apple-darwin"
     binaries = bundle / "Contents/MacOS"
     binaries.mkdir(parents=True)
@@ -255,7 +255,7 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
     microphone = binaries / "PiuLinkMicrophone"
     shutil.copy2(cargo_output / target / "release/piulink-stream-host", host)
     shutil.copy2(cargo_output / target / "release/PiuLinkDirectoryTransfer", directory_transfer)
-    build_capture(bundle, capture, arch, identity)
+    build_capture(bundle, capture, arch, identity, hardened_runtime=hardened_runtime)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx13.0",
         "-parse-as-library", "-O", HOST / "AudioCapture.swift", HOST / "SurroundCapture.swift", "-o", audio)
     run("xcrun", "swiftc", "-swift-version", "6", "-target", f"{arch}-apple-macosx12.0",
@@ -271,7 +271,7 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
         run("xcrun", "lipo", executable, "-verify_arch", arch)
     for binary_item in (host, directory_transfer, audio, clipboard, microphone):
         strip_macho_debug(binary_item)
-    sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture")
+    sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture", hardened_runtime=hardened_runtime)
     if opus_archive is not None:
         opus = binaries / "libPiuLinkOpus.dylib"
         exports = ("encoder_create", "encoder_ctl", "encode_float", "encoder_destroy", "packet_pad")
@@ -280,19 +280,19 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
             "-Xlinker", opus_archive, "-install_name", "@loader_path/libPiuLinkOpus.dylib", *export_flags, "-o", opus)
         run("xcrun", "lipo", opus, "-verify_arch", arch)
         strip_macho_debug(opus)
-        sign(opus, identity)
-    sign(clipboard, identity, "--identifier", "labs.atipiu.piulink.mac.clipboard")
-    sign(microphone, identity, "--identifier", "labs.atipiu.piulink.mac.microphone")
-    sign(directory_transfer, identity, "--identifier", "labs.atipiu.piulink.mac.directory-transfer")
+        sign(opus, identity, hardened_runtime=hardened_runtime)
+    sign(clipboard, identity, "--identifier", "labs.atipiu.piulink.mac.clipboard", hardened_runtime=hardened_runtime)
+    sign(microphone, identity, "--identifier", "labs.atipiu.piulink.mac.microphone", hardened_runtime=hardened_runtime)
+    sign(directory_transfer, identity, "--identifier", "labs.atipiu.piulink.mac.directory-transfer", hardened_runtime=hardened_runtime)
     if preview_virtual_displays:
         virtual_display = binaries / "PiuLinkVirtualDisplay"
         run("xcrun", "clang", "-target", f"{arch}-apple-macos13.0", "-fobjc-arc", "-fblocks", "-O2",
             "-framework", "CoreGraphics", "-framework", "Foundation", HOST / "VirtualDisplay.m", "-o", virtual_display)
         run("xcrun", "lipo", virtual_display, "-verify_arch", arch)
         strip_macho_debug(virtual_display)
-        sign(virtual_display, identity, "--identifier", "labs.atipiu.piulink.mac.virtual-display")
+        sign(virtual_display, identity, "--identifier", "labs.atipiu.piulink.mac.virtual-display", hardened_runtime=hardened_runtime)
     # Give macOS a stable bundle identifier for the Host's privacy permissions.
-    sign_host(bundle, identity, gamepad_profile)
+    sign_host(bundle, identity, gamepad_profile, hardened_runtime=hardened_runtime)
     run("codesign", "--verify", "--strict", bundle)
     if platform.machine() == arch:
         run(host, "--help")
@@ -517,7 +517,7 @@ def main():
             sign(signer, args.sign_identity, *signer_opts, hardened_runtime=hardened_runtime)
             if not args.app_store:
                 build_host(helpers / "PiuLinkHost.app", version, arch, output / "rust-target", args.sign_identity,
-                           gamepad_profile, args.preview_virtual_displays, opus_archive)
+                           gamepad_profile, args.preview_virtual_displays, opus_archive, hardened_runtime=hardened_runtime)
             bundle_opts = ["--entitlements", app_entitlements] if app_entitlements is not None else []
             sign(bundle, args.sign_identity, *bundle_opts, hardened_runtime=hardened_runtime)
             run("codesign", "--verify", "--deep", "--strict", bundle)

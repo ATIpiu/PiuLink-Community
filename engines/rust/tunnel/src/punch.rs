@@ -33,7 +33,7 @@ use webrtc_util::Conn;
 
 pub const MAGIC_BYTE: u8 = 0x09;
 pub const PUNCH_MAGIC: [u8; 4] = [MAGIC_BYTE, b'P', b'L', b'3'];
-const PUNCH_FRAME_LEN: usize = 48;
+pub const PUNCH_FRAME_LEN: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -299,6 +299,14 @@ impl SocketPool {
             }
         }
         winner
+    }
+}
+
+impl Drop for SocketPool {
+    fn drop(&mut self) {
+        for entry in self.entries.drain(..) {
+            entry.reader.abort();
+        }
     }
 }
 
@@ -575,7 +583,7 @@ fn build_initial_candidates(probe: &ProbeResult) -> Vec<SignalCandidate> {
         id += 1;
     }
     if let Some(local6) = probe.v6_local {
-        if Some(local6) != probe.v6_srflx {
+        if !local6.ip().is_unspecified() && Some(local6) != probe.v6_srflx {
             cands.push(SignalCandidate {
                 id,
                 kind: CandidateKind::HostV6,
@@ -1246,6 +1254,7 @@ async fn run_punch_loop(
                             }
                             SyncMode::DualPredict => {
                                 if role == Role::Host {
+                                    abort_all(&mut spray_tasks).await;
                                     if sync.probe_count == 256 {
                                         // Fast zero-RTT DualPredict: both sides already have Hello anchors.
                                         if let Some(peer_anchor) = sync.anchor_addr {
@@ -1306,9 +1315,12 @@ async fn run_punch_loop(
                             }
                             SyncMode::BirthdaySpray => {
                                 if role == Role::Host && !opts.disable_sym_birthday && !stage2_done {
+                                    abort_all(&mut spray_tasks).await;
                                     stage = 2;
                                     stage2_done = true;
                                     if let Some(ref r_hello) = remote_hello {
+                                        let max_sockets = birthday_params(factory.as_ref()).0;
+                                        let bounded_sockets = sync.spray_sockets.min(max_sockets);
                                         launch_birthday_side(
                                             role,
                                             factory.as_ref(),
@@ -1316,7 +1328,7 @@ async fn run_punch_loop(
                                             &r_hello.nat,
                                             best_v4_srflx(&remote_cands),
                                             sync.start_after_ms,
-                                            sync.spray_sockets,
+                                            bounded_sockets,
                                             sync.probe_count,
                                             pool,
                                             &mut spray_tasks,
@@ -1506,7 +1518,7 @@ fn best_v4_srflx(cands: &[SignalCandidate]) -> Option<SocketAddr> {
 }
 
 fn compute_start_after(local_rtt: u32, peer_rtt: u32) -> u64 {
-    let half = (local_rtt + peer_rtt) / 2;
+    let half = local_rtt.saturating_add(peer_rtt) / 2;
     (half as u64 + 15).clamp(15, 160)
 }
 
@@ -1514,11 +1526,12 @@ fn birthday_params(factory: &dyn UdpSocketFactory) -> (usize, usize) {
     if factory.is_simulated() {
         return (256, 512);
     }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
     {
-        (128, 512)
+        // Keep ephemeral UDP socket count safely below macOS/iOS default RLIMIT_NOFILE (256).
+        (64, 512)
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
     {
         (256, 512)
     }
@@ -1584,6 +1597,10 @@ fn launch_sym_easy_side(
                     send_ts_ms: started.elapsed().as_millis() as u32,
                 };
                 let _ = sock.send_to(&frame.encode(&crypto), target).await;
+                if wave == 0 {
+                    // Restore normal TTL immediately so shared v4_sock never sends regular probes at TTL=3.
+                    let _ = sock.set_ttl_v4(64);
+                }
             }
             tokio::time::sleep(Duration::from_millis(if wave == 0 { 25 } else { 180 })).await;
         }

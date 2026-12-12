@@ -357,7 +357,7 @@ internal sealed class MacHostRuntime : IDisposable
                 {
                     "--profile", profile, "--capture", CapturePath, "--bind", "::",
                     "--port", port.ToString(System.Globalization.CultureInfo.InvariantCulture), "--managed-ports",
-                    "--name", Dns.GetHostName(),
+                    "--name", TruncateHostName(Dns.GetHostName()),
                     "--file-inbox", FileInbox, "--session-guardian-default", "true"
                 }
             };
@@ -1371,6 +1371,22 @@ internal sealed class MacHostRuntime : IDisposable
                 all.Except(preferred).Select(address => address.ToString()).ToArray());
         }
         catch (NetworkInformationException) { return ([], []); }
+    }
+
+    private static string TruncateHostName(string raw)
+    {
+        var trimmed = string.IsNullOrWhiteSpace(raw) ? "Mac" : raw.Trim();
+        if (System.Text.Encoding.UTF8.GetByteCount(trimmed) <= 63) return trimmed;
+        var builder = new System.Text.StringBuilder();
+        int bytes = 0;
+        foreach (var rune in trimmed.EnumerateRunes())
+        {
+            int next = rune.Utf8SequenceLength;
+            if (bytes + next > 63) break;
+            builder.Append(rune);
+            bytes += next;
+        }
+        return builder.Length > 0 ? builder.ToString() : "Mac";
     }
 
     public void Dispose()

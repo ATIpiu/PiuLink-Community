@@ -91,10 +91,11 @@ impl Inventory {
                 return None;
             }
         };
+        let mut value = value;
+        value.modes.retain(|mode| mode.valid());
         let result = (value.display_id == id
             && value.current.valid()
             && value.modes.len() <= 512
-            && value.modes.iter().all(|mode| mode.valid())
             && value.modes.iter().any(|mode| *mode == value.current))
         .then_some(value);
         // The query helper is one-shot; require a successful exit after its reply.
@@ -158,10 +159,10 @@ impl Inventory {
                 }
                 (None, None) => true,
                 _ => false,
-            }) && (320..=8192).contains(&mode.width)
-                && mode.width % 2 == 0
-                && (240..=8192).contains(&mode.height)
+            }) && mode.width % 2 == 0
                 && mode.height % 2 == 0
+                && (((320..=3840).contains(&mode.width) && (240..=2160).contains(&mode.height))
+                    || ((240..=2160).contains(&mode.width) && (320..=3840).contains(&mode.height)))
         })
     }
 }

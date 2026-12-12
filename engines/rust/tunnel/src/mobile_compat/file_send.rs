@@ -149,7 +149,7 @@ pub(crate) fn send(
     })
     .map_err(|_| "Could not prepare the file transfer request.")?;
     let response = pinned_http_call(
-        request.host,
+        normalized_host,
         request.companion_port,
         &pin,
         request.client_certificate_pem,
@@ -187,7 +187,7 @@ pub(crate) fn send(
     }
 
     let socket = connect_tcp(
-        request.host,
+        normalized_host,
         tunnel_port.unwrap_or(grant.port),
         Duration::from_secs(4),
     )

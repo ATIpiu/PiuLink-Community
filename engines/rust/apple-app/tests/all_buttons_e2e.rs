@@ -119,6 +119,10 @@ fn seed_controller(ctrl: &mut AppleAppController) -> (String, String) {
     let route_id = ctrl.state.devices[0].routes[0].id.clone();
     ctrl.state.host_settings.authorized_devices.push(AuthorizedDevice {
         id: "auth-dev-1".into(),
+        key: "auth-dev-1".into(),
+        kind: "paired".into(),
+        paired_id: "auth-dev-1".into(),
+        fingerprint: "fp-auth-dev-1".into(),
         name: "iPhone 16 Pro".into(),
         enabled: true,
         trusted: true,
@@ -350,6 +354,37 @@ fn embedded_macos_matte_html_contains_all_canonical_icons_and_theme() {
     assert!(!html.contains("/* PIULINK_CANONICAL_THEME */"));
     assert!(!html.contains("/* PIULINK_CANONICAL_ICONS */"));
     assert!(html.len() > 120_000, "unexpectedly small Matte HTML: {}", html.len());
+    // Verify 1:1 UI animations, dark solid system theme, popover z-index, and reduced-motion parity.
+    for token in [
+        "@keyframes p-matte-spin",
+        "@keyframes p-matte-fade",
+        "@keyframes p-matte-sheet",
+        "@keyframes p-toast-in",
+        "@media (prefers-reduced-motion: reduce)",
+        "#piulink-demo.p-solid[data-piu-theme=\"system\"]",
+        "z-index: 25;",
+        "connecting ? 'p-spinner' : ''",
+    ] {
+        assert!(html.contains(token), "missing 1:1 UI animation/parity rule: {token}");
+    }
+
+    // Verify Rust AppleAppState emits all 40 top-level JSON keys consumed by MatteWorkspace.html.
+    let mut ctrl = AppleAppController::new(false);
+    seed_controller(&mut ctrl);
+    let val: Value = serde_json::to_value(&ctrl.state).unwrap();
+    for key in [
+        "selected", "devices", "busy", "connecting", "status", "error", "toast", "modal",
+        "menu", "settingsScope", "settingsTab", "hostTab", "formError", "inputAddress",
+        "inputRevision", "discovered", "history", "prompt", "routes", "displays",
+        "appsVerified", "appsError", "apps", "version", "appStore", "theme", "transparent",
+        "reducedMotion", "isMac", "machineName", "defaultPort", "customPort",
+        "diagnosticsSummary", "logsText", "updates", "liveStream", "hostSummary",
+        "hostTrusted", "hostSettings", "stream",
+    ] {
+        assert!(val.get(key).is_some(), "AppleAppState missing top-level Matte key `{key}`");
+    }
+    assert_eq!(val["isMac"], Value::Bool(true));
+    assert!(val["selected"].is_object());
 }
 
 #[cfg(target_os = "macos")]

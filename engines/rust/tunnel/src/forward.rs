@@ -211,6 +211,23 @@ pub async fn start_forwarders(
     }
 }
 
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+        return true;
+    }
+    false
+}
+
 async fn accept_local_tcp(
     listener: TcpListener,
     port: u16,
@@ -218,7 +235,18 @@ async fn accept_local_tcp(
     limit: Arc<Semaphore>,
     tcp_streams: Arc<AtomicU64>,
 ) {
-    while let Ok((tcp, client)) = listener.accept().await {
+    loop {
+        let (tcp, client) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) if is_transient_accept_error(&err) => {
+                #[cfg(unix)]
+                if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                continue;
+            }
+            Err(_) => break,
+        };
         if !client.ip().is_loopback() {
             continue;
         }
@@ -296,21 +324,43 @@ async fn accept_remote_tcp(
 
 async fn proxy_tcp(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream) -> io::Result<()> {
     let (mut local_read, mut local_write) = tcp.into_split();
-    let result = tokio::try_join!(
+    let (up, down) = tokio::join!(
         async {
-            tokio::io::copy(&mut local_read, &mut send).await?;
-            send.finish().map_err(io::Error::other)
+            let copied = tokio::io::copy(&mut local_read, &mut send).await;
+            match copied {
+                Ok(_) => send.finish().map_err(io::Error::other),
+                Err(err) => {
+                    let _ = send.reset(STREAM_ERROR);
+                    Err(err)
+                }
+            }
         },
         async {
-            tokio::io::copy(&mut recv, &mut local_write).await?;
-            local_write.shutdown().await
+            let copied = tokio::io::copy(&mut recv, &mut local_write).await;
+            match copied {
+                Ok(_) => match local_write.shutdown().await {
+                    Ok(()) => Ok(()),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotConnected
+                                | io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                },
+                Err(err) => {
+                    let _ = recv.stop(STREAM_ERROR);
+                    Err(err)
+                }
+            }
         }
     );
-    if result.is_err() {
-        let _ = send.reset(STREAM_ERROR);
-        let _ = recv.stop(STREAM_ERROR);
-    }
-    result.map(|_| ())
+    up?;
+    down
 }
 
 async fn read_source_udp(
@@ -320,7 +370,12 @@ async fn read_source_udp(
     raw_out: mpsc::Sender<Vec<u8>>,
 ) {
     let mut packet = vec![0u8; 65535];
-    while let Ok((len, origin)) = proxy.socket.recv_from(&mut packet).await {
+    loop {
+        let (len, origin) = match proxy.socket.recv_from(&mut packet).await {
+            Ok(received) => received,
+            Err(ref err) if crate::net_iface::is_transient_udp_recv_error(err) => continue,
+            Err(_) => break,
+        };
         if !origin.ip().is_loopback() {
             continue;
         }

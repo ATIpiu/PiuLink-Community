@@ -74,7 +74,7 @@ static NSDictionary<NSString *, NSNumber *> *PLMatteWebCommands(void) {
          "for(const method of %@) bridge[method]=(...args)=>window.webkit.messageHandlers.piulink.postMessage({instance,method,args});"
          "bridge.getSettingsJson=()=>JSON.stringify(prefs);"
          "Object.defineProperty(window,'PiuLinkNative',{value:Object.freeze(bridge)});"
-         "window.plSetSettings=value=>{prefs=value;if(typeof loadSettingsFromNative==='function')loadSettingsFromNative();if(typeof renderModal==='function' && typeof state!=='undefined' && ['settings','quality','input','audio','office','about'].includes(state.modal))renderModal();};"
+         "window.plSetSettings=value=>{prefs=value;const body=document.querySelector('#p-modal .p-modal-body');const prevScroll=body?body.scrollTop:0;if(typeof loadSettingsFromNative==='function')loadSettingsFromNative();if(typeof renderModal==='function' && typeof state!=='undefined' && ['settings','quality','input','audio','office','about'].includes(state.modal)){renderModal();const nextBody=document.querySelector('#p-modal .p-modal-body');if(nextBody&&prevScroll>0)nextBody.scrollTop=prevScroll;}};"
          "})();", initial, methods];
     [content addUserScript:[[WKUserScript alloc] initWithSource:script injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
     self = [super initWithFrame:CGRectZero configuration:configuration];
@@ -180,8 +180,11 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 }
 
 - (void)applyInsets {
-    [self callPage:@"window.onInsetsChanged(top, bottom);" arguments:@{
-        @"top": @(MAX(24, _insets.top)), @"bottom": @(MAX(16, _insets.bottom))}];
+    [self callPage:@"window.onInsetsChanged(top, bottom); "
+                   "document.documentElement.style.setProperty('--safe-left', left + 'px'); "
+                   "document.documentElement.style.setProperty('--safe-right', right + 'px');" arguments:@{
+        @"top": @(MAX(24, _insets.top)), @"bottom": @(MAX(16, _insets.bottom)),
+        @"left": @(MAX(0, _insets.left)), @"right": @(MAX(0, _insets.right))}];
 }
 
 - (void)updateSafeArea:(UIEdgeInsets)insets {

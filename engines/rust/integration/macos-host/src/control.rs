@@ -387,7 +387,21 @@ impl Socket for PeerSocket {
     }
 
     fn send(&mut self, peer: SocketAddr, packet: &[u8]) -> io::Result<usize> {
-        Socket::send(&mut self.0, peer, packet)
+        match self.0.send_to(packet, peer) {
+            Ok(size) => Ok(size),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock
+                        | ErrorKind::Interrupted
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionRefused
+                ) || error.raw_os_error() == Some(libc::ENOBUFS) =>
+            {
+                Ok(0)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn receive(

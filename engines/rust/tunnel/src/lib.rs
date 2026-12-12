@@ -591,6 +591,9 @@ fn run_worker(
                     }
                 }
                 active.connection.close(0u32.into(), b"closed");
+                // Give the current-thread runtime time to pump QUIC CONNECTION_CLOSE to the peer
+                // before tearing down the underlying transport socket.
+                tokio::time::sleep(Duration::from_millis(35)).await;
                 active.path.close().await;
             }
             Err(e) => {
@@ -822,10 +825,10 @@ async fn read_ice(
             continue;
         }
         let payload = packet[..length].to_vec();
-        if payload[0] == punch::MAGIC_BYTE {
+        if payload.len() == punch::PUNCH_FRAME_LEN && payload.starts_with(&punch::PUNCH_MAGIC) {
             continue;
         }
-        if payload[0] == raw::MAGIC {
+        if payload.len() >= raw::MIN_WIRE_LEN && payload[..2] == [raw::MAGIC, 1] {
             if raw_in.try_send(payload).is_err() {
                 overflow.fetch_add(1, Ordering::Relaxed);
             }
@@ -840,14 +843,21 @@ async fn write_ice(
     mut quic_out: asynchronous::Receiver<Vec<u8>>,
     mut raw_out: asynchronous::Receiver<Vec<u8>>,
 ) {
+    let mut raw_open = true;
     loop {
         let packet = tokio::select! {
             biased;
-            packet = quic_out.recv() => packet,
-            packet = raw_out.recv() => packet,
-        };
-        let Some(packet) = packet else {
-            break;
+            packet = quic_out.recv() => match packet {
+                Some(p) => p,
+                None => break,
+            },
+            packet = raw_out.recv(), if raw_open => match packet {
+                Some(p) => p,
+                None => {
+                    raw_open = false;
+                    continue;
+                }
+            },
         };
         if let Err(err) = connection.send(&packet).await {
             let transient = matches!(

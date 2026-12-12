@@ -150,7 +150,7 @@ impl Packetizer {
         // GameStream's negotiated size excludes part of the 64-byte wire header.
         let payload_capacity = packet_size
             .checked_sub(16)
-            .filter(|capacity| (1..=65507 - 64).contains(capacity))
+            .filter(|capacity| (8..=65507 - 64).contains(capacity))
             .ok_or_else(|| invalid("invalid negotiated video packet size"))?;
         if fec_percent > 255 {
             return Err(invalid("invalid negotiated FEC percentage"));

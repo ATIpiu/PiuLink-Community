@@ -19,7 +19,8 @@ mod tests {
         assert!(FrameLayout::new(4093 * 1024, 1024, 20).is_none());
         assert!(FrameLayout::new(10 * 1024, 1024, 256).is_none());
         let protected = FrameLayout::new(1024, 1024, 20).unwrap();
-        assert_eq!(protected.repair(1, u32::MAX), (2, 200));
+        assert_eq!(protected.repair(1, u32::MAX), (2, 101));
+        assert_eq!(protected.repair(3, 2), (2, 34));
         let large = FrameLayout::new(849 * 1024, 1024, 20).unwrap();
         assert_eq!((large.blocks, large.source_per_block), (4, 213));
         assert_eq!(large.repair(213, 2), (0, 0));
@@ -75,7 +76,7 @@ impl FrameLayout {
         // receiver derives the exact same Cauchy parity count as the sender.
         let target = minimum.min(255 - sources).min(255 * sources / 100);
         if parity < target {
-            let mut pct = (target * 100).div_ceil(sources).min(255);
+            let mut pct = (target * 100 - 99).div_ceil(sources).min(255);
             while pct > 0 && (sources * pct).div_ceil(100) > 255 - sources {
                 pct -= 1;
             }

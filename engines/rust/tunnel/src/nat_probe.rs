@@ -343,7 +343,7 @@ pub async fn probe_nat_profile(
             let observed: Vec<SocketAddr> = batch.into_iter().flatten().collect();
             let (kind, delta, hint) =
                 classify_v4_nat(local, &observed, s2_mapped, v4_upnp.as_ref());
-            let anchor = compute_v4_anchor(kind, &observed, s2_mapped, v4_upnp.as_ref());
+            let anchor = compute_v4_anchor(kind, delta, &observed, s2_mapped, v4_upnp.as_ref());
             let mut unique_srflx = Vec::new();
             let mut seen = HashSet::new();
             if let Some(ref u) = v4_upnp {
@@ -413,6 +413,7 @@ pub async fn probe_nat_profile(
 
 fn compute_v4_anchor(
     kind: NatKind,
+    delta: i16,
     observed: &[SocketAddr],
     s2_mapped: Option<SocketAddr>,
     upnp: Option<&UpnpLease>,
@@ -421,13 +422,15 @@ fn compute_v4_anchor(
         return Some(u.external);
     }
     match kind {
-        NatKind::SymPortPreserve => observed
-            .iter()
-            .skip(1)
-            .copied()
-            .chain(s2_mapped)
-            .max_by_key(|a| a.port())
-            .or_else(|| observed.first().copied()),
+        NatKind::SymPortPreserve => {
+            let shifted = observed.iter().skip(1).copied();
+            if delta < 0 {
+                shifted.min_by_key(|a| a.port())
+            } else {
+                shifted.max_by_key(|a| a.port())
+            }
+            .or_else(|| observed.first().copied())
+        }
         NatKind::SymEasyInc => observed
             .iter()
             .copied()

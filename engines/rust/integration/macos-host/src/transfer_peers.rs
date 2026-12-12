@@ -550,7 +550,9 @@ fn valid_device_id(id: &str) -> bool {
 }
 
 fn valid_name(name: &str) -> bool {
-    (1..=80).contains(&name.encode_utf16().count()) && !name.chars().any(char::is_control)
+    !name.trim().is_empty()
+        && (1..=80).contains(&name.encode_utf16().count())
+        && !name.chars().any(char::is_control)
 }
 
 fn valid_receiver_port(port: Option<u16>) -> bool {

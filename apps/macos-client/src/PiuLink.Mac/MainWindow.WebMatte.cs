@@ -137,7 +137,7 @@ public sealed partial class MainWindow
             AppStore = IsAppStoreBuild,
             Theme = NormalizeMacTheme(appearance.Theme),
             Transparent = !Classes.Contains("matte-solid"),
-            ReducedMotion = appearance.ReducedMotion,
+            ReducedMotion = appearance.ReducedMotion || MacPageMotion.ReduceMotion(),
             IsMac = OperatingSystem.IsMacOS(),
             MachineName = System.Net.Dns.GetHostName(),
             DefaultPort = HostEndpoint.DefaultSunshineHttpPort,
@@ -246,6 +246,11 @@ public sealed partial class MainWindow
 
         if (action == "close")
         {
+            if (webModal == "authorization" && webPrompt != null && webPromptResult == null)
+            {
+                macStartup?.Cancel();
+                webPrompt = null;
+            }
             if (webMenu != null) { webMenu = null; RefreshWebMatte(); }
             else OpenWebModal("");
             return;
@@ -273,12 +278,14 @@ public sealed partial class MainWindow
                     await RefreshWebHostSettingsAsync();
                     return;
                 case "settings-scope":
+                    webFormError = "";
                     webSettingsScope = !IsAppStoreBuild && Text("scope") == "host" ? "host" : "client";
                     if (webSettingsScope == "host") await RefreshWebHostSettingsAsync();
                     else RefreshWebMatte();
                     return;
                 case "host-settings-action":
                     if (IsAppStoreBuild) return;
+                    webFormError = "";
                     if (runMacHostSettingsAction != null && Text("cmd") is { Length: > 0 } hostCmd)
                     {
                         bool? hostFlag = command.TryGetProperty("flag", out var hf) && hf.ValueKind is JsonValueKind.True or JsonValueKind.False
@@ -402,7 +409,8 @@ public sealed partial class MainWindow
                     }
                     return;
                 case "paste":
-                    var clipboardText = await Clipboard!.TryGetTextAsync();
+                    if (Clipboard == null) return;
+                    var clipboardText = await Clipboard.TryGetTextAsync();
                     if (!string.IsNullOrWhiteSpace(clipboardText))
                     {
                         webInputAddress = clipboardText.Trim();
@@ -490,7 +498,7 @@ public sealed partial class MainWindow
                     return;
                 case "open-log-dir":
                     Directory.CreateDirectory(LocalLog.DirectoryPath);
-                    await Launcher.LaunchUriAsync(new Uri("file://" + LocalLog.DirectoryPath));
+                    await Launcher.LaunchUriAsync(new Uri(LocalLog.DirectoryPath));
                     return;
                 case "clear-logs":
                     LocalLog.Clear();

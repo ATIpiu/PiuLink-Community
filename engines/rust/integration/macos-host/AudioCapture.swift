@@ -119,7 +119,7 @@ private final class AudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio, CMSampleBufferDataIsReady(sample) else { return }
+        guard type == .audio, CMSampleBufferIsValid(sample), CMSampleBufferDataIsReady(sample) else { return }
         do {
             try appendAudio(sample)
             let frameLength = encoder.frames * 2
@@ -141,6 +141,8 @@ private final class AudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func appendAudio(_ sample: CMSampleBuffer) throws {
+        let frames = CMSampleBufferGetNumSamples(sample)
+        guard frames > 0 else { return }
         guard let format = CMSampleBufferGetFormatDescription(sample),
             let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
             asbd.mFormatID == kAudioFormatLinearPCM, asbd.mSampleRate == 48_000,
@@ -148,8 +150,6 @@ private final class AudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
             asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0 else {
             throw AudioFailure("ScreenCaptureKit did not return 48 kHz stereo floating-point PCM.")
         }
-        let frames = CMSampleBufferGetNumSamples(sample)
-        guard frames > 0 else { return }
         let bytes = MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.stride
         let raw = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: MemoryLayout<AudioBufferList>.alignment)
         defer { raw.deallocate() }

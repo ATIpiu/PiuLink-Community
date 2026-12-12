@@ -246,18 +246,25 @@ fn transmit(
             phase: 0,
         }
     };
+    crate::promote_realtime_thread();
+    let paced = matches!(
+        source,
+        Source::Tone(_) | Source::Surround { capture: None, .. }
+    );
     let period = Duration::from_millis(u64::from(packetizer.milliseconds));
     let mut next = Instant::now();
     while active() {
         let Some(packet) = source.packet()? else {
             continue;
         };
-        while active() {
-            let delay = next.saturating_duration_since(Instant::now());
-            if delay.is_zero() {
-                break;
+        if paced {
+            while active() {
+                let delay = next.saturating_duration_since(Instant::now());
+                if delay.is_zero() {
+                    break;
+                }
+                thread::park_timeout(delay);
             }
-            thread::park_timeout(delay);
         }
         if !active() {
             break;
@@ -272,10 +279,12 @@ fn transmit(
                 Err(error) => return Err(error.into()),
             }
         }
-        let now = Instant::now();
-        next += period;
-        if next <= now {
-            next = now + period;
+        if paced {
+            let now = Instant::now();
+            next += period;
+            if next <= now {
+                next = now + period;
+            }
         }
     }
     Ok(())

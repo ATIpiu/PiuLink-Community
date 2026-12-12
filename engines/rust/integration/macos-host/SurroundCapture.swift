@@ -156,7 +156,9 @@ enum SurroundCapture {
         let status = result.withUnsafeMutableBytes {
             AudioObjectGetPropertyData(object, &key, 0, nil, &size, $0.baseAddress!)
         }
-        return status == noErr && Int(size) == result.count * stride ? result : nil
+        return status == noErr && size.isMultiple(of: UInt32(stride)) && Int(size) <= result.count * stride
+            ? Array(result.prefix(Int(size) / stride))
+            : nil
     }
 
     private static func string(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {

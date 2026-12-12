@@ -96,25 +96,30 @@
 const names = /* PIULINK_CANONICAL_ICONS */;
 const $ = selector => document.querySelector(selector);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const glyph = (name, size = 17) => '<svg width="' + size + '" height="' + size + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (names[name] || '') + '</svg>';
+const glyph = (name, size = 17, cls = '') => '<svg' + (cls ? ' class="' + esc(cls) + '"' : '') + ' width="' + size + '" height="' + size + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (names[name] || '') + '</svg>';
 const mark = size => '<svg width="' + size + '" height="' + size + '" viewBox="0 0 1024 1024" role="img" aria-label="PiuLink">' + names.Mark + '</svg>';
 const msg = (action, fields = {}) => window.webkit?.messageHandlers.piulink.postMessage(JSON.stringify({ action, ...fields }));
 const seen = new WeakMap();
-const focusable = 'button:not(:disabled),input:not(:disabled),select:not(:disabled),[tabindex="0"]';
+const focusable = 'button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),[tabindex="0"]';
 const focusKey = node => node?.id || (node?.dataset.setting ? 'setting:'+node.dataset.setting :
-  node?.dataset.action ? [node.dataset.action,node.dataset.id,node.dataset.tab,node.dataset.app].join(':') : '');
+  node?.dataset.hostToggle ? 'host-toggle:'+node.dataset.hostToggle :
+  node?.dataset.action ? [node.dataset.action,node.dataset.id,node.dataset.tab,node.dataset.scope,node.dataset.filter,node.dataset.cmd,node.dataset.val,node.dataset.index,node.dataset.app].join(':') : '');
 const findFocus = (node, key) => key && [...node.querySelectorAll(focusable)].find(item => focusKey(item) === key);
-function paint(selector, html) {
+function paint(selector, html, force = false) {
   const node = $(selector);
-  if (seen.get(node) === html) return;
+  if (!force && seen.get(node) === html) return;
   const active = node.contains(document.activeElement) ? focusKey(document.activeElement) : '';
+  const body = node.querySelector('.p-modal-body');
+  const prevScroll = body ? body.scrollTop : 0;
   node.innerHTML = html;
   seen.set(node, html);
+  const nextBody = node.querySelector('.p-modal-body');
+  if (nextBody && prevScroll > 0) nextBody.scrollTop = prevScroll;
   if (active) findFocus(node, active)?.focus({preventScroll:true});
 }
-const withAction = (action, text, icon, style = 'p-btn p-secondary', extra = '') =>
+const withAction = (action, text, icon, style = 'p-btn p-secondary', extra = '', iconClass = '') =>
   '<button type="button" class="' + style + '" data-action="' + action + '" ' + extra + '>' +
-  (icon ? glyph(icon, style.startsWith('p-community') ? 14 : ['minimize','quit','new','settings','close'].includes(action) ? 16 : action==='maximize' ? 14 : 17) : '') + (text ? '<span>' + esc(text) + '</span>' : '') + '</button>';
+  (icon ? glyph(icon, style.startsWith('p-community') ? 14 : ['minimize','quit','new','settings','close'].includes(action) ? 16 : action==='maximize' ? 14 : 17, iconClass) : '') + (text ? '<span>' + esc(text) + '</span>' : '') + '</button>';
 const disabled = disabled => disabled ? 'disabled' : '';
 const label = (title, description) => '<span><strong>' + esc(title) + '</strong><small>' + esc(description) + '</small></span>';
 const row = (action, title, description, icon, attrs = '', tail = 'ChevronRight') =>
@@ -146,6 +151,7 @@ let streamDraft, newName = '', newAddress = '', newPort = '', newMode = 'invite'
 let routeAddress = '', routeName = '', routeTunnel = false, renameRouteId = '', renameRouteValue = '';
 let remarkDraft = '', addressDraft = '', wakeMacDraft = '', hostPwdDraft = '', hostPortDraft = '48989', opener = '', lastMenu = false;
 let customPortEnabled = false, customPortDraft = '48989', hostPwdRevealed = false, hostPortCustom = false, inviteCopied = false;
+let liveResDraft = '', liveFpsDraft = '';
 function hostHomeCard() {
   const hs = state.hostSummary || {};
   const available = state.isMac && hs.available !== false;
@@ -208,9 +214,9 @@ function hostHomeCard() {
   const activeSessionHtml = hs.activeSessionPeer
     ? '<div class="p-banner is-success" role="status" style="margin:8px 0 0">' +
       '<span><strong>正在被远程连接</strong>' + (typeof hs.activeSessionPeer === 'string' && hs.activeSessionPeer !== 'true' ? ' · ' + esc(hs.activeSessionPeer) : '') + '</span>' +
-      '<div class="p-banner-actions">' + withAction('host-disconnect-session', '断开串流', null, 'p-btn p-danger p-compact-pill', disabled(state.busy)) + '</div></div>'
+      '<div class="p-banner-actions">' + withAction('host-disconnect-session', '断开串流', null, 'p-btn p-danger p-compact-pill') + '</div></div>'
     : '';
-  const approvalAttrs = 'data-id="' + esc(hs.pendingApprovalId || '') + '" ' + disabled(state.busy);
+  const approvalAttrs = 'data-id="' + esc(hs.pendingApprovalId || '') + '"';
   const approvalHtml = hs.pendingApproval && hs.pendingApprovalId
     ? '<div class="p-banner is-warning" role="alert" style="margin:8px 0 0">' +
       '<span><strong>收到远程配对请求</strong>' + (typeof hs.pendingApproval === 'string' && hs.pendingApproval !== 'true' ? '<small> · ' + esc(hs.pendingApproval) + '</small>' : '') + '</span>' +
@@ -296,8 +302,8 @@ function home() {
     const moreBtn = withAction('menu','','Ellipsis','p-icon-button p-hero-more',
       'id="p-feature-menu" aria-label="'+esc(d.name)+'的更多操作" aria-haspopup="menu" aria-expanded="'+!!state.menu+'" '+disabled(state.busy && !connecting));
     const buttons = withAction('connect',title,connecting ? 'LoaderCircle' : state.error ? 'RotateCw' : 'ArrowUpRight',
-      'p-btn p-primary p-connect-button','id="p-connect-main" '+disabled(state.busy)) +
-      (connecting || state.busy ? withAction('cancel-startup','取消',null,'p-btn p-ghost p-cancel') : '');
+      'p-btn p-primary p-connect-button','id="p-connect-main" '+disabled(state.busy), connecting ? 'p-spinner' : '') +
+      (connecting ? withAction('cancel-startup','取消',null,'p-btn p-ghost p-cancel') : '');
     const live = connecting
       ? '<p class="p-connect-status" role="status">正在通过加密通道启动 PiuLink 串流，可随时取消</p>'
       : d.authorizationRequired ? '<span class="p-status pending" role="status"><span class="p-dot pending"></span>等待授权</span>' : '';
@@ -466,7 +472,7 @@ function renderHostSettingsBody() {
         '</div>') +
       group('监听端口',
         '<label class="p-setting-row"><span>启用自定义被控端口<small>默认端口 ' + esc(state.defaultPort || 48989) + '</small></span><input class="p-switch" type="checkbox" id="p-host-port-custom" ' + (hostPortCustom ? 'checked' : '') + '></label>' +
-        (hostPortCustom ? '<div class="p-setting-row"><span>目标端口（1024–65514）</span><div class="p-inline-actions" style="margin-top:0"><input class="p-field" id="p-host-port-input" style="width:110px" inputmode="numeric" maxlength="5" value="' + esc(hostPortDraft) + '"><button type="button" class="p-btn p-secondary" data-action="host-save-port">应用端口</button></div></div>' : '')) +
+        (hostPortCustom ? '<div class="p-setting-row"><span>目标端口（1029–65514）</span><div class="p-inline-actions" style="margin-top:0"><input class="p-field" id="p-host-port-input" style="width:110px" inputmode="numeric" maxlength="5" value="' + esc(hostPortDraft) + '"><button type="button" class="p-btn p-secondary" data-action="host-save-port">应用端口</button></div></div>' : '')) +
       group('OpenSSH 远端终端与系统共享',
         '<p class="p-note" style="margin-top:0">' + esc(sshSubtitle) + '</p>' +
         '<div class="p-inline-actions" style="margin-top:8px">' +
@@ -687,7 +693,7 @@ function apps() {
 }
 function appResults(items) {
   return items.length ? items.map(item=>'<div class="p-connection-row">'+row('open-app',item.name,'','LayoutGrid','data-app="'+esc(item.name)+'" '+disabled(state.busy),'ArrowRight')+
-      withAction('toggle-favorite',item.favorite?'已收藏':'收藏','Star','p-icon-button','data-app="'+esc(item.name)+'" '+disabled(state.busy))+'</div>').join('') :
+      withAction('toggle-favorite','','Star','p-icon-button p-star-btn'+(item.favorite?' is-fav':''),'data-app="'+esc(item.name)+'" title="'+(item.favorite?'取消收藏':'收藏')+'" aria-label="'+(item.favorite?'取消收藏':'收藏')+'" '+disabled(state.busy))+'</div>').join('') :
     '<div class="p-empty-state">'+glyph('LayoutGrid',30)+'<p>没有符合筛选的应用</p></div>';
 }
 function routeList() {
@@ -726,13 +732,22 @@ function liveStreamModal() {
   const ls = state.liveStream || {};
   const tel = ls.telemetry;
   const presets = ls.bitratePresetsMbps || [];
-  const resList = ls.resolutions || ['1280x720', '1920x1080', '2560x1440', '3840x2160'];
-  const fpsList = ls.fpsOptions || [30, 60, 90, 120, 144, 165];
+  const rawRes = Array.isArray(ls.resolutions) && ls.resolutions.length ? [...ls.resolutions] : ['1280x720', '1920x1080', '2560x1440', '3840x2160'];
+  const rawFps = Array.isArray(ls.fpsOptions) && ls.fpsOptions.length ? [...ls.fpsOptions] : [30, 60, 90, 120, 144, 165];
   const outputs = ls.outputs || [];
   const curW = ls.currentWidth || ls.currentW;
   const curH = ls.currentHeight || ls.currentH;
   const curRes = curW && curH ? (curW + 'x' + curH) : '1920x1080';
   const curFps = ls.currentFps || 60;
+  if (!rawRes.includes(curRes)) rawRes.push(curRes);
+  if (!rawFps.includes(curFps)) rawFps.push(curFps);
+  const selRes = liveResDraft || curRes;
+  const selFps = liveFpsDraft ? Number(liveFpsDraft) : curFps;
+  if (!rawRes.includes(selRes)) rawRes.push(selRes);
+  if (!rawFps.includes(selFps)) rawFps.push(selFps);
+  const resList = rawRes;
+  const fpsList = rawFps;
+  const liveDisabled = disabled(ls.busy || (ls.available === false && !ls.active));
   const telHtml = tel
     ? '<div class="p-summary-box">实时遥测：' + esc(tel.fps) + ' / ' + esc(tel.renderedFps) + ' FPS · ' + esc(tel.receivedMbps) + ' Mb/s · 丢帧 ' + esc(tel.lossPercent) + '% · RTT ' + esc(tel.rttMs) + ' ms</div>'
     : '';
@@ -749,10 +764,10 @@ function liveStreamModal() {
   const displaySection = group('画面分辨率、帧率与显示器',
     '<p class="p-note" style="margin-top:0">' + esc(ls.displayDetail || '正在读取主机画面…') + '</p>' +
     '<div class="p-inline-actions" style="flex-wrap:wrap;margin-bottom:8px">' +
-      '<select class="p-field" id="p-live-res" style="width:auto">' + resList.map(r => '<option value="' + esc(r) + '"' + (r === curRes ? ' selected' : '') + '>' + esc(r) + '</option>').join('') + '</select>' +
-      '<select class="p-field" id="p-live-fps" style="width:auto">' + fpsList.map(f => '<option value="' + f + '"' + (f === curFps ? ' selected' : '') + '>' + f + ' FPS</option>').join('') + '</select>' +
-      '<button type="button" class="p-btn p-primary p-compact-pill" data-action="live-apply-mode">应用画面</button>' +
-      '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="refresh">刷新列表</button>' +
+      '<select class="p-field" id="p-live-res" style="width:auto" ' + liveDisabled + '>' + resList.map(r => '<option value="' + esc(r) + '"' + (r === selRes ? ' selected' : '') + '>' + esc(r) + '</option>').join('') + '</select>' +
+      '<select class="p-field" id="p-live-fps" style="width:auto" ' + liveDisabled + '>' + fpsList.map(f => '<option value="' + f + '"' + (f === selFps ? ' selected' : '') + '>' + f + ' FPS</option>').join('') + '</select>' +
+      '<button type="button" class="p-btn p-primary p-compact-pill" data-action="live-apply-mode" ' + liveDisabled + '>应用画面</button>' +
+      '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="refresh" ' + liveDisabled + '>刷新列表</button>' +
     '</div>' +
     outputs.map(o => '<div class="p-setting-row"><span><strong>' + esc(o.name) + '</strong><small>' + (o.virtual ? '虚拟屏幕' : '物理屏幕') + (o.capture ? ' · 串流中' : '') + '</small></span><div class="p-inline-actions">' +
       (!o.capture && o.active && o.captureAllowed ? '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="live-cmd" data-cmd="capture-output" data-val="' + esc(o.key) + '">切换到此屏</button>' : '') +
@@ -870,8 +885,9 @@ function modal() {
     row('use-history',item.name,item.detail+(item.available?'':' · 线路已删除'),'Link','data-index="'+i+'" '+disabled(!item.available||state.busy),'ArrowRight')).join('')||
     '<div class="p-empty-state">'+glyph('History',28)+'<p>暂无历史连接线路</p></div>')+formError()+'</div>'+foot(close());
   else return;
+  const closeAction = (mode === 'authorization' && state.prompt?.waiting) ? 'cancel-startup' : 'close';
   paint('#p-modal-content','<div class="p-modal-head"><h2>'+esc(title)+'</h2>'+
-    withAction('close','','X','p-icon-button','aria-label="关闭面板"')+'</div>'+body);
+    withAction(closeAction,'','X','p-icon-button','aria-label="关闭面板"')+'</div>'+body);
 }
 function context() {
   const context=$('#p-context');
@@ -901,18 +917,24 @@ window.PiuLinkRender = next => {
   if (nextMode!==lastModal) {
     if(nextMode==='settings') { scope=next.settingsScope||'client'; tab=next.settingsTab||'stream'; hostTab=next.hostTab||'security'; streamDraft={...next.stream}; customPortEnabled=!!next.customPort; customPortDraft=String(next.customPort||next.defaultPort||48989); hostPortCustom=!!next.hostSettings?.customPortEnabled; hostPortDraft=String(next.hostSettings?.customPort||next.defaultPort||48989); }
     if(nextMode==='apps') { filter='all'; search=''; }
+    if(nextMode==='live-stream') { liveResDraft=''; liveFpsDraft=''; }
     if(nextMode==='new' && lastModal!=='discovered') { newName=''; newAddress=''; newPort=''; newMode='invite'; }
     if(nextMode==='remark') remarkDraft=next.selected?.remark||'';
     if(nextMode==='edit-address') addressDraft=next.selected?.address||'';
     if(nextMode==='routes') wakeMacDraft=next.selected?.macAddress||'';
     if(nextMode==='host-invite') inviteCopied=false;
+    if(nextMode && lastModal && !next.reducedMotion) {
+      const mEl = $('#p-modal');
+      if (mEl) { mEl.style.animation = 'none'; void mEl.offsetWidth; mEl.style.animation = ''; }
+    }
     lastModal=nextMode;
   }
+  if (next.hostSummary?.inviteLink !== state.hostSummary?.inviteLink) inviteCopied = false;
   if(nextMode==='routes' && next.selected?.macAddress && next.selected.macAddress !== state.selected?.macAddress) wakeMacDraft=next.selected.macAddress;
   if(nextMode==='settings' && next.settingsScope && next.settingsScope !== state.settingsScope) scope=next.settingsScope;
   if(nextMode==='settings' && next.hostTab && next.hostTab !== state.hostTab) hostTab=next.hostTab;
   if(nextMode==='settings' && next.stream && streamDraft) {
-    streamDraft.enginePath = next.stream.enginePath;
+    if (next.stream.enginePath !== state.stream?.enginePath) streamDraft.enginePath = next.stream.enginePath;
     if (next.stream.displayId !== state.stream?.displayId) streamDraft.displayId = next.stream.displayId;
   }
   if(nextMode==='settings' && next.hostSettings && document.activeElement?.id !== 'p-host-port-input' &&
@@ -921,7 +943,7 @@ window.PiuLinkRender = next => {
     hostPortDraft = String(next.hostSettings.customPort || next.hostSettings.port || next.defaultPort || 48989);
   }
   lastMenu=nextMenu;
-  if(inputRevision!==next.inputRevision) { inputRevision=next.inputRevision; if(next.inputAddress) newAddress=next.inputAddress; }
+  if(inputRevision!==next.inputRevision) { inputRevision=next.inputRevision; if(next.inputAddress) { newAddress=next.inputAddress; seen.delete($('#p-modal-content')); } }
   state=next;
   const demo = $('#piulink-demo');
   demo.dataset.piuTheme = state.theme || 'light';
@@ -961,13 +983,14 @@ window.PiuLinkRender = next => {
   modal();
   context();
   $('#p-home').inert=!!nextMode || nextMenu;
+  const tb = $('#p-titlebar'); if (tb) tb.inert = !!nextMode;
   if (focusChanged) {
     if (nextMode) {
       const initial = $('#p-modal [data-action=answer-cancel]') && nextMode==='confirm' ? $('#p-modal [data-action=answer-cancel]') :
-        $('#p-modal input:not([readonly]):not([type=checkbox]), #p-modal select') || $('#p-modal .p-modal-body '+focusable.split(',').join(', #p-modal .p-modal-body ')) || $('#p-modal '+focusable.split(',').join(', #p-modal '));
+        $('#p-modal textarea:not([readonly]), #p-modal input:not([readonly]):not([type=checkbox]), #p-modal select') || $('#p-modal .p-modal-body '+focusable.split(',').join(', #p-modal .p-modal-body ')) || $('#p-modal '+focusable.split(',').join(', #p-modal '));
       initial?.focus({preventScroll:true});
     } else if (nextMenu) $('#p-context [role=menuitem]')?.focus({preventScroll:true});
-    else (findFocus($('#p-home'),opener)||$('#p-feature-menu')||$('#p-home [data-act=new]'))?.focus({preventScroll:true});
+    else (findFocus($('#p-window'),opener)||$('#p-feature-menu')||$('#p-titlebar [data-act=new]'))?.focus({preventScroll:true});
   }
   const nextToast=state.toast||'';
   if (nextToast!==seenToast) {
@@ -977,12 +1000,13 @@ window.PiuLinkRender = next => {
     toast.hidden=!nextToast;
     toast.classList.toggle('is-visible',!!nextToast);
     toast.textContent=nextToast;
-    if (nextToast) toastTimeout=setTimeout(()=>{toast.hidden=true;toast.classList.remove('is-visible');},3400);
+    if (nextToast && !state.reducedMotion) { toast.style.animation='none'; void toast.offsetWidth; toast.style.animation=''; }
+    if (nextToast) toastTimeout=setTimeout(()=>{toast.hidden=true;toast.classList.remove('is-visible');seenToast='';},3400);
   }
 };
 document.addEventListener('click', event => {
   const button=event.target.closest('button[data-action]');
-  if(!button) { if(event.target.id==='p-overlay'||state.menu&&!event.target.closest('#p-context')) msg('close'); return; }
+  if(!button) { if(event.target.id==='p-overlay'||state.menu&&!event.target.closest('#p-context')) { const act=(state.modal==='authorization'&&state.prompt?.waiting)?'cancel-startup':'close'; msg(act); } return; }
   const action=button.dataset.action;
   if(action==='menu') {
     const rect=button.getBoundingClientRect();
@@ -993,7 +1017,8 @@ document.addEventListener('click', event => {
   if(action==='settings-scope') { scope=button.dataset.scope==='host'?'host':'client'; msg('settings-scope',{scope}); modal(); return; }
   if(action==='host-tab') { hostTab=button.dataset.tab||'security'; modal(); return; }
   if(action==='host-toggle-pwd') { hostPwdRevealed=!hostPwdRevealed; modal(); return; }
-  if(action==='host-save-pwd') { msg('host-settings-action',{cmd:'set-password',value:hostPwdDraft}); hostPwdDraft=''; hostPwdRevealed=false; modal(); return; }
+  if(action==='host-save-pwd') { msg('host-settings-action',{cmd:'set-password',value:hostPwdDraft}); hostPwdDraft=''; hostPwdRevealed=false; seen.delete($('#p-modal-content')); modal(); return; }
+  if(action==='reset-engine') { seen.delete($('#p-modal-content')); msg(action,{}); return; }
   if(action==='host-save-port') { msg('host-settings-action',{cmd:'save-host-port',value:hostPortDraft,flag:hostPortCustom}); return; }
   if(action==='host-settings-cmd' || action==='host-device-cmd') { msg('host-settings-action',{cmd:button.dataset.cmd,value:button.dataset.val,...(button.dataset.flag!=null?{flag:button.dataset.flag==='1'}:{})}); return; }
   if(action==='new-mode') { newMode=button.dataset.tab==='manual'?'manual':'invite';modal();return; }
@@ -1002,7 +1027,7 @@ document.addEventListener('click', event => {
   if(action==='app-filter') { filter=button.dataset.filter;modal();return; }
   if(action==='save-settings') { msg(action,{draft:streamDraft});return; }
   if(action==='live-cmd') { msg('live-command',{cmd:button.dataset.cmd,value:button.dataset.val});return; }
-  if(action==='live-apply-mode') { msg('live-command',{cmd:'set-mode',value:($('#p-live-res')?.value||'1920x1080')+'@'+($('#p-live-fps')?.value||'60'),fps:Number($('#p-live-fps')?.value||60)});return; }
+  if(action==='live-apply-mode') { const res=$('#p-live-res')?.value||'1920x1080'; const fps=$('#p-live-fps')?.value||'60'; liveResDraft=''; liveFpsDraft=''; msg('live-command',{cmd:'set-mode',value:res+'@'+fps,fps:Number(fps)});return; }
   if(action==='host-paired-toggle') { msg(action,{id:button.dataset.id,enabled:button.dataset.enabled==='1'});return; }
   if(action==='save-wake-mac') { msg(action,{mac:wakeMacDraft});return; }
   if(action==='save-custom-port') { msg(action,{enabled:customPortEnabled,port:customPortDraft});return; }
@@ -1022,10 +1047,12 @@ document.addEventListener('change', event => {
     msg(event.target.checked ? 'host-invite-enable' : 'host-invite-disable');
     return;
   }
+  if(event.target.id==='p-live-res') { liveResDraft=event.target.value; return; }
+  if(event.target.id==='p-live-fps') { liveFpsDraft=event.target.value; return; }
   if(event.target.id==='p-host-port-custom') {
     hostPortCustom = event.target.checked;
     if(!hostPortCustom) msg('host-settings-action', { cmd: 'save-host-port', value: '', flag: false });
-    else modal();
+    modal();
     return;
   }
   if(event.target.id==='p-host-lang-select') {
@@ -1040,7 +1067,7 @@ document.addEventListener('change', event => {
   if(event.target.id==='p-custom-port-enabled') {
     customPortEnabled=event.target.checked;
     if(!customPortEnabled) msg('save-custom-port',{enabled:false,port:''});
-    else modal();
+    modal();
     return;
   }
   const key=event.target.dataset.setting;
@@ -1100,7 +1127,7 @@ document.addEventListener('submit', event => {
 });
 document.addEventListener('keydown', event => {
   if(event.isComposing) return;
-  if(event.key==='Escape') { event.preventDefault();msg(state.modal||state.menu?'close':'cancel-startup');return; }
+  if(event.key==='Escape') { event.preventDefault(); const act=(state.modal==='authorization'&&state.prompt?.waiting)?'cancel-startup':(state.modal||state.menu?'close':'cancel-startup'); msg(act); return; }
   const surface=state.modal?$('#p-modal'):state.menu?$('#p-context'):null;
   const arrows=state.menu && ['ArrowUp','ArrowDown','Home','End'].includes(event.key);
   if(!surface || (event.key!=='Tab' && !arrows)) return;

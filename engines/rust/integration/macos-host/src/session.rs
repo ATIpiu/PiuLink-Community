@@ -663,6 +663,19 @@ impl Sessions {
         let fingerprint: [u8; 32] = Sha256::digest(&key[..]).into();
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
+        if registry
+            .active
+            .as_ref()
+            .is_some_and(|active| active.stop.load(Ordering::Acquire))
+        {
+            let stopping_active = registry.active.take();
+            drop(registry);
+            if let Some(active) = stopping_active {
+                active.stop();
+            }
+            registry = self.registry.lock().unwrap();
+            registry.reap();
+        }
         ensure!(
             !registry.stopping && registry.active.is_none(),
             "Host is already streaming"
@@ -824,11 +837,9 @@ impl Sessions {
                 registry.last_launch = None;
                 registry.active.take()
             } else {
-                if registry
-                    .last_launch
-                    .as_ref()
-                    .is_some_and(|previous| previous.owner != owner)
-                {
+                if registry.last_launch.as_ref().is_some_and(|previous| {
+                    previous.resumable.load(Ordering::Acquire) && previous.owner != owner
+                }) {
                     return false;
                 }
                 registry.last_launch = None;
@@ -1061,7 +1072,12 @@ impl Session {
             |id| display_available(id, headless, virtual_displays),
             |id| {
                 !headless
-                    && !virtual_displays.is_some_and(|manager| manager.lock().unwrap().contains(id))
+                    && !virtual_displays.is_some_and(|manager| {
+                        manager
+                            .try_lock()
+                            .map(|mut guard| guard.contains(id))
+                            .unwrap_or(false)
+                    })
                     && display_power::display_can_stay_awake(id)
             },
             display_power::PowerAssertion::acquire,
@@ -1120,7 +1136,15 @@ impl Session {
         while Instant::now() < deadline && !self.stop.load(Ordering::Acquire) {
             let (mut socket, peer) = match self.rtsp.accept() {
                 Ok(result) => result,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 }
@@ -1129,8 +1153,11 @@ impl Session {
             if HostAddress::from(peer) != self.remote {
                 continue;
             }
-            socket.set_nonblocking(false)?;
-            socket.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+            if socket.set_nonblocking(false).is_err()
+                || socket.set_write_timeout(Some(REQUEST_TIMEOUT)).is_err()
+            {
+                continue;
+            }
             let until = (Instant::now() + REQUEST_TIMEOUT).min(deadline);
             let (sequence, message) = match read_request(&mut socket, &self.key, until, &self.stop)
             {

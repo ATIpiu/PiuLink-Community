@@ -1111,6 +1111,9 @@ fn eligible(candidate: &dyn Candidate, allow_loopback: bool) -> bool {
 
 fn physical(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
+    if name == "lo" || name == "lo0" || name.starts_with("loopback") {
+        return false;
+    }
     name.starts_with("vethernet (wsl")
         || ![
             "tailscale",
@@ -1140,7 +1143,6 @@ fn physical(name: &str) -> bool {
             "gif",
             "stf",
             "ppp",
-            "lo",
             "wg",
             "dummy",
             "ipsec",

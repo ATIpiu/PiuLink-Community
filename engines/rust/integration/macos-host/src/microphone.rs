@@ -20,7 +20,7 @@ const IDLE: Duration = Duration::from_secs(5);
 const HELPER_STARTUP: Duration = Duration::from_secs(2);
 const HELPER_POLL: Duration = Duration::from_millis(5);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(150);
-const ROUTED_SHUTDOWN_GRACE: Duration = Duration::from_millis(700);
+const ROUTED_SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
 const READY: &[u8] = b"READY\n";
 const DEVICE_LIST_LIMIT: usize = 8192;
 

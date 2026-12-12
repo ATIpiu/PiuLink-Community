@@ -75,6 +75,7 @@ impl VirtualFileCancelSignal {
         }
         if let Ok(slot) = self.wake_target.lock() {
             if let Some(shared) = slot.as_ref() {
+                let _guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
                 shared.1.notify_all();
             }
         }
@@ -365,6 +366,12 @@ impl VirtualFileStream {
                 let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
                 ingest_chunk(self.file_index, self.descriptor.size, &mut st, chunk)?;
                 continue;
+            }
+
+            if self.cancel_signal.is_cancelled() || st.closed {
+                return Err(VirtualFileError::Cancelled {
+                    file_index: self.file_index,
+                });
             }
 
             // Wait for background prefetcher to deliver data, EOF, error, or cancellation.

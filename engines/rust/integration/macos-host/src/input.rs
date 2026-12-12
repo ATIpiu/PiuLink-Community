@@ -205,8 +205,14 @@ pub fn decode_packet(body: &[u8]) -> Option<InputReport> {
             if !keyboard::pl_read_key(body.try_into().ok()?, &mut key) {
                 return None;
             }
+            const MODIFIER_EXTENDED: u8 = 0x10;
+            let code = if (key.code & 0xff) == 0x0d && (key.modifiers & MODIFIER_EXTENDED) != 0 {
+                0x4c // kVK_ANSI_KeypadEnter
+            } else {
+                mac_key(key.code)?
+            };
             Some(InputReport::Key {
-                code: mac_key(key.code)?,
+                code,
                 modifiers: key.modifiers,
                 pressed: !key.release,
             })
@@ -583,7 +589,21 @@ impl Input {
 
     fn text(&self, text: &str) -> io::Result<()> {
         let mut units = [0u16; 2];
+        let mut prev_cr = false;
         for ch in text.chars() {
+            if ch == '\n' && prev_cr {
+                prev_cr = false;
+                continue;
+            }
+            prev_cr = ch == '\r';
+            if matches!(ch, '\r' | '\n' | '\t') {
+                let code = if ch == '\t' { 0x30 } else { 0x24 };
+                let press = Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, true) })?;
+                let release = Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, false) })?;
+                press.post(0);
+                release.post(0);
+                continue;
+            }
             let encoded = ch.encode_utf16(&mut units);
             let press = unicode_event(encoded, true)?;
             let release = unicode_event(encoded, false)?;
@@ -604,7 +624,8 @@ impl Input {
         let press = Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, true) })?;
         let release = Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, false) })?;
         press.post_to_loginwindow(flags)?;
-        release.post_to_loginwindow(flags)
+        let release_flags = if modifier(code) != 0 { 0 } else { flags };
+        release.post_to_loginwindow(release_flags)
     }
 
     pub(crate) fn send_auto_unlock_text(text: &str) -> io::Result<()> {
@@ -637,10 +658,16 @@ impl Input {
             return Ok(());
         }
         let current_modifier = modifier(code);
-        let modifiers = if pressed {
-            self.modifiers(None) | wire_modifiers | current_modifier
+        let modifiers = if current_modifier != 0 {
+            if pressed {
+                self.modifiers(None) | current_modifier
+            } else {
+                self.modifiers(Some(code))
+            }
+        } else if pressed {
+            self.modifiers(None) | wire_modifiers
         } else {
-            self.modifiers(Some(code)) | (wire_modifiers & !current_modifier)
+            self.modifiers(Some(code)) | wire_modifiers
         };
         let mut flags = cg_flags(modifiers);
         if matches!(code, 0x41 | 0x43 | 0x45 | 0x47 | 0x4b..=0x4e | 0x51..=0x59 | 0x5b | 0x5c) {
@@ -754,19 +781,29 @@ impl Input {
                 0,
             )
         })?;
-        if let Some(point) = self.pointer {
-            unsafe { CGEventSetLocation(event.0.as_ptr(), point) };
-        }
+        let at = self.pointer_location()?;
+        unsafe { CGEventSetLocation(event.0.as_ptr(), at) };
         event.post(cg_flags(self.modifiers(None)));
         Ok(())
     }
 
     fn pointer_location(&self) -> io::Result<Point> {
-        if let Some(point) = self.pointer {
-            return Ok(point);
+        let raw = if let Some(point) = self.pointer {
+            point
+        } else {
+            let event = Event::new(unsafe { CGEventCreate(std::ptr::null_mut()) })?;
+            unsafe { CGEventGetLocation(event.0.as_ptr()) }
+        };
+        if let Ok(bounds) = self.display_bounds() {
+            let max_x = (bounds.origin.x + bounds.size.width - 1.0).max(bounds.origin.x);
+            let max_y = (bounds.origin.y + bounds.size.height - 1.0).max(bounds.origin.y);
+            Ok(Point {
+                x: raw.x.clamp(bounds.origin.x, max_x),
+                y: raw.y.clamp(bounds.origin.y, max_y),
+            })
+        } else {
+            Ok(raw)
         }
-        let event = Event::new(unsafe { CGEventCreate(std::ptr::null_mut()) })?;
-        Ok(unsafe { CGEventGetLocation(event.0.as_ptr()) })
     }
 
     fn mouse_event(kind: u32, at: Point, button: u32) -> io::Result<Event> {

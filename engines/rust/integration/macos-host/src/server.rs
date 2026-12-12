@@ -493,7 +493,18 @@ pub(crate) fn run() -> Result<()> {
         ] {
             match listener.accept() {
                 Ok((stream, _)) => host.accept(stream, protocol),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::TimedOut
+                    ) || matches!(
+                        error.raw_os_error(),
+                        Some(libc::EMFILE) | Some(libc::ENFILE)
+                    ) => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -2267,7 +2278,21 @@ impl Host {
             }
             match listener.accept() {
                 Ok((socket, _)) => socket,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::TimedOut
+                    ) || matches!(
+                        error.raw_os_error(),
+                        Some(libc::EMFILE) | Some(libc::ENFILE)
+                    ) =>
+                {
+                    return Ok(());
+                }
                 Err(error) => return Err(error.into()),
             }
         };
@@ -2599,10 +2624,10 @@ impl Host {
     ) -> Result<(u16, Value)> {
         let mut access = self.access.lock().unwrap();
         let protected = self.authority.enabled();
-        if !self.identity.authorized_for_mode(certificate, protected)? {
+        if !self.admitted(certificate)? {
             return Ok((403, json!({"error": "device_not_paired"})));
         }
-        if channel.route == ChannelRoute::Tunnel && !self.authority.route_enabled(channel) {
+        if !self.authority.route_enabled(channel) {
             return Ok((403, json!({"error": "device_authorization_required"})));
         }
         let fallback = self.sessions.configured_display();
@@ -3184,10 +3209,11 @@ impl Host {
         let (method_is_post, path_owned, content_length) = {
             let mut fields = [httparse::EMPTY_HEADER; 48];
             let mut request = httparse::Request::new(&mut fields);
-            ensure!(
-                request.parse(&header)?.is_complete(),
-                "expected complete HTTP request"
-            );
+            let parsed = match request.parse(&header)? {
+                httparse::Status::Complete(n) => n,
+                httparse::Status::Partial => bail!("expected complete HTTP request"),
+            };
+            ensure!(parsed == body_offset, "malformed HTTP header terminator");
             let target = request.path.context("missing path")?;
             let (p, _) = target.split_once('?').unwrap_or((target, ""));
             ensure!(
@@ -3195,12 +3221,19 @@ impl Host {
                     || (request.method == Some("POST") && p == "/piulink/auto-unlock"),
                 "expected GET request"
             );
-            let content_length = request
-                .headers
-                .iter()
-                .find(|h| h.name.eq_ignore_ascii_case("content-length"))
-                .and_then(|h| std::str::from_utf8(h.value).ok())
-                .and_then(|s| s.trim().parse::<usize>().ok());
+            let mut content_length = None;
+            for h in request.headers.iter() {
+                ensure!(
+                    !h.name.eq_ignore_ascii_case("transfer-encoding"),
+                    "Transfer-Encoding not supported"
+                );
+                if h.name.eq_ignore_ascii_case("content-length") {
+                    ensure!(content_length.is_none(), "duplicate Content-Length header");
+                    content_length = std::str::from_utf8(h.value)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<usize>().ok());
+                }
+            }
             (
                 request.method == Some("POST"),
                 target.to_owned(),
@@ -3300,8 +3333,11 @@ impl Host {
                                 .ok()
                                 .flatten()
                         });
-                    let _access = self.access.lock().unwrap();
-                    if !self.admitted(cert)? {
+                    let still_admitted = {
+                        let _access = self.access.lock().unwrap();
+                        self.admitted(cert)?
+                    };
+                    if !still_admitted {
                         (403, String::new())
                     } else if id == Some(crate::applications::DESKTOP) {
                         return reply(stream, "image/png", DESKTOP_ART);
@@ -3643,12 +3679,9 @@ fn read_companion_request(
 
     let mut fields = [httparse::EMPTY_HEADER; 48];
     let mut request = httparse::Request::new(&mut fields);
-    if !request
-        .parse(&wire[..head_end])
-        .map_err(|_| bad_request())?
-        .is_complete()
-    {
-        return Err(bad_request());
+    match request.parse(&wire[..head_end]).map_err(|_| bad_request())? {
+        httparse::Status::Complete(parsed) if parsed == head_end => {}
+        _ => return Err(bad_request()),
     }
     let method = request.method.ok_or_else(bad_request)?.to_owned();
     let path = request.path.ok_or_else(bad_request)?.to_owned();
@@ -3785,23 +3818,28 @@ fn read_companion_bytes(
         status: 408,
         code: "request_timeout",
     };
-    if Instant::now() >= deadline {
-        return Err(timed_out());
-    }
-    match stream.read(buffer) {
-        Ok(count) if count != 0 => Ok(count),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) =>
-        {
-            Err(timed_out())
+    loop {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
         }
-        _ => Err(RequestRejection {
-            status: 400,
-            code: "invalid_request",
-        }),
+        match stream.read(buffer) {
+            Ok(count) if count != 0 => return Ok(count),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(timed_out());
+            }
+            _ => {
+                return Err(RequestRejection {
+                    status: 400,
+                    code: "invalid_request",
+                });
+            }
+        }
     }
 }
 

@@ -4,6 +4,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
 #include <errno.h>
+#include <mach-o/dyld.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -140,8 +141,13 @@ enum { kModeCapacity = 8 };
 
 static BOOL parse_geometry(const char *width, const char *height, const char *fps,
                            Geometry *geometry, unsigned *refresh) {
-    return parse_decimal(width, 3840, &geometry->width) && geometry->width >= 320 && geometry->width % 2 == 0
-        && parse_decimal(height, 2160, &geometry->height) && geometry->height >= 240 && geometry->height % 2 == 0
+    if (!parse_decimal(width, 3840, &geometry->width) || geometry->width % 2 != 0) return NO;
+    if (!parse_decimal(height, 3840, &geometry->height) || geometry->height % 2 != 0) return NO;
+    BOOL landscape = geometry->width >= 320 && geometry->width <= 3840
+        && geometry->height >= 240 && geometry->height <= 2160;
+    BOOL portrait = geometry->width >= 240 && geometry->width <= 2160
+        && geometry->height >= 320 && geometry->height <= 3840;
+    return (landscape || portrait)
         && parse_decimal(fps, 240, refresh) && *refresh >= 24;
 }
 
@@ -274,7 +280,17 @@ static BOOL verified_catalog(CGDirectDisplayID display, Geometry initial, unsign
 static BOOL check_from_observer(CGDirectDisplayID display, Geometry initial, unsigned fps) {
     // The creating process can have a stale Quartz mode cache for its new
     // display. An independent process verifies the actual WindowServer modes.
-    NSURL *executable = NSBundle.mainBundle.executableURL;
+    uint32_t path_size = 0;
+    _NSGetExecutablePath(NULL, &path_size);
+    if (path_size == 0 || path_size > 4096) return NO;
+    char *raw_path = calloc(path_size, 1);
+    if (!raw_path) return NO;
+    NSURL *executable = nil;
+    if (_NSGetExecutablePath(raw_path, &path_size) == 0) {
+        NSString *ns_path = [NSString stringWithUTF8String:raw_path];
+        if (ns_path) executable = [NSURL fileURLWithPath:ns_path];
+    }
+    free(raw_path);
     if (executable == nil) return NO;
     NSTask *observer = [[NSTask alloc] init];
     observer.executableURL = executable;

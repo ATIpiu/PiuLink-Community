@@ -46,6 +46,9 @@ pub(crate) fn usable(ip: IpAddr) -> bool {
 
 pub(crate) fn physical(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
+    if name == "lo" || name == "lo0" || name.starts_with("loopback") {
+        return false;
+    }
     name.starts_with("vethernet (wsl")
         || ![
             "tailscale",
@@ -75,7 +78,6 @@ pub(crate) fn physical(name: &str) -> bool {
             "gif",
             "stf",
             "ppp",
-            "lo",
             "wg",
             "dummy",
             "ipsec",
@@ -408,7 +410,22 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
                 }
             }
         }
-        out.ipv6.sort_by_key(|entry| u8::from(!is_global_ipv6(entry.ip)));
+        let iface_rank = |name: &str| -> u8 {
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("en") {
+                0
+            } else if lower.starts_with("pdp_ip") {
+                2
+            } else {
+                1
+            }
+        };
+        out.ipv4
+            .sort_by(|a, b| (iface_rank(&a.name), &a.name, a.ip).cmp(&(iface_rank(&b.name), &b.name, b.ip)));
+        out.ipv6.sort_by(|a, b| {
+            (u8::from(!is_global_ipv6(a.ip)), iface_rank(&a.name), &a.name, a.ip)
+                .cmp(&(u8::from(!is_global_ipv6(b.ip)), iface_rank(&b.name), &b.name, b.ip))
+        });
         out
     }
 }

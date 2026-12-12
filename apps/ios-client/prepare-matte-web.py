@@ -582,6 +582,51 @@ function openAppsModal(uuid) {
     background: rgba(144, 195, 205, 0.16);
     color: var(--accent);
   }
+  #piulink-app[data-piu-theme="system"] #p-window::before { background: rgba(18, 30, 36, 0.72); }
+  #piulink-app[data-piu-theme="system"] #p-modal { background: rgba(24, 38, 46, 0.88); color: var(--ink); }
+  #piulink-app[data-piu-theme="system"] .p-modal-group,
+  #piulink-app[data-piu-theme="system"] .p-hero-card-mobile { background: rgba(34, 52, 60, 0.78); border-color: var(--piu-glass-edge); color: var(--ink); }
+  #piulink-app[data-piu-theme="system"] .p-field,
+  #piulink-app[data-piu-theme="system"] select { background: rgba(18, 30, 36, 0.86); color: var(--ink); border-color: var(--piu-glass-edge); }
+  #piulink-app[data-piu-theme="system"] .p-brand-btn,
+  #piulink-app[data-piu-theme="system"] .p-top-icon,
+  #piulink-app[data-piu-theme="system"] .p-top-new,
+  #piulink-app[data-piu-theme="system"] .p-secondary { background: rgba(255, 255, 255, 0.08); color: var(--ink); border-color: var(--piu-glass-edge); }
+  #piulink-app.p-solid[data-piu-theme="system"] #p-window::before { background: #142228; }
+  #piulink-app.p-solid[data-piu-theme="system"] #p-modal { background: #1c2d34; }
+  #piulink-app.p-solid[data-piu-theme="system"] .p-modal-group,
+  #piulink-app.p-solid[data-piu-theme="system"] .p-hero-card-mobile { background: #22343c; }
+}
+#piulink-app.p-solid[data-piu-theme="dark"] #p-window::before { background: #142228; }
+#piulink-app.p-solid[data-piu-theme="dark"] #p-modal { background: #1c2d34; }
+#piulink-app.p-solid[data-piu-theme="dark"] .p-modal-group,
+#piulink-app.p-solid[data-piu-theme="dark"] .p-hero-card-mobile { background: #22343c; }
+/* 1:1 Toast animation preserving translateX(-50%) centering and safe-area modal inset */
+@keyframes p-toast-in {
+  from { opacity: 0; transform: translate(-50%, 16px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+#piulink-app #p-toast { animation: p-toast-in .18s both; }
+#piulink-app #p-overlay {
+  padding-top: max(12px, calc(10px + var(--safe-top, env(safe-area-inset-top, 0px))));
+  padding-bottom: max(14px, calc(14px + var(--safe-bottom, env(safe-area-inset-bottom, 0px))));
+  padding-left: max(10px, env(safe-area-inset-left, 0px));
+  padding-right: max(10px, env(safe-area-inset-right, 0px));
+}
+#piulink-app #p-topbar,
+#piulink-app #p-home-scroll {
+  padding-left: max(18px, env(safe-area-inset-left, 0px));
+  padding-right: max(18px, env(safe-area-inset-right, 0px));
+}
+@media (prefers-reduced-motion: reduce) {
+  #piulink-app *, #piulink-app *::before, #piulink-app *::after {
+    animation: none !important; transition: none !important;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  #piulink-app #p-window::before, #piulink-app #p-modal, #piulink-app .p-glass-screen {
+    -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
+  }
 }
 """
     return html.replace("</style>", preview_style + "</style>", 1)
@@ -623,7 +668,7 @@ def add_matte_resource(repo: Path, checkout: Path, app_store: bool = False) -> N
     pattern = r"'\${esc\((.*?)\)}'"
     html, _ = re.subn(pattern, rf"${{iosMatteArg(\1)}}", html)
     # Compact icon buttons need their own labels for VoiceOver and keyboard navigation.
-    if 'class="p-top-new" type="button"' in html:
+    if 'class="p-top-new" type="button"' in html and 'class="p-top-new" type="button" aria-label=' not in html:
         html = html.replace('class="p-top-new" type="button"', 'class="p-top-new" aria-label="新连接" type="button"')
     html = html.replace('class="p-icon-button" type="button" onclick="closeModal()"',
                         'class="p-icon-button" aria-label="关闭" type="button" onclick="closeModal()"')

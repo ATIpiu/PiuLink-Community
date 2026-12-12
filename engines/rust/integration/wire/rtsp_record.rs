@@ -60,6 +60,9 @@ pub fn open_checked(key: &[u8], host: bool, msg: &mut [u8]) -> Result<(), OpenEr
         Ordering::Equal => {}
     }
     let seq = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+    if seq == 0 {
+        return Err(OpenError::Authentication);
+    }
     let cipher = Aes128Gcm::new_from_slice(key).map_err(|_| OpenError::Authentication)?;
     cipher
         .decrypt_in_place_detached(

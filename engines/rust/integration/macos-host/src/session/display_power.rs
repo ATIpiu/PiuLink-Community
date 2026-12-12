@@ -138,6 +138,28 @@ pub(crate) fn screen_locked() -> bool {
     unsafe { session.get(c"CGSSessionScreenIsLocked") == Some(kCFBooleanTrue) }
 }
 
+pub(crate) fn console_screen_locked() -> bool {
+    let Some(session) = OwnedCf::new(unsafe { CGSessionCopyCurrentDictionary() }) else {
+        return false;
+    };
+    let Some(user) = session.get(c"kCGSSessionUserIDKey") else {
+        return false;
+    };
+    if user.is_null() {
+        return false;
+    }
+    let mut uid = 0i64;
+    const SINT64: isize = 4;
+    unsafe {
+        session.get(c"kCGSSessionOnConsoleKey") == Some(kCFBooleanTrue)
+            && session.get(c"kCGSessionLoginDoneKey") == Some(kCFBooleanTrue)
+            && session.get(c"CGSSessionScreenIsLocked") == Some(kCFBooleanTrue)
+            && CFGetTypeID(user) == CFNumberGetTypeID()
+            && CFNumberGetValue(user, SINT64, &mut uid) != 0
+            && uid == i64::from(libc::geteuid())
+    }
+}
+
 pub(crate) fn wake_display() -> bool {
     let now = Instant::now();
     {

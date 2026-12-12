@@ -859,7 +859,7 @@ impl Authority {
             .iter()
             .find(|item| item.certificate == entry.channel.owner);
         let key_cert_mismatch = by_key.is_some_and(|item| item.certificate != entry.channel.owner);
-        let cert_taken_by_other_key = by_key.is_none() && by_cert.is_some();
+        let cert_taken_by_other_key = by_cert.is_some_and(|item| item.key != key);
         let is_new = by_key.is_none() && by_cert.is_none();
         let device = Device {
             key,
@@ -872,12 +872,13 @@ impl Authority {
                 .is_some_and(|item| !key_cert_mismatch && !cert_taken_by_other_key && item.trusted),
         };
         let allow_rebind = (key_cert_mismatch
+            && !cert_taken_by_other_key
             && (proof.password.is_some() || (proof.request_approval && entry.allow_approval)))
             || (cert_taken_by_other_key && proof.request_approval && entry.allow_approval);
         if let Some(status) = state.binding_status(&device, allow_rebind) {
             return Ok(Outcome::reject(status));
         }
-        if is_new
+        if (is_new || (!device.trusted && proof.invitation.is_some()))
             && (entry.channel.route != ChannelRoute::Lan
                 || !proof.direct_address
                 || proof.invitation.is_some())
@@ -895,7 +896,7 @@ impl Authority {
         if proof.request_approval
             && (entry.allow_approval || (proof.password.is_none() && entry.invitation.is_some()))
         {
-            entry.expires = entry.expires.min(Instant::now() + APPROVAL_LIFETIME);
+            entry.expires = Instant::now() + APPROVAL_LIFETIME;
             let approval = Approval {
                 id: challenge.id,
                 name: device.name.clone(),

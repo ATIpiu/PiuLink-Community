@@ -404,7 +404,7 @@ html, body, #main {
 }
 #piulink-demo .p-settings-trigger:hover { background: var(--piu-glass-hover); }
 .p-settings-popover {
-  position: absolute; right: 0; top: 100%; z-index: 45;
+  position: absolute; right: 0; top: 100%; z-index: 25;
   width: 248px; padding: 7px; border-radius: var(--piu-radius-menu);
   background: var(--piu-surface-elevated);
   border: 1px solid var(--piu-glass-edge);
@@ -1461,11 +1461,33 @@ html, body, #main {
 #piulink-demo.p-solid #p-modal, #piulink-demo.p-solid #p-context, #piulink-demo.p-solid .p-settings-popover {
   background: #f5f9f8; -webkit-backdrop-filter: none; backdrop-filter: none;
 }
+#piulink-demo.p-solid #p-feature-menu,
+#piulink-demo.p-solid #p-toast { -webkit-backdrop-filter: none; backdrop-filter: none; }
 #piulink-demo.p-solid[data-piu-theme="dark"] #p-modal,
 #piulink-demo.p-solid[data-piu-theme="dark"] #p-context,
 #piulink-demo.p-solid[data-piu-theme="dark"] .p-settings-popover { background: #1c2d34; }
+@media (prefers-color-scheme: dark) {
+  #piulink-demo.p-solid[data-piu-theme="system"] #p-window::before { background: #142228; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  #piulink-demo.p-solid[data-piu-theme="system"] .p-hero-card,
+  #piulink-demo.p-solid[data-piu-theme="system"] .p-host-home-card,
+  #piulink-demo.p-solid[data-piu-theme="system"] .p-empty,
+  #piulink-demo.p-solid[data-piu-theme="system"] .p-device-card,
+  #piulink-demo.p-solid[data-piu-theme="system"] .p-device-group,
+  #piulink-demo.p-solid[data-piu-theme="system"] .p-modal-group { background: #22343c; }
+  #piulink-demo.p-solid[data-piu-theme="system"] #p-modal,
+  #piulink-demo.p-solid[data-piu-theme="system"] #p-context,
+  #piulink-demo.p-solid[data-piu-theme="system"] .p-settings-popover { background: #1c2d34; }
+}
+.p-connection-row { display: flex; align-items: center; gap: 8px; }
+.p-connection-row > .p-list-item { flex: 1; min-width: 0; }
+.p-star-btn.is-fav { color: var(--brand); }
 #piulink-demo.p-reduced-motion *, #piulink-demo.p-reduced-motion *::before, #piulink-demo.p-reduced-motion *::after {
   animation: none !important; transition: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  #piulink-demo *, #piulink-demo *::before, #piulink-demo *::after {
+    animation: none !important; transition: none !important;
+  }
 }
 
 @keyframes p-matte-spin { to { transform: rotate(360deg); } }

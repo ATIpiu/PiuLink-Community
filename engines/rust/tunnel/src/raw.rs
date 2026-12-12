@@ -17,7 +17,8 @@ use zeroize::Zeroizing;
 
 pub const MAGIC: u8 = 0x21;
 pub const DEFAULT_PORTS: [u16; 4] = [48998, 48999, 49000, 49010];
-const HEADER_LEN: usize = 20;
+pub const HEADER_LEN: usize = 20;
+pub const MIN_WIRE_LEN: usize = HEADER_LEN + 16;
 const MAX_PART: usize = 1100;
 const MAX_PARTS: usize = 60;
 const MAX_DATAGRAM: usize = 65_507;
@@ -111,10 +112,22 @@ fn direction(key: &Hkdf<Sha256>, tag: &[u8]) -> (Aes256Gcm, [u8; 4]) {
 
 impl Sender {
     pub fn enqueue(&self, queue: &tokio::sync::mpsc::Sender<Vec<u8>>, port: u16, data: &[u8]) {
-        let Some(fragments) = self.encode(port, data) else { return };
-        // Reserve the entire datagram before exposing any fragments to the writer.
-        let count = fragments.len();
+        if !self.allowed.contains(&port) || data.len() > MAX_DATAGRAM {
+            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let count = data.len().div_ceil(MAX_PART).max(1);
+        if count > MAX_PARTS {
+            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Reserve queue capacity BEFORE encoding so sequence numbers do not advance and
+        // AES-GCM CPU is not burned on congested drops.
         let Ok(permits) = queue.try_reserve_many(count) else {
+            self.counters.dropped.fetch_add(count as u64, Ordering::Relaxed);
+            return;
+        };
+        let Some(fragments) = self.encode(port, data) else {
             self.counters.dropped.fetch_add(count as u64, Ordering::Relaxed);
             return;
         };
@@ -203,6 +216,9 @@ impl Receiver {
         if !self.allowed.contains(&port) || !(1..=MAX_PARTS).contains(&count) || index >= count {
             return None;
         }
+        if !self.replay.check(seq) {
+            return None;
+        }
         let data = self
             .cipher
             .decrypt(
@@ -274,6 +290,14 @@ impl Replay {
             highest: 0,
             seen: [0; 4096],
         }
+    }
+
+    fn check(&self, seq: u64) -> bool {
+        if seq == 0 || self.highest.saturating_sub(seq) >= self.seen.len() as u64 {
+            return false;
+        }
+        let slot = seq as usize % self.seen.len();
+        self.seen[slot] != seq
     }
 
     fn add(&mut self, seq: u64) -> bool {

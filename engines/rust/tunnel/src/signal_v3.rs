@@ -410,6 +410,7 @@ pub struct SignalV3Client {
     key: [u8; 32],
     role: Role,
     seq: AtomicU32,
+    send_lock: tokio::sync::Mutex<()>,
     stopping: Arc<AtomicBool>,
 }
 
@@ -429,6 +430,7 @@ impl SignalV3Client {
             key,
             role,
             seq: AtomicU32::new(0),
+            send_lock: tokio::sync::Mutex::new(()),
             stopping,
         })
     }
@@ -460,6 +462,8 @@ impl SignalV3Client {
         kind: &str,
         body_val: &T,
     ) -> Result<SignalAck, SignalError> {
+        // Serialize outbound signaling so env.seq strictly matches HTTP arrival order.
+        let _send_guard = self.send_lock.lock().await;
         if self.stopping.load(Ordering::Acquire) {
             return Err(SignalError::Cancelled);
         }
@@ -485,6 +489,8 @@ impl SignalV3Client {
             let mut last_peer_env_seq = 0u32;
             let mut seen_any_v3 = false;
             while !this.stopping.load(Ordering::Acquire) {
+                let poll_started = std::time::Instant::now();
+                let before_seq = after_seq;
                 match this
                     .transport
                     .poll_signals(&this.id, &this.ticket, after_seq, 3000)
@@ -498,6 +504,7 @@ impl SignalV3Client {
                         if batch.peer_mode == PeerMode::V3 {
                             seen_any_v3 = true;
                         }
+                        let had_events = !batch.events.is_empty();
                         for (seq, env) in batch.events {
                             if !env.verify(&this.key, &this.id, peer_role) {
                                 continue;
@@ -531,6 +538,14 @@ impl SignalV3Client {
                                 if tx.send(ev).is_err() {
                                     return;
                                 }
+                            }
+                        }
+                        // Prevent a tight 0ms HTTP storm if all returned events failed verification.
+                        if had_events && after_seq == before_seq {
+                            let min_pace = Duration::from_millis(200);
+                            let elapsed = poll_started.elapsed();
+                            if elapsed < min_pace {
+                                tokio::time::sleep(min_pace - elapsed).await;
                             }
                         }
                     }

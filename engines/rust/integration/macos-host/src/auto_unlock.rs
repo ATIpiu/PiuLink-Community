@@ -54,6 +54,7 @@ impl GuardState {
 
     fn finish(&mut self) {
         self.in_progress = false;
+        self.last_attempt = Some(Instant::now());
     }
 }
 
@@ -75,11 +76,11 @@ impl Drop for ActiveGuard {
 pub(crate) fn valid_credential(credential: &str) -> bool {
     !credential.is_empty()
         && credential.encode_utf16().count() <= MAX_CREDENTIAL_CHARS
-        && !credential.contains('\0')
+        && !credential.chars().any(char::is_control)
 }
 
 pub(crate) fn can_auto_unlock() -> bool {
-    crate::session::display_power::screen_locked()
+    crate::session::display_power::console_screen_locked()
 }
 
 pub(crate) fn trigger(credential: Zeroizing<String>) -> Outcome {
@@ -125,7 +126,8 @@ fn run_sequence(credential: Zeroizing<String>) {
             return;
         }
         // Shift wakes the lock screen UI without typing a character or re-sleeping like Escape.
-        if let Err(err) = crate::input::Input::send_auto_unlock_key(KVK_SHIFT, 0) {
+        const CG_SHIFT_FLAG: u64 = 1 << 17;
+        if let Err(err) = crate::input::Input::send_auto_unlock_key(KVK_SHIFT, CG_SHIFT_FLAG) {
             eprintln!("Auto-unlock wake key could not be delivered: {err}");
             return;
         }
