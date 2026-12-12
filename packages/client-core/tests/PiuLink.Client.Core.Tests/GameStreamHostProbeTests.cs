@@ -92,6 +92,28 @@ internal static class GameStreamHostProbeTests
         if (UnixQtIdentity.FindPairedHost(qt, endpoint) is not null)
             throw new Exception("An ambiguous legacy Qt endpoint must not choose a host identity.");
 
+        var withStaleBackup = new Dictionary<string, string>
+        {
+            ["hosts/1/uuid"] = hostId, ["hosts/1/srvcert"] = serverCertificate.ExportCertificatePem(),
+            ["hosts/1/manualaddress"] = endpoint.Host, ["hosts/1/manualport"] = endpoint.Port.ToString(),
+            ["hosts/size"] = "1",
+            ["hostsbackup/1/uuid"] = Guid.NewGuid().ToString("D"), ["hostsbackup/1/srvcert"] = serverCertificate.ExportCertificatePem(),
+            ["hostsbackup/1/manualaddress"] = endpoint.Host, ["hostsbackup/1/manualport"] = endpoint.Port.ToString(),
+            ["hostsbackup/size"] = "1"
+        };
+        if (UnixQtIdentity.FindPairedHost(withStaleBackup, endpoint) != Guid.Parse(hostId))
+            throw new Exception("Live hosts/ entries must take precedence over stale hostsbackup/ entries.");
+
+        var backupOnly = new Dictionary<string, string>
+        {
+            ["hosts/size"] = "0",
+            ["hostsbackup/1/uuid"] = hostId, ["hostsbackup/1/srvcert"] = serverCertificate.ExportCertificatePem(),
+            ["hostsbackup/1/manualaddress"] = endpoint.Host, ["hostsbackup/1/manualport"] = endpoint.Port.ToString(),
+            ["hostsbackup/size"] = "1"
+        };
+        if (UnixQtIdentity.FindPairedHost(backupOnly, endpoint) != Guid.Parse(hostId))
+            throw new Exception("When hosts/ is empty, recovery must fall back to hostsbackup/.");
+
         (X509Certificate2, byte[]?) ReadIdentity(string id)
         {
             if (id != hostId) throw new Exception("Looked up credentials for a different host.");

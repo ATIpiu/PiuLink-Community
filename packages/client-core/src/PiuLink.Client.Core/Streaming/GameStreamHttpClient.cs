@@ -76,8 +76,34 @@ public sealed class GameStreamHttpClient
         var hdr = enableHdr ? "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0" : "";
         var query = $"appid={app.Id}&mode={width}x{height}x{fps}&additionalStates=1&sops=1&rikey={Convert.ToHexString(key)}&rikeyid={System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(iv.AsSpan(0, 4))}{hdr}&localAudioPlayMode={(playAudioOnHost ? 1 : 0)}&surroundAudioInfo=196610&remoteControllersBitmap=1&gcmap=1&gcpersist=1&piulinkPrepared={PreparedRequests.GetValueOrDefault(_endpoint.Host, "")}";
         var verb = info.CurrentGame == app.Id ? "resume" : "launch";
-        var xml = await GetAsync(true, info.HttpsPort, verb, query, token);
-        var success = Optional(xml, verb == "launch" ? "gamesession" : "resume");
+        string xml;
+        string? success;
+        if (verb == "resume")
+        {
+            try
+            {
+                xml = await GetAsync(true, info.HttpsPort, "resume", query, token);
+                success = Optional(xml, "resume");
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable)
+            {
+                xml = string.Empty;
+                success = null;
+            }
+            if (success is null || success == "0")
+            {
+                try { await GetAsync(true, info.HttpsPort, "cancel", null, token); }
+                catch (Exception ex) when (ex is IOException or HttpRequestException) { }
+                verb = "launch";
+                xml = await GetAsync(true, info.HttpsPort, "launch", query, token);
+                success = Optional(xml, "gamesession");
+            }
+        }
+        else
+        {
+            xml = await GetAsync(true, info.HttpsPort, "launch", query, token);
+            success = Optional(xml, "gamesession");
+        }
         if (success is null || success == "0") throw new InvalidOperationException($"Sunshine {verb} rejected the {appName} session.");
         return new(_endpoint.Host, info.AppVersion, info.GfeVersion, Optional(xml, "sessionUrl0"), info.CodecSupport, key, iv);
     }

@@ -1361,6 +1361,20 @@ public sealed partial class MainWindow : Window
 
     private async Task DisconnectMacHostTunnelsAsync(HostProfile host)
     {
+        if (IsClientStreamActive)
+        {
+            var proc = activeClientStreamProcess;
+            DisconnectActiveClientStream();
+            if (proc is { HasExited: false })
+            {
+                try
+                {
+                    using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(900));
+                    await proc.WaitForExitAsync(grace.Token);
+                }
+                catch (Exception error) when (error is OperationCanceledException or InvalidOperationException) { }
+            }
+        }
         foreach (var invite in MacHostInvites(host)) await HostEndpoint.DisconnectInviteAsync(invite);
         pendingPermit = null;
         status.Text = "已断开 P2P 连接。";

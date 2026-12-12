@@ -623,7 +623,7 @@ function settings() {
         toggle('audioOnHost','两端同时播放声音',s.audioOnHost)+
         toggle('muteOnBlur','切到其他窗口时静音',s.muteOnBlur)+
         toggle('desktopMouse','桌面鼠标模式',s.desktopMouse)+
-        choice('captureSystemKeys','捕获系统快捷键',s.captureSystemKeys || 'fullscreen',[['never','从不捕获'],['fullscreen','仅全屏时捕获'],['always','始终捕获']],'控制 Alt+Tab、Command/Win 等系统热键何时透传给远程主机')+
+        choice('captureSystemKeys','捕获系统快捷键',s.captureSystemKeys || 'fullscreen',[['never','从不捕获'],['fullscreen','仅全屏时捕获'],['always','始终捕获']],'控制 Alt+Tab、Command/Win 等系统热键何时透传给远程主机；macOS 全屏捕获 Cmd+Tab 需在「系统设置 → 隐私与安全性 → 辅助功能」中授予 PiuLinkStream 权限')+
         choice('hostMicrophone','主机麦克风后端',s.hostMicrophone || 'auto',[['auto','主机默认'],['usbip','USB/IP 麦克风'],['wasapi','Windows 虚拟音频']])+
         toggle('autoMicrophoneOnDemand','按需自动开启麦克风',!!s.autoMicrophoneOnDemand,'检测到远端应用请求录音时自动开启本机麦克风透传')+
         choice('hostGamepad','主机手柄类型',s.hostGamepad || 'default',[['default','主机默认'],['ds5','DualSense（USB/IP）'],['ds4','DualShock 4'],['x360','Xbox 360']])+

@@ -106,7 +106,9 @@ internal static class QtCompanionIdentity
         if (location.ExecutablePath != null && File.Exists(Path.Combine(Path.GetDirectoryName(location.ExecutablePath)!, "portable.dat")))
             throw new IOException("便携 Qt 配置不受当前客户端支持，请使用完整安装包。");
         using var settings = Registry.CurrentUser.OpenSubKey(@"Software\Moonlight Game Streaming Project\Moonlight");
-        using var hosts = settings?.OpenSubKey("hostsbackup") ?? settings?.OpenSubKey("hosts");
+        using var liveHosts = settings?.OpenSubKey("hosts");
+        using var backupHosts = (liveHosts is null || liveHosts.SubKeyCount == 0) ? settings?.OpenSubKey("hostsbackup") : null;
+        var hosts = (liveHosts is { SubKeyCount: > 0 }) ? liveHosts : backupHosts ?? liveHosts;
         var pinnedHosts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var name in hosts?.GetSubKeyNames() ?? []) {
             using var entry = hosts!.OpenSubKey(name);

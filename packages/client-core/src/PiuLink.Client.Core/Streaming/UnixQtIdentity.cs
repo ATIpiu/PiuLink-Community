@@ -76,7 +76,9 @@ internal static class UnixQtIdentity
     }
 
     private static string HostGroup(Dictionary<string, string> values) =>
-        values.GetValueOrDefault("hostsbackup/size", "0") != "0" ? "hostsbackup/" : "hosts/";
+        values.GetValueOrDefault("hosts/size", "0") != "0" ? "hosts/"
+        : values.GetValueOrDefault("hostsbackup/size", "0") != "0" ? "hostsbackup/"
+        : "hosts/";
 
     private static Dictionary<string, string> ReadLinux(string home)
     {

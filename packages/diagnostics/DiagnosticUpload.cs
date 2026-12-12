@@ -268,8 +268,11 @@ internal static class DiagnosticUpload
             cleaned.Any(c => char.IsControl(c) && c is not ('\n' or '\t')))
             throw new ArgumentException("请将问题描述控制在 500 字以内，并删除不可显示的控制字符。");
         var finalDescription = AttachDeviceSummary(string.IsNullOrEmpty(cleaned) ? null : cleaned);
-        var events = await Task.Run(Collect).ConfigureAwait(false);
-        return JsonSerializer.SerializeToElement(new { schema = 1, platform, version = Version, description = finalDescription, events }, Json);
+        var events = (await Task.Run(Collect).ConfigureAwait(false)).ToList();
+        var payloadObj = new { schema = 1, platform, version = Version, description = finalDescription, events };
+        while (events.Count > 1 && JsonSerializer.SerializeToUtf8Bytes(payloadObj, Json).Length > 16384)
+            events.RemoveAt(0);
+        return JsonSerializer.SerializeToElement(payloadObj, Json);
     }
 
     internal static string Preview(JsonElement report) =>

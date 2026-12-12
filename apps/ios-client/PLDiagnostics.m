@@ -223,15 +223,32 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
     [confirm addAction:[UIAlertAction actionWithTitle:@"上传" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         NSString *entered = form.textFields.firstObject.text ?: @"";
         NSString *description = [entered stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        NSArray *events = [NSUserDefaults.standardUserDefaults arrayForKey:EventsKey] ?: @[];
-        NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        if (description.length > 500) {
+            UIAlertController *tooLong = [UIAlertController alertControllerWithTitle:@"无法上传"
+                message:@"请将描述控制在 500 字以内。" preferredStyle:UIAlertControllerStyleAlert];
+            [tooLong addAction:[UIAlertAction actionWithTitle:@"返回编辑" style:UIAlertActionStyleDefault handler:^(UIAlertAction *retry) {
+                showUploadForm(owner, entered);
+            }]];
+            dispatch_async(dispatch_get_main_queue(), ^{ if (owner.view.window) [owner presentViewController:tooLong animated:YES completion:nil]; });
+            return;
+        }
+        NSMutableArray *events;
+        @synchronized (PLReporter.class) {
+            events = [([NSUserDefaults.standardUserDefaults arrayForKey:EventsKey] ?: @[]) mutableCopy];
+        }
+        NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.0.0";
         NSMutableDictionary *payload = [@{@"schema":@1, @"platform":@"ios", @"version":version, @"events":events} mutableCopy];
         payload[@"description"] = descriptionWithEnvironment(description);
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
             [NSURL URLWithString:@"https://atipiu.org:8443/piulink/v1/diagnostics"]];
         req.HTTPMethod = @"POST";
         req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-        if (description.length > 500 || !req.HTTPBody || req.HTTPBody.length > 16384) {
+        while (req.HTTPBody && req.HTTPBody.length > 16384 && events.count > 1) {
+            [events removeObjectAtIndex:0];
+            payload[@"events"] = events;
+            req.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        }
+        if (!req.HTTPBody || req.HTTPBody.length > 16384) {
             UIAlertController *tooLong = [UIAlertController alertControllerWithTitle:@"无法上传"
                 message:@"请将描述控制在 500 字以内，并缩短描述以符合报告大小限制。" preferredStyle:UIAlertControllerStyleAlert];
             [tooLong addAction:[UIAlertAction actionWithTitle:@"返回编辑" style:UIAlertActionStyleDefault handler:^(UIAlertAction *retry) {
