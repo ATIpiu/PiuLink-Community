@@ -588,6 +588,7 @@ function settings() {
       '<div class="p-inline-actions">' +
       withAction('updates', upd.hasOffered ? '下载更新' : '检查更新', 'RefreshCw', 'p-btn p-primary', disabled(state.busy)) +
       (upd.hasOffered ? withAction('choose-update-base', '选择旧安装包', 'Folder', 'p-btn p-secondary', disabled(state.busy)) : '') +
+      withAction('open-website', '前往官网下载', 'Globe', 'p-btn p-secondary') +
       '</div>');
   }
   else if (tab === 'community') body = community();

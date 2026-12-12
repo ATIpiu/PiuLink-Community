@@ -48,6 +48,7 @@ use crate::window::{files, qr_import, wide};
 const EMBEDDED_ICO: &[u8] = include_bytes!("../../../../assets/brand/exports/windows/piulink-host.ico");
 
 const URL_GITHUB_REPO: &str = "https://github.com/ATIpiu/PiuLink-Community";
+const URL_OFFICIAL_DOWNLOAD: &str = "https://blog.atipiu.org/piulink/";
 const URL_QQ_GROUP: &str = "https://blog.atipiu.org/community/";
 const URL_GITHUB_ISSUES: &str = "https://github.com/ATIpiu/PiuLink-Community/issues/new/choose";
 const URL_BLOG: &str = "https://blog.atipiu.org/";
@@ -6183,6 +6184,12 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                         "下载增量更新"
                                     }
                                 }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-btn p-secondary",
+                                onclick: move |_| open_external_url(URL_OFFICIAL_DOWNLOAD),
+                                "前往官网下载"
                             }
                         }
                     }

@@ -314,4 +314,5 @@
     <string name="settings_auto_unlock_choose_host">選擇要配置的主機</string>
     <string name="settings_auto_unlock_status_saved">已配置</string>
     <string name="settings_auto_unlock_status_unset">未設置</string>
+    <string name="update_open_website">前往官網下載</string>
 </resources>

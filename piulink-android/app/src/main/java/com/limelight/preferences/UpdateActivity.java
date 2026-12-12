@@ -33,6 +33,15 @@ public class UpdateActivity extends ThemedActivity {
         ((TextView)findViewById(R.id.installedVersion)).setText(getString(R.string.update_installed_version, BuildConfig.VERSION_NAME));
         status = findViewById(R.id.updateStatus);
         action = findViewById(R.id.updateAction);
+        android.view.View website = findViewById(R.id.updateWebsite);
+        if (website != null) {
+            website.setOnClickListener(v -> {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://blog.atipiu.org/piulink/")));
+                } catch (Exception ignored) {
+                }
+            });
+        }
         if (!installStatus(getIntent())) check();
     }
     private void busy(String text) { status.setText(text); findViewById(R.id.updateBusy).setVisibility(android.view.View.VISIBLE); action.setVisibility(android.view.View.GONE); }

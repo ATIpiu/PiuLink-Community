@@ -569,6 +569,7 @@
     <string name="check_for_update">检查更新</string>
     <string name="update_failed">更新未完成：%1$s</string>
     <string name="update_retry">重新检查</string>
+    <string name="update_open_website">前往官网下载</string>
     <string name="update_checking">正在检查 GitHub 发布版本…</string>
     <string name="update_current">当前已是最新版本。</string>
     <string name="update_available">发现 %1$s 版，将复用当前 APK 中相同的内容。</string>

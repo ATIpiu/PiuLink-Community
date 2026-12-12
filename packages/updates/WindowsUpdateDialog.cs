@@ -27,7 +27,12 @@ internal static class WindowsUpdateDialog
                 MessageBoxButton.YesNo, primaryLabel: "打开安装程序") == MessageBoxResult.Yes)
                 Process.Start(new ProcessStartInfo(file.Path) { UseShellExecute = true });
         }
-        catch (Exception ex) { DesktopDialog.Show(owner, ex.Message, "更新未完成", image: MessageBoxImage.Error); }
+        catch (Exception ex)
+        {
+            if (DesktopDialog.Show(owner, ex.Message + "\n\n也可以直接前往官网手动下载最新安装包。", "更新未完成",
+                MessageBoxButton.YesNo, MessageBoxImage.Error, primaryLabel: "前往官网下载") == MessageBoxResult.Yes)
+                Process.Start(new ProcessStartInfo("https://blog.atipiu.org/piulink/") { UseShellExecute = true });
+        }
         finally { button.Content = label; button.IsEnabled = true; }
     }
 }

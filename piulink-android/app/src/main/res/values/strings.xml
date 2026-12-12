@@ -592,6 +592,7 @@
     <string name="check_for_update">Check for updates</string>
     <string name="update_failed">Update incomplete: %1$s</string>
     <string name="update_retry">Check again</string>
+    <string name="update_open_website">Download from Website</string>
     <string name="update_checking">Checking GitHub Releases…</string>
     <string name="update_current">You have the latest version.</string>
     <string name="update_available">Version %1$s is available. Unchanged parts of your installed APK can be reused.</string>

@@ -21,6 +21,9 @@
                 <Button android:id="@+id/updateAction" android:layout_width="wrap_content" android:layout_height="wrap_content"
                     android:layout_marginTop="16dp" android:background="@drawable/bg_home_desktop" android:minHeight="48dp"
                     android:paddingHorizontal="18dp" android:textColor="@color/home_desktop_text" android:textAllCaps="false" android:visibility="gone"/>
+                <Button android:id="@+id/updateWebsite" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp" android:background="@drawable/bg_home_add" android:minHeight="44dp"
+                    android:paddingHorizontal="16dp" android:text="@string/update_open_website" android:textColor="@color/home_ink" android:textAllCaps="false"/>
             </LinearLayout>
         </com.limelight.piulink.FormColumn>
     </ScrollView>

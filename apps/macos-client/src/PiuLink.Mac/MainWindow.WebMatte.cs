@@ -356,6 +356,9 @@ public sealed partial class MainWindow
                     int link = Index("index", CommunityLinks.Length);
                     if (link >= 0) await Launcher.LaunchUriAsync(new Uri(CommunityLinks[link].Url));
                     return;
+                case "open-website":
+                    await Launcher.LaunchUriAsync(new Uri("https://blog.atipiu.org/piulink/"));
+                    return;
                 case "select":
                     SelectWebHost(Text("id"));
                     OpenWebModal("");
