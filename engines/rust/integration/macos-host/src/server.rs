@@ -2784,8 +2784,8 @@ impl Host {
         }
         let inventory = match self.capture_inventory() {
             Ok(inventory) => inventory,
-            Err(error) => {
-                eprintln!("Session display inventory unavailable: {error:#}");
+            Err(err) => {
+                eprintln!("Session display inventory unavailable: {err:#}");
                 return Ok(error(503, "output_unavailable"));
             }
         };

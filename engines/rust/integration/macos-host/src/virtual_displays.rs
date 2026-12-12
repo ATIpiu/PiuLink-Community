@@ -12,7 +12,7 @@ use std::{
 };
 
 const CAPACITY: usize = 4;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_TTL: Duration = Duration::from_secs(2);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(4);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);

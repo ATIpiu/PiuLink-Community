@@ -46,8 +46,11 @@ internal sealed class LocalAccessServer : IDisposable
     private readonly MainWindow _window;
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _listener;
-    private readonly string _controller = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
-        "..", "PiuLink Client", "PiuLink.Client.Rust.exe"));
+    private readonly string[] _controllers =
+    [
+        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "PiuLink Client", "PiuLink.Client.Rust.exe")),
+        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "PiuLink Client", "piulink.exe")),
+    ];
     private readonly int _session;
 
     internal LocalAccessServer(MainWindow window)
@@ -164,7 +167,8 @@ internal sealed class LocalAccessServer : IDisposable
         var actual = new string(buffer, 0, (int)length);
         if (actual.StartsWith(@"\\?\", StringComparison.Ordinal))
             actual = actual[4..];
-        return string.Equals(actual, _controller, StringComparison.OrdinalIgnoreCase);
+        return Array.Exists(_controllers,
+            controller => string.Equals(actual, controller, StringComparison.OrdinalIgnoreCase));
     }
 
     private async Task<Reply> DispatchAsync(Request request, CancellationToken stop)

@@ -46,7 +46,8 @@ CLIENT_DEPS = (
     "libxrandr2, libxi6, libxcursor1, libxrender1, libfontconfig1, libgl1"
 )
 HOST_DEPS = (
-    "bash, apt, ca-certificates, curl, openssl, systemd, util-linux, xauth, "
+    "bash, apt, ca-certificates, curl, libssl3t64 | libssl3, openssl, "
+    "pulseaudio-utils, systemd, util-linux, xauth, "
     "x11-xserver-utils, libx11-6, libxtst6, libevdev2"
 )
 

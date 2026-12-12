@@ -169,6 +169,9 @@ run)
         fi
         capture=wlr
     else
+        if [[ "${XDG_SESSION_TYPE:-}" == wayland || -n "${WAYLAND_DISPLAY:-}" ]]; then
+            echo "Warning: Wayland desktop (${desktop:-unknown}) is running via Xwayland; native Wayland desktop capture is not supported in desktop mode. Use headless mode (piulink-host setup headless) or a native X11/niri session." >&2
+        fi
         if ! xrandr --query >/dev/null 2>&1; then
             echo 'No usable X11 desktop. Start from the graphical X11 session or choose headless mode.' >&2
             exit 1

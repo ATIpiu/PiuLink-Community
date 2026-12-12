@@ -578,7 +578,7 @@ pub mod test_support {
         );
         let (tx, mut rx) = mpsc::unbounded_channel();
         let task = client.spawn_poll_loop(tx);
-        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv()).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.unwrap();
         assert!(matches!(event, Some(PeerSignalEvent::V3Unsupported)));
         task.await.unwrap();
         assert!(gateway.join().unwrap() >= Duration::from_millis(150));

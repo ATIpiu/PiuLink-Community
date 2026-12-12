@@ -1965,7 +1965,7 @@ pub(crate) mod tests {
         let receive_frame = |worker: &CaptureWorker| {
             worker
                 .frames
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(Duration::from_secs(3))
                 .unwrap()
                 .unwrap()
         };

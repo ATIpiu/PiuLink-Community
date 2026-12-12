@@ -1133,6 +1133,8 @@ pub extern "C" fn pl_client_stream_controls_request_disconnect() {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn hits_only_visible_button_rectangles() {
         let left = (1280 - WIDTH) / 2;
@@ -1263,6 +1265,7 @@ mod tests {
 
     #[test]
     fn waits_for_host_before_accepting_another_display_request() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         pl_client_stream_display_reset();
         pl_client_stream_display_queue(-999);
         assert_eq!(pl_client_stream_display_take(), 0);
@@ -1280,6 +1283,7 @@ mod tests {
 
     #[test]
     fn manages_live_bitrate_state_and_presets() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut presets = [0i32; 16];
         let count = unsafe { pl_client_stream_bitrate_presets(presets.as_mut_ptr(), presets.len()) };
         assert_eq!(count, BITRATES.len());
@@ -1314,6 +1318,7 @@ mod tests {
 
     #[test]
     fn manages_controls_mic_and_display_item_queries() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         pl_client_stream_controls_reset();
         let mut state = ControlState::default();
         assert!(unsafe { pl_client_stream_controls_get(&mut state) });
