@@ -118,7 +118,7 @@
             </intent-filter>
         </activity>
 
-        <activity android:name=".preferences.UpdateActivity" android:exported="false" android:label="@string/check_for_update" />
+        <activity android:name=".preferences.UpdateActivity" android:exported="false" android:label="@string/check_for_update" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
 
         <provider
             android:name=".PosterContentProvider"

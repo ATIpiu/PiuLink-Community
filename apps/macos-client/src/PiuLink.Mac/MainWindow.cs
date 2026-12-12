@@ -83,6 +83,11 @@ public sealed partial class MainWindow : Window
     private Button? macWebUpdateBaseButton;
     private Process? activeClientStreamProcess;
     private bool userRequestedStreamDisconnect;
+    private HostEndpoint? activeStreamEndpoint;
+    private GameStreamSessionControl? activeStreamControl;
+    private Guid? activeScopedRequest;
+    private bool closingCleanupDone;
+    private bool closingInProgress;
     private sealed record DisplayChoice(string? Id, string Label)
     {
         public override string ToString() => Label;
@@ -289,6 +294,42 @@ public sealed partial class MainWindow : Window
         {
             if (change.Property == IsEnabledProperty)
                 options.IsEnabled = displays.IsEnabled = deviceControls.IsEnabled = controls.IsEnabled;
+        };
+        Closing += async (_, e) =>
+        {
+            if (closingCleanupDone) return;
+            if (activeClientStreamProcess is not { HasExited: false } && activeStreamEndpoint == null) return;
+            e.Cancel = true;
+            if (closingInProgress) return;
+            closingInProgress = true;
+            try
+            {
+                if (activeClientStreamProcess is { HasExited: false } proc)
+                {
+                    userRequestedStreamDisconnect = true;
+                    try { proc.Kill(entireProcessTree: true); } catch { }
+                    try { await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+                }
+                if (activeStreamEndpoint is { } ep)
+                {
+                    try { await Engine().QuitAsync(ep, TimeSpan.FromSeconds(3), CancellationToken.None); }
+                    catch (Exception ex) { await LocalLog.WriteAsync("Quit on close failed: " + ex.Message); }
+                    try
+                    {
+                        using var closeCompanion = new HostCompanionClient();
+                        if (activeStreamControl != null) await closeCompanion.AbortAsync(activeStreamControl).WaitAsync(TimeSpan.FromSeconds(3));
+                        else if (activeScopedRequest != null) await closeCompanion.AbortAsync(ep, activeScopedRequest.Value.ToString()).WaitAsync(TimeSpan.FromSeconds(3));
+                    }
+                    catch (Exception ex) { await LocalLog.WriteAsync("Abort lease on close failed: " + ex.Message); }
+                }
+            }
+            catch (Exception ex) { await LocalLog.WriteAsync("Close cleanup failed: " + ex.Message); }
+            finally
+            {
+                closingCleanupDone = true;
+                closingInProgress = false;
+                Close();
+            }
         };
         Closed += (_, _) => { closed = true; DisposeLinuxHostResources(); lifetime.Cancel(); };
         var pages = new List<(string Label, Control Page)> { (mac ? "连接" : "远程控制", home) };
@@ -1082,6 +1123,9 @@ public sealed partial class MainWindow : Window
             }
             using var process = launched;
             activeClientStreamProcess = process;
+            activeStreamEndpoint = endpoint;
+            activeStreamControl = control;
+            activeScopedRequest = scopedRequest;
             var firstFrame = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var diagnosticGate = new object();
             string? lastReceiverError = null;
@@ -1168,6 +1212,9 @@ public sealed partial class MainWindow : Window
         finally
         {
             activeClientStreamProcess = null;
+            activeStreamEndpoint = null;
+            activeStreamControl = null;
+            activeScopedRequest = null;
             RefreshWebMatte();
             // Closing the managed window can leave the receiver running. Its live lease must stay with it.
             if (!receiverMayBeRunning && (control != null || scopedRequest != null))

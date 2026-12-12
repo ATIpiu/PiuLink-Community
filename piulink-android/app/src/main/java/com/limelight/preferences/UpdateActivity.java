@@ -83,7 +83,7 @@ public class UpdateActivity extends ThemedActivity {
         }, "PiuLink update download").start();
     }
     private void install() {
-        if (!getPackageManager().canRequestPackageInstalls()) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
             startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
             return;
         }

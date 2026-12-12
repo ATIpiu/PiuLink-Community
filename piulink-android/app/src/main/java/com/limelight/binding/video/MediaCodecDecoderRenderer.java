@@ -663,6 +663,46 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         return configured;
     }
 
+    private int configureDecoderCandidate(MediaCodecInfo decoderInfo, String mimeType, boolean throwOnCodecError) {
+        adaptivePlayback = MediaCodecHelper.decoderSupportsAdaptivePlayback(decoderInfo, mimeType);
+        fusedIdrFrame = MediaCodecHelper.decoderSupportsFusedIdrFrame(decoderInfo, mimeType);
+        maxDecodeWidth = initialWidth;
+        maxDecodeHeight = initialHeight;
+        liveVideoCaps = null;
+        try {
+            frameRateCaps = activity.getIntent().hasExtra(com.limelight.Game.EXTRA_DISPLAY_PREPARATION) ?
+                    decoderInfo.getCapabilitiesForType(mimeType).getVideoCapabilities() : null;
+        } catch (IllegalArgumentException ignored) {
+            frameRateCaps = null;
+        }
+        if (adaptivePlayback && frameRateCaps != null) {
+            MediaCodecInfo.VideoCapabilities caps = frameRateCaps;
+            for (int[] size : new int[][] {{3840, 2160}, {2560, 1440}, {1920, 1080}}) {
+                int w = initialWidth >= initialHeight ? size[0] : size[1];
+                int h = initialWidth >= initialHeight ? size[1] : size[0];
+                if (w >= initialWidth && h >= initialHeight && caps.areSizeAndRateSupported(w, h, refreshRate)) {
+                    maxDecodeWidth = w;
+                    maxDecodeHeight = h;
+                    break;
+                }
+            }
+            liveVideoCaps = caps;
+        }
+
+        return MoonBridge.rustCodec(0, 0, false, (operation, attempt) -> {
+            if (operation == 1) {
+                maxDecodeWidth = initialWidth;
+                maxDecodeHeight = initialHeight;
+                return 0;
+            }
+            MediaFormat format = createBaseMediaFormat(mimeType);
+            boolean more = MediaCodecHelper.setDecoderLowLatencyOptions(format, decoderInfo, attempt);
+            boolean expanded = maxDecodeWidth != initialWidth || maxDecodeHeight != initialHeight;
+            if (tryConfigureDecoder(decoderInfo, format, !expanded && !more && throwOnCodecError)) return 1;
+            return more ? 2 : expanded ? 3 : 0;
+        });
+    }
+
     public int initializeDecoder(boolean throwOnCodecError) {
         String mimeType;
         MediaCodecInfo selectedDecoderInfo;
@@ -729,40 +769,32 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             return -3;
         }
 
-        adaptivePlayback = MediaCodecHelper.decoderSupportsAdaptivePlayback(selectedDecoderInfo, mimeType);
-        fusedIdrFrame = MediaCodecHelper.decoderSupportsFusedIdrFrame(selectedDecoderInfo, mimeType);
-        maxDecodeWidth = initialWidth;
-        maxDecodeHeight = initialHeight;
-        liveVideoCaps = null;
-        frameRateCaps = activity.getIntent().hasExtra(com.limelight.Game.EXTRA_DISPLAY_PREPARATION) ?
-                selectedDecoderInfo.getCapabilitiesForType(mimeType).getVideoCapabilities() : null;
-        if (adaptivePlayback && frameRateCaps != null) {
-            MediaCodecInfo.VideoCapabilities caps = frameRateCaps;
-            for (int[] size : new int[][] {{3840, 2160}, {2560, 1440}, {1920, 1080}}) {
-                int w = initialWidth >= initialHeight ? size[0] : size[1];
-                int h = initialWidth >= initialHeight ? size[1] : size[0];
-                if (w >= initialWidth && h >= initialHeight && caps.areSizeAndRateSupported(w, h, refreshRate)) {
-                    maxDecodeWidth = w;
-                    maxDecodeHeight = h;
+        int configuration = configureDecoderCandidate(selectedDecoderInfo, mimeType, false);
+        if (configuration != 0) {
+            java.util.List<MediaCodecInfo> fallbacks = MediaCodecHelper.findFallbackDecoders(mimeType, selectedDecoderInfo.getName());
+            for (int i = 0; i < fallbacks.size(); i++) {
+                MediaCodecInfo candidate = fallbacks.get(i);
+                LimeLog.warning("Primary decoder " + selectedDecoderInfo.getName() + " failed configure(); trying fallback " + candidate.getName());
+                if ("video/avc".equals(mimeType)) {
+                    directSubmit = MediaCodecHelper.decoderCanDirectSubmit(candidate.getName());
+                    needsSpsBitstreamFixup = MediaCodecHelper.decoderNeedsSpsBitstreamRestrictions(candidate.getName());
+                    needsBaselineSpsHack = MediaCodecHelper.decoderNeedsBaselineSpsHack(candidate.getName());
+                    constrainedHighProfile = MediaCodecHelper.decoderNeedsConstrainedHighProfile(candidate.getName());
+                }
+                boolean isLast = (i == fallbacks.size() - 1);
+                configuration = configureDecoderCandidate(candidate, mimeType, isLast && throwOnCodecError);
+                if (configuration == 0) {
+                    selectedDecoderInfo = candidate;
                     break;
                 }
             }
-            liveVideoCaps = caps;
-        }
-
-        int configuration = MoonBridge.rustCodec(0, 0, false, (operation, attempt) -> {
-            if (operation == 1) {
-                maxDecodeWidth = initialWidth;
-                maxDecodeHeight = initialHeight;
-                return 0;
+            if (configuration != 0) {
+                if (throwOnCodecError && fallbacks.isEmpty()) {
+                    return configureDecoderCandidate(selectedDecoderInfo, mimeType, true);
+                }
+                return configuration;
             }
-            MediaFormat format = createBaseMediaFormat(mimeType);
-            boolean more = MediaCodecHelper.setDecoderLowLatencyOptions(format, selectedDecoderInfo, attempt);
-            boolean expanded = maxDecodeWidth != initialWidth || maxDecodeHeight != initialHeight;
-            if (tryConfigureDecoder(selectedDecoderInfo, format, !expanded && !more && throwOnCodecError)) return 1;
-            return more ? 2 : expanded ? 3 : 0;
-        });
-        if (configuration != 0) return configuration;
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             videoDecoder.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {

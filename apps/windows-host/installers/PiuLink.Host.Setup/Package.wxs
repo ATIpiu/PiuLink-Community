@@ -180,7 +180,7 @@
       <?endif?>
       <Custom Action="UnregisterPiuLinkShareTarget" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <?endif?>
-      <Custom Action="StopPiuLinkHostOnUninstall" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot;" />
+      <Custom Action="StopPiuLinkHostOnUninstall" Before="RemoveFiles" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="CleanupLegacyPiuLinkServiceOnInstall" Before="InstallServices" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="CleanupPiuLinkDisplayRecoveryOnUninstall" Before="InstallFinalize" Condition="Installed AND REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
@@ -210,10 +210,6 @@
       <Directory Id="CompanyFolder" Name="ATIPiu Labs">
         <Directory Id="INSTALLFOLDER" Name="PiuLink Host">
           <Component Id="HostInstallLocation" Guid="1C8B6CFE-A211-409B-A5F0-B0766963ACED">
-            <RemoveRegistryValue Id="RemovePiuLinkHostRunValue"
-                                 Root="HKCU"
-                                 Key="Software\Microsoft\Windows\CurrentVersion\Run"
-                                 Name="PiuLink Host" />
             <RegistryValue Root="HKLM" Key="Software\ATIPiu Labs\PiuLink Host" Name="InstallLocation"
                            Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
           </Component>
@@ -254,7 +250,7 @@
             </Component>
           </Directory>
           <?endif?>
-          <Component Id="PiuLinkWebAccessFirewall" Guid="50F1A9CA-F63D-4AD4-B473-22F36939E3A8">
+          <Component Id="PiuLinkWebAccessFirewall" Guid="50F1A9CA-F63D-4AD4-B473-22F36939E3A8" KeyPath="yes">
             <firewall:FirewallException Id="WebAccessDirectUdp" Name="PiuLink browser direct access"
                 Program="[INSTALLFOLDER]piulink-web-host.exe" Port="52620-52635" Protocol="udp" Profile="all" Scope="any" IgnoreFailure="yes" />
           </Component>

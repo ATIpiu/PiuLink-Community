@@ -884,6 +884,41 @@ public class MediaCodecHelper {
         return null;
     }
     
+    public static List<MediaCodecInfo> findFallbackDecoders(String mimeType, String excludeName) {
+        List<MediaCodecInfo> hardware = new LinkedList<>();
+        List<MediaCodecInfo> software = new LinkedList<>();
+        for (MediaCodecInfo codecInfo : getMediaCodecList()) {
+            if (codecInfo.isEncoder()) {
+                continue;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && codecInfo.isAlias()) {
+                continue;
+            }
+            if (excludeName != null && excludeName.equalsIgnoreCase(codecInfo.getName())) {
+                continue;
+            }
+            boolean supportsMime = false;
+            for (String mime : codecInfo.getSupportedTypes()) {
+                if (mime.equalsIgnoreCase(mimeType)) {
+                    supportsMime = true;
+                    break;
+                }
+            }
+            if (!supportsMime) {
+                continue;
+            }
+            boolean isSoftware = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && codecInfo.isSoftwareOnly()) ||
+                    isDecoderInList(blacklistedDecoderPrefixes, codecInfo.getName());
+            if (isSoftware) {
+                software.add(codecInfo);
+            } else {
+                hardware.add(codecInfo);
+            }
+        }
+        hardware.addAll(software);
+        return hardware;
+    }
+
     public static MediaCodecInfo findProbableSafeDecoder(String mimeType, int requiredProfile) {
         // First look for a preferred decoder by name
         MediaCodecInfo info = findPreferredDecoder();

@@ -228,8 +228,10 @@ internal static partial class DisplayTopologyService
             Supplied | Apply | NoOptimization | AllowChanges | ForceModeEnumeration));
         var actual = ReadActive();
         foreach (var path in actual.Paths) {
-            if (snapshot.Scales.TryGetValue(GetTargetName(path).DevicePath, out var scale))
-                _ = SetDisplayScale(GetSourceName(path), scale);
+            if (snapshot.Scales.TryGetValue(GetTargetName(path).DevicePath, out var scale)) {
+                try { _ = SetDisplayScale(GetSourceName(path), scale); }
+                catch { /* Waking monitor may reject DPI scaling briefly. */ }
+            }
         }
         if (snapshot.TargetNames.All(availableByName.Contains)) {
             if (!LayoutMatches(actual.Paths, actual.Modes, snapshot)) return false;

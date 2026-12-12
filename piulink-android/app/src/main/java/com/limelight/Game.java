@@ -1491,6 +1491,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         panFrameTime = 0;
         if (inputHints != null) { inputHints.close(); inputHints = null; }
         stopRemoteMicrophone();
+        com.limelight.piulink.MonitorSelection.cancel(this);
+        String remainingPrep = getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION);
+        if (remainingPrep != null) {
+            com.limelight.piulink.MonitorSelection.release(this, getIntent().getStringExtra(EXTRA_HOST), remainingPrep);
+            getIntent().removeExtra(EXTRA_DISPLAY_PREPARATION);
+        }
         autoBitrateHandler.removeCallbacks(autoBitrateStableSample);
         autoBitrateHandler.removeCallbacks(restoreInviteBitrate);
         autoBitrateHandler.removeCallbacks(contentAdaptiveControlRetry);
@@ -1606,6 +1612,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     @Override
     protected void onStop() {
         stopRemoteMicrophone();
+        if (backgroundSession != null && !leavingStream && !isFinishing()) {
+            // Background streaming is active; keep BackgroundStreamService and the remote
+            // session alive until the user disconnects or returns to foreground.
+            super.onStop();
+            return;
+        }
         detachStreamDisplayControls();
         com.limelight.piulink.MonitorSelection.cancel(this);
         com.limelight.piulink.MonitorSelection.release(this, getIntent().getStringExtra(EXTRA_HOST),
@@ -5530,9 +5542,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     boolean handoff = switching && reuseDisplayLease && com.limelight.piulink.MonitorSelection.beginSwitch(
                             Game.this, getIntent().getStringExtra(EXTRA_HOST), getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION));
                     conn.stop(quitOwnedSession);
-                    if (switching && !handoff) {
-                        // A user-confirmed switch has already quit the session. Release its lease now
-                        // so the next preparation need not wait for the abandoned-stream grace period.
+                    if (quitOwnedSession && (!switching || !handoff)) {
+                        // Release the display preparation lease immediately when ending the session
+                        // (or when a switch handoff failed) so the Host restores defaults promptly.
                         com.limelight.piulink.MonitorSelection.release(Game.this, getIntent().getStringExtra(EXTRA_HOST),
                                 getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION));
                     }
@@ -5988,6 +6000,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
         DiagnosticReport.playbackEvent("stream.android.surface_state", "Video surface destroyed", 0);
 
+        surfaceCreated = false;
+
         if (attemptedConnection) {
             // Let the decoder know immediately that the surface is gone
             decoderRenderer.prepareForStop();
@@ -5995,6 +6009,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             if (connecting || connected) {
                 stopConnection(null, !television && (isFinishing() || leavingStream || inPictureInPicture()));
             }
+            attemptedConnection = false;
         }
     }
 

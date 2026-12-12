@@ -434,6 +434,45 @@ internal sealed partial class VirtualDisplayControlService
         return (null, null, null);
     }
 
+    internal int? GetVddMonitorCount()
+    {
+        try
+        {
+            using var mttKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\MttVDD");
+            using var legacyKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\MikeTheTech\VirtualDisplayDriver");
+            var directory = (mttKey?.GetValue("VDDPATH") as string)
+                ?? (legacyKey?.GetValue("VDDPATH") as string)
+                ?? @"C:\VirtualDisplayDriver";
+            var document = System.Xml.Linq.XDocument.Load(Path.Combine(directory, "vdd_settings.xml"));
+            var count = (int?)document.Root?.Element("monitors")?.Element("count");
+            return count is null or < 0 ? null : count;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException or FormatException or OverflowException)
+        {
+            return null;
+        }
+    }
+
+    internal async Task RestoreVddMonitorCountAsync(int targetCount, CancellationToken token)
+    {
+        if (targetCount < 0) return;
+        var current = GetVddMonitorCount();
+        if (current is null || current <= targetCount) return;
+        await using var pipe = new System.IO.Pipes.NamedPipeClientStream(".", "MTTVirtualDisplayPipe",
+            System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
+        await pipe.ConnectAsync(1500, token);
+        var command = System.Text.Encoding.Unicode.GetBytes(FormattableString.Invariant($"SETDISPLAYCOUNT {targetCount}"));
+        await pipe.WriteAsync(command, token);
+        await pipe.FlushAsync(token);
+        pipe.Close();
+        for (var attempt = 0; attempt < 12; attempt++)
+        {
+            await Task.Delay(250, token);
+            var updated = GetVddMonitorCount();
+            if (updated is not null && updated <= targetCount) return;
+        }
+    }
+
     // The supported driver's SETDISPLAYCOUNT command reloads its adapter. Keep
     // that operation off a captured virtual display and verify a new Windows target.
     internal (int? Count, string Status) GetCreationCapability(DisplayTopologyService.SessionOutput[] outputs)
@@ -442,20 +481,10 @@ internal sealed partial class VirtualDisplayControlService
         if (!device.Installed) return (null, "driver_required");
         if (!device.Enabled || !device.StateKnown) return (null, "enable_driver");
         if (!outputs.Any(o => o.Active && o.Capture && !o.Virtual)) return (null, "physical_capture_required");
-        try
-        {
-            using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\MikeTheTech\VirtualDisplayDriver");
-            var directory = key?.GetValue("VDDPATH") as string ?? @"C:\VirtualDisplayDriver";
-            var document = System.Xml.Linq.XDocument.Load(Path.Combine(directory, "vdd_settings.xml"));
-            var count = (int?)document.Root?.Element("monitors")?.Element("count");
-            if (count is null or < 0) return (null, "driver_unavailable");
-            if (count >= 16) return (null, "limit_reached");
-            return (count, "available");
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Xml.XmlException or FormatException or OverflowException)
-        {
-            return (null, "driver_unavailable");
-        }
+        var count = GetVddMonitorCount();
+        if (count is null) return (null, "driver_unavailable");
+        if (count >= 16) return (null, "limit_reached");
+        return (count, "available");
     }
 
     internal async Task CreateOutputAsync(string captureKey, int expectedCount, CancellationToken token)

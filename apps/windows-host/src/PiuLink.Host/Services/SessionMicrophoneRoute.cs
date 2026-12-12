@@ -59,7 +59,7 @@ internal sealed record SessionMicrophoneRoute(string Endpoint, Dictionary<Role,s
         return new(pair.Capture, original);
     }
 
-    internal void Switch(bool restore)
+    internal bool Switch(bool restore)
     {
         using var devices = new MMDeviceEnumerator();
         var policy = CreatePolicy();
@@ -90,7 +90,8 @@ internal sealed record SessionMicrophoneRoute(string Endpoint, Dictionary<Role,s
                     Marshal.ThrowExceptionForHR(policy.SetDefaultEndpoint(target, role));
                 }
             }
-            if (failure != null) throw new System.IO.IOException("Windows could not restore a microphone role.", failure);
+            if (!restore && failure != null) throw new System.IO.IOException("Windows could not switch a microphone role.", failure);
+            return failure == null;
         } finally { Marshal.ReleaseComObject(policy); }
     }
 

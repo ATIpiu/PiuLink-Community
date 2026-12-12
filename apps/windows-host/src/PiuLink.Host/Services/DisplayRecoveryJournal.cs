@@ -15,7 +15,8 @@ internal static class DisplayRecoveryJournal
         DisplayTopologyService.Snapshot Desktop, string Configuration, string Phase = "Preparing", string? Fault = null,
         string? CaptureKey = null, string? PreparedDeviceId = null, bool Exclusive = false, bool TransientRoute = false,
         SessionMicrophoneRoute? Microphone = null, SessionMicrophoneRoute? MicrophoneBaseline = null,
-        bool? ForceDesktopRedrive = null, ManagedVirtualLease? ManagedVirtual = null)
+        bool? ForceDesktopRedrive = null, ManagedVirtualLease? ManagedVirtual = null,
+        int? OriginalVirtualDisplayCount = null, SessionSpeakerRoute? Speaker = null)
     {
         // Journals written by older versions retain the original recovery behavior.
         public bool RequiresDesktopRedrive() => ForceDesktopRedrive ?? Exclusive;
@@ -148,15 +149,48 @@ internal static class DisplayRecoveryJournal
         return route;
     }
 
+    internal static void RecordCreatedVirtualDisplay(string owner, string id, int originalCount)
+    {
+        var entry = Read();
+        if (entry != null && entry.Owner == owner && entry.RequestId == id && entry.OriginalVirtualDisplayCount is null)
+        {
+            Save(entry with { OriginalVirtualDisplayCount = originalCount });
+        }
+    }
+
     private static Entry RestoreMicrophone(Entry entry)
     {
         if (entry.Microphone == null) return entry;
-        try { entry.Microphone.Switch(restore: true); }
+        var restoredOk = true;
+        try { restoredOk = entry.Microphone.Switch(restore: true); }
         catch (Exception error) when (error is System.Runtime.InteropServices.COMException or InvalidOperationException or IOException) {
             // Keep the original endpoints for the next guardian tick while the desktop recovers.
             return entry;
         }
+        if (!restoredOk) return entry;
         var restored = entry with { Microphone = null };
+        Save(restored);
+        return restored;
+    }
+
+    private static SessionSpeakerRoute? TryCaptureSpeaker()
+    {
+        try { return SessionSpeakerRoute.Capture(); }
+        catch (Exception error) when (error is System.Runtime.InteropServices.COMException or InvalidOperationException or IOException) {
+            return null;
+        }
+    }
+
+    private static Entry RestoreSpeaker(Entry entry)
+    {
+        if (entry.Speaker == null) return entry;
+        var restoredOk = true;
+        try { restoredOk = entry.Speaker.Restore(); }
+        catch (Exception error) when (error is System.Runtime.InteropServices.COMException or InvalidOperationException or IOException) {
+            restoredOk = false;
+        }
+        if (!restoredOk) return entry;
+        var restored = entry with { Speaker = null };
         Save(restored);
         return restored;
     }
@@ -164,7 +198,14 @@ internal static class DisplayRecoveryJournal
     internal static FileStream AcquireSessionWriter()
     {
         Directory.CreateDirectory(DirectoryPath);
-        return new(Path.Combine(DirectoryPath, "recovery.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var lockPath = Path.Combine(DirectoryPath, "recovery.lock");
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return new(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            } catch (IOException) when (attempt < 5) {
+                Thread.Sleep(30);
+            }
+        }
     }
 
     public static bool Pending => File.Exists(JournalPath);
@@ -221,7 +262,9 @@ internal static class DisplayRecoveryJournal
                 MicrophoneBaseline: existing?.MicrophoneBaseline ?? existing?.Microphone ?? SessionMicrophoneRoute.TryCaptureBaseline(),
                 ForceDesktopRedrive: forceDesktopRedrive || existing?.RequiresDesktopRedrive() == true,
                 ManagedVirtual: existing is { Phase: "AwaitingApplication", ManagedVirtual.SuperScreen: false }
-                    ? null : existing?.ManagedVirtual));
+                    ? null : existing?.ManagedVirtual,
+                OriginalVirtualDisplayCount: resumed is not null ? existing?.OriginalVirtualDisplayCount : null,
+                Speaker: existing?.Speaker ?? TryCaptureSpeaker()));
             EnsureGuardian(); return preparationLock;
         } catch { preparationLock.Dispose(); throw; }
     }
@@ -364,6 +407,7 @@ internal static class DisplayRecoveryJournal
                     }
                 }
                 entry = RestoreMicrophone(entry);
+                entry = RestoreSpeaker(entry);
                 if (!desktopRecovered) {
                     Save(entry with { Phase = "Restoring" });
                     var needsPhysicalFallback = !DisplayTopologyService.SnapshotHasPhysicalTarget(entry.Desktop) &&
@@ -384,6 +428,12 @@ internal static class DisplayRecoveryJournal
                         if (!topologyRestored) throw new IOException("Windows did not verify the recovered desktop.");
                     }
                     desktopRecovered = true;
+                }
+                if (entry.OriginalVirtualDisplayCount is { } originalVddCount) {
+                    try { await new VirtualDisplayControlService().RestoreVddMonitorCountAsync(originalVddCount, CancellationToken.None); }
+                    catch { /* Virtual display unplug failure must not block physical desktop recovery. */ }
+                    entry = entry with { OriginalVirtualDisplayCount = null };
+                    Save(entry);
                 }
                 if (engineDead) {
                     Save(entry with { Phase = "AwaitingEngine", Fault = "Desktop recovered; engine and managed display reconciliation pending." });
@@ -627,24 +677,31 @@ internal static class DisplayRecoveryJournal
                 if (active == true) {
                     wasStreaming = true;
                     disconnectedSince = null;
-                    if (entry.Phase == "Ready" || (oneStream && entry.Phase == "Streaming" && entry.Microphone == null && VirtualMicrophoneDevice.HasNativeDriver)) {
+                    if (entry.Phase == "Ready" || entry.Speaker == null || (oneStream && entry.Phase == "Streaming" && entry.Microphone == null && VirtualMicrophoneDevice.HasNativeDriver)) {
                         try {
                             using var writer = new FileStream(Path.Combine(DirectoryPath, "recovery.lock"), FileMode.OpenOrCreate,
                                 FileAccess.ReadWrite, FileShare.None);
                             var current = Read();
                             if (current?.RequestId == entry.RequestId && current.Phase is "Ready" or "Streaming") {
                                 if (current.Phase == "Ready") { current = current with { Phase = "Streaming" }; Save(current); }
+                                if (current.Speaker == null && TryCaptureSpeaker() is { } speaker) {
+                                    current = current with { Speaker = speaker };
+                                    Save(current);
+                                }
                                 if (oneStream && current.Microphone == null && VirtualMicrophoneDevice.HasNativeDriver)
                                     EnsureMicrophone(current);
                             }
-                        } catch (IOException) { /* The preparing or recovering process still owns the journal. */ }
+                        } catch (Exception ex) when (ex is IOException or System.Runtime.InteropServices.COMException) { /* The preparing or recovering process still owns the journal, or audio endpoint is unavailable. */ }
                     }
                 } else {
-                    if ((active == false || engineDead) && entry.Microphone != null) {
+                    if ((active == false || engineDead) && (entry.Microphone != null || entry.Speaker != null)) {
                         try {
                             using var writer = AcquireSessionWriter();
                             var current = Read();
-                            if (current?.RequestId == entry.RequestId) entry = RestoreMicrophone(current);
+                            if (current?.RequestId == entry.RequestId) {
+                                entry = RestoreMicrophone(current);
+                                entry = RestoreSpeaker(entry);
+                            }
                         } catch (IOException) { /* Another process holds recovery.lock; retry on the next tick. */ }
                     }
                     wasStreaming |= entry.Phase == "Streaming";

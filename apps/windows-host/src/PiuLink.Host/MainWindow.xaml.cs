@@ -1048,13 +1048,35 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closing(object? sender, CancelEventArgs e)
     {
-        if (_exitRequested || _isUiPreview)
+        if (_exitRequested || _isUiPreview || Environment.HasShutdownStarted || Dispatcher.HasShutdownStarted)
         {
             return;
         }
 
         e.Cancel = true;
         HideToTray(showHint: true);
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        if (System.Windows.Application.Current is { } app)
+        {
+            app.SessionEnding += (_, _) => _exitRequested = true;
+        }
+        if (System.Windows.Interop.HwndSource.FromHwnd(new System.Windows.Interop.WindowInteropHelper(this).Handle) is { } source)
+        {
+            source.AddHook((IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) =>
+            {
+                const int WmQueryEndSession = 0x0011;
+                const int WmEndSession = 0x0016;
+                if (msg == WmQueryEndSession || (msg == WmEndSession && wParam != IntPtr.Zero))
+                {
+                    _exitRequested = true;
+                }
+                return IntPtr.Zero;
+            });
+        }
     }
 
     private void HideToTray(bool showHint)
@@ -3152,6 +3174,7 @@ public partial class MainWindow : Window
                     else if (command.Action == "create")
                     {
                         if (managedStatus.Available) throw new InvalidOperationException("output_protected");
+                        DisplayRecoveryJournal.RecordCreatedVirtualDisplay(owner, command.SessionId, command.ExpectedCount!.Value);
                         await _virtualDisplayControl.CreateOutputAsync(key, command.ExpectedCount!.Value, token);
                     }
                     else
