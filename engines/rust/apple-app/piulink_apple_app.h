@@ -1,0 +1,33 @@
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct PlAppleApp PlAppleApp;
+
+/// Creates a new pure-Rust macOS/iOS Matte application controller.
+PlAppleApp *pl_apple_app_create(int32_t is_ios);
+
+/// Destroys a controller created by `pl_apple_app_create`.
+void pl_apple_app_destroy(PlAppleApp *app);
+
+/// Dispatches a macOS MatteWorkspace JSON message (`{"action": "...", ...}`)
+/// and returns a newly allocated JSON response string (free with `pl_apple_app_free_string`).
+char *pl_apple_app_dispatch_mac_json(PlAppleApp *app, const char *message_json);
+
+/// Dispatches an iOS PLMatteWebHome JSON command (`{"command": "...", ...}`)
+/// and returns a newly allocated JSON response string (free with `pl_apple_app_free_string`).
+char *pl_apple_app_dispatch_ios_json(PlAppleApp *app, const char *command_json);
+
+/// Serializes the full current `AppleAppState` to JSON (free with `pl_apple_app_free_string`).
+char *pl_apple_app_state_json(const PlAppleApp *app);
+
+/// Frees a string returned by `pl_apple_app_*`.
+void pl_apple_app_free_string(char *ptr);
+
+#ifdef __cplusplus
+}
+#endif

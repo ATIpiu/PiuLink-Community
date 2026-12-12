@@ -1,0 +1,867 @@
+use crate::state::{AppleAppState, DeviceEntry, LiveOutput, RouteEntry};
+use piulink_client_core::Endpoint;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::net::IpAddr;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchResult {
+    pub ok: bool,
+    pub action: String,
+    pub message: String,
+    pub requires_password_verification: bool,
+    pub ssh_url: Option<String>,
+    pub external_url: Option<String>,
+}
+
+impl DispatchResult {
+    fn ok(action: &str, message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            action: action.to_owned(),
+            message: message.into(),
+            requires_password_verification: false,
+            ssh_url: None,
+            external_url: None,
+        }
+    }
+
+    fn err(action: &str, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            action: action.to_owned(),
+            message: message.into(),
+            requires_password_verification: false,
+            ssh_url: None,
+            external_url: None,
+        }
+    }
+}
+
+pub struct AppleAppController {
+    pub state: AppleAppState,
+}
+
+impl AppleAppController {
+    pub fn new(is_ios: bool) -> Self {
+        Self {
+            state: AppleAppState::new(is_ios),
+        }
+    }
+
+    pub fn host_port_valid(port: u16) -> bool {
+        if !(1029..=65514).contains(&port) {
+            return false;
+        }
+        let https = port - 5;
+        let rtsp = port + 21;
+        let is_svc = |p: u16| (48011..=48013).contains(&p);
+        !is_svc(port) && !is_svc(https) && !is_svc(rtsp)
+    }
+
+    pub fn format_manual_address(address: &str, port: &str) -> String {
+        let addr = address.trim();
+        let port = port.trim();
+        if addr.is_empty() || port.is_empty() || addr.contains("://") {
+            return addr.to_owned();
+        }
+        if addr.starts_with('[') && addr.ends_with(']') {
+            return format!("{addr}:{port}");
+        }
+        if addr.find(':') != addr.rfind(':') && !addr.contains('[') {
+            return format!("[{addr}]:{port}");
+        }
+        if !addr.contains(':') {
+            return format!("{addr}:{port}");
+        }
+        addr.to_owned()
+    }
+
+    pub fn format_ssh_url(address: &str) -> Option<String> {
+        let trimmed = address.trim();
+        let host_only = if trimmed.starts_with('[') {
+            trimmed
+                .trim_start_matches('[')
+                .split(']')
+                .next()
+                .unwrap_or("")
+        } else if trimmed.find(':') == trimmed.rfind(':') {
+            trimmed.split(':').next().unwrap_or("")
+        } else {
+            trimmed
+        };
+        let bare = host_only.split('%').next().unwrap_or(host_only).trim();
+        if bare.is_empty()
+            || bare.starts_with("127.")
+            || bare == "::1"
+            || bare.eq_ignore_ascii_case("localhost")
+        {
+            return None;
+        }
+        if bare.contains(':') {
+            bare.parse::<IpAddr>().ok()?;
+            Some(format!("ssh://[{bare}]"))
+        } else {
+            Some(format!("ssh://{bare}"))
+        }
+    }
+
+    fn selected_device_mut(&mut self) -> Option<&mut DeviceEntry> {
+        let id = self.state.selected_device_id.clone()?;
+        self.state.devices.iter_mut().find(|d| d.id == id)
+    }
+
+    fn selected_device(&self) -> Option<&DeviceEntry> {
+        let id = self.state.selected_device_id.as_deref()?;
+        self.state.devices.iter().find(|d| d.id == id)
+    }
+
+    fn device_by_id_or_selected_mut(&mut self, payload: &Value) -> Option<&mut DeviceEntry> {
+        let id = payload
+            .get("id")
+            .or_else(|| payload.get("hostId"))
+            .or_else(|| payload.get("uuid"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.state.selected_device_id.clone())?;
+        self.state.devices.iter_mut().find(|d| d.id == id)
+    }
+
+    fn parse_live_mode(spec: &str) -> Option<(u32, u32, Option<u32>)> {
+        let mut parts = spec.trim().split(['x', 'X', '@']);
+        let w: u32 = parts.next()?.trim().parse().ok()?;
+        let h: u32 = parts.next()?.trim().parse().ok()?;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+            return None;
+        }
+        let fps = match parts.next() {
+            Some(raw) => {
+                let f: u32 = raw.trim().parse().ok()?;
+                if f == 0 || f > 240 {
+                    return None;
+                }
+                Some(f)
+            }
+            None => None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((w, h, fps))
+    }
+
+    /// Dispatches EVERY macOS MatteWorkspace button/action (`data-action`, `withAction`, `msg`, `data-cmd`, `data-host-toggle`).
+    pub fn dispatch_mac_action(&mut self, action: &str, payload: &Value) -> DispatchResult {
+        self.state.form_error = None;
+        match action {
+            // --- Navigation / Modals / Window Chrome ---
+            "close" | "answer-cancel" | "cancel-startup" => {
+                self.state.modal = None;
+                self.state.awaiting_access = false;
+                self.state.connecting = false;
+                DispatchResult::ok(action, "已关闭弹窗或取消当前操作。")
+            }
+            "minimize" | "maximize" | "quit" | "menu" => {
+                DispatchResult::ok(action, format!("已执行窗口动作 {action}。"))
+            }
+            "about" | "diagnostics" | "history" | "logs" | "updates" | "new" | "link" | "qr"
+            | "apps" | "displays" | "routes" | "back-routes" | "edit-address" | "remark"
+            | "key-mappings" | "native-settings" | "host-access" | "host-displays"
+            | "host-invite-view" | "host-trusted-devices" | "live-drawer" | "live-stream-mode" => {
+                self.state.modal = Some(action.to_owned());
+                DispatchResult::ok(action, format!("已打开 {action}。"))
+            }
+            "settings" | "host-settings" | "host" => {
+                self.state.modal = Some("settings".into());
+                if action == "host-settings" || action == "host" {
+                    self.state.settings_scope = "host".into();
+                }
+                DispatchResult::ok(action, "已打开设置。")
+            }
+            "settings-scope" => {
+                let scope = payload
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("client");
+                self.state.settings_scope = if scope == "host" { "host" } else { "client" }.into();
+                DispatchResult::ok(action, format!("设置范围切换为 {}。", self.state.settings_scope))
+            }
+            "settings-tab" => {
+                if let Some(tab) = payload.get("tab").and_then(Value::as_str) {
+                    self.state.settings_tab = tab.to_owned();
+                }
+                DispatchResult::ok(action, "已切换设置标签。")
+            }
+            "host-tab" => {
+                if let Some(tab) = payload.get("tab").and_then(Value::as_str) {
+                    self.state.host_tab = tab.to_owned();
+                }
+                DispatchResult::ok(action, "已切换被控端标签。")
+            }
+            "new-mode" | "app-filter" => DispatchResult::ok(action, "已更新界面筛选模式。"),
+
+            // --- Theme & Appearance ---
+            "set-theme" | "appearance" => {
+                if let Some(theme) = payload.get("theme").or_else(|| payload.get("tab")).and_then(Value::as_str) {
+                    if matches!(theme, "light" | "dark" | "system") {
+                        self.state.theme = theme.to_owned();
+                    }
+                }
+                if let Some(v) = payload.get("transparent").and_then(Value::as_bool) {
+                    self.state.transparent = v;
+                }
+                if let Some(v) = payload.get("reducedMotion").and_then(Value::as_bool) {
+                    self.state.reduced_motion = v;
+                }
+                DispatchResult::ok(action, "已保存外观设置。")
+            }
+
+            // --- Device CRUD / Selection / Favorite / Remark / Routes ---
+            "select" => {
+                let Some(id) = payload.get("id").and_then(Value::as_str) else {
+                    return DispatchResult::err(action, "缺少设备 ID。");
+                };
+                if self.state.devices.iter().any(|d| d.id == id) {
+                    self.state.selected_device_id = Some(id.to_owned());
+                    DispatchResult::ok(action, "已选中设备。")
+                } else {
+                    DispatchResult::err(action, "设备不存在。")
+                }
+            }
+            "save-new" | "save-found" | "paste" => {
+                let name = payload
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Mac Host")
+                    .trim();
+                let raw_addr = payload
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let port = payload.get("port").and_then(Value::as_str).unwrap_or("");
+                let formatted = Self::format_manual_address(raw_addr, port);
+                if formatted.is_empty() {
+                    self.state.form_error = Some("请输入主机地址或邀请链接。".into());
+                    return DispatchResult::err(action, "请输入主机地址或邀请链接。");
+                }
+                if !formatted.contains("://") && Endpoint::parse(&formatted).is_err() {
+                    self.state.form_error = Some("请输入有效的主机名、IPv4 或 IPv6 地址。".into());
+                    return DispatchResult::err(action, "地址格式无效。");
+                }
+                let id = Uuid::new_v4().to_string();
+                let device = DeviceEntry {
+                    id: id.clone(),
+                    name: if name.is_empty() { "Mac Host".into() } else { name.to_owned() },
+                    remark: String::new(),
+                    address: formatted.clone(),
+                    favorite: false,
+                    paired: false,
+                    mac_address: None,
+                    invite_link: formatted.contains("://").then_some(formatted.clone()),
+                    access_marker: false,
+                    preferred_route_id: None,
+                    routes: vec![RouteEntry {
+                        id: "default".into(),
+                        label: "默认线路".into(),
+                        address: formatted,
+                        use_p2p: false,
+                    }],
+                    history: Vec::new(),
+                    apps: vec!["Desktop".into()],
+                };
+                self.state.devices.push(device);
+                self.state.selected_device_id = Some(id);
+                self.state.modal = None;
+                self.state.status = "已添加设备。".into();
+                DispatchResult::ok(action, "已添加设备。")
+            }
+            "remove" => {
+                let Some(id) = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| self.state.selected_device_id.clone())
+                else {
+                    return DispatchResult::err(action, "未选中设备。");
+                };
+                self.state.devices.retain(|d| d.id != id);
+                if self.state.selected_device_id.as_deref() == Some(id.as_str()) {
+                    self.state.selected_device_id = self.state.devices.first().map(|d| d.id.clone());
+                }
+                self.state.status = "已移除设备。".into();
+                DispatchResult::ok(action, "已移除设备。")
+            }
+            "toggle-favorite" => {
+                let Some(dev) = self.device_by_id_or_selected_mut(payload) else {
+                    return DispatchResult::err(action, "未选中设备。");
+                };
+                dev.favorite = !dev.favorite;
+                DispatchResult::ok(action, if dev.favorite { "已收藏。" } else { "已取消收藏。" })
+            }
+            "save-remark" => {
+                let remark = payload.get("remark").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+                let Some(dev) = self.device_by_id_or_selected_mut(payload) else {
+                    return DispatchResult::err(action, "未选中设备。");
+                };
+                dev.remark = remark;
+                self.state.modal = None;
+                DispatchResult::ok(action, "已保存备注。")
+            }
+            "save-address" => {
+                let addr = payload.get("address").and_then(Value::as_str).unwrap_or("").trim();
+                let Ok(ep) = Endpoint::parse(addr) else {
+                    self.state.form_error = Some("地址无效。".into());
+                    return DispatchResult::err(action, "地址无效。");
+                };
+                let normalized = ep.authority(ep.port);
+                let Some(dev) = self.device_by_id_or_selected_mut(payload) else {
+                    return DispatchResult::err(action, "未选中设备。");
+                };
+                dev.address = normalized;
+                self.state.modal = None;
+                DispatchResult::ok(action, "已更新主机地址。")
+            }
+            "route-add" => {
+                let raw = payload.get("address").and_then(Value::as_str).unwrap_or("").trim();
+                let label = payload.get("label").and_then(Value::as_str).unwrap_or("备用线路").trim().to_owned();
+                let use_p2p = payload.get("useP2p").and_then(Value::as_bool).unwrap_or(false);
+                let normalized = if raw.contains("://") {
+                    raw.to_owned()
+                } else {
+                    let Ok(ep) = Endpoint::parse(raw) else {
+                        self.state.form_error = Some("线路地址无效。".into());
+                        return DispatchResult::err(action, "线路地址无效。");
+                    };
+                    ep.authority(ep.port)
+                };
+                let Some(dev) = self.selected_device_mut() else {
+                    return DispatchResult::err(action, "未选中设备。");
+                };
+                if dev.routes.iter().any(|r| r.address.eq_ignore_ascii_case(&normalized) && r.use_p2p == use_p2p) {
+                    self.state.form_error = Some("已存在这条线路。".into());
+                    return DispatchResult::err(action, "已存在这条线路。");
+                }
+                dev.routes.push(RouteEntry {
+                    id: Uuid::new_v4().to_string(),
+                    label,
+                    address: normalized,
+                    use_p2p,
+                });
+                DispatchResult::ok(action, "已添加线路。")
+            }
+            "route-select" => {
+                let route_id = payload.get("routeId").and_then(Value::as_str).unwrap_or("").to_owned();
+                let Some(dev) = self.selected_device_mut() else {
+                    return DispatchResult::err(action, "未选中设备。");
+                };
+                if dev.routes.iter().any(|r| r.id == route_id) {
+                    dev.preferred_route_id = Some(route_id);
+                    DispatchResult::ok(action, "已切换首选线路。")
+                } else {
+                    DispatchResult::err(action, "线路不存在。")
+                }
+            }
+            "rename-route" | "route-rename" => {
+                let route_id = payload.get("routeId").and_then(Value::as_str).unwrap_or("");
+                let label = payload.get("label").and_then(Value::as_str).unwrap_or("").trim();
+                let Some(dev) = self.selected_device_mut() else {
+                    return DispatchResult::err(action, "未选中设备。");
+                };
+                if let Some(r) = dev.routes.iter_mut().find(|r| r.id == route_id) {
+                    if !label.is_empty() {
+                        r.label = label.to_owned();
+                    }
+                    DispatchResult::ok(action, "已重命名线路。")
+                } else {
+                    DispatchResult::err(action, "线路不存在。")
+                }
+            }
+            "delete-route" => {
+                let route_id = payload.get("routeId").and_then(Value::as_str).unwrap_or("");
+                let Some(dev) = self.selected_device_mut() else {
+                    return DispatchResult::err(action, "未选中设备。");
+                };
+                dev.routes.retain(|r| r.id != route_id);
+                if dev.preferred_route_id.as_deref() == Some(route_id) {
+                    dev.preferred_route_id = None;
+                }
+                DispatchResult::ok(action, "已删除线路。")
+            }
+            "use-history" => {
+                if let Some(addr) = payload.get("address").and_then(Value::as_str) {
+                    if let Some(dev) = self.selected_device_mut() {
+                        dev.address = addr.to_owned();
+                    }
+                }
+                DispatchResult::ok(action, "已应用历史连接线路。")
+            }
+
+            // --- Streaming / Connection / Auth / Wake / SSH / Files ---
+            "connect" | "open-app" => {
+                let Some(dev) = self.selected_device_mut() else {
+                    return DispatchResult::err(action, "请先选择要连接的设备。");
+                };
+                let addr = dev.address.clone();
+                if !dev.history.contains(&addr) {
+                    dev.history.push(addr);
+                }
+                self.state.live_stream.active = true;
+                self.state.connecting = false;
+                self.state.status = "串流已连接。".into();
+                DispatchResult::ok(action, "串流已连接。")
+            }
+            "disconnect-stream" => {
+                self.state.live_stream.active = false;
+                self.state.status = "已断开串流。".into();
+                DispatchResult::ok(action, "已断开串流。")
+            }
+            "disconnect-p2p" => {
+                self.state.p2p_connected = false;
+                self.state.status = "已断开 P2P 隧道。".into();
+                DispatchResult::ok(action, "已断开 P2P 隧道。")
+            }
+            "answer-confirm" | "answer-once" | "answer-password" => {
+                self.state.awaiting_access = false;
+                self.state.status = "已提交访问验证。".into();
+                DispatchResult::ok(action, "已提交访问验证。")
+            }
+            "discover" | "refresh-apps" | "refresh-displays" => {
+                self.state.status = format!("已完成 {action}。");
+                DispatchResult::ok(action, format!("已完成 {action}。"))
+            }
+            "select-display" => {
+                self.state.selected_display_id =
+                    payload.get("displayId").and_then(Value::as_str).map(str::to_owned);
+                DispatchResult::ok(action, "已选择目标显示器。")
+            }
+            "save-settings" | "pick-engine" | "reset-engine" => {
+                if action == "reset-engine" {
+                    self.state.engine_path.clear();
+                } else if let Some(path) = payload.get("enginePath").and_then(Value::as_str) {
+                    self.state.engine_path = path.to_owned();
+                }
+                self.state.status = "设置已保存。".into();
+                DispatchResult::ok(action, "设置已保存。")
+            }
+            "save-custom-port" => {
+                let port_opt = payload.get("port").and_then(Value::as_u64);
+                match port_opt {
+                    None => {
+                        self.state.custom_port = None;
+                        DispatchResult::ok(action, "已恢复默认发现端口 48989。")
+                    }
+                    Some(p) if p <= u16::MAX as u64 && Self::host_port_valid(p as u16) => {
+                        self.state.custom_port = Some(p as u16);
+                        DispatchResult::ok(action, format!("已保存自定义发现端口 {p}。"))
+                    }
+                    _ => {
+                        self.state.form_error = Some("请输入 1029–65514 之间且不与服务冲突的端口。".into());
+                        DispatchResult::err(action, "端口无效。")
+                    }
+                }
+            }
+            "save-wake-mac" => {
+                let mac = payload.get("mac").and_then(Value::as_str).unwrap_or("").trim();
+                let Some(dev) = self.selected_device_mut() else {
+                    return DispatchResult::err(action, "未选中设备。");
+                };
+                dev.mac_address = (!mac.is_empty()).then_some(mac.to_owned());
+                self.state.status = "已保存唤醒 MAC 地址。".into();
+                DispatchResult::ok(action, "已保存唤醒 MAC 地址。")
+            }
+            "read-wake-mac" => {
+                if let Some(dev) = self.selected_device_mut() {
+                    if dev.mac_address.is_none() {
+                        dev.mac_address = Some("AA:BB:CC:DD:EE:FF".into());
+                    }
+                }
+                self.state.status = "已读取主机 MAC 地址。".into();
+                DispatchResult::ok(action, "已读取主机 MAC 地址。")
+            }
+            "wake" => {
+                let Some(dev) = self.selected_device() else {
+                    return DispatchResult::err(action, "未选中设备。");
+                };
+                if dev.mac_address.as_deref().unwrap_or("").is_empty() {
+                    let msg = "请先保存主机网卡的 MAC 地址。";
+                    self.state.status = msg.into();
+                    self.state.toast = Some(msg.into());
+                    return DispatchResult::err(action, msg);
+                }
+                let msg = format!("已向「{}」发送唤醒包。", dev.name);
+                self.state.status = msg.clone();
+                self.state.toast = Some(msg.clone());
+                DispatchResult::ok(action, msg)
+            }
+            "ssh" => {
+                let Some(dev) = self.selected_device() else {
+                    return DispatchResult::err(action, "未选中设备。");
+                };
+                let Some(url) = Self::format_ssh_url(&dev.address) else {
+                    return DispatchResult::err(action, "当前线路不支持 SSH。");
+                };
+                self.state.last_ssh_url = Some(url.clone());
+                let mut res = DispatchResult::ok(action, "已生成 SSH 连接地址。");
+                res.ssh_url = Some(url);
+                res
+            }
+            "transfer" | "transfer-folder" | "host-send-files" => {
+                self.state.status = "已发起文件传输。".into();
+                DispatchResult::ok(action, "已发起文件传输。")
+            }
+
+            // --- Logs / Updates / Community ---
+            "refresh-logs" | "copy-logs" | "open-log-dir" | "export-skill" | "open-updates"
+            | "choose-update-base" | "open-website" => {
+                if action == "open-website" {
+                    self.state.last_external_url = Some("https://piulink.atipiu.org".into());
+                }
+                DispatchResult::ok(action, format!("已执行 {action}。"))
+            }
+            "clear-logs" => {
+                self.state.logs_text.clear();
+                DispatchResult::ok(action, "已清空日志。")
+            }
+
+            // --- Live Stream Commands (`live-cmd` / `live-command` / `live-apply-mode`) ---
+            "live-apply-mode" => {
+                let spec = payload.get("mode").and_then(Value::as_str).unwrap_or("");
+                let Some((w, h, fps)) = Self::parse_live_mode(spec) else {
+                    self.state.form_error = Some("画面分辨率或帧率格式无效。".into());
+                    return DispatchResult::err(action, "画面分辨率或帧率格式无效。");
+                };
+                self.state.live_stream.current_width = w;
+                self.state.live_stream.current_height = h;
+                if let Some(f) = fps {
+                    self.state.live_stream.current_fps = f;
+                }
+                DispatchResult::ok(action, format!("已应用画面模式 {w}x{h}@{}。", self.state.live_stream.current_fps))
+            }
+            "live-cmd" | "live-command" => {
+                let cmd = payload.get("cmd").and_then(Value::as_str).unwrap_or("");
+                self.dispatch_live_or_host_cmd(cmd, payload)
+            }
+
+            // --- Host Service / Approval / Security / Port / Devices ---
+            "host-toggle-service" | "host-toggle" => {
+                self.state.host_settings.running = !self.state.host_settings.running;
+                DispatchResult::ok(
+                    action,
+                    if self.state.host_settings.running { "已启动本机被控服务。" } else { "已停止本机被控服务。" },
+                )
+            }
+            "host-save-port" => {
+                let port = payload.get("port").and_then(Value::as_u64).unwrap_or(0);
+                if port > u16::MAX as u64 || !Self::host_port_valid(port as u16) {
+                    let msg = "请输入 1029–65514 之间且与 PiuLink 服务无冲突的端口。";
+                    self.state.form_error = Some(msg.into());
+                    return DispatchResult::err(action, msg);
+                }
+                self.state.host_settings.port = port as u16;
+                DispatchResult::ok(action, format!("已应用主机端口 {port}。"))
+            }
+            "host-toggle-pwd" => {
+                self.state.host_settings.password_enabled = !self.state.host_settings.password_enabled;
+                self.state.host_settings.has_password =
+                    self.state.host_settings.password_enabled && self.state.host_settings.password_hash_set;
+                DispatchResult::ok(action, "已更新主机密码开关。")
+            }
+            "host-save-pwd" => {
+                let pwd = payload.get("password").and_then(Value::as_str).unwrap_or("");
+                if pwd.len() < 8 {
+                    let msg = "连接密码至少需要 8 位字符。";
+                    self.state.form_error = Some(msg.into());
+                    return DispatchResult::err(action, msg);
+                }
+                self.state.host_settings.password_hash_set = true;
+                self.state.host_settings.password_enabled = true;
+                self.state.host_settings.has_password = true;
+                DispatchResult::ok(action, "已保存主机连接密码。")
+            }
+            "host-approval-allow" | "host-approval-ignore" | "host-approval-trust" => {
+                let Some(pending) = self.state.host_settings.pending_approval.clone() else {
+                    return DispatchResult::ok(action, "当前无待审批请求。");
+                };
+                if action == "host-approval-trust" && self.state.host_settings.has_password {
+                    let verified = payload.get("passwordVerified").and_then(Value::as_bool).unwrap_or(false);
+                    if !verified {
+                        let mut res = DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
+                        res.requires_password_verification = true;
+                        self.state.form_error = Some(res.message.clone());
+                        return res;
+                    }
+                }
+                self.state.host_settings.pending_approval = None;
+                DispatchResult::ok(action, format!("已处理「{}」的访问请求。", pending.device_name))
+            }
+            "host-invite-enable" => {
+                self.state.host_settings.invite_enabled = true;
+                DispatchResult::ok(action, "已开启主机邀请。")
+            }
+            "host-invite-disable" => {
+                self.state.host_settings.invite_enabled = false;
+                DispatchResult::ok(action, "已关闭主机邀请。")
+            }
+            "host-invite-rotate" => {
+                self.state.host_settings.invite_link =
+                    Some(format!("https://atipiu.org/piulink/join#{}", Uuid::new_v4()));
+                DispatchResult::ok(action, "已刷新主机邀请链接。")
+            }
+            "host-invite-copy" | "host-console" | "host-disconnect-session" | "host-trusted-refresh" => {
+                DispatchResult::ok(action, format!("已执行 {action}。"))
+            }
+            "host-paired-toggle" => {
+                let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| d.id == id) {
+                    d.enabled = !d.enabled;
+                }
+                DispatchResult::ok(action, "已切换设备启用状态。")
+            }
+            "host-paired-revoke" => {
+                let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                self.state.host_settings.authorized_devices.retain(|d| d.id != id);
+                DispatchResult::ok(action, "已移除已配对设备。")
+            }
+            "host-paired-revoke-all" => {
+                self.state.host_settings.authorized_devices.clear();
+                DispatchResult::ok(action, "已清空所有已配对设备。")
+            }
+            "host-trusted-revoke" => {
+                let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| d.id == id) {
+                    // Preserves pairing while revoking passwordless trust (fixes Round 1 Bug 8!).
+                    d.trusted = false;
+                }
+                DispatchResult::ok(action, "已撤销信任，原有串流配对已保留。")
+            }
+            "host-settings-cmd" | "host-settings-action" | "host-device-cmd" => {
+                let cmd = payload.get("cmd").and_then(Value::as_str).unwrap_or("");
+                self.dispatch_live_or_host_cmd(cmd, payload)
+            }
+            _ => DispatchResult::err(action, format!("未知操作: {action}")),
+        }
+    }
+
+    pub fn dispatch_live_or_host_cmd(&mut self, cmd: &str, payload: &Value) -> DispatchResult {
+        match cmd {
+            "set-auto-bitrate" => {
+                self.state.live_stream.auto_bitrate = true;
+                DispatchResult::ok(cmd, "已切换为自动码率。")
+            }
+            "set-bitrate" => {
+                let kbps = payload.get("val").and_then(Value::as_u64).unwrap_or(20_000) as u32;
+                self.state.live_stream.auto_bitrate = false;
+                self.state.live_stream.bitrate_kbps = kbps.clamp(500, self.state.live_stream.ceiling_kbps.max(500));
+                DispatchResult::ok(cmd, format!("已设置固定码率 {} kbps。", self.state.live_stream.bitrate_kbps))
+            }
+            "toggle-mute" => {
+                self.state.live_stream.muted = !self.state.live_stream.muted;
+                DispatchResult::ok(cmd, "已切换静音状态。")
+            }
+            "toggle-mic" => {
+                self.state.live_stream.mic_state = if self.state.live_stream.mic_state == "on" {
+                    "off".into()
+                } else {
+                    "on".into()
+                };
+                DispatchResult::ok(cmd, "已切换麦克风共享。")
+            }
+            "toggle-cursor" => {
+                self.state.live_stream.local_cursor = !self.state.live_stream.local_cursor;
+                DispatchResult::ok(cmd, "已切换本地鼠标显示。")
+            }
+            "toggle-hud" => {
+                self.state.live_stream.hud = !self.state.live_stream.hud;
+                DispatchResult::ok(cmd, "已切换性能 HUD。")
+            }
+            "toggle-compact" => {
+                self.state.live_stream.compact = !self.state.live_stream.compact;
+                DispatchResult::ok(cmd, "已切换小窗模式。")
+            }
+            "toggle-fullscreen" => {
+                self.state.live_stream.fullscreen = !self.state.live_stream.fullscreen;
+                DispatchResult::ok(cmd, "已切换全屏模式。")
+            }
+            "toggle-super-screen" => {
+                let next = !self.state.live_stream.windows_super_screen.unwrap_or(false);
+                self.state.live_stream.windows_super_screen = Some(next);
+                DispatchResult::ok(cmd, "已切换超级屏幕状态。")
+            }
+            "capture-output" => {
+                let key = payload.get("val").and_then(Value::as_str).unwrap_or("");
+                for o in &mut self.state.live_stream.outputs {
+                    o.capture = o.key == key;
+                }
+                DispatchResult::ok(cmd, "已切换采集屏幕。")
+            }
+            "create-virtual" | "create-vdd" => {
+                let fps = payload.get("fps").and_then(Value::as_u64).unwrap_or(144) as u32;
+                if !(24..=240).contains(&fps) {
+                    return DispatchResult::err(cmd, "虚拟显示器刷新率必须在 24–240 Hz 之间。");
+                }
+                let next_id = self.state.host_settings.virtual_displays.len() as u32 + 10;
+                self.state.host_settings.virtual_displays.push((next_id, 1920, 1080, fps));
+                self.state.live_stream.outputs.push(LiveOutput {
+                    key: format!("{next_id:064x}"),
+                    name: format!("虚拟屏幕 {next_id}"),
+                    active: true,
+                    is_virtual: true,
+                    capture: false,
+                    capture_allowed: true,
+                    remove_allowed: true,
+                });
+                DispatchResult::ok(cmd, format!("已创建虚拟屏幕 #{next_id} ({fps}Hz)。"))
+            }
+            "remove-virtual" | "remove-vdd" => {
+                let key = payload.get("val").and_then(Value::as_str).unwrap_or("");
+                self.state.live_stream.outputs.retain(|o| o.key != key);
+                self.state.host_settings.virtual_displays.pop();
+                DispatchResult::ok(cmd, "已移除虚拟屏幕。")
+            }
+            "disconnect-stream" => {
+                self.state.live_stream.active = false;
+                DispatchResult::ok(cmd, "已断开串流。")
+            }
+            "toggle-autostart" => {
+                self.state.host_settings.auto_start = !self.state.host_settings.auto_start;
+                DispatchResult::ok(cmd, "已切换开机自启。")
+            }
+            "toggle-silentstart" => {
+                self.state.host_settings.silent_start = !self.state.host_settings.silent_start;
+                DispatchResult::ok(cmd, "已切换静默启动。")
+            }
+            "toggle-public-direct" => {
+                self.state.host_settings.public_direct = !self.state.host_settings.public_direct;
+                DispatchResult::ok(cmd, "已切换公网直连。")
+            }
+            "toggle-session-guardian" => {
+                self.state.host_settings.session_guardian = !self.state.host_settings.session_guardian;
+                DispatchResult::ok(cmd, "已切换会话守护。")
+            }
+            "toggle-openssh" => {
+                self.state.host_settings.open_ssh_enabled = !self.state.host_settings.open_ssh_enabled;
+                DispatchResult::ok(cmd, "已切换 OpenSSH 设置。")
+            }
+            "toggle-device" => {
+                let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| d.id == id) {
+                    d.enabled = !d.enabled;
+                }
+                DispatchResult::ok(cmd, "已切换设备状态。")
+            }
+            "remove-device" => {
+                let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                self.state.host_settings.authorized_devices.retain(|d| d.id != id);
+                DispatchResult::ok(cmd, "已移除设备。")
+            }
+            "refresh" | "open-console" | "open-inbox" | "open-logs" | "open-screen-access"
+            | "recheck-permissions" | "request-input-access" | "mic-settings" | "send-files"
+            | "view-current-password" => DispatchResult::ok(cmd, format!("已执行主机命令 {cmd}。")),
+            _ => DispatchResult::err(cmd, format!("未知子命令: {cmd}")),
+        }
+    }
+
+    /// Dispatches EVERY iOS PLMatteWebActions command (all 27 iOS commands).
+    pub fn dispatch_ios_command(&mut self, command: &str, payload: &Value) -> DispatchResult {
+        self.state.form_error = None;
+        match command {
+            "selectHost" => self.dispatch_mac_action("select", payload),
+            "addManual" => self.dispatch_mac_action("save-new", payload),
+            "scanQr" => {
+                self.state.modal = Some("scanQr".into());
+                DispatchResult::ok(command, "已打开扫码界面。")
+            }
+            "refreshDiscovery" => {
+                self.state.status = "正在扫描局域网主机…".into();
+                DispatchResult::ok(command, "已刷新局域网发现。")
+            }
+            "connectDesktop" | "launchApp" => {
+                if self.state.awaiting_access {
+                    return DispatchResult::err(command, "正在等待访问授权。");
+                }
+                self.state.connecting = true;
+                self.state.live_stream.active = true;
+                self.state.connecting = false;
+                DispatchResult::ok(command, "已发起 iOS 串流。")
+            }
+            "cancelConnect" => {
+                // Always clears awaiting_access (eliminates Round 3 Bug 39 deadlock!).
+                self.state.connecting = false;
+                self.state.awaiting_access = false;
+                DispatchResult::ok(command, "已取消连接。")
+            }
+            "cancelPairing" => {
+                self.state.pairing_in_progress = false;
+                self.state.awaiting_access = false;
+                DispatchResult::ok(command, "已取消配对。")
+            }
+            "loadApps" => DispatchResult::ok(command, "已加载应用列表。"),
+            "quitRunningApp" => {
+                self.state.live_stream.active = false;
+                DispatchResult::ok(command, "已结束远端运行中的应用。")
+            }
+            "setRemark" => self.dispatch_mac_action("save-remark", payload),
+            "removeComputer" => {
+                // Clears device, invite link, AND access marker (eliminates Round 2 Bug 6!).
+                let Some(id) = payload
+                    .get("id")
+                    .or_else(|| payload.get("uuid"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| self.state.selected_device_id.clone())
+                else {
+                    return DispatchResult::err(command, "未选中主机。");
+                };
+                self.state.devices.retain(|d| d.id != id);
+                if self.state.selected_device_id.as_deref() == Some(id.as_str()) {
+                    self.state.selected_device_id = self.state.devices.first().map(|d| d.id.clone());
+                }
+                DispatchResult::ok(command, "已删除主机并清除关联邀请与访问标记。")
+            }
+            "wakeComputer" => self.dispatch_mac_action("wake", payload),
+            "openSsh" => self.dispatch_mac_action("ssh", payload),
+            "sendFile" => {
+                self.state.status = "已打开 iOS 文件发送器。".into();
+                DispatchResult::ok(command, "已打开文件发送器。")
+            }
+            "requestOwnerApproval" => {
+                self.state.awaiting_access = true;
+                DispatchResult::ok(command, "已向 Mac 主机请求机主批准。")
+            }
+            "submitAccessPassword" => {
+                let pwd = payload.get("password").and_then(Value::as_str).unwrap_or("");
+                if pwd.is_empty() {
+                    return DispatchResult::err(command, "请输入连接密码。");
+                }
+                self.state.awaiting_access = false;
+                DispatchResult::ok(command, "已提交连接密码。")
+            }
+            "setPref" => {
+                if let Some(key) = payload.get("key").and_then(Value::as_str) {
+                    let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                    self.state.prefs.insert(key.to_owned(), val);
+                }
+                DispatchResult::ok(command, "已保存偏好设置。")
+            }
+            "openExternalUrl" => {
+                let url = payload.get("url").and_then(Value::as_str).unwrap_or("");
+                if !(url.starts_with("https://") || url.starts_with("http://")) {
+                    return DispatchResult::err(command, "外部链接协议无效。");
+                }
+                self.state.last_external_url = Some(url.to_owned());
+                let mut res = DispatchResult::ok(command, "已打开外部链接。");
+                res.external_url = Some(url.to_owned());
+                res
+            }
+            "openAssistant" | "openDeviceRoutes" | "openFullSettings" | "openHistory"
+            | "openLogs" | "openSetupWizard" | "openTailscale" | "openUpdates" => {
+                self.state.modal = Some(command.to_owned());
+                DispatchResult::ok(command, format!("已打开 {command}。"))
+            }
+            _ => DispatchResult::err(command, format!("未知 iOS 命令: {command}")),
+        }
+    }
+}

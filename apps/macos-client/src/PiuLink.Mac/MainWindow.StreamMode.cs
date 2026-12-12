@@ -720,7 +720,7 @@ public sealed partial class MainWindow
                         int targetFps = fps ?? prevMode.Stream.Mode.Fps;
                         if (!string.IsNullOrEmpty(value) && value.Contains('x', StringComparison.OrdinalIgnoreCase))
                         {
-                            var parts = value.Split('x', '@');
+                            var parts = value.Split(['x', 'X', '@']);
                             if (parts.Length >= 2 && int.TryParse(parts[0], out var pw) && int.TryParse(parts[1], out var ph))
                             { targetW = pw; targetH = ph; }
                             if (parts.Length >= 3 && int.TryParse(parts[2], out var pf)) targetFps = pf;

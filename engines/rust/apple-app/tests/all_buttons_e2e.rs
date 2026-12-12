@@ -1,0 +1,332 @@
+use piulink_apple_app::actions::AppleAppController;
+use piulink_apple_app::c_abi::{
+    pl_apple_app_create, pl_apple_app_destroy, pl_apple_app_dispatch_ios_json,
+    pl_apple_app_dispatch_mac_json, pl_apple_app_free_string, pl_apple_app_state_json,
+};
+use piulink_apple_app::state::{AuthorizedDevice, PendingApproval};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::ffi::{CStr, CString};
+use std::path::PathBuf;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn extract_quoted_tokens(src: &str, prefix: &str, quote: char) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut rest = src;
+    while let Some(idx) = rest.find(prefix) {
+        rest = &rest[idx + prefix.len()..];
+        if let Some(end) = rest.find(quote) {
+            let token = &rest[..end];
+            if !token.is_empty()
+                && !token.contains('$')
+                && !token.contains('{')
+                && !token.contains(' ')
+            {
+                out.insert(token.to_owned());
+            }
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn make_payload_for_mac_action(action: &str, dev_id: &str, route_id: &str) -> Value {
+    match action {
+        "select" | "toggle-favorite" | "remove" => json!({ "id": dev_id }),
+        "save-new" | "save-found" | "paste" => {
+            json!({ "name": "Studio Mac", "address": "192.168.1.50", "port": "48989" })
+        }
+        "save-remark" => json!({ "id": dev_id, "remark": "主力开发机" }),
+        "save-address" => json!({ "id": dev_id, "address": "192.168.1.55:48989" }),
+        "route-add" => {
+            json!({ "label": "Tailscale", "address": "100.64.0.9:48989", "useP2p": false })
+        }
+        "route-select" | "delete-route" => json!({ "routeId": route_id }),
+        "rename-route" | "route-rename" => {
+            json!({ "routeId": route_id, "label": "高速直连" })
+        }
+        "use-history" => json!({ "address": "192.168.1.55:48989" }),
+        "select-display" => json!({ "displayId": "display-1" }),
+        "save-settings" | "pick-engine" => json!({ "enginePath": "/usr/local/bin/piulink" }),
+        "save-custom-port" => json!({ "port": 49010 }),
+        "save-wake-mac" => json!({ "mac": "AA:BB:CC:DD:EE:FF" }),
+        "live-apply-mode" => json!({ "mode": "2560x1440@120" }),
+        "live-cmd" | "live-command" => json!({ "cmd": "toggle-hud" }),
+        "host-save-port" => json!({ "port": 49020 }),
+        "host-save-pwd" => json!({ "password": "StrongPassword123!" }),
+        "host-approval-trust" => json!({ "passwordVerified": true }),
+        "host-paired-toggle" | "host-paired-revoke" | "host-trusted-revoke" => {
+            json!({ "id": "auth-dev-1" })
+        }
+        "host-settings-cmd" | "host-settings-action" | "host-device-cmd" => {
+            json!({ "cmd": "refresh" })
+        }
+        "settings-scope" => json!({ "scope": "host" }),
+        "settings-tab" => json!({ "tab": "stream" }),
+        "host-tab" => json!({ "tab": "devices" }),
+        "set-theme" | "appearance" => {
+            json!({ "theme": "dark", "transparent": true, "reducedMotion": false })
+        }
+        _ => json!({}),
+    }
+}
+
+fn make_payload_for_cmd(cmd: &str) -> Value {
+    match cmd {
+        "set-bitrate" => json!({ "val": 35000 }),
+        "capture-output" | "remove-virtual" | "remove-vdd" => {
+            json!({ "val": "000000000000000000000000000000000000000000000000000000000000000a" })
+        }
+        "create-virtual" | "create-vdd" => json!({ "fps": 144 }),
+        "toggle-device" | "remove-device" => json!({ "id": "auth-dev-1" }),
+        _ => json!({}),
+    }
+}
+
+fn make_payload_for_ios_cmd(cmd: &str, dev_id: &str) -> Value {
+    match cmd {
+        "selectHost" | "removeComputer" => json!({ "id": dev_id }),
+        "addManual" => json!({ "name": "iPad Target", "address": "fd00::1", "port": "48989" }),
+        "setRemark" => json!({ "id": dev_id, "remark": "客厅 Mac" }),
+        "submitAccessPassword" => json!({ "password": "StrongPassword123!" }),
+        "setPref" => json!({ "key": "fps", "value": 120 }),
+        "openExternalUrl" => json!({ "url": "https://piulink.atipiu.org/docs" }),
+        _ => json!({}),
+    }
+}
+
+fn seed_controller(ctrl: &mut AppleAppController) -> (String, String) {
+    let add_res = ctrl.dispatch_mac_action(
+        "save-new",
+        &json!({ "name": "Seed Mac", "address": "192.168.1.10", "port": "48989" }),
+    );
+    assert!(add_res.ok);
+    let dev_id = ctrl.state.selected_device_id.clone().unwrap();
+    let mac_res = ctrl.dispatch_mac_action("save-wake-mac", &json!({ "mac": "11:22:33:44:55:66" }));
+    assert!(mac_res.ok);
+    let route_id = ctrl.state.devices[0].routes[0].id.clone();
+    ctrl.state.host_settings.authorized_devices.push(AuthorizedDevice {
+        id: "auth-dev-1".into(),
+        name: "iPhone 16 Pro".into(),
+        enabled: true,
+        trusted: true,
+    });
+    ctrl.state.host_settings.pending_approval = Some(PendingApproval {
+        id: "req-1".into(),
+        device_name: "iPad Pro".into(),
+    });
+    (dev_id, route_id)
+}
+
+#[test]
+fn every_macos_html_button_and_cmd_is_handled_and_succeeds() {
+    let html_path = repo_root().join("apps/macos-client/src/PiuLink.Mac/MatteWorkspace.html");
+    let html = std::fs::read_to_string(&html_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", html_path.display()));
+
+    let mut actions = extract_quoted_tokens(&html, "data-action=\"", '"');
+    actions.extend(extract_quoted_tokens(&html, "withAction('", '\''));
+    actions.extend(extract_quoted_tokens(&html, "withAction(\"", '"'));
+    assert!(
+        actions.len() >= 70,
+        "expected >= 70 macOS buttons in MatteWorkspace.html, found {}",
+        actions.len()
+    );
+
+    let mut cmds = extract_quoted_tokens(&html, "data-cmd=\"", '"');
+    cmds.extend(extract_quoted_tokens(&html, "data-host-toggle=\"", '"'));
+    assert!(
+        cmds.len() >= 25,
+        "expected >= 25 macOS live/host cmds in MatteWorkspace.html, found {}",
+        cmds.len()
+    );
+
+    for action in &actions {
+        let mut ctrl = AppleAppController::new(false);
+        let (dev_id, route_id) = seed_controller(&mut ctrl);
+        let payload = make_payload_for_mac_action(action, &dev_id, &route_id);
+        let res = ctrl.dispatch_mac_action(action, &payload);
+        assert!(
+            res.ok,
+            "macOS button `{action}` failed with payload {payload}: {}",
+            res.message
+        );
+    }
+
+    for cmd in &cmds {
+        let mut ctrl = AppleAppController::new(false);
+        seed_controller(&mut ctrl);
+        let payload = make_payload_for_cmd(cmd);
+        let res = ctrl.dispatch_live_or_host_cmd(cmd, &payload);
+        assert!(
+            res.ok,
+            "macOS cmd `{cmd}` failed with payload {payload}: {}",
+            res.message
+        );
+    }
+}
+
+#[test]
+fn every_ios_matte_command_is_handled_and_succeeds() {
+    let inc_path = repo_root().join("apps/ios-client/PLMatteWebActions.inc");
+    let inc = std::fs::read_to_string(&inc_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", inc_path.display()));
+
+    let ios_cmds = extract_quoted_tokens(&inc, "command isEqualToString:@\"", '"');
+    assert!(
+        ios_cmds.len() >= 25,
+        "expected >= 25 iOS commands in PLMatteWebActions.inc, found {}",
+        ios_cmds.len()
+    );
+
+    for cmd in &ios_cmds {
+        let mut ctrl = AppleAppController::new(true);
+        let (dev_id, _) = seed_controller(&mut ctrl);
+        let payload = make_payload_for_ios_cmd(cmd, &dev_id);
+        let res = ctrl.dispatch_ios_command(cmd, &payload);
+        assert!(
+            res.ok,
+            "iOS command `{cmd}` failed with payload {payload}: {}",
+            res.message
+        );
+    }
+}
+
+#[test]
+fn c_abi_roundtrips_all_mac_and_ios_actions_and_state_json() {
+    unsafe {
+        let mac_handle = pl_apple_app_create(0);
+        assert!(!mac_handle.is_null());
+
+        let req = CString::new(
+            r#"{"action":"save-new","name":"Mac Mini","address":"fd00::10","port":"48989"}"#,
+        )
+        .unwrap();
+        let resp_ptr = pl_apple_app_dispatch_mac_json(mac_handle, req.as_ptr());
+        assert!(!resp_ptr.is_null());
+        let resp_str = CStr::from_ptr(resp_ptr).to_str().unwrap().to_owned();
+        pl_apple_app_free_string(resp_ptr);
+        let resp_val: Value = serde_json::from_str(&resp_str).unwrap();
+        assert_eq!(resp_val["ok"], Value::Bool(true));
+
+        let ssh_req = CString::new(r#"{"action":"ssh"}"#).unwrap();
+        let ssh_ptr = pl_apple_app_dispatch_mac_json(mac_handle, ssh_req.as_ptr());
+        let ssh_str = CStr::from_ptr(ssh_ptr).to_str().unwrap().to_owned();
+        pl_apple_app_free_string(ssh_ptr);
+        let ssh_val: Value = serde_json::from_str(&ssh_str).unwrap();
+        assert_eq!(ssh_val["ok"], Value::Bool(true));
+        assert_eq!(ssh_val["sshUrl"], Value::String("ssh://[fd00::10]".into()));
+
+        let state_ptr = pl_apple_app_state_json(mac_handle);
+        assert!(!state_ptr.is_null());
+        let state_str = CStr::from_ptr(state_ptr).to_str().unwrap().to_owned();
+        pl_apple_app_free_string(state_ptr);
+        let state_val: Value = serde_json::from_str(&state_str).unwrap();
+        assert_eq!(state_val["isIos"], Value::Bool(false));
+        assert_eq!(state_val["devices"][0]["address"], Value::String("[fd00::10]:48989".into()));
+
+        pl_apple_app_destroy(mac_handle);
+
+        let ios_handle = pl_apple_app_create(1);
+        assert!(!ios_handle.is_null());
+
+        let ios_req = CString::new(r#"{"command":"requestOwnerApproval"}"#).unwrap();
+        let ios_ptr = pl_apple_app_dispatch_ios_json(ios_handle, ios_req.as_ptr());
+        let ios_str = CStr::from_ptr(ios_ptr).to_str().unwrap().to_owned();
+        pl_apple_app_free_string(ios_ptr);
+        let ios_val: Value = serde_json::from_str(&ios_str).unwrap();
+        assert_eq!(ios_val["ok"], Value::Bool(true));
+
+        let cancel_req = CString::new(r#"{"command":"cancelConnect"}"#).unwrap();
+        let cancel_ptr = pl_apple_app_dispatch_ios_json(ios_handle, cancel_req.as_ptr());
+        let cancel_str = CStr::from_ptr(cancel_ptr).to_str().unwrap().to_owned();
+        pl_apple_app_free_string(cancel_ptr);
+        let cancel_val: Value = serde_json::from_str(&cancel_str).unwrap();
+        assert_eq!(cancel_val["ok"], Value::Bool(true));
+
+        let ios_state_ptr = pl_apple_app_state_json(ios_handle);
+        let ios_state_str = CStr::from_ptr(ios_state_ptr).to_str().unwrap().to_owned();
+        pl_apple_app_free_string(ios_state_ptr);
+        let ios_state: Value = serde_json::from_str(&ios_state_str).unwrap();
+        assert_eq!(ios_state["isIos"], Value::Bool(true));
+        assert_eq!(ios_state["awaitingAccess"], Value::Bool(false));
+
+        pl_apple_app_destroy(ios_handle);
+    }
+}
+
+#[test]
+fn security_and_regression_invariants_hold() {
+    let mut ctrl = AppleAppController::new(false);
+    let (_, _) = seed_controller(&mut ctrl);
+
+    // 1. Trust approval must require password verification when host has a password.
+    assert!(ctrl.dispatch_mac_action("host-save-pwd", &json!({ "password": "Password123" })).ok);
+    let unverified = ctrl.dispatch_mac_action("host-approval-trust", &json!({}));
+    assert!(!unverified.ok);
+    assert!(unverified.requires_password_verification);
+    assert!(ctrl.state.host_settings.pending_approval.is_some());
+
+    let verified = ctrl.dispatch_mac_action(
+        "host-approval-trust",
+        &json!({ "passwordVerified": true }),
+    );
+    assert!(verified.ok);
+    assert!(ctrl.state.host_settings.pending_approval.is_none());
+
+    // 2. Host port bounds: reject 1024..=1028 and 48011..=48013 and HTTPS/RTSP collisions.
+    for bad in [0u64, 1024, 1028, 48011, 48012, 48013, 48016, 47990, 65515] {
+        let r = ctrl.dispatch_mac_action("host-save-port", &json!({ "port": bad }));
+        assert!(!r.ok, "port {bad} should have been rejected");
+    }
+    assert!(ctrl.dispatch_mac_action("host-save-port", &json!({ "port": 1029 })).ok);
+    assert!(ctrl.dispatch_mac_action("host-save-port", &json!({ "port": 48989 })).ok);
+
+    // 3. Live mode parsing supports uppercase 'X' and rejects zero/out-of-range.
+    assert!(ctrl
+        .dispatch_mac_action("live-apply-mode", &json!({ "mode": "2560X1440@120" }))
+        .ok);
+    assert_eq!(ctrl.state.live_stream.current_width, 2560);
+    assert_eq!(ctrl.state.live_stream.current_height, 1440);
+    assert_eq!(ctrl.state.live_stream.current_fps, 120);
+    assert!(!ctrl
+        .dispatch_mac_action("live-apply-mode", &json!({ "mode": "0x0@0" }))
+        .ok);
+
+    // 4. Virtual display supports 144Hz & 240Hz and rejects 241Hz.
+    assert!(ctrl.dispatch_live_or_host_cmd("create-virtual", &json!({ "fps": 144 })).ok);
+    assert!(ctrl.dispatch_live_or_host_cmd("create-virtual", &json!({ "fps": 240 })).ok);
+    assert!(!ctrl.dispatch_live_or_host_cmd("create-virtual", &json!({ "fps": 241 })).ok);
+
+    // 5. Revoking trust preserves pairing.
+    assert!(ctrl
+        .dispatch_mac_action("host-trusted-revoke", &json!({ "id": "auth-dev-1" }))
+        .ok);
+    assert_eq!(ctrl.state.host_settings.authorized_devices.len(), 1);
+    assert!(!ctrl.state.host_settings.authorized_devices[0].trusted);
+
+    // 6. Wake sets both status and toast.
+    let wake_res = ctrl.dispatch_mac_action("wake", &json!({}));
+    assert!(wake_res.ok);
+    assert!(ctrl.state.toast.as_deref().unwrap_or("").contains("唤醒包"));
+
+    // 7. iOS openExternalUrl rejects javascript:/file:// schemes.
+    assert!(!ctrl
+        .dispatch_ios_command("openExternalUrl", &json!({ "url": "javascript:alert(1)" }))
+        .ok);
+    assert!(!ctrl
+        .dispatch_ios_command("openExternalUrl", &json!({ "url": "file:///etc/passwd" }))
+        .ok);
+}

@@ -67,6 +67,8 @@ mod windows_bridge_policy;
 mod audio_playout;
 
 #[cfg(not(target_env = "ohos"))]
+pub use piulink_apple_app::c_abi::*;
+#[cfg(not(target_env = "ohos"))]
 pub use piulink_client_engine::c_abi::*;
 #[cfg(not(target_env = "ohos"))]
 pub use piulink_tunnel::c_abi::*;
