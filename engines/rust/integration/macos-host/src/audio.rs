@@ -99,14 +99,18 @@ pub(crate) fn supported_channels(capture: &Path, headless: bool) -> usize {
     if headless {
         return 8;
     }
-    let Ok(mut child) = Command::new(capture.with_file_name("PiuLinkAudioCapture"))
+    let mut child = match Command::new(capture.with_file_name("PiuLinkAudioCapture"))
         .arg("--surround-capabilities")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return 2;
+    {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("Surround capability probe unavailable (falling back to stereo): {error}");
+            return 2;
+        }
     };
     let deadline = Instant::now() + Duration::from_millis(800);
     while Instant::now() < deadline {

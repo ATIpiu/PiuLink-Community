@@ -252,7 +252,8 @@ public class NvConnection {
             if (isTunnelOrCgnatAddress(resolved)) {
                 return StreamConfiguration.STREAM_CFG_REMOTE;
             }
-        } catch (IOException ignored) {
+        } catch (IOException e) {
+            LimeLog.warning("detectServerConnectionType address resolution failed: " + e.getMessage());
         }
 
         if (!NetHelper.isActiveNetworkVpn(appContext) &&
@@ -434,7 +435,8 @@ public class NvConnection {
                         unlockHttp.triggerAutoUnlock(autoUnlockCred,
                                 com.limelight.piulink.access.DeviceAccessFlow.companionPort(
                                         appContext, pairedHostUuid, context.serverAddress.address));
-                    } catch (IOException ignored) {
+                    } catch (IOException e) {
+                        LimeLog.warning("PiuLinkAutoUnlock failed: " + e.getMessage());
                     }
                 }, "PiuLinkAutoUnlock");
                 unlockThread.setDaemon(true);
@@ -559,7 +561,8 @@ public class NvConnection {
                                         "(Error code: " + quitError.getErrorCode() + ")");
                                 return false;
                             }
-                        } catch (IOException | XmlPullParserException ignored) {
+                        } catch (IOException | XmlPullParserException e) {
+                            LimeLog.warning("Failed to clear stale running app " + runningId + ": " + e.getMessage());
                         }
                         return launchNotRunningApp(h, context);
                     }

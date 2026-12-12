@@ -587,7 +587,9 @@ impl Sessions {
         drop(registry);
         if !local_playback {
             if let Some(sinks) = &self.audio_sinks {
-                crate::audio_route::require_silent_output(sinks)?;
+                if let Err(error) = crate::audio_route::require_silent_output(sinks) {
+                    eprintln!("Audio: silent virtual output unavailable ({error:#}); falling back to default physical output so desktop launch is not blocked.");
+                }
             }
         }
         let stop = Arc::new(SessionStop::new(self.teardown_watchdog.as_ref()));

@@ -325,9 +325,9 @@ impl PairedHost {
             deadline,
             cancel,
         );
-        if let Ok(resp) = response {
-            if resp.status == 404 && port != 48011 {
-                let _ = self.request_cancellable(
+        match response {
+            Ok(resp) if resp.status == 404 && port != 48011 => {
+                if let Err(err) = self.request_cancellable(
                     48011,
                     "POST",
                     "/piulink/auto-unlock",
@@ -336,8 +336,26 @@ impl PairedHost {
                     XML_LIMIT,
                     Instant::now() + Duration::from_millis(1500),
                     cancel,
+                ) {
+                    crate::settings::record_event_detail(
+                        "connect.auth",
+                        format!("auto-unlock fallback on :48011 failed: {err}"),
+                    );
+                }
+            }
+            Ok(resp) if !(200..300).contains(&resp.status) => {
+                crate::settings::record_event_detail(
+                    "connect.auth",
+                    format!("auto-unlock returned HTTP {}", resp.status),
                 );
             }
+            Err(err) => {
+                crate::settings::record_event_detail(
+                    "connect.auth",
+                    format!("auto-unlock request failed: {err}"),
+                );
+            }
+            _ => {}
         }
     }
 }
@@ -568,25 +586,62 @@ fn require_success(response: &HttpResponse) -> Result<(), String> {
     if (200..300).contains(&response.status) {
         Ok(())
     } else {
-        Err(format!("Host 请求失败（HTTP {}）。", response.status))
+        if let Ok(xml) = parse_xml(&response.body) {
+            let root = xml.root_element();
+            if root.has_tag_name("root") {
+                let code = root
+                    .attribute("status_code")
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty());
+                let msg = root
+                    .attribute("status_message")
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty());
+                let detail = match (code, msg) {
+                    (Some(c), Some(m)) => format!("Host 请求失败（HTTP {} / {c}）：{m}", response.status),
+                    (None, Some(m)) => format!("Host 请求失败（HTTP {}）：{m}", response.status),
+                    (Some(c), None) => format!("Host 请求失败（HTTP {} / {c}）。", response.status),
+                    (None, None) => format!("Host 请求失败（HTTP {}）。", response.status),
+                };
+                crate::settings::record_event_detail("connect.host", &detail);
+                return Err(detail);
+            }
+        }
+        let detail = format!("Host 请求失败（HTTP {}）。", response.status);
+        crate::settings::record_event_detail("connect.host", &detail);
+        Err(detail)
     }
 }
 
 fn parse_xml(bytes: &[u8]) -> Result<Document<'_>, String> {
-    std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|xml| Document::parse(xml).ok())
-        .ok_or_else(|| "Host 返回的数据格式无效。".into())
+    let xml = std::str::from_utf8(bytes).map_err(|err| {
+        crate::settings::record_event_detail("connect.host", format!("xml utf8 error: {err}"));
+        "Host 返回的数据格式无效。".to_owned()
+    })?;
+    Document::parse(xml).map_err(|err| {
+        crate::settings::record_event_detail("connect.host", format!("xml parse error: {err}"));
+        "Host 返回的数据格式无效。".to_owned()
+    })
 }
 
 fn success_root<'a, 'input>(xml: &'a Document<'input>) -> Result<Node<'a, 'input>, String> {
     let root = xml.root_element();
     match (root.has_tag_name("root"), root.attribute("status_code")) {
         (true, None | Some("200")) => Ok(root),
-        (true, Some(code)) => match code.parse::<u16>() {
-            Ok(code) => Err(format!("Host 拒绝了请求（{code}）。")),
-            Err(_) => Err("Host 返回的状态无效。".into()),
-        },
+        (true, Some(code)) => {
+            let status_message = root
+                .attribute("status_message")
+                .map(str::trim)
+                .filter(|m| !m.is_empty());
+            let detail = match (code.parse::<u16>(), status_message) {
+                (Ok(code), Some(msg)) => format!("Host 拒绝了请求（{code}）：{msg}"),
+                (Ok(code), None) => format!("Host 拒绝了请求（{code}）。"),
+                (Err(_), Some(msg)) => format!("Host 返回的状态无效：{msg}"),
+                (Err(_), None) => "Host 返回的状态无效。".to_owned(),
+            };
+            crate::settings::record_event_detail("connect.host", &detail);
+            Err(detail)
+        }
         _ => Err("Host 返回的数据格式无效。".into()),
     }
 }

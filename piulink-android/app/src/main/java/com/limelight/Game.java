@@ -5550,8 +5550,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     @Override
     public void launchFailed(String appName, Exception failure) {
-        int code = failure instanceof com.limelight.nvstream.http.HostHttpResponseException
-                ? ((com.limelight.nvstream.http.HostHttpResponseException) failure).getErrorCode() : 0;
+        String serverMessage = null;
+        int code = 0;
+        if (failure instanceof com.limelight.nvstream.http.HostHttpResponseException) {
+            com.limelight.nvstream.http.HostHttpResponseException hostErr =
+                    (com.limelight.nvstream.http.HostHttpResponseException) failure;
+            code = hostErr.getErrorCode();
+            serverMessage = hostErr.getErrorMessage();
+        }
         String reason = DiagnosticReport.connectionReason(failure);
         DiagnosticReport.connection(this, "stream", reason, code);
         int detail = switch (reason) {
@@ -5562,7 +5568,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             case "tls" -> R.string.stream_launch_tls;
             default -> R.string.stream_launch_unconfirmed;
         };
-        showStageFailure(appName, 0, code, getString(detail));
+        String detailText = getString(detail);
+        if (serverMessage != null && !serverMessage.trim().isEmpty()) {
+            detailText = serverMessage.trim() + "\n\n" + detailText;
+        } else if (failure != null && failure.getMessage() != null && !failure.getMessage().trim().isEmpty()) {
+            detailText = failure.getMessage().trim() + "\n\n" + detailText;
+        }
+        showStageFailure(appName, 0, code, detailText);
     }
 
     @Override

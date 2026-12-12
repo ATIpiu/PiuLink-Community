@@ -90,7 +90,9 @@ public sealed partial class MainWindow
             Busy = busy,
             Connecting = macStartup != null,
             Status = currentStatus,
-            Error = currentStatus.StartsWith("未完成：", StringComparison.Ordinal) ? currentStatus[4..] : "",
+            Error = currentStatus.StartsWith("未完成：", StringComparison.Ordinal) ? currentStatus[4..]
+                : currentStatus.StartsWith("串流未正常结束", StringComparison.Ordinal) ? currentStatus
+                : "",
             Toast = !busy && webModal.Length == 0 &&
                 (currentStatus.StartsWith("已保存", StringComparison.Ordinal) ||
                  currentStatus.StartsWith("已移除", StringComparison.Ordinal) ||

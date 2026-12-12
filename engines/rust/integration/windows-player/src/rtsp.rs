@@ -295,8 +295,23 @@ pub(crate) fn negotiate_with_microphone(request: &SetupRequest<'_>, stopped: &At
         .ok_or_else(|| invalid("Host did not return a valid session identifier"))?;
     let microphone_port = if foundation && supported & 8 != 0 && offers_microphone(description) {
         let reply = rtsp.setup("streamid=mic/0/0", Some(session));
-        reply.ok().filter(|response| response.get("session").and_then(|s| s.split(';').next()) == Some(session))
-            .and_then(|reply| server_address(peer, &reply, None).ok()).map(|address| address.port())
+        match reply {
+            Ok(response) => {
+                if response.get("session").and_then(|s| s.split(';').next()) != Some(session) {
+                    eprintln!("RTSP SETUP session mismatch for streamid=mic/0/0");
+                    None
+                } else {
+                    server_address(peer, &response, None)
+                        .map_err(|err| eprintln!("RTSP SETUP server_address failed for mic: {err}"))
+                        .ok()
+                        .map(|address| address.port())
+                }
+            }
+            Err(err) => {
+                eprintln!("RTSP SETUP failed for streamid=mic/0/0: {err}");
+                None
+            }
+        }
     } else {
         None
     };

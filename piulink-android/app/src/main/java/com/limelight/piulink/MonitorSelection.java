@@ -394,8 +394,9 @@ public final class MonitorSelection {
                     if ("display_mode_unavailable".equals(error.reason) || "unsupported".equals(error.reason)) {
                         return;
                     }
-                } catch (Exception ignored) {
+                } catch (Exception failure) {
                     // Retry while initial video frame or session lease settles.
+                    com.limelight.LimeLog.warning("MonitorSelection saved desktop sync retry: " + failure.getMessage());
                 }
             }
         }, "PiuLink saved desktop sync").start();

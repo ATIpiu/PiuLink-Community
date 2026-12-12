@@ -210,15 +210,24 @@ impl VirtualDisplays {
             return Err("virtual_displays_unavailable");
         }
         let helper = self.helper.as_ref().expect("Available helper");
-        let multi = session
-            .is_some()
-            .then(|| create(helper, "--create-multi", width, height, fps).ok())
-            .flatten();
+        let multi = if session.is_some() {
+            match create(helper, "--create-multi", width, height, fps) {
+                Ok(ready) => Some(ready),
+                Err(error) => {
+                    eprintln!("Virtual display --create-multi failed (falling back to --create): {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let multi_mode = multi.is_some();
         let (id, process) = match multi {
             Some(ready) => ready,
-            None => create(helper, "--create", width, height, fps)
-                .map_err(|_| "virtual_display_failed")?,
+            None => create(helper, "--create", width, height, fps).map_err(|error| {
+                eprintln!("Virtual display creation failed ({width}x{height}@{fps}): {error:#}");
+                "virtual_display_failed"
+            })?,
         };
         if existing.iter().any(|display| display.id == id) {
             return Err("virtual_display_failed");

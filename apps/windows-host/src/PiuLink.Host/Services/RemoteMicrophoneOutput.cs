@@ -32,25 +32,49 @@ internal sealed class RemoteMicrophoneOutput : IMicrophoneOutput
     // play private meeting audio locally without ever delivering it to the remote app.
     internal static (string Render, string Capture)? FindEndpoints(MMDeviceEnumerator devices)
     {
-        static List<string> Owned(MMDeviceEnumerator devices, DataFlow flow)
+        static List<(string Id, string Name)> Enumerate(MMDeviceEnumerator devices, DataFlow flow)
         {
-            var list = new List<string>();
+            var list = new List<(string Id, string Name)>();
             foreach (var device in devices.EnumerateAudioEndPoints(flow, DeviceState.Active))
             {
-                using (device) if (VirtualMicrophoneDevice.OwnsEndpoint(device.ID)) list.Add(device.ID);
+                using (device)
+                {
+                    string name = "";
+                    try { name = device.FriendlyName ?? ""; } catch { }
+                    list.Add((device.ID, name));
+                }
             }
             return list;
         }
 
-        var outputs = Owned(devices, DataFlow.Render);
-        var inputs = Owned(devices, DataFlow.Capture);
-        return outputs.Count == 1 && inputs.Count == 1 ? (outputs[0], inputs[0]) : null;
+        var renders = Enumerate(devices, DataFlow.Render);
+        var captures = Enumerate(devices, DataFlow.Capture);
+
+        // 1. Prefer PiuLink's owned virtual microphone device if present.
+        var ownedOut = renders.Where(d => VirtualMicrophoneDevice.OwnsEndpoint(d.Id)).ToList();
+        var ownedIn = captures.Where(d => VirtualMicrophoneDevice.OwnsEndpoint(d.Id)).ToList();
+        if (ownedOut.Count == 1 && ownedIn.Count == 1)
+            return (ownedOut[0].Id, ownedIn[0].Id);
+
+        // 2. Zero-cost signed third-party fallback: VB-Cable (CABLE Input -> CABLE Output).
+        var vbOut = renders.FirstOrDefault(d => d.Name.Contains("CABLE Input", StringComparison.OrdinalIgnoreCase));
+        var vbIn = captures.FirstOrDefault(d => d.Name.Contains("CABLE Output", StringComparison.OrdinalIgnoreCase));
+        if (!string.IsNullOrEmpty(vbOut.Id) && !string.IsNullOrEmpty(vbIn.Id))
+            return (vbOut.Id, vbIn.Id);
+
+        // 3. Zero-cost signed fallback: Steam Streaming Microphone pair.
+        var steamOut = renders.FirstOrDefault(d => d.Name.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase));
+        var steamIn = captures.FirstOrDefault(d => d.Name.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase));
+        if (!string.IsNullOrEmpty(steamOut.Id) && !string.IsNullOrEmpty(steamIn.Id))
+            return (steamOut.Id, steamIn.Id);
+
+        return null;
     }
 
     internal static RemoteMicrophoneOutput Open()
     {
         using var devices = new MMDeviceEnumerator();
-        var pair = FindEndpoints(devices) ?? throw new IOException("No supported virtual microphone pair.");
+        var pair = FindEndpoints(devices) ?? throw new IOException("No supported virtual microphone pair (PiuLink, VB-Cable, or Steam Streaming Microphone).");
         var render = devices.GetDevice(pair.Render);
         MMDevice capture;
         try { capture = devices.GetDevice(pair.Capture); }
@@ -61,7 +85,7 @@ internal sealed class RemoteMicrophoneOutput : IMicrophoneOutput
     internal static bool HasDedicatedPair()
     {
         using var devices = new MMDeviceEnumerator();
-        return FindEndpoints(devices) is { } pair && VirtualMicrophoneDevice.OwnsEndpoint(pair.Capture);
+        return FindEndpoints(devices) != null;
     }
 
     private RemoteMicrophoneOutput(MMDevice render, MMDevice capture)
@@ -73,7 +97,8 @@ internal sealed class RemoteMicrophoneOutput : IMicrophoneOutput
             RecordingDeviceName = capture.FriendlyName;
             // Steam's driver passes raw samples between its endpoints. The Windows defaults
             // for its speaker and microphone can have different rates, channel counts and depths.
-            bool steam = !VirtualMicrophoneDevice.HasNativeDriver;
+            bool steam = capture.FriendlyName.Contains("Steam Streaming Microphone", StringComparison.OrdinalIgnoreCase)
+                || (VirtualMicrophoneDevice.OwnsEndpoint(capture.ID) && !VirtualMicrophoneDevice.HasNativeDriver);
             // This driver exposes up to +30 dB of recording gain. Compensate its
             // positive boost in our stream to keep ordinary speech below clipping.
             var voice = new VolumeWaveProvider16(_buffer);

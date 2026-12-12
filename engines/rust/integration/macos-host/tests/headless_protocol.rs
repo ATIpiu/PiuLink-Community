@@ -194,7 +194,12 @@ fn field<'a>(xml: &'a str, tag: &str) -> &'a str {
 
 fn assert_game_status(response: &str, status: u16) {
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
-    assert!(body(response).contains(&format!("<root status_code=\"{status}\">")));
+    let xml = body(response);
+    assert!(
+        xml.contains(&format!("<root status_code=\"{status}\">"))
+            || xml.contains(&format!("<root status_code=\"{status}\" ")),
+        "unexpected game status xml: {xml}"
+    );
 }
 
 struct Client {

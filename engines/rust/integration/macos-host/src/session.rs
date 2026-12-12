@@ -1090,7 +1090,7 @@ impl Session {
         ) {
             Ok(audio) => Some(audio),
             Err(error) => {
-                eprintln!("System audio unavailable: {error}");
+                eprintln!("System audio unavailable (continuing without host audio): {error:#}");
                 None
             }
         };
@@ -1461,7 +1461,7 @@ impl Session {
         ) {
             Ok(staged) => Some(staged),
             Err((request, error)) => {
-                eprintln!("Display switch capture failed: {error}");
+                eprintln!("Display switch capture failed: {error:#}");
                 let failure = request
                     .desktop
                     .and_then(|change| Self::restore_desktop_mode(desktop_modes, change).err())

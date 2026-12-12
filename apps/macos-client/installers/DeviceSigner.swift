@@ -30,15 +30,23 @@ struct DeviceSigner {
         if FileManager.default.fileExists(atPath: legacy.path) {
             let raw = try Data(contentsOf: legacy)
             let migrated = try SigningKey(rawRepresentation: raw)
-            try? migrated.x963Representation.write(to: url, options: .atomic)
-            chmod(url.path, 0o600)
+            do {
+                try migrated.x963Representation.write(to: url, options: .atomic)
+                chmod(url.path, 0o600)
+            } catch {
+                fputs("DeviceSigner: failed to persist migrated x963 key: \(error.localizedDescription)\n", stderr)
+            }
             return migrated
         }
         return nil
     }
 
     private static func signingKey() throws -> SigningKey {
-        if let key = try? readKey() { return key }
+        do {
+            if let key = try readKey() { return key }
+        } catch {
+            fputs("DeviceSigner: failed to read existing signing key, generating a new key: \(error.localizedDescription)\n", stderr)
+        }
         let key = SigningKey()
         let url = keyFileURL
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -68,11 +76,18 @@ struct DeviceSigner {
     static func main() {
         let values = CommandLine.arguments.dropFirst()
         if values.count == 2, values.first == "--read-invite-qr", let path = values.last {
-            guard let message = try? readQr(path), let encoded = try? JSONEncoder().encode(message) else {
+            do {
+                guard let message = try readQr(path) else {
+                    fputs("DeviceSigner: no valid QR code found in \(path)\n", stderr)
+                    exit(EX_DATAERR)
+                }
+                let encoded = try JSONEncoder().encode(message)
+                FileHandle.standardOutput.write(encoded)
+                return
+            } catch {
+                fputs("DeviceSigner: failed to read invite QR (\(error.localizedDescription))\n", stderr)
                 exit(EX_DATAERR)
             }
-            FileHandle.standardOutput.write(encoded)
-            return
         }
         guard values.count == 3, values.allSatisfy({ value in
             value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) }

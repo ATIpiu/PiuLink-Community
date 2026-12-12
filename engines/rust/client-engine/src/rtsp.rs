@@ -724,7 +724,9 @@ impl RtspClient<'_> {
             check_deadline(self.stopped, deadline)?;
             let attempt_timeout = tcp_connect_attempt_timeout(deadline, Instant::now());
             let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-            let _ = crate::bind_socket_to_network(&sock, self.network_handle);
+            if let Err(err) = crate::bind_socket_to_network(&sock, self.network_handle) {
+            eprintln!("RTSP socket bind_socket_to_network failed: {err}");
+        }
             match sock.connect_timeout(&self.peer.into(), attempt_timeout) {
                 Ok(()) => {
                     let stream: TcpStream = sock.into();

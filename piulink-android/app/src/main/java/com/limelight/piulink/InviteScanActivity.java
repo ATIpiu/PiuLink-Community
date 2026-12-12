@@ -17,6 +17,7 @@ import com.google.zxing.client.android.Intents;
 import com.google.zxing.common.HybridBinarizer;
 import com.journeyapps.barcodescanner.CaptureActivity;
 import com.journeyapps.barcodescanner.DecoratedBarcodeView;
+import com.journeyapps.barcodescanner.DefaultDecoderFactory;
 import com.limelight.R;
 import com.limelight.utils.UiHelper;
 
@@ -44,6 +45,10 @@ public final class InviteScanActivity extends CaptureActivity {
         }
         DecoratedBarcodeView camera = findViewById(R.id.inviteCamera);
         camera.getStatusView().setVisibility(View.GONE);
+        Map<DecodeHintType, Object> hints = new EnumMap<>(DecodeHintType.class);
+        hints.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
+        camera.getBarcodeView().setDecoderFactory(new DefaultDecoderFactory(
+                Collections.singletonList(BarcodeFormat.QR_CODE), hints, null, 0));
         return camera;
     }
 

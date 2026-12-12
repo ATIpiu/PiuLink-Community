@@ -150,6 +150,9 @@ impl Gate {
                 && (l.mode.is_empty() || Some(&l.mode) == mode)
         });
         if !permitted || !prepared {
+            eprintln!(
+                "Host launch gate rejected (403): permitted={permitted}, prepared={prepared}, request_id={id:?}, mode={mode:?}"
+            );
             return None;
         }
         grants.permit = None;

@@ -56,7 +56,10 @@ internal sealed class HostState(string directory, string sunshineDirectory)
                 IsValidCustomPort(port))
                 return port;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Failed to read port file {path}: {error.Message}");
+        }
         return null;
     }
 
@@ -84,7 +87,11 @@ internal sealed class HostState(string directory, string sunshineDirectory)
                    !string.Equals(raw, "false", StringComparison.OrdinalIgnoreCase) &&
                    !string.Equals(raw, "off", StringComparison.OrdinalIgnoreCase);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return true; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Failed to read public direct setting: {error.Message}");
+            return true;
+        }
     }
 
     internal void SaveAllowPublicDirect(bool enabled)
@@ -121,12 +128,17 @@ internal sealed class HostState(string directory, string sunshineDirectory)
                 }
                 catch (Exception error) when (error is CryptographicException or KeyNotFoundException or InvalidOperationException or ArgumentException)
                 {
+                    Console.Error.WriteLine($"Skipping malformed paired device entry in sunshine_state.json: {error.GetType().Name}: {error.Message}");
                     continue;
                 }
             }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or
-            CryptographicException or KeyNotFoundException or InvalidOperationException or ArgumentException) { paired.Clear(); }
+            CryptographicException or KeyNotFoundException or InvalidOperationException or ArgumentException)
+        {
+            Console.Error.WriteLine($"Failed to read paired devices from sunshine_state.json: {error.GetType().Name}: {error.Message}");
+            paired.Clear();
+        }
         return paired;
     }
 

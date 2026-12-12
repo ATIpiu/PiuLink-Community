@@ -4,6 +4,7 @@ import java.util.ArrayList;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import java.util.UUID;
 import java.nio.charset.StandardCharsets;
 import android.widget.CheckBox;
@@ -107,10 +108,22 @@ public class Dialog implements Runnable {
             runOnDismiss.run();
         };
         builder.setPositiveButton(android.R.string.ok, (d, which) -> acknowledge.run());
-        if (topic == 0 || errorNotice) builder.setNeutralButton(R.string.help, (d, which) -> {
-            acknowledge.run();
-            HelpLauncher.launchTroubleshooting(activity);
-        });
+        if (errorNotice) {
+            builder.setNeutralButton(R.string.diag_upload, (d, which) -> {
+                activity.startActivity(new Intent(activity, com.limelight.preferences.LogActivity.class)
+                        .putExtra(com.limelight.preferences.LogActivity.EXTRA_START_UPLOAD, true));
+                acknowledge.run();
+            });
+            builder.setNegativeButton(R.string.help, (d, which) -> {
+                acknowledge.run();
+                HelpLauncher.launchTroubleshooting(activity);
+            });
+        } else if (topic == 0) {
+            builder.setNeutralButton(R.string.help, (d, which) -> {
+                acknowledge.run();
+                HelpLauncher.launchTroubleshooting(activity);
+            });
+        }
         builder.setOnCancelListener(d -> acknowledge.run());
         alert = builder.create();
         synchronized (rundownDialogs) {

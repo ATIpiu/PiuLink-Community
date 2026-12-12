@@ -955,6 +955,28 @@ fn effective_host_action_password(s: &MatteUiState) -> Zeroizing<String> {
     Zeroizing::new(s.host_action_pwd_input.clone())
 }
 
+fn open_diagnostics_upload(mut state: Signal<MatteUiState>, prefill_error: String) {
+    let (desc, exe, tx) = {
+        let mut st = state.write();
+        st.settings_tab = SettingsTab::Diagnostics;
+        st.diag_confirm_open = false;
+        st.diag_result.clear();
+        if st.diag_desc.trim().is_empty() && !prefill_error.trim().is_empty() {
+            st.diag_desc = prefill_error.chars().take(180).collect();
+        }
+        st.modal = ModalKind::Settings;
+        if st.diag_busy {
+            return;
+        }
+        st.diag_busy = true;
+        (st.diag_desc.clone(), st.exe_path.clone(), st.tx.clone())
+    };
+    std::thread::spawn(move || {
+        let res = settings::preview_diagnostics_json(&exe, &desc);
+        let _ = tx.send(UiEvent::DiagnosticsPreviewReady(desc, res));
+    });
+}
+
 fn announce(mut state: Signal<MatteUiState>, msg: impl Into<String>) {
     let msg = msg.into();
     let serial = {
@@ -1449,6 +1471,10 @@ fn App() -> Element {
                                         notice = Some("已取消连接".to_string());
                                     }
                                     Ok(Reply::StreamRouteUnavailable(reason)) => {
+                                        let log_detail = reason.clone();
+                                        std::thread::spawn(move || {
+                                            settings::record_event_detail("connect.stream", log_detail);
+                                        });
                                         if let Some(pid) = s
                                             .selected_device()
                                             .and_then(|d| d.id.as_deref())
@@ -1460,10 +1486,17 @@ fn App() -> Element {
                                         }
                                     }
                                     Ok(Reply::StreamInterrupted(_)) => {
+                                        std::thread::spawn(move || {
+                                            settings::record_event_detail("connect.stream", "stream interrupted");
+                                        });
                                         s.error = "远端串流已中断".to_string();
                                     }
                                     Ok(_) => {}
                                     Err(err) => {
+                                        let log_detail = err.clone();
+                                        std::thread::spawn(move || {
+                                            settings::record_event_detail("connect.stream", log_detail);
+                                        });
                                         s.error = err;
                                     }
                                 }
@@ -2365,24 +2398,36 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                 span { style: "{progress_style}" }
                                             }
                                             if !error.is_empty() {
-                                                div { class: "p-banner p-error", role: "alert",
-                                                    Icon { kind: IconKind::CircleAlert, size: 16 }
-                                                    span { "{error}" }
-                                                    if let Some(pid) = d.id.as_deref().and_then(|v| v.parse::<Uuid>().ok()) {
-                                                        button {
-                                                            r#type: "button",
-                                                            class: "p-text-button",
-                                                            onclick: move |_| {
-                                                                if let Ok(entries) = routes::connection_history(Some(pid)) {
-                                                                    let mut st = state.write();
-                                                                    st.history_entries = entries;
-                                                                    st.modal = ModalKind::HistoryRoutes {
-                                                                        profile_filter: Some(pid),
-                                                                        retry_reason: None,
-                                                                    };
+                                                {
+                                                    let err_for_upload = error.clone();
+                                                    rsx! {
+                                                        div { class: "p-banner p-error", role: "alert",
+                                                            Icon { kind: IconKind::CircleAlert, size: 16 }
+                                                            span { "{error}" }
+                                                            if let Some(pid) = d.id.as_deref().and_then(|v| v.parse::<Uuid>().ok()) {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: "p-text-button",
+                                                                    onclick: move |_| {
+                                                                        if let Ok(entries) = routes::connection_history(Some(pid)) {
+                                                                            let mut st = state.write();
+                                                                            st.history_entries = entries;
+                                                                            st.modal = ModalKind::HistoryRoutes {
+                                                                                profile_filter: Some(pid),
+                                                                                retry_reason: None,
+                                                                            };
+                                                                        }
+                                                                    },
+                                                                    "历史线路"
                                                                 }
-                                                            },
-                                                            "历史线路"
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "p-text-button",
+                                                                onclick: move |_| open_diagnostics_upload(state, err_for_upload.clone()),
+                                                                Icon { kind: IconKind::Upload, size: 13 }
+                                                                span { "上传日志" }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -3592,9 +3637,21 @@ fn render_history_routes_modal(
     rsx! {
         div { class: "p-modal-body",
             if let Some(reason) = retry_reason {
-                div { class: "p-banner p-error",
-                    Icon { kind: IconKind::CircleAlert, size: 16 }
-                    span { "{reason}" }
+                {
+                    let reason_for_upload = reason.clone();
+                    rsx! {
+                        div { class: "p-banner p-error",
+                            Icon { kind: IconKind::CircleAlert, size: 16 }
+                            span { "{reason}" }
+                            button {
+                                r#type: "button",
+                                class: "p-text-button",
+                                onclick: move |_| open_diagnostics_upload(state, reason_for_upload.clone()),
+                                Icon { kind: IconKind::Upload, size: 13 }
+                                span { "上传日志" }
+                            }
+                        }
+                    }
                 }
             }
             if entries.is_empty() {
@@ -6381,9 +6438,21 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
         }
 
         if !local_host_err.is_empty() {
-            div { class: "p-banner p-error", role: "alert",
-                Icon { kind: IconKind::CircleAlert, size: 16 }
-                span { "{local_host_err}" }
+            {
+                let err_for_upload = local_host_err.clone();
+                rsx! {
+                    div { class: "p-banner p-error", role: "alert",
+                        Icon { kind: IconKind::CircleAlert, size: 16 }
+                        span { "{local_host_err}" }
+                        button {
+                            r#type: "button",
+                            class: "p-text-button",
+                            onclick: move |_| open_diagnostics_upload(state, err_for_upload.clone()),
+                            Icon { kind: IconKind::Upload, size: 13 }
+                            span { "上传日志" }
+                        }
+                    }
+                }
             }
         }
 

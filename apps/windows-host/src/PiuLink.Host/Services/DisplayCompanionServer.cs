@@ -187,10 +187,16 @@ public sealed class DisplayCompanionServer : IDisposable
         }
     }
 
+    internal Action<string>? LogError { get; set; }
+
     private async Task HandleBoundedAsync(TcpClient client, CancellationToken shutdown)
     {
         try { await HandleAsync(client, shutdown); }
-        catch (Exception ex) when (ex is IOException or SocketException or AuthenticationException or OperationCanceledException) { }
+        catch (Exception ex) when (ex is IOException or SocketException or AuthenticationException or OperationCanceledException)
+        {
+            if (!shutdown.IsCancellationRequested && ex is not OperationCanceledException)
+                LogError?.Invoke($"Display companion connection error ({ex.GetType().Name}): {ex.Message}");
+        }
         finally { client.Dispose(); _connections.Release(); }
     }
 

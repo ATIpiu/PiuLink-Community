@@ -320,6 +320,43 @@ fn launch_in_session(
 }
 
 #[cfg(windows)]
+const STREAM_HOST_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+#[cfg(windows)]
+fn open_stream_host_log(local_app_data: &OsStr) -> Option<std::fs::File> {
+    let dir = std::path::PathBuf::from(local_app_data)
+        .join("ATIPiu Labs")
+        .join("PiuLink Host")
+        .join("logs");
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        eprintln!("Service: failed to create stream-host log dir {}: {err}", dir.display());
+        return None;
+    }
+    let path = dir.join("stream-host.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() >= STREAM_HOST_LOG_MAX_BYTES {
+            let backup = dir.join("stream-host.log.1");
+            let _ = std::fs::remove_file(&backup);
+            if let Err(err) = std::fs::rename(&path, &backup) {
+                eprintln!("Service: failed to rotate stream-host.log: {err}");
+            }
+        }
+    }
+    let file = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("Service: failed to open {}: {err}", path.display());
+            return None;
+        }
+    };
+    if unsafe { SetHandleInformation(file.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        eprintln!("Service: failed to mark stream-host.log handle inheritable: {}", io::Error::last_os_error());
+        return None;
+    }
+    Some(file)
+}
+
+#[cfg(windows)]
 fn launch_in_session_ex(
     token: &OwnedHandle,
     executable: &Path,
@@ -336,6 +373,9 @@ fn launch_in_session_ex(
     command.push(arguments);
     let mut args = wide(&command);
     let mut desktop = wide(OsStr::new(desktop_name));
+    let redirect_stream_host = executable
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("piulink-stream-host.exe"));
     unsafe {
         let mut env = null_mut();
         checked(CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0))?;
@@ -349,9 +389,28 @@ fn launch_in_session_ex(
             .as_mut()
             .map(|buf| buf.as_mut_ptr().cast())
             .unwrap_or(environment.0);
+        let log_file = if redirect_stream_host {
+            extra_env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("PIULINK_PROFILE_LOCALAPPDATA") || k.eq_ignore_ascii_case("LOCALAPPDATA"))
+                .map(|(_, v)| v.to_os_string())
+                .or_else(|| extract_env_var(environment.0.cast(), "LOCALAPPDATA"))
+                .and_then(|dir| open_stream_host_log(&dir))
+        } else {
+            None
+        };
+        let inherit_handles = i32::from(log_file.is_some());
+        let apply_std_handles = |startup: &mut STARTUPINFOW| {
+            if let Some(ref file) = log_file {
+                startup.dwFlags |= STARTF_USESTDHANDLES;
+                startup.hStdInput = INVALID_HANDLE_VALUE;
+                startup.hStdOutput = file.as_raw_handle();
+                startup.hStdError = file.as_raw_handle();
+            }
+        };
         let mut info = PROCESS_INFORMATION::default();
         if let Some(mut attrs) = ProcThreadAttrList::desktop_app_breakaway() {
-            let startup_ex = STARTUPINFOEXW {
+            let mut startup_ex = STARTUPINFOEXW {
                 StartupInfo: STARTUPINFOW {
                     cb: size_of::<STARTUPINFOEXW>() as u32,
                     lpDesktop: desktop.as_mut_ptr(),
@@ -359,13 +418,14 @@ fn launch_in_session_ex(
                 },
                 lpAttributeList: attrs.as_mut_ptr(),
             };
+            apply_std_handles(&mut startup_ex.StartupInfo);
             let result = CreateProcessAsUserW(
                 token.as_raw_handle(),
                 app.as_ptr(),
                 args.as_mut_ptr(),
                 null(),
                 null(),
-                0,
+                inherit_handles,
                 flags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
                 env_ptr,
                 cwd.as_ptr(),
@@ -380,18 +440,19 @@ fn launch_in_session_ex(
             }
         }
 
-        let startup = STARTUPINFOW {
+        let mut startup = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
             lpDesktop: desktop.as_mut_ptr(),
             ..Default::default()
         };
+        apply_std_handles(&mut startup);
         checked(CreateProcessAsUserW(
             token.as_raw_handle(),
             app.as_ptr(),
             args.as_mut_ptr(),
             null(),
             null(),
-            0,
+            inherit_handles,
             flags | CREATE_UNICODE_ENVIRONMENT,
             env_ptr,
             cwd.as_ptr(),
@@ -926,7 +987,13 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         {
             // PiuLink Rust Host uses its dedicated 48984-49010 port block and can run
             // side-by-side with an independent Sunshine installation on 47984-48010.
-            worker = Worker::start(session).ok();
+            worker = match Worker::start(session) {
+                Ok(started) => Some(started),
+                Err(error) => {
+                    eprintln!("Service: Worker::start(session={session}) failed: {error:#}");
+                    None
+                }
+            };
             retry = std::time::Instant::now() + Duration::from_secs(5);
         }
         if let Some(active) = worker.as_mut() {
@@ -941,7 +1008,9 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
                 SignIn::Adopted => tray_session = Some(active.session),
                 SignIn::Unchanged if !active.prelogin && Some(active.session) != tray_session => {
                     tray_session = Some(active.session);
-                    let _ = active.launch_tray();
+                    if let Err(error) = active.launch_tray() {
+                        eprintln!("Service: launch_tray(session={}) failed: {error:#}", active.session);
+                    }
                 }
                 SignIn::Unchanged => {}
             }

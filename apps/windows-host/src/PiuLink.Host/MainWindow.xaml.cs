@@ -152,7 +152,10 @@ public partial class MainWindow : Window
             },
             ApplyRemoteDisplaySelectionAsync,
             AuthorizeSshDeviceAsync,
-            PairFileTransferDeviceAsync);
+            PairFileTransferDeviceAsync)
+        {
+            LogError = message => _ = _log.WriteAsync(message)
+        };
         _displayCompanion.UpdateLease = async (owner, requestId, action, token) =>
         {
             if (action == "switch") return DisplayRecoveryJournal.BeginSwitch(owner, requestId);

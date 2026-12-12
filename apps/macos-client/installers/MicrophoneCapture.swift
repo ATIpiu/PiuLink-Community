@@ -44,7 +44,17 @@ final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     static func main() async {
         guard CommandLine.arguments.count == 1,
               await AVCaptureDevice.requestAccess(for: .audio) else { exit(2) }
-        guard let device = AVCaptureDevice.default(for: .audio), let input = try? AVCaptureDeviceInput(device: device) else { exit(3) }
+        guard let device = AVCaptureDevice.default(for: .audio) else {
+            fputs("MicrophoneCapture: no default audio input device available\n", stderr)
+            exit(3)
+        }
+        let input: AVCaptureDeviceInput
+        do {
+            input = try AVCaptureDeviceInput(device: device)
+        } catch {
+            fputs("MicrophoneCapture: failed to open audio input device: \(error.localizedDescription)\n", stderr)
+            exit(3)
+        }
         let session = AVCaptureSession()
         let output = AVCaptureAudioDataOutput()
         let recorder = Recorder()

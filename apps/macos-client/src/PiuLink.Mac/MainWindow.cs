@@ -530,23 +530,27 @@ public sealed partial class MainWindow : Window
                     var dialog = new Window { Title = "无法连接主机", Width = 440, SizeToContent = SizeToContent.Height,
                         CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner };
                     var settings = new Button { Content = "打开本地网络设置", IsDefault = true };
+                    var upload = new Button { Content = "上传日志" };
                     var close = new Button { Content = "关闭", IsCancel = true };
                     settings.Click += async (_, _) => {
                         await Launcher.LaunchUriAsync(LocalNetworkSettings);
                         dialog.Close();
                     };
+                    upload.Click += async (_, _) => await ShowDiagnosticUpload(dialog);
                     close.Click += (_, _) => dialog.Close();
                     dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 14, Children = {
-                        new TextBlock { Text = LocalNetworkGuidance, TextWrapping = TextWrapping.Wrap }, Flow(settings, close)
+                        new TextBlock { Text = LocalNetworkGuidance, TextWrapping = TextWrapping.Wrap }, Flow(settings, upload, close)
                     }};
                     await dialog.ShowDialog(this);
                 } else if (error is PublicConnectionException) {
                     var dialog = new Window { Title = "跨网连接失败", Width = 440, SizeToContent = SizeToContent.Height,
                         CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+                    var upload = new Button { Content = "上传日志" };
                     var close = new Button { Content = "关闭", IsDefault = true, IsCancel = true };
+                    upload.Click += async (_, _) => await ShowDiagnosticUpload(dialog);
                     close.Click += (_, _) => dialog.Close();
                     dialog.Content = new StackPanel { Margin = new Thickness(22), Spacing = 14, Children = {
-                        new TextBlock { Text = error.Message, TextWrapping = TextWrapping.Wrap }, close
+                        new TextBlock { Text = error.Message, TextWrapping = TextWrapping.Wrap }, Flow(upload, close)
                     }};
                     await dialog.ShowDialog(this);
                 }
@@ -1079,10 +1083,19 @@ public sealed partial class MainWindow : Window
             using var process = launched;
             activeClientStreamProcess = process;
             var firstFrame = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var diagnosticGate = new object();
+            string? lastReceiverError = null;
+            void RecordReceiverDiagnostic(string line)
+            {
+                lock (diagnosticGate) lastReceiverError = line;
+                _ = LocalLog.WriteAsync("Receiver: " + line);
+            }
+            if (process.StartInfo.RedirectStandardError)
+                _ = LiveModeSession.ObserveErrorOutputAsync(process.StandardError, RecordReceiverDiagnostic, lifetime.Token);
             using var liveMode = reportLiveMode && control is not null
-                ? new LiveModeSession(this, host.Id, companion, control, lease!, profile.HostMicrophone, process.Id, process.StandardOutput, firstFrame) : null;
+                ? new LiveModeSession(this, host.Id, companion, control, lease!, profile.HostMicrophone, process.Id, process.StandardOutput, firstFrame, RecordReceiverDiagnostic) : null;
             if (bundledMac && liveMode == null)
-                _ = LiveModeSession.ObserveOutputAsync(process.StandardOutput, firstFrame, null, lifetime.Token);
+                _ = LiveModeSession.ObserveOutputAsync(process.StandardOutput, firstFrame, null, lifetime.Token, RecordReceiverDiagnostic);
             receiverMayBeRunning = true;
             receiverStarted?.Invoke();
             RefreshWebMatte();
@@ -1097,7 +1110,12 @@ public sealed partial class MainWindow : Window
             if (bundledMac ? !firstFrame.Task.IsCompletedSuccessfully || !firstFrame.Task.Result : await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit && process.HasExited)
             {
                 receiverMayBeRunning = !process.HasExited;
-                throw new IOException($"{EngineName} 未确认收到远端画面。请检查引擎路径、配对和串流参数。");
+                string? detail;
+                lock (diagnosticGate) detail = lastReceiverError;
+                var codeNote = process.HasExited ? $"（退出码 {process.ExitCode}）" : "";
+                var detailNote = string.IsNullOrWhiteSpace(detail) ? "请检查引擎路径、配对和串流参数。" : $"原因：{detail}";
+                await LocalLog.WriteAsync($"Stream startup did not confirm first frame{codeNote}: {detail ?? "(no diagnostic line)"}");
+                throw new IOException($"{EngineName} 未确认收到远端画面{codeNote}。{detailNote}");
             }
             // A canceled wait can leave the receiver running after the window closes.
             if (!mac || bundledMac) receiverReady?.Invoke();
@@ -1135,8 +1153,17 @@ public sealed partial class MainWindow : Window
             else await exit;
             receiverMayBeRunning = false;
             bool normalExit = process.ExitCode == 0 || userRequestedStreamDisconnect;
-            if (!normalExit) PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value: process.ExitCode);
-            status.Text = normalExit ? "串流已结束。" : "串流未正常结束，请检查主机和网络后重试。";
+            if (!normalExit)
+            {
+                string? detail;
+                lock (diagnosticGate) detail = lastReceiverError;
+                PiuLink.Diagnostics.DiagnosticUpload.ConnectionFailure("ended", value: process.ExitCode);
+                await LocalLog.WriteAsync($"Stream ended abnormally (exit={process.ExitCode}): {detail ?? "(no diagnostic line)"}");
+                status.Text = string.IsNullOrWhiteSpace(detail)
+                    ? $"串流未正常结束（退出码 {process.ExitCode}），请检查主机和网络后重试。"
+                    : $"串流未正常结束（退出码 {process.ExitCode}）：{detail}";
+            }
+            else status.Text = "串流已结束。";
         }
         finally
         {

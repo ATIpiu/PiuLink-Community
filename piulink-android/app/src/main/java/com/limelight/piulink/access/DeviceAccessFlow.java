@@ -241,7 +241,9 @@ public final class DeviceAccessFlow {
                 SavedPermit permit = new SavedPermit(address, result.launchPermit);
                 permits.put(normalized, permit);
                 return permit;
-            } catch (Exception ignored) {
+            } catch (Exception failure) {
+                com.limelight.LimeLog.warning("DeviceAccessFlow warm permit failed for " + hostId + " (" + address + "): "
+                        + failure.getClass().getSimpleName() + ": " + failure.getMessage());
                 return null;
             }
         }));
@@ -279,8 +281,10 @@ public final class DeviceAccessFlow {
                             permits.remove(normalized, warmed)) {
                         return warmed.value;
                     }
-                } catch (java.util.concurrent.ExecutionException ignored) {
+                } catch (java.util.concurrent.ExecutionException failure) {
                     // A failed warmup is retried through the normal authorization path.
+                    com.limelight.LimeLog.warning("DeviceAccessFlow takePermit warmup failed for " + hostId + " (" + address + "): "
+                            + (failure.getCause() != null ? failure.getCause().getMessage() : failure.getMessage()));
                 }
             }
         }

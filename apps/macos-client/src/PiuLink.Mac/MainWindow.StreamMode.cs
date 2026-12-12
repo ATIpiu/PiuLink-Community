@@ -101,7 +101,8 @@ public sealed partial class MainWindow
         private readonly object ipcLock = new();
 
         public LiveModeSession(MainWindow owner, Guid hostId, HostCompanionClient companion, GameStreamSessionControl control,
-            string lease, string microphoneBackend, int receiverPid, StreamReader output, TaskCompletionSource<bool> firstFrame)
+            string lease, string microphoneBackend, int receiverPid, StreamReader output, TaskCompletionSource<bool> firstFrame,
+            Action<string>? onDiagnosticLine = null)
         {
             this.owner = owner;
             this.hostId = hostId;
@@ -126,7 +127,7 @@ public sealed partial class MainWindow
                 hardwareReady = true;
                 owner.liveStreamModeButton.IsVisible = true;
                 refreshControls?.Invoke();
-            }), sessionToken);
+            }), sessionToken, onDiagnosticLine);
             _ = ObserveSessionOutputsAsync(sessionToken);
             _ = ObserveMicrophoneCapabilityAsync(firstFrame.Task);
         }
@@ -231,22 +232,52 @@ public sealed partial class MainWindow
             refreshControls?.Invoke();
         }
 
-        internal static async Task ObserveOutputAsync(StreamReader output, TaskCompletionSource<bool> firstFrame, Action? hardwareReady, CancellationToken token)
+        internal static async Task ObserveOutputAsync(StreamReader output, TaskCompletionSource<bool> firstFrame, Action? hardwareReady, CancellationToken token, Action<string>? onDiagnosticLine = null)
         {
             try
             {
                 bool announced = false;
                 while (await output.ReadLineAsync(token).ConfigureAwait(false) is { } line)
                 {
-                    if (line == "PIULINK_FIRST_FRAME") firstFrame.TrySetResult(true);
-                    if (announced || line != MoonlightQtCommandService.LiveStreamModeReadySignal) continue;
-                    announced = true;
-                    hardwareReady?.Invoke();
+                    if (line == "PIULINK_FIRST_FRAME") { firstFrame.TrySetResult(true); continue; }
+                    if (!announced && line == MoonlightQtCommandService.LiveStreamModeReadySignal)
+                    {
+                        announced = true;
+                        hardwareReady?.Invoke();
+                        continue;
+                    }
+                    if (onDiagnosticLine is not null && IsDiagnosticErrorLine(line))
+                        onDiagnosticLine(line.Trim());
                 }
             }
             catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException) { }
             finally { firstFrame.TrySetResult(false); }
         }
+
+        internal static async Task ObserveErrorOutputAsync(StreamReader errorOutput, Action<string> onDiagnosticLine, CancellationToken token)
+        {
+            try
+            {
+                while (await errorOutput.ReadLineAsync(token).ConfigureAwait(false) is { } line)
+                {
+                    var trimmed = line.Trim();
+                    if (trimmed.Length > 0 && IsDiagnosticErrorLine(trimmed))
+                        onDiagnosticLine(trimmed);
+                }
+            }
+            catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException) { }
+        }
+
+        private static bool IsDiagnosticErrorLine(string line) =>
+            line.Contains("status_message", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("status_code", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("503", StringComparison.Ordinal) ||
+            line.Contains("403", StringComparison.Ordinal) ||
+            line.Contains("error", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("fail", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("unavailable", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("rejected", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("denied", StringComparison.OrdinalIgnoreCase);
 
         private static bool HasSessionOutputs(HostCompanionClient.LiveSessionModes snapshot) =>
             snapshot.CanCreateVirtualDisplay || snapshot.Outputs.Any(row =>

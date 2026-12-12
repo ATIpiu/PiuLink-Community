@@ -471,7 +471,9 @@ final class DisplayInventoryClient {
                         reason = detail.optString("error");
                         retrySamePermit = detail.optBoolean("retrySamePermit", false);
                     }
-                } catch (org.json.JSONException ignored) { }
+                } catch (org.json.JSONException parseError) {
+            com.limelight.LimeLog.warning("DisplayInventoryClient failed to parse JSON error body: " + parseError.getMessage());
+        }
                 if (reason.equals("display_recovery_failed"))
                     throw new IOException("请在电脑 Host 的显示设置中点击“修复桌面布局”，再重新连接。");
                 if (reason.equals("retained_application"))
@@ -690,7 +692,10 @@ final class DisplayInventoryClient {
             try {
                 postSession(context, host, "/v1/displays/lease", new JSONObject()
                         .put("requestId", requestId).put("action", "abort"), 5000, null, hostId);
-            } catch (Exception ignored) { /* The Host's bounded lease still restores on expiry. */ }
+            } catch (Exception failure) {
+            /* The Host's bounded lease still restores on expiry. */
+            com.limelight.LimeLog.warning("DisplayInventoryClient release failed: " + failure.getMessage());
+        }
         }, "PiuLink display abort").start();
     }
 

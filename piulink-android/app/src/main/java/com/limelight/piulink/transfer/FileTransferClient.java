@@ -203,7 +203,9 @@ public final class FileTransferClient implements AutoCloseable {
                                 if (count > 0) reason = new JSONObject(new String(body, 0, count, StandardCharsets.UTF_8))
                                         .optString("error", "unknown");
                             }
-                        } catch (Exception ignored) { }
+                        } catch (Exception parseError) {
+                            com.limelight.LimeLog.warning("FileTransferClient failed to parse 403 error body: " + parseError.getMessage());
+                        }
                         throw new PairingRejectedException(reason);
                     }
                     if (code != 200) throw new IOException("电脑文件传输服务不可用 (HTTP " + code + ")");

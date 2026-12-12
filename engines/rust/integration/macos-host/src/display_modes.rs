@@ -76,9 +76,21 @@ pub(crate) struct Inventory {
 
 impl Inventory {
     pub(crate) fn read(path: &Path, id: u32) -> Option<Self> {
-        let process = Helper::start(path, &["--display-modes", &id.to_string()], false).ok()?;
+        let process = match Helper::start(path, &["--display-modes", &id.to_string()], false) {
+            Ok(process) => process,
+            Err(error) => {
+                eprintln!("Display mode helper failed to start for display {id}: {error:#}");
+                return None;
+            }
+        };
         let deadline = Instant::now() + PROBE_TIMEOUT;
-        let value: Self = process.response(deadline, None).ok()?;
+        let value: Self = match process.response(deadline, None) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("Display mode probe failed for display {id}: {error:#}");
+                return None;
+            }
+        };
         let result = (value.display_id == id
             && value.current.valid()
             && value.modes.len() <= 512

@@ -41,7 +41,11 @@ internal sealed class LinuxMicrophone(HostState host)
                 && OwnsLease(owner, lease);
         }
         catch (Exception ex) when (ex is IOException or HttpRequestException or JsonException or InvalidOperationException or
-            UnauthorizedAccessException or System.Security.Cryptography.CryptographicException) { return false; }
+            UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
+        {
+            Console.Error.WriteLine($"LinuxMicrophone streaming state query failed: {ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
     }
 
     internal async Task<(bool Supported, bool InUse)> StatusAsync(string owner, Guid lease, CancellationToken token)
@@ -78,6 +82,7 @@ internal sealed class LinuxMicrophone(HostState host)
         {
             if (!(await StatusAsync(owner, lease, opening)).Supported)
             {
+                Console.Error.WriteLine("LinuxMicrophone rejected (503): virtual microphone sink/source unavailable or session not streaming");
                 await Companion.ReplyAsync(stream, 503, new { error = "virtual_microphone_unavailable" }, opening);
                 return;
             }
@@ -85,6 +90,7 @@ internal sealed class LinuxMicrophone(HostState host)
                 "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=40"], read: false);
             if (player == null || player.HasExited)
             {
+                Console.Error.WriteLine($"LinuxMicrophone rejected (503): failed to launch pacat for sink '{_sink}'");
                 await Companion.ReplyAsync(stream, 503, new { error = "microphone_output_failed" }, opening);
                 return;
             }
@@ -151,7 +157,11 @@ internal sealed class LinuxMicrophone(HostState host)
         info.Environment["LC_ALL"] = "C";
         foreach (var arg in args) info.ArgumentList.Add(arg);
         try { return Process.Start(info); }
-        catch (System.ComponentModel.Win32Exception) { return null; }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            Console.Error.WriteLine($"LinuxMicrophone failed to start '{file}': {ex.Message}");
+            return null;
+        }
     }
 
     private static void Stop(Process process)

@@ -835,7 +835,7 @@ internal sealed class MacHostRuntime : IDisposable
             finally { lifecycle.Release(); }
             await request.Completion.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
         }
-        catch (IOException) { }
+        catch (IOException error) { AppendLog("File transfer cancel I/O error: " + error.Message); }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested) { }
     }
 
@@ -1212,7 +1212,7 @@ internal sealed class MacHostRuntime : IDisposable
                         accessApprovalSince = Stopwatch.GetTimestamp();
                     }
                 }
-                catch (JsonException) { }
+                catch (JsonException error) { AppendLog("Malformed host access approval payload: " + error.Message); }
                 return;
             }
             else if (line.StartsWith(DeviceReplyPrefix, StringComparison.Ordinal) ||

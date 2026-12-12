@@ -53,7 +53,7 @@ internal sealed class MacMatteWebHost : NativeControlHost
                         return;
                     CommandReceived?.Invoke(parsed.RootElement.Clone());
                 }
-                catch (JsonException) { }
+                catch (JsonException error) { _ = LocalLog.WriteAsync("WebMatte command JSON parse error: " + error.Message); }
             });
         };
         lifecycle = kind =>

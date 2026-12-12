@@ -101,6 +101,31 @@ public partial class App : System.Windows.Application
             }
             Shutdown(1); return;
         }
+        if ((e.Args.Length == 1 && e.Args[0] == "--install-virtual-speaker") ||
+            (e.Args.Length == 2 && Guid.TryParse(e.Args[1], out product) &&
+                e.Args[0] is "--msi-install-speaker" or "--msi-rollback-speaker" or "--msi-commit-speaker")) {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            try {
+                var action = e.Args[0];
+                if (e.Args.Length == 2) VirtualDisplaySetup.SetupSetNonInteractiveMode(true);
+                if (action == "--msi-commit-speaker") VirtualSpeakerDevice.FinishSetup(product);
+                else if (action == "--msi-rollback-speaker") VirtualSpeakerDevice.RollbackSetup(product);
+                else {
+                    if (action == "--msi-install-speaker") VirtualSpeakerDevice.BeginSetup(product);
+                    await MicrophoneSetupDefaults.InstallAsync(async () => {
+                        if (!VirtualSpeakerDevice.Install()) throw new System.IO.IOException("Bundled virtual speaker driver package is missing.");
+                        if (!VirtualSpeakerDevice.WaitForEndpoint())
+                            throw new System.IO.IOException("Windows did not enumerate the virtual speaker render endpoint.");
+                        await Task.CompletedTask;
+                    });
+                }
+                Shutdown(0); return;
+            } catch (Exception error) {
+                using var log = new LocalLog();
+                await log.WriteAsync("Virtual speaker installation failed: " + error.Message);
+            }
+            Shutdown(1); return;
+        }
         if (e.Args.Contains("--display-recovery-agent")) {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
             await DisplayRecoveryJournal.RunGuardianAsync();

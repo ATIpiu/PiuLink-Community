@@ -452,16 +452,36 @@ public class NvHTTP {
             return body;
         }
         
-        // Unsuccessful, so close the response body
+        // Unsuccessful, so inspect XML status_message if present before closing the response body
+        String errorMessage = response.message();
         if (body != null) {
-            body.close();
+            try {
+                if (response.code() != 404) {
+                    String errXml = readHostXml(body, 64 * 1024);
+                    if (errXml != null && !errXml.isEmpty()) {
+                        try {
+                            HostXml.field(errXml, "status_message", false);
+                        } catch (HostHttpResponseException parsed) {
+                            if (parsed.getErrorMessage() != null && !parsed.getErrorMessage().trim().isEmpty()) {
+                                errorMessage = parsed.getErrorMessage();
+                            }
+                        } catch (Exception xmlEx) {
+                            LimeLog.warning("NvHTTP failed to parse error XML for " + path + ": " + xmlEx.getMessage());
+                        }
+                    }
+                }
+            } catch (IOException readEx) {
+                LimeLog.warning("NvHTTP failed to read error body for " + path + ": " + readEx.getMessage());
+            } finally {
+                body.close();
+            }
         }
         
         if (response.code() == 404) {
             throw new FileNotFoundException(path);
         }
         else {
-            throw new HostHttpResponseException(response.code(), response.message());
+            throw new HostHttpResponseException(response.code(), errorMessage);
         }
     }
 
@@ -845,8 +865,9 @@ public class NvHTTP {
                     }
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
             // Best-effort only; never log unlock credentials.
+            LimeLog.warning("triggerAutoUnlock failed: " + e.getClass().getSimpleName());
         }
     }
 }

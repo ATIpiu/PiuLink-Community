@@ -477,7 +477,12 @@ impl<'a> Lease<'a> {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        let _ = self.abort();
+        if let Err(err) = self.abort() {
+            crate::settings::record_event_detail(
+                "connect.host",
+                format!("display lease abort failed: {err}"),
+            );
+        }
     }
 }
 
@@ -500,14 +505,19 @@ pub(super) fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
 }
 
 pub(super) fn check_status(status: u16) -> Result<(), String> {
-    match status {
-        200..=299 => Ok(()),
-        401 | 403 => Err("Host 拒绝了设备身份。请确认选中了正确的电脑，并检查配对记录。".into()),
-        404 => Err("Host 未提供此功能。请检查 Host 与客户端版本。".into()),
-        409 => Err("电脑正在处理另一个会话。请结束该会话后重试。".into()),
-        503 => Err("Host 串流服务暂不可用。请在电脑上检查引擎状态后重试。".into()),
-        status => Err(format!("Host 请求失败（HTTP {status}）。")),
-    }
+    let err = match status {
+        200..=299 => return Ok(()),
+        401 | 403 => "Host 拒绝了设备身份。请确认选中了正确的电脑，并检查配对记录。".into(),
+        404 => "Host 未提供此功能。请检查 Host 与客户端版本。".into(),
+        409 => "电脑正在处理另一个会话。请结束该会话后重试。".into(),
+        503 => "Host 串流服务暂不可用。请在电脑上检查引擎状态后重试。".into(),
+        status => format!("Host 请求失败（HTTP {status}）。"),
+    };
+    crate::settings::record_event_detail(
+        "connect.host",
+        format!("display companion HTTP {status}: {err}"),
+    );
+    Err(err)
 }
 
 fn scale(value: u16) -> bool {

@@ -61,7 +61,10 @@ impl Termination {
                 state.worker = Some(worker);
                 true
             }
-            Err(_) => false,
+            Err(error) => {
+                eprintln!("Failed to spawn AsyncTerm termination thread: {error}");
+                false
+            }
         }
     }
 

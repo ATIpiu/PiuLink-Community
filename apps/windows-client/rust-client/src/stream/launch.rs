@@ -153,7 +153,12 @@ pub(super) fn negotiate<'a>(
         Some(cancel),
     )?;
     if resume && is_resume_rejected(&response) {
-        let _ = end_other_app(host, cancel);
+        if let Err(err) = end_other_app(host, cancel) {
+            crate::settings::record_event_detail(
+                "connect.host",
+                format!("end_other_app before launch fallback failed: {err}"),
+            );
+        }
         let launch_request = Zeroizing::new(request.replacen("resume?", "launch?", 1));
         response = host.game_request_cancellable(
             &launch_request,
@@ -165,7 +170,9 @@ pub(super) fn negotiate<'a>(
     let xml = successful_xml(&response)?;
     let root = xml.root_element();
     if node(root, result) != Some("1") {
-        return Err("Host 未确认启动所选应用。".into());
+        let msg = format_host_rejection(response.status, Some(root), "Host 未确认启动所选应用");
+        crate::settings::record_event_detail("connect.host", &msg);
+        return Err(msg);
     }
     let peer = host.peer_addr();
     let rtsp_url = session_url(
@@ -395,7 +402,9 @@ fn end_other_app(host: &PairedHost, cancel: &AtomicBool) -> Result<(), String> {
             && node(root, "cancel") == Some("1")
     };
     if !accepted {
-        return Err("Host 未接受结束当前应用的请求。".into());
+        let msg = format_host_rejection(response.status, Some(root), "Host 未接受结束当前应用的请求");
+        crate::settings::record_event_detail("connect.host", &msg);
+        return Err(msg);
     }
     loop {
         cancelled(cancel)?;
@@ -463,27 +472,75 @@ fn is_resume_rejected(response: &HttpResponse) -> bool {
     root.attribute("status_code") == Some("503") || node(root, "resume") == Some("0")
 }
 
+fn format_host_rejection(
+    http_status: u16,
+    root: Option<Node<'_, '_>>,
+    prefix: &str,
+) -> String {
+    let xml_code = root
+        .and_then(|r| r.attribute("status_code"))
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    let status_message = root
+        .and_then(|r| r.attribute("status_message"))
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let code_label = if let Some(code) = xml_code {
+        format!(" ({code})")
+    } else if !(200..300).contains(&http_status) {
+        format!(" (HTTP {http_status})")
+    } else {
+        String::new()
+    };
+    match status_message {
+        Some(msg) => format!("{prefix}{code_label}：{msg}"),
+        None => format!("{prefix}{code_label}。"),
+    }
+}
+
 fn successful_xml(response: &HttpResponse) -> Result<Document<'_>, String> {
-    check_status(response.status)?;
+    if !(200..300).contains(&response.status) {
+        if let Ok(doc) = read_xml(&response.body) {
+            let msg = format_host_rejection(
+                response.status,
+                Some(doc.root_element()),
+                "Host 拒绝了应用控制请求",
+            );
+            crate::settings::record_event_detail("connect.host", &msg);
+            return Err(msg);
+        }
+        return check_status(response.status).map(|()| unreachable!());
+    }
     let doc = read_xml(&response.body)?;
     if doc
         .root_element()
         .attribute("status_code")
         .is_some_and(|code| code != "200")
     {
-        return Err("Host 拒绝了应用控制请求。".into());
+        let msg = format_host_rejection(
+            response.status,
+            Some(doc.root_element()),
+            "Host 拒绝了应用控制请求",
+        );
+        crate::settings::record_event_detail("connect.host", &msg);
+        return Err(msg);
     }
     Ok(doc)
 }
 
 fn read_xml(input: &[u8]) -> Result<Document<'_>, String> {
-    let doc = std::str::from_utf8(input)
-        .ok()
-        .and_then(|input| Document::parse(input).ok())
-        .ok_or("Host 返回了格式无效的应用数据。")?;
+    let text = std::str::from_utf8(input).map_err(|err| {
+        crate::settings::record_event_detail("connect.host", format!("launch xml utf8 error: {err}"));
+        "Host 返回了格式无效的应用数据。".to_owned()
+    })?;
+    let doc = Document::parse(text).map_err(|err| {
+        crate::settings::record_event_detail("connect.host", format!("launch xml parse error: {err}"));
+        "Host 返回了格式无效的应用数据。".to_owned()
+    })?;
     if doc.root_element().has_tag_name("root") {
         Ok(doc)
     } else {
+        crate::settings::record_event_detail("connect.host", "launch xml missing <root> element");
         Err("Host 返回了格式无效的应用数据。".into())
     }
 }
@@ -590,5 +647,24 @@ mod tests {
             Some(20)
         );
         assert!(select_application(root.root_element(), "Game", Some(30)).is_err());
+    }
+
+    #[test]
+    fn successful_xml_preserves_host_status_message_on_error() {
+        let resp_503 = HttpResponse {
+            status: 503,
+            body: br#"<root status_code="503" status_message="silent audio output unavailable"/>"#.to_vec(),
+        };
+        let err = successful_xml(&resp_503).unwrap_err();
+        assert!(err.contains("503"), "err={err}");
+        assert!(err.contains("silent audio output unavailable"), "err={err}");
+
+        let resp_200_rejected = HttpResponse {
+            status: 200,
+            body: br#"<root status_code="403" status_message="client certificate revoked"/>"#.to_vec(),
+        };
+        let err = successful_xml(&resp_200_rejected).unwrap_err();
+        assert!(err.contains("403"), "err={err}");
+        assert!(err.contains("client certificate revoked"), "err={err}");
     }
 }

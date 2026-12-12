@@ -640,14 +640,20 @@ impl Receiver {
                         {
                             let callbacks = callbacks.clone();
                             let stopped = worker_stopped.clone();
-                            if let Ok(worker) = thread::Builder::new()
+                            match thread::Builder::new()
                                 .name("piulink-file-receive".into())
                                 .spawn(move || {
                                     let (inbox, tls, authorize) = &*callbacks;
-                                    let _ = handle_receive(socket, inbox, tls, authorize, &stopped);
-                                })
-                            {
-                                clients.push((peer, worker));
+                                    if let Err(error) =
+                                        handle_receive(socket, inbox, tls, authorize, &stopped)
+                                    {
+                                        eprintln!("File transfer receive session failed: {error:#}");
+                                    }
+                                }) {
+                                Ok(worker) => clients.push((peer, worker)),
+                                Err(error) => {
+                                    eprintln!("Failed to spawn file transfer receive worker: {error}");
+                                }
                             }
                         }
                     } else {

@@ -54,8 +54,12 @@ internal sealed class Companion(HostState state)
                 var owner = peer is not null && state.IsPaired(peer) ? FileTransferTls.Fingerprint(peer) : null;
                 await RouteAsync(stream, address, owner, token, shutdown);
             }
+            catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
             catch (Exception error) when (error is IOException or SocketException or AuthenticationException or
-                OperationCanceledException or System.Security.Cryptography.CryptographicException or UnauthorizedAccessException) { }
+                OperationCanceledException or System.Security.Cryptography.CryptographicException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"Companion connection error: {error.GetType().Name}: {error.Message}");
+            }
             finally { _connections.Release(); }
         }
     }
@@ -241,7 +245,10 @@ internal sealed class Companion(HostState state)
             }
         }
         catch (Exception error) when (error is InvalidDataException or JsonException or InvalidOperationException or ArgumentException or FormatException)
-        { await ReplyAsync(stream, 400, new { error = "invalid_request" }, token); }
+        {
+            Console.Error.WriteLine($"Companion invalid request ({address}): {error.GetType().Name}: {error.Message}");
+            await ReplyAsync(stream, 400, new { error = "invalid_request" }, token);
+        }
     }
 
     private static string? ReadString(JsonElement data, string key) =>

@@ -2564,7 +2564,10 @@ impl Host {
             device.default_input_route.as_deref(),
         ) {
             Ok(output) => output,
-            Err(_) => return reject(stream, 503, "virtual_microphone_unavailable"),
+            Err(error) => {
+                eprintln!("Virtual microphone open failed: {error:#}");
+                return reject(stream, 503, "virtual_microphone_unavailable");
+            }
         };
         let current = || {
             !token.load(Ordering::Acquire)
@@ -2582,7 +2585,9 @@ impl Host {
         device.active.store(true, Ordering::Release);
         // Errors after the 101 must close the upgraded channel without
         // writing a JSON response into the PCM transport.
-        let _ = microphone::stream(stream, &mut output, current);
+        if let Err(error) = microphone::stream(stream, &mut output, current) {
+            eprintln!("Virtual microphone stream ended with error: {error:#}");
+        }
         Ok(())
     }
 
@@ -2627,7 +2632,10 @@ impl Host {
                     None => (403, json!({"error": "session_required"})),
                     Some(Ok(Some(snapshot))) => (200, serde_json::to_value(snapshot)?),
                     Some(Ok(None)) => (409, json!({"error": "clipboard_busy"})),
-                    Some(Err(_)) => (503, json!({"error": "clipboard_unavailable"})),
+                    Some(Err(error)) => {
+                        eprintln!("Clipboard exchange failed: {error:#}");
+                        (503, json!({"error": "clipboard_unavailable"}))
+                    }
                 }
             }
             ("GET", "/v1/displays") => match self.capture_inventory() {
@@ -2776,7 +2784,10 @@ impl Host {
         }
         let inventory = match self.capture_inventory() {
             Ok(inventory) => inventory,
-            Err(_) => return Ok(error(503, "output_unavailable")),
+            Err(error) => {
+                eprintln!("Session display inventory unavailable: {error:#}");
+                return Ok(error(503, "output_unavailable"));
+            }
         };
         let desktop_kind = |inventory: &Inventory, display| {
             if inventory.is_physical(display) {
@@ -3132,7 +3143,10 @@ impl Host {
                 (200, reply)
             }
             Ok(None) => (400, json!({"error": "invalid_request"})),
-            Err(_) => (503, json!({"error": "pairing_failed"})),
+            Err(error) => {
+                eprintln!("File transfer pairing failed: {error:#}");
+                (503, json!({"error": "pairing_failed"}))
+            }
         }
     }
 
@@ -3196,6 +3210,7 @@ impl Host {
             );
         }
         let paired = owner.filter(|cert| self.admitted(cert).unwrap_or(false));
+        let mut status_message: Option<String> = None;
         let (code, body) = match (path, paired) {
             ("/piulink/auto-unlock", Some(cert)) if method_is_post => {
                 let admitted = {
@@ -3293,7 +3308,10 @@ impl Host {
                 }
             }
             ("/launch" | "/resume", Some(cert)) => {
-                self.launch(cert, local, remote, args, path == "/resume")?
+                let (launch_code, launch_body, launch_message) =
+                    self.launch(cert, local, remote, args, path == "/resume")?;
+                status_message = launch_message;
+                (launch_code, launch_body)
             }
             ("/cancel", Some(cert)) => {
                 let _access = self.access.lock().unwrap();
@@ -3304,12 +3322,19 @@ impl Host {
                 )
             }
             ("/applist" | "/appasset" | "/launch" | "/resume" | "/cancel", None) => {
+                if matches!(path, "/launch" | "/resume") {
+                    eprintln!("Launch rejected (403): client certificate missing or unpaired ({path})");
+                    status_message = Some("client not paired".into());
+                }
                 (403, String::new())
             }
             _ => (404, String::new()),
         };
+        let status_attr = status_message.as_deref().map_or_else(String::new, |msg| {
+            format!(" status_message=\"{}\"", escape(msg).replace('"', "&quot;"))
+        });
         let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><root status_code=\"{code}\">{body}</root>"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><root status_code=\"{code}\"{status_attr}>{body}</root>"
         );
         reply(stream, "text/xml; charset=utf-8", xml.as_bytes())?;
         if code == 200 && path == "/pair" && paired.is_some() {
@@ -3354,12 +3379,15 @@ impl Host {
         remote: HostAddress,
         args: Query,
         resume: bool,
-    ) -> Result<(u16, String)> {
+    ) -> Result<(u16, String, Option<String>)> {
         let tag = if resume { "resume" } else { "gamesession" };
-        let rejection = |status| (status, format!("<{tag}>0</{tag}>"));
+        let rejection = |status, message: String| {
+            (status, format!("<{tag}>0</{tag}>"), Some(message))
+        };
         let mut access = self.access.lock().unwrap();
         if !self.admitted(cert)? {
-            return Ok(rejection(403));
+            eprintln!("Launch rejected (403): client certificate is not admitted");
+            return Ok(rejection(403, "client not authorized".into()));
         }
         let protected = self.authority.enabled();
         let prepared_request = args.get("piulinkprepared").map(String::as_str);
@@ -3373,7 +3401,10 @@ impl Host {
             && (!self.authority.route_enabled(channel)
                 || prepared_request.is_none_or(str::is_empty))
         {
-            return Ok(rejection(403));
+            eprintln!(
+                "Launch rejected (403): protected route not enabled or missing piulinkprepared lease"
+            );
+            return Ok(rejection(403, "display lease required".into()));
         }
         let id = if resume {
             self.sessions.resume_application(cert)
@@ -3381,18 +3412,26 @@ impl Host {
             args.get("appid").and_then(|id| id.parse::<i32>().ok())
         };
         let Some(id) = id else {
-            return Ok(rejection(404));
+            eprintln!("Launch rejected (404): application not found (resume={resume})");
+            return Ok(rejection(404, "application not found".into()));
         };
         let application = match self.catalog.application(id) {
             Ok(Some(application)) => application,
-            Ok(None) => return Ok(rejection(404)),
+            Ok(None) => {
+                eprintln!("Launch rejected (404): application id {id} not found in catalog");
+                return Ok(rejection(404, "application not found".into()));
+            }
             Err(error) => {
-                eprintln!("Published applications unavailable: {error}");
-                return Ok(rejection(503));
+                eprintln!("Published applications unavailable: {error:#}");
+                return Ok(rejection(
+                    503,
+                    format!("published applications unavailable: {error}"),
+                ));
             }
         };
         let Some(preparation) = access.launch_display(prepared_request, channel, protected) else {
-            return Ok(rejection(403));
+            eprintln!("Launch rejected (403): prepared display lease is invalid or expired");
+            return Ok(rejection(403, "prepared display lease invalid".into()));
         };
         let application = if resume {
             LaunchApplication::Resume(id)
@@ -3409,10 +3448,11 @@ impl Host {
                     "<sessionUrl0>rtspenc://{}</sessionUrl0><{tag}>1</{tag}>",
                     network::rtsp_authority(local, port),
                 ),
+                None,
             )),
             Err(error) => {
-                eprintln!("Start stream: {error}");
-                Ok(rejection(503))
+                eprintln!("Start stream failed: {error:#}");
+                Ok(rejection(503, format!("{error:#}")))
             }
         }
     }

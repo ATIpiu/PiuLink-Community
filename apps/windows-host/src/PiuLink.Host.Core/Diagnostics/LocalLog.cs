@@ -165,14 +165,37 @@ public sealed class LocalLog : IDisposable
     public string ReadAll()
     {
         Directory.CreateDirectory(_directory);
-        return string.Join(Environment.NewLine, Directory.GetFiles(_directory, "*.jsonl").OrderBy(File.GetLastWriteTimeUtc)
-            .Select(path => $"—— {Path.GetFileName(path)} ——{Environment.NewLine}{ReadFile(path)}"));
+        var entries = Directory.GetFiles(_directory, "*.jsonl").OrderBy(File.GetLastWriteTimeUtc)
+            .Select(path => $"—— {Path.GetFileName(path)} ——{Environment.NewLine}{ReadFile(path)}")
+            .ToList();
+        var streamHostLog = Path.Combine(_directory, "stream-host.log");
+        if (File.Exists(streamHostLog))
+            entries.Add($"—— stream-host.log ——{Environment.NewLine}{ReadTail(streamHostLog, 256 * 1024)}");
+        return string.Join(Environment.NewLine, entries);
     }
 
     public void Clear()
     {
         Directory.CreateDirectory(_directory);
         foreach (var path in Directory.GetFiles(_directory, "*.jsonl")) File.Delete(path);
+        foreach (var name in new[] { "stream-host.log", "stream-host.log.1" })
+        {
+            var path = Path.Combine(_directory, name);
+            if (File.Exists(path))
+                try { File.Delete(path); } catch (IOException) { }
+        }
+    }
+
+    private static string ReadTail(string path, int maxBytes)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (stream.Length > maxBytes) stream.Seek(-maxBytes, SeekOrigin.End);
+            using var reader = new StreamReader(stream);
+            return reader.ReadToEnd();
+        }
+        catch (Exception e) { return "Unable to read log: " + e.Message; }
     }
 
     private static string ReadFile(string path) { try { return File.ReadAllText(path); } catch (Exception e) { return "Unable to read log: " + e.Message; } }

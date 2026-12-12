@@ -64,7 +64,7 @@ internal static class MacPairedRouteRecovery
                 }
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
-            catch (IOException) { }
+            catch (IOException ioError) { _ = LocalLog.WriteAsync("Paired route recovery I/O error: " + ioError.Message); }
             token.ThrowIfCancellationRequested();
             throw;
         }

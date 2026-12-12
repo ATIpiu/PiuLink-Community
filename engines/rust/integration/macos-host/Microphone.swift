@@ -263,7 +263,11 @@ private func sendToLoopback(_ uid: String, routePath: String? = nil) throws {
     var routeAttempted = false
     defer {
         if let route {
-            _ = try? route.policy.recover()
+            do {
+                _ = try route.policy.recover()
+            } catch {
+                fputs("PiuLinkMicrophone: failed to recover default input route: \(error)\n", stderr)
+            }
             close(route.fd)
         }
     }
@@ -275,8 +279,12 @@ private func sendToLoopback(_ uid: String, routePath: String? = nil) throws {
         // its authenticated upgrade and rechecks that session before each write.
         if !routeAttempted, let routePath {
             routeAttempted = true
-            route = try? InputRouteLock(routePath)
-            _ = try? route?.policy.acquire()
+            do {
+                route = try InputRouteLock(routePath)
+                _ = try route?.policy.acquire()
+            } catch {
+                fputs("PiuLinkMicrophone: failed to acquire default input route lock: \(error)\n", stderr)
+            }
         }
         let now = DispatchTime.now().uptimeNanoseconds
         if now >= nextCheck {

@@ -94,7 +94,13 @@ impl Control {
                         Instant::now,
                     )
                 });
-                let gamepads = NativeGamepad::new().ok().map(GamepadInput::new);
+                let gamepads = match NativeGamepad::new() {
+                    Ok(native) => Some(GamepadInput::new(native)),
+                    Err(error) => {
+                        eprintln!("Native gamepad initialization unavailable: {error}");
+                        None
+                    }
+                };
                 Ok(route_input(gamepads, keyboard, |error| {
                     eprintln!("Remote controller unavailable: {error}");
                 }))

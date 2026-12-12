@@ -253,7 +253,12 @@ fn virtual_endpoint<'a>(sinks: &AudioSinks, devices: &'a [[String; 4]]) -> Optio
             Some(id) => devices.iter().map(|device| device[0].as_str()).find(|value| *value == id),
             None => matched(devices, name, false),
         },
-        None => matched(devices, "Steam Streaming Speakers", true),
+        None => matched(devices, "PiuLink 虚拟扬声器", true)
+            .or_else(|| matched(devices, "PiuLink Virtual Speakers", true))
+            .or_else(|| matched(devices, "PiuLinkSpeaker", true))
+            .or_else(|| matched(devices, "Steam Streaming Speakers", true))
+            .or_else(|| matched(devices, "CABLE Input", true))
+            .or_else(|| matched(devices, "VoiceMeeter Input", true)),
     }
 }
 
@@ -286,7 +291,9 @@ impl Route {
             if let Some(id) = virtual_endpoint(&self.sinks, devices) {
                 return Ok((id, true));
             }
-            ensure!(self.local_playback, NO_SILENT_OUTPUT);
+            if !self.local_playback {
+                eprintln!("Audio: virtual speakers unavailable while local playback is disabled; falling back to default physical audio output.");
+            }
         }
         let result = match physical {
             Some(name) => {
@@ -294,6 +301,7 @@ impl Route {
             }
             None => Ok(default),
         }?;
+        ensure!(!result.is_empty(), "no audio render endpoint is available");
         Ok((result, false))
     }
 
@@ -408,15 +416,16 @@ mod virtual_sink_tests {
     }
 
     #[test]
-    fn silent_playback_requires_an_available_virtual_endpoint() {
+    fn silent_playback_falls_back_to_physical_when_virtual_endpoint_is_unavailable() {
         let physical = [["{physical}", "Speakers", "speaker", "Physical"].map(str::to_owned)];
         let mut route = Route {
             sinks: AudioSinks { install_steam_drivers: false, ..Default::default() },
             local_playback: false, continuous: false, ownership: Default::default(),
         };
-        assert!(route.select(&physical, "{physical}").is_err());
+        assert_eq!(route.select(&physical, "{physical}").unwrap(), ("{physical}", false));
         route.sinks.virtual_sink = Some("Missing endpoint".into());
-        assert!(route.select(&physical, "{physical}").is_err());
+        assert_eq!(route.select(&physical, "{physical}").unwrap(), ("{physical}", false));
+        assert!(route.select(&[], "").is_err());
         route.local_playback = true;
         assert_eq!(route.select(&physical, "{physical}").unwrap(), ("{physical}", false));
     }

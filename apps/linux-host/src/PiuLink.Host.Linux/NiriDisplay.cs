@@ -34,6 +34,7 @@ internal static class NiriDisplay
         catch (Exception error) when (error is SocketException or IOException or JsonException
             || (error is OperationCanceledException && !token.IsCancellationRequested))
         {
+            Console.Error.WriteLine($"Niri display IPC query failed: {error.GetType().Name}: {error.Message}");
             return null;
         }
     }

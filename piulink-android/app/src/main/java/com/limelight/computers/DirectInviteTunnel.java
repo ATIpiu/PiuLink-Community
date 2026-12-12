@@ -459,8 +459,9 @@ public final class DirectInviteTunnel {
             if (MessageDigest.isEqual(cert.getEncoded(), Base64.decode(reply.getString("cert"), Base64.DEFAULT))) {
                 return reply.optString("publicDirect");
             }
-        } catch (Exception ignored) {
+        } catch (Exception failure) {
             // Older or unavailable signaling cannot confirm the current Host setting.
+            com.limelight.LimeLog.warning("DirectInviteTunnel confirmPublicDirectStatus failed: " + failure.getMessage());
         }
         return current;
     }
@@ -623,7 +624,9 @@ public final class DirectInviteTunnel {
                     }
                 }
             } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-            catch (JSONException ignored) { }
+            catch (JSONException failure) {
+            com.limelight.LimeLog.warning("DirectInviteTunnel signaling JSON parse failed: " + failure.getMessage());
+        }
             finally { stopPath(id, path); }
         }, "PiuLink P2P session");
         worker.setDaemon(true);

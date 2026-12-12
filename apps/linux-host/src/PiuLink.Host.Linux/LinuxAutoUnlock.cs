@@ -70,8 +70,9 @@ internal static class LinuxAutoUnlock
             thread.Start();
             return "started";
         }
-        catch
+        catch (Exception error)
         {
+            Console.Error.WriteLine($"Failed to start auto-unlock worker: {error.GetType().Name}: {error.Message}");
             CryptographicOperations.ZeroMemory(secretUtf8);
             lock (Gate) s_inProgress = false;
             return "unavailable";
@@ -114,7 +115,10 @@ internal static class LinuxAutoUnlock
                 if (proc.WaitForExit(1000) && proc.ExitCode == 0 && stdout.Contains("true", StringComparison.Ordinal))
                     return true;
             }
-            catch { }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine($"Screensaver probe ({dest}) failed: {error.GetType().Name}: {error.Message}");
+            }
         }
         return false;
     }
@@ -376,7 +380,11 @@ internal static class LinuxAutoUnlock
                     proc.StandardOutput.ReadToEnd().Trim() != "true")
                     return GdmOutcome.Unavailable;
             }
-            catch { return GdmOutcome.Unavailable; }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine($"gsettings password-authentication probe failed: {error.GetType().Name}: {error.Message}");
+                return GdmOutcome.Unavailable;
+            }
 
             if (api.sd_bus_open_system(out var sysBus) < 0 || sysBus == IntPtr.Zero)
                 return GdmOutcome.Unavailable;

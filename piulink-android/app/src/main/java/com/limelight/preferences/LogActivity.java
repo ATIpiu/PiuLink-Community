@@ -40,6 +40,7 @@ import java.util.concurrent.Executors;
 
 
 public final class LogActivity extends ThemedActivity {
+    public static final String EXTRA_START_UPLOAD = "start_upload";
     private static final String STATE_DESCRIPTION = "upload_description";
     private static final String STATE_FILE_INDEX = "log_file_index";
     private static final String STATE_PAGE_INDEX = "log_page_index";
@@ -158,6 +159,9 @@ public final class LogActivity extends ThemedActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(root);
         UiHelper.notifyNewRootView(this);
+        if (savedInstanceState == null && getIntent().getBooleanExtra(EXTRA_START_UPLOAD, false)) {
+            root.post(this::showUploadDialog);
+        }
         applyLayoutForOrientation(getResources().getConfiguration());
         loadLogs();
     }
