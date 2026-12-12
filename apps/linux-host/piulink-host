@@ -124,6 +124,18 @@ run)
     }
     trap cleanup EXIT
     trap 'exit 0' TERM INT
+    sweep_orphaned_audio_modules() {
+        command -v pactl >/dev/null || return 0
+        pactl info >/dev/null 2>&1 || return 0
+        local mod_id mod_name mod_args
+        while read -r mod_id mod_name mod_args; do
+            [[ -n "$mod_id" ]] || continue
+            if [[ "$mod_args" =~ (sink_name=piulink_desktop|sink_name=piulink_mic_|source_name=piulink_mic_source_) ]]; then
+                pactl unload-module "$mod_id" >/dev/null 2>&1 || true
+            fi
+        done < <(pactl list short modules 2>/dev/null || true)
+    }
+    sweep_orphaned_audio_modules
     if [[ "$PIULINK_SESSION_MODE" == headless ]]; then
         input_bridge="${PIULINK_X11_INPUT_LIB:-$base/runtime/libpiulink-x11-input.so}"
         [[ -r "$input_bridge" ]] || { echo 'PiuLink X11 input is missing. Install the headless runtime.' >&2; exit 1; }
@@ -136,7 +148,7 @@ run)
         fonts=()
         extracted_fonts="$base/runtime/desktop/usr/share/fonts/X11/misc"
         if [[ -d "$extracted_fonts" ]]; then fonts=(-fp "$extracted_fonts"); fi
-        Xvfb "$DISPLAY" -screen 0 "${mode}x24" -auth "$XAUTHORITY" -nolisten tcp -noreset "${fonts[@]}" &
+        Xvfb "$DISPLAY" -screen 0 "${mode}x24" -auth "$XAUTHORITY" -nolisten tcp -noreset "${fonts[@]}" 9>&- &
         pids+=("$!")
         core_pids+=("$!")
         for _ in {1..50}; do
@@ -148,7 +160,7 @@ run)
             wm_options=()
             extracted_rc="$base/runtime/desktop/etc/xdg/openbox/rc.xml"
             if [[ -f "$extracted_rc" ]]; then wm_options=(--config-file "$extracted_rc"); fi
-            openbox "${wm_options[@]}" &
+            openbox "${wm_options[@]}" 9>&- &
             pids+=("$!")
         fi
         if command -v xsetroot >/dev/null; then xsetroot -solid '#17334b'; fi
@@ -157,7 +169,7 @@ run)
             export PULSE_SINK=piulink_desktop
         fi
         if command -v xterm >/dev/null; then
-            xterm -T 'PiuLink Linux Desktop' -geometry 96x28+72+64 &
+            xterm -T 'PiuLink Linux Desktop' -geometry 96x28+72+64 9>&- &
             pids+=("$!")
         fi
     elif [[ "$PIULINK_CAPTURE_BACKEND" == niri ]]; then
@@ -189,6 +201,8 @@ run)
         # Only this launch owns the module IDs below. A separate server may use the same device labels.
         previous_sink=$(pactl get-default-sink 2>/dev/null || true)
         previous_source=$(pactl get-default-source 2>/dev/null || true)
+        case "$previous_sink" in piulink_desktop|piulink_mic_*) previous_sink= ;; esac
+        case "$previous_source" in piulink_desktop.monitor|piulink_mic_*.monitor|piulink_mic_source_*) previous_source= ;; esac
         if command -v pacat >/dev/null && command -v pactl >/dev/null &&
            mic_sink_module=$(pactl load-module module-null-sink sink_name=piulink_mic_$$ channels=1 rate=16000 sink_properties=device.description=PiuLink_Mic_Return) &&
            mic_source_module=$(pactl load-module module-remap-source master=piulink_mic_$$.monitor source_name=piulink_mic_source_$$ channels=1 source_properties=device.description=PiuLink_Remote_Microphone); then
@@ -296,9 +310,9 @@ EOF
     if [[ -n "$sink_module" ]]; then options+=("audio_sink=piulink_desktop" "virtual_sink=piulink_desktop"); fi
     if [[ "$PIULINK_SESSION_MODE" == headless ]]; then
         env LD_PRELOAD="$input_bridge" PIULINK_X11_INPUT_DISPLAY="$DISPLAY" PIULINK_X11_INPUT_READY="$input_ready" \
-            "$sunshine" "$config" "${options[@]}" &
+            "$sunshine" "$config" "${options[@]}" 9>&- &
     else
-        "$sunshine" "$config" "${options[@]}" &
+        "$sunshine" "$config" "${options[@]}" 9>&- &
     fi
     pids+=("$!")
     core_pids+=("$!")
@@ -312,7 +326,7 @@ EOF
         echo 'Sunshine did not initialize keyboard and mouse for the private X11 session.' >&2
         exit 1
     fi
-    "${host[@]}" serve &
+    "${host[@]}" serve 9>&- &
     pids+=("$!")
     core_pids+=("$!")
     if wait -n "${core_pids[@]}"; then
