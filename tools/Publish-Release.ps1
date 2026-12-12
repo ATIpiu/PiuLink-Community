@@ -544,14 +544,24 @@ if (-not $SkipPush) {
         & git push $pushRemote HEAD:main
         if ($LASTEXITCODE -ne 0) { throw "git push $pushRemote HEAD:main failed." }
 
-        Start-Sleep -Seconds 3
-        $runIdRaw = & gh run list -R ATIpiu/PiuLink-Community --workflow=website.yml --branch main --limit 1 --json databaseId --jq '.[0].databaseId'
-        if ($LASTEXITCODE -ne 0) { throw 'gh run list failed.' }
-        $runId = ($runIdRaw | Out-String).Trim()
-        if ($runId) {
-            & gh run watch $runId -R ATIpiu/PiuLink-Community --exit-status
-            if ($LASTEXITCODE -ne 0) { throw 'website.yml workflow failed.' }
+        $pushedHead = (& git rev-parse HEAD | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $pushedHead) { throw 'git rev-parse HEAD failed.' }
+
+        $runId = $null
+        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            Start-Sleep -Seconds 3
+            $runsRaw = & gh run list -R ATIpiu/PiuLink-Community --workflow=website.yml --branch main --limit 10 --json databaseId,headSha
+            if ($LASTEXITCODE -ne 0) { throw 'gh run list failed.' }
+            $runs = ($runsRaw | Out-String) | ConvertFrom-Json
+            $matched = $runs | Where-Object { $_.headSha -eq $pushedHead } | Select-Object -First 1
+            if ($matched) {
+                $runId = [string]$matched.databaseId
+                break
+            }
         }
+        if (-not $runId) { throw "Timed out waiting for website.yml workflow run for commit $pushedHead." }
+        & gh run watch $runId -R ATIpiu/PiuLink-Community --exit-status
+        if ($LASTEXITCODE -ne 0) { throw 'website.yml workflow failed.' }
         & node (Join-Path $siteDir 'tools\check-live-seo.mjs')
         if ($LASTEXITCODE -ne 0) { throw 'check-live-seo.mjs failed.' }
     } finally {
