@@ -56,6 +56,7 @@ mod client_rtsp_request;
 mod client_rtsp_tcp;
 mod client_soundio;
 mod client_termination;
+pub mod apple_client_core;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod client_stream_bar;
 mod client_headless_launch;
