@@ -219,9 +219,37 @@ public class NvConnection {
         }
     }
 
+    private static boolean isTunnelOrCgnatAddress(InetAddress address) {
+        if (address.isLoopbackAddress()) {
+            return true;
+        }
+        byte[] bytes = address.getAddress();
+        if (bytes.length == 4) {
+            int b0 = bytes[0] & 0xFF;
+            int b1 = bytes[1] & 0xFF;
+            // CGNAT / Tailscale 100.64.0.0/10
+            return b0 == 100 && (b1 & 0xC0) == 64;
+        }
+        if (bytes.length == 16) {
+            // Tailscale IPv6 ULA fd7a:115c:a1e0::/48
+            return (bytes[0] & 0xFF) == 0xFD && (bytes[1] & 0xFF) == 0x7A
+                    && (bytes[2] & 0xFF) == 0x11 && (bytes[3] & 0xFF) == 0x5C
+                    && (bytes[4] & 0xFF) == 0xA1 && (bytes[5] & 0xFF) == 0xE0;
+        }
+        return false;
+    }
+
     private int detectServerConnectionType() {
         if (directLanNetworkHandle != 0) {
             return StreamConfiguration.STREAM_CFG_LOCAL;
+        }
+
+        try {
+            InetAddress resolved = resolveServerAddress();
+            if (isTunnelOrCgnatAddress(resolved)) {
+                return StreamConfiguration.STREAM_CFG_REMOTE;
+            }
+        } catch (IOException ignored) {
         }
 
         if (!NetHelper.isActiveNetworkVpn(appContext) &&
@@ -505,9 +533,32 @@ public class NvConnection {
             try {
                 if (runningId == app.getAppId()) {
                     requestStarted = System.nanoTime();
-                    if (!h.launchApp(context, "resume", app.getAppId(), context.negotiatedHdr)) {
-                        context.connListener.displayMessage("Failed to resume existing session");
-                        return false;
+                    boolean shouldFallbackToLaunch = false;
+                    try {
+                        if (!h.launchApp(context, "resume", app.getAppId(), context.negotiatedHdr)) {
+                            shouldFallbackToLaunch = true;
+                        }
+                    } catch (HostHttpResponseException resumeError) {
+                        if (resumeError.getErrorCode() == 503) {
+                            shouldFallbackToLaunch = true;
+                        } else {
+                            throw resumeError;
+                        }
+                    }
+                    if (shouldFallbackToLaunch) {
+                        LimeLog.info("PiuLink resume returned 503/0 for app " + runningId + "; clearing stale session and launching fresh");
+                        try {
+                            h.quitAppIfCurrent(runningId);
+                        } catch (HostHttpResponseException quitError) {
+                            if (quitError.getErrorCode() == 599) {
+                                context.connListener.displayMessage("The previous session belongs to another client identity. " +
+                                        "On the PC, open PiuLink Host and choose End previous session, then start this app again. " +
+                                        "(Error code: " + quitError.getErrorCode() + ")");
+                                return false;
+                            }
+                        } catch (IOException | XmlPullParserException ignored) {
+                        }
+                        return launchNotRunningApp(h, context);
                     }
                     LimeLog.info("PiuLink resume completed in " + elapsedMillis(requestStarted) + " ms");
                 } else {
