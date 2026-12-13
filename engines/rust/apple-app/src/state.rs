@@ -623,7 +623,24 @@ impl AppleAppState {
         self.host_settings.authorized_device_count = self.host_settings.authorized_devices.len();
         self.host_summary.running = self.host_settings.running;
         self.host_summary.invite_active = self.host_settings.invite_enabled;
-        self.host_summary.invite_link = self.host_settings.invite_link.clone();
+        if self.host_summary.invite_link != self.host_settings.invite_link {
+            self.host_summary.invite_link = self.host_settings.invite_link.clone();
+            self.host_summary.invite_qr_size = 0;
+            self.host_summary.invite_qr_path = None;
+        }
+        if self.host_summary.invite_active {
+            if let Some(ref link) = self.host_summary.invite_link {
+                if self.host_summary.invite_qr_path.is_none() || self.host_summary.invite_qr_size == 0 {
+                    if let Ok((sz, path)) = crate::qr::encode_qr_svg_path(link) {
+                        self.host_summary.invite_qr_size = sz;
+                        self.host_summary.invite_qr_path = Some(path);
+                    }
+                }
+            }
+        } else {
+            self.host_summary.invite_qr_size = 0;
+            self.host_summary.invite_qr_path = None;
+        }
         self.host_summary.active_session_peer = self.host_settings.active_session_peer.clone();
         self.host_summary.input_access_allowed = self.host_settings.input_access_allowed;
         self.host_summary.screen_access_allowed = self.host_settings.screen_access_allowed;

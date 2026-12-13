@@ -1,0 +1,1396 @@
+#![cfg(target_os = "macos")]
+
+use crate::qr::encode_qr_svg_path;
+use crate::state::{
+    AppleAppState, AuthorizedDevice, DeviceEntry, DiscoveredHost, PendingApproval, RouteEntry,
+    StreamSettingsState,
+};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub fn is_enabled() -> bool {
+    std::env::var("PIULINK_MAC_REAL_HOST").as_deref() == Ok("1")
+}
+
+#[derive(Clone, Debug)]
+pub struct HelperPaths {
+    pub host_dir: PathBuf,
+    pub host_bin: PathBuf,
+    pub capture_bin: PathBuf,
+    pub virtual_display_bin: PathBuf,
+    pub microphone_bin: PathBuf,
+    pub stream_bin: PathBuf,
+}
+
+impl HelperPaths {
+    pub fn locate() -> Self {
+        let exe_helpers = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .and_then(|d| {
+                let up = d.join("../Helpers");
+                if up.join("PiuLinkHost.app/Contents/MacOS/PiuLinkHost").exists() {
+                    Some(up)
+                } else {
+                    let sub = d.join("Helpers");
+                    if sub.join("PiuLinkHost.app/Contents/MacOS/PiuLinkHost").exists() {
+                        Some(sub)
+                    } else {
+                        None
+                    }
+                }
+            });
+
+        let fallback_helpers = PathBuf::from("/Applications/PiuLink.app/Contents/Helpers");
+        let helpers_root = exe_helpers.unwrap_or(fallback_helpers);
+
+        let host_dir = {
+            let local = helpers_root.join("PiuLinkHost.app/Contents/MacOS");
+            if local.join("PiuLinkHost").exists() {
+                local
+            } else {
+                PathBuf::from("/Applications/PiuLink.app/Contents/Helpers/PiuLinkHost.app/Contents/MacOS")
+            }
+        };
+
+        let stream_bin = {
+            let local = helpers_root.join("PiuLinkStream.app/Contents/MacOS/PiuLinkStream");
+            if local.exists() {
+                local
+            } else {
+                PathBuf::from("/Applications/PiuLink.app/Contents/Helpers/PiuLinkStream.app/Contents/MacOS/PiuLinkStream")
+            }
+        };
+
+        Self {
+            host_bin: host_dir.join("PiuLinkHost"),
+            capture_bin: host_dir.join("PiuLinkCapture"),
+            virtual_display_bin: host_dir.join("PiuLinkVirtualDisplay"),
+            microphone_bin: host_dir.join("PiuLinkMicrophone"),
+            host_dir,
+            stream_bin,
+        }
+    }
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+pub fn app_support_dir() -> PathBuf {
+    home_dir().join("Library/Application Support/PiuLink")
+}
+
+pub fn host_profile_dir() -> PathBuf {
+    app_support_dir().join("Host")
+}
+
+pub fn file_inbox_dir() -> PathBuf {
+    home_dir().join("Downloads/PiuLink")
+}
+
+pub fn hosts_json_path() -> PathBuf {
+    app_support_dir().join("hosts.json")
+}
+
+fn run_bounded_cmd(bin: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    if !bin.exists() {
+        return Err(format!("missing helper: {}", bin.display()));
+    }
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut out = String::new();
+                let mut err = String::new();
+                if let Some(mut s) = child.stdout.take() {
+                    let _ = s.read_to_string(&mut out);
+                }
+                if let Some(mut s) = child.stderr.take() {
+                    let _ = s.read_to_string(&mut err);
+                }
+                if status.success() {
+                    return Ok(out);
+                }
+                return Err(format!(
+                    "{} exited with {}: {}",
+                    bin.display(),
+                    status,
+                    err.trim()
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{} timed out", bin.display()));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("wait failed: {e}")),
+        }
+    }
+}
+
+pub fn read_host_port(profile: &Path) -> u16 {
+    let path = profile.join("sunshine.conf");
+    let Ok(contents) = fs::read_to_string(path) else {
+        return 48989;
+    };
+    for line in contents.lines() {
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("port") {
+                if let Ok(port) = v.trim().parse::<u16>() {
+                    if crate::actions::AppleAppController::host_port_valid(port) {
+                        return port;
+                    }
+                }
+            }
+        }
+    }
+    48989
+}
+
+pub fn write_host_port(profile: &Path, port: Option<u16>) -> Result<(), String> {
+    let path = profile.join("sunshine.conf");
+    let mut lines: Vec<String> = if path.exists() {
+        fs::read_to_string(&path)
+            .map_err(|e| format!("read sunshine.conf failed: {e}"))?
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start_matches('\u{feff}').trim();
+                !t.split_once('=')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("port"))
+            })
+            .map(str::to_owned)
+            .collect()
+    } else {
+        if port.is_none() {
+            return Ok(());
+        }
+        Vec::new()
+    };
+    if let Some(p) = port {
+        lines.push(format!("port = {p}"));
+    }
+    fs::create_dir_all(profile).map_err(|e| format!("create profile dir failed: {e}"))?;
+    let tmp = profile.join(format!(".sunshine.{}.tmp", Uuid::new_v4().simple()));
+    fs::write(&tmp, lines.join("\n") + "\n").map_err(|e| format!("write temp conf failed: {e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename conf failed: {e}")
+    })
+}
+
+pub fn local_machine_name() -> String {
+    if let Ok(out) = Command::new("scutil").args(["--get", "ComputerName"]).output() {
+        if out.status.success() {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    if let Ok(out) = Command::new("hostname").arg("-s").output() {
+        if out.status.success() {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    "PiuLink Mac".into()
+}
+
+pub fn local_rfc1918_ipv4s() -> Vec<Ipv4Addr> {
+    let mut addrs = Vec::new();
+    let Ok(out) = Command::new("ifconfig").output() else {
+        return addrs;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("inet ") {
+            if let Some(ip_str) = rest.split_whitespace().next() {
+                if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+                    if !ip.is_loopback() && is_local_hint_ipv4(ip) && !addrs.contains(&ip) {
+                        addrs.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    addrs
+}
+
+fn is_local_hint_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) || (a == 100 && (64..=127).contains(&b))
+}
+
+fn random_hex_32() -> String {
+    let mut buf = [0u8; 32];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            let mut s = String::with_capacity(64);
+            for b in buf {
+                use std::fmt::Write;
+                let _ = write!(s, "{b:02x}");
+            }
+            return s;
+        }
+    }
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+// --- PiuLinkHost IPC Types ---
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostTrustedDeviceJson {
+    fingerprint: String,
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostAccessSettingsJson {
+    enabled: bool,
+    has_password: bool,
+    host_fingerprint: String,
+    #[serde(default)]
+    trusted_devices: Vec<HostTrustedDeviceJson>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccessReplyJson {
+    ok: bool,
+    settings: Option<HostAccessSettingsJson>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PasswordVerifyReplyJson {
+    ok: bool,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostInvitationJson {
+    id: String,
+    host_id: String,
+    host_fingerprint: String,
+    #[serde(default)]
+    addresses: Vec<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    http_port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InviteReplyJson {
+    ok: bool,
+    #[serde(default)]
+    addresses: Vec<String>,
+    invitation: Option<HostInvitationJson>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccessApprovalEventJson {
+    id: String,
+    name: String,
+    #[serde(default)]
+    can_trust: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostDeviceJson {
+    id: String,
+    name: String,
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceReplyJson {
+    ok: bool,
+    #[serde(default)]
+    devices: Vec<HostDeviceJson>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureDisplayJson {
+    id: u32,
+    width: u32,
+    height: u32,
+    #[serde(default)]
+    main: bool,
+}
+
+struct PendingIpcRequest {
+    req_id: String,
+    prefix: String,
+    tx: mpsc::Sender<String>,
+}
+
+struct HostShared {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    ready: bool,
+    host_identity: Option<String>,
+    pending_req: Option<PendingIpcRequest>,
+    pending_approval: Option<PendingApproval>,
+    pending_approval_can_trust: bool,
+    active_session_peer: Option<String>,
+    last_error: Option<String>,
+    logs: Vec<String>,
+    dirty: bool,
+}
+
+impl Default for HostShared {
+    fn default() -> Self {
+        Self {
+            child: None,
+            stdin: None,
+            ready: false,
+            host_identity: None,
+            pending_req: None,
+            pending_approval: None,
+            pending_approval_can_trust: true,
+            active_session_peer: None,
+            last_error: None,
+            logs: Vec::new(),
+            dirty: false,
+        }
+    }
+}
+
+pub struct MacRuntime {
+    pub paths: HelperPaths,
+    shared: Arc<Mutex<HostShared>>,
+    active_invitation_id: Option<String>,
+    active_invite_secret: Option<String>,
+    pub stream_child: Option<Child>,
+}
+
+impl MacRuntime {
+    pub fn new() -> Self {
+        Self {
+            paths: HelperPaths::locate(),
+            shared: Arc::new(Mutex::new(HostShared::default())),
+            active_invitation_id: None,
+            active_invite_secret: None,
+            stream_child: None,
+        }
+    }
+
+    pub fn poll_dirty(&self) -> bool {
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let was = g.dirty;
+        g.dirty = false;
+        was
+    }
+
+    pub fn sync_from_shared(&self, state: &mut AppleAppState) {
+        let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        state.host_settings.running = g.ready;
+        if let Some(ref err) = g.last_error {
+            state.host_summary.error = Some(err.clone());
+        }
+        state.host_settings.pending_approval = g.pending_approval.clone();
+        state.host_summary.pending_approval_can_trust = g.pending_approval_can_trust;
+        if let Some(ref peer) = g.active_session_peer {
+            state.host_settings.active_session_peer = Some(peer.clone());
+            state.host_settings.active_stream_count = 1;
+        }
+        if !g.logs.is_empty() {
+            state.logs_text = g.logs.join("\n") + "\n";
+        }
+    }
+
+    pub fn init_state(&mut self, state: &mut AppleAppState) {
+        let name = local_machine_name();
+        state.machine_name = name.clone();
+        state.host_summary.machine_name = name;
+        state.host_settings.installed = self.paths.host_bin.exists();
+        state.host_summary.available = self.paths.host_bin.exists();
+        state.host_summary.can_start = self.paths.host_bin.exists() && self.paths.capture_bin.exists();
+        state.host_settings.inbox_path = file_inbox_dir().display().to_string();
+
+        let port = read_host_port(&host_profile_dir());
+        state.host_settings.port = port;
+        state.host_settings.custom_port_enabled = port != 48989;
+        state.host_settings.custom_port = (port != 48989).then_some(port);
+
+        let local_ips = local_rfc1918_ipv4s();
+        if !local_ips.is_empty() {
+            state.host_settings.addresses = local_ips.iter().map(|ip| format!("{ip}:{port}")).collect();
+        }
+
+        // Probe helpers (non-fatal if absent or denied)
+        self.probe_helpers(state);
+
+        // Load persisted hosts.json
+        load_hosts_json(state);
+
+        // Auto-start PiuLinkHost if available
+        if state.host_summary.can_start {
+            if let Err(e) = self.start_host(port, &state.machine_name) {
+                state.host_summary.error = Some(e);
+                state.host_settings.running = false;
+            } else {
+                state.host_summary.error = None;
+                state.host_settings.running = true;
+                let _ = self.refresh_device_access(state);
+                let _ = self.refresh_invite_state(state);
+            }
+        } else {
+            state.host_settings.running = false;
+            state.host_summary.error = Some("未找到 PiuLinkHost 或 PiuLinkCapture 组件。".into());
+        }
+    }
+
+    pub fn probe_helpers(&self, state: &mut AppleAppState) {
+        if let Ok(out) = run_bounded_cmd(&self.paths.capture_bin, &["--list-displays"], Duration::from_secs(4)) {
+            if let Ok(displays) = serde_json::from_str::<Vec<CaptureDisplayJson>>(out.trim()) {
+                if !displays.is_empty() {
+                    state.host_settings.screen_access_allowed = true;
+                    state.host_settings.screen_access_status = format!("已授权（{} 个显示器）", displays.len());
+                }
+            }
+        }
+        if let Ok(out) = run_bounded_cmd(&self.paths.capture_bin, &["--screen-access"], Duration::from_secs(3)) {
+            let allowed = out.trim().eq_ignore_ascii_case("true");
+            state.host_settings.screen_access_allowed = allowed;
+            state.host_settings.screen_access_status = if allowed { "已授权".into() } else { "未授权".into() };
+        }
+        if let Ok(out) = run_bounded_cmd(&self.paths.virtual_display_bin, &["--check"], Duration::from_secs(3)) {
+            let available = !out.contains("\"available\":false");
+            state.host_settings.can_create_virtual_display = available;
+            state.host_settings.virtual_display_status = if available {
+                "支持虚拟显示器（最高 240Hz）".into()
+            } else {
+                "当前系统不支持虚拟显示器".into()
+            };
+        }
+        if let Ok(out) = run_bounded_cmd(&self.paths.microphone_bin, &["--list"], Duration::from_secs(3)) {
+            state.live_stream.mic_available = true;
+            state.host_settings.microphone_status = if out.trim().starts_with('[') {
+                "就绪".into()
+            } else {
+                out.trim().to_owned()
+            };
+        }
+    }
+
+    pub fn start_host(&mut self, port: u16, machine_name: &str) -> Result<(), String> {
+        {
+            let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if g.child.is_some() && g.ready {
+                return Ok(());
+            }
+        }
+        self.stop_host();
+
+        if !self.paths.host_bin.exists() {
+            return Err("未找到 PiuLinkHost 可执行文件。".into());
+        }
+        let profile = host_profile_dir();
+        let inbox = file_inbox_dir();
+        let _ = fs::create_dir_all(&profile);
+        let _ = fs::create_dir_all(&inbox);
+
+        let host_name: String = machine_name.trim().chars().take(63).collect();
+        let host_name = if host_name.is_empty() { "Mac".to_owned() } else { host_name };
+
+        let mut child = Command::new(&self.paths.host_bin)
+            .current_dir(&self.paths.host_dir)
+            .args([
+                "--profile",
+                &profile.display().to_string(),
+                "--capture",
+                &self.paths.capture_bin.display().to_string(),
+                "--bind",
+                "::",
+                "--port",
+                &port.to_string(),
+                "--managed-ports",
+                "--name",
+                &host_name,
+                "--file-inbox",
+                &inbox.display().to_string(),
+                "--session-guardian-default",
+                "true",
+                "--virtual-displays",
+                "true",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("启动 PiuLinkHost 失败：{e}"))?;
+
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.child = Some(child);
+            g.stdin = stdin;
+            g.ready = false;
+            g.last_error = None;
+            g.pending_approval = None;
+            g.dirty = true;
+        }
+
+        if let Some(out) = stdout {
+            let shared = Arc::clone(&self.shared);
+            thread::spawn(move || {
+                let reader = BufReader::new(out);
+                for line in reader.lines().map_while(Result::ok) {
+                    handle_host_stdout_line(&shared, &line);
+                }
+                let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                g.ready = false;
+                g.dirty = true;
+            });
+        }
+        if let Some(err) = stderr {
+            let shared = Arc::clone(&self.shared);
+            thread::spawn(move || {
+                let reader = BufReader::new(err);
+                for line in reader.lines().map_while(Result::ok) {
+                    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.logs.len() >= 400 {
+                        g.logs.remove(0);
+                    }
+                    g.logs.push(line);
+                    g.dirty = true;
+                }
+            });
+        }
+
+        // Wait up to 4 seconds for `Host ready:`
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            {
+                let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if g.ready {
+                    return Ok(());
+                }
+                if let Some(ref err) = g.last_error {
+                    return Err(err.clone());
+                }
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        Ok(())
+    }
+
+    pub fn stop_host(&mut self) {
+        let (stdin_opt, child_opt) = {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let s = g.stdin.take();
+            let c = g.child.take();
+            g.ready = false;
+            g.pending_req = None;
+            g.pending_approval = None;
+            g.dirty = true;
+            (s, c)
+        };
+        if let Some(mut stdin) = stdin_opt {
+            let _ = stdin.write_all(b"quit\n");
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+        if let Some(mut child) = child_opt {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(30)),
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_ipc(&self, reply_prefix: &str, cmd_builder: impl FnOnce(&str) -> String) -> Result<String, String> {
+        let req_id = Uuid::new_v4().to_string();
+        let line = cmd_builder(&req_id);
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if g.stdin.is_none() {
+                return Err("PiuLinkHost 未运行。".into());
+            }
+            g.pending_req = Some(PendingIpcRequest {
+                req_id: req_id.clone(),
+                prefix: reply_prefix.to_owned(),
+                tx,
+            });
+            let write_res = {
+                let stdin = g.stdin.as_mut().expect("checked above");
+                writeln!(stdin, "{line}").and_then(|_| stdin.flush())
+            };
+            if let Err(e) = write_res {
+                g.pending_req = None;
+                return Err(format!("发送指令到 PiuLinkHost 失败：{e}"));
+            }
+        }
+        let res = rx
+            .recv_timeout(Duration::from_secs(6))
+            .map_err(|_| "PiuLinkHost 响应超时。".to_owned());
+        if res.is_err() {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if g.pending_req.as_ref().is_some_and(|p| p.req_id == req_id) {
+                g.pending_req = None;
+            }
+        }
+        res
+    }
+
+    pub fn refresh_device_access(&self, state: &mut AppleAppState) -> Result<(), String> {
+        let json_str = self.send_ipc("Device access reply ", |id| format!("device-access {id}"))?;
+        self.apply_access_reply(&json_str, state)?;
+        if let Ok(dev_json) = self.send_ipc("Device reply ", |id| format!("devices {id}")) {
+            self.apply_device_reply(&dev_json, state);
+        }
+        Ok(())
+    }
+
+    pub fn save_device_access(&self, enabled: bool, password: Option<&str>, state: &mut AppleAppState) -> Result<(), String> {
+        let payload = serde_json::to_string(&json!({ "enabled": enabled, "password": password }))
+            .map_err(|e| e.to_string())?;
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("device-access-set {id} {payload}")
+        })?;
+        self.apply_access_reply(&json_str, state)
+    }
+
+    pub fn verify_password(&self, password: &str) -> Result<(), String> {
+        let payload = serde_json::to_string(&json!({ "password": password }))
+            .map_err(|e| e.to_string())?;
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("device-access-verify-password {id} {payload}")
+        })?;
+        let reply: PasswordVerifyReplyJson =
+            serde_json::from_str(&json_str).map_err(|e| format!("解析密码验证响应失败：{e}"))?;
+        if reply.ok {
+            Ok(())
+        } else {
+            Err(reply.error.unwrap_or_else(|| "连接密码不正确。".into()))
+        }
+    }
+
+    pub fn decide_approval(&self, approval_id: &str, decision: &str, state: &mut AppleAppState) -> Result<(), String> {
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("device-access-decide {id} {approval_id} {decision}")
+        })?;
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending_approval = None;
+        }
+        state.host_settings.pending_approval = None;
+        self.apply_access_reply(&json_str, state)
+    }
+
+    pub fn revoke_trusted(&self, fingerprint: &str, state: &mut AppleAppState) -> Result<(), String> {
+        let fp = fingerprint.to_ascii_uppercase();
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("device-access-revoke-trust {id} {fp}")
+        })?;
+        self.apply_access_reply(&json_str, state)
+    }
+
+    fn apply_access_reply(&self, json_str: &str, state: &mut AppleAppState) -> Result<(), String> {
+        let reply: AccessReplyJson =
+            serde_json::from_str(json_str).map_err(|e| format!("解析设备授权响应失败：{e}"))?;
+        if !reply.ok {
+            return Err(reply.error.unwrap_or_else(|| "主机未接受设备授权操作。".into()));
+        }
+        let Some(settings) = reply.settings else {
+            return Ok(());
+        };
+        state.host_settings.password_enabled = settings.enabled;
+        state.host_settings.has_password = settings.has_password;
+        state.host_settings.password_hash_set = settings.has_password;
+        state.host_settings.fingerprint = settings.host_fingerprint;
+
+        let mut merged: Vec<AuthorizedDevice> = state
+            .host_settings
+            .authorized_devices
+            .iter()
+            .filter(|d| !d.trusted)
+            .cloned()
+            .collect();
+        for td in settings.trusted_devices {
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|d| d.fingerprint.eq_ignore_ascii_case(&td.fingerprint))
+            {
+                existing.trusted = true;
+                existing.name = td.name;
+            } else {
+                merged.push(AuthorizedDevice {
+                    id: td.fingerprint.clone(),
+                    key: format!("trusted:{}", td.fingerprint),
+                    kind: "trusted".into(),
+                    paired_id: String::new(),
+                    fingerprint: td.fingerprint,
+                    name: td.name,
+                    enabled: true,
+                    trusted: true,
+                });
+            }
+        }
+        state.host_settings.authorized_devices = merged;
+        Ok(())
+    }
+
+    fn apply_device_reply(&self, json_str: &str, state: &mut AppleAppState) {
+        let Ok(reply) = serde_json::from_str::<DeviceReplyJson>(json_str) else {
+            return;
+        };
+        if !reply.ok {
+            return;
+        }
+        for dev in reply.devices {
+            if !state
+                .host_settings
+                .authorized_devices
+                .iter()
+                .any(|d| d.id == dev.id || d.paired_id == dev.id)
+            {
+                state.host_settings.authorized_devices.push(AuthorizedDevice {
+                    id: dev.id.clone(),
+                    key: format!("paired:{}", dev.id),
+                    kind: "paired".into(),
+                    paired_id: dev.id,
+                    fingerprint: String::new(),
+                    name: dev.name,
+                    enabled: dev.enabled,
+                    trusted: false,
+                });
+            }
+        }
+    }
+
+    pub fn refresh_invite_state(&mut self, state: &mut AppleAppState) -> Result<(), String> {
+        let json_str = self.send_ipc("Invite reply ", |id| format!("invite-list {id}"))?;
+        self.apply_invite_reply(&json_str, state)
+    }
+
+    pub fn create_invite(&mut self, state: &mut AppleAppState) -> Result<(), String> {
+        let local_ips = local_rfc1918_ipv4s();
+        let target = local_ips
+            .first()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "p2p".to_owned());
+        let json_str = self.send_ipc("Invite reply ", |id| format!("invite-create {id} {target}"))?;
+        self.apply_invite_reply(&json_str, state)
+    }
+
+    pub fn renew_or_rotate_invite(&mut self, state: &mut AppleAppState) -> Result<(), String> {
+        if let Some(inv_id) = self.active_invitation_id.clone() {
+            let _ = self.send_ipc("Invite reply ", |id| format!("invite-revoke {id} {inv_id}"));
+        }
+        self.create_invite(state)
+    }
+
+    pub fn revoke_invite(&mut self, state: &mut AppleAppState) -> Result<(), String> {
+        if let Some(inv_id) = self.active_invitation_id.clone() {
+            let json_str = self.send_ipc("Invite reply ", |id| format!("invite-revoke {id} {inv_id}"))?;
+            self.apply_invite_reply(&json_str, state)?;
+        }
+        self.active_invitation_id = None;
+        self.active_invite_secret = None;
+        state.host_settings.invite_enabled = false;
+        state.host_settings.invite_link = None;
+        state.host_summary.invite_qr_size = 0;
+        state.host_summary.invite_qr_path = None;
+        state.host_summary.invite_status = None;
+        Ok(())
+    }
+
+    fn apply_invite_reply(&mut self, json_str: &str, state: &mut AppleAppState) -> Result<(), String> {
+        let reply: InviteReplyJson =
+            serde_json::from_str(json_str).map_err(|e| format!("解析邀请响应失败：{e}"))?;
+        if !reply.ok {
+            let err = reply.error.unwrap_or_else(|| "主机未接受邀请操作。".into());
+            state.host_summary.invite_status = Some(err.clone());
+            return Err(err);
+        }
+        if !reply.addresses.is_empty() {
+            let port = state.host_settings.port;
+            state.host_settings.addresses = reply
+                .addresses
+                .iter()
+                .map(|a| format!("{a}:{port}"))
+                .collect();
+        }
+        let Some(inv) = reply.invitation else {
+            self.active_invitation_id = None;
+            self.active_invite_secret = None;
+            state.host_settings.invite_enabled = false;
+            state.host_settings.invite_link = None;
+            state.host_summary.invite_qr_size = 0;
+            state.host_summary.invite_qr_path = None;
+            return Ok(());
+        };
+
+        self.active_invitation_id = Some(inv.id);
+        if let Some(sec) = inv.secret.clone() {
+            self.active_invite_secret = Some(sec);
+        }
+        let secret = inv
+            .secret
+            .or_else(|| self.active_invite_secret.clone())
+            .unwrap_or_default();
+
+        if secret.is_empty() {
+            state.host_settings.invite_enabled = true;
+            state.host_summary.invite_status = Some("邀请已激活，点击刷新生成新二维码。".into());
+            return Ok(());
+        }
+
+        let port = inv.http_port.unwrap_or(state.host_settings.port);
+        let hint_ips = if !inv.addresses.is_empty() {
+            inv.addresses
+        } else {
+            local_rfc1918_ipv4s().into_iter().map(|ip| ip.to_string()).collect()
+        };
+        let local_hints: String = hint_ips
+            .into_iter()
+            .take(4)
+            .map(|ip| if port != 48989 { format!("{ip}:{port}") } else { ip })
+            .collect::<Vec<_>>()
+            .join("~");
+
+        let room = random_hex_32();
+        let link = format!(
+            "https://atipiu.org:8443/piulink/join#{room}.{}.{}.{}.{}",
+            inv.host_id, inv.host_fingerprint, secret, local_hints
+        );
+        state.host_settings.invite_enabled = true;
+        state.host_settings.invite_link = Some(link.clone());
+        state.host_summary.invite_status = None;
+        if let Ok((qr_size, qr_path)) = encode_qr_svg_path(&link) {
+            state.host_summary.invite_qr_size = qr_size;
+            state.host_summary.invite_qr_path = Some(qr_path);
+        }
+        Ok(())
+    }
+
+    pub fn launch_stream(
+        &mut self,
+        device: &DeviceEntry,
+        app_name: &str,
+        stream: &StreamSettingsState,
+    ) -> Result<(), String> {
+        if !self.paths.stream_bin.exists() {
+            return Err(format!(
+                "未找到 PiuLinkStream：{}",
+                self.paths.stream_bin.display()
+            ));
+        }
+        let target = device
+            .routes
+            .iter()
+            .find(|r| r.active)
+            .map(|r| r.address.as_str())
+            .unwrap_or(device.address.as_str())
+            .trim();
+        if target.is_empty() {
+            return Err("设备地址为空。".into());
+        }
+        let app = app_name.trim();
+        if app.is_empty() || app.starts_with('-') {
+            return Err("请选择有效的应用。".into());
+        }
+
+        let args: Vec<String> = vec![
+            "stream".into(),
+            "--resolution".into(),
+            stream.resolution.clone(),
+            "--fps".into(),
+            stream.fps.clone(),
+            "--bitrate".into(),
+            stream.bitrate.to_string(),
+            "--display-mode".into(),
+            stream.display_mode.clone(),
+            "--video-codec".into(),
+            stream.codec.clone(),
+            "--audio-config".into(),
+            stream.audio_mode.clone(),
+            "--keep-awake".into(),
+            "--game-optimization".into(),
+            if stream.vsync { "--vsync" } else { "--no-vsync" }.into(),
+            if stream.frame_pacing { "--frame-pacing" } else { "--no-frame-pacing" }.into(),
+            if stream.multiple_gamepads { "--multi-controller" } else { "--no-multi-controller" }.into(),
+            if stream.audio_on_host { "--audio-on-host" } else { "--no-audio-on-host" }.into(),
+            if stream.mute_on_blur { "--mute-on-focus-loss" } else { "--no-mute-on-focus-loss" }.into(),
+            if stream.background_gamepad { "--background-gamepad" } else { "--no-background-gamepad" }.into(),
+            if stream.swap_gamepad_face_buttons { "--swap-gamepad-buttons" } else { "--no-swap-gamepad-buttons" }.into(),
+            if stream.yuv444 { "--yuv444" } else { "--no-yuv444" }.into(),
+            "--capture-system-keys".into(),
+            stream.capture_system_keys.clone(),
+            "--no-performance-overlay".into(),
+            if stream.hdr { "--hdr" } else { "--no-hdr" }.into(),
+            if stream.desktop_mouse { "--absolute-mouse" } else { "--no-absolute-mouse" }.into(),
+            target.to_owned(),
+            app.to_owned(),
+        ];
+
+        let child = Command::new(&self.paths.stream_bin)
+            .args(&args)
+            .env("PIULINK_QT_HEADLESS", "1")
+            .env("PIULINK_MAC_RUST_CLIENT", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动 PiuLinkStream 失败：{e}"))?;
+        self.stream_child = Some(child);
+        Ok(())
+    }
+}
+
+impl Drop for MacRuntime {
+    fn drop(&mut self) {
+        self.stop_host();
+    }
+}
+
+fn handle_host_stdout_line(shared: &Arc<Mutex<HostShared>>, line: &str) {
+    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(id) = line.strip_prefix("Host identity ") {
+        g.host_identity = Some(id.trim().to_owned());
+        return;
+    }
+    if line.starts_with("Host ready:") {
+        g.ready = true;
+        g.dirty = true;
+        return;
+    }
+    if let Some(addr) = line.strip_prefix("Client paired: ") {
+        g.active_session_peer = Some(addr.trim().to_owned());
+        g.dirty = true;
+        return;
+    }
+    if let Some(ended_id) = line.strip_prefix("Device access approval ended ") {
+        if g.pending_approval
+            .as_ref()
+            .is_some_and(|p| p.id.eq_ignore_ascii_case(ended_id.trim()))
+        {
+            g.pending_approval = None;
+            g.dirty = true;
+        }
+        return;
+    }
+    if let Some(json_part) = line.strip_prefix("Device access approval ") {
+        if let Ok(ev) = serde_json::from_str::<AccessApprovalEventJson>(json_part) {
+            g.pending_approval = Some(PendingApproval {
+                id: ev.id,
+                device_name: ev.name,
+            });
+            g.pending_approval_can_trust = ev.can_trust;
+            g.dirty = true;
+        }
+        return;
+    }
+
+    let mut matched = false;
+    if let Some(ref pending) = g.pending_req {
+        if let Some(rest) = line.strip_prefix(&pending.prefix) {
+            if let Some((req_id, json_payload)) = rest.split_once(' ') {
+                if req_id.eq_ignore_ascii_case(&pending.req_id) {
+                    let _ = pending.tx.send(json_payload.to_owned());
+                    matched = true;
+                }
+            }
+        }
+    }
+    if matched {
+        g.pending_req = None;
+        return;
+    }
+
+    if g.logs.len() >= 400 {
+        g.logs.remove(0);
+    }
+    g.logs.push(line.to_owned());
+}
+
+// --- LAN Discovery (`dns-sd` + HTTP GET /serverinfo) ---
+
+#[derive(Debug)]
+pub struct ServerInfo {
+    pub hostname: String,
+    pub uniqueid: String,
+    pub https_port: Option<u16>,
+    pub external_port: Option<u16>,
+    pub companion_port: Option<u16>,
+    pub device_access: Option<String>,
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].trim().to_owned())
+}
+
+pub fn parse_serverinfo_xml(xml: &str) -> Option<ServerInfo> {
+    let hostname = extract_xml_tag(xml, "hostname").unwrap_or_default();
+    let uniqueid = extract_xml_tag(xml, "uniqueid").unwrap_or_default();
+    if hostname.is_empty() && uniqueid.is_empty() {
+        return None;
+    }
+    Some(ServerInfo {
+        hostname,
+        uniqueid,
+        https_port: extract_xml_tag(xml, "HttpsPort").and_then(|s| s.parse().ok()),
+        external_port: extract_xml_tag(xml, "ExternalPort").and_then(|s| s.parse().ok()),
+        companion_port: extract_xml_tag(xml, "PiuLinkCompanionPort").and_then(|s| s.parse().ok()),
+        device_access: extract_xml_tag(xml, "PiuLinkDeviceAccess"),
+    })
+}
+
+fn fetch_serverinfo(ip: IpAddr, port: u16) -> Option<ServerInfo> {
+    let addr = SocketAddr::new(ip, port);
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(700)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let host_hdr = match ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    };
+    let req = format!(
+        "GET /serverinfo HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::with_capacity(8192);
+    let _ = stream.take(16384).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&text);
+    parse_serverinfo_xml(body)
+}
+
+fn run_dns_sd_bounded(args: &[&str], budget: Duration) -> String {
+    let Ok(mut child) = Command::new("dns-sd")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return String::new();
+    };
+    thread::sleep(budget);
+    let _ = child.kill();
+    let mut out = String::new();
+    if let Some(mut s) = child.stdout.take() {
+        let _ = s.read_to_string(&mut out);
+    }
+    let _ = child.wait();
+    out
+}
+
+pub fn discover_lan_hosts() -> Vec<DiscoveredHost> {
+    let browse_out = run_dns_sd_bounded(&["-B", "_nvstream._tcp", "local."], Duration::from_millis(700));
+    let mut instances = BTreeSet::new();
+    for line in browse_out.lines() {
+        // Format: Timestamp A/R Flags if Domain ServiceType InstanceName
+        if let Some(idx) = line.find("_nvstream._tcp.") {
+            let name = line[idx + "_nvstream._tcp.".len()..].trim();
+            if !name.is_empty() && line.contains(" Add ") {
+                instances.insert(name.to_owned());
+            }
+        }
+    }
+
+    let mut seen_addrs = BTreeSet::new();
+    let mut discovered = Vec::new();
+    for instance in instances.into_iter().take(16) {
+        let lookup_out = run_dns_sd_bounded(
+            &["-L", &instance, "_nvstream._tcp", "local."],
+            Duration::from_millis(450),
+        );
+        for line in lookup_out.lines() {
+            if let Some(pos) = line.find("can be reached at ") {
+                let rest = &line[pos + "can be reached at ".len()..];
+                let host_port = rest.split_whitespace().next().unwrap_or("");
+                if let Some((host, port_str)) = host_port.rsplit_once(':') {
+                    let Ok(port) = port_str.parse::<u16>() else {
+                        continue;
+                    };
+                    let host_clean = host.trim_end_matches('.');
+                    if let Ok(addrs) = (host_clean, port).to_socket_addrs() {
+                        // Prefer IPv4 first
+                        let mut sorted: Vec<SocketAddr> = addrs.collect();
+                        sorted.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
+                        for sa in sorted {
+                            if sa.ip().is_loopback() {
+                                continue;
+                            }
+                            let ep = match sa.ip() {
+                                IpAddr::V4(v4) => format!("{v4}:{port}"),
+                                IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+                            };
+                            if !seen_addrs.insert(ep.clone()) {
+                                continue;
+                            }
+                            if let Some(info) = fetch_serverinfo(sa.ip(), port) {
+                                let name = if info.hostname.is_empty() {
+                                    instance.clone()
+                                } else {
+                                    info.hostname
+                                };
+                                discovered.push(DiscoveredHost {
+                                    name,
+                                    address: ep,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    discovered
+}
+
+// --- hosts.json Persistence ---
+
+pub fn load_hosts_json(state: &mut AppleAppState) {
+    let path = hosts_json_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+
+    let mut devices = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let id = obj.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+        let host_name = obj.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+        let address = obj.get("address").and_then(Value::as_str).unwrap_or("").to_owned();
+        if id.is_empty() || host_name.is_empty() || address.is_empty() {
+            continue;
+        }
+        let remark = obj.get("remark").and_then(Value::as_str).unwrap_or("").to_owned();
+        let display_name = if remark.is_empty() { host_name.clone() } else { remark.clone() };
+        let invite_link = obj.get("inviteLink").and_then(Value::as_str).map(str::to_owned);
+        let mac_address = obj.get("macAddress").and_then(Value::as_str).map(str::to_owned);
+        let favorite = obj
+            .get("isFavorite")
+            .or_else(|| obj.get("favorite"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let auth_req = obj
+            .get("appAuthorizationRequired")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let paired = obj
+            .get("accessHostKey")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let preferred_route_id = obj
+            .get("preferredRouteId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let apps = obj
+            .get("recentApplications")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["Desktop".into()]);
+        let history: Vec<String> = obj
+            .get("connectionHistory")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|h| h.get("address").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        devices.push(DeviceEntry {
+            id,
+            name: display_name,
+            host_name,
+            remark,
+            address: address.clone(),
+            favorite,
+            paired,
+            recent: !history.is_empty(),
+            authorization_required: auth_req,
+            invite: invite_link.is_some(),
+            can_disconnect_p2p: false,
+            mac_address,
+            invite_link,
+            access_marker: false,
+            preferred_route_id,
+            routes: vec![RouteEntry {
+                id: "direct".into(),
+                label: "直连".into(),
+                address,
+                detail: "保存的地址".into(),
+                active: true,
+                invite: false,
+                use_p2p: false,
+            }],
+            history,
+            apps,
+        });
+    }
+
+    if !devices.is_empty() {
+        state.selected_device_id = Some(devices[0].id.clone());
+        state.devices = devices;
+    }
+}
+
+pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
+    let path = hosts_json_path();
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let _ = fs::create_dir_all(parent);
+
+    let existing_by_id: BTreeMap<String, Map<String, Value>> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| {
+                    let obj = v.as_object()?.clone();
+                    let id = obj.get("id")?.as_str()?.to_owned();
+                    Some((id, obj))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut out_arr = Vec::with_capacity(devices.len());
+    for dev in devices {
+        let mut obj = existing_by_id.get(&dev.id).cloned().unwrap_or_default();
+        obj.insert("id".into(), json!(dev.id));
+        obj.insert(
+            "name".into(),
+            json!(if dev.host_name.is_empty() { &dev.name } else { &dev.host_name }),
+        );
+        obj.insert("address".into(), json!(dev.address));
+        obj.insert(
+            "remark".into(),
+            if dev.remark.is_empty() { Value::Null } else { json!(dev.remark) },
+        );
+        obj.insert(
+            "macAddress".into(),
+            dev.mac_address.as_ref().map(|s| json!(s)).unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "inviteLink".into(),
+            dev.invite_link.as_ref().map(|s| json!(s)).unwrap_or(Value::Null),
+        );
+        obj.insert("isFavorite".into(), json!(dev.favorite));
+        obj.insert("appAuthorizationRequired".into(), json!(dev.authorization_required));
+        obj.insert("recentApplications".into(), json!(dev.apps));
+        if !obj.contains_key("streamSettings") {
+            obj.insert(
+                "streamSettings".into(),
+                json!({
+                    "resolution": stream.resolution,
+                    "framesPerSecond": stream.fps.parse::<u32>().unwrap_or(60),
+                    "bitrateKbps": stream.bitrate,
+                    "displayMode": stream.display_mode,
+                    "videoCodec": stream.codec,
+                    "enableHdr": stream.hdr,
+                    "desktopMouseMode": stream.desktop_mouse,
+                    "gatherWindows": stream.gather_windows,
+                    "autoBitrate": true,
+                    "contentAdaptive": stream.content_adaptive,
+                    "showPerformanceOverlay": false,
+                    "enableVsync": stream.vsync,
+                    "framePacing": stream.frame_pacing,
+                    "audioConfiguration": stream.audio_mode,
+                    "multiController": stream.multiple_gamepads,
+                    "playAudioOnHost": stream.audio_on_host,
+                    "muteOnFocusLoss": stream.mute_on_blur,
+                    "backgroundGamepad": stream.background_gamepad,
+                    "swapGamepadFaceButtons": stream.swap_gamepad_face_buttons,
+                    "enableYuv444": stream.yuv444,
+                    "captureSystemKeys": stream.capture_system_keys,
+                    "colorRange": stream.color_range,
+                    "gamepadDeadzonePercent": stream.gamepad_deadzone_percent,
+                    "displayScalePercent": stream.display_scale_percent,
+                    "shareClipboard": stream.share_clipboard,
+                    "autoBitratePreference": stream.bitrate_mode,
+                    "holdQualityOnLoss": stream.hold_quality_on_loss,
+                    "macSharedRustReceiver": stream.shared_rust,
+                }),
+            );
+        }
+        out_arr.push(Value::Object(obj));
+    }
+
+    if let Ok(serialized) = serde_json::to_string_pretty(&Value::Array(out_arr)) {
+        let tmp = parent.join(format!(".hosts.{}.tmp", Uuid::new_v4().simple()));
+        if fs::write(&tmp, serialized).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}

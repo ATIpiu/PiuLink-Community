@@ -119,6 +119,18 @@ pub unsafe extern "C" fn pl_apple_app_state_json(app: *const PlAppleApp) -> *mut
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn pl_apple_app_poll_dirty(app: *mut PlAppleApp) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(app) = app.as_ref() else {
+            return 0;
+        };
+        let mut guard = app.inner.lock().unwrap_or_else(|e| e.into_inner());
+        i32::from(guard.poll_background_updates())
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn pl_apple_app_free_string(ptr: *mut c_char) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !ptr.is_null() {

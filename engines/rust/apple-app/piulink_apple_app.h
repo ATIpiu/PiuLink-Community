@@ -25,6 +25,9 @@ char *pl_apple_app_dispatch_ios_json(PlAppleApp *app, const char *command_json);
 /// Serializes the full current `AppleAppState` to JSON (free with `pl_apple_app_free_string`).
 char *pl_apple_app_state_json(const PlAppleApp *app);
 
+/// Polls whether background runtime updates modified state since last check (returns 1 if dirty, 0 otherwise).
+int32_t pl_apple_app_poll_dirty(PlAppleApp *app);
+
 /// Frees a string returned by `pl_apple_app_*`.
 void pl_apple_app_free_string(char *ptr);
 

@@ -69,6 +69,7 @@ fn main() {
 
     #[cfg(target_os = "macos")]
     {
+        std::env::set_var("PIULINK_MAC_REAL_HOST", "1");
         let html = build_macos_matte_html().expect("failed to build macOS Matte Glass HTML");
         let c_html = CString::new(html).expect("HTML contains interior NUL");
         unsafe {

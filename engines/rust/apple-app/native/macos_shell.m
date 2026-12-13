@@ -30,6 +30,7 @@
 @property(nonatomic, assign) BOOL presented;
 @property(nonatomic, assign) BOOL tornDown;
 @property(nonatomic, assign) NSUInteger recoveryCount;
+@property(nonatomic, strong) NSTimer *pollTimer;
 - (void)handleScriptMessage:(WKScriptMessage *)message;
 - (void)teardown;
 @end
@@ -150,6 +151,8 @@ static PLRustMacShell *gActiveRustMacShell = nil;
 - (void)teardown {
     if (self.tornDown) return;
     self.tornDown = YES;
+    [self.pollTimer invalidate];
+    self.pollTimer = nil;
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
     [self.webView stopLoading];
     [self.webView.configuration.userContentController removeScriptMessageHandlerForName:@"piulink"];
@@ -231,6 +234,16 @@ static PLRustMacShell *gActiveRustMacShell = nil;
 
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+
+    __weak typeof(self) weakSelf = self;
+    self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        PLRustMacShell *strong = weakSelf;
+        if (!strong || strong.tornDown || !strong.app || !strong.committed) return;
+        if (pl_apple_app_poll_dirty(strong.app) != 0) {
+            [strong pushRustState];
+        }
+    }];
 }
 
 - (void)windowWillClose:(NSNotification *)notification {

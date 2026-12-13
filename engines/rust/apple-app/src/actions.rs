@@ -45,13 +45,40 @@ impl DispatchResult {
 
 pub struct AppleAppController {
     pub state: AppleAppState,
+    #[cfg(target_os = "macos")]
+    mac_rt: Option<crate::mac_runtime::MacRuntime>,
 }
 
 impl AppleAppController {
     pub fn new(is_ios: bool) -> Self {
+        #[allow(unused_mut)]
+        let mut state = AppleAppState::new(is_ios);
+        #[cfg(target_os = "macos")]
+        let mac_rt = if !is_ios && crate::mac_runtime::is_enabled() {
+            let mut rt = crate::mac_runtime::MacRuntime::new();
+            rt.init_state(&mut state);
+            state.sync_projections();
+            Some(rt)
+        } else {
+            None
+        };
         Self {
-            state: AppleAppState::new(is_ios),
+            state,
+            #[cfg(target_os = "macos")]
+            mac_rt,
         }
+    }
+
+    pub fn poll_background_updates(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(ref rt) = self.mac_rt {
+            if rt.poll_dirty() {
+                rt.sync_from_shared(&mut self.state);
+                self.state.sync_projections();
+                return true;
+            }
+        }
+        false
     }
 
     pub fn host_port_valid(port: u16) -> bool {
@@ -230,8 +257,33 @@ impl AppleAppController {
 
     /// Dispatches EVERY macOS MatteWorkspace button/action (`data-action`, `withAction`, `msg`, `data-cmd`, `data-host-toggle`).
     pub fn dispatch_mac_action(&mut self, action: &str, payload: &Value) -> DispatchResult {
+        #[cfg(target_os = "macos")]
+        if let Some(ref rt) = self.mac_rt {
+            rt.sync_from_shared(&mut self.state);
+        }
         let res = self.dispatch_mac_action_inner(action, payload);
         self.state.sync_projections();
+        #[cfg(target_os = "macos")]
+        if self.mac_rt.is_some()
+            && res.ok
+            && matches!(
+                action,
+                "save-new"
+                    | "delete"
+                    | "save-remark"
+                    | "save-address"
+                    | "save-settings"
+                    | "favorite"
+                    | "connect"
+                    | "open-app"
+                    | "select-route"
+                    | "select-display"
+                    | "add-discovered"
+                    | "use-discovered"
+            )
+        {
+            crate::mac_runtime::save_hosts_json(&self.state.devices, &self.state.stream);
+        }
         res
     }
 
@@ -276,6 +328,14 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已返回连接线路。")
             }
             "host-invite-view" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    if self.state.host_settings.invite_enabled
+                        && self.state.host_settings.invite_link.is_none()
+                    {
+                        let _ = rt.refresh_invite_state(&mut self.state);
+                    }
+                }
                 self.state.modal = Some("host-invite".into());
                 DispatchResult::ok(action, "已打开主机邀请。")
             }
@@ -284,10 +344,18 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已打开串流控制。")
             }
             "host-trusted-devices" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let _ = rt.refresh_device_access(&mut self.state);
+                }
                 self.state.modal = Some("host-trusted".into());
                 DispatchResult::ok(action, "已打开受控端信任设备。")
             }
             "host-access" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let _ = rt.refresh_device_access(&mut self.state);
+                }
                 self.state.modal = Some("settings".into());
                 self.state.settings_scope = "host".into();
                 self.state.host_tab = "security".into();
@@ -881,13 +949,29 @@ impl AppleAppController {
 
             // --- Streaming / Connection / Auth / Wake / SSH / Files ---
             "connect" | "open-app" => {
-                let Some(dev) = self.selected_device_mut() else {
+                #[allow(unused_variables)]
+                let app_name = payload
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Desktop")
+                    .to_owned();
+                let Some(dev_clone) = self.selected_device_mut().cloned() else {
                     return DispatchResult::err(action, "请先选择要连接的设备。");
                 };
-                let dev_name = dev.name.clone();
-                let addr = dev.address.clone();
-                if !dev.history.contains(&addr) {
-                    dev.history.push(addr.clone());
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    if let Err(err) = rt.launch_stream(&dev_clone, &app_name, &self.state.stream) {
+                        self.state.form_error = Some(err.clone());
+                        self.state.status = err.clone();
+                        return DispatchResult::err(action, err);
+                    }
+                }
+                let dev_name = dev_clone.name.clone();
+                let addr = dev_clone.address.clone();
+                if let Some(dev) = self.selected_device_mut() {
+                    if !dev.history.contains(&addr) {
+                        dev.history.push(addr.clone());
+                    }
                 }
                 self.state.history.retain(|h| h.detail != addr);
                 self.state.history.insert(
@@ -933,6 +1017,10 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已提交访问验证。")
             }
             "discover" => {
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    self.state.discovered = crate::mac_runtime::discover_lan_hosts();
+                }
                 self.state.modal = Some("discovered".into());
                 self.state.status = "已完成局域网扫描。".into();
                 DispatchResult::ok(action, "已完成局域网扫描。")
@@ -1227,11 +1315,38 @@ impl AppleAppController {
 
             // --- Host Service / Approval / Security / Port / Devices ---
             "host-toggle-service" | "host-toggle" => {
-                if let Some(enabled) = payload.get("enabled").and_then(Value::as_bool) {
-                    self.state.host_settings.running = enabled;
-                } else {
-                    self.state.host_settings.running = !self.state.host_settings.running;
+                let target_enabled = payload
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!self.state.host_settings.running);
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    if target_enabled {
+                        let port = self.state.host_settings.port;
+                        let name = self.state.machine_name.clone();
+                        if let Err(err) = rt.start_host(port, &name) {
+                            self.state.host_summary.error = Some(err.clone());
+                            self.state.host_settings.running = false;
+                            return DispatchResult::err(action, err);
+                        }
+                        self.state.host_summary.error = None;
+                        self.state.host_settings.running = true;
+                        let _ = rt.refresh_device_access(&mut self.state);
+                        let _ = rt.refresh_invite_state(&mut self.state);
+                    } else {
+                        rt.stop_host();
+                        self.state.host_settings.running = false;
+                        self.state.host_settings.invite_enabled = false;
+                        self.state.host_settings.invite_link = None;
+                        self.state.host_summary.invite_qr_size = 0;
+                        self.state.host_summary.invite_qr_path = None;
+                    }
+                    return DispatchResult::ok(
+                        action,
+                        if self.state.host_settings.running { "已启动本机被控服务。" } else { "已停止本机被控服务。" },
+                    );
                 }
+                self.state.host_settings.running = target_enabled;
                 DispatchResult::ok(
                     action,
                     if self.state.host_settings.running { "已启动本机被控服务。" } else { "已停止本机被控服务。" },
@@ -1252,13 +1367,37 @@ impl AppleAppController {
                     return DispatchResult::err(action, msg);
                 }
                 let p = port as u16;
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    if self.state.host_settings.running {
+                        let msg = "停止主机后才能更改串流端口。";
+                        self.state.form_error = Some(msg.into());
+                        return DispatchResult::err(action, msg);
+                    }
+                    if let Err(err) = crate::mac_runtime::write_host_port(
+                        &crate::mac_runtime::host_profile_dir(),
+                        (p != 48989).then_some(p),
+                    ) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
+                }
                 self.state.host_settings.port = p;
                 self.state.host_settings.custom_port_enabled = p != 48989;
                 self.state.host_settings.custom_port = (p != 48989).then_some(p);
                 DispatchResult::ok(action, format!("已应用主机端口 {p}。"))
             }
             "host-toggle-pwd" => {
-                self.state.host_settings.password_enabled = !self.state.host_settings.password_enabled;
+                let next_enabled = !self.state.host_settings.password_enabled;
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    if let Err(err) = rt.save_device_access(next_enabled, None, &mut self.state) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
+                    return DispatchResult::ok(action, "已更新主机密码开关。");
+                }
+                self.state.host_settings.password_enabled = next_enabled;
                 self.state.host_settings.has_password =
                     self.state.host_settings.password_enabled && self.state.host_settings.password_hash_set;
                 DispatchResult::ok(action, "已更新主机密码开关。")
@@ -1269,6 +1408,14 @@ impl AppleAppController {
                     let msg = "连接密码需为 8–128 位有效字符，且不能全为空白或包含控制字符。";
                     self.state.form_error = Some(msg.into());
                     return DispatchResult::err(action, msg);
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    if let Err(err) = rt.save_device_access(true, Some(pwd), &mut self.state) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
+                    return DispatchResult::ok(action, "已保存主机连接密码。");
                 }
                 self.state.host_settings.password_hash_set = true;
                 self.state.host_settings.password_enabled = true;
@@ -1281,17 +1428,55 @@ impl AppleAppController {
                 };
                 if action == "host-approval-trust" && self.state.host_settings.has_password {
                     let verified = payload.get("passwordVerified").and_then(Value::as_bool).unwrap_or(false);
+                    let supplied_pwd = payload.get("password").and_then(Value::as_str);
+                    #[cfg(target_os = "macos")]
+                    if let (Some(ref rt), Some(pwd)) = (&self.mac_rt, supplied_pwd) {
+                        if let Err(err) = rt.verify_password(pwd) {
+                            self.state.form_error = Some(err.clone());
+                            return DispatchResult::err(action, err);
+                        }
+                    } else if !verified {
+                        let mut res = DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
+                        res.requires_password_verification = true;
+                        self.state.form_error = Some(res.message.clone());
+                        return res;
+                    }
+                    #[cfg(not(target_os = "macos"))]
                     if !verified {
+                        let _ = supplied_pwd;
                         let mut res = DispatchResult::err(action, "授予永久信任前必须先验证主机连接密码。");
                         res.requires_password_verification = true;
                         self.state.form_error = Some(res.message.clone());
                         return res;
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let decision = match action {
+                        "host-approval-allow" => "once",
+                        "host-approval-trust" => "trust",
+                        _ => "deny",
+                    };
+                    if let Err(err) = rt.decide_approval(&pending.id, decision, &mut self.state) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
+                    return DispatchResult::ok(action, format!("已处理「{}」的访问请求。", pending.device_name));
+                }
                 self.state.host_settings.pending_approval = None;
                 DispatchResult::ok(action, format!("已处理「{}」的访问请求。", pending.device_name))
             }
             "host-invite-enable" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    if let Err(err) = rt.create_invite(&mut self.state) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
+                    self.state.host_settings.allow_public_direct = true;
+                    self.state.host_settings.public_direct = true;
+                    return DispatchResult::ok(action, "已开启主机邀请。");
+                }
                 self.state.host_settings.invite_enabled = true;
                 self.state.host_settings.allow_public_direct = true;
                 self.state.host_settings.public_direct = true;
@@ -1302,6 +1487,19 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已开启主机邀请。")
             }
             "host-invite-disable" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    if let Err(err) = rt.revoke_invite(&mut self.state) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
+                    self.state.host_settings.allow_public_direct = false;
+                    self.state.host_settings.public_direct = false;
+                    if self.state.modal.as_deref() == Some("host-invite") {
+                        self.state.modal = None;
+                    }
+                    return DispatchResult::ok(action, "已关闭主机邀请。");
+                }
                 self.state.host_settings.invite_enabled = false;
                 self.state.host_settings.allow_public_direct = false;
                 self.state.host_settings.public_direct = false;
@@ -1312,6 +1510,14 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已关闭主机邀请。")
             }
             "host-invite-rotate" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    if let Err(err) = rt.renew_or_rotate_invite(&mut self.state) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
+                    return DispatchResult::ok(action, "已刷新主机邀请链接。");
+                }
                 self.state.host_settings.invite_link =
                     Some(format!("https://atipiu.org/piulink/join#{}", Uuid::new_v4()));
                 DispatchResult::ok(action, "已刷新主机邀请链接。")
@@ -1322,6 +1528,12 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已断开当前串流会话。")
             }
             "host-invite-copy" | "host-console" | "host-trusted-refresh" => {
+                #[cfg(target_os = "macos")]
+                if action == "host-trusted-refresh" {
+                    if let Some(ref rt) = self.mac_rt {
+                        let _ = rt.refresh_device_access(&mut self.state);
+                    }
+                }
                 DispatchResult::ok(action, format!("已执行 {action}。"))
             }
             "host-paired-toggle" => {
@@ -1346,6 +1558,14 @@ impl AppleAppController {
                     return DispatchResult::err(action, "缺少设备标识。");
                 }
                 let clean = Self::strip_device_prefix(raw);
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    if let Err(err) = rt.revoke_trusted(clean, &mut self.state) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(action, err);
+                    }
+                    return DispatchResult::ok(action, "已撤销信任，原有串流配对已保留。");
+                }
                 if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| {
                     (!d.fingerprint.is_empty() && d.fingerprint.eq_ignore_ascii_case(clean))
                         || (!d.id.is_empty() && d.id == clean)
