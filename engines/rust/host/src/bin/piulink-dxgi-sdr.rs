@@ -42,6 +42,9 @@ mod gpu;
 #[path = "../dxgi_sdr/gpu_feed.rs"]
 mod gpu_feed;
 #[cfg(windows)]
+#[path = "../dxgi_sdr/amf.rs"]
+mod amf;
+#[cfg(windows)]
 #[path = "../dxgi_sdr/nvenc.rs"]
 mod nvenc;
 #[cfg(windows)]
@@ -94,7 +97,10 @@ fn run() -> Result<()> {
         }
     }
     if args.first().is_some_and(|s| s == "--nvenc") {
-        return native_stream::stream(&args[1..]);
+        return native_stream::stream_with_backend(&args[1..], false);
+    }
+    if args.first().is_some_and(|s| s == "--amf") {
+        return native_stream::stream_with_backend(&args[1..], true);
     }
     if let [flag, source, index, monitor] = args.as_slice() {
         if flag == "--publish-capture" {

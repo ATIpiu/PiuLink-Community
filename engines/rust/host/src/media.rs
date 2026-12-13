@@ -742,6 +742,9 @@ impl Capture {
         if let Some(candidate_origin) = now.checked_sub(delta) {
             if candidate_origin < *origin {
                 *origin = candidate_origin;
+            } else if now.saturating_duration_since(*origin + delta) > Duration::from_millis(150) {
+                // Re-anchor when the upstream source produces fewer frames per second than requested.
+                *origin = candidate_origin;
             }
         }
         Some(origin.checked_add(delta)?.min(now))
@@ -1025,7 +1028,10 @@ impl Capture {
             monitor,
         } = source
         {
-            ensure!(m.encoder == Backend::Nvenc, "native capture requires NVENC");
+            ensure!(
+                matches!(m.encoder, Backend::Nvenc | Backend::AmdVce),
+                "native capture requires NVENC or AMF"
+            );
             let helper = executable.with_file_name("piulink-dxgi-sdr.exe");
             let shared = if let EncoderInput::Shared(registry) = input {
                 let output = crate::shared_capture::Output { method, index: *index, monitor: *monitor };
@@ -1043,7 +1049,11 @@ impl Capture {
                 Codec::Av1 => "2",
             };
             let mut args = vec![
-                "--nvenc".to_owned(),
+                if m.encoder == Backend::AmdVce {
+                    "--amf".to_owned()
+                } else {
+                    "--nvenc".to_owned()
+                },
                 (*method).to_owned(),
                 index.to_string(),
                 monitor.to_string(),
@@ -1078,7 +1088,7 @@ impl Capture {
                 &env,
                 secure_desktop,
                 shared.as_ref().map(|s| s.publisher.token()),
-                Some(m.encoder_options.nvenc),
+                (m.encoder == Backend::Nvenc).then_some(m.encoder_options.nvenc),
             )?;
             let mut capture = Self::launch_child(child, m, source, None, cursor_visible, secure_desktop)?;
             capture.shared = shared;
@@ -1199,7 +1209,8 @@ impl Capture {
                 .take_stderr()
                 .context("capture metadata unavailable")?,
         );
-        let (tx, frames) = crate::capture_queue::channel(3);
+        let queue_capacity = (m.fps as usize).div_ceil(8).clamp(6, 24);
+        let (tx, frames) = crate::capture_queue::channel(queue_capacity);
         thread::spawn(move || {
             let max = 4092 * (m.packet - 16) - 8;
             loop {
@@ -2912,7 +2923,7 @@ fn order_capture_sources<'a>(
 ) -> Vec<&'a DesktopSource> {
     let mut ordered = Vec::new();
     for source in sources {
-        if encoder == Backend::Nvenc {
+        if encoder == Backend::Nvenc || (encoder == Backend::AmdVce && !chroma444) {
             match source {
                 DesktopSource::GraphicsCapture { .. } => ordered.push(native_wgc),
                 DesktopSource::Duplication { .. } => ordered.push(native_duplication),
