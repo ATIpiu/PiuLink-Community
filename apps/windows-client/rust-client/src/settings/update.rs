@@ -61,7 +61,8 @@ pub(super) fn check(
     cancelled: &AtomicBool,
 ) -> Result<Option<Release>, String> {
     let installed = version(&installation.version).ok_or("整合版版本记录无效，请检查安装。")?;
-    fallback(OFFICIAL, RAW, |origin| {
+    let cdn_raw = format!("{CDN}{RAW}");
+    fallback_chain(&[OFFICIAL, &cdn_raw, RAW], |origin| {
         let data = metadata(&format!("{origin}channels.json"), 256 << 10, cancelled)?;
         parse_catalog(&data, installed)
     })

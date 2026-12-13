@@ -217,6 +217,19 @@ fn check_catalog(origin: &str, channel: &str, installed: [u32; 3]) -> Result<Opt
     Ok((candidate > installed).then_some(r))
 }
 
+fn try_metadata_origins<T>(mut fetch: impl FnMut(&str) -> Result<T, String>) -> Result<T, String> {
+    let cdn_raw = format!("{CDN}{RAW}");
+    let origins = [OFFICIAL, cdn_raw.as_str(), RAW];
+    let mut errors = Vec::with_capacity(origins.len());
+    for origin in origins {
+        match fetch(origin) {
+            Ok(value) => return Ok(value),
+            Err(err) => errors.push(err),
+        }
+    }
+    Err(errors.join("; "))
+}
+
 pub fn check(channel: &str, installed: &str) -> Result<Option<Release>, String> {
     let Some(installed_ver) = parse_version(installed) else {
         return Err("invalid installed version".into());
@@ -224,11 +237,7 @@ pub fn check(channel: &str, installed: &str) -> Result<Option<Release>, String> 
     if !safe_name(channel) {
         return Err("invalid update channel".into());
     }
-    match check_catalog(OFFICIAL, channel, installed_ver) {
-        Ok(res) => Ok(res),
-        Err(primary) => check_catalog(RAW, channel, installed_ver)
-            .map_err(|backup| format!("{primary}; {backup}")),
-    }
+    try_metadata_origins(|origin| check_catalog(origin, channel, installed_ver))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,9 +281,7 @@ fn digest_file(path: &Path) -> Option<String> {
 }
 
 fn load_map(r: &Release) -> Result<Vec<Block>, String> {
-    read_map(&format!("{CDN}{RAW}"), r).or_else(|e1| {
-        read_map(RAW, r).map_err(|e2| format!("{e1}; {e2}"))
-    })
+    try_metadata_origins(|origin| read_map(origin, r))
 }
 
 fn read_map(origin: &str, r: &Release) -> Result<Vec<Block>, String> {
@@ -534,5 +541,30 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].start, blocks[0].size as u64);
         assert_eq!(spans[0].end, payload.len() as u64);
+    }
+
+    #[test]
+    fn metadata_origins_fall_back_official_then_cdn_then_raw() {
+        let mut tried = Vec::new();
+        let err = try_metadata_origins::<()> (|origin| {
+            tried.push(origin.to_string());
+            Err(format!("fail:{origin}"))
+        })
+        .unwrap_err();
+        assert_eq!(tried, vec![OFFICIAL.to_string(), format!("{CDN}{RAW}"), RAW.to_string()]);
+        assert!(err.contains(OFFICIAL) && err.contains(CDN) && err.contains(RAW));
+
+        let mut tried_ok = Vec::new();
+        let hit = try_metadata_origins(|origin| {
+            tried_ok.push(origin.to_string());
+            if origin == OFFICIAL {
+                Ok("from-official")
+            } else {
+                Err("unexpected".into())
+            }
+        })
+        .unwrap();
+        assert_eq!(hit, "from-official");
+        assert_eq!(tried_ok, vec![OFFICIAL.to_string()]);
     }
 }

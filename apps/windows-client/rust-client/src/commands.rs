@@ -286,20 +286,38 @@ impl Backend {
                 };
             }
             Action::Displays(target) | Action::Quit(target) => {
-                let (address, route) = Self::resolve(target, cancelled)?;
-                let forwarded = route.as_ref().and_then(crate::invite::Route::forwarded_companion_port);
+                let route = devices::routes::resolve_for_stream(target, cancelled)?;
+                let forwarded = route
+                    .tunnel
+                    .as_ref()
+                    .and_then(crate::invite::Route::forwarded_companion_port);
                 let result = match &action {
-                    Action::Displays(_) => native_session::displays(&address, forwarded).map(|displays| {
-                        Reply::Displays(
-                            displays
-                                .into_iter()
-                                .map(Display::from)
-                                .collect(),
-                        )
-                    }),
-                    _ => native_session::quit(&address, cancelled).map(|()| Reply::ClosedRemoteApp),
+                    Action::Displays(_) => {
+                        let read_displays = |peer: &native_session::PairedHost| {
+                            native_session::displays_from_peer(peer, forwarded, Some(cancelled))
+                                .map(|displays| {
+                                    Reply::Displays(
+                                        displays.into_iter().map(Display::from).collect(),
+                                    )
+                                })
+                        };
+                        match &route.paired_peer {
+                            Some(peer) => read_displays(peer),
+                            None => native_session::PairedHost::discover_cancellable(
+                                &route.address,
+                                Some(cancelled),
+                            )
+                            .and_then(|peer| read_displays(&peer)),
+                        }
+                    }
+                    _ => match &route.paired_peer {
+                        Some(peer) => native_session::quit_peer(peer, cancelled)
+                            .map(|()| Reply::ClosedRemoteApp),
+                        None => native_session::quit(&route.address, cancelled)
+                            .map(|()| Reply::ClosedRemoteApp),
+                    },
                 };
-                return if cancelled.load(Ordering::Relaxed) {
+                return if cancelled.load(Ordering::Acquire) {
                     Ok(Reply::Cancelled)
                 } else {
                     result
@@ -381,13 +399,6 @@ impl Backend {
                 );
             }
         }
-    }
-
-    fn resolve(
-        target: &str,
-        cancelled: &AtomicBool,
-    ) -> Result<(String, Option<crate::invite::Route>), String> {
-        crate::devices::resolve_metadata(crate::devices::target_metadata(target)?, cancelled)
     }
 }
 

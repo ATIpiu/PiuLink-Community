@@ -345,7 +345,12 @@ impl PairedHost {
         Some(pairs.join(":"))
     }
 
-    pub(crate) fn trigger_auto_unlock(&self, credential: &str, cancel: Option<&AtomicBool>) {
+    pub(crate) fn trigger_auto_unlock(
+        &self,
+        credential: &str,
+        companion_port: u16,
+        cancel: Option<&AtomicBool>,
+    ) {
         if credential.is_empty() {
             return;
         }
@@ -368,9 +373,9 @@ impl PairedHost {
             cancel,
         );
         match response {
-            Ok(resp) if resp.status == 404 && port != 48011 => {
+            Ok(resp) if resp.status == 404 && companion_port != 0 && port != companion_port => {
                 if let Err(err) = self.request_cancellable(
-                    48011,
+                    companion_port,
                     "POST",
                     "/piulink/auto-unlock",
                     &[("Content-Type", "application/json")],
@@ -381,7 +386,7 @@ impl PairedHost {
                 ) {
                     crate::settings::record_event_detail(
                         "connect.auth",
-                        format!("auto-unlock fallback on :48011 failed: {err}"),
+                        format!("auto-unlock fallback on :{companion_port} failed: {err}"),
                     );
                 }
             }
@@ -513,20 +518,6 @@ pub(crate) fn parse_app_list(
         .collect()
 }
 
-pub(crate) fn displays(address: &str, forwarded_port: Option<u16>) -> Result<Vec<NativeDisplay>, String> {
-    let host = PairedHost::discover(address)?;
-    let response = host.request(
-        forwarded_port.unwrap_or(host.companion_port()),
-        "GET",
-        "/v1/displays",
-        &[],
-        &[],
-        128 * 1024,
-    )?;
-    require_success(&response)?;
-    parse_displays(&response.body)
-}
-
 pub(crate) fn displays_from_peer(
     host: &PairedHost,
     forwarded_port: Option<u16>,
@@ -548,6 +539,10 @@ pub(crate) fn displays_from_peer(
 
 pub(crate) fn quit(address: &str, cancel: &AtomicBool) -> Result<(), String> {
     let host = PairedHost::discover_cancellable(address, Some(cancel))?;
+    quit_peer(&host, cancel)
+}
+
+pub(crate) fn quit_peer(host: &PairedHost, cancel: &AtomicBool) -> Result<(), String> {
     let deadline = Instant::now() + QUIT_TIMEOUT;
     // A lost response still allows the Host to have received the request.
     let response = host.game_request_cancellable("cancel", deadline, Some(cancel))?;
@@ -993,5 +988,54 @@ mod tests {
         assert_eq!(virt.modes[0].width, 2560);
         assert_eq!(virt.modes[0].fps, 60);
         assert_eq!(virt.modes[1].fps, 120);
+    }
+
+    #[test]
+    fn auto_unlock_falls_back_to_resolved_companion_port_on_404() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let https_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let https_addr = https_listener.local_addr().unwrap();
+        let companion_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let companion_port = companion_listener.local_addr().unwrap().port();
+        assert_ne!(companion_port, 48011);
+
+        let (mut host, server_cfg) = paired_fixture(https_addr, "host-unlock");
+        host.status.https_port = Some(https_addr.port());
+
+        let cfg1 = Arc::clone(&server_cfg);
+        let https_thread = std::thread::spawn(move || {
+            let (stream, _) = https_listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(cfg1).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            let mut buf = [0u8; 2048];
+            let _ = tls.read(&mut buf);
+            let _ = tls.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = tls.flush();
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let cfg2 = Arc::clone(&server_cfg);
+        let companion_thread = std::thread::spawn(move || {
+            let (stream, _) = companion_listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(cfg2).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            let mut buf = [0u8; 2048];
+            let n = tls.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = tx.send(req);
+            let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = tls.flush();
+        });
+
+        host.trigger_auto_unlock("secret-pin", companion_port, None);
+        https_thread.join().unwrap();
+        companion_thread.join().unwrap();
+
+        let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(received.starts_with("POST /piulink/auto-unlock HTTP/1.1"));
+        assert!(received.contains("secret-pin"));
     }
 }

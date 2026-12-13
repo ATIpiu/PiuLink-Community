@@ -366,7 +366,7 @@ fn run_stream(
     // can receive a saved login credential. Re-pairing can proceed without it.
     if let (Some(profile), Some(verified), Some(peer_id)) = (request.unlock_profile, request.paired_route, request.expected_host) {
         if let Ok(Some(credential)) = crate::devices::unlock_store::load(profile, peer_id, verified.pinned_host_fingerprint()) {
-            verified.trigger_auto_unlock(&credential, Some(cancel));
+            verified.trigger_auto_unlock(&credential, port, Some(cancel));
         }
     }
     (request.on_progress)("正在准备主机显示器…");
