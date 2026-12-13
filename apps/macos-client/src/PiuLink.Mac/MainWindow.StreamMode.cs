@@ -92,7 +92,33 @@ public sealed partial class MainWindow
         private double telemetryLoss;
         private double telemetryRtt;
         private bool hasTelemetry;
-        private sealed record IpcClientPipe(StreamWriter Writer, SemaphoreSlim Gate);
+        private sealed class IpcClientPipe(StreamWriter writer, SemaphoreSlim gate)
+        {
+            private int closed;
+            public StreamWriter Writer { get; } = writer;
+            public SemaphoreSlim Gate { get; } = gate;
+            public bool IsClosed => Volatile.Read(ref closed) != 0;
+
+            public void Close()
+            {
+                if (Interlocked.Exchange(ref closed, 1) != 0) return;
+                bool acquired = false;
+                try
+                {
+                    acquired = Gate.Wait(TimeSpan.FromMilliseconds(200));
+                    try { Writer.Dispose(); } catch { }
+                }
+                catch (ObjectDisposedException) { }
+                finally
+                {
+                    if (acquired)
+                    {
+                        try { Gate.Release(); } catch (ObjectDisposedException) { }
+                    }
+                    try { Gate.Dispose(); } catch { }
+                }
+            }
+        }
         private sealed record TelemetrySample(double? Fps, double? RenderedFps, double? Mbps, double? Loss, double? Rtt,
             bool? AutoBitrate, int? TargetKbps, int BitrateAck);
 
@@ -469,9 +495,11 @@ public sealed partial class MainWindow
         private async Task HandleIpcClientAsync(Socket client)
         {
             IpcClientPipe? pipe = null;
+            NetworkStream? ownedStream = null;
             try
             {
-                using var stream = new NetworkStream(client, ownsSocket: true);
+                ownedStream = new NetworkStream(client, ownsSocket: true);
+                using var stream = ownedStream;
                 using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
                 var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
                 pipe = new IpcClientPipe(writer, new SemaphoreSlim(1, 1));
@@ -509,11 +537,14 @@ public sealed partial class MainWindow
             catch (Exception error) when (error is IOException or SocketException or ObjectDisposedException or OperationCanceledException or JsonException) { }
             finally
             {
+                if (ownedStream is null)
+                {
+                    try { client.Dispose(); } catch { }
+                }
                 if (pipe != null)
                 {
                     lock (ipcLock) ipcClients.Remove(pipe);
-                    try { pipe.Writer.Dispose(); } catch { }
-                    try { pipe.Gate.Dispose(); } catch { }
+                    pipe.Close();
                 }
             }
         }
@@ -567,11 +598,13 @@ public sealed partial class MainWindow
 
         private static async Task SendIpcRawLineAsync(IpcClientPipe pipe, string json)
         {
+            if (pipe.IsClosed) return;
             bool acquired = false;
             try
             {
                 await pipe.Gate.WaitAsync().ConfigureAwait(false);
                 acquired = true;
+                if (pipe.IsClosed) return;
                 await pipe.Writer.WriteLineAsync(json).ConfigureAwait(false);
             }
             catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException) { }
@@ -850,13 +883,14 @@ public sealed partial class MainWindow
                 latestSnapshot = snapshot;
                 BroadcastIpcDisplays();
             }
-            catch (Exception error) when (MacStreamClipboard.IsUnavailable(error)) { }
+            catch (Exception error) when (error is ObjectDisposedException || MacStreamClipboard.IsUnavailable(error)) { }
         }
 
         public async Task OpenAsync()
         {
-            if (window is not null || restoringPhysicalMode || sessionToken.IsCancellationRequested) return;
+            if (disposed || window is not null || restoringPhysicalMode || sessionToken.IsCancellationRequested) return;
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+            var dialogToken = lifetime.Token;
             var size = new ComboBox { MinWidth = 148, DisplayMemberBinding = new Binding(nameof(HostResolution.Id)) };
             var fps = new ComboBox { MinWidth = 100 };
             var detail = new TextBlock { TextWrapping = TextWrapping.Wrap, Classes = { "hint" } };
@@ -1076,11 +1110,11 @@ public sealed partial class MainWindow
             async Task RefreshAsync(Func<CancellationToken, Task<HostCompanionClient.LiveSessionModes?>>? change = null,
                 string working = "正在读取串流画面…", string confirmed = "已应用 · ", TimeSpan? timeout = null)
             {
-                if (pending || lifetime.IsCancellationRequested) return;
+                if (pending || disposed || dialogToken.IsCancellationRequested) return;
                 pending = true;
                 UpdateControls();
                 detail.Text = working;
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(dialogToken);
                 deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(15));
                 try
                 {
@@ -1099,21 +1133,21 @@ public sealed partial class MainWindow
                     latestWindowsSuperScreen = windowsSuperScreen;
                     BroadcastIpcDisplays();
                     owner.RefreshWebMatte();
-                    if (!lifetime.IsCancellationRequested)
+                    if (!disposed && !dialogToken.IsCancellationRequested)
                         ShowModes(snapshot, change is null ? "当前画面 · " : confirmed);
                 }
-                catch (Exception error) when (MacStreamClipboard.IsUnavailable(error))
+                catch (Exception error) when (error is ObjectDisposedException || MacStreamClipboard.IsUnavailable(error))
                 {
                     current = null;
                     windowsSuperScreen = null;
-                    if (!lifetime.IsCancellationRequested)
+                    if (!disposed && !dialogToken.IsCancellationRequested)
                         detail.Text = error is OperationCanceledException ? "等待主机响应超时。请读取当前画面。"
                             : "未确认串流屏幕状态。请读取当前画面后重试。\n" + error.Message;
                 }
                 finally
                 {
                     pending = false;
-                    if (!lifetime.IsCancellationRequested) UpdateControls();
+                    if (!disposed && !dialogToken.IsCancellationRequested) UpdateControls();
                 }
             }
 
@@ -1193,24 +1227,27 @@ public sealed partial class MainWindow
                 {
                     profile.Validate();
                     var next = owner.saved.Select(item => item.Id == hostId ? item with { StreamSettings = profile } : item).ToList();
-                    await owner.repository.SaveAsync(next, lifetime.Token);
+                    await owner.repository.SaveAsync(next, dialogToken);
                     owner.saved = next;
                     if (owner.hosts.SelectedIndex >= 0 && owner.SelectedHost().Id == hostId)
                     {
                         SelectOption(owner.resolution, profile.Resolution);
                         SelectOption(owner.fps, profile.FramesPerSecond.ToString());
                     }
-                    detail.Text = $"下次连接将使用 {width} × {height} · {mode.Fps} fps。";
+                    if (!disposed && !dialogToken.IsCancellationRequested)
+                        detail.Text = $"下次连接将使用 {width} × {height} · {mode.Fps} fps。";
                 }
-                catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+                catch (OperationCanceledException) when (dialogToken.IsCancellationRequested) { }
+                catch (ObjectDisposedException) { }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
                 {
-                    detail.Text = "无法保存当前画面设置。 " + error.Message;
+                    if (!disposed && !dialogToken.IsCancellationRequested)
+                        detail.Text = "无法保存当前画面设置。 " + error.Message;
                 }
                 finally
                 {
                     pending = false;
-                    if (!lifetime.IsCancellationRequested) UpdateControls();
+                    if (!disposed && !dialogToken.IsCancellationRequested) UpdateControls();
                 }
             };
             superScreen.Click += async (_, _) =>
@@ -1279,15 +1316,13 @@ public sealed partial class MainWindow
             session.Cancel();
             try { ipcListener?.Dispose(); } catch { }
             ipcListener = null;
+            IpcClientPipe[] pipes;
             lock (ipcLock)
             {
-                foreach (var p in ipcClients)
-                {
-                    try { p.Writer.Dispose(); } catch { }
-                    try { p.Gate.Dispose(); } catch { }
-                }
+                pipes = [.. ipcClients];
                 ipcClients.Clear();
             }
+            foreach (var p in pipes) p.Close();
             CleanupIpcPaths(ipcSocketPath, ipcDirectoryPath);
             if (owner.activeLiveMode == this)
             {

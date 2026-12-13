@@ -230,10 +230,12 @@ public sealed partial class MainWindow : Window
                 var targetUpdate = offeredUpdate;
                 if (targetUpdate == null) {
                     preparedUpdatePath = null;
-                    offeredUpdate = await PiuLink.Updates.ReleaseDownload.CheckAsync(channel);
+                    offeredUpdate = await PiuLink.Updates.ReleaseDownload.CheckAsync(channel, lifetime.Token);
+                    if (closed) return;
                     status.Text = offeredUpdate == null ? "当前已是最新版本。" : $"发现 {offeredUpdate.Version} 版，可复用本机旧安装包。";
                 } else {
-                    var prepared = await PiuLink.Updates.ReleaseDownload.PrepareAsync(channel, targetUpdate, previousInstaller);
+                    var prepared = await PiuLink.Updates.ReleaseDownload.PrepareAsync(channel, targetUpdate, previousInstaller, lifetime.Token);
+                    if (closed) return;
                     string preparedVersion = targetUpdate.Version;
                     offeredUpdate = null;
                     previousInstaller = null;
@@ -246,19 +248,23 @@ public sealed partial class MainWindow : Window
                         status.Text += " 文件位于 " + prepared.Path;
                     }
                 }
+            } catch (OperationCanceledException) when (closed || lifetime.IsCancellationRequested) {
+                offeredUpdate = null;
             } catch (Exception error) {
                 offeredUpdate = null;
-                status.Text = "更新未完成：" + error.Message;
+                if (!closed) status.Text = "更新未完成：" + error.Message;
             }
             finally {
                 updateInProgress = false;
-                chooseBase.IsVisible = offeredUpdate != null;
-                chooseBase.IsEnabled = true;
-                openUpdateButton.IsVisible = !string.IsNullOrWhiteSpace(preparedUpdatePath);
-                openUpdateButton.IsEnabled = true;
-                updateButton.Content = offeredUpdate == null ? "检查更新" : "下载更新";
-                updateButton.IsEnabled = true;
-                RefreshWebMatte();
+                if (!closed) {
+                    chooseBase.IsVisible = offeredUpdate != null;
+                    chooseBase.IsEnabled = true;
+                    openUpdateButton.IsVisible = !string.IsNullOrWhiteSpace(preparedUpdatePath);
+                    openUpdateButton.IsEnabled = true;
+                    updateButton.Content = offeredUpdate == null ? "检查更新" : "下载更新";
+                    updateButton.IsEnabled = true;
+                    RefreshWebMatte();
+                }
             }
         };
         var keyMappingsButton = new Button { Content = "键盘按键映射" };
@@ -1145,6 +1151,8 @@ public sealed partial class MainWindow : Window
             {
                 token.ThrowIfCancellationRequested();
                 if (mac) await GameStreamSessionControl.TriggerSavedMacUnlockAsync(endpoint, host.Id, token);
+                token.ThrowIfCancellationRequested();
+                if (closed) throw new OperationCanceledException();
                 launched = receiver.LaunchExternalStream(endpoint, app, profile, lease,
                     reportLiveStreamMode: bundledMac, preferSharedRustClient: preferSharedRust,
                     streamIpcPath: preparedIpc?.SocketPath);
@@ -1177,10 +1185,18 @@ public sealed partial class MainWindow : Window
             {
                 status.Text = "正在等待远端首帧画面…";
                 await Task.WhenAny(exit, firstFrame.Task);
-                lifetime.Token.ThrowIfCancellationRequested();
+                if (lifetime.Token.IsCancellationRequested)
+                {
+                    try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                    lifetime.Token.ThrowIfCancellationRequested();
+                }
             }
             if (bundledMac ? !firstFrame.Task.IsCompletedSuccessfully || !firstFrame.Task.Result : await Task.WhenAny(exit, Task.Delay(750, lifetime.Token)) == exit && process.HasExited)
             {
+                if (bundledMac)
+                {
+                    try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                }
                 receiverMayBeRunning = !process.HasExited;
                 string? detail;
                 lock (diagnosticGate) detail = lastReceiverError;

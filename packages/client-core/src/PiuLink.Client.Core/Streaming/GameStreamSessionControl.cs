@@ -161,6 +161,10 @@ public sealed class GameStreamSessionControl : IDisposable
             using var control = await ConnectAsync(endpoint, token).ConfigureAwait(false);
             await control.TriggerBoundUnlockAsync(saved, token).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception error) when (error is IOException or HttpRequestException or AuthenticationException or OperationCanceledException or TimeoutException or FormatException or XmlException or System.Security.Cryptography.CryptographicException) { }
     }
 

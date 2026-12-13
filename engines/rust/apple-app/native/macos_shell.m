@@ -156,6 +156,9 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     self.webView.navigationDelegate = nil;
     self.window.delegate = nil;
     self.currentNavigation = nil;
+    self.webView = nil;
+    self.vibrancyView = nil;
+    self.window = nil;
     self.app = NULL;
     gActiveRustMacShell = nil;
 }
@@ -191,6 +194,7 @@ static PLRustMacShell *gActiveRustMacShell = nil;
                                               styleMask:style
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
+    self.window.releasedWhenClosed = NO;
     self.window.delegate = self;
     self.window.title = @"PiuLink";
     self.window.opaque = NO;

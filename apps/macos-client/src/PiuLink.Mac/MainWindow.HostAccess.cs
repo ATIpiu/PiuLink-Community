@@ -150,6 +150,8 @@ public sealed partial class MainWindow
 
         Task Refresh() => UpdateAsync(host.ReadDeviceAccessAsync, "正在读取授权设置…");
 
+        bool preparingApproval = false;
+
         async Task PollApproval()
         {
             var active = host.PendingAccessApproval;
@@ -157,7 +159,7 @@ public sealed partial class MainWindow
             {
                 if (closed || !host.IsRunning || Stopwatch.GetElapsedTime(pendingTrustAt) > TimeSpan.FromSeconds(5))
                     pendingTrustFingerprint = null;
-                else if (!updating && approvalDialog is null)
+                else if (!updating && !preparingApproval && approvalDialog is null)
                 {
                     await UpdateAsync(host.ReadDeviceAccessAsync, null);
                     if (verified?.TrustedDevices?.Any(device => device.Fingerprint == expected) == true)
@@ -173,11 +175,20 @@ public sealed partial class MainWindow
                 }
                 return;
             }
-            if (closed || !host.IsRunning || active is null || active.Id == shownApproval) return;
+            if (closed || !host.IsRunning || active is null || active.Id == shownApproval || preparingApproval) return;
             if (verified is null && !updating)
             {
-                await UpdateAsync(host.ReadDeviceAccessAsync, null);
-                if (closed || !host.IsRunning || host.PendingAccessApproval?.Id != active.Id) return;
+                preparingApproval = true;
+                try
+                {
+                    await UpdateAsync(host.ReadDeviceAccessAsync, null);
+                }
+                finally
+                {
+                    preparingApproval = false;
+                }
+                if (closed || !host.IsRunning || approvalDialog is not null ||
+                    active.Id == shownApproval || host.PendingAccessApproval?.Id != active.Id) return;
             }
             // Bring PiuLink forward so background/hidden/minimized macOS hosts still surface approval requests.
             if (!IsActive || WindowState == WindowState.Minimized || !IsVisible)

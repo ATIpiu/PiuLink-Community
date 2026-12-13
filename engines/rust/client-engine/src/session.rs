@@ -752,7 +752,7 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
     let v_ping_token = setup.video.ping;
     let codec = setup.codec;
     let is_hdr_stream = (setup.negotiated_video_format & 0x2200) != 0;
-    let video_thread = thread::Builder::new()
+    let video_thread = match thread::Builder::new()
         .name("pl-video-rx".into())
         .spawn(move || {
             run_video_loop(
@@ -768,14 +768,29 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
                 video_term,
                 video_gate,
             );
-        })
-        .expect("spawn pl-video-rx");
+        }) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("pl-client-engine: failed to spawn pl-video-rx: {err}");
+            stopped.store(true, Ordering::Release);
+            {
+                let mut state = start_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                *state = StartState::Aborted;
+                start_gate.1.notify_all();
+            }
+            platform::dr_stop();
+            platform::dr_cleanup();
+            platform::ar_stop();
+            platform::ar_cleanup();
+            return -10;
+        }
+    };
 
     // Spawn Audio Receiver Thread
     let audio_stop = Arc::clone(stopped);
     let a_ping_token = setup.audio.ping;
     let pcm_samples_cap = setup.opus.samples_per_frame * setup.opus.channels;
-    let audio_thread = thread::Builder::new()
+    let audio_thread = match thread::Builder::new()
         .name("pl-audio-rx".into())
         .spawn(move || {
             run_audio_loop(
@@ -786,15 +801,31 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
                 pcm_samples_cap,
                 audio_stop,
             );
-        })
-        .expect("spawn pl-audio-rx");
+        }) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("pl-client-engine: failed to spawn pl-audio-rx: {err}");
+            stopped.store(true, Ordering::Release);
+            {
+                let mut state = start_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                *state = StartState::Aborted;
+                start_gate.1.notify_all();
+            }
+            let _ = video_thread.join();
+            platform::dr_stop();
+            platform::dr_cleanup();
+            platform::ar_stop();
+            platform::ar_cleanup();
+            return -10;
+        }
+    };
 
     // Spawn Control & Input Worker Thread
     let ctrl_stop = Arc::clone(stopped);
     let ctrl_tel = Arc::clone(&telemetry);
     let ctrl_term = Arc::clone(&terminated_latch);
     let ctrl_gate = Arc::clone(&start_gate);
-    let control_thread = thread::Builder::new()
+    let control_thread = match thread::Builder::new()
         .name("pl-control".into())
         .spawn(move || {
             run_control_loop(
@@ -806,8 +837,25 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
                 ctrl_gate,
                 live_bitrate,
             );
-        })
-        .expect("spawn pl-control");
+        }) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("pl-client-engine: failed to spawn pl-control: {err}");
+            stopped.store(true, Ordering::Release);
+            {
+                let mut state = start_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                *state = StartState::Aborted;
+                start_gate.1.notify_all();
+            }
+            let _ = video_thread.join();
+            let _ = audio_thread.join();
+            platform::dr_stop();
+            platform::dr_cleanup();
+            platform::ar_stop();
+            platform::ar_cleanup();
+            return -10;
+        }
+    };
 
     if let Ok(mut guard) = ACTIVE_SESSION.lock() {
         *guard = Some(ActiveSession {
@@ -862,7 +910,7 @@ fn run_video_loop(
     let dec_first_decoded = Arc::clone(&first_frame_decoded);
     let dec_telemetry = Arc::clone(&telemetry);
     let dec_cmd_tx = cmd_tx.clone();
-    let decode_thread = thread::Builder::new()
+    let decode_thread = match thread::Builder::new()
         .name("pl-video-dec".into())
         .spawn(move || {
             let Some(mut video_sink) = platform::bridge().and_then(|b| b.open_video_sink()) else {
@@ -919,8 +967,19 @@ fn run_video_loop(
                         .store(job.unit.number, Ordering::Release);
                 }
             }
-        })
-        .expect("spawn pl-video-dec");
+        }) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("pl-client-engine: failed to spawn pl-video-dec: {err}");
+            if wait_until_started(&start_gate)
+                && !stopped.load(Ordering::Acquire)
+                && !terminated.swap(true, Ordering::AcqRel)
+            {
+                platform::cl_connection_terminated_async(-101);
+            }
+            return;
+        }
+    };
 
     let started = Instant::now();
     let mut last_ping = started;

@@ -106,10 +106,10 @@ internal static class ReleaseDownload
         return null;
     }
 
-    internal static async Task<UpdateInfo?> CheckAsync(UpdateChannel channel) =>
-        JsonSerializer.Deserialize<UpdateInfo>(await RunAsync("check", channel.Id, channel.Installed));
+    internal static async Task<UpdateInfo?> CheckAsync(UpdateChannel channel, CancellationToken cancellationToken = default) =>
+        JsonSerializer.Deserialize<UpdateInfo>(await RunAsync(cancellationToken, "check", channel.Id, channel.Installed));
 
-    internal static async Task<DownloadResult> PrepareAsync(UpdateChannel channel, UpdateInfo update, string? previous = null)
+    internal static async Task<DownloadResult> PrepareAsync(UpdateChannel channel, UpdateInfo update, string? previous = null, CancellationToken cancellationToken = default)
     {
         string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiuLink", "Updates");
         string oldName = update.Name.Replace(update.Version, channel.Installed, StringComparison.Ordinal);
@@ -133,24 +133,36 @@ internal static class ReleaseDownload
                 if (File.Exists(aptArchive)) seed = aptArchive;
             }
         }
-        return JsonSerializer.Deserialize<DownloadResult>(await RunAsync("prepare-confirmed", channel.Id, channel.Installed, cache, seed, update.Version, update.Sha256))
+        return JsonSerializer.Deserialize<DownloadResult>(await RunAsync(cancellationToken, "prepare-confirmed", channel.Id, channel.Installed, cache, seed, update.Version, update.Sha256))
             ?? throw new IOException("更新包未就绪。");
     }
 
-    private static async Task<string> RunAsync(params string[] args)
+    private static async Task<string> RunAsync(CancellationToken cancellationToken, params string[] args)
     {
         string binary = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "piulink-direct.exe" : "piulink-direct");
         var start = new ProcessStartInfo(binary) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
         start.ArgumentList.Add("update");
         foreach (string arg in args) start.ArgumentList.Add(arg);
         using var p = Process.Start(start) ?? throw new IOException("无法启动更新组件。");
-        string result = await p.StandardOutput.ReadToEndAsync();
-        await p.WaitForExitAsync();
-        if (p.ExitCode != 0)
+        try
         {
-            using var failure = JsonDocument.Parse(result);
-            throw new IOException(failure.RootElement.GetProperty("message").GetString());
+            string result = await p.StandardOutput.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+            await p.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            if (p.ExitCode != 0)
+            {
+                using var failure = JsonDocument.Parse(result);
+                throw new IOException(failure.RootElement.GetProperty("message").GetString());
+            }
+            return result;
         }
-        return result;
+        finally
+        {
+            try
+            {
+                if (!p.HasExited) p.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+        }
     }
 }

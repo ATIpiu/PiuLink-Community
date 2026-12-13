@@ -217,6 +217,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     });
 }
 - (void)submit:(NSString *)password once:(BOOL)once {
+    NSString *deviceName = UIDevice.currentDevice.name;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
         NSError *error = nil;
@@ -239,7 +240,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
         if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
         NSTimeInterval authStarted = NSDate.date.timeIntervalSinceReferenceDate;
         MobileAccessGrant *grant = MobileAuthorizeDevice(self.address, self.companionPort, self.pin,
-            certificate, key, [PLDeviceSigner new], UIDevice.currentDevice.name, password, self.secret, once, &error);
+            certificate, key, [PLDeviceSigner new], deviceName, password, self.secret, once, &error);
         int elapsedMs = (int)MAX(0, (NSDate.date.timeIntervalSinceReferenceDate - authStarted) * 1000.0);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }

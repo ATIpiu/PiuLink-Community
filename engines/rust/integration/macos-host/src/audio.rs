@@ -362,6 +362,7 @@ impl Source {
 
 struct Capture {
     child: Child,
+    _stdin: Option<std::process::ChildStdin>,
     frames: Option<mpsc::Receiver<Result<Vec<u8>>>>,
     reader: Option<JoinHandle<()>>,
 }
@@ -370,10 +371,11 @@ impl Capture {
     fn start(helper: &Path, arguments: [&str; 2], bytes: usize, framed: bool) -> Result<Self> {
         let mut child = Command::new(helper)
             .args(arguments)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .context("launch system audio capture")?;
+        let _stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped audio stdout");
         let (sender, frames) = mpsc::sync_channel(16);
         let reader = thread::Builder::new()
@@ -399,6 +401,7 @@ impl Capture {
         let reader = match reader {
             Ok(reader) => reader,
             Err(error) => {
+                drop(_stdin);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(error.into());
@@ -406,6 +409,7 @@ impl Capture {
         };
         Ok(Self {
             child,
+            _stdin,
             frames: Some(frames),
             reader: Some(reader),
         })

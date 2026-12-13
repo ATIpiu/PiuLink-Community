@@ -80,9 +80,46 @@ impl AudioSink for CAudioSink {
 
 struct CPlatformBridge(PlClientCallbacks);
 
+struct TermState {
+    handles: Vec<std::thread::JoinHandle<()>>,
+    active_threads: Vec<std::thread::ThreadId>,
+}
+
 static ACTIVE_C_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static TERMINATION_THREADS: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
-    std::sync::Mutex::new(Vec::new());
+static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TERMINATION_STATE: (std::sync::Mutex<TermState>, std::sync::Condvar) = (
+    std::sync::Mutex::new(TermState {
+        handles: Vec::new(),
+        active_threads: Vec::new(),
+    }),
+    std::sync::Condvar::new(),
+);
+
+fn drain_termination_threads() {
+    let current_id = std::thread::current().id();
+    let handles: Vec<_> = {
+        let mut st = TERMINATION_STATE
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut st.handles)
+    };
+    for h in handles {
+        if h.thread().id() != current_id {
+            let _ = h.join();
+        }
+    }
+    let mut st = TERMINATION_STATE
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    while st.active_threads.iter().any(|&id| id != current_id) {
+        st = TERMINATION_STATE
+            .1
+            .wait(st)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
 
 impl ClientPlatformBridge for CPlatformBridge {
     fn cl_stage_starting(&self, stage: i32) {
@@ -109,18 +146,40 @@ impl ClientPlatformBridge for CPlatformBridge {
         if !ACTIVE_C_SESSION.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
+        let gen = SESSION_GENERATION.load(std::sync::atomic::Ordering::Acquire);
         let ctx_addr = self.0.context as usize;
         let func = self.0.connection_terminated;
-        let handle = std::thread::spawn(move || {
-            if ACTIVE_C_SESSION.load(std::sync::atomic::Ordering::Acquire) {
-                if let Some(f) = func {
-                    f(ctx_addr as *mut c_void, error_code);
+        let mut st = TERMINATION_STATE
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let spawned = std::thread::Builder::new()
+            .name("pl-c-term".into())
+            .spawn(move || {
+                struct ActiveGuard(std::thread::ThreadId);
+                impl Drop for ActiveGuard {
+                    fn drop(&mut self) {
+                        let mut guard = TERMINATION_STATE
+                            .0
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.active_threads.retain(|&id| id != self.0);
+                        TERMINATION_STATE.1.notify_all();
+                    }
                 }
-            }
-        });
-        if let Ok(mut list) = TERMINATION_THREADS.lock() {
-            list.retain(|h| !h.is_finished());
-            list.push(handle);
+                let _guard = ActiveGuard(std::thread::current().id());
+                if ACTIVE_C_SESSION.load(std::sync::atomic::Ordering::Acquire)
+                    && SESSION_GENERATION.load(std::sync::atomic::Ordering::Acquire) == gen
+                {
+                    if let Some(f) = func {
+                        f(ctx_addr as *mut c_void, error_code);
+                    }
+                }
+            });
+        if let Ok(handle) = spawned {
+            st.handles.retain(|h| !h.is_finished());
+            st.active_threads.push(handle.thread().id());
+            st.handles.push(handle);
         }
     }
     fn cl_rumble(&self, controller: u16, low_freq: u16, high_freq: u16) {
@@ -306,25 +365,27 @@ pub unsafe extern "C" fn pl_client_engine_start_with_bitrate(
             color_range: c.color_range,
         },
         (0..=2).contains(&tuning).then_some(tuning),
-        |active| ACTIVE_C_SESSION.store(active, std::sync::atomic::Ordering::Release),
+        |active| {
+            if active {
+                drain_termination_threads();
+                SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                ACTIVE_C_SESSION.store(true, std::sync::atomic::Ordering::Release);
+            } else {
+                ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
+                SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                drain_termination_threads();
+            }
+        },
     )
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_stop() {
     ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
+    SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     session::stop_connection();
     ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
-    let handles: Vec<_> = TERMINATION_THREADS
-        .lock()
-        .map(|mut g| g.drain(..).collect())
-        .unwrap_or_default();
-    let current_id = std::thread::current().id();
-    for h in handles {
-        if h.thread().id() != current_id {
-            let _ = h.join();
-        }
-    }
+    drain_termination_threads();
 }
 
 #[no_mangle]

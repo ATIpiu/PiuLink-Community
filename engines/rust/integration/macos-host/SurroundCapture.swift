@@ -81,9 +81,27 @@ enum SurroundCapture {
         try check(AudioDeviceStart(aggregate, callback), "Start system audio capture")
         defer { AudioDeviceStop(aggregate, callback) }
 
+        var stdinStat = stat()
+        let watchStdin = fstat(STDIN_FILENO, &stdinStat) == 0 && (stdinStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO)
         var nextCheck = ProcessInfo.processInfo.systemUptime
         var samples = [Float](repeating: 0, count: channels * 960)
         while !buffer.isStopped {
+            if watchStdin {
+                var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&pfd, 1, 0)
+                if ready > 0 {
+                    if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                        break
+                    }
+                    if (pfd.revents & Int16(POLLIN)) != 0 {
+                        var byte: UInt8 = 0
+                        let n = read(STDIN_FILENO, &byte, 1)
+                        if n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN) {
+                            break
+                        }
+                    }
+                }
+            }
             let now = ProcessInfo.processInfo.systemUptime
             if now >= nextCheck {
                 guard self.route() == route,

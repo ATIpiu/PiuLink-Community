@@ -254,9 +254,11 @@ void syncRustStateLocked() {
 }
 
 void applyEngineAudioMute(bool muted) {
-    if (Session* s = Session::get()) {
-        s->setAudioMuted(muted);
-    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (Session* s = Session::get()) {
+            s->setAudioMuted(muted);
+        }
+    });
 }
 
 void applyEngineLocalCursor(bool showLocal) {
@@ -2768,7 +2770,7 @@ int piulinkMacRunNativeStreamCli(QGuiApplication& app, const QString& host,
     });
 
     QObject::connect(launcher, &CliStartStream::Launcher::appQuitRequired, &app, [launcher, &app, appName](QString runningApp) {
-        NSAlert* confirmation = [[NSAlert alloc] init];
+        NSAlert* confirmation = [[[NSAlert alloc] init] autorelease];
         confirmation.messageText = @"切换远程应用？";
         confirmation.informativeText = [NSString stringWithFormat:@"切换到「%@」会退出主机上正在运行的「%@」。未保存的进度可能会丢失。", appName.toNSString(), runningApp.toNSString()];
         [confirmation addButtonWithTitle:@"保留当前应用"];

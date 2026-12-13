@@ -327,6 +327,74 @@ fn ensure_private_fixture_profile(profile: &Path) -> Result<()> {
     Ok(())
 }
 
+static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    SIGNAL_STOP.store(true, Ordering::Release);
+}
+
+fn install_termination_signals() {
+    SIGNAL_STOP.store(false, Ordering::Release);
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
+struct ShutdownGuard<'a>(&'a Arc<Host>);
+
+impl Drop for ShutdownGuard<'_> {
+    fn drop(&mut self) {
+        self.0.stopped.store(true, Ordering::Release);
+        if let Some(files) = self.0.files.as_ref() {
+            if let Ok(jobs) = files.jobs.lock() {
+                for job in jobs.values() {
+                    job.store(true, Ordering::Release);
+                }
+            }
+        }
+        self.0.sessions.shutdown();
+        let file_tunnels = {
+            let mut access = self.0.access.lock().unwrap_or_else(|e| e.into_inner());
+            access.stop_file_tunnels();
+            std::mem::take(&mut access.file_tunnels)
+        };
+        drop(file_tunnels);
+        self.0
+            .virtual_displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        // Wait briefly for in-flight HTTP/microphone/folder-send threads to unwind their Drop guards
+        // (restoring routed default microphone input and removing $TMPDIR folder archives).
+        let drain_deadline = Instant::now() + Duration::from_millis(1800);
+        while Instant::now() < drain_deadline {
+            let conns = self.0.connections.load(Ordering::Acquire);
+            let mic_busy = self
+                .0
+                .microphone
+                .as_ref()
+                .is_some_and(|mic| mic.claimed.load(Ordering::Acquire));
+            let jobs_busy = self
+                .0
+                .files
+                .as_ref()
+                .and_then(|files| files.jobs.lock().ok().map(|jobs| !jobs.is_empty()))
+                .unwrap_or(false);
+            if conns == 0 && !mic_busy && !jobs_busy {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 pub(crate) fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args == ["--help"] {
@@ -482,11 +550,13 @@ pub(crate) fn run() -> Result<()> {
         println!("Host identity {id}");
     }
     println!("Host ready: {}", options.bind.with_port(options.port));
+    install_termination_signals();
+    let _shutdown_guard = ShutdownGuard(&host);
     let command_host = host.clone();
     thread::spawn(move || command_host.commands(diagnostics));
     let mut next_guardian_poll = Instant::now();
     let mut next_bonjour_check = Instant::now() + Duration::from_secs(5);
-    while !host.stopped.load(Ordering::Acquire) {
+    while !host.stopped.load(Ordering::Acquire) && !SIGNAL_STOP.load(Ordering::Acquire) {
         for (listener, protocol) in [
             (&http, Protocol::Http),
             (&https, Protocol::GameStreamTls),
@@ -527,14 +597,6 @@ pub(crate) fn run() -> Result<()> {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    host.sessions.shutdown();
-    let file_tunnels = {
-        let mut access = host.access.lock().unwrap();
-        access.stop_file_tunnels();
-        std::mem::take(&mut access.file_tunnels)
-    };
-    drop(file_tunnels);
-    host.virtual_displays.lock().unwrap().clear();
     Ok(())
 }
 
@@ -1499,11 +1561,28 @@ impl Host {
         )
     }
 
+    fn reap_stopped_file_tunnels(&self) {
+        let stopped: Vec<_> = {
+            let mut access = self.access.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<_> = access
+                .file_tunnels
+                .iter()
+                .filter(|(_, route)| route.receiver.stopping())
+                .map(|(&id, _)| id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| access.file_tunnels.remove(&id))
+                .collect()
+        };
+        drop(stopped);
+    }
+
     fn file_tunnel_command(
         self: &Arc<Self>,
         command: &str,
         payload: &str,
     ) -> std::result::Result<Option<u16>, &'static str> {
+        self.reap_stopped_file_tunnels();
         if payload.len() > 512 {
             return Err("invalid_request");
         }
@@ -2218,6 +2297,7 @@ impl Host {
     }
 
     fn revoke_all_clients(&self) -> Result<Vec<Value>> {
+        let mut _stopping: Option<crate::session::StoppingSession> = None;
         let mut access = self.access.lock().unwrap();
         ensure!(self.authorization_open(), BULK_UNPAIR_PENDING);
         let profile = self.identity.profile();
@@ -2242,7 +2322,7 @@ impl Host {
         access.approval = None;
         access.invitation = None;
         access.close_tunnel();
-        self.sessions.stop_clients(|_| true);
+        _stopping = self.sessions.detach_stop_clients(|_| true);
         if let Some(files) = &self.files {
             for job in files.jobs.lock().unwrap().values() {
                 job.store(true, Ordering::Release);
@@ -2265,12 +2345,17 @@ impl Host {
             bail!(BULK_UNPAIR_PENDING);
         }
         self.revocation_pending.store(false, Ordering::Release);
+        drop(access);
+        if let Some(stopping) = _stopping.take() {
+            stopping.join();
+        }
         Ok(Vec::new())
     }
 
     fn change_client(&self, change: paired_clients::Change<'_>) -> Result<Vec<Value>> {
-        // Hold the admission lock through the durable update and session stop.
-        // An in-flight HTTPS request must check the current identity again.
+        // Hold the admission lock through the durable update and session detachment,
+        // then drop it before joining the session worker thread.
+        let mut _stopping: Option<crate::session::StoppingSession> = None;
         let mut access = self.access.lock().unwrap();
         let result = self.identity.change_clients_with(change, |revoked| {
             for certificate in revoked {
@@ -2305,9 +2390,15 @@ impl Host {
                 .iter()
                 .any(|cert| certificate_owner(cert.as_ref()) == lease.owner)
         });
-        self.sessions
-            .stop_clients(|owner| result.revoked.iter().any(|cert| cert.as_ref() == owner));
-        self.paired_devices()
+        _stopping = self
+            .sessions
+            .detach_stop_clients(|owner| result.revoked.iter().any(|cert| cert.as_ref() == owner));
+        let devices = self.paired_devices()?;
+        drop(access);
+        if let Some(stopping) = _stopping.take() {
+            stopping.join();
+        }
+        Ok(devices)
     }
 
     fn accept_tunnel(self: &Arc<Self>) -> Result<()> {
@@ -2733,6 +2824,7 @@ impl Host {
                 }
             }
             ("POST", "/v1/displays/select") => {
+                drop(access);
                 self.sessions.drain_stopping();
                 if self.sessions.busy() {
                     return Ok((409, json!({"error": "stream_active", "retrySamePermit": protected})));
@@ -2748,6 +2840,13 @@ impl Host {
                     Ok(prepared) => prepared,
                     Err(error) => return Ok((error.status, json!({"error": error.code}))),
                 };
+                let mut access = self.access.lock().unwrap();
+                if !self.admitted(certificate)? {
+                    return Ok((403, json!({"error": "device_authorization_required"})));
+                }
+                if self.sessions.busy() {
+                    return Ok((409, json!({"error": "stream_active", "retrySamePermit": protected})));
+                }
                 if !access.can_prepare(prepared.request, channel, prepared.display) {
                     return Ok((
                         409,
@@ -3467,8 +3566,20 @@ impl Host {
                 (launch_code, launch_body)
             }
             ("/cancel", Some(cert)) => {
-                let _access = self.access.lock().unwrap();
-                let cancelled = self.admitted(cert)? && self.sessions.cancel(cert);
+                let (cancelled, stopping) = {
+                    let _access = self.access.lock().unwrap();
+                    if self.admitted(cert)? {
+                        match self.sessions.detach_cancel(cert) {
+                            Some(stopping) => (true, stopping),
+                            None => (false, None),
+                        }
+                    } else {
+                        (false, None)
+                    }
+                };
+                if let Some(stopping) = stopping {
+                    stopping.join();
+                }
                 (
                     if cancelled { 200 } else { 403 },
                     format!("<cancel>{}</cancel>", u8::from(cancelled)),

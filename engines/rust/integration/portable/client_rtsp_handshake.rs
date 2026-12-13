@@ -207,7 +207,7 @@ pub unsafe extern "C" fn pl_client_rtsp_description(
     server_formats: u32,
     out: *mut Description,
 ) -> bool {
-    if payload.is_null() || length <= 0 {
+    if payload.is_null() || length <= 0 || out.is_null() {
         return false;
     }
     let bytes = slice::from_raw_parts(payload, length as usize);
@@ -275,6 +275,9 @@ pub unsafe extern "C" fn pl_client_rtsp_setup_metadata(
     session: *const c_char,
     out: *mut SetupMetadata,
 ) {
+    if out.is_null() {
+        return;
+    }
     let port = transport_port(optional_string(transport));
     let extension = optional_string(extension);
     let session = (step == AUDIO)

@@ -20,6 +20,9 @@ pub unsafe extern "C" fn pl_client_soundio_score(
     channels: i32,
 ) -> i32 {
     let mut score = 50 - (count as i32 - channels).max(0);
+    if layout.is_null() || count == 0 {
+        return score;
+    }
     for &id in slice::from_raw_parts(layout, count) {
         if channels >= 2 && matches!(id, FRONT_LEFT | FRONT_RIGHT) {
             score += 2;
@@ -110,11 +113,18 @@ pub struct SoundIoOps {
 /// until the caller commits the returned bytes. This callback never allocates.
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_soundio_write(
-    buffer: &SoundIoBuffer,
-    ops: &SoundIoOps,
+    buffer: *const SoundIoBuffer,
+    ops: *const SoundIoOps,
     stream: *mut c_void,
 ) -> i32 {
-    if buffer.source_channels <= 0 || buffer.output_channels <= 0 || buffer.sample_bytes <= 0 {
+    let (Some(buffer), Some(ops)) = (buffer.as_ref(), ops.as_ref()) else {
+        return 0;
+    };
+    if buffer.source_channels <= 0
+        || buffer.output_channels <= 0
+        || buffer.sample_bytes <= 0
+        || buffer.sources.is_null()
+    {
         return 0;
     }
     let frame_bytes = (buffer.source_channels * buffer.sample_bytes) as usize;
@@ -129,7 +139,11 @@ pub unsafe extern "C" fn pl_client_soundio_write(
         .min_frames
         .max((rate * buffer.packet_duration) as i32)
         .min(max_frames);
-    let mut remaining = buffer.filled_frames.clamp(0, max_frames);
+    let mut remaining = if buffer.data.is_null() {
+        0
+    } else {
+        buffer.filled_frames.clamp(0, max_frames)
+    };
     let mut bytes_read = 0;
 
     loop {
@@ -152,6 +166,9 @@ pub unsafe extern "C" fn pl_client_soundio_write(
         let copied = remaining.min(actual);
         for (out, &source) in sources.iter().enumerate() {
             let area = &*areas.add(out);
+            if area.ptr.is_null() {
+                continue;
+            }
             if source < 0 || source >= buffer.source_channels {
                 for frame in 0..actual {
                     ptr::write_bytes(

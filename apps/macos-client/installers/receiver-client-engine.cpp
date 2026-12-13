@@ -230,15 +230,14 @@ int piulinkStartConnection(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION con
         frameRate = static_cast<unsigned>(std::max(1, config->fps));
         colorSpace = static_cast<uint8_t>(config->colorSpace);
     }
-    connection = *listener;
-    video = *decoder;
-    audio = *audioRenderer;
-    initPcm = pcmInit;
-    playPcm = pcmPlay;
-
     PlClientCallbacks callbacks = {};
     {
         std::lock_guard<std::mutex> lock(callbackMutex);
+        connection = *listener;
+        video = *decoder;
+        audio = *audioRenderer;
+        initPcm = pcmInit;
+        playPcm = pcmPlay;
         callbacks.context = reinterpret_cast<void*>(++generation);
         allowTermination = true;
     }
@@ -250,9 +249,15 @@ int piulinkStartConnection(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION con
         if (connection.connectionStarted) connection.connectionStarted();
     };
     callbacks.connection_terminated = [](void* context, int32_t error) {
-        std::lock_guard<std::mutex> lock(callbackMutex);
-        if (allowTermination && reinterpret_cast<uintptr_t>(context) == generation && connection.connectionTerminated) {
-            connection.connectionTerminated(error);
+        void (*cb)(int) = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(callbackMutex);
+            if (allowTermination && reinterpret_cast<uintptr_t>(context) == generation) {
+                cb = connection.connectionTerminated;
+            }
+        }
+        if (cb) {
+            cb(error);
         }
     };
     callbacks.connection_status_update = [](void*, int32_t status) {

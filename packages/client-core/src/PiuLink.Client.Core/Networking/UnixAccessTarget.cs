@@ -38,7 +38,7 @@ public sealed class UnixAccessTarget
     {
         var advertised = await QtCompanionIdentity.ReadIdentityAdvertisementAsync(endpoint, token).ConfigureAwait(false);
         if (!advertised.DeviceAccess) return UnixDeviceAccessEnrollment.NotRequired;
-        var (identity, pin) = UnixQtIdentity.Read(advertised.Id, false);
+        var (identity, pin) = await Task.Run(() => UnixQtIdentity.Read(advertised.Id, false), token).ConfigureAwait(false);
         using (identity)
             return pin is null ? UnixDeviceAccessEnrollment.Required : UnixDeviceAccessEnrollment.Enrolled;
     }
@@ -55,7 +55,7 @@ public sealed class UnixAccessTarget
         string streamPin = init.StandardOutput.Trim();
         if (!init.IsSuccess || !DeviceProof.IsFingerprint(streamPin))
             throw new IOException("此主机需要支持设备授权的 PiuLink 串流引擎。请先在串流设置中选择新版引擎。");
-        var (client, peer) = UnixQtIdentity.Read(advertised.Id, false);
+        var (client, peer) = await Task.Run(() => UnixQtIdentity.Read(advertised.Id, false), token).ConfigureAwait(false);
         using (client)
             if (client.GetCertHashString(HashAlgorithmName.SHA256) != streamPin)
                 throw new AuthenticationException("本机串流组件与设备配置使用了不同的身份。");
@@ -89,7 +89,7 @@ public sealed class UnixAccessTarget
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(once ? 36 : 12));
-        var (cert, _) = UnixQtIdentity.Read(hostId, false);
+        var (cert, _) = await Task.Run(() => UnixQtIdentity.Read(hostId, false), deadline.Token).ConfigureAwait(false);
         using var identity = cert;
         using var socket = new TcpClient();
         await socket.ConnectAsync(endpoint.Host, companionPort, deadline.Token);
@@ -129,7 +129,7 @@ public sealed class UnixAccessTarget
             if (!record.IsSuccess) throw new IOException("串流组件未能保存已核对的配对信息。");
             for (int attempt = 0; ; attempt++)
             {
-                var (current, stored) = UnixQtIdentity.Read(hostId, requirePair: false);
+                var (current, stored) = await Task.Run(() => UnixQtIdentity.Read(hostId, requirePair: false), operationToken).ConfigureAwait(false);
                 using (current)
                 {
                     if (!current.RawData.AsSpan().SequenceEqual(identity.RawData) ||

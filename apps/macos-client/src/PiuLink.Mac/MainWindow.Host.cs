@@ -1932,7 +1932,7 @@ public sealed partial class MainWindow
         Closed += (_, _) =>
         {
             timer.Stop();
-            host.Dispose();
+            _ = Task.Run(host.Dispose);
         };
         RefreshAddresses();
         RefreshHostState();

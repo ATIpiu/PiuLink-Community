@@ -334,25 +334,28 @@ impl Helper {
         let stdin = child.stdin.take();
         let mut stdout = BufReader::new(child.stdout.take().expect("piped display mode stdout"));
         let (sender, replies) = mpsc::sync_channel(1);
-        thread::spawn(move || loop {
-            let mut line = Vec::new();
-            let result = stdout
-                .by_ref()
-                .take(RESPONSE_LIMIT as u64 + 1)
-                .read_until(b'\n', &mut line);
-            if result.is_err()
-                || !line.ends_with(b"\n")
-                || line.len() > RESPONSE_LIMIT
-                || sender.send(line).is_err()
-            {
-                break;
-            }
-        });
-        Ok(Self {
+        let helper = Self {
             child,
             stdin,
             replies,
-        })
+        };
+        thread::Builder::new()
+            .name("piulink-display-modes".into())
+            .spawn(move || loop {
+                let mut line = Vec::new();
+                let result = stdout
+                    .by_ref()
+                    .take(RESPONSE_LIMIT as u64 + 1)
+                    .read_until(b'\n', &mut line);
+                if result.is_err()
+                    || !line.ends_with(b"\n")
+                    || line.len() > RESPONSE_LIMIT
+                    || sender.send(line).is_err()
+                {
+                    break;
+                }
+            })?;
+        Ok(helper)
     }
 
     fn response<T: serde::de::DeserializeOwned>(

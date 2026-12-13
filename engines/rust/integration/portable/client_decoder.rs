@@ -118,12 +118,16 @@ pub extern "C" fn pl_client_decoder_new() -> *mut DecoderState {
 
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_decoder_free(state: *mut DecoderState) {
-    drop(Box::from_raw(state));
+    if !state.is_null() {
+        drop(Box::from_raw(state));
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_decoder_clear_pending(state: *mut DecoderState) {
-    let state = &mut *state;
+    let Some(state) = state.as_mut() else {
+        return;
+    };
     state.pending.clear();
     state.accepted_packet = false;
 }
@@ -134,7 +138,9 @@ pub unsafe extern "C" fn pl_client_decoder_configure(
     width: i32,
     height: i32,
 ) {
-    (*state).size = (width, height);
+    if let Some(state) = state.as_mut() {
+        state.size = (width, height);
+    }
 }
 
 #[no_mangle]
@@ -143,7 +149,10 @@ pub unsafe extern "C" fn pl_client_decoder_needs_resize(
     width: i32,
     height: i32,
 ) -> bool {
-    (1..=8192).contains(&width) && (1..=8192).contains(&height) && (width, height) != (*state).size
+    let Some(state) = state.as_ref() else {
+        return false;
+    };
+    (1..=8192).contains(&width) && (1..=8192).contains(&height) && (width, height) != state.size
 }
 
 #[no_mangle]
@@ -152,7 +161,13 @@ pub unsafe extern "C" fn pl_client_decoder_observe(
     frame: u32,
     is_idr: bool,
 ) -> FrameArrival {
-    let state = &mut *state;
+    let Some(state) = state.as_mut() else {
+        return FrameArrival {
+            missing: 0,
+            accepted: false,
+            first: false,
+        };
+    };
     let mut arrival = FrameArrival {
         missing: 0,
         accepted: state.accepted_packet || is_idr,
@@ -183,7 +198,9 @@ pub unsafe extern "C" fn pl_client_decoder_submitted(
     enqueue_ms: u64,
     presentation_ms: u32,
 ) {
-    let state = &mut *state;
+    let Some(state) = state.as_mut() else {
+        return;
+    };
     state.accepted_packet = true;
     state.pending.push_back(FrameInfo {
         number: frame,
@@ -196,14 +213,14 @@ pub unsafe extern "C" fn pl_client_decoder_submitted(
 
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_decoder_pending(state: *const DecoderState) -> bool {
-    !(*state).pending.is_empty()
+    state.as_ref().is_some_and(|s| !s.pending.is_empty())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_decoder_front_number(state: *const DecoderState) -> i32 {
-    (*state)
-        .pending
-        .front()
+    state
+        .as_ref()
+        .and_then(|s| s.pending.front())
         .map_or(-1, |frame| frame.number as i32)
 }
 
@@ -212,18 +229,24 @@ pub unsafe extern "C" fn pl_client_decoder_decoded(
     state: *mut DecoderState,
     timing: *mut FrameTiming,
 ) -> bool {
-    let state = &mut *state;
+    let Some(state) = state.as_mut() else {
+        return false;
+    };
     state.consecutive_failures = 0;
     let Some(frame) = state.pending.pop_front() else {
         return false;
     };
-    timing.write(frame.timing);
+    if !timing.is_null() {
+        timing.write(frame.timing);
+    }
     true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_decoder_failed(state: *mut DecoderState) -> bool {
-    let state = &mut *state;
+    let Some(state) = state.as_mut() else {
+        return false;
+    };
     state.consecutive_failures = state.consecutive_failures.saturating_add(1);
     state.consecutive_failures == FAILED_DECODES_RESET_THRESHOLD
 }

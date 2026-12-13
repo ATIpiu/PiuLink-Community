@@ -411,6 +411,11 @@ internal sealed class MacHostRuntime : IDisposable
                 if (!process.Start()) throw new InvalidOperationException("无法启动 Rust 主机。");
                 lock (state)
                 {
+                    if (disposed)
+                    {
+                        try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                        throw new ObjectDisposedException(nameof(MacHostRuntime));
+                    }
                     engine = process;
                     hostIdentity = null;
                     identityAnnounced = false;
@@ -1315,6 +1320,7 @@ internal sealed class MacHostRuntime : IDisposable
         lock (state)
         {
             process = engine;
+            engine = null;
             stopping = true;
             ready = false;
             hostIdentity = null;
@@ -1348,7 +1354,6 @@ internal sealed class MacHostRuntime : IDisposable
         {
             lock (state)
             {
-                engine = null;
                 stopping = false;
             }
             process.Dispose();

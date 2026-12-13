@@ -45,12 +45,14 @@ pub extern "C" fn pl_client_pacer_new() -> *mut PacerQueue {
 
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_pacer_free(queue: *mut PacerQueue) {
-    drop(Box::from_raw(queue));
+    if !queue.is_null() {
+        drop(Box::from_raw(queue));
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_pacer_len(queue: *const PacerQueue) -> i32 {
-    (*queue).frames.len() as i32
+    queue.as_ref().map_or(0, |q| q.frames.len() as i32)
 }
 
 #[no_mangle]
@@ -58,7 +60,9 @@ pub unsafe extern "C" fn pl_client_pacer_push(
     queue: *mut PacerQueue,
     frame: *mut c_void,
 ) -> *mut c_void {
-    let queue = &mut *queue;
+    let Some(queue) = queue.as_mut() else {
+        return frame;
+    };
     let evicted = if queue.frames.len() == MAX_QUEUED_FRAMES {
         queue.frames.pop_front()
     } else {
@@ -70,7 +74,10 @@ pub unsafe extern "C" fn pl_client_pacer_push(
 
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_pacer_pop(queue: *mut PacerQueue) -> *mut c_void {
-    (*queue).frames.pop_front().unwrap_or(ptr::null_mut())
+    queue
+        .as_mut()
+        .and_then(|q| q.frames.pop_front())
+        .unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
@@ -79,7 +86,10 @@ pub unsafe extern "C" fn pl_client_pacer_vsync_target(
     stream_fps: i32,
     display_fps: i32,
 ) -> i32 {
-    if stream_fps >= display_fps && (*queue).advance_history(display_fps, 1) {
+    let Some(queue) = queue.as_mut() else {
+        return 1;
+    };
+    if stream_fps >= display_fps && queue.advance_history(display_fps, 1) {
         3
     } else {
         1
@@ -94,7 +104,10 @@ pub unsafe extern "C" fn pl_client_pacer_render_target(
 ) -> i32 {
     if no_buffering {
         1
-    } else if (*queue).advance_history(stream_fps, 0) {
+    } else if queue
+        .as_mut()
+        .is_some_and(|q| q.advance_history(stream_fps, 0))
+    {
         2
     } else {
         0

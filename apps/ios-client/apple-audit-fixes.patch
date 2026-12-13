@@ -1,3 +1,174 @@
+diff --git a/Limelight/AppDelegate.m b/Limelight/AppDelegate.m
+index 25c7ae8..0e34fc6 100644
+--- a/Limelight/AppDelegate.m
++++ b/Limelight/AppDelegate.m
+@@ -73,15 +73,20 @@ - (void)applicationDidBecomeActive:(UIApplication *)application
+ 
+ - (void)applicationWillTerminate:(UIApplication *)application
+ {
+-    // Saves changes in the application's managed object context before the application terminates.
+-    [self saveContext];
++    // Flush changes synchronously before process termination.
++    [self saveContextSynchronously:YES];
+ }
+ 
+ - (void)saveContext
++{
++    [self saveContextSynchronously:NO];
++}
++
++- (void)saveContextSynchronously:(BOOL)synchronous
+ {
+     NSManagedObjectContext *managedObjectContext = [self managedObjectContext];
+     if (managedObjectContext != nil) {
+-        [managedObjectContext performBlock:^{
++        void (^saveBlock)(void) = ^{
+             if (![managedObjectContext hasChanges]) {
+                 return;
+             }
+@@ -94,7 +99,12 @@ - (void)saveContext
+             NSData* dbData = [NSData dataWithContentsOfURL:[[[[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask] lastObject] URLByAppendingPathComponent:DB_NAME]];
+             [[NSUserDefaults standardUserDefaults] setObject:dbData forKey:DB_NAME];
+ #endif
+-        }];
++        };
++        if (synchronous) {
++            [managedObjectContext performBlockAndWait:saveBlock];
++        } else {
++            [managedObjectContext performBlock:saveBlock];
++        }
+     }
+ }
+ 
+@@ -104,67 +114,71 @@ - (void)saveContext
+ // If the context doesn't already exist, it is created and bound to the persistent store coordinator for the application.
+ - (NSManagedObjectContext *)managedObjectContext
+ {
+-    if (_managedObjectContext != nil) {
++    @synchronized (self) {
++        if (_managedObjectContext != nil) {
++            return _managedObjectContext;
++        }
++        
++        NSPersistentStoreCoordinator *coordinator = [self persistentStoreCoordinator];
++        if (coordinator != nil) {
++            _managedObjectContext = [[NSManagedObjectContext alloc] initWithConcurrencyType:NSPrivateQueueConcurrencyType];
++            [_managedObjectContext setPersistentStoreCoordinator:coordinator];
++        }
+         return _managedObjectContext;
+     }
+-    
+-    NSPersistentStoreCoordinator *coordinator = [self persistentStoreCoordinator];
+-    if (coordinator != nil) {
+-        _managedObjectContext = [[NSManagedObjectContext alloc] initWithConcurrencyType:NSPrivateQueueConcurrencyType];
+-        [_managedObjectContext setPersistentStoreCoordinator:coordinator];
+-    }
+-    return _managedObjectContext;
+ }
+ 
+ // Returns the managed object model for the application.
+ // If the model doesn't already exist, it is created from the application's model.
+ - (NSManagedObjectModel *)managedObjectModel
+ {
+-    if (_managedObjectModel != nil) {
++    @synchronized (self) {
++        if (_managedObjectModel != nil) {
++            return _managedObjectModel;
++        }
++        _managedObjectModel = [NSManagedObjectModel mergedModelFromBundles:nil];
+         return _managedObjectModel;
+     }
+-    _managedObjectModel = [NSManagedObjectModel mergedModelFromBundles:nil];
+-    return _managedObjectModel;
+ }
+ 
+ // Returns the persistent store coordinator for the application.
+ // If the coordinator doesn't already exist, it is created and the application's store added to it.
+ - (NSPersistentStoreCoordinator *)persistentStoreCoordinator
+ {
+-    if (_persistentStoreCoordinator != nil) {
+-        return _persistentStoreCoordinator;
+-    }
+-    
+-    NSError *error = nil;
+-    _persistentStoreCoordinator = [[NSPersistentStoreCoordinator alloc] initWithManagedObjectModel:[self managedObjectModel]];
+-    NSDictionary *options = [NSDictionary dictionaryWithObjectsAndKeys:
+-                             [NSNumber numberWithBool:YES], NSMigratePersistentStoresAutomaticallyOption,
+-                             [NSNumber numberWithBool:YES], NSInferMappingModelAutomaticallyOption, nil];
+-    NSString* storeType;
+-    
++    @synchronized (self) {
++        if (_persistentStoreCoordinator != nil) {
++            return _persistentStoreCoordinator;
++        }
++        
++        NSDictionary *options = [NSDictionary dictionaryWithObjectsAndKeys:
++                                 [NSNumber numberWithBool:YES], NSMigratePersistentStoresAutomaticallyOption,
++                                 [NSNumber numberWithBool:YES], NSInferMappingModelAutomaticallyOption, nil];
++        NSString* storeType;
++        
+ #if TARGET_OS_TV
+-    // Use a binary store for tvOS since we will need exclusive access to the file
+-    // to serialize into NSUserDefaults.
+-    storeType = NSBinaryStoreType;
++        // Use a binary store for tvOS since we will need exclusive access to the file
++        // to serialize into NSUserDefaults.
++        storeType = NSBinaryStoreType;
+ #else
+-    storeType = NSSQLiteStoreType;
++        storeType = NSSQLiteStoreType;
+ #endif
+-    
+-    // We must ensure the persistent store is ready to opened
+-    [self preparePersistentStore];
+-    
+-    if (![_persistentStoreCoordinator addPersistentStoreWithType:storeType configuration:nil URL:[self getStoreURL] options:options error:&error]) {
+-        // Log the error
+-        Log(LOG_E, @"Critical database error: %@, %@", error, [error userInfo]);
+-        
+-        // Drop the database
+-        [self dropDatabase];
+         
+-        // Try again
+-        return [self persistentStoreCoordinator];
++        for (int attempt = 0; attempt < 2; attempt++) {
++            NSError *error = nil;
++            NSPersistentStoreCoordinator *coordinator = [[NSPersistentStoreCoordinator alloc] initWithManagedObjectModel:[self managedObjectModel]];
++            // We must ensure the persistent store is ready to opened
++            [self preparePersistentStore];
++            if ([coordinator addPersistentStoreWithType:storeType configuration:nil URL:[self getStoreURL] options:options error:&error]) {
++                _persistentStoreCoordinator = coordinator;
++                return _persistentStoreCoordinator;
++            }
++            Log(LOG_E, @"Critical database error: %@, %@", error, [error userInfo]);
++            if (attempt == 0) {
++                [self dropDatabase];
++            }
++        }
++        return nil;
+     }
+-    
+-    return _persistentStoreCoordinator;
+ }
+ 
+ #pragma mark - Application's Documents directory
+@@ -177,8 +191,14 @@ - (NSURL *)applicationDocumentsDirectory
+ 
+ - (void) dropDatabase
+ {
+-    // Delete the file on disk
+-    [[NSFileManager defaultManager] removeItemAtURL:[self getStoreURL] error:nil];
++    // Delete the database and any SQLite WAL/SHM sidecar files on disk
++    NSURL *storeURL = [self getStoreURL];
++    NSFileManager *fm = [NSFileManager defaultManager];
++    [fm removeItemAtURL:storeURL error:nil];
++    if (storeURL.path.length > 0) {
++        [fm removeItemAtPath:[storeURL.path stringByAppendingString:@"-wal"] error:nil];
++        [fm removeItemAtPath:[storeURL.path stringByAppendingString:@"-shm"] error:nil];
++    }
+     
+ #if TARGET_OS_TV
+     // Also delete the copy in the NSUserDefaults on tvOS
 diff --git a/Limelight/Crypto/CryptoManager.m b/Limelight/Crypto/CryptoManager.m
 index ee1daa8..5553d60 100644
 --- a/Limelight/Crypto/CryptoManager.m
@@ -120,6 +291,19 @@ index ee1daa8..5553d60 100644
  #endif
  }
  
+diff --git a/Limelight/Database/TemporaryApp.h b/Limelight/Database/TemporaryApp.h
+index 0a205fc..ca05b1b 100644
+--- a/Limelight/Database/TemporaryApp.h
++++ b/Limelight/Database/TemporaryApp.h
+@@ -16,7 +16,7 @@
+ @property (nullable, nonatomic, retain) NSString *installPath;
+ @property (nonatomic)                   BOOL hdrSupported;
+ @property (nonatomic)                   BOOL hidden;
+-@property (nullable, nonatomic, retain) TemporaryHost *host;
++@property (nullable, nonatomic, weak) TemporaryHost *host;
+ 
+ NS_ASSUME_NONNULL_BEGIN
+ 
 diff --git a/Limelight/Database/TemporaryHost.m b/Limelight/Database/TemporaryHost.m
 index c71d7ab..888237b 100644
 --- a/Limelight/Database/TemporaryHost.m
@@ -133,21 +317,311 @@ index c71d7ab..888237b 100644
          self.ipv6Address = [Utils addressAndPortToAddressPortString:self.ipv6Address port:47989];
      }
      
+diff --git a/Limelight/Input/AbsoluteTouchHandler.m b/Limelight/Input/AbsoluteTouchHandler.m
+index 379d356..db94f8b 100644
+--- a/Limelight/Input/AbsoluteTouchHandler.m
++++ b/Limelight/Input/AbsoluteTouchHandler.m
+@@ -24,7 +24,7 @@
+ #define DOUBLE_TAP_DEAD_ZONE_DELTA 0.025f
+ 
+ @implementation AbsoluteTouchHandler {
+-    StreamView* view;
++    __weak StreamView* view;
+     
+     NSTimer* longPressTimer;
+     UITouch* lastTouchDown;
+diff --git a/Limelight/Input/Controller.h b/Limelight/Input/Controller.h
+index 6e4511c..e385fa9 100644
+--- a/Limelight/Input/Controller.h
++++ b/Limelight/Input/Controller.h
+@@ -48,6 +48,6 @@ typedef struct {
+ @property (nonatomic)                   float lastBatteryLevel;
+ 
+ @property (nonatomic)                   BOOL reportedArrival;
+-@property (nonatomic)                   Controller* _Nullable mergedWithController;
++@property (nonatomic, weak)             Controller* _Nullable mergedWithController;
+ 
+ @end
 diff --git a/Limelight/Input/ControllerSupport.m b/Limelight/Input/ControllerSupport.m
-index f70231b..6dc3ca3 100644
+index f70231b..96bc0d2 100644
 --- a/Limelight/Input/ControllerSupport.m
 +++ b/Limelight/Input/ControllerSupport.m
-@@ -457,7 +457,8 @@ -(void) initializeControllerBattery:(Controller*) controller
-                             break;
+@@ -30,14 +30,14 @@ @implementation ControllerSupport {
+     
+     NSLock *_controllerStreamLock;
+     NSMutableDictionary *_controllers;
+-    id<ControllerSupportDelegate> _delegate;
++    __weak id<ControllerSupportDelegate> _delegate;
+     
+     float accumulatedDeltaX;
+     float accumulatedDeltaY;
+     float accumulatedScrollX;
+     float accumulatedScrollY;
+     
+-    OnScreenControls *_osc;
++    __weak OnScreenControls *_osc;
+     Controller *_oscController;
+     
+ #define EMULATING_SELECT     0x1
+@@ -57,7 +57,10 @@ @implementation ControllerSupport {
+ 
+ -(void) rumble:(unsigned short)controllerNumber lowFreqMotor:(unsigned short)lowFreqMotor highFreqMotor:(unsigned short)highFreqMotor
+ {
+-    Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
++    Controller* controller = nil;
++    @synchronized (_controllers) {
++        controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
++    }
+     if (controller == nil && controllerNumber == 0 && _oscEnabled) {
+         // TODO: Rumble emulation for OSC
+     }
+@@ -72,7 +75,10 @@ -(void) rumble:(unsigned short)controllerNumber lowFreqMotor:(unsigned short)low
+ 
+ -(void) rumbleTriggers:(uint16_t)controllerNumber leftTrigger:(uint16_t)leftTrigger rightTrigger:(uint16_t)rightTrigger
+ {
+-    Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
++    Controller* controller = nil;
++    @synchronized (_controllers) {
++        controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
++    }
+     if (controller == nil && controllerNumber == 0 && _oscEnabled) {
+         // TODO: Trigger rumble emulation for OSC
+     }
+@@ -88,94 +94,79 @@ -(void) rumbleTriggers:(uint16_t)controllerNumber leftTrigger:(uint16_t)leftTrig
+ - (void) setMotionEventState:(uint16_t)controllerNumber motionType:(uint8_t)motionType reportRateHz:(uint16_t)reportRateHz
+ {
+     if (@available(iOS 14.0, tvOS 14.0, *)) {
+-        Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
+-        if (controller == nil) {
+-            // No connected controller for this player
+-            return;
+-        }
+-        
+-        if (controller.gamepad.motion == nil) {
+-            // No motion supported for this controller
+-            return;
+-        }
+-        
+-        switch (motionType) {
+-            case LI_MOTION_TYPE_ACCEL:
+-                [controller.accelTimer invalidate];
+-                controller.accelTimer = nil;
+-                                                                
+-                if (reportRateHz && controller.gamepad.motion.hasGravityAndUserAcceleration) {
+-                    // Reset the last motion sample
+-                    GCAcceleration emptyAccelSample = {};
+-                    controller.lastAccelSample = emptyAccelSample;
+-                    
+-                    dispatch_sync(dispatch_get_main_queue(), ^{
++        __weak typeof(self) weakSelf = self;
++        dispatch_async(dispatch_get_main_queue(), ^{
++            typeof(self) strongSelf = weakSelf;
++            if (!strongSelf) return;
++            Controller* controller = nil;
++            @synchronized (strongSelf->_controllers) {
++                controller = [strongSelf->_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
++            }
++            if (controller == nil || controller.gamepad.motion == nil) {
++                return;
++            }
++            __weak Controller *weakController = controller;
++            switch (motionType) {
++                case LI_MOTION_TYPE_ACCEL:
++                    [controller.accelTimer invalidate];
++                    controller.accelTimer = nil;
++                    if (reportRateHz && controller.gamepad.motion.hasGravityAndUserAcceleration) {
++                        GCAcceleration emptyAccelSample = {};
++                        controller.lastAccelSample = emptyAccelSample;
+                         controller.accelTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / reportRateHz repeats:YES block:^(NSTimer *timer) {
+-                            // Don't send duplicate samples
+-                            GCAcceleration lastAccelSample = controller.lastAccelSample;
+-                            GCAcceleration accelSample = controller.gamepad.motion.acceleration;
++                            Controller *c = weakController;
++                            if (!c) { [timer invalidate]; return; }
++                            GCAcceleration lastAccelSample = c.lastAccelSample;
++                            GCAcceleration accelSample = c.gamepad.motion.acceleration;
+                             if (memcmp(&accelSample, &lastAccelSample, sizeof(accelSample)) == 0) {
+                                 return;
+                             }
+-                            controller.lastAccelSample = accelSample;
+-                            
+-                            // Convert g to m/s^2
++                            c.lastAccelSample = accelSample;
+                             PLSendControllerMotionEvent((uint8_t)controllerNumber,
+                                                         LI_MOTION_TYPE_ACCEL,
+                                                         accelSample.x * -9.80665f,
+                                                         accelSample.y * -9.80665f,
+                                                         accelSample.z * -9.80665f);
+                         }];
+-                    });
+-                }
+-                break;
+-                
+-            case LI_MOTION_TYPE_GYRO:
+-                [controller.gyroTimer invalidate];
+-                controller.gyroTimer = nil;
+-                
+-                if (reportRateHz && controller.gamepad.motion.hasRotationRate) {
+-                    // Reset the last motion sample
+-                    GCRotationRate emptyGyroSample = {};
+-                    controller.lastGyroSample = emptyGyroSample;
+-                    
+-                    dispatch_sync(dispatch_get_main_queue(), ^{
++                    }
++                    break;
++                case LI_MOTION_TYPE_GYRO:
++                    [controller.gyroTimer invalidate];
++                    controller.gyroTimer = nil;
++                    if (reportRateHz && controller.gamepad.motion.hasRotationRate) {
++                        GCRotationRate emptyGyroSample = {};
++                        controller.lastGyroSample = emptyGyroSample;
+                         controller.gyroTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / reportRateHz repeats:YES block:^(NSTimer *timer) {
+-                            // Don't send duplicate samples
+-                            GCRotationRate lastGyroSample = controller.lastGyroSample;
+-                            GCRotationRate gyroSample = controller.gamepad.motion.rotationRate;
++                            Controller *c = weakController;
++                            if (!c) { [timer invalidate]; return; }
++                            GCRotationRate lastGyroSample = c.lastGyroSample;
++                            GCRotationRate gyroSample = c.gamepad.motion.rotationRate;
+                             if (memcmp(&gyroSample, &lastGyroSample, sizeof(gyroSample)) == 0) {
+                                 return;
+                             }
+-                            controller.lastGyroSample = gyroSample;
+-                            
+-                            // Convert rad/s to deg/s
++                            c.lastGyroSample = gyroSample;
+                             PLSendControllerMotionEvent((uint8_t)controllerNumber,
+                                                         LI_MOTION_TYPE_GYRO,
+                                                         gyroSample.x * 57.2957795f,
+                                                         gyroSample.z * 57.2957795f,
+                                                         gyroSample.y * -57.2957795f);
+                         }];
+-                    });
+-                }
+-                break;
+-        }
+-        
+-        // Set the motion sensor state if they require manual activation
+-        if (controller.gamepad.motion.sensorsRequireManualActivation) {
+-            if (controller.gyroTimer || controller.accelTimer) {
+-                controller.gamepad.motion.sensorsActive = YES;
++                    }
++                    break;
+             }
+-            else {
+-                controller.gamepad.motion.sensorsActive = NO;
++            if (controller.gamepad.motion.sensorsRequireManualActivation) {
++                controller.gamepad.motion.sensorsActive = (controller.gyroTimer != nil || controller.accelTimer != nil);
+             }
+-        }
++        });
+     }
+ }
+ 
+ -(void) setControllerLed:(uint16_t)controllerNumber r:(uint8_t)r g:(uint8_t)g b:(uint8_t)b {
+     if (@available(iOS 14.0, tvOS 14.0, *)) {
+-        Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
++        Controller* controller = nil;
++        @synchronized (_controllers) {
++            controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
++        }
+         if (controller == nil) {
+             // No connected controller for this player
+             return;
+@@ -435,37 +426,48 @@ -(void) initializeControllerBattery:(Controller*) controller
+ {
+     if (@available(iOS 14.0, tvOS 14.0, *)) {
+         if (controller.gamepad.battery) {
+-            // Poll for updated battery status every 30 seconds
+-            controller.batteryTimer = [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) {
+-                if (controller.lastBatteryState != controller.gamepad.battery.batteryState ||
+-                    controller.lastBatteryLevel != controller.gamepad.battery.batteryLevel) {
+-                    uint8_t batteryState;
+-                    
+-                    switch (controller.gamepad.battery.batteryState) {
+-                        case GCDeviceBatteryStateFull:
+-                            batteryState = LI_BATTERY_STATE_FULL;
+-                            break;
+-                        case GCDeviceBatteryStateCharging:
+-                            batteryState = LI_BATTERY_STATE_CHARGING;
+-                            break;
+-                        case GCDeviceBatteryStateDischarging:
+-                            batteryState = LI_BATTERY_STATE_DISCHARGING;
+-                            break;
+-                        case GCDeviceBatteryStateUnknown:
+-                        default:
+-                            batteryState = LI_BATTERY_STATE_UNKNOWN;
+-                            break;
++            __weak typeof(self) weakSelf = self;
++            __weak Controller *weakController = controller;
++            void (^scheduleBattery)(void) = ^{
++                typeof(self) strongSelf = weakSelf;
++                Controller *strongController = weakController;
++                if (!strongSelf || !strongController) return;
++                [strongController.batteryTimer invalidate];
++                strongController.batteryTimer = [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) {
++                    typeof(self) innerSelf = weakSelf;
++                    Controller *c = weakController;
++                    if (!innerSelf || !c) { [timer invalidate]; return; }
++                    if (c.lastBatteryState != c.gamepad.battery.batteryState ||
++                        c.lastBatteryLevel != c.gamepad.battery.batteryLevel) {
++                        uint8_t batteryState;
++                        
++                        switch (c.gamepad.battery.batteryState) {
++                            case GCDeviceBatteryStateFull:
++                                batteryState = LI_BATTERY_STATE_FULL;
++                                break;
++                            case GCDeviceBatteryStateCharging:
++                                batteryState = LI_BATTERY_STATE_CHARGING;
++                                break;
++                            case GCDeviceBatteryStateDischarging:
++                                batteryState = LI_BATTERY_STATE_DISCHARGING;
++                                break;
++                            case GCDeviceBatteryStateUnknown:
++                            default:
++                                batteryState = LI_BATTERY_STATE_UNKNOWN;
++                                break;
++                        }
++                        
++                        uint8_t slot = innerSelf->_multiController ? (uint8_t)c.playerIndex : 0;
++                        PLSendControllerBatteryEvent(slot, batteryState, (uint8_t)(c.gamepad.battery.batteryLevel * 100));
++                        
++                        c.lastBatteryState = c.gamepad.battery.batteryState;
++                        c.lastBatteryLevel = c.gamepad.battery.batteryLevel;
                      }
-                     
+-                    
 -                    PLSendControllerBatteryEvent(controller.playerIndex, batteryState, (uint8_t)(controller.gamepad.battery.batteryLevel * 100));
-+                    uint8_t slot = self->_multiController ? (uint8_t)controller.playerIndex : 0;
-+                    PLSendControllerBatteryEvent(slot, batteryState, (uint8_t)(controller.gamepad.battery.batteryLevel * 100));
-                     
-                     controller.lastBatteryState = controller.gamepad.battery.batteryState;
-                     controller.lastBatteryLevel = controller.gamepad.battery.batteryLevel;
-@@ -609,22 +610,23 @@ -(BOOL) reportControllerArrival:(Controller*) limeController
+-                    
+-                    controller.lastBatteryState = controller.gamepad.battery.batteryState;
+-                    controller.lastBatteryLevel = controller.gamepad.battery.batteryLevel;
+-                }
+-            }];
+-            
+-            // Fire the timer immediately to send the initial battery state
+-            [controller.batteryTimer fire];
++                }];
++                [strongController.batteryTimer fire];
++            };
++            if ([NSThread isMainThread]) scheduleBattery();
++            else dispatch_async(dispatch_get_main_queue(), scheduleBattery);
+         }
+     }
+ }
+@@ -473,7 +475,12 @@ -(void) initializeControllerBattery:(Controller*) controller
+ -(void) cleanupControllerBattery:(Controller*) controller
+ {
+     if (@available(iOS 14.0, tvOS 14.0, *)) {
+-        [controller.batteryTimer invalidate];
++        void (^stopBattery)(void) = ^{
++            [controller.batteryTimer invalidate];
++            controller.batteryTimer = nil;
++        };
++        if ([NSThread isMainThread]) stopBattery();
++        else dispatch_async(dispatch_get_main_queue(), stopBattery);
+     }
+ }
+ 
+@@ -609,22 +616,23 @@ -(BOOL) reportControllerArrival:(Controller*) limeController
                  capabilities |= LI_CCAP_BATTERY_STATE;
              }
          }
@@ -181,7 +655,7 @@ index f70231b..6dc3ca3 100644
                                       [self getActiveGamepadMask],
                                       type,
                                       supportedButtonFlags,
-@@ -648,18 +650,19 @@ -(void) handleControllerTouchpad:(Controller*)controller touch:(GCControllerDire
+@@ -648,18 +656,19 @@ -(void) handleControllerTouchpad:(Controller*)controller touch:(GCControllerDire
      float normalizedX = (1.0f + touch.xAxis.value) * 0.5f;
      float normalizedY = 1.0f - (1.0f + touch.yAxis.value) * 0.5f;
      
@@ -204,6 +678,49 @@ index f70231b..6dc3ca3 100644
          }
      }
      
+@@ -1008,7 +1017,9 @@ -(Controller*) assignController:(GCController*)controller {
+             // Prepare controller haptics for use
+             [self initializeControllerHaptics:limeController];
+ 
+-            [_controllers setObject:limeController forKey:[NSNumber numberWithInteger:controller.playerIndex]];
++            @synchronized (_controllers) {
++                [_controllers setObject:limeController forKey:[NSNumber numberWithInteger:controller.playerIndex]];
++            }
+             
+             Log(LOG_I, @"Assigning controller index: %d", i);
+             return limeController;
+@@ -1170,7 +1181,9 @@ -(id) initWithConfig:(StreamConfiguration*)streamConfig delegate:(id<ControllerS
+             
+             // Inform the server of the updated active gamepads before removing this controller
+             [self updateFinished:limeController];
+-            [self->_controllers removeObjectForKey:[NSNumber numberWithInteger:controller.playerIndex]];
++            @synchronized (self->_controllers) {
++                [self->_controllers removeObjectForKey:[NSNumber numberWithInteger:controller.playerIndex]];
++            }
+             
+             // Re-evaluate the on-screen control mode
+             [self updateAutoOnScreenControlMode];
+@@ -1252,12 +1265,18 @@ -(void) cleanup
+     
+     _controllerNumbers = 0;
+     
+-    for (Controller* controller in [_controllers allValues]) {
++    NSArray<Controller*> *allControllers = nil;
++    @synchronized (_controllers) {
++        allControllers = [_controllers allValues];
++        [_controllers removeAllObjects];
++    }
++    for (Controller* controller in allControllers) {
+         [self cleanupControllerHaptics:controller];
+         [self cleanupControllerMotion:controller];
+         [self cleanupControllerBattery:controller];
++        controller.mergedWithController = nil;
+     }
+-    [_controllers removeAllObjects];
++    _oscController.mergedWithController = nil;
+     
+     for (GCController* controller in [GCController controllers]) {
+         if ([ControllerSupport isSupportedGamepad:controller]) {
 diff --git a/Limelight/Input/KeyboardSupport.m b/Limelight/Input/KeyboardSupport.m
 index 65fb29e..31fff01 100644
 --- a/Limelight/Input/KeyboardSupport.m
@@ -287,6 +804,37 @@ index 65fb29e..31fff01 100644
      event->modifierKeycode = 0x12;
  }
  
+diff --git a/Limelight/Input/OnScreenControls.m b/Limelight/Input/OnScreenControls.m
+index 846492a..76d41a5 100644
+--- a/Limelight/Input/OnScreenControls.m
++++ b/Limelight/Input/OnScreenControls.m
+@@ -61,11 +61,11 @@ @implementation OnScreenControls {
+     
+     BOOL _iPad;
+     CGRect _controlArea;
+-    UIView* _view;
++    __weak UIView* _view;
+     OnScreenControlsLevel _level;
+     BOOL _visible;
+     
+-    ControllerSupport *_controllerSupport;
++    __weak ControllerSupport *_controllerSupport;
+     Controller *_controller;
+     NSMutableArray* _deadTouches;
+     BOOL _swapABXY;
+diff --git a/Limelight/Input/RelativeTouchHandler.m b/Limelight/Input/RelativeTouchHandler.m
+index 759ba34..e5011d2 100644
+--- a/Limelight/Input/RelativeTouchHandler.m
++++ b/Limelight/Input/RelativeTouchHandler.m
+@@ -48,7 +48,7 @@ @implementation RelativeTouchHandler {
+     UIGestureRecognizer* remoteLongPressRecognizer;
+ #endif
+     
+-    UIView* view;
++    __weak UIView* view;
+ }
+ 
+ - (id)initWithView:(StreamView*)view {
 diff --git a/Limelight/Input/StreamView.h b/Limelight/Input/StreamView.h
 index 7277621..0cdbabb 100644
 --- a/Limelight/Input/StreamView.h
@@ -300,9 +848,18 @@ index 7277621..0cdbabb 100644
  
  #if !TARGET_OS_TV
 diff --git a/Limelight/Input/StreamView.m b/Limelight/Input/StreamView.m
-index b69c04a..21caeaf 100644
+index b69c04a..7fbda70 100644
 --- a/Limelight/Input/StreamView.m
 +++ b/Limelight/Input/StreamView.m
+@@ -59,7 +59,7 @@ @implementation StreamView {
+     
+     UIResponder* touchHandler;
+     
+-    id<UserInteractionDelegate> interactionDelegate;
++    __weak id<UserInteractionDelegate> interactionDelegate;
+     NSTimer* interactionTimer;
+     BOOL hasUserInteracted;
+     
 @@ -286,6 +286,21 @@ - (void)zoomStreamVideoBy:(CGFloat)ratio around:(CGPoint)previousMidpoint to:(CG
      [self setNeedsLayout];
  }
@@ -570,7 +1127,7 @@ index b69c04a..21caeaf 100644
  
  - (BOOL)canBecomeFirstResponder {
 diff --git a/Limelight/Network/DiscoveryManager.m b/Limelight/Network/DiscoveryManager.m
-index 7bd0bb6..0aa00f7 100644
+index 7bd0bb6..1e03a0d 100644
 --- a/Limelight/Network/DiscoveryManager.m
 +++ b/Limelight/Network/DiscoveryManager.m
 @@ -15,6 +15,27 @@
@@ -756,8 +1313,8 @@ index 7bd0bb6..0aa00f7 100644
 +            directHost = nil;
 +            directAttempt = nil;
 +            directGeneration++;
-         }
-     }
++        }
++    }
 +    PLStopDirectSessionOffLock(sessionToStop);
 +#endif
 +}
@@ -772,8 +1329,8 @@ index 7bd0bb6..0aa00f7 100644
 +            directSession = nil;
 +            directHost = nil;
 +            directGeneration++;
-+        }
-+    }
+         }
+     }
 +    PLStopDirectSessionOffLock(sessionToStop);
  #endif
  }
@@ -921,8 +1478,7 @@ index 7bd0bb6..0aa00f7 100644
 +            NSUInteger createdGen = 0;
 +            for (int pass = 0; pass < 2; pass++) {
 +                hostAddress = [PiuLinkInvite punch:invitation pin:known.serverCert attempt:attempt createdGeneration:&createdGen errorText:&error];
-                 if (hostAddress) {
--                    if (attempt) [PiuLinkInvite closeForAttempt:attempt];
++                if (hostAddress) {
 +                    punchedTunnel = YES;
 +                    serverInfoResponse = [self getServerInfoResponseForAddress:hostAddress];
 +                }
@@ -931,7 +1487,8 @@ index 7bd0bb6..0aa00f7 100644
 +                    [expected caseInsensitiveCompare:found] == NSOrderedSame) {
 +                    break;
 +                }
-+                if (hostAddress) {
+                 if (hostAddress) {
+-                    if (attempt) [PiuLinkInvite closeForAttempt:attempt];
 +                    if (attempt.cancelled) [PiuLinkInvite closeForAttempt:attempt];
                      else [PiuLinkInvite closeForHost:expected];
                  }
@@ -952,6 +1509,15 @@ index 7bd0bb6..0aa00f7 100644
                      callback(nil, PLClientText(
                          @"The invited host did not respond at its local addresses, and the remote connection also failed. Connect to the same network as the host or ask for a fresh invite.",
                          @"邀请中的局域网地址没有返回匹配的主机，远程连接也未成功。请连接到与主机相同的网络，或请对方生成新邀请。"));
+@@ -469,7 +634,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+         callback(nil, @"Enter a host name or IP address, optionally followed by its streaming port.");
+         return;
+     }
+-    BOOL prohibitedAddress = [DiscoveryManager isProhibitedAddress:networkAddress];
++    BOOL prohibitedAddress = punchedTunnel ? NO : [DiscoveryManager isProhibitedAddress:networkAddress];
+ #if !TARGET_OS_TV
+     if (!serverInfoResponse) {
+         for (NSString *route in [Utils gameStreamRoutesForAddress:hostAddress preferLegacy:NO]) {
 @@ -489,7 +654,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
  #endif
      BOOL standardLanIPv4 = standardPort && inet_pton(AF_INET, networkAddress.UTF8String, &numericAddress) == 1 &&
@@ -1005,7 +1571,18 @@ index 7bd0bb6..0aa00f7 100644
                  callback(nil, prohibitedAddressMessage);
                  return;
              }
-@@ -616,7 +790,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -580,6 +754,10 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+         dispatch_block_t applyResult = ^{
+             if (attempt.cancelled) return;
+             if (invitation && ![PiuLinkInvite saveLink:invitation uuid:host.uuid]) {
++                if (punchedTunnel) {
++                    if (attempt.cancelled) [PiuLinkInvite closeForAttempt:attempt];
++                    else [PiuLinkInvite closeForHost:host.uuid];
++                }
+                 callback(nil, @"无法安全保存此邀请，请解锁设备后重试。"); return;
+             }
+             if (![self addHostToDiscovery:host]) {
+@@ -616,7 +794,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
  
  #if !TARGET_OS_TV
  - (BOOL)canRecoverLANRouteForHost:(TemporaryHost *)host {
@@ -1014,7 +1591,7 @@ index 7bd0bb6..0aa00f7 100644
      NSString *route = host.activeAddress ?: host.localAddress ?: host.address;
      NSString *address = [Utils addressPortStringToAddress:route];
      if (!address.length) return NO;
-@@ -653,10 +827,19 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -653,10 +831,19 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
              if (address.length) [invitedAddresses addObject:address];
          }
      }
@@ -1036,7 +1613,7 @@ index 7bd0bb6..0aa00f7 100644
          ServerInfoResponse *response = [DiscoveryWorker verifiedInfoAtAddress:current httpsPort:port
                                                                   certificate:certificate hostID:uuid];
          NSString *matched = response ? current : nil;
-@@ -667,8 +850,10 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -667,8 +854,10 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
          while (!matched && !attempt.cancelled && remaining &&
                 NSProcessInfo.processInfo.systemUptime < expiry) {
              NSArray<NSString *> *advertised = host.bonjourAddresses;
@@ -1047,7 +1624,7 @@ index 7bd0bb6..0aa00f7 100644
                  if ([currentAddress isEqualToString:[Utils addressPortStringToAddress:candidate]]) {
                      [candidates insertObject:candidate atIndex:0];
                  } else {
-@@ -691,6 +876,7 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -691,6 +880,7 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
              if (!matched && remaining && !attempt.cancelled) [NSThread sleepForTimeInterval:0.15];
          }
          dispatch_async(dispatch_get_main_queue(), ^{
@@ -1055,7 +1632,7 @@ index 7bd0bb6..0aa00f7 100644
              if (attempt.cancelled) return;
              NSString *now = host.activeAddress;
              if (!matched || ![host.serverCert isEqualToData:certificate] ||
-@@ -795,8 +981,9 @@ - (BOOL) addHostToDiscovery:(TemporaryHost *)host {
+@@ -795,8 +985,9 @@ - (BOOL) addHostToDiscovery:(TemporaryHost *)host {
          // not have accurate pair state. The fields explicitly copied below
          // are accurate though.
          
@@ -1067,7 +1644,7 @@ index 7bd0bb6..0aa00f7 100644
              existingHost.address = host.address;
          }
          if (host.localAddress != nil) {
-@@ -835,11 +1022,14 @@ - (void) removeHostFromDiscovery:(TemporaryHost *)host {
+@@ -835,11 +1026,14 @@ - (void) removeHostFromDiscovery:(TemporaryHost *)host {
          }
          
          [_hostQueue removeObject:host];
@@ -1083,7 +1660,7 @@ index 7bd0bb6..0aa00f7 100644
      @synchronized (_hostQueue) {
          // Stop any worker for the host
          for (DiscoveryWorker* worker in [_opQueue operations]) {
-@@ -854,13 +1044,23 @@ - (void) pauseDiscoveryForHost:(TemporaryHost *)host {
+@@ -854,13 +1048,23 @@ - (void) pauseDiscoveryForHost:(TemporaryHost *)host {
  }
  
  - (void) resumeDiscoveryForHost:(TemporaryHost *)host {
@@ -1635,12 +2212,17 @@ index 7cf6e8e..93188cd 100644
          _streamConfig.streamingRemotely = STREAM_CFG_REMOTE;
          _streamConfig.packetSize = 1024;
 diff --git a/Limelight/Stream/StreamManager.m b/Limelight/Stream/StreamManager.m
-index 286b73b..676cc26 100644
+index 286b73b..0405598 100644
 --- a/Limelight/Stream/StreamManager.m
 +++ b/Limelight/Stream/StreamManager.m
-@@ -42,6 +42,7 @@ @implementation StreamManager {
-     UIView* _renderView;
-     id<ConnectionCallbacks> _callbacks;
+@@ -39,9 +39,10 @@ @interface StreamManager ()
+ @implementation StreamManager {
+     StreamConfiguration* _config;
+ 
+-    UIView* _renderView;
+-    id<ConnectionCallbacks> _callbacks;
++    __weak UIView* _renderView;
++    __weak id<ConnectionCallbacks> _callbacks;
      Connection* _connection;
 +    BOOL _stopped;
  }
@@ -1815,7 +2397,7 @@ index 286b73b..676cc26 100644
              latencyString,
              hostProcessingString];
 diff --git a/Limelight/Stream/VideoDecoderRenderer.m b/Limelight/Stream/VideoDecoderRenderer.m
-index b3ddfe0..b55b5d4 100644
+index b3ddfe0..238e218 100644
 --- a/Limelight/Stream/VideoDecoderRenderer.m
 +++ b/Limelight/Stream/VideoDecoderRenderer.m
 @@ -119,14 +119,21 @@ - (void)updateFrameRate:(int)newFrameRate
@@ -1864,7 +2446,19 @@ index b3ddfe0..b55b5d4 100644
  }
  
  - (void)reportVideoModeIfReady {
-@@ -248,14 +262,31 @@ - (void)stop
+@@ -197,7 +211,10 @@ - (void)displayLinkCallback:(CADisplayLink *)sender
+ #if !TARGET_OS_TV
+     const bool rust = PLRustSessionActive();
+ #endif
+-    for (;;) {
++    for (int processed = 0; processed < 4; processed++) {
++        if (!displayLayer.isReadyForMoreMediaData) {
++            break;
++        }
+ #if !TARGET_OS_TV
+         bool hasFrame = rust ? PLPollRustVideoFrame(&handle, &du) : LiPollNextVideoFrame(&handle, &du);
+ #else
+@@ -248,14 +265,31 @@ - (void)stop
          _pictureInPictureTimer = nil;
          _pictureInPicturePaused = NO;
          PLSetPictureInPictureAudioPaused(NO);
@@ -1896,7 +2490,7 @@ index b3ddfe0..b55b5d4 100644
  #define NALU_START_PREFIX_SIZE 3
  #define NAL_LENGTH_PREFIX_SIZE 4
  
-@@ -487,9 +518,15 @@ - (CMVideoFormatDescriptionRef)createAV1FormatDescriptionForIDRFrame:(NSData*)fr
+@@ -487,9 +521,15 @@ - (CMVideoFormatDescriptionRef)createAV1FormatDescriptionForIDRFrame:(NSData*)fr
      
      // Referenced the VP9 code in Chrome that performs a similar function
      // https://source.chromium.org/chromium/chromium/src/+/main:media/gpu/mac/vt_config_util.mm;drc=977dc02c431b4979e34c7792bc3d646f649dacb4;l=155
@@ -1913,7 +2507,7 @@ index b3ddfe0..b55b5d4 100644
      };
      extensions[@"BitsPerComponent"] = @(bitstreamCtx->bit_depth);
      
-@@ -517,6 +554,34 @@ - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(i
+@@ -517,6 +557,34 @@ - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(i
  {
      OSStatus status;
      
@@ -1948,7 +2542,7 @@ index b3ddfe0..b55b5d4 100644
      // Construct a new format description object each time we receive an IDR frame
      if (du->frameType == FRAME_TYPE_IDR) {
          if (bufferType != BUFFER_TYPE_PICDATA) {
-@@ -633,27 +698,6 @@ - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(i
+@@ -633,27 +701,6 @@ - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(i
          return DR_NEED_IDR;
      }
      
@@ -1976,7 +2570,7 @@ index b3ddfe0..b55b5d4 100644
      // Now we're decoding actual frame data here
      CMBlockBufferRef frameBlockBuffer;
      CMBlockBufferRef dataBlockBuffer;
-@@ -700,6 +744,8 @@ - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(i
+@@ -700,6 +747,8 @@ - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(i
          status = CMBlockBufferAppendBufferReference(frameBlockBuffer, dataBlockBuffer, 0, length, 0);
          if (status != noErr) {
              Log(LOG_E, @"CMBlockBufferAppendBufferReference failed: %d", (int)status);
@@ -1985,7 +2579,7 @@ index b3ddfe0..b55b5d4 100644
              return DR_NEED_IDR;
          }
      }
-@@ -758,7 +804,8 @@ - (void)setHdrMode:(BOOL)enabled {
+@@ -758,7 +807,8 @@ - (void)setHdrMode:(BOOL)enabled {
      SS_HDR_METADATA hdrMetadata;
      
      BOOL hasMetadata = enabled && LiGetHdrMetadata(&hdrMetadata);
@@ -1995,7 +2589,7 @@ index b3ddfe0..b55b5d4 100644
      
      if (hasMetadata && hdrMetadata.displayPrimaries[0].x != 0 && hdrMetadata.maxDisplayLuminance != 0) {
          // This data is all in big-endian
-@@ -784,15 +831,7 @@ - (void)setHdrMode:(BOOL)enabled {
+@@ -784,15 +834,7 @@ - (void)setHdrMode:(BOOL)enabled {
          mdcv.luminance_max = __builtin_bswap32((uint32_t)hdrMetadata.maxDisplayLuminance * 10000);
          mdcv.luminance_min = __builtin_bswap32(hdrMetadata.minDisplayLuminance);
  
@@ -2012,7 +2606,7 @@ index b3ddfe0..b55b5d4 100644
      }
      
      if (hasMetadata && hdrMetadata.maxContentLightLevel != 0 && hdrMetadata.maxFrameAverageLightLevel != 0) {
-@@ -805,21 +844,30 @@ - (void)setHdrMode:(BOOL)enabled {
+@@ -805,21 +847,30 @@ - (void)setHdrMode:(BOOL)enabled {
          cll.max_content_light_level = __builtin_bswap16(hdrMetadata.maxContentLightLevel);
          cll.max_frame_average_light_level = __builtin_bswap16(hdrMetadata.maxFrameAverageLightLevel);
  
@@ -2056,6 +2650,20 @@ index b3ddfe0..b55b5d4 100644
  }
  
  @end
+diff --git a/Limelight/UIAppView.m b/Limelight/UIAppView.m
+index 0203791..6966916 100644
+--- a/Limelight/UIAppView.m
++++ b/Limelight/UIAppView.m
+@@ -133,7 +133,8 @@ - (void) updateAppImage {
+         // Next try to load from the on disk cache
+         appImage = [UIImage imageWithContentsOfFile:[AppAssetManager boxArtPathForApp:_app]];
+         if (appImage != nil) {
+-            [_artCache setObject:appImage forKey:_app];
++            NSUInteger cost = (NSUInteger)(appImage.size.width * appImage.scale) * (NSUInteger)(appImage.size.height * appImage.scale) * 4;
++            [_artCache setObject:appImage forKey:_app cost:MAX(cost, (NSUInteger)1)];
+         }
+     }
+     
 diff --git a/Limelight/Utility/Utils.h b/Limelight/Utility/Utils.h
 index 104599c..eae73bb 100644
 --- a/Limelight/Utility/Utils.h
@@ -2203,7 +2811,7 @@ index ffa81d7..c572d44 100644
          // IPv6 addresses require escaping
          return [NSString stringWithFormat:@"[%@]:%u", address, port];
 diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/ViewControllers/MainFrameViewController.m
-index d6ebcfd..4dd8db7 100644
+index d6ebcfd..f569bf4 100644
 --- a/Limelight/ViewControllers/MainFrameViewController.m
 +++ b/Limelight/ViewControllers/MainFrameViewController.m
 @@ -343,7 +343,25 @@ - (void)alreadyPaired {
@@ -2361,10 +2969,21 @@ index d6ebcfd..4dd8db7 100644
  #endif
      [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
  }
-@@ -1475,15 +1533,23 @@ - (void)appLongClicked:(TemporaryApp *)app view:(UIView *)view {
-                                                                                          preferredStyle:UIAlertControllerStyleAlert];
-                                                     [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+@@ -1469,21 +1527,29 @@ - (void)appLongClicked:(TemporaryApp *)app view:(UIView *)view {
+ 
+                                                 // If it fails, display an error and stop the current operation
+                                                 if (quitResponse.statusCode != 200) {
+-                                                    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Quitting App Failed"
+-                                                                                                message:@"Failed to quit app. If this app was started by "
+-                                                             "another device, you'll need to quit from that device."
+-                                                                                         preferredStyle:UIAlertControllerStyleAlert];
+-                                                    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
                                                      dispatch_async(dispatch_get_main_queue(), ^{
++                                                        UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Quitting App Failed"
++                                                                                                    message:@"Failed to quit app. If this app was started by "
++                                                                 "another device, you'll need to quit from that device."
++                                                                                             preferredStyle:UIAlertControllerStyleAlert];
++                                                        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
 +#if !TARGET_OS_TV
 +                                                        if (self->_plHome.hidden) {
 +                                                            [self updateAppsForHost:app.host];
@@ -2541,7 +3160,16 @@ index d6ebcfd..4dd8db7 100644
      _plMore.menu = [UIMenu menuWithTitle:@"" children:items];
  }
  
-@@ -2982,9 +3102,32 @@ - (void)viewDidLoad
+@@ -2950,6 +3070,8 @@ - (void)viewDidLoad
+     }
+     
+     _boxArtCache = [[NSCache alloc] init];
++    _boxArtCache.totalCostLimit = 32 * 1024 * 1024;
++    _boxArtCache.countLimit = 64;
+         
+ #if TARGET_OS_TV
+     hostScrollView = [[ComputerScrollView alloc] init];
+@@ -2982,9 +3104,32 @@ - (void)viewDidLoad
      }
  #else
      [self updateHosts];
@@ -2574,7 +3202,16 @@ index d6ebcfd..4dd8db7 100644
  #if TARGET_OS_TV
  -(void)handleCollectionViewLongPress:(UILongPressGestureRecognizer *)gestureRecognizer
  {
-@@ -3017,10 +3160,25 @@ -(void)beginForegroundRefresh
+@@ -3009,7 +3154,7 @@ - (void)openTvSettings:(id)sender
+ 
+ -(void)beginForegroundRefresh
+ {
+-    if (!_background) {
++    if (!_background && [UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
+         // This will kick off box art caching
+         [self updateHosts];
+         
+@@ -3017,10 +3162,25 @@ -(void)beginForegroundRefresh
          [_discMan resetDiscoveryState];
          [_discMan startDiscovery];
          
@@ -2600,7 +3237,7 @@ index d6ebcfd..4dd8db7 100644
      }
  }
  
-@@ -3029,6 +3187,14 @@ -(void)handlePendingShortcutAction:(NSNotification *)notification
+@@ -3029,6 +3189,14 @@ -(void)handlePendingShortcutAction:(NSNotification *)notification
      // Check if we have a pending shortcut action
      AppDelegate* delegate = (AppDelegate*)[UIApplication sharedApplication].delegate;
      if (delegate.pcUuidToLoad != nil) {
@@ -2615,7 +3252,7 @@ index d6ebcfd..4dd8db7 100644
          // Find the host it corresponds to
          TemporaryHost* matchingHost = nil;
          for (TemporaryHost* host in hostList) {
-@@ -3080,10 +3246,11 @@ - (void)viewDidAppear:(BOOL)animated
+@@ -3080,10 +3248,11 @@ - (void)viewDidAppear:(BOOL)animated
      
  #if !TARGET_OS_TV
      [[self revealViewController] setPrimaryViewController:self];
@@ -2628,7 +3265,7 @@ index d6ebcfd..4dd8db7 100644
      if (_selectedHost) {
          [self.navigationController.view layoutIfNeeded];
          UIEdgeInsets insets = self.collectionView.adjustedContentInset;
-@@ -3104,10 +3271,6 @@ - (void)viewDidAppear:(BOOL)animated
+@@ -3104,10 +3273,6 @@ - (void)viewDidAppear:(BOOL)animated
                                             selector:@selector(plHostDiscoveryChanged:)
                                                 name:@"PLHostDiscoveryChanged"
                                               object:nil];
@@ -2639,7 +3276,7 @@ index d6ebcfd..4dd8db7 100644
      if (_plRestartStream) {
          void (^restart)(void) = _plRestartStream;
          _plRestartStream = nil;
-@@ -3155,9 +3318,15 @@ - (void)viewDidDisappear:(BOOL)animated
+@@ -3155,9 +3320,15 @@ - (void)viewDidDisappear:(BOOL)animated
      // Purge the box art cache
      [_boxArtCache removeAllObjects];
      
@@ -2657,6 +3294,71 @@ index d6ebcfd..4dd8db7 100644
  }
  
  - (void) retrieveSavedHosts {
+@@ -3287,37 +3458,29 @@ - (float) getCompViewX:(UIComputerView*)comp addComp:(UIComputerView*)addComp pr
+ // This function forces immediate decoding of the UIImage, rather
+ // than the default lazy decoding that results in janky scrolling.
+ + (UIImage*) loadBoxArtForCaching:(TemporaryApp*)app {
+-    UIImage* boxArt;
+-    
+     NSData* imageData = [NSData dataWithContentsOfFile:[AppAssetManager boxArtPathForApp:app]];
+-    if (imageData == nil) {
+-        // No box art on disk
++    if (imageData == nil || imageData.length == 0) {
+         return nil;
+     }
+     
+     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)imageData, NULL);
+-    CGImageRef cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil);
+-    
+-    size_t width = CGImageGetWidth(cgImage);
+-    size_t height = CGImageGetHeight(cgImage);
+-    
+-    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+-    CGContextRef imageContext =  CGBitmapContextCreate(NULL, width, height, 8, width * 4, colorSpace,
+-                                                       kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+-    CGColorSpaceRelease(colorSpace);
+-
+-    CGContextDrawImage(imageContext, CGRectMake(0, 0, width, height), cgImage);
+-    
+-    CGImageRef outputImage = CGBitmapContextCreateImage(imageContext);
+-
+-    boxArt = [UIImage imageWithCGImage:outputImage];
+-    
+-    CGImageRelease(outputImage);
+-    CGContextRelease(imageContext);
+-    
++    if (source == NULL) {
++        return nil;
++    }
++    NSDictionary *thumbOptions = @{
++        (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
++        (__bridge id)kCGImageSourceCreateThumbnailWithTransform: @YES,
++        (__bridge id)kCGImageSourceThumbnailMaxPixelSize: @512,
++        (__bridge id)kCGImageSourceShouldCacheImmediately: @YES,
++    };
++    CGImageRef cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)thumbOptions);
++    if (cgImage == NULL) {
++        CFRelease(source);
++        return nil;
++    }
++    UIImage *boxArt = [UIImage imageWithCGImage:cgImage];
+     CGImageRelease(cgImage);
+     CFRelease(source);
+-    
+     return boxArt;
+ }
+ 
+@@ -3325,8 +3488,8 @@ - (void) updateBoxArtCacheForApp:(TemporaryApp*)app {
+     if ([_boxArtCache objectForKey:app] == nil) {
+         UIImage* image = [MainFrameViewController loadBoxArtForCaching:app];
+         if (image != nil) {
+-            // Add the image to our cache if it was present
+-            [_boxArtCache setObject:image forKey:app];
++            NSUInteger cost = (NSUInteger)(image.size.width * image.scale) * (NSUInteger)(image.size.height * image.scale) * 4;
++            [_boxArtCache setObject:image forKey:app cost:MAX(cost, (NSUInteger)1)];
+         }
+     }
+ }
 diff --git a/Limelight/ViewControllers/SettingsViewController.m b/Limelight/ViewControllers/SettingsViewController.m
 index 635c8e3..ad9e40d 100644
 --- a/Limelight/ViewControllers/SettingsViewController.m
@@ -2861,10 +3563,18 @@ index 635c8e3..ad9e40d 100644
  }
  
 diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/ViewControllers/StreamFrameViewController.m
-index 9f54cd4..e31b592 100644
+index 9f54cd4..0e302cd 100644
 --- a/Limelight/ViewControllers/StreamFrameViewController.m
 +++ b/Limelight/ViewControllers/StreamFrameViewController.m
-@@ -86,6 +86,7 @@ @implementation StreamFrameViewController {
+@@ -62,6 +62,7 @@ @implementation StreamFrameViewController {
+     StreamView *_streamView;
+     UIScrollView *_scrollView;
+     BOOL _userIsInteracting;
++    BOOL _stopped;
+     CGSize _keyboardSize;
+     
+ #if !TARGET_OS_TV
+@@ -86,6 +87,7 @@ @implementation StreamFrameViewController {
      BOOL _liveMacReadPending, _liveMacSwitchPending;
      UIButton *_streamApplyVideoMode;
      AVPictureInPictureController *_pictureInPicture;
@@ -2872,7 +3582,7 @@ index 9f54cd4..e31b592 100644
      BOOL _pictureInPictureStarting;
      BOOL _pictureInPicturePaused;
      BOOL _pictureInPictureRestoring;
-@@ -289,6 +290,7 @@ - (void)viewDidLoad
+@@ -289,6 +291,7 @@ - (void)viewDidLoad
  #if !TARGET_OS_TV
  - (void)insertAbsoluteStreamScrollView {
      _scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
@@ -2880,7 +3590,7 @@ index 9f54cd4..e31b592 100644
      _scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
      _scrollView.showsHorizontalScrollIndicator = NO;
      _scrollView.showsVerticalScrollIndicator = NO;
-@@ -694,13 +696,6 @@ - (void)readLiveMacOutputs {
+@@ -694,13 +697,6 @@ - (void)readLiveMacOutputs {
      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
          NSError *displayError = nil;
          PLWindowsSuperScreenState *detected = [session windowsSuperScreen:&displayError];
@@ -2894,7 +3604,7 @@ index 9f54cd4..e31b592 100644
          if (!detected && displayError) {
              Log(LOG_W, @"Live Windows display query failed: %@", displayError.localizedDescription);
          }
-@@ -718,7 +713,19 @@ - (void)readLiveMacOutputs {
+@@ -718,7 +714,19 @@ - (void)readLiveMacOutputs {
              if (canRestore) owner->_triedSavedWindowsPhysicalMode = YES;
              owner->_windowsSuperScreen = windows;
              owner->_liveMacOutputs = outputs;
@@ -2915,7 +3625,7 @@ index 9f54cd4..e31b592 100644
              if (owner->_streamMenuOpen && owner->_streamMenuTab == 0) [owner updateStreamMenuPage];
          });
      });
-@@ -732,12 +739,27 @@ - (void)switchLiveMacOutput:(PLLiveMacOutput *)target from:(PLLiveMacOutput *)cu
+@@ -732,12 +740,27 @@ - (void)switchLiveMacOutput:(PLLiveMacOutput *)target from:(PLLiveMacOutput *)cu
      __weak typeof(self) weakSelf = self;
      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
          NSArray<PLLiveMacOutput *> *outputs = [session capture:target.key from:current.key error:NULL];
@@ -2943,7 +3653,7 @@ index 9f54cd4..e31b592 100644
              if (owner->_streamMenuOpen && owner->_streamMenuTab == 0) [owner updateStreamMenuPage];
              if (!outputs && owner->_streamMenuOpen && owner.viewIfLoaded.window && !owner.presentedViewController) {
                  UIAlertController *alert = [UIAlertController alertControllerWithTitle:
-@@ -772,7 +794,19 @@ - (void)toggleWindowsSuperScreen {
+@@ -772,7 +795,19 @@ - (void)toggleWindowsSuperScreen {
              owner->_liveMacSwitchPending = NO;
              if (!owner->_streamMenuReady || session != owner->_streamMan.liveMacDisplays) return;
              owner->_windowsSuperScreen = current;
@@ -2964,7 +3674,7 @@ index 9f54cd4..e31b592 100644
              if (owner->_streamMenuOpen && owner->_streamMenuTab == 0) [owner updateStreamMenuPage];
              if (confirmed || !owner->_streamMenuOpen || owner.presentedViewController ||
                  !owner.viewIfLoaded.window) return;
-@@ -828,6 +862,12 @@ - (void)resizeWindowsPhysicalDisplay:(NSString *)output mode:(NSDictionary *)mod
+@@ -828,6 +863,12 @@ - (void)resizeWindowsPhysicalDisplay:(NSString *)output mode:(NSDictionary *)mod
                  owner.streamConfig.height = (int)confirmed.height;
                  owner->_draftVideoMode.width = (int)confirmed.width;
                  owner->_draftVideoMode.height = (int)confirmed.height;
@@ -2977,7 +3687,7 @@ index 9f54cd4..e31b592 100644
                  if (savePreference) {
                      [NSUserDefaults.standardUserDefaults setObject:@{@"output": output, @"mode": mode}
                                                              forKey:preference];
-@@ -957,7 +997,7 @@ - (UIButton *)windowsPhysicalDisplayButton {
+@@ -957,7 +998,7 @@ - (UIButton *)windowsPhysicalDisplayButton {
          option.state = selected ? UIMenuElementStateOn : UIMenuElementStateOff;
          [items addObject:option];
      }
@@ -2986,7 +3696,7 @@ index 9f54cd4..e31b592 100644
      UIButton *button = [self streamMenuButton:PLClientText(@"Resolution", @"分辨率")
          symbol:@"aspectratio" action:NULL];
      button.accessibilityIdentifier = @"piulink.stream.windows-physical-resolution";
-@@ -1158,7 +1198,7 @@ - (void)openStreamMenu {
+@@ -1158,7 +1199,7 @@ - (void)openStreamMenu {
      _streamMenuOpen = YES;
      StreamConfiguration *config = self.streamConfig;
      _draftVideoMode = (PLStreamMode){config.width, config.height, config.frameRate};
@@ -2995,7 +3705,7 @@ index 9f54cd4..e31b592 100644
      [_streamView resignFirstResponder];
      [self setNeedsUpdateOfPrefersPointerLocked];
  
-@@ -1254,6 +1294,13 @@ - (void)prepareStreamPictureInPicture:(BOOL)manual {
+@@ -1254,6 +1295,13 @@ - (void)prepareStreamPictureInPicture:(BOOL)manual {
      if (!layer || _pictureInPicture.contentSource.sampleBufferDisplayLayer == layer ||
          _pictureInPicture.isPictureInPictureActive || _pictureInPictureStarting) return;
  
@@ -3009,7 +3719,7 @@ index 9f54cd4..e31b592 100644
      AVPictureInPictureControllerContentSource *source =
          [[AVPictureInPictureControllerContentSource alloc] initWithSampleBufferDisplayLayer:layer playbackDelegate:self];
      _pictureInPicture = [[AVPictureInPictureController alloc] initWithContentSource:source];
-@@ -1273,23 +1320,31 @@ - (void)startStreamPictureInPicture {
+@@ -1273,23 +1321,31 @@ - (void)startStreamPictureInPicture {
          return;
      }
      _pictureInPictureStarting = YES;
@@ -3046,7 +3756,7 @@ index 9f54cd4..e31b592 100644
      if (controller.isPictureInPicturePossible) {
          NSLog(@"PiuLink starting manual picture in picture through AVKit");
          [controller startPictureInPicture];
-@@ -1300,13 +1355,18 @@ - (void)startPictureInPictureWhenReady:(AVPictureInPictureController *)controlle
+@@ -1300,13 +1356,18 @@ - (void)startPictureInPictureWhenReady:(AVPictureInPictureController *)controlle
          [self settlePictureInPictureStartFailure:controller];
          return;
      }
@@ -3066,7 +3776,7 @@ index 9f54cd4..e31b592 100644
      _pictureInPictureStarting = NO;
      _streamView.userInteractionEnabled = YES;
      [_streamMan.pictureInPictureRenderer setPictureInPictureActive:NO];
-@@ -1321,6 +1381,7 @@ - (void)settlePictureInPictureStartFailure:(AVPictureInPictureController *)contr
+@@ -1321,6 +1382,7 @@ - (void)settlePictureInPictureStartFailure:(AVPictureInPictureController *)contr
  - (void)discardManualPictureInPictureController:(AVPictureInPictureController *)controller {
      if (controller != _pictureInPicture || PLPictureInPictureOnBackground()) return;
      // The system can float full-screen video even when the inline-auto flag is off.
@@ -3074,7 +3784,7 @@ index 9f54cd4..e31b592 100644
      controller.delegate = nil;
      controller.contentSource = nil;
      _pictureInPicture = nil;
-@@ -1336,19 +1397,25 @@ - (void)showPictureInPictureError {
+@@ -1336,19 +1398,25 @@ - (void)showPictureInPictureError {
  }
  
  - (void)endStreamPictureInPicture {
@@ -3100,7 +3810,7 @@ index 9f54cd4..e31b592 100644
      [self closeStreamMenu];
      [_inactivityTimer invalidate];
      _inactivityTimer = nil;
-@@ -1357,26 +1424,36 @@ - (void)pictureInPictureControllerWillStartPictureInPicture:(AVPictureInPictureC
+@@ -1357,26 +1425,36 @@ - (void)pictureInPictureControllerWillStartPictureInPicture:(AVPictureInPictureC
  }
  
  - (void)pictureInPictureControllerDidStartPictureInPicture:(AVPictureInPictureController *)controller {
@@ -3137,7 +3847,7 @@ index 9f54cd4..e31b592 100644
      BOOL restoring = _pictureInPictureRestoring;
      _pictureInPictureRestoring = NO;
      NSLog(@"PiuLink picture in picture stopped (restoring: %@)", restoring ? @"yes" : @"no");
-@@ -1385,22 +1462,26 @@ - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureCon
+@@ -1385,22 +1463,26 @@ - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureCon
          return;
      }
      [self restoreStreamKeyboardFocus];
@@ -3167,7 +3877,7 @@ index 9f54cd4..e31b592 100644
      _pictureInPicturePaused = !playing;
      [_streamMan.pictureInPictureRenderer setPictureInPicturePaused:!playing];
      [controller invalidatePlaybackState];
-@@ -1408,7 +1489,7 @@ - (void)pictureInPictureController:(AVPictureInPictureController *)controller se
+@@ -1408,7 +1490,7 @@ - (void)pictureInPictureController:(AVPictureInPictureController *)controller se
  }
  
  - (BOOL)pictureInPictureControllerIsPlaybackPaused:(AVPictureInPictureController *)controller {
@@ -3176,16 +3886,33 @@ index 9f54cd4..e31b592 100644
  }
  
  - (CMTimeRange)pictureInPictureControllerTimeRangeForPlayback:(AVPictureInPictureController *)controller {
-@@ -1487,6 +1568,8 @@ - (void)willMoveToParentViewController:(UIViewController *)parent {
+@@ -1477,6 +1559,7 @@ - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
+ - (void)willMoveToParentViewController:(UIViewController *)parent {
+     // Only cleanup when we're being destroyed
+     if (parent == nil) {
++        _stopped = YES;
+ #if !TARGET_OS_TV
+         [self endStreamPictureInPicture];
+ #endif
+@@ -1487,7 +1570,11 @@ - (void)willMoveToParentViewController:(UIViewController *)parent {
              [_inactivityTimer invalidate];
              _inactivityTimer = nil;
          }
 +        [_statsUpdateTimer invalidate];
 +        _statsUpdateTimer = nil;
          [[NSNotificationCenter defaultCenter] removeObserver:self];
++        _streamMan = nil;
++        _controllerSupport = nil;
      }
  }
-@@ -1573,6 +1656,7 @@ - (void) returnToMainFrame {
+ 
+@@ -1568,11 +1655,13 @@ - (void)updateOverlayText:(NSString*)text {
+ }
+ 
+ - (void) returnToMainFrame {
++    _stopped = YES;
+     // Reset display mode back to default
+     [self updatePreferredDisplayMode:NO];
      
  #if !TARGET_OS_TV
      [self endStreamPictureInPicture];
@@ -3193,7 +3920,7 @@ index 9f54cd4..e31b592 100644
      [_streamMan.sessionMicrophone stop];
      _streamMenuReady = NO;
      _streamMenuHandle.hidden = YES;
-@@ -1580,7 +1664,10 @@ - (void) returnToMainFrame {
+@@ -1580,7 +1669,10 @@ - (void) returnToMainFrame {
  #endif
      [_statsUpdateTimer invalidate];
      _statsUpdateTimer = nil;
@@ -3205,7 +3932,7 @@ index 9f54cd4..e31b592 100644
      [self.navigationController popToRootViewControllerAnimated:YES];
  }
  
-@@ -1589,6 +1676,7 @@ - (void)applicationWillResignActive:(NSNotification *)notification {
+@@ -1589,6 +1681,7 @@ - (void)applicationWillResignActive:(NSNotification *)notification {
  #if !TARGET_OS_TV
      if (notification.object != self.viewIfLoaded.window.windowScene ||
          _pictureInPictureStarting || _pictureInPicture.isPictureInPictureActive) return;
@@ -3213,7 +3940,44 @@ index 9f54cd4..e31b592 100644
  #endif
      if (_inactivityTimer != nil) {
          [_inactivityTimer invalidate];
-@@ -1709,8 +1797,17 @@ - (void)connectionTerminated:(int)errorCode {
+@@ -1675,23 +1768,27 @@ - (void)edgeSwiped {
+ 
+ - (void) connectionStarted {
+     Log(LOG_I, @"Connection started");
++    __weak typeof(self) weakSelf = self;
+     dispatch_async(dispatch_get_main_queue(), ^{
++        typeof(self) strongSelf = weakSelf;
++        if (!strongSelf || strongSelf->_stopped) return;
+         // Leave the spinner spinning until it's obscured by
+         // the first frame of video.
+-        self->_stageLabel.hidden = YES;
+-        self->_tipLabel.hidden = YES;
++        strongSelf->_stageLabel.hidden = YES;
++        strongSelf->_tipLabel.hidden = YES;
+         
+ #if !TARGET_OS_TV
+-        self->_streamMenuReady = YES;
+-        self->_streamMenuHandle.hidden = NO;
++        strongSelf->_streamMenuReady = YES;
++        strongSelf->_streamMenuHandle.hidden = NO;
+ #endif
+-        [self->_streamView showOnScreenControls];
++        [strongSelf->_streamView showOnScreenControls];
+         
+-        [self->_controllerSupport connectionEstablished];
++        [strongSelf->_controllerSupport connectionEstablished];
+         
+-        if (self->_settings.statsOverlay) {
+-            self->_statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0f
+-                                                                       target:self
++        if (strongSelf->_settings.statsOverlay) {
++            [strongSelf->_statsUpdateTimer invalidate];
++            strongSelf->_statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0f
++                                                                       target:strongSelf
+                                                                      selector:@selector(updateStatsOverlay)
+                                                                      userInfo:nil
+                                                                       repeats:YES];
+@@ -1709,8 +1806,17 @@ - (void)connectionTerminated:(int)errorCode {
      unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
      
      dispatch_async(dispatch_get_main_queue(), ^{
@@ -3231,7 +3995,7 @@ index 9f54cd4..e31b592 100644
          
          NSString* title;
          NSString* message;
-@@ -1777,7 +1874,13 @@ - (void)connectionTerminated:(int)errorCode {
+@@ -1777,7 +1883,13 @@ - (void)connectionTerminated:(int)errorCode {
          [conTermAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
              [self returnToMainFrame];
          }]];
@@ -3246,7 +4010,7 @@ index 9f54cd4..e31b592 100644
      });
  
      [_streamMan stopStream];
-@@ -1803,8 +1906,14 @@ - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFla
+@@ -1803,8 +1915,14 @@ - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFla
      unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
  
      dispatch_async(dispatch_get_main_queue(), ^{
@@ -3261,7 +4025,7 @@ index 9f54cd4..e31b592 100644
          
          NSString* message = [NSString stringWithFormat:@"%s failed with error %d", stageName, errorCode];
          if (portTestFlags != 0) {
-@@ -1823,7 +1932,13 @@ - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFla
+@@ -1823,7 +1941,13 @@ - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFla
          [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
              [self returnToMainFrame];
          }]];
@@ -3276,7 +4040,7 @@ index 9f54cd4..e31b592 100644
      });
      
      [_streamMan stopStream];
-@@ -1843,7 +1958,13 @@ - (void) launchFailed:(NSString*)message {
+@@ -1843,7 +1967,13 @@ - (void) launchFailed:(NSString*)message {
          [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
              [self returnToMainFrame];
          }]];

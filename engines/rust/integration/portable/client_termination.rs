@@ -1,8 +1,8 @@
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Condvar, LazyLock, Mutex,
 };
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
 
 type Callback = unsafe extern "C" fn(i32);
 
@@ -11,28 +11,33 @@ struct State {
     reason: Option<i32>,
     streaming: bool,
     worker: Option<JoinHandle<()>>,
+    active_thread: Option<ThreadId>,
 }
 
 struct Termination {
     interrupted: AtomicBool,
-    state: Mutex<State>,
+    inner: Arc<(Mutex<State>, Condvar)>,
 }
 
 impl Termination {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             interrupted: AtomicBool::new(false),
-            state: Mutex::new(State {
-                callback: None,
-                reason: None,
-                streaming: false,
-                worker: None,
-            }),
+            inner: Arc::new((
+                Mutex::new(State {
+                    callback: None,
+                    reason: None,
+                    streaming: false,
+                    worker: None,
+                    active_thread: None,
+                }),
+                Condvar::new(),
+            )),
         }
     }
 
     fn arm(&self, callback: Callback) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert!(state.worker.is_none());
         state.callback = Some(callback);
         state.reason = None;
@@ -41,23 +46,36 @@ impl Termination {
     }
 
     fn signal(&self, reason: i32) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if self.interrupted() || state.worker.is_some() {
+        let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.interrupted() || state.worker.is_some() || state.active_thread.is_some() {
             return true;
         }
         let Some(callback) = state.callback else {
             return true;
         };
         let reason = *state.reason.get_or_insert(reason);
+        let inner = Arc::clone(&self.inner);
         // A worker can enter LiStopConnection itself. Keep the lock until we
-        // publish its handle so that a concurrent drain can see it.
+        // publish its handle and thread id so that a concurrent drain waits for completion.
         let worker = thread::Builder::new()
             .name("AsyncTerm".to_owned())
-            .spawn(move || unsafe {
-                callback(reason);
+            .spawn(move || {
+                struct ActiveGuard(Arc<(Mutex<State>, Condvar)>);
+                impl Drop for ActiveGuard {
+                    fn drop(&mut self) {
+                        let mut s = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+                        s.active_thread = None;
+                        self.0 .1.notify_all();
+                    }
+                }
+                let _guard = ActiveGuard(inner);
+                unsafe {
+                    callback(reason);
+                }
             });
         match worker {
             Ok(worker) => {
+                state.active_thread = Some(worker.thread().id());
                 state.worker = Some(worker);
                 true
             }
@@ -77,8 +95,9 @@ impl Termination {
     }
 
     fn drain(&self) {
+        let current_id = thread::current().id();
         let worker = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
             state.callback = None;
             state.streaming = false;
             state.worker.take()
@@ -86,23 +105,31 @@ impl Termination {
         // Joining ourselves would deadlock callers which stop from the
         // termination callback. Such a callback already owns its reason.
         if let Some(worker) = worker {
-            if worker.thread().id() != thread::current().id() {
+            if worker.thread().id() != current_id {
                 let _ = worker.join();
+                return;
             }
+            return;
+        }
+        // If AsyncTerm already popped its own JoinHandle via self-drain,
+        // other threads must still wait until AsyncTerm finishes callback(reason).
+        let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        while state.active_thread.is_some_and(|id| id != current_id) {
+            state = self.inner.1.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
 
     fn streaming(&self) {
-        self.state.lock().unwrap().streaming = true;
+        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).streaming = true;
     }
 
     fn can_quit_app(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         state.streaming && state.reason.unwrap_or(0) == 0
     }
 }
 
-static TERMINATION: Termination = Termination::new();
+static TERMINATION: LazyLock<Termination> = LazyLock::new(Termination::new);
 
 #[no_mangle]
 pub extern "C" fn pl_client_termination_arm(callback: Callback) {
@@ -160,7 +187,7 @@ mod tests {
     use std::time::Duration;
 
     static RESULTS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-    static SELF_STOP: Termination = Termination::new();
+    static SELF_STOP: LazyLock<Termination> = LazyLock::new(Termination::new);
     static SELF_FINISHED: Mutex<Option<Sender<i32>>> = Mutex::new(None);
 
     unsafe extern "C" fn log(reason: i32) {

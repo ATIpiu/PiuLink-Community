@@ -254,9 +254,24 @@ private struct AudioCapture {
             handler.resume()
             return handler
         }
+        var stdinWatch: DispatchSourceRead?
+        var stdinStat = stat()
+        if fstat(STDIN_FILENO, &stdinStat) == 0 && (stdinStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO) {
+            let source = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: .global())
+            source.setEventHandler {
+                var byte: UInt8 = 0
+                let n = read(STDIN_FILENO, &byte, 1)
+                if n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN) {
+                    notify.yield(nil)
+                }
+            }
+            source.resume()
+            stdinWatch = source
+        }
         defer {
             notify.finish()
             handlers.forEach { $0.cancel() }
+            stdinWatch?.cancel()
         }
 
         try await stream.startCapture()

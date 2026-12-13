@@ -215,6 +215,24 @@ impl SwitchRequest {
     }
 }
 
+pub(crate) struct StoppingSession(Option<Active>);
+
+impl StoppingSession {
+    pub(crate) fn join(mut self) {
+        if let Some(active) = self.0.take() {
+            active.stop();
+        }
+    }
+}
+
+impl Drop for StoppingSession {
+    fn drop(&mut self) {
+        if let Some(active) = self.0.take() {
+            active.stop();
+        }
+    }
+}
+
 impl Active {
     fn stop(self) {
         self.stop.store(true, Ordering::Release);
@@ -678,21 +696,28 @@ impl Sessions {
             })
     }
 
+    pub(crate) fn detach_disconnect(&self, id: Uuid) -> Option<StoppingSession> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        if !registry
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == id)
+        {
+            return None;
+        }
+        registry.last_launch = None;
+        registry
+            .active
+            .take()
+            .map(|active| StoppingSession(Some(active)))
+    }
+
     pub(crate) fn disconnect(&self, id: Uuid) -> bool {
-        let active = {
-            let mut registry = self.registry.lock().unwrap();
-            registry.reap();
-            if !registry
-                .active
-                .as_ref()
-                .is_some_and(|active| active.id == id)
-            {
-                return false;
-            }
-            registry.last_launch = None;
-            registry.active.take().unwrap()
+        let Some(stopping) = self.detach_disconnect(id) else {
+            return false;
         };
-        active.stop();
+        stopping.join();
         true
     }
 
@@ -743,6 +768,7 @@ impl Sessions {
             "encrypted RTSP required"
         );
         let fingerprint: [u8; 32] = Sha256::digest(&key[..]).into();
+        let audio_channels = audio::supported_channels(&self.capture, self.headless);
         self.drain_stopping();
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
@@ -850,7 +876,7 @@ impl Sessions {
             resumable: resumable.clone(),
             codecs: self.codecs,
             hdr,
-            audio_channels: audio::supported_channels(&self.capture, self.headless),
+            audio_channels,
             capture_state: capture_state.clone(),
             switch_requests,
             key,
@@ -896,54 +922,70 @@ impl Sessions {
         Ok(rtsp_port)
     }
 
-    pub(crate) fn cancel(&self, owner: &[u8]) -> bool {
-        let active = {
-            let mut registry = self.registry.lock().unwrap();
-            registry.reap();
-            if let Some(active) = &registry.active {
-                if active.owner != owner {
-                    return false;
-                }
-                registry.last_launch = None;
-                registry.active.take()
-            } else {
-                if registry.last_launch.as_ref().is_some_and(|previous| {
-                    previous.resumable.load(Ordering::Acquire) && previous.owner != owner
-                }) {
-                    return false;
-                }
-                registry.last_launch = None;
-                None
+    pub(crate) fn detach_cancel(&self, owner: &[u8]) -> Option<Option<StoppingSession>> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        if let Some(active) = &registry.active {
+            if active.owner != owner {
+                return None;
             }
+            registry.last_launch = None;
+            Some(
+                registry
+                    .active
+                    .take()
+                    .map(|active| StoppingSession(Some(active))),
+            )
+        } else {
+            if registry.last_launch.as_ref().is_some_and(|previous| {
+                previous.resumable.load(Ordering::Acquire) && previous.owner != owner
+            }) {
+                return None;
+            }
+            registry.last_launch = None;
+            Some(None)
+        }
+    }
+
+    pub(crate) fn cancel(&self, owner: &[u8]) -> bool {
+        let Some(stopping) = self.detach_cancel(owner) else {
+            return false;
         };
-        if let Some(active) = active {
-            active.stop();
+        if let Some(stopping) = stopping {
+            stopping.join();
         }
         true
     }
 
-    pub(crate) fn stop_clients(&self, revoked: impl Fn(&[u8]) -> bool) {
-        let active = {
-            let mut registry = self.registry.lock().unwrap();
-            if registry
-                .last_launch
-                .as_ref()
-                .is_some_and(|launch| revoked(&launch.owner))
-            {
-                registry.last_launch = None;
-            }
-            if registry
+    pub(crate) fn detach_stop_clients(
+        &self,
+        revoked: impl Fn(&[u8]) -> bool,
+    ) -> Option<StoppingSession> {
+        let mut registry = self.registry.lock().unwrap();
+        if registry
+            .last_launch
+            .as_ref()
+            .is_some_and(|launch| revoked(&launch.owner))
+        {
+            registry.last_launch = None;
+        }
+        if registry
+            .active
+            .as_ref()
+            .is_some_and(|session| revoked(&session.owner))
+        {
+            registry
                 .active
-                .as_ref()
-                .is_some_and(|session| revoked(&session.owner))
-            {
-                registry.active.take()
-            } else {
-                None
-            }
-        };
-        if let Some(active) = active {
-            active.stop();
+                .take()
+                .map(|active| StoppingSession(Some(active)))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn stop_clients(&self, revoked: impl Fn(&[u8]) -> bool) {
+        if let Some(stopping) = self.detach_stop_clients(revoked) {
+            stopping.join();
         }
     }
 
