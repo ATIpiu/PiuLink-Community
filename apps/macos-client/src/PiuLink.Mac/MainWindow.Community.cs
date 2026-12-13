@@ -63,17 +63,28 @@ public sealed partial class MainWindow
 
     private async Task ExportDiagnoseSkillAsync()
     {
-        var file = await StorageProvider.SaveFilePickerAsync(new Avalonia.Platform.Storage.FilePickerSaveOptions
+        try
         {
-            Title = "导出 PiuLink AI 诊断 Skill 包",
-            SuggestedFileName = PiuLink.Diagnostics.DiagnosticSkillExporter.DefaultFileName,
-            DefaultExtension = "zip",
-            FileTypeChoices = [new Avalonia.Platform.Storage.FilePickerFileType("ZIP 压缩包") { Patterns = ["*.zip"] }],
-        });
-        if (file?.TryGetLocalPath() is { } destination)
+            using var file = await StorageProvider.SaveFilePickerAsync(new Avalonia.Platform.Storage.FilePickerSaveOptions
+            {
+                Title = "导出 PiuLink AI 诊断 Skill 包",
+                SuggestedFileName = PiuLink.Diagnostics.DiagnosticSkillExporter.DefaultFileName,
+                DefaultExtension = "zip",
+                FileTypeChoices = [new Avalonia.Platform.Storage.FilePickerFileType("ZIP 压缩包") { Patterns = ["*.zip"] }],
+            });
+            if (file is null) return;
+            await using (var stream = await file.OpenWriteAsync())
+            {
+                if (stream.CanSeek) stream.SetLength(0);
+                PiuLink.Diagnostics.DiagnosticSkillExporter.ExportZip(stream);
+                await stream.FlushAsync();
+            }
+            string displayName = file.TryGetLocalPath() is { } destination ? Path.GetFileName(destination) : file.Name;
+            status.Text = $"已导出诊断 Skill 包：{displayName}";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            PiuLink.Diagnostics.DiagnosticSkillExporter.ExportZip(destination);
-            status.Text = $"已导出诊断 Skill 包：{Path.GetFileName(destination)}";
+            status.Text = "导出诊断 Skill 包失败：" + error.Message;
         }
     }
 

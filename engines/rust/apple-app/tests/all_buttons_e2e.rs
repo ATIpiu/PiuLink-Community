@@ -3,7 +3,7 @@ use piulink_apple_app::c_abi::{
     pl_apple_app_create, pl_apple_app_destroy, pl_apple_app_dispatch_ios_json,
     pl_apple_app_dispatch_mac_json, pl_apple_app_free_string, pl_apple_app_state_json,
 };
-use piulink_apple_app::state::{AuthorizedDevice, PendingApproval};
+use piulink_apple_app::state::{AuthorizedDevice, DiscoveredHost, DisplayOption, PendingApproval};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
@@ -44,10 +44,13 @@ fn extract_quoted_tokens(src: &str, prefix: &str, quote: char) -> BTreeSet<Strin
 
 fn make_payload_for_mac_action(action: &str, dev_id: &str, route_id: &str) -> Value {
     match action {
-        "select" | "toggle-favorite" | "remove" => json!({ "id": dev_id }),
-        "save-new" | "save-found" | "paste" => {
+        "select" | "remove" => json!({ "id": dev_id }),
+        "toggle-favorite" => json!({ "app": "Desktop" }),
+        "save-new" => {
             json!({ "name": "Studio Mac", "address": "192.168.1.50", "port": "48989" })
         }
+        "save-found" => json!({ "index": "0" }),
+        "paste" => json!({}),
         "save-remark" => json!({ "id": dev_id, "remark": "主力开发机" }),
         "save-address" => json!({ "id": dev_id, "address": "192.168.1.55:48989" }),
         "route-add" => {
@@ -57,7 +60,7 @@ fn make_payload_for_mac_action(action: &str, dev_id: &str, route_id: &str) -> Va
         "rename-route" | "route-rename" => {
             json!({ "routeId": route_id, "label": "高速直连" })
         }
-        "use-history" => json!({ "address": "192.168.1.55:48989" }),
+        "use-history" => json!({ "index": "0" }),
         "select-display" => json!({ "displayId": "display-1" }),
         "save-settings" | "pick-engine" => json!({ "enginePath": "/usr/local/bin/piulink" }),
         "save-custom-port" => json!({ "port": 49010 }),
@@ -116,7 +119,21 @@ fn seed_controller(ctrl: &mut AppleAppController) -> (String, String) {
     let dev_id = ctrl.state.selected_device_id.clone().unwrap();
     let mac_res = ctrl.dispatch_mac_action("save-wake-mac", &json!({ "mac": "11:22:33:44:55:66" }));
     assert!(mac_res.ok);
+    let route_res = ctrl.dispatch_mac_action(
+        "route-add",
+        &json!({ "label": "Tailscale", "address": "100.64.0.10:48989", "useP2p": false }),
+    );
+    assert!(route_res.ok);
     let route_id = ctrl.state.devices[0].routes[0].id.clone();
+    ctrl.state.discovered.push(DiscoveredHost {
+        name: "LAN Mac Studio".into(),
+        address: "192.168.1.88:48989".into(),
+    });
+    ctrl.state.displays.push(DisplayOption {
+        id: "display-1".into(),
+        label: "Built-in Retina".into(),
+        selected: false,
+    });
     ctrl.state.host_settings.authorized_devices.push(AuthorizedDevice {
         id: "auth-dev-1".into(),
         key: "auth-dev-1".into(),
@@ -314,16 +331,75 @@ fn security_and_regression_invariants_hold() {
     assert!(ctrl.dispatch_live_or_host_cmd("create-virtual", &json!({ "fps": 240 })).ok);
     assert!(!ctrl.dispatch_live_or_host_cmd("create-virtual", &json!({ "fps": 241 })).ok);
 
-    // 5. Revoking trust preserves pairing.
+    // 5. Revoking trust by fingerprint (as MatteWorkspace.html sends) preserves pairing.
     assert!(ctrl
-        .dispatch_mac_action("host-trusted-revoke", &json!({ "id": "auth-dev-1" }))
+        .dispatch_mac_action("host-trusted-revoke", &json!({ "id": "fp-auth-dev-1" }))
         .ok);
     assert_eq!(ctrl.state.host_settings.authorized_devices.len(), 1);
     assert!(!ctrl.state.host_settings.authorized_devices[0].trusted);
+    assert!(ctrl.state.host_trusted.trusted.is_empty());
 
-    // 6. Wake sets both status and toast.
+    // 5b. Virtual display ID allocation never collides after removal, and hex/decimal remove both work.
+    assert!(ctrl.dispatch_live_or_host_cmd("remove-vdd", &json!({ "val": "10" })).ok);
+    assert!(ctrl.dispatch_live_or_host_cmd("create-virtual", &json!({ "fps": 120 })).ok);
+    let ids: Vec<u32> = ctrl.state.host_settings.virtual_displays.iter().map(|v| v.id).collect();
+    assert_eq!(ids, vec![11, 12]);
+    assert!(ctrl.dispatch_live_or_host_cmd("remove-virtual", &json!({ "val": format!("{:064x}", 11) })).ok);
+    assert_eq!(ctrl.state.host_settings.virtual_displays.iter().map(|v| v.id).collect::<Vec<_>>(), vec![12]);
+    assert_eq!(ctrl.state.live_stream.outputs.len(), 1);
+
+    // 5c. save-settings persists all stream fields & save-custom-port rejects invalid enabled string.
+    assert!(ctrl.dispatch_mac_action("save-settings", &json!({
+        "draft": {
+            "resolution": "2560x1440",
+            "fps": 120,
+            "bitrate": 45000,
+            "bitrateMode": "quality",
+            "hostGamepad": "ds5",
+            "hostMicrophone": "wasapi",
+            "hdr": true,
+            "sharedRust": false
+        }
+    })).ok);
+    assert_eq!(ctrl.state.stream.resolution, "2560x1440");
+    assert_eq!(ctrl.state.stream.fps, "120");
+    assert_eq!(ctrl.state.stream.bitrate, 45000);
+    assert_eq!(ctrl.state.stream.bitrate_mode, "quality");
+    assert_eq!(ctrl.state.stream.host_gamepad, "ds5");
+    assert_eq!(ctrl.state.stream.host_microphone, "wasapi");
+    assert!(ctrl.state.stream.hdr);
+    assert!(!ctrl.state.stream.shared_rust);
+    assert!(!ctrl.dispatch_mac_action("save-custom-port", &json!({ "enabled": true, "port": "abc" })).ok);
+
+    // 5d. host-invite-disable clears invite_link; user reducedMotion survives system toggle.
+    assert!(ctrl.dispatch_mac_action("host-invite-enable", &json!({})).ok);
+    assert!(ctrl.state.host_settings.invite_link.is_some());
+    assert!(ctrl.dispatch_mac_action("host-invite-disable", &json!({})).ok);
+    assert!(ctrl.state.host_settings.invite_link.is_none());
+    assert!(ctrl.dispatch_mac_action("appearance", &json!({ "key": "reducedMotion", "value": true })).ok);
+    assert!(ctrl.dispatch_mac_action("appearance", &json!({ "key": "systemReducedMotion", "value": false })).ok);
+    assert!(ctrl.state.reduced_motion);
+
+    // 5e. format_ssh_url rejects invite links & expanded IPv6 loopback; save-remark updates display name.
+    assert!(AppleAppController::format_ssh_url("https://atipiu.org/piulink/join#abc").is_none());
+    assert!(AppleAppController::format_ssh_url("0:0:0:0:0:0:0:1").is_none());
+    assert!(ctrl.dispatch_mac_action("save-remark", &json!({ "remark": "我的工作站" })).ok);
+    assert_eq!(ctrl.state.selected.as_ref().unwrap().name, "我的工作站");
+    assert!(ctrl.dispatch_mac_action("save-remark", &json!({ "remark": "" })).ok);
+    assert_eq!(ctrl.state.selected.as_ref().unwrap().name, "Seed Mac");
+
+    // 5f. iOS removeComputer syncs selected projection cleanly.
+    let mut ios = AppleAppController::new(true);
+    let (ios_dev_id, _) = seed_controller(&mut ios);
+    assert!(ios.dispatch_ios_command("removeComputer", &json!({ "id": ios_dev_id })).ok);
+    assert!(ios.state.selected.is_none());
+
+    // 6. Wake sets both status and toast and closes context menu.
+    assert!(ctrl.dispatch_mac_action("menu", &json!({ "x": 100, "y": 100 })).ok);
+    assert!(ctrl.state.menu.is_some());
     let wake_res = ctrl.dispatch_mac_action("wake", &json!({}));
     assert!(wake_res.ok);
+    assert!(ctrl.state.menu.is_none());
     assert!(ctrl.state.toast.as_deref().unwrap_or("").contains("唤醒包"));
 
     // 7. iOS openExternalUrl rejects javascript:/file:// schemes.

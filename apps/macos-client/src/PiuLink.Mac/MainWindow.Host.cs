@@ -254,6 +254,12 @@ public sealed partial class MainWindow
                 "trust" => "trust",
                 _ => "deny",
             };
+            if (mapped == "trust" && (!syncDeviceAccess() || hasAccessPassword()))
+            {
+                await pollAccessApproval();
+                RefreshHostState();
+                return;
+            }
             await host.DecideDeviceAccessAsync(approvalId, mapped, lifetime.Token);
             await refreshDeviceAccess();
             RefreshHostState();
@@ -782,9 +788,17 @@ public sealed partial class MainWindow
             if (snapshot is null && retained is null && (previous is not null || previousRetained is not null) && host.IsRunning && !closed)
                 Dispatcher.UIThread.Post(async () =>
                 {
-                    if (closed || !host.IsRunning) return;
-                    await host.RevokeUntrustedPairedDevicesAsync(lifetime.Token);
-                    if (!closed && host.IsRunning) await UpdateDeviceListAsync();
+                    try
+                    {
+                        if (closed || !host.IsRunning) return;
+                        await host.RevokeUntrustedPairedDevicesAsync(lifetime.Token);
+                        if (!closed && host.IsRunning) await UpdateDeviceListAsync();
+                    }
+                    catch (OperationCanceledException) when (closed || lifetime.IsCancellationRequested) { }
+                    catch (Exception error) when (error is IOException or InvalidOperationException or ObjectDisposedException)
+                    {
+                        await LocalLog.WriteAsync("Untrusted paired device cleanup failed: " + error.Message);
+                    }
                 });
         }
 
@@ -1461,7 +1475,11 @@ public sealed partial class MainWindow
         var languageCard = HostCard("界面语言", langBar, langStatus);
         var hostVersionText = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "0.1.23";
         var checkUpdateFromHost = new Button { Content = "检查更新" };
-        checkUpdateFromHost.Click += (_, _) => macWebUpdateButton?.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+        checkUpdateFromHost.Click += (_, _) =>
+        {
+            if (macWebUpdateButton is { IsEnabled: true } btn && !updateInProgress)
+                btn.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+        };
         var exportSkillFromHost = new Button { Content = "导出诊断 Skill" };
         exportSkillFromHost.Click += async (_, _) => await ExportDiagnoseSkillAsync();
         var versionUpdateCard = HostCard("版本与诊断支持",
@@ -1619,11 +1637,12 @@ public sealed partial class MainWindow
                     }
                     break;
                 case "set-password":
-                    if (host.IsRunning)
-                    {
-                        await SaveAccessAsync(true, string.IsNullOrWhiteSpace(value) ? null : value.Trim(), lifetime.Token);
-                        await refreshDeviceAccess();
-                    }
+                    if (!host.IsRunning)
+                        throw new InvalidOperationException("启动主机后才能设置连接密码。");
+                    if (value is not { Length: >= 8 and <= 128 } pwd || pwd.All(char.IsWhiteSpace) || pwd.Any(char.IsControl))
+                        throw new ArgumentException("密码须为 8 至 128 个字符，且不能全为空白或含控制字符。");
+                    await SaveAccessAsync(true, pwd, lifetime.Token);
+                    await refreshDeviceAccess();
                     break;
                 case "untrust-device":
                     if (host.IsRunning && !string.IsNullOrWhiteSpace(value))
@@ -1667,23 +1686,39 @@ public sealed partial class MainWindow
                     }
                     break;
                 case "create-vdd":
-                    if (host.IsRunning)
+                    if (!host.IsRunning)
+                        throw new InvalidOperationException("启动主机后才能创建虚拟屏幕。");
                     {
-                        await host.CreateVirtualDisplayAsync(1920, 1080, 60, lifetime.Token);
+                        var vddReply = await host.CreateVirtualDisplayAsync(1920, 1080, 60, lifetime.Token);
                         await UpdateCaptureDisplaysAsync();
+                        if (!vddReply.Ok)
+                            throw new IOException(!vddReply.Available
+                                ? HostVirtualDisplayUnavailableMessage(vddReply.Reason)
+                                : vddReply.Error == "display_in_use"
+                                    ? "主机正在使用这块虚拟屏幕。请先切换屏幕或结束串流。"
+                                    : "主机未能创建虚拟屏幕，请刷新后重试。");
                     }
                     break;
                 case "remove-vdd":
-                    if (host.IsRunning && uint.TryParse(value, out var vddId))
+                    if (!host.IsRunning)
+                        throw new InvalidOperationException("启动主机后才能移除虚拟屏幕。");
+                    if (uint.TryParse(value, out var vddId))
                     {
-                        await host.RemoveVirtualDisplayAsync(vddId, lifetime.Token);
+                        var vddReply = await host.RemoveVirtualDisplayAsync(vddId, lifetime.Token);
                         await UpdateCaptureDisplaysAsync();
+                        if (!vddReply.Ok)
+                            throw new IOException(!vddReply.Available
+                                ? HostVirtualDisplayUnavailableMessage(vddReply.Reason)
+                                : vddReply.Error == "display_in_use"
+                                    ? "主机正在使用这块虚拟屏幕。请先切换屏幕或结束串流。"
+                                    : "主机未能移除虚拟屏幕，请刷新后重试。");
                     }
                     break;
                 case "disconnect-stream":
                     await DisconnectSessionAsync();
                     break;
                 case "mic-settings":
+                    OpenWebModal("");
                     OpenSection(deviceSection, microphone.View);
                     break;
                 case "toggle-public-direct":
@@ -1719,6 +1754,7 @@ public sealed partial class MainWindow
                     if (host.IsRunning) await ShowMacHostPasswordAsync(host);
                     break;
                 case "send-files":
+                    OpenWebModal("");
                     OpenSection(networkSection, filesCard);
                     break;
                 case "open-inbox":
@@ -1734,9 +1770,11 @@ public sealed partial class MainWindow
                     }
                     break;
                 case "open-logs":
+                    OpenWebModal("");
                     OpenSection(preferencesSection, logCard);
                     break;
                 case "open-console":
+                    OpenWebModal("");
                     OpenSection(overviewSection);
                     break;
             }

@@ -967,8 +967,16 @@ internal sealed class MacHostRuntime : IDisposable
     private async Task<MacHostVirtualDisplayState> RequestVirtualDisplaysAsync(Func<Guid, string> command,
         CancellationToken cancellationToken)
     {
-        var reply = await RequestAdminAsync<MacHostVirtualDisplayState>(VirtualDisplaysReplyPrefix, command,
-            TimeSpan.FromSeconds(9), cancellationToken).ConfigureAwait(false);
+        MacHostVirtualDisplayState reply;
+        try
+        {
+            reply = await RequestAdminAsync<MacHostVirtualDisplayState>(VirtualDisplaysReplyPrefix, command,
+                TimeSpan.FromSeconds(9), cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException error)
+        {
+            throw new IOException("等待主机响应虚拟屏幕操作超时。", error);
+        }
         if (reply.Displays is not { Length: <= 4 } screens ||
             screens.Any(screen => screen is null || screen.Id == 0 || screen.Width is < 320 or > 3840 ||
                 screen.Height is < 240 or > 2160 || screen.Fps is < 24 or > 240) ||

@@ -88,6 +88,7 @@ public sealed partial class MainWindow : Window
     private Guid? activeScopedRequest;
     private bool closingCleanupDone;
     private bool closingInProgress;
+    private bool updateInProgress;
     private sealed record DisplayChoice(string? Id, string Label)
     {
         public override string ToString() => Label;
@@ -206,18 +207,21 @@ public sealed partial class MainWindow : Window
         };
         chooseBase.Click += async (_, _) => await ChooseUpdateBaseAsync();
         updateButton.Click += async (_, _) => {
+            if (updateInProgress) return;
+            updateInProgress = true;
             updateButton.IsEnabled = false;
             chooseBase.IsEnabled = false;
             openUpdateButton.IsEnabled = false;
             try {
                 var channel = PiuLink.Updates.ReleaseDownload.Channel(false);
-                if (offeredUpdate == null) {
+                var targetUpdate = offeredUpdate;
+                if (targetUpdate == null) {
                     preparedUpdatePath = null;
                     offeredUpdate = await PiuLink.Updates.ReleaseDownload.CheckAsync(channel);
                     status.Text = offeredUpdate == null ? "当前已是最新版本。" : $"发现 {offeredUpdate.Version} 版，可复用本机旧安装包。";
                 } else {
-                    var prepared = await PiuLink.Updates.ReleaseDownload.PrepareAsync(channel, offeredUpdate, previousInstaller);
-                    string preparedVersion = offeredUpdate.Version;
+                    var prepared = await PiuLink.Updates.ReleaseDownload.PrepareAsync(channel, targetUpdate, previousInstaller);
+                    string preparedVersion = targetUpdate.Version;
                     offeredUpdate = null;
                     previousInstaller = null;
                     preparedUpdatePath = prepared.Path;
@@ -234,6 +238,7 @@ public sealed partial class MainWindow : Window
                 status.Text = "更新未完成：" + error.Message;
             }
             finally {
+                updateInProgress = false;
                 chooseBase.IsVisible = offeredUpdate != null;
                 chooseBase.IsEnabled = true;
                 openUpdateButton.IsVisible = !string.IsNullOrWhiteSpace(preparedUpdatePath);
@@ -298,10 +303,13 @@ public sealed partial class MainWindow : Window
         Closing += async (_, e) =>
         {
             if (closingCleanupDone) return;
+            if (ShouldHideMacWindow(macMenuBarReady, e.CloseReason, e.IsProgrammatic)) return;
             if (activeClientStreamProcess is not { HasExited: false } && activeStreamEndpoint == null) return;
             e.Cancel = true;
             if (closingInProgress) return;
             closingInProgress = true;
+            var ep = activeStreamEndpoint;
+            var scopedReq = activeScopedRequest;
             try
             {
                 if (activeClientStreamProcess is { HasExited: false } proc)
@@ -310,15 +318,17 @@ public sealed partial class MainWindow : Window
                     try { proc.Kill(entireProcessTree: true); } catch { }
                     try { await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
                 }
-                if (activeStreamEndpoint is { } ep)
+                if (ep is not null)
                 {
                     try { await Engine().QuitAsync(ep, TimeSpan.FromSeconds(3), CancellationToken.None); }
                     catch (Exception ex) { await LocalLog.WriteAsync("Quit on close failed: " + ex.Message); }
                     try
                     {
                         using var closeCompanion = new HostCompanionClient();
-                        if (activeStreamControl != null) await closeCompanion.AbortAsync(activeStreamControl).WaitAsync(TimeSpan.FromSeconds(3));
-                        else if (activeScopedRequest != null) await closeCompanion.AbortAsync(ep, activeScopedRequest.Value.ToString()).WaitAsync(TimeSpan.FromSeconds(3));
+                        if (activeStreamControl is { } stillLiveControl)
+                            await closeCompanion.AbortAsync(stillLiveControl).WaitAsync(TimeSpan.FromSeconds(3));
+                        else if (scopedReq is { } reqId && activeScopedRequest == reqId)
+                            await closeCompanion.AbortAsync(ep, reqId.ToString()).WaitAsync(TimeSpan.FromSeconds(3));
                     }
                     catch (Exception ex) { await LocalLog.WriteAsync("Abort lease on close failed: " + ex.Message); }
                 }

@@ -742,7 +742,7 @@ typedef NS_ENUM(NSInteger, PiuLinkPillStyle) {
 // ============================================================================
 // Main Unified Native Stream Controller
 // ============================================================================
-@interface PiuLinkMacStreamBarController : NSObject <NSMenuDelegate>
+@interface PiuLinkMacStreamBarController : NSObject <NSMenuDelegate, NSWindowDelegate>
 @property(nonatomic, retain) NSWindow* preConnectWindow;
 @property(nonatomic, retain) PiuLinkHeaderBarView* preHeaderBar;
 @property(nonatomic, assign) PiuLinkCapsuleButton* preHeaderCancelBtn;
@@ -784,6 +784,9 @@ typedef NS_ENUM(NSInteger, PiuLinkPillStyle) {
 @property(nonatomic, assign) NSWindowLevel savedStreamLevel;
 @property(nonatomic, assign) BOOL appliedCompactState;
 @property(nonatomic, assign) BOOL menuCurrentlyOpen;
+@property(nonatomic, assign) BOOL fullscreenTransitionInFlight;
+@property(nonatomic, assign) BOOL pendingCompactAfterExitFullscreen;
+@property(nonatomic, assign) BOOL chromeCursorOverride;
 @property(nonatomic, assign) CFAbsoluteTime capsuleRevealUntil;
 
 + (instancetype)shared;
@@ -862,13 +865,16 @@ void applyCommandFromParent(NSString* cmd, id value) {
     } else if (c == "set-auto-bitrate") {
         bool enable = [value isKindOfClass:[NSNumber class]] ? [value boolValue] : true;
         if (enable) {
+            int ceiling = 20000;
             {
                 std::lock_guard<std::mutex> lock(gStateMutex);
                 gUiState.autoBitrate = true;
+                ceiling = gUiState.ceilingKbps > 0 ? gUiState.ceilingKbps : 20000;
                 syncRustStateLocked();
             }
             pl_client_stream_bitrate_request(0);
-            piulinkSendPiuLinkControl(2, 2);
+            piulinkSendPiuLinkControl(1, ceiling);
+            piulinkSendPiuLinkControl(3, 1);
             wakeCocoaEventLoop();
         }
     } else if (c == "set-mute" && [value isKindOfClass:[NSNumber class]]) {
@@ -1148,6 +1154,7 @@ void ipcLoop() {
     win.backgroundColor = plColorTitle();
     win.minSize = NSMakeSize(640, 420);
     win.releasedWhenClosed = NO;
+    win.delegate = self;
 
     NSView* root = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, winW, winH)] autorelease];
     root.wantsLayer = YES;
@@ -1235,9 +1242,11 @@ void ipcLoop() {
 }
 
 - (void)closePreConnectWindow {
+    self.activePressedButton = nil;
     if (self.preConnectWindow) {
         self.savedPreFrame = self.preConnectWindow.frame;
         self.hasSavedPreFrame = YES;
+        self.preConnectWindow.delegate = nil;
         [self.preConnectWindow orderOut:nil];
         [self.preConnectWindow close];
         self.preConnectWindow = nil;
@@ -1245,6 +1254,60 @@ void ipcLoop() {
         self.preHeaderCancelBtn = nil;
         self.preHostLabel = nil;
         self.preLoadingCard = nil;
+    }
+}
+
+- (void)windowWillClose:(NSNotification*)note {
+    if (note.object == self.preConnectWindow) {
+        [self onCancelPreConnect:nil];
+    }
+}
+
+- (void)onWindowDidEnterFullScreen:(NSNotification*)note {
+    if (note.object != self.attachedWindow) return;
+    self.fullscreenTransitionInFlight = NO;
+    self.pendingCompactAfterExitFullscreen = NO;
+    gFullscreenActive.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        gUiState.fullscreen = true;
+        gUiState.compact = false;
+        syncRustStateLocked();
+    }
+    sendActionJson("set-fullscreen", @"true");
+    [self layoutAndRefreshChrome];
+    [self triggerVideoViewportRecalc];
+}
+
+- (void)onWindowDidExitFullScreen:(NSNotification*)note {
+    if (note.object != self.attachedWindow) return;
+    self.fullscreenTransitionInFlight = NO;
+    gFullscreenActive.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        gUiState.fullscreen = false;
+        syncRustStateLocked();
+    }
+    sendActionJson("set-fullscreen", @"false");
+    BOOL enterCompact = self.pendingCompactAfterExitFullscreen;
+    self.pendingCompactAfterExitFullscreen = NO;
+    [self layoutAndRefreshChrome];
+    [self triggerVideoViewportRecalc];
+    if (enterCompact) {
+        [self applyCompactMode:YES];
+    }
+}
+
+- (void)restoreHiddenCursorIfNeeded {
+    if (!self.chromeCursorOverride || self.menuCurrentlyOpen) return;
+    bool showLocal = true;
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        showLocal = gUiState.localCursor;
+    }
+    self.chromeCursorOverride = NO;
+    if (!showLocal && !SDL_GetRelativeMouseMode()) {
+        SDL_ShowCursor(SDL_DISABLE);
     }
 }
 
@@ -1485,13 +1548,32 @@ void ipcLoop() {
 
 - (void)attachToSdlWindow:(SDL_Window*)sdlWindow {
     if (isHeadlessLoopbackMode() || !sdlWindow) return;
+    self.activePressedButton = nil;
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidEnterFullScreenNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidExitFullScreenNotification object:nil];
+    if (self.chromeRoot) {
+        [self.chromeRoot removeFromSuperview];
+        self.chromeRoot = nil;
+    }
     gAttachedSdlWindow = sdlWindow;
     NSWindow* nsWin = cocoaWindowFromSdl(sdlWindow);
     if (!nsWin) return;
 
     self.attachedWindow = nsWin;
     self.appliedCompactState = NO;
+    self.fullscreenTransitionInFlight = NO;
+    self.pendingCompactAfterExitFullscreen = NO;
+    self.chromeCursorOverride = NO;
     gCompactActive.store(false, std::memory_order_release);
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onWindowDidEnterFullScreen:)
+                                                 name:NSWindowDidEnterFullScreenNotification
+                                               object:nsWin];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onWindowDidExitFullScreen:)
+                                                 name:NSWindowDidExitFullScreenNotification
+                                               object:nsWin];
 
     BOOL isFs = ((nsWin.styleMask & NSWindowStyleMaskFullScreen) != 0) ||
                 ((SDL_GetWindowFlags(sdlWindow) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0);
@@ -1529,10 +1611,15 @@ void ipcLoop() {
 }
 
 - (void)detachFromSdlWindow {
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidEnterFullScreenNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidExitFullScreenNotification object:nil];
     gAttachedSdlWindow = nullptr;
     gCompactActive.store(false, std::memory_order_release);
     gFullscreenActive.store(false, std::memory_order_release);
     self.activePressedButton = nil;
+    self.fullscreenTransitionInFlight = NO;
+    self.pendingCompactAfterExitFullscreen = NO;
+    self.chromeCursorOverride = NO;
     if (self.localMouseMonitor) {
         [NSEvent removeMonitor:self.localMouseMonitor];
         self.localMouseMonitor = nil;
@@ -1825,7 +1912,9 @@ void ipcLoop() {
         if (type == NSEventTypeLeftMouseUp && self.activePressedButton != nil) {
             PiuLinkCapsuleButton* pressed = self.activePressedButton;
             self.activePressedButton = nil;
-            [pressed mouseUp:event];
+            if (pressed.window != nil) {
+                [pressed mouseUp:event];
+            }
             return nil;
         }
 
@@ -1848,17 +1937,21 @@ void ipcLoop() {
                     [btn setNeedsDisplay:YES];
                 }
             }
-            if (hitBtn != nil) {
-                SDL_ShowCursor(SDL_ENABLE);
-            } else if (evWin == self.attachedWindow && self.chromeRoot) {
+            BOOL overChrome = (hitBtn != nil);
+            if (!overChrome && evWin == self.attachedWindow && self.chromeRoot) {
                 NSPoint ptInRoot = [self.chromeRoot convertPoint:winPt fromView:nil];
-                if ((self.chromeRoot.headerBar && !self.chromeRoot.headerBar.isHidden &&
+                overChrome =
+                    (self.chromeRoot.headerBar && !self.chromeRoot.headerBar.isHidden &&
                      NSPointInRect(ptInRoot, self.chromeRoot.headerBar.frame)) ||
                     (self.chromeRoot.floatingCapsule && !self.chromeRoot.floatingCapsule.isHidden &&
                      self.chromeRoot.floatingCapsule.alphaValue > 0.15 &&
-                     NSPointInRect(ptInRoot, self.chromeRoot.floatingCapsule.frame))) {
-                    SDL_ShowCursor(SDL_ENABLE);
-                }
+                     NSPointInRect(ptInRoot, self.chromeRoot.floatingCapsule.frame));
+            }
+            if (overChrome) {
+                self.chromeCursorOverride = YES;
+                SDL_ShowCursor(SDL_ENABLE);
+            } else if (evWin == self.attachedWindow) {
+                [self restoreHiddenCursorIfNeeded];
             }
             if (type == NSEventTypeLeftMouseDragged && self.activePressedButton != nil) {
                 return nil;
@@ -1913,12 +2006,18 @@ void ipcLoop() {
     if (isHeadlessLoopbackMode() || !self.chromeRoot) return;
     if (gFullscreenActive.load(std::memory_order_relaxed) || gCompactActive.load(std::memory_order_relaxed)) {
         if (my <= 72) {
+            self.chromeCursorOverride = YES;
             SDL_ShowCursor(SDL_ENABLE);
             self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 3.5;
             [self layoutAndRefreshChrome];
+        } else {
+            [self restoreHiddenCursorIfNeeded];
         }
     } else if (my <= kHeaderHeightPt + 4) {
+        self.chromeCursorOverride = YES;
         SDL_ShowCursor(SDL_ENABLE);
+    } else {
+        [self restoreHiddenCursorIfNeeded];
     }
     (void)sdlWindow;
 }
@@ -1945,7 +2044,11 @@ void ipcLoop() {
         NSWindow* target = self.attachedWindow;
         if (!target || compact == self.appliedCompactState) return;
         if ((target.styleMask & NSWindowStyleMaskFullScreen) != 0 && compact) {
-            [target toggleFullScreen:nil];
+            self.pendingCompactAfterExitFullscreen = YES;
+            if (!self.fullscreenTransitionInFlight) {
+                self.fullscreenTransitionInFlight = YES;
+                [target toggleFullScreen:nil];
+            }
             return;
         }
         if (compact) {
@@ -1966,6 +2069,7 @@ void ipcLoop() {
             target.level = NSFloatingWindowLevel;
             [target setFrame:pipFrame display:YES animate:YES];
         } else {
+            self.pendingCompactAfterExitFullscreen = NO;
             self.appliedCompactState = NO;
             gCompactActive.store(false, std::memory_order_release);
             if (self.hasSavedStreamFrame) {
@@ -1984,12 +2088,21 @@ void ipcLoop() {
     if (isHeadlessLoopbackMode()) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSWindow* target = self.attachedWindow;
-        if (!target) return;
+        if (!target || self.fullscreenTransitionInFlight) return;
+        self.pendingCompactAfterExitFullscreen = NO;
         if (self.appliedCompactState) {
-            [self applyCompactMode:NO];
+            self.appliedCompactState = NO;
+            gCompactActive.store(false, std::memory_order_release);
+            target.level = NSNormalWindowLevel;
+            {
+                std::lock_guard<std::mutex> lock(gStateMutex);
+                gUiState.compact = false;
+                syncRustStateLocked();
+            }
         }
         BOOL isFs = (target.styleMask & NSWindowStyleMaskFullScreen) != 0;
         if (toggle || isFs != fullscreen) {
+            self.fullscreenTransitionInFlight = YES;
             self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 5.0;
             [target toggleFullScreen:nil];
         }
@@ -2081,13 +2194,16 @@ void ipcLoop() {
 
 - (void)onSelectAutoBitrate:(id)sender {
     (void)sender;
+    int ceiling = 20000;
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         gUiState.autoBitrate = true;
+        ceiling = gUiState.ceilingKbps > 0 ? gUiState.ceilingKbps : 20000;
         syncRustStateLocked();
     }
     pl_client_stream_bitrate_request(0);
-    piulinkSendPiuLinkControl(2, 2);
+    piulinkSendPiuLinkControl(1, ceiling);
+    piulinkSendPiuLinkControl(3, 1);
     sendActionJson("set-auto-bitrate", @YES);
     wakeCocoaEventLoop();
 }
@@ -2166,8 +2282,10 @@ void ipcLoop() {
 
 - (void)onToggleFullscreen:(id)sender {
     (void)sender;
-    [self applyFullscreenMode:YES toggle:YES];
-    sendActionJson("toggle-fullscreen", nil);
+    BOOL isFs = self.attachedWindow && ((self.attachedWindow.styleMask & NSWindowStyleMaskFullScreen) != 0);
+    BOOL targetFs = !isFs;
+    [self applyFullscreenMode:targetFs toggle:NO];
+    sendActionJson("set-fullscreen", targetFs ? @"true" : @"false");
 }
 
 - (void)onMinimize:(id)sender {
@@ -2186,10 +2304,12 @@ void ipcLoop() {
     (void)menu;
     self.menuCurrentlyOpen = NO;
     self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 2.5;
+    [self restoreHiddenCursorIfNeeded];
     wakeCocoaEventLoop();
 }
 
 - (void)onOpenMenu:(NSView*)anchorView {
+    self.chromeCursorOverride = YES;
     SDL_ShowCursor(SDL_ENABLE);
     MacStreamUiState snapshot;
     {
@@ -2546,6 +2666,18 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
                                       bool autoBitrateActive, int bitrateAck) {
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
+        if (targetKbps < 0) {
+            PlStreamBitrateState brState = {};
+            pl_client_stream_bitrate_state(&brState);
+            autoBitrateActive = gUiState.autoBitrate;
+            if (brState.applied_kbps >= 500) {
+                targetKbps = brState.applied_kbps;
+                bitrateAck = 1;
+            } else {
+                targetKbps = gUiState.autoBitrate ? gUiState.ceilingKbps : gUiState.bitrateKbps;
+                bitrateAck = 0;
+            }
+        }
         gTelemetry = {
             fps, renderedFps, receivedMbps, lossPercent, rttMs,
             hostMs, decodeMs, renderMs, targetKbps, autoBitrateActive, bitrateAck

@@ -1804,6 +1804,8 @@ public sealed partial class MainWindow
 
     private async Task ShowLinuxHostDiagnosticsWindowAsync()
     {
+        string logsText = await ReadLinuxHostLogsTextAsync();
+        if (closed) return;
         var contentBox = new TextBox
         {
             IsReadOnly = true,
@@ -1812,7 +1814,7 @@ public sealed partial class MainWindow
             FontFamily = new FontFamily("monospace"),
             FontSize = 12,
             MinHeight = 360,
-            Text = await ReadLinuxHostLogsTextAsync(),
+            Text = logsText,
         };
         var refreshBtn = new Button { Content = "刷新", MinHeight = 34 };
         var copyBtn = new Button { Content = "复制全部", Classes = { "connect" }, MinHeight = 34 };

@@ -301,23 +301,56 @@ pub fn format_manual_address(address: &str, port: &str) -> String {
     addr.to_owned()
 }
 
-/// Formats a valid RFC 3986 `ssh://` URL, properly bracketing IPv6 literals and stripping zone IDs.
+/// Formats a valid RFC 3986 `ssh://` URL, properly bracketing IPv6 literals, stripping ports & zone IDs.
 pub fn format_ssh_url(address: &str) -> Option<String> {
-    let trimmed = address.trim().trim_matches(['[', ']']);
-    if trimmed.is_empty() || trimmed.starts_with("127.") || trimmed == "::1" || trimmed.eq_ignore_ascii_case("localhost") {
+    let trimmed = address.trim();
+    if trimmed.is_empty() || trimmed.contains("://") {
         return None;
     }
-    let bare = trimmed.split('%').next().unwrap_or(trimmed);
-    if bare.is_empty() || bare.chars().any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '?' || c == '#' || c == '@') {
+    let host_only = if trimmed.starts_with('[') {
+        let close = trimmed.find(']')?;
+        let after = &trimmed[close + 1..];
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        &trimmed[1..close]
+    } else if let Some((h, p)) = trimmed.split_once(':') {
+        if p.contains(':') {
+            trimmed
+        } else {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            h
+        }
+    } else {
+        trimmed
+    };
+    let bare = host_only.split('%').next().unwrap_or(host_only).trim();
+    if bare.is_empty()
+        || bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
         return None;
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if ip.is_loopback() {
+            return None;
+        }
+        return Some(match ip {
+            IpAddr::V6(_) => format!("ssh://[{bare}]"),
+            IpAddr::V4(_) => format!("ssh://{bare}"),
+        });
     }
     if bare.contains(':') {
-        // Verify valid IPv6 literal before bracketing
-        bare.parse::<IpAddr>().ok()?;
-        Some(format!("ssh://[{bare}]"))
-    } else {
-        Some(format!("ssh://{bare}"))
+        return None;
     }
+    Some(format!("ssh://{bare}"))
 }
 
 /// Parses `"2560x1440@120"` or `"2560X1440@120"` case-insensitively with strict positivity validation.
@@ -387,11 +420,14 @@ pub fn valid_qr_invite_url_prefix(url_without_fragment: &str) -> bool {
 
 pub const MAC_WEB_ACTIONS: &[&str] = &[
     "about",
+    "answer-cancel",
     "answer-confirm",
     "answer-once",
     "answer-password",
     "appearance",
     "apps",
+    "back-routes",
+    "cancel-startup",
     "choose-update-base",
     "clear-logs",
     "close",
@@ -497,9 +533,14 @@ pub const MAC_LIVE_AND_HOST_CMDS: &[&str] = &[
     "remove-vdd",
     "remove-virtual",
     "request-input-access",
+    "save-host-port",
     "send-files",
     "set-auto-bitrate",
     "set-bitrate",
+    "set-language",
+    "set-mode",
+    "set-password",
+    "toggle-autostart",
     "toggle-compact",
     "toggle-cursor",
     "toggle-device",
@@ -508,6 +549,9 @@ pub const MAC_LIVE_AND_HOST_CMDS: &[&str] = &[
     "toggle-mic",
     "toggle-mute",
     "toggle-openssh",
+    "toggle-public-direct",
+    "toggle-session-guardian",
+    "toggle-silentstart",
     "toggle-super-screen",
     "view-current-password",
 ];
@@ -615,10 +659,14 @@ mod tests {
         assert_eq!(format_manual_address("192.168.1.10", "49000"), "192.168.1.10:49000");
 
         assert_eq!(format_ssh_url("fd00::1").as_deref(), Some("ssh://[fd00::1]"));
+        assert_eq!(format_ssh_url("[fd00::1]:48989").as_deref(), Some("ssh://[fd00::1]"));
         assert_eq!(format_ssh_url("fe80::1%5").as_deref(), Some("ssh://[fe80::1]"));
         assert_eq!(format_ssh_url("192.168.1.50").as_deref(), Some("ssh://192.168.1.50"));
+        assert_eq!(format_ssh_url("192.168.1.50:48989").as_deref(), Some("ssh://192.168.1.50"));
+        assert!(format_ssh_url("https://atipiu.org/piulink/join#abc").is_none());
         assert!(format_ssh_url("127.0.0.1").is_none());
         assert!(format_ssh_url("::1").is_none());
+        assert!(format_ssh_url("0:0:0:0:0:0:0:1").is_none());
     }
 
     #[test]
@@ -641,8 +689,8 @@ mod tests {
 
     #[test]
     fn all_macos_and_ios_buttons_are_registered_and_non_empty() {
-        assert_eq!(MAC_WEB_ACTIONS.len(), 93);
-        assert_eq!(MAC_LIVE_AND_HOST_CMDS.len(), 28);
+        assert_eq!(MAC_WEB_ACTIONS.len(), 96);
+        assert_eq!(MAC_LIVE_AND_HOST_CMDS.len(), 36);
         assert_eq!(IOS_WEB_COMMANDS.len(), 27);
         for action in MAC_WEB_ACTIONS {
             let c = CString::new(*action).unwrap();

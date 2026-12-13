@@ -18,6 +18,8 @@ pub struct RouteEntry {
 pub struct DeviceEntry {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub host_name: String,
     pub remark: String,
     pub address: String,
     pub favorite: bool,
@@ -387,8 +389,8 @@ pub struct StreamSettingsState {
     pub fps: String,
     pub bitrate: u32,
     pub bitrate_mode: String,
-    pub host_gamepad: bool,
-    pub host_microphone: bool,
+    pub host_gamepad: String,
+    pub host_microphone: String,
     pub codec: String,
     pub display_mode: String,
     pub audio_mode: String,
@@ -425,9 +427,9 @@ impl Default for StreamSettingsState {
             resolution: "1920x1080".into(),
             fps: "60".into(),
             bitrate: 20_000,
-            bitrate_mode: "auto".into(),
-            host_gamepad: true,
-            host_microphone: false,
+            bitrate_mode: "balanced".into(),
+            host_gamepad: "default".into(),
+            host_microphone: "auto".into(),
             codec: "auto".into(),
             display_mode: "windowed".into(),
             audio_mode: "stereo".into(),
@@ -479,6 +481,14 @@ pub struct AppleAppState {
     pub theme: String,
     pub transparent: bool,
     pub reduced_motion: bool,
+    #[serde(skip)]
+    pub user_transparent: bool,
+    #[serde(skip)]
+    pub system_reduce_transparency: bool,
+    #[serde(skip)]
+    pub user_reduced_motion: bool,
+    #[serde(skip)]
+    pub system_reduced_motion: bool,
     pub default_port: u16,
     pub custom_port: Option<u16>,
     pub input_address: Option<String>,
@@ -534,6 +544,10 @@ impl AppleAppState {
             theme: "system".into(),
             transparent: true,
             reduced_motion: false,
+            user_transparent: true,
+            system_reduce_transparency: false,
+            user_reduced_motion: false,
+            system_reduced_motion: false,
             default_port: 48989,
             custom_port: None,
             input_address: None,
@@ -578,6 +592,21 @@ impl AppleAppState {
     /// Synchronizes derived projection fields (`selected`, `routes`, `host_summary`, `host_trusted`)
     /// so `window.PiuLinkRender(state)` always gets 1:1 canonical Matte Glass state.
     pub fn sync_projections(&mut self) {
+        self.transparent = self.user_transparent && !self.system_reduce_transparency;
+        self.reduced_motion = self.user_reduced_motion || self.system_reduced_motion;
+        for d in &mut self.devices {
+            if d.host_name.is_empty() {
+                d.host_name = d.name.clone();
+            }
+            d.name = if d.remark.is_empty() {
+                d.host_name.clone()
+            } else {
+                d.remark.clone()
+            };
+        }
+        for disp in &mut self.displays {
+            disp.selected = Some(disp.id.as_str()) == self.selected_display_id.as_deref();
+        }
         self.selected = self
             .selected_device_id
             .as_deref()
@@ -594,6 +623,7 @@ impl AppleAppState {
         self.host_summary.running = self.host_settings.running;
         self.host_summary.invite_active = self.host_settings.invite_enabled;
         self.host_summary.invite_link = self.host_settings.invite_link.clone();
+        self.host_summary.active_session_peer = self.host_settings.active_session_peer.clone();
         self.host_summary.input_access_allowed = self.host_settings.input_access_allowed;
         self.host_summary.screen_access_allowed = self.host_settings.screen_access_allowed;
         if let Some(ref pending) = self.host_settings.pending_approval {

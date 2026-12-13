@@ -50,6 +50,8 @@ std::deque<std::unique_ptr<Frame>> frames;
 std::unique_ptr<Frame> assembling;
 bool interrupted = false;
 bool waitingForKeyframe = true;
+bool hasDiscardedFrame = false;
+int32_t discardedFrameNumber = 0;
 uint32_t firstFrameNumber = 0;
 bool haveFirstFrame = false;
 unsigned frameRate = 1;
@@ -90,6 +92,12 @@ int submit(void*, const uint8_t* bytes, size_t size, int32_t type, int32_t numbe
          type != BUFFER_TYPE_VPS)) {
         return DR_NEED_IDR;
     }
+    if (hasDiscardedFrame) {
+        if (number == discardedFrameNumber) {
+            return DR_NEED_IDR;
+        }
+        hasDiscardedFrame = false;
+    }
     if (!assembling || assembling->unit.frameNumber != number) {
         assembling.reset(new Frame());
         auto& unit = assembling->unit;
@@ -103,6 +111,8 @@ int submit(void*, const uint8_t* bytes, size_t size, int32_t type, int32_t numbe
     }
     if (assembling->entries.size() >= 8 ||
         size > maxFrameSize - static_cast<size_t>(assembling->unit.fullLength)) {
+        discardedFrameNumber = assembling->unit.frameNumber;
+        hasDiscardedFrame = true;
         assembling.reset();
         return DR_NEED_IDR;
     }
@@ -139,6 +149,10 @@ void flushQueueForIdr()
 {
     std::lock_guard<std::mutex> lock(queueMutex);
     frames.clear();
+    if (assembling) {
+        discardedFrameNumber = assembling->unit.frameNumber;
+        hasDiscardedFrame = true;
+    }
     assembling.reset();
     waitingForKeyframe = true;
 }
@@ -150,6 +164,7 @@ void resetQueue()
     assembling.reset();
     interrupted = true;
     waitingForKeyframe = true;
+    hasDiscardedFrame = false;
     haveFirstFrame = false;
     queued.notify_all();
 }

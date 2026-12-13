@@ -236,7 +236,8 @@ def integrate_mac_native_ui(source):
     replace_once(streaming / "session.h",
                  "    static Session* get()\n    {\n        return s_ActiveSession;\n    }",
                  "    static Session* get()\n    {\n        return s_ActiveSession;\n    }\n\n"
-                 "    void setAudioMuted(bool muted)\n    {\n        m_AudioMuted = muted;\n    }\n\n"
+                 "    bool m_UserAudioMuted = false;\n\n"
+                 "    void setAudioMuted(bool muted)\n    {\n        m_UserAudioMuted = muted;\n        m_AudioMuted = muted;\n    }\n\n"
                  "    bool isAudioMuted() const\n    {\n        return m_AudioMuted;\n    }\n\n"
                  "    void setLocalCursorVisible(bool visible);")
 
@@ -306,6 +307,14 @@ def integrate_mac_native_ui(source):
                  "    QThreadPool::globalInstance()->start(new DeferredSessionCleanupTask(this));\n}\n\n"
                  "void Session::setLocalCursorVisible(bool visible)\n{\n"
                  "    if (m_InputHandler != nullptr) {\n        m_InputHandler->setLocalCursorVisible(visible);\n    }\n}")
+    session_focus_text = session_cpp.read_text()
+    session_focus_text, _ = re.subn(
+        r"(case SDL_WINDOWEVENT_FOCUS_GAINED:[\s\S]{0,400}?)\bm_AudioMuted\s*=\s*false;",
+        r"\1m_AudioMuted = m_UserAudioMuted;",
+        session_focus_text,
+        count=1,
+    )
+    session_cpp.write_text(session_focus_text)
 
     vt_metal = streaming / "video/ffmpeg-renderers/vt_metal.mm"
     replace_once(vt_metal,
@@ -393,6 +402,9 @@ def integrate_mac_native_ui(source):
 
     ffmpeg_cpp = streaming / "video/ffmpeg.cpp"
     replace_once(ffmpeg_cpp,
+                 "    QSize lastFrameSize;",
+                 "    QSize lastFrameSize;\n    QSize lastMacNotifiedSize;")
+    replace_once(ffmpeg_cpp,
                  "                    // VideoToolbox can decode a changed sequence in place. Report the visible\n"
                  "                    // size for input mapping without interrupting video or asking for a keyframe.\n"
                  "                    const QSize frameSize(frame->width, frame->height);",
@@ -400,7 +412,8 @@ def integrate_mac_native_ui(source):
                  "                    // size for input mapping without interrupting video or asking for a keyframe.\n"
                  "                    const QSize frameSize(frame->width, frame->height);\n"
                  "#ifdef Q_OS_DARWIN\n"
-                 "                    if (m_FramesOut == 1 || frameSize != lastFrameSize) {\n"
+                 "                    if (m_FramesOut == 1 || frameSize != lastMacNotifiedSize) {\n"
+                 "                        lastMacNotifiedSize = frameSize;\n"
                  "                        const char* cName = \"HEVC\";\n"
                  "                        if (m_VideoFormat & VIDEO_FORMAT_MASK_H264) cName = \"H.264\";\n"
                  "                        else if (m_VideoFormat & VIDEO_FORMAT_MASK_AV1) cName = \"AV1\";\n"
@@ -449,7 +462,7 @@ def integrate_mac_native_ui(source):
                  "                : 0.0;\n"
                  "            piulinkMacStreamBarSendTelemetry(macStats.receivedFps, macStats.renderedFps, mbps,\n"
                  "                                             lossPct, static_cast<double>(rttVal), hostAvgMs,\n"
-                 "                                             decAvgMs, renAvgMs, 0, true, 0);\n"
+                 "                                             decAvgMs, renAvgMs, -1, false, -1);\n"
                  "        }\n"
                  "#endif\n"
                  "        // Update overlay stats if it's enabled")

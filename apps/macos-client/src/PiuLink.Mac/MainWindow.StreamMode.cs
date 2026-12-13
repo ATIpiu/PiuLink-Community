@@ -674,6 +674,12 @@ public sealed partial class MainWindow
                     fullscreenMode = !fullscreenMode;
                     SendIpcCommand("set-fullscreen", fullscreenMode);
                     break;
+                case "set-fullscreen":
+                    if (value is not null)
+                    {
+                        fullscreenMode = value.Equals("true", StringComparison.OrdinalIgnoreCase) || value == "1";
+                    }
+                    break;
                 case "set-auto-bitrate":
                     autoBitrate = true;
                     bitrateStatus = "等待主机确认";

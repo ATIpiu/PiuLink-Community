@@ -292,7 +292,10 @@ public sealed partial class MainWindow
                             ? hf.GetBoolean()
                             : null;
                         await runMacHostSettingsAction(hostCmd, Text("value"), hostFlag);
-                        await RefreshWebHostSettingsAsync();
+                        if (webModal == "settings" && webSettingsScope == "host")
+                            await RefreshWebHostSettingsAsync();
+                        else
+                            RefreshWebMatte();
                     }
                     return;
                 case "open-updates":
@@ -513,7 +516,8 @@ public sealed partial class MainWindow
                     await ExportDiagnoseSkillAsync();
                     return;
                 case "updates":
-                    if (!IsAppStoreBuild) macWebUpdateButton?.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    if (!IsAppStoreBuild && macWebUpdateButton is { IsEnabled: true } updBtn && !updateInProgress)
+                        updBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     return;
                 case "choose-update-base":
                     if (!IsAppStoreBuild) await ChooseUpdateBaseAsync();
