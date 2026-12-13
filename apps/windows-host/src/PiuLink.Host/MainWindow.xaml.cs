@@ -1230,31 +1230,35 @@ public partial class MainWindow : Window
         Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\PiuLinkRustStream", "ImagePath", null) as string,
         AppContext.BaseDirectory);
 
+    private static string RunScCommand(string arguments, int timeoutMs)
+    {
+        using var process = Process.Start(new ProcessStartInfo("sc.exe", arguments)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        });
+        if (process is null) return string.Empty;
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(timeoutMs))
+        {
+            try { process.Kill(entireProcessTree: true); } catch { }
+            return string.Empty;
+        }
+        try { Task.WhenAll(stdoutTask, stderrTask).Wait(500); } catch { }
+        return stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
+    }
+
     private static void EnsureRustStreamStartedIfStopped()
     {
         try
         {
             if (!OwnsRustService()) return;
-            using var query = Process.Start(new ProcessStartInfo("sc.exe", "query PiuLinkRustStream")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-            if (query is null) return;
-            var output = query.StandardOutput.ReadToEnd();
-            query.WaitForExit(2000);
+            var output = RunScCommand("query PiuLinkRustStream", 2000);
             if (!output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase)) return;
-
-            using var start = Process.Start(new ProcessStartInfo("sc.exe", "start PiuLinkRustStream")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-            start?.WaitForExit(3500);
+            _ = RunScCommand("start PiuLinkRustStream", 3500);
         }
         catch { }
     }
@@ -1264,49 +1268,18 @@ public partial class MainWindow : Window
         try
         {
             if (!OwnsRustService()) return;
-            using var query = Process.Start(new ProcessStartInfo("sc.exe", "query PiuLinkRustStream")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-            if (query is null) return;
-            var output = query.StandardOutput.ReadToEnd();
-            query.WaitForExit(2000);
+            var output = RunScCommand("query PiuLinkRustStream", 2000);
             if (output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase))
             {
-                using var stop = Process.Start(new ProcessStartInfo("sc.exe", "stop PiuLinkRustStream")
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                });
-                stop?.WaitForExit(5000);
+                _ = RunScCommand("stop PiuLinkRustStream", 5000);
                 for (var attempt = 0; attempt < 16; attempt++)
                 {
-                    using var poll = Process.Start(new ProcessStartInfo("sc.exe", "query PiuLinkRustStream")
-                    {
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                    });
-                    var pollOut = poll?.StandardOutput.ReadToEnd() ?? "";
-                    poll?.WaitForExit(1000);
+                    var pollOut = RunScCommand("query PiuLinkRustStream", 1000);
                     if (pollOut.Contains("STOPPED", StringComparison.OrdinalIgnoreCase)) break;
                     Thread.Sleep(250);
                 }
             }
-            using var start = Process.Start(new ProcessStartInfo("sc.exe", "start PiuLinkRustStream")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-            start?.WaitForExit(3500);
+            _ = RunScCommand("start PiuLinkRustStream", 3500);
         }
         catch { }
     }

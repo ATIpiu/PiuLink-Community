@@ -45,6 +45,27 @@ void CheckCorruptedJournalRead()
     } finally { directory.Delete(recursive: true); }
 }
 CheckCorruptedJournalRead();
+void CheckCompanionPeerLimiter()
+{
+    var limiter = new DisplayCompanionServer.PeerConnectionLimiter(6);
+    var attacker = IPAddress.Parse("192.0.2.10");
+    var mapped = IPAddress.Parse("::ffff:192.0.2.10");
+    var other = IPAddress.Parse("192.0.2.11");
+    for (int i = 0; i < 6; i++)
+        if (!limiter.TryAcquire(attacker)) throw new Exception($"Expected acquire {i} to succeed");
+    if (limiter.TryAcquire(attacker)) throw new Exception("Per-peer cap of 6 was exceeded");
+    if (limiter.TryAcquire(mapped)) throw new Exception("IPv4-mapped IPv6 bypassed IPv4 per-peer cap");
+    if (limiter.ActiveFor(attacker) != 6) throw new Exception("Unexpected active count for attacker");
+    if (!limiter.TryAcquire(other)) throw new Exception("Other peer was affected by attacker cap");
+    for (int i = 0; i < 6; i++) limiter.Release(mapped);
+    if (limiter.ActiveFor(attacker) != 0) throw new Exception("Attacker slots did not release cleanly");
+    if (!limiter.TryAcquire(attacker)) throw new Exception("Attacker could not acquire after release");
+    limiter.Release(attacker);
+    limiter.Release(other);
+    if (limiter.ActiveFor(attacker) != 0 || limiter.ActiveFor(other) != 0)
+        throw new Exception("Limiter did not return to zero");
+}
+CheckCompanionPeerLimiter();
 if (args is ["--journal-only"]) { Console.WriteLine("PASS display recovery journal ownership and durable archive"); return; }
 
 var legacyRoot = Directory.CreateTempSubdirectory("piulink-legacy-scope-");

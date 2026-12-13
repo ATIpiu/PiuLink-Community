@@ -66,8 +66,48 @@ public sealed class DisplayCompanionServer : IDisposable
     private Task? _acceptLoop;
     internal bool IsListening => _listener is not null && _acceptLoop is { IsCompleted: false };
     internal SocketError? StartFailure { get; private set; }
+    private const int MaxConnectionsPerPeer = 6;
+    private static readonly TimeSpan PreambleTimeout = TimeSpan.FromSeconds(3);
     private readonly SemaphoreSlim _connections = new(24, 24);
+    private readonly PeerConnectionLimiter _peerLimiter = new(MaxConnectionsPerPeer);
     private readonly SemaphoreSlim _microphone = new(1, 1);
+
+    internal sealed class PeerConnectionLimiter(int perPeer)
+    {
+        private readonly Dictionary<IPAddress, int> _active = new();
+
+        internal static IPAddress Normalize(IPAddress address) =>
+            address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+
+        internal bool TryAcquire(IPAddress address)
+        {
+            address = Normalize(address);
+            lock (_active)
+            {
+                _active.TryGetValue(address, out var count);
+                if (count >= perPeer) return false;
+                _active[address] = count + 1;
+                return true;
+            }
+        }
+
+        internal void Release(IPAddress address)
+        {
+            address = Normalize(address);
+            lock (_active)
+            {
+                if (!_active.TryGetValue(address, out var count)) return;
+                if (count <= 1) _active.Remove(address);
+                else _active[address] = count - 1;
+            }
+        }
+
+        internal int ActiveFor(IPAddress address)
+        {
+            address = Normalize(address);
+            lock (_active) return _active.TryGetValue(address, out var count) ? count : 0;
+        }
+    }
     internal Func<string, string, CancellationToken, Task<bool>> OwnsActiveSession { get; set; } =
         (_, _, _) => Task.FromResult(false);
     internal Func<bool>? TextInputAtPointer { get; set; }
@@ -163,8 +203,10 @@ public sealed class DisplayCompanionServer : IDisposable
             try
             {
                 var client = await _listener!.AcceptTcpClientAsync(cancellationToken);
-                if (!await _connections.WaitAsync(0, cancellationToken)) { client.Dispose(); continue; }
-                _ = HandleBoundedAsync(client, cancellationToken);
+                var peer = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+                if (peer is null || !_peerLimiter.TryAcquire(peer)) { client.Dispose(); continue; }
+                if (!await _connections.WaitAsync(0, cancellationToken)) { _peerLimiter.Release(peer); client.Dispose(); continue; }
+                _ = HandleBoundedAsync(client, peer, cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -189,7 +231,7 @@ public sealed class DisplayCompanionServer : IDisposable
 
     internal Action<string>? LogError { get; set; }
 
-    private async Task HandleBoundedAsync(TcpClient client, CancellationToken shutdown)
+    private async Task HandleBoundedAsync(TcpClient client, IPAddress peer, CancellationToken shutdown)
     {
         try { await HandleAsync(client, shutdown); }
         catch (Exception ex) when (ex is IOException or SocketException or AuthenticationException or OperationCanceledException)
@@ -197,7 +239,7 @@ public sealed class DisplayCompanionServer : IDisposable
             if (!shutdown.IsCancellationRequested && ex is not OperationCanceledException)
                 LogError?.Invoke($"Display companion connection error ({ex.GetType().Name}): {ex.Message}");
         }
-        finally { client.Dispose(); _connections.Release(); }
+        finally { client.Dispose(); _connections.Release(); _peerLimiter.Release(peer); }
     }
 
     internal async Task HandleAsync(TcpClient client, CancellationToken shutdown)
@@ -212,8 +254,10 @@ public sealed class DisplayCompanionServer : IDisposable
             await using var network = client.GetStream();
             using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             readTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+            using var preambleTimeout = CancellationTokenSource.CreateLinkedTokenSource(readTimeout.Token);
+            preambleTimeout.CancelAfter(PreambleTimeout);
             var prefix = new byte[1];
-            if (await client.Client.ReceiveAsync(prefix, SocketFlags.Peek, readTimeout.Token) == 0) return;
+            if (await client.Client.ReceiveAsync(prefix, SocketFlags.Peek, preambleTimeout.Token) == 0) return;
             if (prefix[0] is 1 or 2)
             {
                 if (prefix[0] == 2)
@@ -221,8 +265,8 @@ public sealed class DisplayCompanionServer : IDisposable
                     if (client.Client.RemoteEndPoint is IPEndPoint source && client.Client.LocalEndPoint is IPEndPoint target &&
                         DiscoverDeviceKey?.Invoke(source, target) is string key)
                     {
-                        await network.ReadExactlyAsync(prefix, readTimeout.Token);
-                        await network.WriteAsync(System.Text.Encoding.ASCII.GetBytes(key), readTimeout.Token);
+                        await network.ReadExactlyAsync(prefix, preambleTimeout.Token);
+                        await network.WriteAsync(System.Text.Encoding.ASCII.GetBytes(key), preambleTimeout.Token);
                     }
                     return;
                 }
@@ -239,13 +283,13 @@ public sealed class DisplayCompanionServer : IDisposable
                     ServerCertificate = certificate, ClientCertificateRequired = true,
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     CertificateRevocationCheckMode = X509RevocationMode.NoCheck
-                }, readTimeout.Token);
+                }, preambleTimeout.Token);
             Stream stream = tls is null ? network : tls;
-            var requestLine = await ReadHttpLineAsync(stream, readTimeout.Token);
+            var requestLine = await ReadHttpLineAsync(stream, preambleTimeout.Token);
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             for (var lineCount = 0; lineCount < 32; lineCount++)
             {
-                var line = await ReadHttpLineAsync(stream, readTimeout.Token);
+                var line = await ReadHttpLineAsync(stream, preambleTimeout.Token);
                 if (string.IsNullOrEmpty(line)) break;
                 var separator = line.IndexOf(':');
                 if (separator > 0) headers[line[..separator].Trim()] = line[(separator + 1)..].Trim();
