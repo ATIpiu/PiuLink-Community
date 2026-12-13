@@ -1,0 +1,3357 @@
+//! Display Companion & Device Access TCP server (port 48011).
+//!
+//! Protocol markers:
+//! - `0x02`: Returns the 64-byte uppercase ASCII SHA-256 host fingerprint
+//!   (matches `apps/windows-client/rust-client/src/stream/access.rs:175`).
+//! - `0x03`: Returns a 4-byte big-endian length-prefixed JSON `DisplayInventoryResponse`.
+
+use crate::access_authority::DeviceAccessAuthority;
+use crate::clipboard::set_clipboard_text;
+use crate::display_topology::{
+    activate_exclusive_display, active_session_output_keys, apply_display_selection,
+    capture_desktop_mode, enter_super_screen, exit_super_screen, get_display_scale,
+    has_available_mttvdd_target, has_available_virtual_target, resize_display_mode,
+    validate_selection_request, DisplaySelectionRequest, MANAGED_VIRTUAL_DISPLAY_ID,
+};
+use crate::file_transfer::FileTransferManager;
+use crate::microphone::{MicrophoneSlotGuard, RemoteMicrophoneOutput, FRAME_BYTES};
+use crate::recovery::DisplayRecoveryJournal;
+use crate::ssh::SshManager;
+use crate::tls_identity::{compute_cert_sha256_upper, HostTlsIdentity};
+use crate::virtual_devices::{create_vdd_output, inspect_vdd, set_vdd_enabled, set_vdd_monitor_count};
+use anyhow::Result;
+use base64::Engine as _;
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 24;
+pub const MAX_CONNECTIONS_PER_PEER: usize = 6;
+const DISPLAY_LEASE_TTL: Duration = Duration::from_secs(45);
+const MAX_HEADER_LINES: usize = 32;
+const MAX_HEADER_LINE_BYTES: usize = 4096;
+const MAX_HTTP_BODY_BYTES: usize = 8192;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionResolution {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionDisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedVirtualDisplayInfo {
+    pub device_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionDisplay {
+    pub capture_index: u32,
+    pub device_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub windows_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_output_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<CompanionBounds>,
+    pub width: u32,
+    pub height: u32,
+    #[serde(rename = "refreshRate", alias = "refreshHz")]
+    pub refresh_rate: u32,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_percent: Option<u32>,
+    #[serde(default)]
+    pub scale_options: Vec<u32>,
+    #[serde(default)]
+    pub modes: Vec<CompanionDisplayMode>,
+    #[serde(default)]
+    pub is_selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayInventoryResponse {
+    pub version: u32,
+    pub host_fingerprint: String,
+    pub virtual_display_available: bool,
+    #[serde(default)]
+    pub exclusive_display: bool,
+    #[serde(default)]
+    pub supports_session_displays: bool,
+    #[serde(default)]
+    pub supports_session_output_keys: bool,
+    #[serde(default)]
+    pub supports_virtual_desktop_resize: bool,
+    #[serde(default)]
+    pub supports_window_gathering: bool,
+    #[serde(default)]
+    pub supports_display_scaling: bool,
+    #[serde(default)]
+    pub virtual_resolutions: Vec<CompanionResolution>,
+    #[serde(default)]
+    pub virtual_refresh_rates: Vec<u32>,
+    #[serde(default)]
+    pub observed_at: String,
+    #[serde(default)]
+    pub topology_epoch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_virtual_display: Option<ManagedVirtualDisplayInfo>,
+    pub displays: Vec<CompanionDisplay>,
+}
+
+struct ConnectionGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl ConnectionGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = active.load(Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: active.clone(),
+                    });
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn canonical_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PeerConnectionLimiter {
+    limit: usize,
+    active: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+pub(crate) struct PeerSlotGuard {
+    ip: IpAddr,
+    active: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl PeerConnectionLimiter {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            active: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub(crate) fn try_acquire(&self, ip: IpAddr) -> Option<PeerSlotGuard> {
+        let ip = canonical_peer_ip(ip);
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let count = map.entry(ip).or_insert(0);
+        if *count >= self.limit {
+            return None;
+        }
+        *count += 1;
+        Some(PeerSlotGuard {
+            ip,
+            active: self.active.clone(),
+        })
+    }
+
+    #[cfg(test)]
+    fn active_for(&self, ip: IpAddr) -> usize {
+        let ip = canonical_peer_ip(ip);
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ip)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for PeerSlotGuard {
+    fn drop(&mut self) {
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveDisplayLease {
+    owner: String,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
+pub struct CompanionContext {
+    pub host_fingerprint: String,
+    pub authority: Option<Arc<Mutex<DeviceAccessAuthority>>>,
+    pub recovery: Option<DisplayRecoveryJournal>,
+    pub file_transfer: Option<FileTransferManager>,
+    pub ssh: Option<SshManager>,
+    pub tls_config: Option<Arc<ServerConfig>>,
+    pub allow_os_clipboard: bool,
+    pub approval_callback: Option<Arc<dyn Fn(&str, &str) -> bool + Send + Sync>>,
+    pub approval_wait_timeout: Duration,
+    pub last_input_status: Arc<Mutex<Option<serde_json::Value>>>,
+    pub last_session_displays: Arc<Mutex<Option<serde_json::Value>>>,
+    lease: Arc<Mutex<Option<ActiveDisplayLease>>>,
+    selected_display_id: Arc<Mutex<Option<String>>>,
+    exclusive_display: Arc<Mutex<bool>>,
+    virtual_extension_active: Arc<Mutex<bool>>,
+    session_displays_lock: Arc<Mutex<()>>,
+    microphone_active: Arc<AtomicBool>,
+}
+
+impl CompanionContext {
+    pub fn new(host_fingerprint: impl Into<String>) -> Self {
+        let tls_config = HostTlsIdentity::generate()
+            .ok()
+            .and_then(|id| id.build_server_config().ok());
+        Self {
+            host_fingerprint: host_fingerprint.into(),
+            authority: None,
+            recovery: None,
+            file_transfer: None,
+            ssh: None,
+            tls_config,
+            allow_os_clipboard: false,
+            approval_callback: None,
+            approval_wait_timeout: Duration::ZERO,
+            last_input_status: Arc::new(Mutex::new(None)),
+            last_session_displays: Arc::new(Mutex::new(None)),
+            lease: Arc::new(Mutex::new(None)),
+            selected_display_id: Arc::new(Mutex::new(None)),
+            exclusive_display: Arc::new(Mutex::new(false)),
+            virtual_extension_active: Arc::new(Mutex::new(false)),
+            session_displays_lock: Arc::new(Mutex::new(())),
+            microphone_active: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn with_os_clipboard(mut self, enabled: bool) -> Self {
+        self.allow_os_clipboard = enabled;
+        self
+    }
+
+    pub fn with_approval_callback<F>(mut self, cb: F) -> Self
+    where
+        F: Fn(&str, &str) -> bool + Send + Sync + 'static,
+    {
+        self.approval_callback = Some(Arc::new(cb));
+        self
+    }
+
+    pub fn with_approval_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_wait_timeout = timeout;
+        self
+    }
+
+    pub fn with_authority(mut self, authority: Arc<Mutex<DeviceAccessAuthority>>) -> Self {
+        self.authority = Some(authority);
+        self
+    }
+
+    pub fn with_recovery(mut self, recovery: DisplayRecoveryJournal) -> Self {
+        self.recovery = Some(recovery);
+        self
+    }
+
+    pub fn with_file_transfer(mut self, ft: FileTransferManager) -> Self {
+        self.file_transfer = Some(ft);
+        self
+    }
+
+    pub fn with_ssh(mut self, ssh: SshManager) -> Self {
+        self.ssh = Some(ssh);
+        self
+    }
+
+    pub fn with_tls_identity(mut self, identity: &HostTlsIdentity) -> Self {
+        if let Ok(cfg) = identity.build_server_config() {
+            self.tls_config = Some(cfg);
+        }
+        self
+    }
+
+    fn is_paired_peer(&self, fingerprint: &str) -> bool {
+        let Some(auth) = &self.authority else {
+            return false;
+        };
+        let guard = auth.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .devices()
+            .iter()
+            .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(fingerprint))
+    }
+}
+
+pub struct DisplayCompanionServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DisplayCompanionServer {
+    pub fn start(bind_addr: SocketAddr, host_fingerprint: String) -> Result<Self> {
+        Self::start_with_context(bind_addr, CompanionContext::new(host_fingerprint))
+    }
+
+    pub fn start_with_context(bind_addr: SocketAddr, ctx: CompanionContext) -> Result<Self> {
+        let listener = TcpListener::bind(bind_addr)?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let peer_limiter = PeerConnectionLimiter::new(MAX_CONNECTIONS_PER_PEER);
+
+        let thread = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        let Some(peer_guard) = peer_limiter.try_acquire(peer.ip()) else {
+                            drop(stream);
+                            continue;
+                        };
+                        let Some(guard) =
+                            ConnectionGuard::try_acquire(&active_connections, MAX_CONCURRENT_CONNECTIONS)
+                        else {
+                            drop(peer_guard);
+                            drop(stream);
+                            continue;
+                        };
+                        let conn_ctx = ctx.clone();
+                        let peer_ip = peer.ip();
+                        if thread::Builder::new()
+                            .name("companion-conn".to_string())
+                            .spawn(move || {
+                                let _peer_guard = peer_guard;
+                                let _guard = guard;
+                                let _ = handle_connection(stream, peer_ip, &conn_ctx);
+                            })
+                            .is_err()
+                        {
+                            // Guards are dropped here on spawn failure.
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DisplayCompanionServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct PrefixedStream {
+    prefix: Option<u8>,
+    inner: TcpStream,
+}
+
+impl Read for PrefixedStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(b) = self.prefix.take() {
+            buf[0] = b;
+            return Ok(1);
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl Write for PrefixedStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    peer_ip: IpAddr,
+    ctx: &CompanionContext,
+) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+
+    let mut marker = [0u8; 1];
+    stream.read_exact(&mut marker)?;
+    match marker[0] {
+        1 => {
+            let Some(tls_config) = &ctx.tls_config else {
+                return Ok(());
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+            let conn = ServerConnection::new(tls_config.clone())
+                .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+            let mut tls_stream = StreamOwned::new(conn, stream);
+            while tls_stream.conn.is_handshaking() {
+                tls_stream.conn.complete_io(&mut tls_stream.sock)?;
+            }
+            let _ = handle_device_access_tls(&mut tls_stream, peer_ip, ctx);
+        }
+        2 => {
+            // Exact 64-byte ASCII fingerprint expected by rust-client `advertised_pin`.
+            let bytes = ctx.host_fingerprint.as_bytes();
+            if bytes.len() == 64 {
+                stream.write_all(bytes)?;
+                stream.flush()?;
+            }
+        }
+        3 => {
+            let inventory = build_inventory(&ctx.host_fingerprint, &[]);
+            let payload = serde_json::to_vec(&inventory).unwrap_or_default();
+            stream.write_all(&(payload.len() as u32).to_be_bytes())?;
+            stream.write_all(&payload)?;
+            stream.flush()?;
+        }
+        0x16 => {
+            let Some(tls_config) = &ctx.tls_config else {
+                return Ok(());
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+            let conn = ServerConnection::new(tls_config.clone())
+                .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+            let prefixed = PrefixedStream {
+                prefix: Some(0x16),
+                inner: stream,
+            };
+            let mut tls_stream = StreamOwned::new(conn, prefixed);
+            while tls_stream.conn.is_handshaking() {
+                tls_stream.conn.complete_io(&mut tls_stream.sock)?;
+            }
+            let peer_fp = tls_stream
+                .conn
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(compute_cert_sha256_upper);
+            let paired = peer_fp.as_deref().is_some_and(|fp| ctx.is_paired_peer(fp));
+            handle_http_request(&mut tls_stream, peer_ip, peer_fp.as_deref(), paired, ctx)?;
+        }
+        b'G' | b'P' => {
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+            let mut prefixed = PrefixedStream {
+                prefix: Some(marker[0]),
+                inner: stream,
+            };
+            handle_http_request(&mut prefixed, peer_ip, None, false, ctx)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn read_framed_json<R: Read>(reader: &mut R) -> std::io::Result<serde_json::Value> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > 4096 {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "Invalid device access frame length",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    serde_json::from_slice(&buf).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
+}
+
+fn write_framed_json<W: Write>(writer: &mut W, value: &serde_json::Value) -> std::io::Result<()> {
+    let payload = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    writer.write_all(&(payload.len() as u32).to_be_bytes())?;
+    writer.write_all(&payload)?;
+    writer.flush()
+}
+
+fn handle_device_access_tls<S: Read + Write>(
+    tls: &mut StreamOwned<ServerConnection, S>,
+    _peer_ip: IpAddr,
+    ctx: &CompanionContext,
+) -> std::io::Result<()> {
+    let Some(peer_cert) = tls.conn.peer_certificates().and_then(|c| c.first()).cloned() else {
+        return write_framed_json(tls, &serde_json::json!({"nonce": null}));
+    };
+    let peer_fp = compute_cert_sha256_upper(&peer_cert);
+
+    // Generate 32-byte random nonce (64 uppercase hex chars).
+    let mut nonce_bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce_bytes);
+    let mut nonce = String::with_capacity(64);
+    for b in nonce_bytes {
+        use std::fmt::Write;
+        let _ = write!(nonce, "{b:02X}");
+    }
+    write_framed_json(tls, &serde_json::json!({ "nonce": nonce }))?;
+
+    let proof = read_framed_json(tls)?;
+    let device_name = proof
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Android device");
+    let password = proof.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    let request_approval = proof
+        .get("requestApproval")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut permit_bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut permit_bytes);
+    let mut permit_hex = String::with_capacity(64);
+    for b in permit_bytes {
+        use std::fmt::Write;
+        let _ = write!(permit_hex, "{b:02X}");
+    }
+
+    let (status, method, launch_permit) = if let Some(auth_arc) = &ctx.authority {
+        let already_trusted = {
+            let auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+            auth.devices()
+                .iter()
+                .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(&peer_fp))
+        };
+        if already_trusted {
+            ("Authorized", "trusted", Some(permit_hex))
+        } else {
+            let has_password = {
+                let auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                auth.has_password()
+            };
+            if has_password && !password.is_empty() {
+                let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if auth.verify_password(password) {
+                    let _ = auth.register_device(&peer_fp, device_name, true);
+                    ("Authorized", "password", Some(permit_hex))
+                } else {
+                    ("PasswordRejected", "password", None)
+                }
+            } else if request_approval {
+                if let Some(cb) = &ctx.approval_callback {
+                    if cb(device_name, &peer_fp) {
+                        let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = auth.register_device(&peer_fp, device_name, true);
+                        ("Authorized", "approval", Some(permit_hex))
+                    } else {
+                        ("Declined", "approval", None)
+                    }
+                } else if !ctx.approval_wait_timeout.is_zero() {
+                    let short_fp = &peer_fp[..12.min(peer_fp.len())];
+                    let req = {
+                        let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        auth.set_pending_approval(format!("{device_name} ({short_fp})"))
+                    };
+                    let deadline = Instant::now() + ctx.approval_wait_timeout;
+                    let mut decision = None;
+                    while Instant::now() < deadline {
+                        {
+                            let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(decided) = auth.take_approval_decision(req.id) {
+                                decision = Some(decided);
+                                break;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    match decision {
+                        Some(true) => {
+                            let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = auth.register_device(&peer_fp, device_name, true);
+                            ("Authorized", "approval", Some(permit_hex))
+                        }
+                        Some(false) => ("Declined", "approval", None),
+                        None => {
+                            let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = auth.reject_approval(req.id);
+                            let _ = auth.take_approval_decision(req.id);
+                            ("ApprovalTimedOut", "approval", None)
+                        }
+                    }
+                } else {
+                    // No approval UI or callback is available: fail closed instead of auto-trusting.
+                    ("Declined", "approval", None)
+                }
+            } else if has_password {
+                ("PasswordRequired", "password", None)
+            } else {
+                // No host password configured and interactive approval not requested: local enrollment.
+                let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = auth.register_device(&peer_fp, device_name, true);
+                ("Authorized", "open", Some(permit_hex))
+            }
+        }
+    } else {
+        ("Unavailable", "", None)
+    };
+
+    if status == "Authorized" {
+        let _ = crate::stream_admin::enroll_stream_client(
+            Some(&ctx.host_fingerprint),
+            device_name,
+            peer_cert.as_ref(),
+            &peer_fp,
+        );
+    }
+
+    write_framed_json(
+        tls,
+        &serde_json::json!({
+            "status": status,
+            "method": method,
+            "launchPermit": launch_permit,
+        }),
+    )
+}
+
+fn capture_key_hex(windows_name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(windows_name.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn curated_virtual_resolutions() -> Vec<CompanionResolution> {
+    vec![
+        CompanionResolution { width: 1280, height: 720 },
+        CompanionResolution { width: 1920, height: 1080 },
+        CompanionResolution { width: 1920, height: 1200 },
+        CompanionResolution { width: 2560, height: 1440 },
+        CompanionResolution { width: 2560, height: 1600 },
+        CompanionResolution { width: 3840, height: 2160 },
+    ]
+}
+
+fn curated_virtual_refresh_rates() -> Vec<u32> {
+    vec![30, 60, 90, 120, 144, 165, 240]
+}
+
+fn curated_virtual_modes() -> Vec<CompanionDisplayMode> {
+    let mut modes = Vec::new();
+    for res in curated_virtual_resolutions() {
+        for fps in curated_virtual_refresh_rates() {
+            modes.push(CompanionDisplayMode {
+                width: res.width,
+                height: res.height,
+                fps,
+            });
+        }
+    }
+    modes
+}
+
+fn utc_rfc3339_plus_secs(offset_secs: i64) -> String {
+    let dt = time::OffsetDateTime::now_utc() + time::Duration::seconds(offset_secs);
+    dt.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+fn topology_epoch_hex(displays: &[CompanionDisplay]) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(displays).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02X}"));
+    }
+    out
+}
+
+fn compute_virtual_compatibility(
+    displays: &[CompanionDisplay],
+) -> (Vec<CompanionResolution>, Vec<u32>) {
+    let non_managed_virtuals: Vec<&CompanionDisplay> = displays
+        .iter()
+        .filter(|d| {
+            d.is_virtual
+                && !d.device_id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID)
+                && !d.modes.is_empty()
+        })
+        .collect();
+    if non_managed_virtuals.is_empty() {
+        return (curated_virtual_resolutions(), curated_virtual_refresh_rates());
+    }
+
+    let mut common_modes: Vec<CompanionDisplayMode> = non_managed_virtuals[0].modes.clone();
+    for d in &non_managed_virtuals[1..] {
+        common_modes.retain(|m| d.modes.contains(m));
+    }
+    if common_modes.is_empty() {
+        return (curated_virtual_resolutions(), curated_virtual_refresh_rates());
+    }
+
+    let mut resolutions: Vec<CompanionResolution> = Vec::new();
+    for m in &common_modes {
+        let r = CompanionResolution {
+            width: m.width,
+            height: m.height,
+        };
+        if !resolutions.contains(&r) {
+            resolutions.push(r);
+        }
+    }
+    let mut rates: Vec<u32> = Vec::new();
+    for m in &common_modes {
+        if !rates.contains(&m.fps) {
+            rates.push(m.fps);
+        }
+    }
+    rates.retain(|&rate| {
+        resolutions.iter().all(|res| {
+            common_modes
+                .iter()
+                .any(|m| m.width == res.width && m.height == res.height && m.fps == rate)
+        })
+    });
+    if rates.is_empty() {
+        rates = curated_virtual_refresh_rates();
+    }
+    (resolutions, rates)
+}
+
+fn build_inventory_inner(
+    host_fingerprint: &str,
+    selected_ids: &[String],
+    exclusive_display: bool,
+    managed_override: Option<crate::stream_admin::VirtualDisplayStatus>,
+) -> DisplayInventoryResponse {
+    let mut displays = enumerate_displays();
+
+    let vdd = inspect_vdd(None);
+    let managed_status = managed_override
+        .or_else(|| crate::stream_admin::virtual_display_status(Some(host_fingerprint)).ok());
+    let (managed_available, managed_enabled) = match managed_status {
+        Some(st) => (st.available || vdd.installed, st.enabled || vdd.enabled),
+        None => (vdd.installed, vdd.enabled),
+    };
+
+    if managed_available {
+        if let Some(pos) = displays.iter().position(|d| d.is_virtual) {
+            displays[pos].device_id = MANAGED_VIRTUAL_DISPLAY_ID.to_string();
+            displays[pos].name = "Super Screen".to_string();
+            if displays[pos].modes.is_empty() {
+                displays[pos].modes = curated_virtual_modes();
+            }
+            let entry = displays.remove(pos);
+            displays.insert(0, entry);
+        } else {
+            displays.insert(
+                0,
+                CompanionDisplay {
+                    capture_index: 0,
+                    device_id: MANAGED_VIRTUAL_DISPLAY_ID.to_string(),
+                    name: "Super Screen".to_string(),
+                    windows_name: String::new(),
+                    session_output_key: None,
+                    bounds: None,
+                    width: 1920,
+                    height: 1080,
+                    refresh_rate: 60,
+                    is_primary: false,
+                    is_virtual: true,
+                    scale_percent: None,
+                    scale_options: Vec::new(),
+                    modes: curated_virtual_modes(),
+                    is_selected: false,
+                },
+            );
+        }
+        for (idx, d) in displays.iter_mut().enumerate() {
+            d.capture_index = idx as u32;
+        }
+    }
+
+    if !selected_ids.is_empty() {
+        for d in &mut displays {
+            d.is_selected = selected_ids.iter().any(|id| {
+                id.eq_ignore_ascii_case(&d.device_id)
+                    || (!d.windows_name.is_empty() && id.eq_ignore_ascii_case(&d.windows_name))
+            });
+        }
+    }
+
+    let virtual_display_available =
+        managed_available || displays.iter().any(|d| d.is_virtual) || has_available_virtual_target();
+    let (virtual_resolutions, virtual_refresh_rates) = compute_virtual_compatibility(&displays);
+    let supports_session_output_keys =
+        displays.iter().any(|d| d.session_output_key.is_some()) || cfg!(windows);
+    let observed_at = utc_rfc3339_plus_secs(0);
+    let topology_epoch = topology_epoch_hex(&displays);
+
+    DisplayInventoryResponse {
+        version: 1,
+        host_fingerprint: host_fingerprint.to_string(),
+        virtual_display_available,
+        exclusive_display,
+        supports_session_displays: true,
+        supports_session_output_keys,
+        supports_virtual_desktop_resize: true,
+        supports_window_gathering: true,
+        supports_display_scaling: true,
+        virtual_resolutions,
+        virtual_refresh_rates,
+        observed_at,
+        topology_epoch,
+        managed_virtual_display: managed_available.then(|| ManagedVirtualDisplayInfo {
+            device_id: MANAGED_VIRTUAL_DISPLAY_ID.to_string(),
+            enabled: managed_enabled,
+        }),
+        displays,
+    }
+}
+
+fn build_inventory(host_fingerprint: &str, selected_ids: &[String]) -> DisplayInventoryResponse {
+    build_inventory_inner(host_fingerprint, selected_ids, false, None)
+}
+
+fn build_inventory_with_context(
+    ctx: &CompanionContext,
+    selected_override: Option<&str>,
+) -> DisplayInventoryResponse {
+    let selected_guard = ctx
+        .selected_display_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut selected_ids: Vec<String> = Vec::new();
+    if let Some(id) = selected_override {
+        selected_ids.push(id.to_string());
+    } else if let Some(id) = selected_guard.as_ref() {
+        selected_ids.push(id.clone());
+    }
+    drop(selected_guard);
+
+    let exclusive = *ctx
+        .exclusive_display
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        || ctx
+            .recovery
+            .as_ref()
+            .and_then(|r| r.load_pending())
+            .is_some_and(|e| e.super_screen_active);
+
+    build_inventory_inner(&ctx.host_fingerprint, &selected_ids, exclusive, None)
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<String> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] != b'\r' {
+                    if buf.len() >= max_bytes {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            "HTTP line too long",
+                        ));
+                    }
+                    buf.push(byte[0]);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
+}
+
+fn write_json_response<W: Write>(
+    writer: &mut W,
+    status: u16,
+    body: &serde_json::Value,
+) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    writer.write_all(header.as_bytes())?;
+    writer.write_all(&payload)?;
+    writer.flush()
+}
+
+fn handle_http_request<S: Read + Write>(
+    stream: &mut S,
+    peer_ip: IpAddr,
+    peer_fp: Option<&str>,
+    paired_tls: bool,
+    ctx: &CompanionContext,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let request_line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)?;
+    if request_line.is_empty() {
+        return Ok(());
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if !(version == "HTTP/1.1" || version == "HTTP/1.0") {
+        return write_json_response(
+            reader.into_inner(),
+            400,
+            &serde_json::json!({"error": "invalid_request"}),
+        );
+    }
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for _ in 0..MAX_HEADER_LINES {
+        let line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    // /v1/displays* requires paired mTLS.
+    if path.starts_with("/v1/displays") && !paired_tls {
+        if content_length > 0 && content_length <= MAX_HTTP_BODY_BYTES {
+            let mut drain = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut drain);
+        }
+        return write_json_response(
+            reader.into_inner(),
+            403,
+            &serde_json::json!({"error": "paired_tls_required"}),
+        );
+    }
+
+    match (method, path) {
+        ("GET", "/v1/displays") => {
+            let inv = build_inventory_with_context(ctx, None);
+            let body = serde_json::to_value(inv).unwrap_or_default();
+            write_json_response(reader.into_inner(), 200, &body)
+        }
+        ("POST", "/v1/displays/select") => {
+            if content_length < 2 || content_length > 4096 {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            }
+            let mut buf = vec![0u8; content_length];
+            reader.read_exact(&mut buf)?;
+            let Ok(mut req) = serde_json::from_slice::<DisplaySelectionRequest>(&buf) else {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_json"}),
+                );
+            };
+            if let Err(err) = validate_selection_request(&req) {
+                let msg = err.to_string();
+                let code = if msg.contains("scale") {
+                    "invalid_display_scale"
+                } else if msg.contains("dimensions") || msg.contains("width and height") {
+                    "invalid_resolution"
+                } else {
+                    "invalid_request"
+                };
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": code, "detail": msg}),
+                );
+            }
+            let exclusive = req.exclusive_display.unwrap_or(false);
+            let device_id_trimmed = req
+                .display_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if req.gather_windows.unwrap_or(false) && (exclusive || device_id_trimmed.is_none()) {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_window_target"}),
+                );
+            }
+            if !exclusive
+                && device_id_trimmed
+                    .is_some_and(|id| id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID))
+            {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_display"}),
+                );
+            }
+            if exclusive && device_id_trimmed.is_none() {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "exclusive_requires_display"}),
+                );
+            }
+            if req.scale_percent.is_some() && device_id_trimmed.is_none() {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_display_scale"}),
+                );
+            }
+            if !exclusive && req.width.is_some() {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_resolution"}),
+                );
+            }
+
+            let request_id = req
+                .request_id
+                .as_deref()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            req.request_id = Some(request_id.clone());
+
+            let mode_str = match (req.width, req.height) {
+                (Some(w), Some(h)) => Some(format!("{w}x{h}x{}", req.refresh_rate.unwrap_or(60))),
+                _ => None,
+            };
+
+            let host_fp = Some(ctx.host_fingerprint.as_str());
+            if let Some(fp) = peer_fp {
+                let _ = crate::stream_admin::arm_stream_launch(host_fp, &request_id, fp, peer_ip);
+                if let Err(err) = crate::stream_admin::prepare_display_lease(
+                    host_fp,
+                    &request_id,
+                    fp,
+                    false,
+                    None,
+                    mode_str.as_deref(),
+                ) {
+                    if err.to_string().contains("409") {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({"error": "stream_active", "retrySamePermit": true}),
+                        );
+                    }
+                }
+                let wants_managed_vdd = req.enable_virtual_display.unwrap_or(false)
+                    || req
+                        .display_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID));
+                if wants_managed_vdd {
+                    let _ = crate::stream_admin::virtual_display_enable(host_fp, &request_id, fp);
+                    if !has_available_mttvdd_target() {
+                        for _ in 0..30 {
+                            std::thread::sleep(Duration::from_millis(100));
+                            if has_available_mttvdd_target() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            match apply_display_selection(&req, ctx.recovery.as_ref()) {
+                Ok(outcome) => {
+                    *ctx.selected_display_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some(outcome.selected_display_id.clone());
+                    *ctx.exclusive_display
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        req.exclusive_display.unwrap_or(false);
+
+                    if let Some(fp) = peer_fp {
+                        if crate::stream_admin::prepare_display_lease(
+                            host_fp,
+                            &request_id,
+                            fp,
+                            true,
+                            Some(&outcome.selected_display_id),
+                            mode_str.as_deref(),
+                        )
+                        .is_err()
+                        {
+                            let _ = crate::stream_admin::prepare_display_lease(
+                                host_fp,
+                                &request_id,
+                                fp,
+                                true,
+                                None,
+                                mode_str.as_deref(),
+                            );
+                        }
+                    }
+
+                    let body = serde_json::json!({
+                        "status": "ready",
+                        "requestId": request_id,
+                        "expiresAt": utc_rfc3339_plus_secs(45),
+                        "selectedDisplayId": outcome.selected_display_id,
+                    });
+                    write_json_response(reader.into_inner(), 200, &body)
+                }
+                Err(err) => {
+                    if let Some(fp) = peer_fp {
+                        let _ =
+                            crate::stream_admin::abort_stream_prepared(host_fp, &request_id, fp);
+                    }
+                    let detail = err.to_string();
+                    let lower = detail.to_ascii_lowercase();
+                    let (status_code, err_code) = if lower.contains("does not support")
+                        || lower.contains("unsupported")
+                    {
+                        (409, "unsupported_display_mode")
+                    } else if lower.contains("recovering") {
+                        (409, "display_recovering")
+                    } else if lower.contains("recovery") {
+                        (409, "display_recovery_failed")
+                    } else if lower.contains("retained") {
+                        (409, "retained_application")
+                    } else {
+                        (503, "display_prepare_failed")
+                    };
+                    write_json_response(
+                        reader.into_inner(),
+                        status_code,
+                        &serde_json::json!({"error": err_code, "detail": detail}),
+                    )
+                }
+            }
+        }
+        ("POST", "/v1/displays/lease") => {
+            if content_length < 2 || content_length > 1024 {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_lease"}),
+                );
+            }
+            let mut buf = vec![0u8; content_length];
+            reader.read_exact(&mut buf)?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct LeaseReq {
+                request_id: String,
+                action: String,
+            }
+            let Ok(req) = serde_json::from_slice::<LeaseReq>(&buf) else {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_lease"}),
+                );
+            };
+            let owner = peer_fp.unwrap_or("unknown").to_string();
+            let now = Instant::now();
+            let mut guard = ctx.lease.lock().unwrap_or_else(|e| e.into_inner());
+            let ok = match req.action.as_str() {
+                "acquire" | "renew" | "switch" | "keepalive" | "commit" => {
+                    let conflict = guard
+                        .as_ref()
+                        .is_some_and(|l| l.expires_at > now && l.owner != owner);
+                    if conflict {
+                        false
+                    } else {
+                        *guard = Some(ActiveDisplayLease {
+                            owner: owner.clone(),
+                            expires_at: now + DISPLAY_LEASE_TTL,
+                        });
+                        if let Some(fp) = peer_fp {
+                            let _ = crate::stream_admin::arm_stream_launch(
+                                Some(&ctx.host_fingerprint),
+                                &req.request_id,
+                                fp,
+                                peer_ip,
+                            );
+                        }
+                        true
+                    }
+                }
+                "release" | "abort" => {
+                    if guard.as_ref().is_some_and(|l| l.owner == owner) {
+                        *guard = None;
+                    }
+                    if let Some(fp) = peer_fp {
+                        let _ = crate::stream_admin::abort_stream_prepared(
+                            Some(&ctx.host_fingerprint),
+                            &req.request_id,
+                            fp,
+                        );
+                    }
+                    let active_streams = crate::stream_admin::get_stream_state(Some(&ctx.host_fingerprint))
+                        .map(|s| s.active_streams > 0)
+                        .unwrap_or(false);
+                    if !active_streams {
+                        if let Some(r) = ctx.recovery.as_ref() {
+                            let _ = r.repair_desktop();
+                        }
+                    }
+                    true
+                }
+                _ => {
+                    let _ = req.request_id;
+                    return write_json_response(
+                        reader.into_inner(),
+                        400,
+                        &serde_json::json!({"error": "invalid_lease"}),
+                    );
+                }
+            };
+            write_json_response(
+                reader.into_inner(),
+                if ok { 200 } else { 409 },
+                &serde_json::json!({"status": if ok { "accepted" } else { "conflict" }}),
+            )
+        }
+        ("POST", "/v1/displays/session") => {
+            if content_length < 2 || content_length > MAX_HTTP_BODY_BYTES {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            }
+            let mut buf = vec![0u8; content_length];
+            reader.read_exact(&mut buf)?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SessionDisplayCmd {
+                session_id: String,
+                action: String,
+                #[serde(default)]
+                key: Option<String>,
+                #[serde(default)]
+                expected_count: Option<i32>,
+                #[serde(default)]
+                width: Option<u32>,
+                #[serde(default)]
+                height: Option<u32>,
+                #[serde(default)]
+                fps: Option<u32>,
+            }
+            let Ok(cmd) = serde_json::from_slice::<SessionDisplayCmd>(&buf) else {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            };
+            if uuid::Uuid::parse_str(cmd.session_id.trim()).is_err() {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            }
+
+            let is_valid_hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+            let valid_action_params = match cmd.action.as_str() {
+                "list" | "extend-virtual" | "close-virtual-extension" => {
+                    cmd.key.is_none()
+                        && cmd.expected_count.is_none()
+                        && cmd.width.is_none()
+                        && cmd.height.is_none()
+                        && cmd.fps.is_none()
+                }
+                "capture" => {
+                    cmd.key.as_deref().is_some_and(|k| !k.trim().is_empty())
+                        && cmd.expected_count.is_none()
+                        && cmd.width.is_none()
+                        && cmd.height.is_none()
+                        && cmd.fps.is_none()
+                }
+                "enter-super-screen" | "exit-super-screen" => {
+                    let dims_ok = match (cmd.width, cmd.height) {
+                        (None, None) => true,
+                        (Some(w), Some(h)) => {
+                            (320..=8192).contains(&w)
+                                && (320..=8192).contains(&h)
+                                && w % 2 == 0
+                                && h % 2 == 0
+                        }
+                        _ => false,
+                    };
+                    let fps_ok = cmd.fps.is_none_or(|f| (15..=480).contains(&f));
+                    dims_ok && fps_ok && cmd.expected_count.is_none()
+                }
+                "stream-mode" => {
+                    cmd.key.as_deref().is_some_and(is_valid_hex64)
+                        && cmd.width.is_some_and(|w| (320..=8192).contains(&w) && w % 2 == 0)
+                        && cmd.height.is_some_and(|h| (320..=8192).contains(&h) && h % 2 == 0)
+                        && cmd.fps.is_some_and(|f| (15..=480).contains(&f))
+                        && cmd.expected_count.is_none()
+                }
+                "resize" | "resize-stream" | "resize-display-stream" => {
+                    cmd.key.as_deref().is_some_and(|k| !k.trim().is_empty())
+                        && cmd.width.is_some_and(|w| w > 0)
+                        && cmd.height.is_some_and(|h| h > 0)
+                        && cmd.fps.is_none_or(|f| (15..=480).contains(&f))
+                        && cmd.expected_count.is_none()
+                }
+                "enable" | "disable" => {
+                    cmd.key.as_deref().is_some_and(is_valid_hex64)
+                        && cmd.expected_count.is_none()
+                        && cmd.width.is_none()
+                        && cmd.height.is_none()
+                        && cmd.fps.is_none()
+                }
+                "create" => {
+                    cmd.key.is_none()
+                        && cmd.expected_count.is_some_and(|c| (0..16).contains(&c))
+                        && cmd.width.is_none()
+                        && cmd.height.is_none()
+                        && cmd.fps.is_none()
+                }
+                _ => false,
+            };
+            if !valid_action_params {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            }
+
+            let Ok(_gate_guard) = ctx.session_displays_lock.try_lock() else {
+                return write_json_response(
+                    reader.into_inner(),
+                    409,
+                    &serde_json::json!({"error": "outputs_changed"}),
+                );
+            };
+
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) {
+                *ctx.last_session_displays
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(val);
+            }
+
+            let displays_now = enumerate_displays();
+            let selected_now = ctx
+                .selected_display_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let display_key_for = |d: &CompanionDisplay| -> String {
+                d.session_output_key
+                    .clone()
+                    .unwrap_or_else(|| capture_key_hex(&d.windows_name))
+            };
+            let active_display = displays_now
+                .iter()
+                .find(|d| {
+                    cmd.key.as_deref().is_some_and(|k| {
+                        d.device_id.eq_ignore_ascii_case(k)
+                            || d.windows_name.eq_ignore_ascii_case(k)
+                            || display_key_for(d).eq_ignore_ascii_case(k)
+                            || capture_key_hex(&d.windows_name).eq_ignore_ascii_case(k)
+                    })
+                })
+                .or_else(|| {
+                    selected_now.as_deref().and_then(|sel| {
+                        displays_now.iter().find(|d| {
+                            d.device_id.eq_ignore_ascii_case(sel)
+                                || d.windows_name.eq_ignore_ascii_case(sel)
+                        })
+                    })
+                })
+                .or_else(|| displays_now.iter().find(|d| d.is_selected))
+                .or_else(|| displays_now.iter().find(|d| d.is_primary))
+                .or_else(|| displays_now.first())
+                .cloned();
+
+            let super_screen_active = *ctx
+                .exclusive_display
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                || ctx
+                    .recovery
+                    .as_ref()
+                    .and_then(|r| r.load_pending())
+                    .is_some_and(|e| e.super_screen_active);
+
+            let mut encoded_video: Option<(u32, u32, u32)> = None;
+            let mut active_override: Option<(u32, u32, u32)> = None;
+            let host_fp = Some(ctx.host_fingerprint.as_str());
+
+            match cmd.action.as_str() {
+                "list" => {
+                    if let Some(fp) = peer_fp {
+                        encoded_video = crate::stream_admin::live_video_mode(
+                            host_fp,
+                            &cmd.session_id,
+                            fp,
+                            None,
+                        )
+                        .ok();
+                    }
+                }
+                "stream-mode" => {
+                    let (Some(w), Some(h), Some(f)) = (cmd.width, cmd.height, cmd.fps) else {
+                        return write_json_response(
+                            reader.into_inner(),
+                            400,
+                            &serde_json::json!({"error": "invalid_request"}),
+                        );
+                    };
+                    if let Some(fp) = peer_fp {
+                        match crate::stream_admin::live_video_mode(
+                            host_fp,
+                            &cmd.session_id,
+                            fp,
+                            Some((w, h, f)),
+                        ) {
+                            Ok(v) => encoded_video = Some(v),
+                            Err(_) => {
+                                return write_json_response(
+                                    reader.into_inner(),
+                                    409,
+                                    &serde_json::json!({"error": "display_mode_unavailable"}),
+                                );
+                            }
+                        }
+                    }
+                }
+                "resize" | "resize-stream" | "resize-display-stream" => {
+                    let (Some(w), Some(h)) = (cmd.width, cmd.height) else {
+                        return write_json_response(
+                            reader.into_inner(),
+                            400,
+                            &serde_json::json!({"error": "invalid_request"}),
+                        );
+                    };
+                    let Some(target) = active_display.as_ref() else {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({"error": "output_unavailable"}),
+                        );
+                    };
+                    let before = (target.width, target.height, target.refresh_rate);
+                    let prev_video = peer_fp.and_then(|fp| {
+                        crate::stream_admin::live_video_mode(host_fp, &cmd.session_id, fp, None)
+                            .ok()
+                    });
+                    match resize_display_mode(&target.windows_name, w, h, cmd.fps) {
+                        Ok(applied) => active_override = Some(applied),
+                        Err(_) => {
+                            return write_json_response(
+                                reader.into_inner(),
+                                409,
+                                &serde_json::json!({"error": "display_mode_unavailable"}),
+                            );
+                        }
+                    }
+                    if cmd.action != "resize" {
+                        if let Some(fp) = peer_fp {
+                            let target_fps = cmd
+                                .fps
+                                .unwrap_or(active_override.map(|a| a.2).unwrap_or(before.2));
+                            match crate::stream_admin::live_video_mode(
+                                host_fp,
+                                &cmd.session_id,
+                                fp,
+                                Some((w, h, target_fps)),
+                            ) {
+                                Ok(v) => encoded_video = Some(v),
+                                Err(_) => {
+                                    let _ = resize_display_mode(
+                                        &target.windows_name,
+                                        before.0,
+                                        before.1,
+                                        Some(before.2),
+                                    );
+                                    if let Some(pv) = prev_video {
+                                        let _ = crate::stream_admin::live_video_mode(
+                                            host_fp,
+                                            &cmd.session_id,
+                                            fp,
+                                            Some(pv),
+                                        );
+                                    }
+                                    return write_json_response(
+                                        reader.into_inner(),
+                                        409,
+                                        &serde_json::json!({"error": "display_mode_unavailable"}),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                "capture" => {
+                    if super_screen_active {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({"error": "output_protected"}),
+                        );
+                    }
+                    let Some(target) = active_display.as_ref() else {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({"error": "outputs_changed"}),
+                        );
+                    };
+                    *ctx.selected_display_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(target.device_id.clone());
+                    if let Some(fp) = peer_fp {
+                        match crate::stream_admin::live_switch_capture(
+                            host_fp,
+                            &cmd.session_id,
+                            fp,
+                            &target.device_id,
+                            None,
+                        ) {
+                            Ok(v) => encoded_video = Some(v),
+                            Err(err) => {
+                                if err.to_string().contains("failed with HTTP")
+                                    || crate::stream_admin::get_stream_state(host_fp).is_ok()
+                                {
+                                    return write_json_response(
+                                        reader.into_inner(),
+                                        409,
+                                        &serde_json::json!({
+                                            "error": "outputs_changed",
+                                            "detail": err.to_string(),
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                "extend-virtual" => {
+                    let vdd = inspect_vdd(None);
+                    let via_admin = peer_fp.is_some_and(|fp| {
+                        crate::stream_admin::virtual_display_enable(host_fp, &cmd.session_id, fp)
+                            .is_ok()
+                    });
+                    if !via_admin {
+                        if vdd.installed && !vdd.enabled {
+                            if set_vdd_enabled(true).is_err() {
+                                return write_json_response(
+                                    reader.into_inner(),
+                                    409,
+                                    &serde_json::json!({"error": "output_unavailable"}),
+                                );
+                            }
+                        } else if !vdd.installed && !has_available_virtual_target() {
+                            return write_json_response(
+                                reader.into_inner(),
+                                409,
+                                &serde_json::json!({"error": "output_unavailable"}),
+                            );
+                        }
+                    }
+                    *ctx.virtual_extension_active
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = true;
+                }
+                "close-virtual-extension" => {
+                    *ctx.virtual_extension_active
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = false;
+                    let via_admin =
+                        crate::stream_admin::virtual_display_disable(host_fp).is_ok();
+                    if !via_admin {
+                        let vdd = inspect_vdd(None);
+                        let should_disable = ctx
+                            .recovery
+                            .as_ref()
+                            .and_then(|r| r.load_pending())
+                            .and_then(|e| e.vdd_initially_enabled)
+                            .is_none_or(|initially| !initially);
+                        if vdd.installed && vdd.enabled && should_disable {
+                            let _ = set_vdd_enabled(false);
+                        }
+                    }
+                }
+                "enter-super-screen" => {
+                    let admin_enabled = peer_fp.is_some_and(|fp| {
+                        crate::stream_admin::virtual_display_enable(
+                            host_fp,
+                            &cmd.session_id,
+                            fp,
+                        )
+                        .is_ok()
+                    });
+                    if !admin_enabled && !has_available_mttvdd_target() {
+                        let vdd = inspect_vdd(None);
+                        if vdd.installed && !vdd.enabled {
+                            let _ = set_vdd_enabled(true);
+                        }
+                    }
+                    // Wait briefly for Windows to attach the newly enabled MttVDD virtual display.
+                    if !has_available_mttvdd_target() {
+                        for _ in 0..30 {
+                            std::thread::sleep(Duration::from_millis(100));
+                            if has_available_mttvdd_target() {
+                                break;
+                            }
+                        }
+                    }
+                    match enter_super_screen(
+                        cmd.width,
+                        cmd.height,
+                        cmd.fps,
+                        None,
+                        ctx.recovery.as_ref(),
+                    ) {
+                        Ok(outcome) => {
+                            *ctx.exclusive_display
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = true;
+                            *ctx.selected_display_id
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) =
+                                Some(outcome.active_display_id.clone());
+                            active_override =
+                                Some((outcome.width, outcome.height, outcome.fps));
+                            if let Some(fp) = peer_fp {
+                                let mut switch_res = Err(anyhow::anyhow!("not_attempted"));
+                                for attempt in 0..10 {
+                                    if attempt > 0 {
+                                        std::thread::sleep(Duration::from_millis(200));
+                                    }
+                                    switch_res = crate::stream_admin::live_switch_capture(
+                                        host_fp,
+                                        &cmd.session_id,
+                                        fp,
+                                        &outcome.active_display_id,
+                                        Some((outcome.width, outcome.height, outcome.fps)),
+                                    );
+                                    if switch_res.is_ok() {
+                                        break;
+                                    }
+                                }
+                                match switch_res {
+                                    Ok(v) => encoded_video = Some(v),
+                                    Err(err) => {
+                                        if err.to_string().contains("failed with HTTP")
+                                            || crate::stream_admin::get_stream_state(host_fp).is_ok()
+                                        {
+                                            return write_json_response(
+                                                reader.into_inner(),
+                                                409,
+                                                &serde_json::json!({
+                                                    "error": "outputs_changed",
+                                                    "detail": err.to_string(),
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            return write_json_response(
+                                reader.into_inner(),
+                                409,
+                                &serde_json::json!({
+                                    "error": "output_unavailable",
+                                    "detail": err.to_string(),
+                                }),
+                            );
+                        }
+                    }
+                }
+                "exit-super-screen" => {
+                    match exit_super_screen(
+                        cmd.key.as_deref(),
+                        cmd.width,
+                        cmd.height,
+                        cmd.fps,
+                        ctx.recovery.as_ref(),
+                    ) {
+                        Ok(outcome) => {
+                            *ctx.exclusive_display
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = false;
+                            *ctx.selected_display_id
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) =
+                                Some(outcome.active_display_id.clone());
+                            active_override =
+                                Some((outcome.width, outcome.height, outcome.fps));
+                            let _ = crate::stream_admin::virtual_display_disable(host_fp);
+                            if let Some(fp) = peer_fp {
+                                match crate::stream_admin::live_switch_capture(
+                                    host_fp,
+                                    &cmd.session_id,
+                                    fp,
+                                    &outcome.active_display_id,
+                                    Some((outcome.width, outcome.height, outcome.fps)),
+                                ) {
+                                    Ok(v) => encoded_video = Some(v),
+                                    Err(err) => {
+                                        if err.to_string().contains("failed with HTTP")
+                                            || crate::stream_admin::get_stream_state(host_fp).is_ok()
+                                        {
+                                            return write_json_response(
+                                                reader.into_inner(),
+                                                409,
+                                                &serde_json::json!({
+                                                    "error": "outputs_changed",
+                                                    "detail": err.to_string(),
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            return write_json_response(
+                                reader.into_inner(),
+                                409,
+                                &serde_json::json!({
+                                    "error": "output_restore_pending",
+                                    "detail": err.to_string(),
+                                }),
+                            );
+                        }
+                    }
+                }
+                "enable" => {
+                    if super_screen_active {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({"error": "output_protected"}),
+                        );
+                    }
+                    let Some(target) = active_display.as_ref() else {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({"error": "output_unavailable"}),
+                        );
+                    };
+                    if let Err(err) = activate_exclusive_display(&target.windows_name, false) {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({
+                                "error": "output_unavailable",
+                                "detail": err.to_string(),
+                            }),
+                        );
+                    }
+                }
+                "disable" => {
+                    let Some(target) = active_display.as_ref() else {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({"error": "output_unavailable"}),
+                        );
+                    };
+                    if target.is_virtual && inspect_vdd(None).installed {
+                        let _ = set_vdd_enabled(false);
+                    } else if let Err(err) = activate_exclusive_display(&target.windows_name, false)
+                    {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({
+                                "error": "output_unavailable",
+                                "detail": err.to_string(),
+                            }),
+                        );
+                    }
+                }
+                "create" => {
+                    let vdd = inspect_vdd(None);
+                    if vdd.installed {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({"error": "output_protected"}),
+                        );
+                    }
+                    let expected = cmd.expected_count.unwrap_or(0) as u32;
+                    let res = if expected == 0 {
+                        create_vdd_output().map(|_| ())
+                    } else {
+                        set_vdd_monitor_count(expected + 1)
+                    };
+                    if res.is_err() {
+                        return write_json_response(
+                            reader.into_inner(),
+                            409,
+                            &serde_json::json!({"error": "creation_unconfirmed"}),
+                        );
+                    }
+                }
+                _ => {
+                    return write_json_response(
+                        reader.into_inner(),
+                        400,
+                        &serde_json::json!({"error": "invalid_request"}),
+                    );
+                }
+            }
+
+            let updated_displays = enumerate_displays();
+            let inv = build_inventory_with_context(ctx, None);
+            let capture_disp = active_display
+                .as_ref()
+                .and_then(|ad| {
+                    updated_displays
+                        .iter()
+                        .find(|d| d.device_id == ad.device_id || d.windows_name == ad.windows_name)
+                })
+                .or_else(|| updated_displays.iter().find(|d| d.is_selected))
+                .or_else(|| updated_displays.iter().find(|d| d.is_primary))
+                .or_else(|| updated_displays.first());
+
+            let capture_key = capture_disp.map(display_key_for);
+            let outputs: Vec<serde_json::Value> = updated_displays
+                .iter()
+                .map(|d| {
+                    let k = display_key_for(d);
+                    let is_cap = capture_key.as_deref() == Some(k.as_str());
+                    serde_json::json!({
+                        "key": k,
+                        "name": d.name,
+                        "active": true,
+                        "virtual": d.is_virtual,
+                        "capture": is_cap,
+                    })
+                })
+                .collect();
+
+            let capture_desktop = capture_disp.map(|d| {
+                let (cw, ch, cf, modes) = match capture_desktop_mode(&d.windows_name) {
+                    Ok(snap) => {
+                        let (w, h, f) = active_override.unwrap_or((snap.width, snap.height, snap.fps));
+                        let ms: Vec<CompanionDisplayMode> = snap
+                            .modes
+                            .into_iter()
+                            .map(|(mw, mh, mf)| CompanionDisplayMode {
+                                width: mw,
+                                height: mh,
+                                fps: mf,
+                            })
+                            .collect();
+                        (w, h, f, ms)
+                    }
+                    Err(_) => {
+                        let (w, h, f) =
+                            active_override.unwrap_or((d.width, d.height, d.refresh_rate));
+                        (w, h, f, d.modes.clone())
+                    }
+                };
+                serde_json::json!({
+                    "key": display_key_for(d),
+                    "current": { "width": cw, "height": ch, "fps": cf },
+                    "modes": modes,
+                })
+            });
+            let virtual_desktop = capture_disp
+                .filter(|d| d.is_virtual)
+                .and(capture_desktop.clone());
+            let encoded_json = encoded_video
+                .or_else(|| {
+                    capture_disp.map(|d| {
+                        active_override.unwrap_or((d.width, d.height, d.refresh_rate))
+                    })
+                })
+                .map(|(w, h, f)| serde_json::json!({ "width": w, "height": h, "fps": f }));
+
+            let vdd_managed = inv.managed_virtual_display.is_some();
+            let virtual_ext_active = *ctx
+                .virtual_extension_active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                || updated_displays.iter().any(|d| d.is_virtual && !capture_disp.is_some_and(|c| c.windows_name == d.windows_name));
+
+            let mut resp = serde_json::json!({
+                "status": "accepted",
+                "outputs": outputs,
+                "virtualCount": if vdd_managed { serde_json::Value::Null } else { serde_json::json!(updated_displays.iter().filter(|d| d.is_virtual).count()) },
+                "createStatus": if vdd_managed { "managed" } else { "ready" },
+                "virtualDesktop": virtual_desktop,
+                "captureDesktop": capture_desktop,
+                "encodedVideo": encoded_json,
+                "displays": inv.displays,
+                "virtualResolutions": inv.virtual_resolutions,
+                "virtualRefreshRates": inv.virtual_refresh_rates,
+            });
+            if vdd_managed {
+                if let Some(obj) = resp.as_object_mut() {
+                    obj.insert(
+                        "virtualExtension".to_string(),
+                        serde_json::json!({
+                            "available": true,
+                            "active": virtual_ext_active,
+                            "capture": capture_disp.is_some_and(|d| d.is_virtual),
+                            "deviceId": MANAGED_VIRTUAL_DISPLAY_ID,
+                        }),
+                    );
+                }
+            }
+            write_json_response(reader.into_inner(), 200, &resp)
+        }
+        ("POST", "/v1/displays/input-status")
+        | ("POST", "/v1/displays/clipboard") => {
+            if content_length > MAX_HTTP_BODY_BYTES {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            }
+            let parsed_val = if content_length > 0 {
+                let mut buf = vec![0u8; content_length];
+                reader.read_exact(&mut buf)?;
+                let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+                    return write_json_response(
+                        reader.into_inner(),
+                        400,
+                        &serde_json::json!({"error": "invalid_request"}),
+                    );
+                };
+                Some(val)
+            } else {
+                None
+            };
+
+            if path == "/v1/displays/input-status" {
+                if let Some(val) = parsed_val {
+                    *ctx.last_input_status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(val);
+                }
+            } else if path == "/v1/displays/clipboard" && ctx.allow_os_clipboard {
+                if let Some(text) = parsed_val
+                    .as_ref()
+                    .and_then(|v| v.get("text").and_then(|t| t.as_str()))
+                {
+                    let _ = set_clipboard_text(text);
+                }
+            }
+
+            write_json_response(
+                reader.into_inner(),
+                200,
+                &serde_json::json!({"status": "accepted"}),
+            )
+        }
+        ("GET", "/v1/microphone") => {
+            if !paired_tls {
+                return write_json_response(
+                    reader.into_inner(),
+                    403,
+                    &serde_json::json!({"error": "paired_tls_required"}),
+                );
+            }
+            let session_id = headers
+                .get("x-piulink-session")
+                .and_then(|v| uuid::Uuid::parse_str(v).ok());
+            let upgrade_ok = headers
+                .get("upgrade")
+                .is_some_and(|v| v == "piulink-microphone-v1")
+                && headers
+                    .get("connection")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("Upgrade"))
+                && session_id.is_some();
+            if !upgrade_ok {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_microphone_request"}),
+                );
+            }
+            if let Some(backend) = headers.get("x-piulink-microphone-backend") {
+                if backend != "usbip" && backend != "wasapi" {
+                    return write_json_response(
+                        reader.into_inner(),
+                        400,
+                        &serde_json::json!({"error": "unsupported_microphone_backend"}),
+                    );
+                }
+            }
+            let Some(_slot) = MicrophoneSlotGuard::try_acquire(&ctx.microphone_active) else {
+                return write_json_response(
+                    reader.into_inner(),
+                    409,
+                    &serde_json::json!({"error": "microphone_busy"}),
+                );
+            };
+            let output = match RemoteMicrophoneOutput::open() {
+                Ok(out) => out,
+                Err(_) => {
+                    return write_json_response(
+                        reader.into_inner(),
+                        503,
+                        &serde_json::json!({"error": "virtual_microphone_unavailable"}),
+                    );
+                }
+            };
+            let encoded_name = base64::engine::general_purpose::STANDARD
+                .encode(output.recording_device_name().as_bytes());
+            let upgrade_resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Connection: Upgrade\r\n\
+                 Upgrade: piulink-microphone-v1\r\n\
+                 X-PiuLink-Input: {encoded_name}\r\n\r\n"
+            );
+            if reader.get_mut().write_all(upgrade_resp.as_bytes()).is_err()
+                || reader.get_mut().flush().is_err()
+            {
+                return Ok(());
+            }
+            let mut frame = [0u8; FRAME_BYTES];
+            let mut frames_until_ack: u8 = 1;
+            while reader.read_exact(&mut frame).is_ok() {
+                if output.write_frame(&frame).is_err() {
+                    break;
+                }
+                frames_until_ack -= 1;
+                if frames_until_ack == 0 {
+                    if reader.get_mut().write_all(&[1u8]).is_err()
+                        || reader.get_mut().flush().is_err()
+                    {
+                        break;
+                    }
+                    frames_until_ack = 5;
+                }
+            }
+            Ok(())
+        }
+        ("GET", "/v1/ssh") => {
+            if !paired_tls && !canonical_peer_ip(peer_ip).is_loopback() {
+                return write_json_response(
+                    reader.into_inner(),
+                    403,
+                    &serde_json::json!({"error": "paired_tls_required"}),
+                );
+            }
+            let port = ctx
+                .ssh
+                .as_ref()
+                .map(SshManager::configured_port)
+                .unwrap_or(22);
+            let username = std::env::var("USERNAME")
+                .or_else(|_| std::env::var("USER"))
+                .unwrap_or_else(|_| "user".to_string());
+            write_json_response(
+                reader.into_inner(),
+                200,
+                &serde_json::json!({"username": username, "port": port, "platform": "windows"}),
+            )
+        }
+        ("POST", "/v1/ssh/authorize") => {
+            if !paired_tls && !canonical_peer_ip(peer_ip).is_loopback() {
+                return write_json_response(
+                    reader.into_inner(),
+                    403,
+                    &serde_json::json!({"error": "paired_tls_required"}),
+                );
+            }
+            if content_length < 16 || content_length > 4096 {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            }
+            let mut buf = vec![0u8; content_length];
+            reader.read_exact(&mut buf)?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct SshAuthReq {
+                public_key: String,
+                device_name: String,
+            }
+            let Ok(req) = serde_json::from_slice::<SshAuthReq>(&buf) else {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            };
+            let trimmed_name = req.device_name.trim();
+            if trimmed_name.is_empty()
+                || trimmed_name.len() > 80
+                || trimmed_name.chars().any(char::is_control)
+            {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            }
+            let Some(ssh_mgr) = &ctx.ssh else {
+                return write_json_response(
+                    reader.into_inner(),
+                    403,
+                    &serde_json::json!({"error": "authorization_unavailable"}),
+                );
+            };
+            match ssh_mgr.add_key(&req.public_key) {
+                Ok(_) => {
+                    let username = std::env::var("USERNAME")
+                        .or_else(|_| std::env::var("USER"))
+                        .unwrap_or_else(|_| "user".to_string());
+                    write_json_response(
+                        reader.into_inner(),
+                        200,
+                        &serde_json::json!({
+                            "status": "authorized",
+                            "username": username,
+                            "port": ssh_mgr.configured_port(),
+                            "platform": "windows"
+                        }),
+                    )
+                }
+                Err(_) => write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                ),
+            }
+        }
+        ("POST", "/v1/transfer/pair") => {
+            if !paired_tls {
+                return write_json_response(
+                    reader.into_inner(),
+                    403,
+                    &serde_json::json!({"error": "pairing_unavailable"}),
+                );
+            }
+            if content_length < 20 || content_length > 4096 {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            }
+            let mut buf = vec![0u8; content_length];
+            reader.read_exact(&mut buf)?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct PairReq {
+                transport: Option<String>,
+                device_id: String,
+                device_name: String,
+                #[serde(default)]
+                receiver_port: Option<i32>,
+            }
+            let Ok(req) = serde_json::from_slice::<PairReq>(&buf) else {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            };
+            if req.transport.as_deref() != Some("tls-v2") {
+                return write_json_response(
+                    reader.into_inner(),
+                    409,
+                    &serde_json::json!({"error": "transfer_update_required"}),
+                );
+            }
+            let name = req.device_name.trim();
+            if req.device_id.trim().len() < 8
+                || name.is_empty()
+                || name.len() > 80
+                || name.chars().any(char::is_control)
+                || req.receiver_port.is_some_and(|p| !(1..=65535).contains(&p))
+            {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            }
+            let Some(ft) = &ctx.file_transfer else {
+                return write_json_response(
+                    reader.into_inner(),
+                    403,
+                    &serde_json::json!({"error": "pairing_unavailable"}),
+                );
+            };
+            match ft.load_or_create() {
+                Ok(cfg) => {
+                    let peer_ip_str = canonical_peer_ip(peer_ip).to_string();
+                    let peer_port = req
+                        .receiver_port
+                        .unwrap_or(crate::config::FILE_TRANSFER_PORT as i32)
+                        as u16;
+                    if let Some(fp) = peer_fp {
+                        let _ = ft.upsert_peer(crate::file_transfer::FileTransferPeer {
+                            device_id: req.device_id.trim().to_string(),
+                            device_name: name.to_string(),
+                            address: peer_ip_str,
+                            port: peer_port,
+                            certificate_fingerprint: fp.to_string(),
+                            token: cfg.token.clone(),
+                        });
+                    }
+                    write_json_response(
+                        reader.into_inner(),
+                        200,
+                        &serde_json::json!({
+                            "status": "paired",
+                            "port": cfg.listen_port,
+                            "token": cfg.token,
+                            "hostFingerprint": ctx.host_fingerprint,
+                            "directoryV1": true
+                        }),
+                    )
+                }
+                Err(_) => write_json_response(
+                    reader.into_inner(),
+                    503,
+                    &serde_json::json!({"error": "pairing_failed"}),
+                ),
+            }
+        }
+        _ => write_json_response(
+            reader.into_inner(),
+            404,
+            &serde_json::json!({"error": "not_found"}),
+        ),
+    }
+}
+
+fn fallback_headless_display() -> CompanionDisplay {
+    CompanionDisplay {
+        capture_index: 0,
+        device_id: "headless-fallback".to_string(),
+        name: "Headless Fallback Display".to_string(),
+        windows_name: r"\\.\DISPLAY1".to_string(),
+        session_output_key: None,
+        bounds: Some(CompanionBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }),
+        width: 1920,
+        height: 1080,
+        refresh_rate: 60,
+        is_primary: true,
+        is_virtual: false,
+        scale_percent: Some(100),
+        scale_options: vec![100, 125, 150, 175, 200],
+        modes: vec![CompanionDisplayMode {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        }],
+        is_selected: true,
+    }
+}
+
+fn deterministic_display_uuid(seed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(seed.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).hyphenated().to_string()
+}
+
+fn apply_stream_display_ids(
+    displays: &mut [CompanionDisplay],
+    stream_displays: Option<&[crate::stream_admin::StreamAdminDisplay]>,
+) {
+    for d in displays.iter_mut() {
+        if let Some(sd) = stream_displays.and_then(|list| {
+            list.iter()
+                .find(|s| !s.display_name.is_empty() && s.display_name.eq_ignore_ascii_case(&d.windows_name))
+        }) {
+            d.device_id = sd.device_id.clone();
+        } else if uuid::Uuid::parse_str(&d.device_id).is_err() {
+            let seed = format!("{}|{}", d.windows_name, d.device_id);
+            d.device_id = deterministic_display_uuid(&seed);
+        }
+    }
+}
+
+/// Enumerates live active Windows displays using Win32 `EnumDisplayDevicesW` and
+/// `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)`. Falls back gracefully to a single
+/// headless placeholder display only if no active displays exist (e.g. headless / Session 0).
+pub fn enumerate_displays() -> Vec<CompanionDisplay> {
+    #[cfg(windows)]
+    {
+        let mut live = enumerate_windows_displays();
+        if !live.is_empty() {
+            let stream_displays = crate::stream_admin::get_stream_state(None)
+                .ok()
+                .map(|st| st.displays);
+            apply_stream_display_ids(&mut live, stream_displays.as_deref());
+            return live;
+        }
+    }
+    vec![fallback_headless_display()]
+}
+
+#[cfg(windows)]
+fn wide_buf_to_string(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len]).trim().to_string()
+}
+
+#[cfg(windows)]
+fn is_virtual_display_descriptor(adapter: &str, monitor: &str, device_id: &str) -> bool {
+    let combined = format!(
+        "{} {} {}",
+        adapter.to_ascii_lowercase(),
+        monitor.to_ascii_lowercase(),
+        device_id.to_ascii_lowercase()
+    );
+    [
+        "virtual",
+        "mttvdd",
+        "vdd",
+        "idd",
+        "indirect display",
+        "parsec",
+        "spacedesk",
+        "sudoscreen",
+        "gameviewer",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
+}
+
+#[cfg(windows)]
+fn enumerate_windows_displays() -> Vec<CompanionDisplay> {
+    use std::collections::BTreeSet;
+    use std::mem::size_of;
+    use std::ptr::null;
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW,
+        DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICE_PRIMARY_DEVICE,
+        ENUM_CURRENT_SETTINGS,
+    };
+
+    let output_keys = active_session_output_keys();
+    let mut displays = Vec::new();
+    let mut dev_num: u32 = 0;
+
+    loop {
+        let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        let ok = unsafe { EnumDisplayDevicesW(null(), dev_num, &mut dd, 0) };
+        if ok == 0 {
+            break;
+        }
+        dev_num = dev_num.saturating_add(1);
+
+        let flags = dd.StateFlags;
+        if (flags & DISPLAY_DEVICE_ACTIVE) == 0 || (flags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 {
+            continue;
+        }
+
+        let windows_name = wide_buf_to_string(&dd.DeviceName);
+        if windows_name.is_empty() {
+            continue;
+        }
+        let adapter_name = wide_buf_to_string(&dd.DeviceString);
+        let adapter_device_id = wide_buf_to_string(&dd.DeviceID);
+
+        let mut devmode: DEVMODEW = unsafe { std::mem::zeroed() };
+        devmode.dmSize = size_of::<DEVMODEW>() as u16;
+        let mode_ok = unsafe {
+            EnumDisplaySettingsW(dd.DeviceName.as_ptr(), ENUM_CURRENT_SETTINGS, &mut devmode)
+        };
+        if mode_ok == 0 || devmode.dmPelsWidth == 0 || devmode.dmPelsHeight == 0 {
+            continue;
+        }
+
+        let width = devmode.dmPelsWidth;
+        let height = devmode.dmPelsHeight;
+        let refresh_rate = if devmode.dmDisplayFrequency <= 1 {
+            60
+        } else {
+            devmode.dmDisplayFrequency
+        };
+
+        // Query attached monitor descriptor (index 0) for friendly name & hardware DeviceID.
+        let mut monitor: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        monitor.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        let has_monitor =
+            unsafe { EnumDisplayDevicesW(dd.DeviceName.as_ptr(), 0, &mut monitor, 0) } != 0;
+        let monitor_name = if has_monitor {
+            wide_buf_to_string(&monitor.DeviceString)
+        } else {
+            String::new()
+        };
+        let monitor_device_id = if has_monitor {
+            wide_buf_to_string(&monitor.DeviceID)
+        } else {
+            String::new()
+        };
+
+        let device_id = if !monitor_device_id.is_empty() {
+            monitor_device_id
+        } else if !adapter_device_id.is_empty() {
+            adapter_device_id
+        } else {
+            windows_name.clone()
+        };
+
+        let short_win_name = windows_name.trim_start_matches(r"\\.\");
+        let name = if !monitor_name.is_empty()
+            && !monitor_name.eq_ignore_ascii_case("Generic PnP Monitor")
+        {
+            monitor_name.clone()
+        } else if !adapter_name.is_empty() {
+            format!("{short_win_name} ({adapter_name})")
+        } else {
+            short_win_name.to_string()
+        };
+
+        let is_primary = (flags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+        let is_virtual = is_virtual_display_descriptor(&adapter_name, &monitor_name, &device_id);
+
+        // Enumerate unique supported modes (deduplicated, capped at 32, always including current).
+        let mut mode_set: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
+        mode_set.insert((width, height, refresh_rate));
+        let mut mode_idx: u32 = 0;
+        while mode_idx < 512 {
+            let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+            dm.dmSize = size_of::<DEVMODEW>() as u16;
+            if unsafe { EnumDisplaySettingsW(dd.DeviceName.as_ptr(), mode_idx, &mut dm) } == 0 {
+                break;
+            }
+            mode_idx += 1;
+            if dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480 && dm.dmDisplayFrequency >= 30 {
+                mode_set.insert((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency));
+            }
+        }
+        let mut modes: Vec<CompanionDisplayMode> = mode_set
+            .into_iter()
+            .rev()
+            .take(32)
+            .map(|(w, h, fps)| CompanionDisplayMode {
+                width: w,
+                height: h,
+                fps,
+            })
+            .collect();
+        if !modes
+            .iter()
+            .any(|m| m.width == width && m.height == height && m.fps == refresh_rate)
+        {
+            modes.insert(
+                0,
+                CompanionDisplayMode {
+                    width,
+                    height,
+                    fps: refresh_rate,
+                },
+            );
+        }
+
+        let pos = unsafe { devmode.Anonymous1.Anonymous2.dmPosition };
+        let bounds = Some(CompanionBounds {
+            x: pos.x,
+            y: pos.y,
+            width,
+            height,
+        });
+        let session_output_key = output_keys
+            .iter()
+            .find(|(wname, _)| wname.eq_ignore_ascii_case(&windows_name))
+            .map(|(_, key)| key.clone());
+        let scale_info = get_display_scale(&windows_name);
+        let scale_percent = scale_info.as_ref().map(|s| s.current_percent);
+        let scale_options = scale_info
+            .map(|s| s.supported_percents)
+            .unwrap_or_default();
+
+        let capture_index = displays.len() as u32;
+        displays.push(CompanionDisplay {
+            capture_index,
+            device_id,
+            name,
+            windows_name,
+            session_output_key,
+            bounds,
+            width,
+            height,
+            refresh_rate,
+            is_primary,
+            is_virtual,
+            scale_percent,
+            scale_options,
+            modes,
+            is_selected: is_primary,
+        });
+    }
+
+    if !displays.is_empty() && !displays.iter().any(|d| d.is_primary) {
+        displays[0].is_primary = true;
+        displays[0].is_selected = true;
+    }
+
+    displays
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_guard_caps_at_max_concurrent_connections() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CONNECTIONS {
+            guards.push(
+                ConnectionGuard::try_acquire(&active, MAX_CONCURRENT_CONNECTIONS)
+                    .expect("within limit"),
+            );
+        }
+        assert!(ConnectionGuard::try_acquire(&active, MAX_CONCURRENT_CONNECTIONS).is_none());
+        guards.pop();
+        assert!(ConnectionGuard::try_acquire(&active, MAX_CONCURRENT_CONNECTIONS).is_some());
+    }
+
+    #[test]
+    fn peer_connection_limiter_caps_single_peer_including_ipv4_mapped_ipv6() {
+        let limiter = PeerConnectionLimiter::new(MAX_CONNECTIONS_PER_PEER);
+        let attacker: IpAddr = "192.0.2.10".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+        let other: IpAddr = "192.0.2.11".parse().unwrap();
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS_PER_PEER {
+            held.push(limiter.try_acquire(attacker).expect("within per-peer cap"));
+        }
+        assert!(limiter.try_acquire(attacker).is_none());
+        assert!(
+            limiter.try_acquire(mapped).is_none(),
+            "IPv4-mapped IPv6 must share the IPv4 per-peer budget"
+        );
+        assert_eq!(limiter.active_for(attacker), MAX_CONNECTIONS_PER_PEER);
+
+        let other_guard = limiter
+            .try_acquire(other)
+            .expect("other peer must keep its own budget");
+        drop(held);
+        assert_eq!(limiter.active_for(attacker), 0);
+        assert!(limiter.try_acquire(mapped).is_some());
+        drop(other_guard);
+        assert_eq!(limiter.active_for(other), 0);
+    }
+
+    #[test]
+    fn slowloris_single_peer_cannot_exhaust_companion_server() {
+        let fp = "AB".repeat(32);
+        let mut server =
+            DisplayCompanionServer::start("127.0.0.1:0".parse().unwrap(), fp.clone()).unwrap();
+        let addr = server.local_addr();
+
+        // Open more idle connections than MAX_CONNECTIONS_PER_PEER from 127.0.0.1.
+        let mut stalled = Vec::new();
+        for _ in 0..(MAX_CONNECTIONS_PER_PEER + 4) {
+            if let Ok(s) = TcpStream::connect(addr) {
+                stalled.push(s);
+            }
+        }
+        thread::sleep(Duration::from_millis(80));
+
+        // After the 3s read timeout evicts the silent attacker sockets, 127.0.0.1 recovers cleanly.
+        thread::sleep(Duration::from_millis(3300));
+        drop(stalled);
+
+        let mut probe = TcpStream::connect(addr).unwrap();
+        probe.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        probe.write_all(&[2]).unwrap();
+        let mut got = [0u8; 64];
+        probe.read_exact(&mut got).unwrap();
+        assert_eq!(std::str::from_utf8(&got).unwrap(), fp);
+
+        server.stop();
+    }
+
+    #[test]
+    fn apply_stream_display_ids_maps_canonical_uuids_and_falls_back_to_valid_uuid() {
+        let mut displays = vec![
+            fallback_headless_display(),
+            CompanionDisplay {
+                capture_index: 1,
+                device_id: r"\\?\DISPLAY#DELA1B2#5&1234#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".to_string(),
+                name: "Second Display".to_string(),
+                windows_name: r"\\.\DISPLAY2".to_string(),
+                session_output_key: None,
+                bounds: None,
+                width: 2560,
+                height: 1440,
+                refresh_rate: 60,
+                is_primary: false,
+                is_virtual: false,
+                scale_percent: None,
+                scale_options: Vec::new(),
+                modes: Vec::new(),
+                is_selected: false,
+            },
+        ];
+        let stream_displays = vec![crate::stream_admin::StreamAdminDisplay {
+            device_id: "{aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee}".to_string(),
+            display_name: r"\\.\DISPLAY1".to_string(),
+            friendly_name: "Primary".to_string(),
+            is_primary: true,
+        }];
+        apply_stream_display_ids(&mut displays, Some(&stream_displays));
+        assert_eq!(displays[0].device_id, "{aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee}");
+        assert!(uuid::Uuid::parse_str(&displays[1].device_id).is_ok());
+    }
+
+    #[test]
+    fn enumerate_displays_returns_real_live_display_on_windows() {
+        let displays = enumerate_displays();
+        assert!(!displays.is_empty(), "expected at least one display");
+        assert!(
+            displays.iter().any(|d| d.is_primary),
+            "expected a primary display"
+        );
+        for d in &displays {
+            assert!(d.width > 0 && d.height > 0, "display has zero resolution: {d:?}");
+            assert!(d.refresh_rate > 0, "display has zero refresh rate: {d:?}");
+            assert!(!d.device_id.is_empty());
+            assert!(!d.windows_name.is_empty());
+            assert!(!d.modes.is_empty());
+        }
+    }
+
+    #[derive(Debug)]
+    struct AcceptAnyServerCert;
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls_pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+            _server_name: &rustls_pki_types::ServerName<'_>,
+            _ocsp: &[u8],
+            _now: rustls_pki_types::UnixTime,
+        ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls_pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls_pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            #[allow(deprecated)]
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    #[test]
+    fn companion_mtls_enforces_paired_cert_and_serves_http_routes() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-comp-mtls-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let host_id = HostTlsIdentity::load_or_create(&dir).unwrap();
+        let client_id = HostTlsIdentity::generate().unwrap();
+        let auth_path = dir.join("device-access.json");
+        let mut auth = DeviceAccessAuthority::open(auth_path).unwrap();
+        let host_fp = auth.host_fingerprint().to_string();
+        auth.register_device(&client_id.fingerprint_sha256_upper, "Test Tablet", true)
+            .unwrap();
+        let shared_auth = Arc::new(Mutex::new(auth));
+
+        let ctx = CompanionContext::new(host_fp.clone())
+            .with_authority(shared_auth)
+            .with_tls_identity(&host_id);
+        let mut server =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx)
+                .unwrap();
+        let addr = server.local_addr();
+
+        // 1. Unauthenticated plaintext GET /v1/displays -> 403 paired_tls_required
+        let mut plain = TcpStream::connect(addr).unwrap();
+        plain
+            .write_all(b"GET /v1/displays HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut plain_resp = String::new();
+        plain.read_to_string(&mut plain_resp).unwrap();
+        assert!(plain_resp.starts_with("HTTP/1.1 403"), "{plain_resp}");
+        assert!(plain_resp.contains("paired_tls_required"), "{plain_resp}");
+
+        // 2. Paired mTLS GET /v1/displays -> 200 with hostFingerprint
+        let mut cert_reader = std::io::Cursor::new(client_id.cert_pem.as_bytes());
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let mut key_reader = std::io::Cursor::new(client_id.key_pem.as_bytes());
+        let key = rustls_pemfile::private_key(&mut key_reader).unwrap().unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+                .with_client_auth_cert(certs, key)
+                .unwrap(),
+        );
+        let server_name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(client_cfg, server_name).unwrap();
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        tls.write_all(b"GET /v1/displays HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        tls.flush().unwrap();
+        let mut tls_resp = String::new();
+        let _ = tls.read_to_string(&mut tls_resp);
+        assert!(tls_resp.starts_with("HTTP/1.1 200"), "{tls_resp}");
+        assert!(tls_resp.contains(&host_fp), "{tls_resp}");
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn send_mtls_http(
+        addr: SocketAddr,
+        client_id: &HostTlsIdentity,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut cert_reader = std::io::Cursor::new(client_id.cert_pem.as_bytes());
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let mut key_reader = std::io::Cursor::new(client_id.key_pem.as_bytes());
+        let key = rustls_pemfile::private_key(&mut key_reader).unwrap().unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+                .with_client_auth_cert(certs, key)
+                .unwrap(),
+        );
+        let server_name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(client_cfg, server_name).unwrap();
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+
+        let payload = body.map(|v| serde_json::to_vec(v).unwrap());
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
+        if let Some(ref p) = payload {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                p.len()
+            ));
+        }
+        req.push_str("\r\n");
+        tls.write_all(req.as_bytes()).unwrap();
+        if let Some(ref p) = payload {
+            tls.write_all(p).unwrap();
+        }
+        tls.flush().unwrap();
+
+        let mut resp = String::new();
+        let _ = tls.read_to_string(&mut resp);
+        let status = resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_str = resp
+            .split_once("\r\n\r\n")
+            .or_else(|| resp.split_once("\n\n"))
+            .map(|(_, b)| b)
+            .unwrap_or("{}");
+        let json: serde_json::Value =
+            serde_json::from_str(body_str).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    fn start_paired_test_server() -> (
+        std::path::PathBuf,
+        HostTlsIdentity,
+        String,
+        DisplayCompanionServer,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-comp-parity-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_id = HostTlsIdentity::load_or_create(&dir).unwrap();
+        let client_id = HostTlsIdentity::generate().unwrap();
+        let mut auth = DeviceAccessAuthority::open(dir.join("device-access.json")).unwrap();
+        let host_fp = auth.host_fingerprint().to_string();
+        auth.register_device(&client_id.fingerprint_sha256_upper, "Test Tablet", true)
+            .unwrap();
+        let ctx = CompanionContext::new(host_fp.clone())
+            .with_authority(Arc::new(Mutex::new(auth)))
+            .with_tls_identity(&host_id);
+        let server =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx)
+                .unwrap();
+        (dir, client_id, host_fp, server)
+    }
+
+    #[test]
+    fn get_displays_exposes_full_parity_inventory_fields() {
+        let (dir, client_id, host_fp, mut server) = start_paired_test_server();
+        let (status, json) = send_mtls_http(server.local_addr(), &client_id, "GET", "/v1/displays", None);
+        assert_eq!(status, 200, "{json}");
+        assert_eq!(json["hostFingerprint"], host_fp);
+        assert!(json["virtualDisplayAvailable"].is_boolean());
+        assert!(json["exclusiveDisplay"].is_boolean());
+        assert_eq!(json["supportsSessionDisplays"], true);
+        assert!(json["supportsSessionOutputKeys"].is_boolean());
+        assert_eq!(json["supportsVirtualDesktopResize"], true);
+        assert_eq!(json["supportsWindowGathering"], true);
+        assert_eq!(json["supportsDisplayScaling"], true);
+        assert!(json["virtualResolutions"].as_array().is_some_and(|a| !a.is_empty()));
+        assert!(json["virtualRefreshRates"].as_array().is_some_and(|a| !a.is_empty()));
+        assert!(json["observedAt"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(json["topologyEpoch"].as_str().map(str::len), Some(64));
+        let displays = json["displays"].as_array().unwrap();
+        assert!(!displays.is_empty());
+        assert!(displays[0]["modes"].is_array());
+        assert!(displays[0]["isVirtual"].is_boolean());
+        assert!(displays[0]["isSelected"].is_boolean());
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_displays_select_validates_parity_rules_and_selects_primary() {
+        let (dir, client_id, _, mut server) = start_paired_test_server();
+        let addr = server.local_addr();
+
+        // 1. exclusive: true without deviceId -> 400 exclusive_requires_display
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/select",
+            Some(&serde_json::json!({ "exclusive": true })),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(j["error"], "exclusive_requires_display");
+
+        // 2. exclusive: false with managed virtual display -> 400 invalid_display
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/select",
+            Some(&serde_json::json!({
+                "exclusive": false,
+                "deviceId": MANAGED_VIRTUAL_DISPLAY_ID
+            })),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(j["error"], "invalid_display");
+
+        // 3. gatherWindows with exclusive: true -> 400 invalid_window_target
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/select",
+            Some(&serde_json::json!({
+                "exclusive": true,
+                "deviceId": "11111111-1111-4111-8111-111111111111",
+                "gatherWindows": true
+            })),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(j["error"], "invalid_window_target");
+
+        // 4. invalid scalePercent -> 400 invalid_display_scale
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/select",
+            Some(&serde_json::json!({
+                "exclusive": false,
+                "deviceId": "11111111-1111-4111-8111-111111111111",
+                "scalePercent": 123
+            })),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(j["error"], "invalid_display_scale");
+
+        // 5. width/height with exclusive: false -> 400 invalid_resolution
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/select",
+            Some(&serde_json::json!({
+                "exclusive": false,
+                "width": 1920,
+                "height": 1080
+            })),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(j["error"], "invalid_resolution");
+
+        // 6. valid non-exclusive selection -> 200 ready
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/select",
+            Some(&serde_json::json!({
+                "exclusive": false,
+                "requestId": "22222222-2222-4222-8222-222222222222"
+            })),
+        );
+        assert_eq!(st, 200, "{j}");
+        assert_eq!(j["status"], "ready");
+        assert_eq!(j["requestId"], "22222222-2222-4222-8222-222222222222");
+        assert!(j["expiresAt"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(j["selectedDisplayId"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(j.get("displays").is_none());
+        assert!(serde_json::to_vec(&j).unwrap().len() <= 4096);
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_displays_session_supports_all_actions_and_returns_parity_schema() {
+        let (dir, client_id, _, mut server) = start_paired_test_server();
+        let addr = server.local_addr();
+        let sid = "33333333-3333-4333-8333-333333333333";
+
+        // 1. list -> 200 with outputs, captureDesktop, encodedVideo, displays
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/session",
+            Some(&serde_json::json!({ "sessionId": sid, "action": "list" })),
+        );
+        assert_eq!(st, 200, "{j}");
+        assert_eq!(j["status"], "accepted");
+        assert!(j["outputs"].as_array().is_some_and(|a| !a.is_empty()));
+        assert!(j["captureDesktop"]["key"].is_string());
+        assert!(j["captureDesktop"]["current"]["width"].as_u64().unwrap_or(0) > 0);
+        assert!(j["encodedVideo"]["width"].as_u64().unwrap_or(0) > 0);
+        assert!(j["displays"].as_array().is_some_and(|a| !a.is_empty()));
+
+        // 2. stream-mode validation (odd width -> 400)
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/session",
+            Some(&serde_json::json!({
+                "sessionId": sid,
+                "action": "stream-mode",
+                "key": "a".repeat(64),
+                "width": 1921,
+                "height": 1080,
+                "fps": 60
+            })),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(j["error"], "invalid_request");
+
+        // 3. resize / resize-stream / resize-display-stream validation
+        for act in ["resize", "resize-stream", "resize-display-stream"] {
+            let (st, j) = send_mtls_http(
+                addr,
+                &client_id,
+                "POST",
+                "/v1/displays/session",
+                Some(&serde_json::json!({
+                    "sessionId": sid,
+                    "action": act,
+                    "key": "a".repeat(64)
+                })),
+            );
+            assert_eq!(st, 400, "action {act} without width/height");
+            assert_eq!(j["error"], "invalid_request");
+        }
+
+        // 4. capture -> 200 with active primary display
+        let displays = enumerate_displays();
+        let primary_id = displays[0].device_id.clone();
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/session",
+            Some(&serde_json::json!({
+                "sessionId": sid,
+                "action": "capture",
+                "key": primary_id
+            })),
+        );
+        assert_eq!(st, 200, "{j}");
+        assert!(j["outputs"].is_array());
+
+        // 5. enter-super-screen odd width validation -> 400
+        let (st, _) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/session",
+            Some(&serde_json::json!({
+                "sessionId": sid,
+                "action": "enter-super-screen",
+                "width": 1921,
+                "height": 1080
+            })),
+        );
+        assert_eq!(st, 400);
+
+        // 6. enable / disable / create validation
+        let (st, _) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/session",
+            Some(&serde_json::json!({
+                "sessionId": sid,
+                "action": "enable",
+                "key": "not-64-hex"
+            })),
+        );
+        assert_eq!(st, 400);
+
+        let (st, _) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/session",
+            Some(&serde_json::json!({
+                "sessionId": sid,
+                "action": "disable",
+                "key": "not-64-hex"
+            })),
+        );
+        assert_eq!(st, 400);
+
+        let (st, _) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/session",
+            Some(&serde_json::json!({
+                "sessionId": sid,
+                "action": "create",
+                "expectedCount": 16
+            })),
+        );
+        assert_eq!(st, 400);
+
+        // 7. unknown action -> 400
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/session",
+            Some(&serde_json::json!({
+                "sessionId": sid,
+                "action": "unknown-action"
+            })),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(j["error"], "invalid_request");
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_displays_lease_and_aux_routes_work_over_mtls() {
+        let (dir, client_id, _, mut server) = start_paired_test_server();
+        let addr = server.local_addr();
+        let req_id = "44444444-4444-4444-8444-444444444444";
+
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/lease",
+            Some(&serde_json::json!({ "requestId": req_id, "action": "acquire" })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(j["status"], "accepted");
+
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/lease",
+            Some(&serde_json::json!({ "requestId": req_id, "action": "release" })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(j["status"], "accepted");
+
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/input-status",
+            Some(&serde_json::json!({ "sessionId": req_id, "action": "viewportPointer" })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(j["status"], "accepted");
+
+        let (st, j) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/clipboard",
+            Some(&serde_json::json!({ "sessionId": req_id, "sequence": 1, "text": "hi" })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(j["status"], "accepted");
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn send_device_access_tls_proof(
+        addr: SocketAddr,
+        client_id: &HostTlsIdentity,
+        proof: &serde_json::Value,
+    ) -> serde_json::Value {
+        let mut cert_reader = std::io::Cursor::new(client_id.cert_pem.as_bytes());
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let mut key_reader = std::io::Cursor::new(client_id.key_pem.as_bytes());
+        let key = rustls_pemfile::private_key(&mut key_reader).unwrap().unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+                .with_client_auth_cert(certs, key)
+                .unwrap(),
+        );
+        let tcp = std::net::TcpStream::connect(addr).unwrap();
+        let mut tcp_mut = tcp;
+        tcp_mut.write_all(&[0x01]).unwrap();
+        tcp_mut.flush().unwrap();
+        let server_name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(cfg, server_name).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp_mut);
+        let nonce_msg = read_framed_json(&mut tls).unwrap();
+        assert!(nonce_msg.get("nonce").and_then(|v| v.as_str()).is_some());
+        write_framed_json(&mut tls, proof).unwrap();
+        read_framed_json(&mut tls).unwrap()
+    }
+
+    #[test]
+    fn device_access_owner_approval_never_auto_trusts_without_ui_or_callback() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-comp-approval-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_id = HostTlsIdentity::generate().unwrap();
+        let client_id = HostTlsIdentity::generate().unwrap();
+
+        // 1. No callback & no wait timeout -> Declined (never auto-trusts).
+        let auth1 = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da1.json")).unwrap(),
+        ));
+        let ctx1 = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth1.clone())
+            .with_tls_identity(&host_id);
+        let mut srv1 = DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx1)
+            .unwrap();
+        let resp1 = send_device_access_tls_proof(
+            srv1.local_addr(),
+            &client_id,
+            &serde_json::json!({ "name": "Test Phone", "requestApproval": true }),
+        );
+        assert_eq!(resp1["status"], "Declined");
+        assert!(resp1["launchPermit"].is_null());
+        assert!(auth1.lock().unwrap().devices().is_empty());
+        srv1.stop();
+
+        // 2. Callback returns false -> Declined.
+        let auth2 = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da2.json")).unwrap(),
+        ));
+        let ctx2 = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth2.clone())
+            .with_tls_identity(&host_id)
+            .with_approval_callback(|_, _| false);
+        let mut srv2 = DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx2)
+            .unwrap();
+        let resp2 = send_device_access_tls_proof(
+            srv2.local_addr(),
+            &client_id,
+            &serde_json::json!({ "name": "Test Phone", "requestApproval": true }),
+        );
+        assert_eq!(resp2["status"], "Declined");
+        assert!(auth2.lock().unwrap().devices().is_empty());
+        srv2.stop();
+
+        // 3. Callback returns true -> Authorized & registered.
+        let auth3 = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da3.json")).unwrap(),
+        ));
+        let ctx3 = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth3.clone())
+            .with_tls_identity(&host_id)
+            .with_approval_callback(|name, _| name == "Test Phone");
+        let mut srv3 = DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx3)
+            .unwrap();
+        let resp3 = send_device_access_tls_proof(
+            srv3.local_addr(),
+            &client_id,
+            &serde_json::json!({ "name": "Test Phone", "requestApproval": true }),
+        );
+        assert_eq!(resp3["status"], "Authorized");
+        assert_eq!(resp3["method"], "approval");
+        assert!(resp3["launchPermit"].as_str().is_some());
+        assert_eq!(auth3.lock().unwrap().devices().len(), 1);
+        srv3.stop();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

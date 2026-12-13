@@ -1,0 +1,42 @@
+{
+  "unit": "src/main/java/com/limelight/piulink/AutoCodecPolicy.java",
+  "files": 1,
+  "fingerprint": "3f655d0bf539c915",
+  "file_sha256": {
+    "src/main/java/com/limelight/piulink/AutoCodecPolicy.java": "d7ac4c0695d85f82b087ab6f2045567c7cbd4aaf2e69d26c36164c3418b3b87b"
+  },
+  "closure": 2,
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": null
+  },
+  "locale": {
+    "LC_ALL": null,
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": null
+  },
+  "cases": 200,
+  "cases_hash": "4f3fc6690dd34dc9",
+  "generated": 244,
+  "dropped": 0,
+  "inapplicable": 44,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "java",
+    "version": "openjdk version \"21.0.12\" 2026-07-21 LTS"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust\\autocodecpolicy-rs"
+    ],
+    "cwd": "../.."
+  }
+}

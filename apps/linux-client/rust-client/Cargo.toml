@@ -1,0 +1,23 @@
+[package]
+name = "piulink-linux-client"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "piulink_linux_client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "piulink-linux"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+piulink-client-app = { path = "../../../crates/piulink-client-app" }
+piulink-matte-ui = { path = "../../../crates/piulink-matte-ui" }
+
+[dev-dependencies]
+uuid = { version = "1", features = ["v4"] }

@@ -1,0 +1,41 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../pure-java-units",
+  "unit": "src/main/java/com/limelight/piulink/VirtualResolutionPolicy.java",
+  "language": "java",
+  "kind": "ffi",
+  "crate_name": "virtualresolutionpolicy-rs",
+  "exports": [
+    {
+      "name": "preferredIndex",
+      "file": "src/main/java/com/limelight/piulink/VirtualResolutionPolicy.java",
+      "line": 10,
+      "params": [
+        {
+          "name": "modeIds",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false,
+          "native_type": "String[]"
+        },
+        {
+          "name": "rememberedMode",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "String"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "com.limelight.piulink.VirtualResolutionPolicy.preferredIndex(String[] modeIds, String rememberedMode)"
+    }
+  ],
+  "classes": [],
+  "js_only": [],
+  "allocator": "rusty_alloc"
+}

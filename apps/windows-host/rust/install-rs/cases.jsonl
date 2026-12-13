@@ -1,0 +1,251 @@
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["HELLO","O","ünïcödé"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ünïcödé","İstanbul","Hello World"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["key_name-1","\uD83D\uDE00","me-"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["abc","trailing.","straße"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a..bsrc/a/b.ts","a","a.b.c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a:b:c","ΣΊΣΥΦΟΣ",""],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} items","LO","HELLO"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[".leading","\uFEFFbom","key_name-1"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["o","tab\tseparated","abc\uFEFFbom"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["é","./x/**/*.json","abc"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ΣΊΣΥΦΟΣ","abc","{name} has {count} items"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["tab\tseparated","a:b:cline1\nline2","abc"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a\uD83D\uDE00b\uD83D\uDE00c","helloΣΊΣΥΦΟΣ","oΣΊΣ"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ns:key.path","éa..b","hello"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["abc","a","ab"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["abc","line1\nline2",".leading"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["emoji \uD83D\uDC4D\uD83C\uDFFD mixé","emoji \uD83D\uDC4D\uD83C\uDFFD mix","a\uD83D\uDE00b\uD83D\uDE00c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[":",":",":a\uD83D\uDE00b\uD83D\uDE00c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["\uD83D\uDE00a\uD83D\uDE00b\uD83D\uDE00c","日本語のテキスト","\uD83D\uDE00a\uD83D\uDE00b\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["é","É","a.b.c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ΣΊΣΥΦΟΣ","a.b.c","ünïcödéünïcödé"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["Hello World","a\uD83D\uDE00b\uD83D\uDE00c","l"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["key_name-1","line1\nline2","a\uD83D\uDE00b\uD83D\uDE00c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["  padded  ","İstanbul","adde"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a.b.c","tab\tseparated","ns:key.path"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["é","ns:key.path","日本語のテキスト"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["Hello World","tab\tseparated","ΣΊΣΥΦΟΣ"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["./x/**/*.json:","{name} has {count} items","ab"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ΣΊΣΥΦΟΣ","a..b","aünïcödé"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["line1\nline2","\uD83D\uDE00","ab"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[".leading","emoji \uD83D\uDC4D\uD83C\uDFFD mix","straßeab"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ab","ns:key.path","日本語のテキストhello world"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["line1\nline2","İstanbul","straße"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} items","ΣΊΣΥΦΟΣ","  padded  "],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a\uD83D\uDE00b\uD83D\uDE00c",":","\uD83D\uDE00trailing."],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a","src/a/b.tstrailing.","abc"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["öd","hello","hello worldünïcödé"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["日本語のテキスト","hello","{name} has {count} items"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ab","AB",""],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ns:key.path","a..b","a\uD83D\uDE00b\uD83D\uDE00c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a..b","a..b日本語のテキスト","a."],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straße",".leading","Hello World"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a\uD83D\uDE00b\uD83D\uDE00c","日本語のテキスト","trailing."],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ünïcödé","  padded  ","trailing."],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["src/a/b.tsa:b:c","key_name-1","ns:key.path"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ΣΊΣΥΦΟΣ","./x/**/*.json  padded  ","{name} has {count} items"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["\uD83D\uDE00","HELLO","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a:b:c","HELLO","L"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} items","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["x","trailing.","emoji \uD83D\uDC4D\uD83C\uDFFD mix"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["hello","a.b.ca","\uFEFFbom"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a:b:c","hello","l"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["e2","line1\nline2",""],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["日本語のテキスト",".pa","ns:key.path"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["tab\tseparated","a..b","B"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["hello","İstanbultrailing.","ELLO"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["éa.b.c","́a","emoji \uD83D\uDC4D\uD83C\uDFFD mix"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["emoji \uD83D\uDC4D\uD83C\uDFFD mix","x","hello world"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["line1\nline2","\uD83D\uDE00","{name} has {count} items"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[":","é",":"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["é","a..b","Hello World"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["key_name-1",":","line1\nline2"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ünïcödé","{name} has {count} items","trailing."],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["Hello World:","Hello World","\uFEFFbom"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["é","./x/**/*.json",""],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["","Hello World\uD83D\uDE00","ns:key.path"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[".leading","tab\tseparated","ab"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["é","straße","İstanbul"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["\uD83D\uDE00","İstanbula","Hello World"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a\uD83D\uDE00b\uD83D\uDE00c","Hello World","line1\nline2"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["tab\tseparated","İstanbul","Hello Worlda:b:c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straße","hello","key_name-1a\uD83D\uDE00b\uD83D\uDE00c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["hello","","a..b"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["hello world","  padded  ","emoji \uD83D\uDC4D\uD83C\uDFFD mix"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a","a",""],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["HELLO","a:b:c","ünïcödé"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a.b.c","ab","a:b:c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["hello","trailing.","llo"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["c","é","a\uD83D\uDE00b\uD83D\uDE00c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} items{name} has {count} items","a\uD83D\uDE00b\uD83D\uDE00c","trailing."],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["tab\tseparated","a..b",""],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ab","\uD83D\uDE00","é"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a\uD83D\uDE00","  padded  ","İstanbul"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a..b","key_name-1",".leadinga\uD83D\uDE00b\uD83D\uDE00c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a.leading","line1\nline2ns:key.path","S:KEY."],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["line1\nline2hello","é","lo"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["HELLOtrailing.","é","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["İstanbul","L","é"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["tab\tseparated.leading","e","tab\tseparated"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} items"," i","ab"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["\uFEFFbomtrailing.","","key_name-1"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} items","emoji \uD83D\uDC4D\uD83C\uDFFD mix","hello world"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["","./x/**/*.json","tab\tseparated"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["hello world  padded  ",":","İstanbul"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["trailing.","Hello Worldİstanbul","abemoji \uD83D\uDC4D\uD83C\uDFFD mix"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["","trailing.","ING."],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straße","A","a"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["M","trailing.","emoji \uD83D\uDC4D\uD83C\uDFFD mix"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["hello world","trailing.","line1\nline2"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["  padded  ","ab","B"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a:b:c","abc",":"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} items","line1\nline2","tab\tseparated"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a\uD83D\uDE00b\uD83D\uDE00c","src/a/b.ts","trailing."],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["key_name-1.leading","straße","line1\nline2"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["Hello Worldtab\tseparated","line1\nline2","a\uD83D\uDE00b\uD83D\uDE00c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["./x/**/*.json","日本語のテキスト","/x/**/"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} items","Hello Worldemoji \uD83D\uDC4D\uD83C\uDFFD mix",":"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["key_name-1","a\uD83D\uDE00b\uD83D\uDE00c","tab\tseparated"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["日本語のテキスト","src/a/b.ts",":"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["c","a..b","a\uD83D\uDE00b\uD83D\uDE00c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["emoji \uD83D\uDC4D\uD83C\uDFFD mix./x/**/*.json","\uD83C\uDFFD mix./x/**/*.","a.b.c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["abc","trailing.a\uD83D\uDE00b\uD83D\uDE00c","\uFEFFbom"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["src/a/b.ts","{name} has {count} items","ns:key.path  padded  "],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ünïcödé","a:b:c","src/a/b.tsstraße"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ns:key.path","\uFEFFbom","a\uD83D\uDE00b\uD83D\uDE00c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[":","","é"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[":  padded  ","a\uD83D\uDE00b\uD83D\uDE00c","emoji \uD83D\uDC4D\uD83C\uDFFD mix"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["  padded  ","\uD83D\uDE00",":"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["hello world","\uFEFFbomab","\uFEFFbom"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ΣΊΣΥΦΟΣ","ΣΊΣΥΦΟΣ",":"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["e1\nli","line1\nline2","ünïcödé"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["./x/**/*.json","hello world","a:b:c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["key_name-1","key_na","a..b"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["abc","a..btrailing.","abc"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["line1\nline2","日本語のテキスト","LINE2"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["日本語のテキスト","","İstanbul"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ns:key.path","ns:key.path","abc"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a","","\uFEFFbom"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a..b","a.b.c","  padded  "],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a\uD83D\uDE00b\uD83D\uDE00c","e","  padded  "],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ünïcödé","\uD83D\uDE00  padded  ","ünï"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[":",":","key_name-1"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["hello world","a:b:c","  padded  "],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straße","{name} has {count} items","key_name-1"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} items","emoji \uD83D\uDC4D\uD83C\uDFFD mix","{name} has {count} items"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["hello","hello","line1\nline2"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["hello","src/a/b.ts","a"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ab","src/a/b.ts","hello"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["tab\tseparated","","a..b"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} items","key_name-1","HELLO"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["key_name-1abc","E-",""],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a","a","{name} has {count} items"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["","straße\uFEFFbom","./x/**/*.json"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ab","./x/**/*.json","b"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[":","src/a/b.ts",":"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[":","é","src/a/b.ts"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["HELLOhello","hello world","ello wo"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a:b:c","HELLO",":"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["é","abc","a.b.c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} itemstab\tseparated","é","hello"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} items","éabc",":"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a","a\uD83D\uDE00b\uD83D\uDE00c","hello world"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a..b","{name} has {count} items","b"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[":","日本語のテキスト","ünïcödé"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["abc.lead","abc.leading",":"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["trailing.","src/a/b.ts","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[":","hellokey_name-1","a:b:c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["line1\nline2","HELLO.leading",":"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ab","straße","{name} has {count} items"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["tab\tseparatedns:key.path","a:b:c","ab"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a\uD83D\uDE00b\uD83D\uDE00c","key_name-1straße",".leading日本語のテキスト"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["emoji \uD83D\uDC4D\uD83C\uDFFD mixab","abc","straße"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["line1\nline2trailing.","  padded  ","line1\nline2"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a\uD83D\uDE00b\uD83D\uDE00c","a.b.c","a.b."],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a\uD83D\uDE00b\uD83D\uDE00c","é","e"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a..b","hello","\uFEFFbom"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["é","tab\tseparated","hello"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["Σ","ΣΊΣΥΦΟΣ","  padded  .leading"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["","emoji \uD83D\uDC4D\uD83C\uDFFD mixstraße","\uD83C\uDFFD mixstr"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["c","key_name-1ns:key.path","a:b:c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} itemskey_name-1","ΣΊΣΥΦΟΣ","line1\nline2"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["  padded  .leading","a","a"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["tab\tseparatedhello world","日本語のテキスト",":İstanbul"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["trailing.","ns:key.path","ns:key.pa"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["line1\nline2日本語のテキスト","line1\nline2","a..b"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ab","{name} has {count} items","İstanbul"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["abc","hello","a"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["key_name-1","{name} has {count} items",".leading"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a..b","{name} has {count} itemsΣΊΣΥΦΟΣ","HELLO"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ünï","ünïcödé","ns:key.path"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a..bstraße","{name} has {count} items","Hello Worldtab\tseparated"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["tab\tseparated  padded  ","{name} has {count} items",".leading"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ΣΊΣΥΦΟΣa:b:c","l","hello"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a.b.c","straße","é"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["line1\nline2","  padded  ","line1\nline2"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} items","aa\uD83D\uDE00b\uD83D\uDE00c","tab\tseparated日本語のテキスト"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["hello","line1\nline2","a.b.c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ΣΊΣΥΦΟΣ","\uFEFFbom","emoji \uD83D\uDC4D\uD83C\uDFFD mix"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[".leading","\uFEFFbomstraße","\uFEFFbom"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["line1\nline2","a.b.c",".b"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ΣΊΣΥΦΟΣ","\uD83D\uDE00","trailing."],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["","  padded  ","ΣΊΣΥΦΟΣ"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":[":","","a:b:c"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["{name} has {count} items","key_name-1","Hello World"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["́","é","aba"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["abc","Hello World","B"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ünïcödé","a:b:c","É"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ount} ite","./x/**/*.json","{name} has {count} items"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["abc.leading","日本語のテキスト","本語のテキスト"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["héllo wörld","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["\uD83D\uDC4D\uD83C\uDFFD thumbs","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["日本語","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["é","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["İstanbul","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straße","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ılık ırmak","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["\uD83D\uDC68‍\uD83D\uDC69‍\uD83D\uDC67 family","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a\u00A0b","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["ΣΊΣΥΦΟΣ","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a\uD83D\uDE00b","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["\uFEFFbom","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a²b x½ y①","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["aⅠb Ⅻ","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["a\uD801\uDC00b \uD835\uDC00bc","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["कि ٣٤","\uD83D\uDE00","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","héllo wörld","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDC4D\uD83C\uDFFD thumbs","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","日本語","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","é","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","İstanbul","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","straße","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","ılık ırmak","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDC68‍\uD83D\uDC69‍\uD83D\uDC67 family","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","a\u00A0b","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","ΣΊΣΥΦΟΣ","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","a\uD83D\uDE00b","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uFEFFbom","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","a²b x½ y①","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","aⅠb Ⅻ","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","a\uD801\uDC00b \uD835\uDC00bc","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","कि ٣٤","\uD83D\uDE00"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","héllo wörld"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","\uD83D\uDC4D\uD83C\uDFFD thumbs"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","日本語"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00",""],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","é"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","İstanbul"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","straße"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","ılık ırmak"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","\uD83D\uDC68‍\uD83D\uDC69‍\uD83D\uDC67 family"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","a\u00A0b"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","ΣΊΣΥΦΟΣ"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","a\uD83D\uDE00b"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","\uFEFFbom"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","a²b x½ y①"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","aⅠb Ⅻ"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","a\uD801\uDC00b \uD835\uDC00bc"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}
+{"fn":"Verify","args":["straßeİstanbul","\uD83D\uDE00","कि ٣٤"],"ok":{"IsValid":false,"SignerSubject":null,"SignerThumbprint":null,"Message":"The signed file does not exist."},"post":true}

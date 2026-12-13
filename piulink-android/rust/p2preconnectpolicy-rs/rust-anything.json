@@ -1,0 +1,104 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../pure-java-units",
+  "unit": "src/main/java/com/limelight/piulink/P2pReconnectPolicy.java",
+  "language": "java",
+  "kind": "ffi",
+  "crate_name": "p2preconnectpolicy-rs",
+  "exports": [
+    {
+      "name": "offerManualTvRetry",
+      "file": "src/main/java/com/limelight/piulink/P2pReconnectPolicy.java",
+      "line": 18,
+      "params": [
+        {
+          "name": "errorCode",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "privatePeerPath",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false,
+          "native_type": "boolean"
+        },
+        {
+          "name": "priorAttempts",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "activityFinishing",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false,
+          "native_type": "boolean"
+        }
+      ],
+      "returns": "boolean",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "boolean",
+      "prototype": "com.limelight.piulink.P2pReconnectPolicy.offerManualTvRetry(int errorCode, boolean privatePeerPath, int priorAttempts, boolean activityFinishing)"
+    },
+    {
+      "name": "shouldRetry",
+      "file": "src/main/java/com/limelight/piulink/P2pReconnectPolicy.java",
+      "line": 23,
+      "params": [
+        {
+          "name": "errorCode",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "privatePeerPath",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false,
+          "native_type": "boolean"
+        },
+        {
+          "name": "priorAttempts",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "activityFinishing",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false,
+          "native_type": "boolean"
+        }
+      ],
+      "returns": "boolean",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "boolean",
+      "prototype": "com.limelight.piulink.P2pReconnectPolicy.shouldRetry(int errorCode, boolean privatePeerPath, int priorAttempts, boolean activityFinishing)"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "tvNetworkStep",
+      "file": "src/main/java/com/limelight/piulink/P2pReconnectPolicy.java",
+      "line": 13,
+      "reason": "uses the class `TvNetworkStep`"
+    }
+  ],
+  "allocator": "rusty_alloc"
+}

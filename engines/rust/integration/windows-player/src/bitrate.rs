@@ -1,4 +1,4 @@
-#[path = "../../portable/client_auto_bitrate.rs"]
+#[path = "client_auto_bitrate.rs"]
 mod policy;
 
 use crate::Input;

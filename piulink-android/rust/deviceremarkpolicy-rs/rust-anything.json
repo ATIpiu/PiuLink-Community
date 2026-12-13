@@ -1,0 +1,62 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../pure-java-units",
+  "unit": "src/main/java/com/limelight/piulink/DeviceRemarkPolicy.java",
+  "language": "java",
+  "kind": "ffi",
+  "crate_name": "deviceremarkpolicy-rs",
+  "exports": [
+    {
+      "name": "sanitize",
+      "file": "src/main/java/com/limelight/piulink/DeviceRemarkPolicy.java",
+      "line": 9,
+      "params": [
+        {
+          "name": "raw",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "String"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "String",
+      "prototype": "com.limelight.piulink.DeviceRemarkPolicy.sanitize(String raw)"
+    },
+    {
+      "name": "resolveDisplayName",
+      "file": "src/main/java/com/limelight/piulink/DeviceRemarkPolicy.java",
+      "line": 20,
+      "params": [
+        {
+          "name": "remark",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "String"
+        },
+        {
+          "name": "fallbackName",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "String"
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "String",
+      "prototype": "com.limelight.piulink.DeviceRemarkPolicy.resolveDisplayName(String remark, String fallbackName)"
+    }
+  ],
+  "classes": [],
+  "js_only": [],
+  "allocator": "rusty_alloc"
+}

@@ -54,7 +54,7 @@ $coexistence = $record -and $record.StringData(1) -eq '1'
 $view.Close()
 if ($coexistence -and !$rust) { throw 'Sunshine coexistence requires the Rust Host service.' }
 if ($RequireVendorCodecs -and !$rust) { throw 'Expected a native Rust Host for vendor codec verification.' }
-if ($PublicPreview) { $requiredFiles += 'piulink-device-access.required' }
+if ($PublicPreview -and (!$isPureRust -or ('PiuLink.Share.msix' -in $files))) { $requiredFiles += 'piulink-device-access.required' }
 if ($rust -or $RequireEngineRuntime -or $PublicPreview -or $WithVirtualDisplay) {
     $view = $database.OpenView('SELECT `File`.`FileName`, `Component`.`Directory_` FROM `File`, `Component` WHERE `File`.`Component_` = `Component`.`Component`')
     $view.Execute()
@@ -78,9 +78,13 @@ if ($rust -or $RequireEngineRuntime -or $PublicPreview -or $WithVirtualDisplay) 
 }
 if ($rust) {
     if (@($files | Where-Object { $_ -in @('PiuLink.Engine.exe','PiuLink.Engine.Service.exe','sunshine.exe','sunshinesvc.exe','piulink_nvenc_rate.dll') }).Count) { throw 'Mixed Rust and Sunshine engine payloads.' }
-    $requiredFiles = @('piulink-stream-host.exe','piulink-stream-service.exe','piulink-dxgi-sdr.exe','ffmpeg.exe','opus.dll','piulink-device-access.required','PiuLink.ShareTarget.exe','PiuLink.Share.msix','Register-ShareTarget.ps1')
+    $isPureRust = @($files | Where-Object { $_ -eq 'coreclr.dll' }).Count -eq 0 -and @($files | Where-Object { $_ -eq 'piulink.host.dll' }).Count -eq 0
+    $requiredFiles = @('piulink-stream-host.exe','piulink-stream-service.exe','piulink-dxgi-sdr.exe','ffmpeg.exe','opus.dll','piulink-device-access.required','PiuLink.ShareTarget.exe')
+    if (!$isPureRust) {
+        $requiredFiles += @('PiuLink.Share.msix','Register-ShareTarget.ps1')
+    }
 }
-if ($rust -and $PublicPreview -and $packageVersion -ge [version]'0.2.264') {
+if ($rust -and $PublicPreview -and $packageVersion -ge [version]'0.2.264' -and !$isPureRust) {
     if (@($files | Where-Object { $_ -eq 'coreclr.dll' }).Count -ne 1) {
         throw 'Expected a single deduplicated .NET runtime (coreclr.dll) in the Host MSI.'
     }
@@ -104,7 +108,7 @@ if ($rust -and $PublicPreview -and $packageVersion -ge [version]'0.2.228') {
         if ($primary -notin @($locations[$name])) { throw "Missing compact primary codec payload beside ffmpeg.exe: $name" }
     }
 }
-if ($RequireCli) { $requiredFiles += @('piulink-host.exe', 'piulink-host.dll', 'piulink-host.deps.json', 'piulink-host.runtimeconfig.json') }
+if ($RequireCli) { $requiredFiles += if ($isPureRust) { @('piulink-host.exe') } else { @('piulink-host.exe', 'piulink-host.dll', 'piulink-host.deps.json', 'piulink-host.runtimeconfig.json') } }
 $displayFiles = @('MttVDD.inf','MttVDD.dll','MttVDD.cat','vdd_settings.xml','Virtual-Display-Driver-MIT.txt')
 if (!$WithVirtualDisplay -and ($files | Where-Object { $_ -in $displayFiles })) {
     throw 'Unexpected virtual display driver payload.'
@@ -253,7 +257,7 @@ while ($record = $view.Fetch()) {
 $view.Close()
 $micActions = @('InstallBundledMicrophone','RollbackBundledMicrophone','CommitBundledMicrophone','RemoveOwnedMicrophoneDevice')
 if ($microphoneFree -and ($actions | Where-Object { $_ -in $micActions })) { throw 'This installer must leave microphone devices alone.' }
-if ($PublicPreview) {
+if ($PublicPreview -and (!$isPureRust -or ('PiuLink.Share.msix' -in $files))) {
     $view = $database.OpenView("SELECT `Condition` FROM `InstallExecuteSequence` WHERE `Action`='RegisterPiuLinkShareTarget'")
     $view.Execute()
     $expected = if ($autoRegisterShare) { 'NOT (REMOVE~="ALL") AND PIULINK_REGISTER_SHARE<>"0"' }
@@ -277,7 +281,7 @@ if ($packageVersion -ge [version]'0.2.229') {
     $view.Close()
     if (!$shellEntry) { throw 'The Host MSI must install the machine-wide Explorer file verb.' }
 }
-$requiredActions = @('RegisterPiuLinkShareTarget', 'UnregisterPiuLinkShareTarget')
+$requiredActions = if (!$isPureRust -or ('PiuLink.Share.msix' -in $files)) { @('RegisterPiuLinkShareTarget', 'UnregisterPiuLinkShareTarget') } else { @() }
 if ($nativeMicrophone) { $requiredActions += @('InstallBundledMicrophone','RollbackBundledMicrophone','CommitBundledMicrophone') }
 foreach ($requiredAction in $requiredActions) {
     if ($requiredAction -notin $actions) { throw "Share target custom action is missing: $requiredAction" }

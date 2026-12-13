@@ -5,7 +5,6 @@ param(
     [string]$OutputDir,
     [string]$TargetDir,
     [switch]$SkipBuild,
-    [switch]$RestoreBundleOnly,
     [string]$MicrophoneDriverDir,
     [string]$VirtualDisplayDriverDir,
     [string]$SpeakerDriverDir
@@ -17,8 +16,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Path
 
 if (-not $OutputDir) {
-    $defaultStageName = if ($RestoreBundleOnly) { 'PiuLink.RestoreBundle.Rust' } else { 'PiuLink.Host.Rust' }
-    $OutputDir = Join-Path $PSScriptRoot (Join-Path 'staging' $defaultStageName)
+    $OutputDir = Join-Path $PSScriptRoot 'staging\PiuLink.Host.Rust'
 }
 $OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
 
@@ -31,55 +29,26 @@ if (-not $TargetDir) {
 }
 $TargetDir = [System.IO.Path]::GetFullPath($TargetDir)
 
-$rootCargoToml         = Join-Path $repoRoot 'Cargo.toml'
-$rustHostManifest      = Join-Path $repoRoot 'apps\windows-host\rust-host\Cargo.toml'
-$restoreBundleManifest = Join-Path $repoRoot 'apps\windows-host\restore-bundle\Cargo.toml'
-$streamHostManifest    = Join-Path $repoRoot 'engines\rust\host\Cargo.toml'
-$webHostManifest       = Join-Path $repoRoot 'engines\rust\web-session\Cargo.toml'
-
-$restoreBundleEntry = [ordered]@{
-    Source = 'piulink-restore-bundle.exe'
-    Staged = 'piulink-restore-bundle.exe'
-    Role   = 'restore-bundle'
-}
-
-$fullHostBinaryMap = @(
+$hostBinaryMap = @(
     [ordered]@{ Source = 'piulink-host-app.exe';       Staged = 'PiuLink.Host.exe';           Role = 'host-app' }
     [ordered]@{ Source = 'piulink-host.exe';           Staged = 'piulink-host.exe';           Role = 'host-cli' }
     [ordered]@{ Source = 'piulink-share-target.exe';   Staged = 'PiuLink.ShareTarget.exe';    Role = 'share-target' }
-    $restoreBundleEntry
+    [ordered]@{ Source = 'piulink-restore-bundle.exe'; Staged = 'piulink-restore-bundle.exe'; Role = 'restore-bundle' }
     [ordered]@{ Source = 'piulink-stream-host.exe';    Staged = 'piulink-stream-host.exe';    Role = 'stream-host' }
     [ordered]@{ Source = 'piulink-stream-service.exe'; Staged = 'piulink-stream-service.exe'; Role = 'stream-service' }
     [ordered]@{ Source = 'piulink-dxgi-sdr.exe';       Staged = 'piulink-dxgi-sdr.exe';       Role = 'dxgi-sdr' }
     [ordered]@{ Source = 'piulink-web-host.exe';       Staged = 'piulink-web-host.exe';       Role = 'web-host' }
 )
 
-$hostBinaryMap = if ($RestoreBundleOnly) {
-    @($restoreBundleEntry)
-} else {
-    $fullHostBinaryMap
-}
-
-function Invoke-CargoBuildManifest {
-    param(
-        [Parameter(Mandatory)][string]$ManifestPath,
-        [Parameter(Mandatory)][string]$CargoProfile,
-        [Parameter(Mandatory)][string]$CargoTargetDir
-    )
-
-    if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
-        throw "Required Cargo manifest not found: $ManifestPath"
+function Get-NormalizedRelativePath {
+    param([Parameter(Mandatory)][string]$BaseDir, [Parameter(Mandatory)][string]$TargetPath)
+    $baseFull = [System.IO.Path]::GetFullPath($BaseDir).TrimEnd('\', '/')
+    $targetFull = [System.IO.Path]::GetFullPath($TargetPath)
+    if ($targetFull.StartsWith($baseFull + '\', [System.StringComparison]::OrdinalIgnoreCase) -or
+        $targetFull.StartsWith($baseFull + '/', [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $targetFull.Substring($baseFull.Length + 1).Replace('\', '/')
     }
-
-    $cargoArgs = @('build', '--manifest-path', $ManifestPath, '--target-dir', $CargoTargetDir)
-    if ($CargoProfile -eq 'release') {
-        $cargoArgs += '--release'
-    }
-    Write-Host "Building crate ($CargoProfile): cargo $($cargoArgs -join ' ')"
-    & cargo @cargoArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo build failed for '$ManifestPath' with exit code $LASTEXITCODE."
-    }
+    return $targetFull.Replace('\', '/')
 }
 
 function Assert-ZeroDotNetRuntime {
@@ -106,7 +75,7 @@ function Assert-ZeroDotNetRuntime {
     foreach ($file in (Get-ChildItem -LiteralPath $RootPath -File -Recurse)) {
         foreach ($pattern in $forbiddenPatterns) {
             if ($file.Name -match $pattern) {
-                $rel = [System.IO.Path]::GetRelativePath($RootPath, $file.FullName).Replace('\', '/')
+                $rel = Get-NormalizedRelativePath -BaseDir $RootPath -TargetPath $file.FullName
                 $violations.Add($rel)
                 break
             }
@@ -144,64 +113,20 @@ function Verify-StageManifest {
     }
 }
 
-$hasRustHost = Test-Path -LiteralPath $rustHostManifest -PathType Leaf
-$hasRestoreBundle = Test-Path -LiteralPath $restoreBundleManifest -PathType Leaf
-
-if ($RestoreBundleOnly) {
-    if (-not $SkipBuild) {
-        if (-not $hasRestoreBundle) {
-            throw "Standalone restore-bundle crate not found at '$restoreBundleManifest'."
-        }
-        Invoke-CargoBuildManifest -ManifestPath $restoreBundleManifest -CargoProfile $Profile -CargoTargetDir $TargetDir
+if (-not $SkipBuild) {
+    $cargoArgs = @('build', '-p', 'piulink-windows-host', '-p', 'piulink-stream-host', '-p', 'piulink-web-host')
+    if ($Profile -eq 'release') {
+        $cargoArgs += '--release'
     }
-} else {
-    if (-not $SkipBuild) {
-        if (-not $hasRustHost) {
-            $guidance = @(
-                "Pure-Rust Windows Host crate is not present at '$rustHostManifest' yet."
-                "This branch currently ships the standalone pure-Rust 'apps/windows-host/restore-bundle' crate alongside the production C# Windows Host."
-                "Options:"
-                "  1. Build and stage the standalone pure-Rust restore-bundle now: pwsh ./apps/windows-host/installers/Stage-RustHost.ps1 -RestoreBundleOnly"
-                "  2. Stage prebuilt pure-Rust host binaries from another target dir: pwsh ./apps/windows-host/installers/Stage-RustHost.ps1 -SkipBuild -TargetDir <path>"
-                "  3. Build the production Windows Host installer: dotnet build apps/windows-host/installers/PiuLink.Host.Setup.wixproj"
-            ) -join [Environment]::NewLine
-            throw $guidance
+    Write-Host "Building pure-Rust Windows Host packages ($Profile): cargo $($cargoArgs -join ' ')"
+    Push-Location -LiteralPath $repoRoot
+    try {
+        & cargo @cargoArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed with exit code $LASTEXITCODE."
         }
-
-        $useRootWorkspace = $false
-        if (Test-Path -LiteralPath $rootCargoToml -PathType Leaf) {
-            $rootCargoText = Get-Content -LiteralPath $rootCargoToml -Raw -Encoding UTF8
-            if ($rootCargoText -match 'apps/windows-host/rust-host') {
-                $useRootWorkspace = $true
-            }
-        }
-
-        if ($useRootWorkspace) {
-            $cargoArgs = @('build', '--target-dir', $TargetDir, '-p', 'piulink-windows-host', '-p', 'piulink-stream-host', '-p', 'piulink-web-host')
-            if ($Profile -eq 'release') {
-                $cargoArgs += '--release'
-            }
-            Write-Host "Building pure-Rust Windows Host workspace packages ($Profile): cargo $($cargoArgs -join ' ')"
-            Push-Location -LiteralPath $repoRoot
-            try {
-                & cargo @cargoArgs
-                if ($LASTEXITCODE -ne 0) {
-                    throw "cargo build failed with exit code $LASTEXITCODE."
-                }
-            } finally {
-                Pop-Location
-            }
-            if ($hasRestoreBundle) {
-                Invoke-CargoBuildManifest -ManifestPath $restoreBundleManifest -CargoProfile $Profile -CargoTargetDir $TargetDir
-            }
-        } else {
-            Invoke-CargoBuildManifest -ManifestPath $rustHostManifest -CargoProfile $Profile -CargoTargetDir $TargetDir
-            if ($hasRestoreBundle) {
-                Invoke-CargoBuildManifest -ManifestPath $restoreBundleManifest -CargoProfile $Profile -CargoTargetDir $TargetDir
-            }
-            Invoke-CargoBuildManifest -ManifestPath $streamHostManifest -CargoProfile $Profile -CargoTargetDir $TargetDir
-            Invoke-CargoBuildManifest -ManifestPath $webHostManifest -CargoProfile $Profile -CargoTargetDir $TargetDir
-        }
+    } finally {
+        Pop-Location
     }
 }
 
@@ -221,12 +146,7 @@ $allFiles = [System.Collections.Generic.List[object]]::new()
 foreach ($entry in $hostBinaryMap) {
     $srcPath = Join-Path $profileDir $entry.Source
     if (-not (Test-Path -LiteralPath $srcPath -PathType Leaf)) {
-        $hint = if (-not $hasRustHost -and -not $RestoreBundleOnly) {
-            " (Note: 'apps/windows-host/rust-host' is not present in this branch yet; pass -RestoreBundleOnly to stage only piulink-restore-bundle.exe.)"
-        } else {
-            " (run without -SkipBuild to compile)."
-        }
-        throw "Required pure-Rust host binary not found: $srcPath$hint"
+        throw "Required pure-Rust host binary not found: $srcPath (run without -SkipBuild to compile)."
     }
     $dstPath = Join-Path $OutputDir $entry.Staged
     Copy-Item -LiteralPath $srcPath -Destination $dstPath -Force
@@ -250,19 +170,12 @@ foreach ($entry in $hostBinaryMap) {
     })
 }
 
-# Stage signed drivers if present (skipped in -RestoreBundleOnly mode unless explicitly passed)
-$driverSpecs = @()
-if (-not $RestoreBundleOnly) {
-    $driverSpecs = @(
-        @{ Kind = 'microphone'; Path = $(if ($MicrophoneDriverDir) { $MicrophoneDriverDir } else { Join-Path $repoRoot 'artifacts\PiuLinkMic-signed-x64' }) }
-        @{ Kind = 'display';    Path = $(if ($VirtualDisplayDriverDir) { $VirtualDisplayDriverDir } else { Join-Path $repoRoot 'artifacts\PiuLinkDisplay-signed-x64' }) }
-        @{ Kind = 'speaker';    Path = $(if ($SpeakerDriverDir) { $SpeakerDriverDir } else { Join-Path $repoRoot 'artifacts\PiuLinkSpeaker-signed-x64' }) }
-    )
-} else {
-    if ($MicrophoneDriverDir)     { $driverSpecs += @{ Kind = 'microphone'; Path = $MicrophoneDriverDir } }
-    if ($VirtualDisplayDriverDir) { $driverSpecs += @{ Kind = 'display';    Path = $VirtualDisplayDriverDir } }
-    if ($SpeakerDriverDir)        { $driverSpecs += @{ Kind = 'speaker';    Path = $SpeakerDriverDir } }
-}
+# Stage signed drivers if present
+$driverSpecs = @(
+    @{ Kind = 'microphone'; Path = $(if ($MicrophoneDriverDir) { $MicrophoneDriverDir } else { Join-Path $repoRoot 'artifacts\PiuLinkMic-signed-x64' }) }
+    @{ Kind = 'display';    Path = $(if ($VirtualDisplayDriverDir) { $VirtualDisplayDriverDir } else { Join-Path $repoRoot 'artifacts\PiuLinkDisplay-signed-x64' }) }
+    @{ Kind = 'speaker';    Path = $(if ($SpeakerDriverDir) { $SpeakerDriverDir } else { Join-Path $repoRoot 'artifacts\PiuLinkSpeaker-signed-x64' }) }
+)
 
 $stagedDrivers = [System.Collections.Generic.List[object]]::new()
 foreach ($spec in $driverSpecs) {
@@ -271,8 +184,20 @@ foreach ($spec in $driverSpecs) {
     }
     $driverDestRoot = Join-Path $OutputDir (Join-Path 'drivers' $spec.Kind)
     $null = New-Item -ItemType Directory -Path $driverDestRoot -Force
-    foreach ($file in (Get-ChildItem -LiteralPath $spec.Path -File -Recurse)) {
-        $relFromDriver = [System.IO.Path]::GetRelativePath($spec.Path, $file.FullName)
+    $driverFiles = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+    foreach ($f in (Get-ChildItem -LiteralPath $spec.Path -File -Recurse)) { $driverFiles.Add($f) }
+    if ($spec.Kind -eq 'display') {
+        $mitNotice = Join-Path $repoRoot 'apps\windows-host\display-driver\Virtual-Display-Driver-MIT.txt'
+        if ((Test-Path -LiteralPath $mitNotice -PathType Leaf) -and -not ($driverFiles | Where-Object { $_.Name -eq 'Virtual-Display-Driver-MIT.txt' })) {
+            $driverFiles.Add((Get-Item -LiteralPath $mitNotice))
+        }
+    }
+    foreach ($file in $driverFiles) {
+        if ($file.FullName.StartsWith($spec.Path, [StringComparison]::OrdinalIgnoreCase)) {
+            $relFromDriver = (Get-NormalizedRelativePath -BaseDir $spec.Path -TargetPath $file.FullName).Replace('/', '\')
+        } else {
+            $relFromDriver = $file.Name
+        }
         $dstFile = Join-Path $driverDestRoot $relFromDriver
         $dstParent = Split-Path -Path $dstFile -Parent
         if (-not (Test-Path -LiteralPath $dstParent -PathType Container)) {
@@ -280,7 +205,7 @@ foreach ($spec in $driverSpecs) {
         }
         Copy-Item -LiteralPath $file.FullName -Destination $dstFile -Force
 
-        $relFromRoot = [System.IO.Path]::GetRelativePath($OutputDir, $dstFile).Replace('\', '/')
+        $relFromRoot = Get-NormalizedRelativePath -BaseDir $OutputDir -TargetPath $dstFile
         $hash = (Get-FileHash -LiteralPath $dstFile -Algorithm SHA256).Hash.ToLowerInvariant()
         $item = Get-Item -LiteralPath $dstFile
         $stagedDrivers.Add([ordered]@{
@@ -299,11 +224,10 @@ foreach ($spec in $driverSpecs) {
 
 Assert-ZeroDotNetRuntime -RootPath $OutputDir
 
-$productName = if ($RestoreBundleOnly) { 'PiuLink.RestoreBundle.Rust' } else { 'PiuLink.Host.Rust' }
 $manifestPath = Join-Path $OutputDir 'manifest.json'
 $manifestObj = [ordered]@{
     schemaVersion         = 1
-    product               = $productName
+    product               = 'PiuLink.Host.Rust'
     runtime               = 'pure-rust'
     profile               = $Profile
     dotnetRuntimeDllCount = 0
@@ -316,7 +240,7 @@ $manifestObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $manifestPath 
 
 Verify-StageManifest -RootPath $OutputDir -ManifestPath $manifestPath
 
-Write-Host "Staged $productName ($Profile) to $OutputDir ($($stagedBinaries.Count) binaries, $($stagedDrivers.Count) driver files, 0 .NET DLLs)."
+Write-Host "Staged pure-Rust Windows Host ($Profile) to $OutputDir ($($stagedBinaries.Count) binaries, $($stagedDrivers.Count) driver files, 0 .NET DLLs)."
 return [pscustomobject]@{
     OutputDir    = $OutputDir
     ManifestPath = $manifestPath

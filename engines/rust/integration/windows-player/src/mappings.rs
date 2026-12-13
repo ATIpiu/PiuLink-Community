@@ -1,4 +1,4 @@
-#[path = "../../portable/client_key_mapping_window.rs"]
+#[path = "client_key_mapping_window.rs"]
 mod editor;
 
 use editor::{CatalogKey, KeyMapping};
@@ -17,7 +17,7 @@ const MOONLIGHT: &str = r"Software\Moonlight Game Streaming Project\Moonlight\pi
 const PROJECT: &str = r"Software\Moonlight Game Streaming Project\piulink";
 const NAME: &str = "keyboardMappings";
 const KEY_CATALOG: &str =
-    include_str!("../../../../../packages/client-core/key-mapping/KeyCatalog.inc");
+    include_str!("KeyCatalog.inc");
 const VARIANT: &[u8] = b"@Variant(";
 
 pub(crate) struct KeyEvent {

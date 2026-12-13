@@ -1,0 +1,60 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "src/PiuLink.Host.Core/Install/",
+  "language": "csharp",
+  "kind": "ffi",
+  "crate_name": "install-rs",
+  "exports": [
+    {
+      "name": "Verify",
+      "file": "src/PiuLink.Host.Core/Install/AuthenticodeVerifier.cs",
+      "line": 17,
+      "params": [
+        {
+          "name": "filePath",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "expectedSubject",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        },
+        {
+          "name": "expectedThumbprint",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "string"
+        }
+      ],
+      "returns": "{ IsValid: boolean; SignerSubject: string | undefined; SignerThumbprint: string | undefined; Message: string }",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "AuthenticodeVerificationResult",
+      "prototype": "PiuLink.Host.Core.Install.AuthenticodeVerifier.Verify(string filePath, string expectedSubject, string expectedThumbprint)"
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "VerifyAsync",
+      "file": "src/PiuLink.Host.Core/Install/ArtifactHashVerifier.cs",
+      "line": 7,
+      "reason": "uses the type `CancellationToken`"
+    },
+    {
+      "name": "CreateForApplication",
+      "file": "src/PiuLink.Host.Core/Install/SunshineInstallerService.cs",
+      "line": 44,
+      "reason": "uses the type `SunshineInstallerService`, which is not a plain record or class (generic, inherited, with constructor arguments, public fields, or declared twice)"
+    }
+  ]
+}

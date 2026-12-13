@@ -1,0 +1,1980 @@
+//! Pure-Rust Win32 Display Topology, Window Placement, and Desktop Recovery.
+//!
+//! Replaces C# `DisplayTopologyService.cs` and `WindowPlacementService.cs` with
+//! direct Win32 GDI / User32 calls (`EnumDisplayDevicesW`, `EnumDisplaySettingsW`,
+//! `ChangeDisplaySettingsExW`, `EnumWindows`, `GetWindowRect`, `SetWindowPos`).
+
+use crate::companion::{enumerate_displays, CompanionDisplay};
+use crate::recovery::{DisplayRecoveryEntry, DisplayRecoveryJournal, WindowPlacementRecord};
+use crate::virtual_devices::{
+    ensure_vdd_curated_settings, ensure_vdd_custom_mode, inspect_vdd, set_vdd_enabled,
+};
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const MANAGED_VIRTUAL_DISPLAY_ID: &str = "2be77985-808d-4ab4-8d1a-4428aa45642c";
+pub const DPI_SCALE_PERCENTS: &[u32] = &[100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplaySelectionRequest {
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default, alias = "deviceId")]
+    pub display_id: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default, alias = "fps", alias = "refreshHz")]
+    pub refresh_rate: Option<u32>,
+    #[serde(default)]
+    pub enable_virtual_display: Option<bool>,
+    #[serde(default, alias = "exclusive")]
+    pub exclusive_display: Option<bool>,
+    #[serde(default)]
+    pub gather_windows: Option<bool>,
+    #[serde(default)]
+    pub scale_percent: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplaySelectionOutcome {
+    pub selected_display_id: String,
+    pub gathered_windows: usize,
+    pub applied_mode: bool,
+    #[serde(default)]
+    pub applied_scale_percent: Option<u32>,
+    pub displays: Vec<CompanionDisplay>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayScaleInfo {
+    pub current_percent: u32,
+    pub recommended_percent: u32,
+    pub supported_percents: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopModeSnapshot {
+    pub windows_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub modes: Vec<(u32, u32, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuperScreenOutcome {
+    pub active_display_id: String,
+    pub windows_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub displays: Vec<CompanionDisplay>,
+}
+
+/// Captures visible top-level non-minimized window placements for recovery.
+pub fn capture_window_placements() -> Vec<WindowPlacementRecord> {
+    #[cfg(windows)]
+    {
+        capture_windows_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Moves top-level visible windows whose centers lie outside the primary work
+/// area back onto the primary display.
+pub fn gather_windows_to_primary() -> usize {
+    #[cfg(windows)]
+    {
+        gather_windows_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Computes the 64-character uppercase SHA-256 output key for a Windows DisplayConfig target path.
+pub fn output_key(device_path: &str) -> String {
+    let upper = device_path.to_ascii_uppercase();
+    let digest = Sha256::digest(upper.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02X}");
+    }
+    hex
+}
+
+/// Computes `DisplayScaleInfo` from `DISPLAYCONFIG_SOURCE_DPI_SCALE_GET` relative indices.
+pub fn compute_dpi_scale_info(
+    min_relative: i32,
+    cur_relative: i32,
+    max_relative: i32,
+) -> DisplayScaleInfo {
+    let max_valid = (DPI_SCALE_PERCENTS.len() as i32) - 1;
+    let rec_idx = (-min_relative).clamp(0, max_valid);
+    let max_idx = (rec_idx + max_relative).clamp(0, max_valid);
+    let cur_idx = (rec_idx + cur_relative).clamp(0, max_idx);
+    let supported = DPI_SCALE_PERCENTS[..=(max_idx as usize)].to_vec();
+    DisplayScaleInfo {
+        current_percent: DPI_SCALE_PERCENTS[cur_idx as usize],
+        recommended_percent: DPI_SCALE_PERCENTS[rec_idx as usize],
+        supported_percents: supported,
+    }
+}
+
+/// Selects the closest refresh rate mode for a given resolution, matching C# `SelectClosestRefreshMode`.
+pub fn select_closest_refresh_mode(
+    candidates: &[(u32, u32, u32)],
+    desired_fps: u32,
+) -> Option<(u32, u32, u32)> {
+    candidates
+        .iter()
+        .copied()
+        .min_by_key(|&(_, _, fps)| {
+            let exact = if fps == desired_fps { 0 } else { 1 };
+            let diff = (fps as i64 - desired_fps as i64).abs();
+            let prefer_leq = if fps <= desired_fps { 0 } else { 1 };
+            (exact, diff, prefer_leq, std::cmp::Reverse(fps))
+        })
+}
+
+/// Restores saved physical displays, DPI scales, MttVDD state, and window placements
+/// from a pending `DisplayRecoveryEntry`. Returns `(restored_window_count, physical_restored)`.
+pub fn restore_from_journal_entry(entry: &DisplayRecoveryEntry) -> (usize, bool) {
+    #[cfg(windows)]
+    {
+        let mut physical_restored = restore_available_physical_displays();
+        if entry.vdd_initially_enabled == Some(false) && has_known_physical_display() {
+            if crate::stream_admin::virtual_display_disable(None).is_err() {
+                let _ = set_vdd_enabled(false);
+            }
+            // Wait for Windows PnP topology reload after disabling MttVDD before restoring primary & DPI scales.
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        } else if physical_restored {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+        }
+
+        // Restore the exact original primary monitor by immutable hardware monitor_device_path
+        // (immune to \\.\DISPLAY1 <-> \\.\DISPLAY2 swaps when a shared 4K monitor switches to Mac/KVM).
+        if let Some(ref primary_path) = entry.primary_monitor_path {
+            if let Some(current_win_name) = win32_dc::windows_name_for_monitor_path_impl(primary_path) {
+                if set_primary_by_windows_name_impl(&current_win_name) {
+                    physical_restored = true;
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+        } else if !physical_restored && !entry.physical_displays.is_empty() {
+            physical_restored = restore_physical_primary_impl(&entry.physical_displays);
+        }
+
+        // Restore per-monitor DPI scales using immutable hardware monitor_device_path first
+        // so a 4K monitor's 150% scale can never be misapplied to a 2K monitor when GDI names swap.
+        if !entry.monitor_scales.is_empty() {
+            for (monitor_path, scale) in &entry.monitor_scales {
+                for attempt in 0..5 {
+                    if let Some(current_win_name) =
+                        win32_dc::windows_name_for_monitor_path_impl(monitor_path)
+                    {
+                        if set_display_scale(&current_win_name, *scale).unwrap_or(false) {
+                            break;
+                        }
+                    }
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                }
+            }
+        } else {
+            for (win_name, scale) in &entry.display_scales {
+                for attempt in 0..5 {
+                    if set_display_scale(win_name, *scale).unwrap_or(false) {
+                        break;
+                    }
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                }
+            }
+        }
+        let restored_windows = restore_windows_impl(&entry.window_placements);
+        (restored_windows, physical_restored)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        (0, false)
+    }
+}
+
+/// Validates a `DisplaySelectionRequest` before mutating topology.
+pub fn validate_selection_request(req: &DisplaySelectionRequest) -> Result<()> {
+    match (req.width, req.height) {
+        (Some(w), Some(h)) => {
+            if !(320..=16384).contains(&w) || !(320..=16384).contains(&h) {
+                bail!("Invalid display dimensions: {w}x{h}");
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            bail!("width and height must be provided together");
+        }
+        (None, None) => {}
+    }
+    if let Some(hz) = req.refresh_rate {
+        if !(10..=480).contains(&hz) {
+            bail!("Invalid refresh rate: {hz}");
+        }
+    }
+    if let Some(scale) = req.scale_percent {
+        if !DPI_SCALE_PERCENTS.contains(&scale) {
+            bail!("Unsupported Windows display scale: {scale}");
+        }
+    }
+    Ok(())
+}
+
+/// Applies a validated display selection request, recording a recovery journal
+/// entry before mutating topology on Windows.
+pub fn apply_display_selection(
+    req: &DisplaySelectionRequest,
+    journal: Option<&DisplayRecoveryJournal>,
+) -> Result<DisplaySelectionOutcome> {
+    validate_selection_request(req)?;
+
+    let mut displays = enumerate_displays();
+    let requested_id = req
+        .display_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let wants_managed_vdd = requested_id
+        .map(|id| id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID))
+        .unwrap_or(false);
+
+    if wants_managed_vdd && req.exclusive_display == Some(false) {
+        bail!("invalid_display: managed virtual display requires exclusive mode");
+    }
+
+    let vdd_before = inspect_vdd(None);
+
+    // Record recovery journal before mutating topology or enabling MttVDD.
+    if let Some(j) = journal {
+        if j.load_pending().is_none() {
+            let mut physical_displays_sorted: Vec<&CompanionDisplay> =
+                displays.iter().filter(|d| !d.is_virtual).collect();
+            // Always place the original primary physical monitor first.
+            physical_displays_sorted.sort_by_key(|d| !d.is_primary);
+            let physical: Vec<String> = physical_displays_sorted
+                .iter()
+                .map(|d| d.windows_name.clone())
+                .collect();
+            let placements = capture_window_placements();
+            let scales: Vec<(String, u32)> = displays
+                .iter()
+                .filter(|d| !d.is_virtual && !d.windows_name.is_empty())
+                .filter_map(|d| get_display_scale(&d.windows_name).map(|s| (d.windows_name.clone(), s.current_percent)))
+                .collect();
+            #[cfg(windows)]
+            let (primary_monitor_path, monitor_scales) = {
+                let primary_win = physical_displays_sorted
+                    .iter()
+                    .find(|d| d.is_primary)
+                    .map(|d| d.windows_name.as_str());
+                win32_dc::capture_hardware_monitor_scales_impl(primary_win)
+            };
+            #[cfg(not(windows))]
+            let (primary_monitor_path, monitor_scales): (Option<String>, Vec<(String, u32)>) =
+                (None, Vec::new());
+            let _ = j.begin_session_with_hardware_details(
+                physical,
+                wants_managed_vdd || req.enable_virtual_display.unwrap_or(false),
+                placements,
+                if vdd_before.installed {
+                    Some(if wants_managed_vdd { false } else { vdd_before.enabled })
+                } else {
+                    None
+                },
+                scales,
+                wants_managed_vdd && req.exclusive_display.unwrap_or(false),
+                primary_monitor_path,
+                monitor_scales,
+            );
+        }
+    }
+
+    // Enable MttVDD if requested or if Super Screen / managed VDD is targeted while disabled.
+    if (req.enable_virtual_display == Some(true) || wants_managed_vdd)
+        && vdd_before.installed
+    {
+        let _ = ensure_vdd_curated_settings();
+        if let (Some(w), Some(h)) = (req.width, req.height) {
+            let _ = ensure_vdd_custom_mode(w, h, req.refresh_rate);
+        }
+        if !has_available_mttvdd_target() && !vdd_before.enabled {
+            let _ = set_vdd_enabled(true);
+            for _ in 0..20 {
+                if has_available_mttvdd_target() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+    }
+
+    let mut already_isolated = false;
+    if wants_managed_vdd && req.exclusive_display == Some(true) {
+        if !activate_exclusive_display("", true)? {
+            bail!("Managed virtual display could not be isolated exclusively");
+        }
+        already_isolated = true;
+        displays = enumerate_displays();
+    }
+
+    let target = match requested_id {
+        Some(id) if id.eq_ignore_ascii_case(MANAGED_VIRTUAL_DISPLAY_ID) => displays
+            .iter()
+            .find(|d| {
+                d.is_virtual && {
+                    let lower = d.name.to_ascii_lowercase();
+                    !lower.contains("gameviewer")
+                        && !lower.contains("mumu")
+                        && (lower.contains("piulink")
+                            || lower.contains("mttvdd")
+                            || lower.contains("mtt1337")
+                            || lower.contains("vdd by mtt")
+                            || lower.contains("virtual display"))
+                }
+            })
+            .or_else(|| {
+                displays.iter().find(|d| {
+                    d.is_virtual
+                        && !d.name.to_ascii_lowercase().contains("gameviewer")
+                        && !d.name.to_ascii_lowercase().contains("mumu")
+                })
+            })
+            .or_else(|| displays.iter().find(|d| d.is_virtual))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Managed virtual display is not active"))?,
+        Some(id) => displays
+            .iter()
+            .find(|d| d.device_id == id || d.windows_name == id || d.name == id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Requested display '{id}' not found"))?,
+        None => displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| displays.first())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("No active displays available"))?,
+    };
+
+    if !already_isolated && req.exclusive_display == Some(true) && target.device_id != "headless-fallback" {
+        if !activate_exclusive_display(&target.windows_name, target.is_virtual)? {
+            bail!("Failed to isolate selected display exclusively");
+        }
+    }
+
+    let applied_mode = apply_windows_mode_if_requested(&target, req)?;
+    let applied_scale_percent = if let Some(scale) = req.scale_percent {
+        if target.device_id != "headless-fallback" && set_display_scale(&target.windows_name, scale)? {
+            Some(scale)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let gathered_windows = if req.gather_windows.unwrap_or(false) && !req.exclusive_display.unwrap_or(false) {
+        gather_windows_to_primary()
+    } else {
+        0
+    };
+
+    let mut updated = enumerate_displays();
+    for d in &mut updated {
+        d.is_selected = d.device_id == target.device_id || d.windows_name == target.windows_name;
+    }
+
+    Ok(DisplaySelectionOutcome {
+        selected_display_id: target.device_id,
+        gathered_windows,
+        applied_mode,
+        applied_scale_percent,
+        displays: updated,
+    })
+}
+
+fn apply_windows_mode_if_requested(
+    target: &CompanionDisplay,
+    req: &DisplaySelectionRequest,
+) -> Result<bool> {
+    let (Some(width), Some(height)) = (req.width, req.height) else {
+        return Ok(false);
+    };
+    if !(320..=16384).contains(&width) || !(320..=16384).contains(&height) {
+        bail!("Invalid display dimensions: {width}x{height}");
+    }
+    if let Some(hz) = req.refresh_rate {
+        if !(10..=480).contains(&hz) {
+            bail!("Invalid refresh rate: {hz}");
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if target.device_id == "headless-fallback" {
+            return Ok(false);
+        }
+        if target.is_virtual {
+            let _ = ensure_vdd_custom_mode(width, height, req.refresh_rate);
+        }
+        return apply_win32_display_mode(
+            &target.windows_name,
+            width,
+            height,
+            req.refresh_rate,
+            false,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        Ok(false)
+    }
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Captures the current desktop mode and supported modes for a Windows display (`\\.\DISPLAYx`).
+pub fn capture_desktop_mode(windows_name: &str) -> Result<DesktopModeSnapshot> {
+    #[cfg(windows)]
+    {
+        use std::collections::BTreeSet;
+        use std::mem::size_of;
+        use windows_sys::Win32::Graphics::Gdi::{
+            EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+        };
+
+        let dev_wide = to_wide_null(windows_name);
+        let mut current: DEVMODEW = unsafe { std::mem::zeroed() };
+        current.dmSize = size_of::<DEVMODEW>() as u16;
+        if unsafe { EnumDisplaySettingsW(dev_wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut current) }
+            == 0
+        {
+            bail!("Display '{windows_name}' has no active desktop mode");
+        }
+        let cur_fps = if current.dmDisplayFrequency <= 1 {
+            60
+        } else {
+            current.dmDisplayFrequency
+        };
+
+        let mut mode_set: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
+        mode_set.insert((current.dmPelsWidth, current.dmPelsHeight, cur_fps));
+        let mut idx = 0u32;
+        loop {
+            let mut cand: DEVMODEW = unsafe { std::mem::zeroed() };
+            cand.dmSize = size_of::<DEVMODEW>() as u16;
+            if unsafe { EnumDisplaySettingsW(dev_wide.as_ptr(), idx, &mut cand) } == 0 {
+                break;
+            }
+            idx += 1;
+            if cand.dmBitsPerPel >= 32
+                && cand.dmPelsWidth >= 640
+                && cand.dmPelsHeight >= 360
+                && cand.dmDisplayFrequency >= 15
+            {
+                mode_set.insert((cand.dmPelsWidth, cand.dmPelsHeight, cand.dmDisplayFrequency));
+            }
+        }
+
+        Ok(DesktopModeSnapshot {
+            windows_name: windows_name.to_string(),
+            width: current.dmPelsWidth,
+            height: current.dmPelsHeight,
+            fps: cur_fps,
+            modes: mode_set.into_iter().collect(),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        bail!("capture_desktop_mode is only supported on Windows for {windows_name}")
+    }
+}
+
+/// Resizes a Windows display (`windows_name`) to `(width, height, refresh_rate)`
+/// and returns the actual `(width, height, refresh_rate)` reported by Win32.
+pub fn resize_display_mode(
+    windows_name: &str,
+    width: u32,
+    height: u32,
+    refresh_rate: Option<u32>,
+) -> Result<(u32, u32, u32)> {
+    if !(320..=16384).contains(&width) || !(320..=16384).contains(&height) {
+        bail!("Invalid display dimensions: {width}x{height}");
+    }
+    if let Some(hz) = refresh_rate {
+        if !(10..=500).contains(&hz) {
+            bail!("Invalid refresh rate: {hz}");
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = apply_win32_display_mode(windows_name, width, height, refresh_rate, false)?;
+        let dev_wide = to_wide_null(windows_name);
+        let mut actual: windows_sys::Win32::Graphics::Gdi::DEVMODEW = unsafe { std::mem::zeroed() };
+        actual.dmSize = std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+        if unsafe {
+            windows_sys::Win32::Graphics::Gdi::EnumDisplaySettingsW(
+                dev_wide.as_ptr(),
+                windows_sys::Win32::Graphics::Gdi::ENUM_CURRENT_SETTINGS,
+                &mut actual,
+            )
+        } != 0
+        {
+            let hz = if actual.dmDisplayFrequency <= 1 {
+                refresh_rate.unwrap_or(60)
+            } else {
+                actual.dmDisplayFrequency
+            };
+            return Ok((actual.dmPelsWidth, actual.dmPelsHeight, hz));
+        }
+        Ok((width, height, refresh_rate.unwrap_or(60)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = windows_name;
+        Ok((width, height, refresh_rate.unwrap_or(60)))
+    }
+}
+
+#[cfg(windows)]
+fn apply_win32_display_mode(
+    windows_name: &str,
+    width: u32,
+    height: u32,
+    refresh_rate: Option<u32>,
+    set_primary: bool,
+) -> Result<bool> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_NORESET, CDS_SET_PRIMARY, CDS_TEST,
+        CDS_UPDATEREGISTRY, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
+        DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
+    };
+
+    let dev_wide = to_wide_null(windows_name);
+    let mut current: DEVMODEW = unsafe { std::mem::zeroed() };
+    current.dmSize = size_of::<DEVMODEW>() as u16;
+    if unsafe { EnumDisplaySettingsW(dev_wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut current) } == 0
+    {
+        return Ok(false);
+    }
+
+    let target_hz = refresh_rate.unwrap_or_else(|| {
+        if current.dmDisplayFrequency <= 1 {
+            60
+        } else {
+            current.dmDisplayFrequency
+        }
+    });
+
+    if !set_primary
+        && current.dmPelsWidth == width
+        && current.dmPelsHeight == height
+        && current.dmDisplayFrequency == target_hz
+        && current.dmBitsPerPel >= 32
+    {
+        return Ok(true);
+    }
+
+    // Enumerate supported modes first so drivers accept exact hardware/virtual timings.
+    let mut candidates: Vec<DEVMODEW> = Vec::new();
+    let mut index: u32 = 0;
+    loop {
+        let mut cand: DEVMODEW = unsafe { std::mem::zeroed() };
+        cand.dmSize = size_of::<DEVMODEW>() as u16;
+        if unsafe { EnumDisplaySettingsW(dev_wide.as_ptr(), index, &mut cand) } == 0 {
+            break;
+        }
+        index += 1;
+        if cand.dmPelsWidth == width && cand.dmPelsHeight == height && cand.dmBitsPerPel >= 32 {
+            candidates.push(cand);
+        }
+    }
+
+    let dm = if !candidates.is_empty() {
+        candidates.sort_by_key(|c| {
+            let hz = if c.dmDisplayFrequency <= 1 {
+                60
+            } else {
+                c.dmDisplayFrequency
+            };
+            let diff = (hz as i64 - target_hz as i64).abs();
+            (diff, std::cmp::Reverse(hz))
+        });
+        candidates[0]
+    } else {
+        let mut fallback = current;
+        fallback.dmPelsWidth = width;
+        fallback.dmPelsHeight = height;
+        fallback.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
+        if let Some(hz) = refresh_rate {
+            fallback.dmDisplayFrequency = hz;
+            fallback.dmFields |= DM_DISPLAYFREQUENCY;
+        }
+        fallback
+    };
+
+    let test_res = unsafe {
+        ChangeDisplaySettingsExW(
+            dev_wide.as_ptr(),
+            &dm,
+            std::ptr::null_mut(),
+            CDS_TEST,
+            std::ptr::null(),
+        )
+    };
+    if test_res != DISP_CHANGE_SUCCESSFUL {
+        bail!("ChangeDisplaySettingsExW test failed with code {test_res}");
+    }
+
+    if set_primary {
+        let flags = CDS_UPDATEREGISTRY | CDS_NORESET | CDS_SET_PRIMARY;
+        let res = unsafe {
+            ChangeDisplaySettingsExW(
+                dev_wide.as_ptr(),
+                &dm,
+                std::ptr::null_mut(),
+                flags,
+                std::ptr::null(),
+            )
+        };
+        if res != DISP_CHANGE_SUCCESSFUL {
+            bail!("ChangeDisplaySettingsExW stage failed with code {res}");
+        }
+        let commit = unsafe {
+            ChangeDisplaySettingsExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if commit != DISP_CHANGE_SUCCESSFUL {
+            bail!("ChangeDisplaySettingsExW commit failed with code {commit}");
+        }
+    } else {
+        let commit = unsafe {
+            ChangeDisplaySettingsExW(
+                dev_wide.as_ptr(),
+                &dm,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if commit != DISP_CHANGE_SUCCESSFUL {
+            bail!("ChangeDisplaySettingsExW temporary apply failed with code {commit}");
+        }
+    }
+
+    // Confirm mode settled (up to 10x100ms, 1Hz tolerance), rolling back to `current` on failure.
+    let expected_hz = if dm.dmDisplayFrequency <= 1 {
+        target_hz
+    } else {
+        dm.dmDisplayFrequency
+    };
+    let mut confirmed = false;
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let mut check: DEVMODEW = unsafe { std::mem::zeroed() };
+        check.dmSize = size_of::<DEVMODEW>() as u16;
+        if unsafe { EnumDisplaySettingsW(dev_wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut check) }
+            != 0
+        {
+            let actual_hz = if check.dmDisplayFrequency <= 1 {
+                60
+            } else {
+                check.dmDisplayFrequency
+            };
+            if check.dmPelsWidth == width
+                && check.dmPelsHeight == height
+                && (actual_hz as i64 - expected_hz as i64).abs() <= 1
+            {
+                confirmed = true;
+                break;
+            }
+        }
+    }
+    if !confirmed {
+        unsafe {
+            let _ = ChangeDisplaySettingsExW(
+                dev_wide.as_ptr(),
+                &current,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            );
+        }
+        bail!("Display mode {width}x{height}@{expected_hz}Hz did not confirm; rolled back");
+    }
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn set_primary_by_windows_name_impl(target_win_name: &str) -> bool {
+    use std::mem::size_of;
+    use windows_sys::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_NORESET,
+        CDS_SET_PRIMARY, CDS_UPDATEREGISTRY, DEVMODEW, DISPLAY_DEVICEW, DISP_CHANGE_SUCCESSFUL,
+        DM_POSITION, ENUM_CURRENT_SETTINGS,
+    };
+
+    const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
+    const DISPLAY_DEVICE_PRIMARY_DEVICE: u32 = 0x0000_0004;
+
+    // Collect all active monitors and their current desktop positions.
+    let mut active: Vec<(String, DEVMODEW, bool)> = Vec::new();
+    let mut idx = 0u32;
+    loop {
+        let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        if unsafe { EnumDisplayDevicesW(std::ptr::null(), idx, &mut dd, 0) } == 0 {
+            break;
+        }
+        idx += 1;
+        if (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 {
+            continue;
+        }
+        let len = dd.DeviceName.iter().position(|&c| c == 0).unwrap_or(dd.DeviceName.len());
+        let name = String::from_utf16_lossy(&dd.DeviceName[..len]);
+        let dev_wide = to_wide_null(&name);
+        let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        if unsafe { EnumDisplaySettingsW(dev_wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
+            continue;
+        }
+        let is_primary = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+        active.push((name, dm, is_primary));
+    }
+
+    let Some((_, target_dm, already_primary)) = active
+        .iter()
+        .find(|(name, _, _)| name.eq_ignore_ascii_case(target_win_name))
+    else {
+        return false;
+    };
+    if *already_primary {
+        return true;
+    }
+
+    let offset_x = unsafe { target_dm.Anonymous1.Anonymous2.dmPosition.x };
+    let offset_y = unsafe { target_dm.Anonymous1.Anonymous2.dmPosition.y };
+
+    // Shift every active monitor by (-offset_x, -offset_y) so target lands cleanly at (0, 0)
+    // without scrambling relative layout or DPI.
+    for (name, mut dm, _) in active {
+        let dev_wide = to_wide_null(&name);
+        unsafe {
+            dm.Anonymous1.Anonymous2.dmPosition.x -= offset_x;
+            dm.Anonymous1.Anonymous2.dmPosition.y -= offset_y;
+        }
+        dm.dmFields |= DM_POSITION;
+        let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+        if name.eq_ignore_ascii_case(target_win_name) {
+            flags |= CDS_SET_PRIMARY;
+        }
+        let rc = unsafe {
+            ChangeDisplaySettingsExW(
+                dev_wide.as_ptr(),
+                &dm,
+                std::ptr::null_mut(),
+                flags,
+                std::ptr::null(),
+            )
+        };
+        if rc != DISP_CHANGE_SUCCESSFUL {
+            return false;
+        }
+    }
+
+    let commit = unsafe {
+        ChangeDisplaySettingsExW(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        )
+    };
+    commit == DISP_CHANGE_SUCCESSFUL
+}
+
+#[cfg(windows)]
+fn restore_physical_primary_impl(physical_displays: &[String]) -> bool {
+    let Some(first) = physical_displays.first() else {
+        return false;
+    };
+    set_primary_by_windows_name_impl(first)
+}
+
+#[cfg(windows)]
+fn capture_windows_impl() -> Vec<WindowPlacementRecord> {
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
+        IsWindowVisible,
+    };
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        let title_len = GetWindowTextLengthW(hwnd);
+        if title_len <= 0 {
+            return 1;
+        }
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        if rect.right - rect.left <= 0 || rect.bottom - rect.top <= 0 {
+            return 1;
+        }
+        let mut buf = vec![0u16; (title_len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        let title = if copied > 0 {
+            String::from_utf16_lossy(&buf[..copied as usize])
+        } else {
+            String::new()
+        };
+        if title.trim().is_empty() {
+            return 1;
+        }
+        let out = &mut *(lparam as *mut Vec<WindowPlacementRecord>);
+        out.push(WindowPlacementRecord {
+            hwnd: hwnd as usize as u64,
+            title,
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        });
+        1
+    }
+
+    let mut records = Vec::new();
+    unsafe {
+        EnumWindows(Some(enum_proc), &mut records as *mut _ as LPARAM);
+    }
+    records
+}
+
+#[cfg(windows)]
+fn gather_windows_impl() -> usize {
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, IsIconic,
+        IsWindowVisible, SetWindowPos, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER,
+    };
+
+    struct GatherCtx {
+        screen_w: i32,
+        screen_h: i32,
+        moved: usize,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || GetWindowTextLengthW(hwnd) <= 0 {
+            return 1;
+        }
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 0 || h <= 0 {
+            return 1;
+        }
+        let ctx = &mut *(lparam as *mut GatherCtx);
+        let cx = rect.left + w / 2;
+        let cy = rect.top + h / 2;
+        if cx < 0 || cx >= ctx.screen_w || cy < 0 || cy >= ctx.screen_h {
+            let new_x = 40.min((ctx.screen_w - w).max(0));
+            let new_y = 40.min((ctx.screen_h - h).max(0));
+            if SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                new_x,
+                new_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            ) != 0
+            {
+                ctx.moved += 1;
+            }
+        }
+        1
+    }
+
+    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
+    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
+    let mut ctx = GatherCtx {
+        screen_w,
+        screen_h,
+        moved: 0,
+    };
+    unsafe {
+        EnumWindows(Some(enum_proc), &mut ctx as *mut _ as LPARAM);
+    }
+    ctx.moved
+}
+
+#[cfg(windows)]
+fn restore_windows_impl(records: &[WindowPlacementRecord]) -> usize {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindow, IsWindowVisible, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+    };
+
+    let mut restored = 0usize;
+    for rec in records {
+        let hwnd = rec.hwnd as usize as HWND;
+        let w = rec.right - rec.left;
+        let h = rec.bottom - rec.top;
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        unsafe {
+            if IsWindow(hwnd) != 0
+                && IsWindowVisible(hwnd) != 0
+                && SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    rec.left,
+                    rec.top,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                ) != 0
+            {
+                restored += 1;
+            }
+        }
+    }
+    restored
+}
+
+// ---------------------------------------------------------------------------
+// Win32 DisplayConfig FFI, DPI Scaling, Exclusive Topology & Super Screen
+// ---------------------------------------------------------------------------
+
+/// Queries the current Windows DPI scale (`DisplayConfigGetDeviceInfo`) for `windows_name`.
+pub fn get_display_scale(windows_name: &str) -> Option<DisplayScaleInfo> {
+    if windows_name.trim().is_empty() || windows_name.eq_ignore_ascii_case("Unattached display") {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        win32_dc::get_display_scale_impl(windows_name)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Applies a standard Windows DPI scale (`scale_percent` in `DPI_SCALE_PERCENTS`)
+/// to an active display (`windows_name`) via Win32 `DisplayConfigSetDeviceInfo` (`Type = -4`).
+pub fn set_display_scale(windows_name: &str, scale_percent: u32) -> Result<bool> {
+    if !DPI_SCALE_PERCENTS.contains(&scale_percent) {
+        bail!("Unsupported Windows display scale: {scale_percent}");
+    }
+    if windows_name.trim().is_empty() || windows_name.eq_ignore_ascii_case("Unattached display") {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        win32_dc::set_display_scale_impl(windows_name, scale_percent)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+/// Returns `true` if any available DisplayConfig target is a virtual display.
+pub fn has_available_virtual_target() -> bool {
+    #[cfg(windows)]
+    {
+        win32_dc::has_available_virtual_target_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `true` if any active DisplayConfig path is a known physical display.
+pub fn has_known_physical_display() -> bool {
+    #[cfg(windows)]
+    {
+        win32_dc::has_known_physical_display_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Restores available physical displays via `SetDisplayConfig` so the local user
+/// is never left on a black screen.
+pub fn has_available_mttvdd_target() -> bool {
+    #[cfg(windows)]
+    {
+        win32_dc::has_available_mttvdd_target_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn restore_available_physical_displays() -> bool {
+    #[cfg(windows)]
+    {
+        win32_dc::restore_available_physical_displays_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `(windows_name, output_key)` pairs for all active DisplayConfig paths.
+pub fn active_session_output_keys() -> Vec<(String, String)> {
+    #[cfg(windows)]
+    {
+        win32_dc::active_session_output_keys_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Activates *only* the specified display (`windows_name`) via `SetDisplayConfig`,
+/// detaching all other monitors from the desktop.
+pub fn activate_exclusive_display(windows_name: &str, virtual_only: bool) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        win32_dc::activate_exclusive_display_impl(windows_name, virtual_only)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (windows_name, virtual_only);
+        Ok(false)
+    }
+}
+
+/// Enters Super Screen (exclusive virtual display mode):
+/// 1. Saves baseline desktop topology, window placements, scales & initial MttVDD state to `journal`.
+/// 2. Ensures curated + custom resolution in `vdd_settings.xml` and enables MttVDD if needed.
+/// 3. Activates the virtual display exclusively via `SetDisplayConfig`.
+/// 4. Applies optional `(width, height, fps)` and `scale_percent`.
+pub fn enter_super_screen(
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    scale_percent: Option<u32>,
+    journal: Option<&DisplayRecoveryJournal>,
+) -> Result<SuperScreenOutcome> {
+    if let (Some(w), Some(h)) = (width, height) {
+        if !(320..=16384).contains(&w) || !(320..=16384).contains(&h) {
+            bail!("Invalid Super Screen dimensions: {w}x{h}");
+        }
+    }
+    if let Some(hz) = fps {
+        if !(10..=480).contains(&hz) {
+            bail!("Invalid Super Screen refresh rate: {hz}");
+        }
+    }
+    if let Some(scale) = scale_percent {
+        if !DPI_SCALE_PERCENTS.contains(&scale) {
+            bail!("Unsupported Windows display scale: {scale}");
+        }
+    }
+
+    let displays_before = enumerate_displays();
+    let vdd_before = inspect_vdd(None);
+
+    if let Some(j) = journal {
+        if j.load_pending().is_none() {
+            let physical: Vec<String> = displays_before
+                .iter()
+                .filter(|d| !d.is_virtual)
+                .map(|d| d.windows_name.clone())
+                .collect();
+            let placements = capture_window_placements();
+            let scales: Vec<(String, u32)> = displays_before
+                .iter()
+                .filter(|d| !d.windows_name.is_empty())
+                .filter_map(|d| get_display_scale(&d.windows_name).map(|s| (d.windows_name.clone(), s.current_percent)))
+                .collect();
+            let _ = j.begin_session_with_details(
+                physical,
+                true,
+                placements,
+                if vdd_before.installed {
+                    Some(false)
+                } else {
+                    None
+                },
+                scales,
+                true,
+            );
+        }
+    }
+
+    let _ = ensure_vdd_curated_settings();
+    if let (Some(w), Some(h)) = (width, height) {
+        let _ = ensure_vdd_custom_mode(w, h, fps);
+    }
+
+    if vdd_before.installed && !vdd_before.enabled {
+        set_vdd_enabled(true)?;
+        for _ in 0..12 {
+            if has_available_virtual_target() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+
+    if !activate_exclusive_display("", true)? {
+        bail!("output_unavailable: failed to isolate Super Screen virtual display exclusively");
+    }
+
+    let displays_isolated = enumerate_displays();
+    let virt = displays_isolated
+        .iter()
+        .find(|d| {
+            d.is_virtual && {
+                let lower = d.name.to_ascii_lowercase();
+                !lower.contains("gameviewer")
+                    && !lower.contains("mumu")
+                    && (lower.contains("piulink")
+                        || lower.contains("mttvdd")
+                        || lower.contains("mtt1337")
+                        || lower.contains("vdd by mtt")
+                        || lower.contains("virtual display driver")
+                        || lower.contains("virtual display"))
+            }
+        })
+        .or_else(|| {
+            displays_isolated.iter().find(|d| {
+                d.is_virtual
+                    && !d.name.to_ascii_lowercase().contains("gameviewer")
+                    && !d.name.to_ascii_lowercase().contains("mumu")
+            })
+        })
+        .or_else(|| displays_isolated.iter().find(|d| d.is_virtual))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("output_unavailable: no virtual display available for Super Screen"))?;
+
+    let (actual_w, actual_h, actual_fps) = if let (Some(w), Some(h)) = (width, height) {
+        resize_display_mode(&virt.windows_name, w, h, fps)
+            .unwrap_or((virt.width, virt.height, fps.unwrap_or(virt.refresh_rate)))
+    } else {
+        (virt.width, virt.height, virt.refresh_rate)
+    };
+
+    if let Some(scale) = scale_percent {
+        let _ = set_display_scale(&virt.windows_name, scale);
+    }
+
+    let mut updated = enumerate_displays();
+    for d in &mut updated {
+        d.is_selected = d.device_id == virt.device_id || d.windows_name == virt.windows_name;
+    }
+
+    Ok(SuperScreenOutcome {
+        active_display_id: virt.device_id,
+        windows_name: virt.windows_name,
+        width: actual_w,
+        height: actual_h,
+        fps: actual_fps,
+        displays: updated,
+    })
+}
+
+/// Exits Super Screen:
+/// 1. Restores physical display topology via `SetDisplayConfig`.
+/// 2. Disables MttVDD if `journal` recorded `vdd_initially_enabled == Some(false)` and a physical display is active.
+/// 3. Restores saved DPI scales and window placements, and clears the journal.
+/// 4. Optionally applies `(width, height, fps)` to the restored physical display.
+pub fn exit_super_screen(
+    target_physical_id: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    journal: Option<&DisplayRecoveryJournal>,
+) -> Result<SuperScreenOutcome> {
+    let pending = journal.and_then(|j| j.load_pending());
+
+    if let Some(entry) = &pending {
+        let _ = restore_from_journal_entry(entry);
+        if let Some(j) = journal {
+            let _ = j.clear();
+        }
+    } else {
+        let _ = restore_available_physical_displays();
+    }
+
+    let displays = enumerate_displays();
+    let target = target_physical_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|id| {
+            displays
+                .iter()
+                .find(|d| !d.is_virtual && (d.device_id == id || d.windows_name == id || d.name == id))
+                .cloned()
+        })
+        .or_else(|| displays.iter().find(|d| !d.is_virtual && d.is_primary).cloned())
+        .or_else(|| displays.iter().find(|d| !d.is_virtual).cloned())
+        .or_else(|| displays.first().cloned())
+        .ok_or_else(|| anyhow::anyhow!("output_restore_pending: no physical display restored"))?;
+
+    let (actual_w, actual_h, actual_fps) = if let (Some(w), Some(h)) = (width, height) {
+        resize_display_mode(&target.windows_name, w, h, fps)
+            .unwrap_or((target.width, target.height, target.refresh_rate))
+    } else {
+        (target.width, target.height, target.refresh_rate)
+    };
+
+    let mut updated = enumerate_displays();
+    for d in &mut updated {
+        d.is_selected = d.device_id == target.device_id || d.windows_name == target.windows_name;
+    }
+
+    Ok(SuperScreenOutcome {
+        active_display_id: target.device_id,
+        windows_name: target.windows_name,
+        width: actual_w,
+        height: actual_h,
+        fps: actual_fps,
+        displays: updated,
+    })
+}
+
+#[cfg(windows)]
+mod win32_dc {
+    use super::*;
+    use std::mem::size_of;
+
+    const QDC_ALL_PATHS: u32 = 1;
+    const QDC_ONLY_ACTIVE_PATHS: u32 = 2;
+    const DISPLAYCONFIG_PATH_ACTIVE: u32 = 1;
+    const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = u32::MAX;
+
+    const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x20;
+    const SDC_VALIDATE: u32 = 0x40;
+    const SDC_APPLY: u32 = 0x80;
+    const SDC_NO_OPTIMIZATION: u32 = 0x100;
+    const SDC_SAVE_TO_DATABASE: u32 = 0x200;
+    const SDC_ALLOW_CHANGES: u32 = 0x400;
+    const SDC_FORCE_MODE_ENUMERATION: u32 = 0x1000;
+
+    const DEVICE_INFO_GET_SOURCE_NAME: u32 = 1;
+    const DEVICE_INFO_GET_TARGET_NAME: u32 = 2;
+    const DEVICE_INFO_GET_ADAPTER_NAME: u32 = 4;
+    const DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
+    const DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PathSourceInfo {
+        adapter_id: Luid,
+        id: u32,
+        mode_info_idx: u32,
+        status_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PathTargetInfo {
+        adapter_id: Luid,
+        id: u32,
+        mode_info_idx: u32,
+        output_technology: u32,
+        rotation: u32,
+        scaling: u32,
+        refresh_num: u32,
+        refresh_den: u32,
+        scan_line_ordering: u32,
+        target_available: i32,
+        status_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PathInfo {
+        source: PathSourceInfo,
+        target: PathTargetInfo,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ModeInfo {
+        info_type: u32,
+        id: u32,
+        adapter_id: Luid,
+        data: [u64; 6],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DeviceHeader {
+        info_type: u32,
+        size: u32,
+        adapter_id: Luid,
+        id: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DpiDeviceHeader {
+        info_type: i32,
+        size: u32,
+        adapter_id: Luid,
+        id: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DpiScaleGet {
+        header: DpiDeviceHeader,
+        min_relative: i32,
+        cur_relative: i32,
+        max_relative: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DpiScaleSet {
+        header: DpiDeviceHeader,
+        scale_relative: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SourceNamePacket {
+        header: DeviceHeader,
+        view_gdi_device_name: [u16; 32],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TargetNamePacket {
+        header: DeviceHeader,
+        flags: u32,
+        output_technology: u32,
+        edid_mfg_id: u16,
+        edid_prod_code_id: u16,
+        connector_instance: u32,
+        monitor_friendly_device_name: [u16; 64],
+        monitor_device_path: [u16; 128],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AdapterNamePacket {
+        header: DeviceHeader,
+        adapter_device_path: [u16; 128],
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDisplayConfigBufferSizes(
+            flags: u32,
+            num_path_array_elements: *mut u32,
+            num_mode_info_array_elements: *mut u32,
+        ) -> i32;
+        fn QueryDisplayConfig(
+            flags: u32,
+            num_path_array_elements: *mut u32,
+            path_array: *mut PathInfo,
+            num_mode_info_array_elements: *mut u32,
+            mode_info_array: *mut ModeInfo,
+            current_topology_id: *mut u32,
+        ) -> i32;
+        fn SetDisplayConfig(
+            num_path_array_elements: u32,
+            path_array: *const PathInfo,
+            num_mode_info_array_elements: u32,
+            mode_info_array: *const ModeInfo,
+            flags: u32,
+        ) -> i32;
+        fn DisplayConfigGetDeviceInfo(request_packet: *mut u8) -> i32;
+        fn DisplayConfigSetDeviceInfo(set_packet: *const u8) -> i32;
+    }
+
+    fn utf16_slice_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len]).trim().to_string()
+    }
+
+    fn read_topology(flags: u32) -> Option<(Vec<PathInfo>, Vec<ModeInfo>)> {
+        let mut num_paths: u32 = 0;
+        let mut num_modes: u32 = 0;
+        if unsafe { GetDisplayConfigBufferSizes(flags, &mut num_paths, &mut num_modes) } != 0 {
+            return None;
+        }
+        let mut paths: Vec<PathInfo> = unsafe { vec![std::mem::zeroed(); num_paths as usize] };
+        let mut modes: Vec<ModeInfo> = unsafe { vec![std::mem::zeroed(); num_modes as usize] };
+        let rc = unsafe {
+            QueryDisplayConfig(
+                flags,
+                &mut num_paths,
+                paths.as_mut_ptr(),
+                &mut num_modes,
+                modes.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        paths.truncate(num_paths as usize);
+        modes.truncate(num_modes as usize);
+        Some((paths, modes))
+    }
+
+    fn get_source_name(path: &PathInfo) -> String {
+        let mut pkt: SourceNamePacket = unsafe { std::mem::zeroed() };
+        pkt.header = DeviceHeader {
+            info_type: DEVICE_INFO_GET_SOURCE_NAME,
+            size: size_of::<SourceNamePacket>() as u32,
+            adapter_id: path.source.adapter_id,
+            id: path.source.id,
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut pkt as *mut _ as *mut u8) } != 0 {
+            return String::new();
+        }
+        utf16_slice_to_string(&pkt.view_gdi_device_name)
+    }
+
+    fn get_target_names(path: &PathInfo) -> (String, String) {
+        let mut pkt: TargetNamePacket = unsafe { std::mem::zeroed() };
+        pkt.header = DeviceHeader {
+            info_type: DEVICE_INFO_GET_TARGET_NAME,
+            size: size_of::<TargetNamePacket>() as u32,
+            adapter_id: path.target.adapter_id,
+            id: path.target.id,
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut pkt as *mut _ as *mut u8) } != 0 {
+            return (String::new(), String::new());
+        }
+        (
+            utf16_slice_to_string(&pkt.monitor_friendly_device_name),
+            utf16_slice_to_string(&pkt.monitor_device_path),
+        )
+    }
+
+    fn get_adapter_device_path(adapter: Luid) -> String {
+        let mut pkt: AdapterNamePacket = unsafe { std::mem::zeroed() };
+        pkt.header = DeviceHeader {
+            info_type: DEVICE_INFO_GET_ADAPTER_NAME,
+            size: size_of::<AdapterNamePacket>() as u32,
+            adapter_id: adapter,
+            id: 0,
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut pkt as *mut _ as *mut u8) } != 0 {
+            return String::new();
+        }
+        utf16_slice_to_string(&pkt.adapter_device_path)
+    }
+
+    fn is_mttvdd_path(path: &PathInfo) -> bool {
+        let (friendly, dev_path) = get_target_names(path);
+        let combined = format!(
+            "{} {}",
+            friendly.to_ascii_lowercase(),
+            dev_path.to_ascii_lowercase(),
+        );
+        combined.contains("mttvdd")
+            || combined.contains("mtt1337")
+            || combined.contains("vdd by mtt")
+            || combined.contains("piulink virtual display")
+    }
+
+    pub fn has_available_mttvdd_target_impl() -> bool {
+        let Some((paths, _)) = read_topology(QDC_ALL_PATHS) else {
+            return false;
+        };
+        paths
+            .iter()
+            .any(|p| p.target.target_available != 0 && is_mttvdd_path(p))
+    }
+
+    fn is_virtual_path(path: &PathInfo) -> bool {
+        let (friendly, dev_path) = get_target_names(path);
+        let adapter_path = get_adapter_device_path(path.target.adapter_id);
+        let combined = format!(
+            "{} {} {}",
+            friendly.to_ascii_lowercase(),
+            dev_path.to_ascii_lowercase(),
+            adapter_path.to_ascii_lowercase()
+        );
+        combined.contains("mttvdd")
+            || combined.contains("mtt1337")
+            || combined.contains("vdd by mtt")
+            || combined.contains("virtual")
+            || combined.contains("idd")
+            || combined.contains("indirect display")
+            || combined.contains("parsec")
+    }
+
+    fn is_known_physical_path(path: &PathInfo) -> bool {
+        let (_, dev_path) = get_target_names(path);
+        !dev_path.trim().is_empty() && !is_virtual_path(path)
+    }
+
+    pub fn capture_hardware_monitor_scales_impl(
+        primary_windows_name: Option<&str>,
+    ) -> (Option<String>, Vec<(String, u32)>) {
+        let Some((paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+            return (None, Vec::new());
+        };
+        let mut primary_path = None;
+        let mut scales = Vec::new();
+        for p in paths {
+            if !is_known_physical_path(&p) {
+                continue;
+            }
+            let win_name = get_source_name(&p);
+            let (_, dev_path) = get_target_names(&p);
+            if win_name.is_empty() || dev_path.is_empty() {
+                continue;
+            }
+            if primary_windows_name.is_some_and(|pw| pw.eq_ignore_ascii_case(&win_name)) {
+                primary_path = Some(dev_path.clone());
+            }
+            if let Some(info) = get_display_scale_impl(&win_name) {
+                if !scales.iter().any(|(existing, _): &(String, u32)| {
+                    existing.eq_ignore_ascii_case(&dev_path)
+                }) {
+                    scales.push((dev_path, info.current_percent));
+                }
+            }
+        }
+        (primary_path, scales)
+    }
+
+    pub fn windows_name_for_monitor_path_impl(monitor_path: &str) -> Option<String> {
+        let (paths, _) = read_topology(QDC_ONLY_ACTIVE_PATHS)?;
+        for p in paths {
+            let (_, dev_path) = get_target_names(&p);
+            if dev_path.eq_ignore_ascii_case(monitor_path) {
+                let win_name = get_source_name(&p);
+                if !win_name.is_empty() {
+                    return Some(win_name);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn get_display_scale_impl(windows_name: &str) -> Option<DisplayScaleInfo> {
+        let (paths, _) = read_topology(QDC_ONLY_ACTIVE_PATHS)?;
+        let path = paths
+            .into_iter()
+            .find(|p| get_source_name(p).eq_ignore_ascii_case(windows_name))?;
+        let mut pkt = DpiScaleGet {
+            header: DpiDeviceHeader {
+                info_type: DEVICE_INFO_GET_DPI_SCALE,
+                size: size_of::<DpiScaleGet>() as u32,
+                adapter_id: path.source.adapter_id,
+                id: path.source.id,
+            },
+            min_relative: 0,
+            cur_relative: 0,
+            max_relative: 0,
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut pkt as *mut _ as *mut u8) } != 0 {
+            return None;
+        }
+        Some(compute_dpi_scale_info(
+            pkt.min_relative,
+            pkt.cur_relative,
+            pkt.max_relative,
+        ))
+    }
+
+    pub fn set_display_scale_impl(windows_name: &str, scale_percent: u32) -> Result<bool> {
+        let Some((paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+            return Ok(false);
+        };
+        let Some(path) = paths
+            .into_iter()
+            .find(|p| get_source_name(p).eq_ignore_ascii_case(windows_name))
+        else {
+            return Ok(false);
+        };
+        let Some(current) = get_display_scale_impl(windows_name) else {
+            return Ok(false);
+        };
+        if !current.supported_percents.contains(&scale_percent) {
+            bail!("This display does not support {scale_percent}% scale");
+        }
+        if current.current_percent == scale_percent {
+            return Ok(true);
+        }
+        let selected_idx = DPI_SCALE_PERCENTS
+            .iter()
+            .position(|&p| p == scale_percent)
+            .ok_or_else(|| anyhow::anyhow!("Unsupported scale {scale_percent}"))? as i32;
+        let rec_idx = DPI_SCALE_PERCENTS
+            .iter()
+            .position(|&p| p == current.recommended_percent)
+            .ok_or_else(|| anyhow::anyhow!("Unknown recommended scale"))? as i32;
+
+        let pkt = DpiScaleSet {
+            header: DpiDeviceHeader {
+                info_type: DEVICE_INFO_SET_DPI_SCALE,
+                size: size_of::<DpiScaleSet>() as u32,
+                adapter_id: path.source.adapter_id,
+                id: path.source.id,
+            },
+            scale_relative: selected_idx - rec_idx,
+        };
+        let rc = unsafe { DisplayConfigSetDeviceInfo(&pkt as *const _ as *const u8) };
+        if rc != 0 {
+            bail!("DisplayConfigSetDeviceInfo failed with Win32 error {rc}");
+        }
+        for _ in 0..10 {
+            if let Some(check) = get_display_scale_impl(windows_name) {
+                if check.current_percent == scale_percent {
+                    return Ok(true);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Ok(false)
+    }
+
+    pub fn has_available_virtual_target_impl() -> bool {
+        let Some((paths, _)) = read_topology(QDC_ALL_PATHS) else {
+            return false;
+        };
+        paths
+            .iter()
+            .any(|p| p.target.target_available != 0 && is_virtual_path(p))
+    }
+
+    pub fn has_known_physical_display_impl() -> bool {
+        let Some((paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+            return false;
+        };
+        paths.iter().any(is_known_physical_path)
+    }
+
+    pub fn active_session_output_keys_impl() -> Vec<(String, String)> {
+        let Some((paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+            return Vec::new();
+        };
+        paths
+            .iter()
+            .filter_map(|p| {
+                let src = get_source_name(p);
+                let (_, dev_path) = get_target_names(p);
+                if src.is_empty() || dev_path.is_empty() {
+                    None
+                } else {
+                    Some((src, output_key(&dev_path)))
+                }
+            })
+            .collect()
+    }
+
+    pub fn activate_exclusive_display_impl(
+        windows_name: &str,
+        virtual_only: bool,
+    ) -> Result<bool> {
+        let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
+            return Ok(false);
+        };
+        let mut candidates: Vec<PathInfo> = all_paths
+            .iter()
+            .filter(|p| {
+                p.target.target_available != 0
+                    && get_source_name(p).eq_ignore_ascii_case(windows_name)
+                    && (!virtual_only || is_virtual_path(p))
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() && virtual_only {
+            candidates = all_paths
+                .iter()
+                .filter(|p| p.target.target_available != 0 && is_mttvdd_path(p))
+                .cloned()
+                .collect();
+            if candidates.is_empty() {
+                candidates = all_paths
+                    .into_iter()
+                    .filter(|p| p.target.target_available != 0 && is_virtual_path(p))
+                    .collect();
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+
+        let mut last_val_err = None;
+        for mut path in candidates {
+            path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+            path.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            path.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+
+            let route = [path];
+            let val = unsafe {
+                SetDisplayConfig(
+                    1,
+                    route.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE | SDC_ALLOW_CHANGES,
+                )
+            };
+            if val != 0 {
+                last_val_err = Some(val);
+                continue;
+            }
+            let app = unsafe {
+                SetDisplayConfig(
+                    1,
+                    route.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                        | SDC_APPLY
+                        | SDC_ALLOW_CHANGES
+                        | SDC_FORCE_MODE_ENUMERATION,
+                )
+            };
+            if app != 0 {
+                bail!("SetDisplayConfig apply failed with error {app}");
+            }
+            return Ok(true);
+        }
+        if let Some(err) = last_val_err {
+            bail!("SetDisplayConfig validate failed with error {err}");
+        }
+        Ok(false)
+    }
+
+    pub fn restore_available_physical_displays_impl() -> bool {
+        let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
+            return false;
+        };
+        let physical: Vec<PathInfo> = all_paths
+            .into_iter()
+            .filter(|p| p.target.target_available != 0 && is_known_physical_path(p))
+            .collect();
+        if physical.is_empty() {
+            return false;
+        }
+
+        // Group by target device path, preferring already-active routes and unique sources.
+        let mut route: Vec<PathInfo> = Vec::new();
+        let mut seen_targets: Vec<String> = Vec::new();
+        let mut used_sources: Vec<(u32, i32, u32)> = Vec::new();
+        for mut p in physical {
+            let (_, dev_path) = get_target_names(&p);
+            if seen_targets.iter().any(|t| t.eq_ignore_ascii_case(&dev_path)) {
+                continue;
+            }
+            let src_key = (p.source.adapter_id.low_part, p.source.adapter_id.high_part, p.source.id);
+            if used_sources.contains(&src_key) {
+                continue;
+            }
+            seen_targets.push(dev_path);
+            used_sources.push(src_key);
+            p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+            p.source.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            p.target.mode_info_idx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            route.push(p);
+        }
+
+        if route.is_empty() {
+            return false;
+        }
+        let val = unsafe {
+            SetDisplayConfig(
+                route.len() as u32,
+                route.as_ptr(),
+                0,
+                std::ptr::null(),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE | SDC_ALLOW_CHANGES,
+            )
+        };
+        if val == 0 {
+            let app = unsafe {
+                SetDisplayConfig(
+                    route.len() as u32,
+                    route.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                        | SDC_APPLY
+                        | SDC_NO_OPTIMIZATION
+                        | SDC_ALLOW_CHANGES
+                        | SDC_FORCE_MODE_ENUMERATION,
+                )
+            };
+            if app == 0 {
+                if let Some((actual_paths, actual_modes)) = read_topology(QDC_ONLY_ACTIVE_PATHS) {
+                    if !actual_paths.is_empty()
+                        && actual_paths.iter().any(is_known_physical_path)
+                        && actual_paths.iter().all(|p| !is_virtual_path(p))
+                    {
+                        let _ = unsafe {
+                            SetDisplayConfig(
+                                actual_paths.len() as u32,
+                                actual_paths.as_ptr(),
+                                actual_modes.len() as u32,
+                                actual_modes.as_ptr(),
+                                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_SAVE_TO_DATABASE,
+                            )
+                        };
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_request_deserializes_aliases_and_validates() {
+        let json = r#"{
+            "deviceId": "2be77985-808d-4ab4-8d1a-4428aa45642c",
+            "exclusive": true,
+            "width": 2560,
+            "height": 1600,
+            "fps": 120,
+            "gatherWindows": false,
+            "scalePercent": 150,
+            "enableVirtualDisplay": true
+        }"#;
+        let req: DisplaySelectionRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            req.display_id.as_deref(),
+            Some("2be77985-808d-4ab4-8d1a-4428aa45642c")
+        );
+        assert_eq!(req.exclusive_display, Some(true));
+        assert_eq!(req.width, Some(2560));
+        assert_eq!(req.height, Some(1600));
+        assert_eq!(req.refresh_rate, Some(120));
+        assert_eq!(req.gather_windows, Some(false));
+        assert_eq!(req.scale_percent, Some(150));
+        assert_eq!(req.enable_virtual_display, Some(true));
+        validate_selection_request(&req).unwrap();
+
+        // Unpaired width/height fails validation.
+        let bad_pair = DisplaySelectionRequest {
+            width: Some(1920),
+            ..Default::default()
+        };
+        assert!(validate_selection_request(&bad_pair).is_err());
+
+        // Unsupported DPI scale fails validation.
+        let bad_scale = DisplaySelectionRequest {
+            scale_percent: Some(133),
+            ..Default::default()
+        };
+        assert!(validate_selection_request(&bad_scale).is_err());
+
+        // Managed virtual display cannot be selected with exclusive=false.
+        let bad_managed = DisplaySelectionRequest {
+            display_id: Some(MANAGED_VIRTUAL_DISPLAY_ID.to_string()),
+            exclusive_display: Some(false),
+            ..Default::default()
+        };
+        assert!(apply_display_selection(&bad_managed, None).is_err());
+    }
+
+    #[test]
+    fn dpi_scale_relative_math_matches_windows_display_config() {
+        // Suppose recommended = 150% (index 2 => min_relative = -2), current = 200% (cur_relative = +2), max = 300% (max_relative = +5)
+        let info = compute_dpi_scale_info(-2, 2, 5);
+        assert_eq!(info.recommended_percent, 150);
+        assert_eq!(info.current_percent, 200);
+        assert_eq!(
+            info.supported_percents,
+            vec![100, 125, 150, 175, 200, 225, 250, 300]
+        );
+    }
+
+    #[test]
+    fn closest_refresh_mode_and_output_key_match_csharp_contract() {
+        let candidates = vec![(1920, 1080, 60), (1920, 1080, 120), (1920, 1080, 144)];
+        assert_eq!(
+            select_closest_refresh_mode(&candidates, 120),
+            Some((1920, 1080, 120))
+        );
+        assert_eq!(
+            select_closest_refresh_mode(&candidates, 100),
+            Some((1920, 1080, 120))
+        );
+        assert_eq!(
+            select_closest_refresh_mode(&candidates, 90),
+            Some((1920, 1080, 60))
+        );
+
+        let k1 = output_key(r"\\?\display#mttvdd#1");
+        let k2 = output_key(r"\\?\DISPLAY#MTTVDD#1");
+        assert_eq!(k1.len(), 64);
+        assert_eq!(k1, k2);
+        assert!(k1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+    }
+}

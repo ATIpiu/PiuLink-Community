@@ -1,0 +1,55 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../pure-java-units",
+  "unit": "src/main/java/com/limelight/piulink/AutoCodecPolicy.java",
+  "language": "java",
+  "kind": "ffi",
+  "crate_name": "autocodecpolicy-rs",
+  "exports": [
+    {
+      "name": "preferAv1",
+      "file": "src/main/java/com/limelight/piulink/AutoCodecPolicy.java",
+      "line": 11,
+      "params": [
+        {
+          "name": "host",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false,
+          "native_type": "String"
+        },
+        {
+          "name": "width",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "height",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        },
+        {
+          "name": "meteredNetwork",
+          "ts_type": "boolean",
+          "optional": false,
+          "rest": false,
+          "native_type": "boolean"
+        }
+      ],
+      "returns": "boolean",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "boolean",
+      "prototype": "com.limelight.piulink.AutoCodecPolicy.preferAv1(String host, int width, int height, boolean meteredNetwork)"
+    }
+  ],
+  "classes": [],
+  "js_only": [],
+  "allocator": "rusty_alloc"
+}

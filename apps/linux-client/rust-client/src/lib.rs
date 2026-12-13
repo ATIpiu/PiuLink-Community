@@ -1,0 +1,328 @@
+//! Pure-Rust PiuLink Linux Client core library (zero Qt).
+//!
+//! Uses `piulink-client-app` (host registry, WoL, stream prefs, Companion contracts),
+//! `piulink-matte-ui` (Matte Glass CSS tokens, SVG icons, i18n catalog),
+//! `piulink-client-core`, and `piulink-tunnel`.
+
+use anyhow::{bail, Context, Result};
+use piulink_client_app::{
+    CompanionInventory, ComputerRecord, ComputerRegistry, StreamPrefs,
+};
+use piulink_matte_ui::{
+    catalog, icon_svg, piulink_mark_svg, resolve_language, supported_languages, IconKind,
+    PIULINK_THEME_CSS, REQUIRED_CSS_TOKENS,
+};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const DEFAULT_COMPANION_PORT: u16 = 48011;
+pub const MARKER_FINGERPRINT: u8 = 0x02;
+pub const MARKER_DISPLAY_INVENTORY: u8 = 0x03;
+
+#[derive(Debug, Clone)]
+pub struct ClientPaths {
+    pub data_dir: PathBuf,
+}
+
+impl ClientPaths {
+    pub fn resolve(override_dir: Option<PathBuf>) -> Self {
+        if let Some(dir) = override_dir {
+            return Self { data_dir: dir };
+        }
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        Self {
+            data_dir: base.join("piulink-linux-client"),
+        }
+    }
+
+    pub fn registry_file(&self) -> PathBuf {
+        self.data_dir.join("hosts.json")
+    }
+
+    pub fn prefs_file(&self) -> PathBuf {
+        self.data_dir.join("stream-prefs.json")
+    }
+}
+
+pub fn load_registry(paths: &ClientPaths) -> Result<ComputerRegistry> {
+    let file = paths.registry_file();
+    if !file.exists() {
+        return Ok(ComputerRegistry::new());
+    }
+    ComputerRegistry::load_from_file(&file)
+}
+
+pub fn save_registry(paths: &ClientPaths, reg: &ComputerRegistry) -> Result<()> {
+    fs::create_dir_all(&paths.data_dir)?;
+    reg.save_to_file(&paths.registry_file())
+}
+
+pub fn load_prefs(paths: &ClientPaths) -> Result<StreamPrefs> {
+    let file = paths.prefs_file();
+    if !file.exists() {
+        return Ok(StreamPrefs::default());
+    }
+    StreamPrefs::load_from_file(&file)
+}
+
+pub fn save_prefs(paths: &ClientPaths, prefs: &StreamPrefs) -> Result<()> {
+    prefs.validate()?;
+    fs::create_dir_all(&paths.data_dir)?;
+    prefs.save_to_file(&paths.prefs_file())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionProbeResult {
+    pub host: String,
+    pub port: u16,
+    pub fingerprint: String,
+}
+
+fn connect_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let addrs: Vec<_> = (unbracketed, port)
+        .to_socket_addrs()
+        .with_context(|| format!("resolve Companion address {host}:{port}"))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("no socket addresses resolved for Companion at {host}:{port}");
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("failed to connect to Companion at {host}:{port}")))
+        .with_context(|| format!("connect to Companion at {host}:{port}"))
+}
+
+/// Connects to a PiuLink Host Companion server via TCP Marker `0x02` and reads
+/// its 64-byte uppercase ASCII SHA-256 fingerprint.
+pub fn probe_companion_fingerprint(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<CompanionProbeResult> {
+    let mut stream = connect_with_timeout(host, port, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(&[MARKER_FINGERPRINT])?;
+    stream.flush()?;
+
+    let mut buf = [0u8; 64];
+    stream
+        .read_exact(&mut buf)
+        .context("read 64-byte Companion host fingerprint")?;
+    let fp = String::from_utf8(buf.to_vec()).context("fingerprint is not valid UTF-8")?;
+    if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid Companion fingerprint returned: {fp}");
+    }
+    Ok(CompanionProbeResult {
+        host: host.to_string(),
+        port,
+        fingerprint: fp,
+    })
+}
+
+/// Connects to a PiuLink Host Companion server via TCP Marker `0x03` and decodes
+/// the 4-byte big-endian length-prefixed `CompanionInventory` JSON.
+pub fn fetch_companion_displays(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<CompanionInventory> {
+    let mut stream = connect_with_timeout(host, port, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(&[MARKER_DISPLAY_INVENTORY])?;
+    stream.flush()?;
+
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .context("read Companion inventory length prefix")?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > 1024 * 1024 {
+        bail!("unexpected Companion inventory payload size: {len}");
+    }
+    let mut body = vec![0u8; len];
+    stream
+        .read_exact(&mut body)
+        .context("read Companion inventory payload")?;
+    let raw = String::from_utf8(body).context("Companion inventory is not valid UTF-8")?;
+    CompanionInventory::from_json(&raw)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiBundleManifest {
+    pub output_dir: PathBuf,
+    pub language: String,
+    pub theme: String,
+    pub files: Vec<String>,
+    pub css_token_count: usize,
+    pub language_count: usize,
+}
+
+/// Writes the shared Matte Glass HTML/CSS/i18n/SVG UI bundle into `output_dir`.
+pub fn export_ui_bundle(
+    output_dir: &Path,
+    language_tag: &str,
+    theme: &str,
+) -> Result<UiBundleManifest> {
+    let resolved_lang = resolve_language(language_tag);
+    let theme_mode = if theme.eq_ignore_ascii_case("dark") {
+        "dark"
+    } else {
+        "light"
+    };
+
+    fs::create_dir_all(output_dir.join("icons"))
+        .with_context(|| format!("create UI bundle dir {}", output_dir.display()))?;
+
+    // 1. theme.css
+    fs::write(output_dir.join("theme.css"), PIULINK_THEME_CSS)?;
+
+    // 2. i18n.json
+    let i18n_json = serde_json::to_string_pretty(&serde_json::json!({
+        "selected": resolved_lang,
+        "catalog": catalog(),
+    }))?;
+    fs::write(output_dir.join("i18n.json"), i18n_json)?;
+
+    // 3. SVG mark & key icons
+    let mark_svg = piulink_mark_svg(32, "piulink-mark");
+    fs::write(output_dir.join("icons").join("piulink-mark.svg"), &mark_svg)?;
+    fs::write(
+        output_dir.join("icons").join("monitor.svg"),
+        icon_svg(IconKind::Monitor, 20, "p-icon", false),
+    )?;
+    fs::write(
+        output_dir.join("icons").join("settings.svg"),
+        icon_svg(IconKind::Settings2, 20, "p-icon", false),
+    )?;
+    fs::write(
+        output_dir.join("icons").join("power.svg"),
+        icon_svg(IconKind::Power, 20, "p-icon", false),
+    )?;
+
+    // 4. index.html
+    let html = format!(
+        r#"<!doctype html>
+<html lang="{lang}" data-theme="{theme_mode}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PiuLink Linux Client</title>
+  <link rel="stylesheet" href="./theme.css" />
+</head>
+<body>
+  <main id="piulink-demo" data-theme="{theme_mode}">
+    <header style="display:flex;align-items:center;gap:12px;padding:18px 24px;">
+      {mark_svg}
+      <strong>PiuLink Linux Client (Pure Rust · Matte Glass)</strong>
+      <span style="margin-left:auto;opacity:0.75;">{lang_name} ({lang})</span>
+    </header>
+  </main>
+</body>
+</html>
+"#,
+        lang = resolved_lang.code,
+        lang_name = resolved_lang.name,
+        theme_mode = theme_mode,
+        mark_svg = mark_svg,
+    );
+    fs::write(output_dir.join("index.html"), html)?;
+
+    Ok(UiBundleManifest {
+        output_dir: output_dir.to_path_buf(),
+        language: resolved_lang.code.clone(),
+        theme: theme_mode.to_string(),
+        files: vec![
+            "index.html".to_string(),
+            "theme.css".to_string(),
+            "i18n.json".to_string(),
+            "icons/piulink-mark.svg".to_string(),
+            "icons/monitor.svg".to_string(),
+            "icons/settings.svg".to_string(),
+            "icons/power.svg".to_string(),
+        ],
+        css_token_count: REQUIRED_CSS_TOKENS.len(),
+        language_count: supported_languages().len(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientDiagnostics {
+    pub version: String,
+    pub platform: String,
+    pub display_session: String,
+    pub data_dir: PathBuf,
+    pub saved_hosts: usize,
+    pub prefs_valid: bool,
+    pub supported_languages: usize,
+    pub matte_ui_css_bytes: usize,
+}
+
+pub fn run_diagnostics(paths: &ClientPaths) -> Result<ClientDiagnostics> {
+    let reg = load_registry(paths)?;
+    let prefs = load_prefs(paths)?;
+    let display_session = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        "wayland".to_string()
+    } else if std::env::var_os("DISPLAY").is_some() {
+        "x11".to_string()
+    } else {
+        "headless".to_string()
+    };
+
+    Ok(ClientDiagnostics {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: "linux".to_string(),
+        display_session,
+        data_dir: paths.data_dir.clone(),
+        saved_hosts: reg.len(),
+        prefs_valid: prefs.validate().is_ok(),
+        supported_languages: supported_languages().len(),
+        matte_ui_css_bytes: PIULINK_THEME_CSS.len(),
+    })
+}
+
+pub fn save_host_record(
+    paths: &ClientPaths,
+    uuid: &str,
+    name: &str,
+    address: &str,
+    port: Option<u16>,
+    mac: Option<String>,
+) -> Result<ComputerRecord> {
+    let mut reg = load_registry(paths)?;
+    let mut rec = ComputerRecord::new(uuid, name, address);
+    if let Some(p) = port {
+        rec.http_port = p;
+        rec.https_port = p.saturating_sub(5);
+    }
+    rec.mac_address = mac;
+    reg.upsert(rec.clone())?;
+    save_registry(paths, &reg)?;
+    Ok(rec)
+}

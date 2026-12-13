@@ -1,0 +1,551 @@
+//! Pure-Rust `PiuLink.Host.exe` daemon & MSI/CLI action handler.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod tray;
+
+use anyhow::{bail, Result};
+use piulink_host_core::access_authority::DeviceAccessAuthority;
+use piulink_host_core::companion::{CompanionContext, DisplayCompanionServer};
+use piulink_host_core::config::{HostConfig, COMPANION_PORT, FILE_TRANSFER_PORT};
+use piulink_host_core::file_transfer::{
+    send_file_to_paired_peers, send_text_to_paired_peers, FileTransferManager, FileTransferTlsServer,
+};
+use piulink_host_core::invite_bridge::PreloginInviteBridge;
+use piulink_host_core::local_access::{
+    HostRuntimeState, LocalAccessClient, LocalAccessServer, WireRequest, DEFAULT_PIPE_NAME,
+};
+use piulink_host_core::recovery::DisplayRecoveryJournal;
+use piulink_host_core::service_control::{guardian_check, start_service, stop_service, RUST_STREAM_SERVICE_NAME};
+use piulink_host_core::shared_text;
+use piulink_host_core::ssh::{default_authorized_keys_path, default_sshd_config_path, SshManager};
+use piulink_host_core::tls_identity::HostTlsIdentity;
+use piulink_host_core::virtual_devices::VirtualDeviceManager;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+#[derive(Debug, Default)]
+struct HostArgs {
+    pipe_name: Option<String>,
+    data_dir: Option<PathBuf>,
+    companion_port: Option<u16>,
+    loopback: bool,
+    silent: bool,
+    exit: bool,
+    status: bool,
+    repair_desktop: bool,
+    msi_action: Option<String>,
+    audio_action: Option<String>,
+    send_files: Vec<PathBuf>,
+    send_shared_text: Option<String>,
+    service_action: Option<String>,
+    help: bool,
+}
+
+fn parse_args(args: &[String]) -> Result<HostArgs> {
+    let mut parsed = HostArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => parsed.help = true,
+            "--loopback" => parsed.loopback = true,
+            "--silent" => parsed.silent = true,
+            "--exit" => parsed.exit = true,
+            "--status" => parsed.status = true,
+            "--repair-desktop" => parsed.repair_desktop = true,
+            "--pipe-name" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    bail!("--pipe-name requires a value");
+                };
+                parsed.pipe_name = Some(val.clone());
+            }
+            "--data-dir" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    bail!("--data-dir requires a value");
+                };
+                parsed.data_dir = Some(PathBuf::from(val));
+            }
+            "--companion-port" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    bail!("--companion-port requires a value");
+                };
+                parsed.companion_port = Some(val.parse()?);
+            }
+            flag @ ("--msi-install-display"
+            | "--msi-rollback-display"
+            | "--msi-commit-display"
+            | "--msi-install-microphone"
+            | "--msi-rollback-microphone"
+            | "--msi-commit-microphone"
+            | "--msi-install-speaker"
+            | "--msi-rollback-speaker"
+            | "--msi-commit-speaker") => {
+                parsed.msi_action = Some(flag.to_string());
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with("--") {
+                        i += 1;
+                    }
+                }
+            }
+            flag @ ("--save-setup-audio" | "--restore-setup-audio") => {
+                parsed.audio_action = Some(flag.to_string());
+            }
+            flag @ ("--service-status" | "--service-start" | "--service-stop") => {
+                parsed.service_action = Some(flag.to_string());
+            }
+            "--send" => {
+                i += 1;
+                while let Some(next) = args.get(i) {
+                    if next.starts_with("--") {
+                        i -= 1;
+                        break;
+                    }
+                    parsed.send_files.push(PathBuf::from(next));
+                    i += 1;
+                }
+            }
+            "--send-shared-text" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    bail!("--send-shared-text requires a UUID argument");
+                };
+                parsed.send_shared_text = Some(val.clone());
+            }
+            other => bail!("Unknown argument: {other}"),
+        }
+        i += 1;
+    }
+    Ok(parsed)
+}
+
+fn print_help() {
+    println!(
+        "PiuLink.Host (Pure Rust)\n\
+         \n\
+         Usage:\n\
+           PiuLink.Host.exe [--silent] [--pipe-name <name>] [--companion-port <port>]\n\
+           PiuLink.Host.exe --exit [--pipe-name <name>]\n\
+           PiuLink.Host.exe --status [--pipe-name <name>]\n\
+           PiuLink.Host.exe --repair-desktop\n\
+           PiuLink.Host.exe --msi-{{install|rollback|commit}}-{{display|microphone|speaker}}\n\
+           PiuLink.Host.exe --{{save|restore}}-setup-audio\n\
+           PiuLink.Host.exe --send <file...>\n\
+           PiuLink.Host.exe --send-shared-text <uuid>"
+    );
+}
+
+#[cfg(windows)]
+struct SingleInstanceGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl SingleInstanceGuard {
+    fn acquire(pipe_name: &str) -> Result<Self> {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+
+        let sanitized: String = pipe_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let mutex_name = format!("Local\\PiuLink.Host.Instance.{sanitized}");
+        let wide: Vec<u16> = mutex_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 1, wide.as_ptr()) };
+        if handle.is_null() {
+            bail!("Failed to create single-instance mutex.");
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(handle) };
+            bail!("Another PiuLink.Host instance is already running for pipe '{pipe_name}'.");
+        }
+        Ok(Self { handle })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let args = parse_args(&raw_args)?;
+    #[cfg(windows)]
+    if args.help
+        || args.exit
+        || args.status
+        || args.repair_desktop
+        || args.msi_action.is_some()
+        || args.audio_action.is_some()
+        || args.service_action.is_some()
+        || !args.send_files.is_empty()
+        || args.send_shared_text.is_some()
+    {
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
+    if args.help {
+        print_help();
+        return Ok(());
+    }
+
+    let pipe_name = args
+        .pipe_name
+        .as_deref()
+        .unwrap_or(DEFAULT_PIPE_NAME);
+
+    if args.exit {
+        #[cfg(windows)]
+        {
+            let reply = LocalAccessClient::send(pipe_name, &WireRequest::simple("exit"), 5000)?;
+            if let Some(err) = reply.error {
+                bail!("Host rejected --exit: {err}");
+            }
+            println!("PiuLink.Host shutdown acknowledged ({pipe_name}).");
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            bail!("--exit requires Windows named pipes.");
+        }
+    }
+
+    if args.status {
+        #[cfg(windows)]
+        {
+            let reply = LocalAccessClient::send(pipe_name, &WireRequest::simple("status"), 3000)?;
+            println!("{}", serde_json::to_string_pretty(&reply)?);
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            bail!("--status requires Windows named pipes.");
+        }
+    }
+
+    let config = match &args.data_dir {
+        Some(dir) => HostConfig::new(dir.clone()),
+        None => HostConfig::default(),
+    };
+    let real_host_mode = args.data_dir.is_none();
+    let mut driver_dirs = vec![config.root_dir.join("drivers")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            driver_dirs.push(dir.join("drivers"));
+        }
+    }
+    let vdev_mgr = VirtualDeviceManager::new(
+        config.root_dir.join("virtual-devices-state.json"),
+        driver_dirs,
+    );
+
+    if args.repair_desktop {
+        let journal = DisplayRecoveryJournal::new(config.root_dir.join("display-recovery.json"));
+        let report = journal.repair_desktop()?;
+        println!("{}", report.message);
+        return Ok(());
+    }
+
+    if let Some(action) = args.msi_action {
+        let state = vdev_mgr.dispatch_flag_with_os(&action, real_host_mode)?;
+        println!(
+            "MSI custom action completed: {action} (display={:?}, mic={:?}, speaker={:?})",
+            state.display_phase, state.microphone_phase, state.speaker_phase
+        );
+        return Ok(());
+    }
+
+    if let Some(svc_action) = args.service_action {
+        match svc_action.as_str() {
+            "--service-status" => {
+                println!("{}", serde_json::to_string_pretty(&guardian_check())?);
+            }
+            "--service-start" => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&start_service(RUST_STREAM_SERVICE_NAME)?)?
+                );
+            }
+            "--service-stop" => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&stop_service(RUST_STREAM_SERVICE_NAME)?)?
+                );
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+
+    if let Some(action) = args.audio_action {
+        let state = vdev_mgr.dispatch_flag_with_os(&action, real_host_mode)?;
+        println!(
+            "Setup audio action completed: {action} (snapshot={})",
+            state.saved_audio_snapshot.is_some()
+        );
+        return Ok(());
+    }
+
+    if !args.send_files.is_empty() {
+        for path in &args.send_files {
+            if !path.exists() {
+                bail!("File not found: {}", path.display());
+            }
+        }
+        #[cfg(windows)]
+        {
+            let file_strs: Vec<String> = args
+                .send_files
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            let req = WireRequest {
+                version: 1,
+                command: "sendFiles".to_string(),
+                send_files: Some(file_strs),
+                ..Default::default()
+            };
+            if let Ok(reply) = LocalAccessClient::send(pipe_name, &req, 10_000) {
+                if let Some(err) = reply.error {
+                    bail!("Host rejected --send: {err}");
+                }
+                if let Some(msg) = reply.action_message {
+                    println!("{msg}");
+                }
+                return Ok(());
+            }
+        }
+        let ft = FileTransferManager::new(
+            config.root_dir.join("file-transfer.json"),
+            config.root_dir.join("staging"),
+        );
+        for path in &args.send_files {
+            let (sent, _errs) = send_file_to_paired_peers(&ft, &config.root_dir, path);
+            if sent > 0 {
+                println!("Sent file to {sent} paired peer(s): {}", path.display());
+            } else {
+                let staged = ft.stage_file(path)?;
+                println!("Queued file for transfer: {} ({} bytes)", staged.name, staged.size_bytes);
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(id_str) = args.send_shared_text {
+        let id = Uuid::parse_str(&id_str)?;
+        let path = shared_text::path_for(id);
+        let text = shared_text::read_shared_text(id)?;
+        #[cfg(windows)]
+        {
+            let req = WireRequest {
+                version: 1,
+                command: "sendSharedText".to_string(),
+                shared_text_id: Some(id_str.clone()),
+                ..Default::default()
+            };
+            if let Ok(reply) = LocalAccessClient::send(pipe_name, &req, 10_000) {
+                if let Some(err) = reply.error {
+                    bail!("Host rejected --send-shared-text: {err}");
+                }
+                if let Some(msg) = reply.action_message {
+                    println!("{msg}");
+                }
+                return Ok(());
+            }
+        }
+        let ft = FileTransferManager::new(
+            config.root_dir.join("file-transfer.json"),
+            config.root_dir.join("staging"),
+        );
+        let file_name = format!("piulink-shared-text-{}.txt", id.simple());
+        let (sent, _errs) = send_text_to_paired_peers(&ft, &config.root_dir, &file_name, &text);
+        if sent > 0 {
+            shared_text::delete_shared_text(id);
+            println!("Sent shared text ({} bytes) to {sent} paired peer(s).", text.len());
+        } else {
+            println!(
+                "Loaded shared text ({} bytes) from {} (retained until transmitted)",
+                text.len(),
+                path.display()
+            );
+        }
+        return Ok(());
+    }
+
+    #[cfg(windows)]
+    let _instance_guard = SingleInstanceGuard::acquire(pipe_name)?;
+
+    let authority_path = config.root_dir.join("device-access.json");
+    let mut authority = DeviceAccessAuthority::open(authority_path.clone())?;
+    let tls_identity = HostTlsIdentity::load_or_create(&config.root_dir).ok();
+    if let Some(id) = &tls_identity {
+        let _ = authority.set_host_fingerprint(&id.spki_fingerprint_sha256_upper);
+    }
+    let shared_authority = Arc::new(Mutex::new(DeviceAccessAuthority::open(authority_path)?));
+    let recovery = DisplayRecoveryJournal::new(config.root_dir.join("display-recovery.json"));
+    let ft_mgr = FileTransferManager::new(
+        config.root_dir.join("file-transfer.json"),
+        config.root_dir.join("staging"),
+    );
+    let ssh_mgr = SshManager::new(default_authorized_keys_path(), default_sshd_config_path());
+    // Android `PairedSocketTls.handshakePinnedHost` pins the TLS server cert's SPKI SHA-256.
+    let host_fingerprint = tls_identity
+        .as_ref()
+        .map(|id| id.spki_fingerprint_sha256_upper.clone())
+        .unwrap_or_else(|| authority.host_fingerprint().to_string());
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // When using a custom --pipe-name for isolated testing, default companion port to 0
+    // (ephemeral) so we never collide with an installed Host listening on 48011.
+    let companion_port = args.companion_port.unwrap_or_else(|| {
+        if args.pipe_name.is_some() {
+            0
+        } else {
+            COMPANION_PORT
+        }
+    });
+    let bind_ip: [u8; 4] = if args.loopback {
+        [127, 0, 0, 1]
+    } else {
+        [0, 0, 0, 0]
+    };
+    let bind_addr: SocketAddr = (bind_ip, companion_port).into();
+    let mut companion_ctx = CompanionContext::new(host_fingerprint.clone())
+        .with_authority(shared_authority.clone())
+        .with_recovery(recovery.clone())
+        .with_file_transfer(ft_mgr.clone())
+        .with_ssh(ssh_mgr)
+        .with_os_clipboard(real_host_mode);
+    if let Some(id) = &tls_identity {
+        companion_ctx = companion_ctx.with_tls_identity(id);
+    }
+    let companion = DisplayCompanionServer::start_with_context(bind_addr, companion_ctx).ok();
+
+    let invite_bridge = PreloginInviteBridge::new(config.root_dir.join("prelogin-invite.json"));
+    let _ = invite_bridge.publish(
+        &authority.host_id().to_string(),
+        &host_fingerprint,
+        authority.invite_link(),
+    );
+
+    let ft_port = if args.pipe_name.is_some() {
+        0
+    } else {
+        FILE_TRANSFER_PORT
+    };
+    let ft_server = tls_identity.as_ref().and_then(|id| {
+        FileTransferTlsServer::start((bind_ip, ft_port).into(), ft_mgr, shared_authority, id).ok()
+    });
+
+    let mut runtime = HostRuntimeState::new(config, authority, recovery.clone(), stop.clone());
+    runtime.companion_listening = companion.is_some();
+    runtime.file_transfer_listening = ft_server.is_some();
+    runtime.headless = args.silent;
+    // Enable real shell launches and HKCU\...\Run startup registration only for non-isolated runs.
+    runtime.allow_shell_launch = real_host_mode;
+    runtime.allow_registry_autostart = real_host_mode;
+
+    if real_host_mode {
+        let stop_watch = stop.clone();
+        let recovery_watch = recovery;
+        std::thread::spawn(move || {
+            let mut saw_active = false;
+            while !stop_watch.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(st) = piulink_host_core::stream_admin::get_stream_state(None) {
+                    if st.active_streams > 0 {
+                        saw_active = true;
+                    } else if saw_active {
+                        saw_active = false;
+                        std::thread::sleep(std::time::Duration::from_millis(350));
+                        if recovery_watch.load_pending().is_some() {
+                            let _ = recovery_watch.repair_desktop();
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
+        });
+    }
+
+    let state = Arc::new(Mutex::new(runtime));
+
+    if !args.silent {
+        println!("PiuLink.Host (pure Rust) listening on pipe: {pipe_name}");
+        if let Some(comp) = &companion {
+            println!("DisplayCompanionServer listening on {}", comp.local_addr());
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if args.silent {
+            let server = LocalAccessServer::new(pipe_name, state);
+            server.serve_blocking()?;
+        } else {
+            let pipe_clone = pipe_name.to_string();
+            let state_clone = state.clone();
+            let server_handle = std::thread::spawn(move || {
+                let server = LocalAccessServer::new(&pipe_clone, state_clone);
+                let _ = server.serve_blocking();
+            });
+            let _ = tray::run_tray_and_status_window(pipe_name.to_string(), state);
+            // Wake the blocking pipe listener if tray exited first.
+            let _ = LocalAccessClient::send(pipe_name, &WireRequest::simple("exit"), 1000);
+            let _ = server_handle.join();
+        }
+    }
+
+    drop(ft_server);
+    drop(companion);
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("PiuLink.Host error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_headless_and_msi_flags() {
+        let args: Vec<String> = vec![
+            "--silent".into(),
+            "--pipe-name".into(),
+            "ATIPiuLabs.PiuLink.Host.Test.123".into(),
+        ];
+        let parsed = parse_args(&args).unwrap();
+        assert!(parsed.silent);
+        assert_eq!(
+            parsed.pipe_name.as_deref(),
+            Some("ATIPiuLabs.PiuLink.Host.Test.123")
+        );
+
+        let msi = parse_args(&["--msi-install-display".into()]).unwrap();
+        assert_eq!(msi.msi_action.as_deref(), Some("--msi-install-display"));
+
+        let audio = parse_args(&["--save-setup-audio".into()]).unwrap();
+        assert_eq!(audio.audio_action.as_deref(), Some("--save-setup-audio"));
+    }
+}

@@ -29,41 +29,11 @@ if (-not $TargetDir) {
 }
 $TargetDir = [System.IO.Path]::GetFullPath($TargetDir)
 
-$rootCargoToml         = Join-Path $repoRoot 'Cargo.toml'
-$rustHostManifest      = Join-Path $repoRoot 'apps\windows-host\rust-host\Cargo.toml'
-$restoreBundleManifest = Join-Path $repoRoot 'apps\windows-host\restore-bundle\Cargo.toml'
-$streamHostManifest    = Join-Path $repoRoot 'engines\rust\host\Cargo.toml'
-$webHostManifest       = Join-Path $repoRoot 'engines\rust\web-session\Cargo.toml'
-$windowsClientManifest = Join-Path $repoRoot 'apps\windows-client\rust-client\Cargo.toml'
-$windowsPlayerManifest = Join-Path $repoRoot 'engines\rust\integration\windows-player\Cargo.toml'
-
 $clientBinaryMap = @(
     [ordered]@{ Source = 'piulink-windows-client.exe'; Staged = 'PiuLink.Client.Rust.exe'; Role = 'client-app' }
     [ordered]@{ Source = 'piulink.exe';                Staged = 'piulink.exe';             Role = 'client-cli' }
     [ordered]@{ Source = 'piulink-stream-rust.exe';    Staged = 'PiuLink-Stream-Rust.exe'; Role = 'stream-player' }
 )
-
-function Invoke-CargoBuildManifest {
-    param(
-        [Parameter(Mandatory)][string]$ManifestPath,
-        [Parameter(Mandatory)][string]$CargoProfile,
-        [Parameter(Mandatory)][string]$CargoTargetDir
-    )
-
-    if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
-        throw "Required Cargo manifest not found: $ManifestPath"
-    }
-
-    $cargoArgs = @('build', '--manifest-path', $ManifestPath, '--target-dir', $CargoTargetDir)
-    if ($CargoProfile -eq 'release') {
-        $cargoArgs += '--release'
-    }
-    Write-Host "Building crate ($CargoProfile): cargo $($cargoArgs -join ' ')"
-    & cargo @cargoArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo build failed for '$ManifestPath' with exit code $LASTEXITCODE."
-    }
-}
 
 function Assert-ZeroDotNetRuntime {
     param([Parameter(Mandatory)][string]$RootPath)
@@ -134,65 +104,27 @@ function Verify-SuiteManifest {
     return $verifiedCount
 }
 
-$hasRustHost = Test-Path -LiteralPath $rustHostManifest -PathType Leaf
-$hasRestoreBundle = Test-Path -LiteralPath $restoreBundleManifest -PathType Leaf
-
 if (-not $SkipBuild) {
-    if (-not $hasRustHost) {
-        $guidance = @(
-            "Pure-Rust Windows Host crate is not present at '$rustHostManifest' yet."
-            "Full pure-Rust Windows Suite staging requires 'apps/windows-host/rust-host' (scheduled for a later stage)."
-            "Available now in this branch:"
-            "  1. Standalone pure-Rust restore-bundle staging: pwsh ./apps/windows-host/installers/Stage-RustHost.ps1 -RestoreBundleOnly"
-            "  2. Stage prebuilt Rust Suite binaries from another target dir: pwsh ./apps/windows-suite/Build-RustSuite.ps1 -SkipBuild -TargetDir <path>"
-            "  3. Production Windows Suite build: pwsh ./apps/windows-suite/Build-WindowsSuite.ps1"
-        ) -join [Environment]::NewLine
-        throw $guidance
+    $cargoArgs = @(
+        'build',
+        '-p', 'piulink-windows-host',
+        '-p', 'piulink-stream-host',
+        '-p', 'piulink-web-host',
+        '-p', 'piulink-windows-client',
+        '-p', 'piulink-windows-player'
+    )
+    if ($Profile -eq 'release') {
+        $cargoArgs += '--release'
     }
-
-    $useRootWorkspace = $false
-    if (Test-Path -LiteralPath $rootCargoToml -PathType Leaf) {
-        $rootCargoText = Get-Content -LiteralPath $rootCargoToml -Raw -Encoding UTF8
-        if ($rootCargoText -match 'apps/windows-host/rust-host' -and $rootCargoText -match 'apps/windows-client/rust-client') {
-            $useRootWorkspace = $true
+    Write-Host "Building pure-Rust Windows Suite packages ($Profile): cargo $($cargoArgs -join ' ')"
+    Push-Location -LiteralPath $repoRoot
+    try {
+        & cargo @cargoArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed with exit code $LASTEXITCODE."
         }
-    }
-
-    if ($useRootWorkspace) {
-        $cargoArgs = @(
-            'build',
-            '--target-dir', $TargetDir,
-            '-p', 'piulink-windows-host',
-            '-p', 'piulink-stream-host',
-            '-p', 'piulink-web-host',
-            '-p', 'piulink-windows-client',
-            '-p', 'piulink-windows-player'
-        )
-        if ($Profile -eq 'release') {
-            $cargoArgs += '--release'
-        }
-        Write-Host "Building pure-Rust Windows Suite workspace packages ($Profile): cargo $($cargoArgs -join ' ')"
-        Push-Location -LiteralPath $repoRoot
-        try {
-            & cargo @cargoArgs
-            if ($LASTEXITCODE -ne 0) {
-                throw "cargo build failed with exit code $LASTEXITCODE."
-            }
-        } finally {
-            Pop-Location
-        }
-        if ($hasRestoreBundle) {
-            Invoke-CargoBuildManifest -ManifestPath $restoreBundleManifest -CargoProfile $Profile -CargoTargetDir $TargetDir
-        }
-    } else {
-        Invoke-CargoBuildManifest -ManifestPath $rustHostManifest -CargoProfile $Profile -CargoTargetDir $TargetDir
-        if ($hasRestoreBundle) {
-            Invoke-CargoBuildManifest -ManifestPath $restoreBundleManifest -CargoProfile $Profile -CargoTargetDir $TargetDir
-        }
-        Invoke-CargoBuildManifest -ManifestPath $streamHostManifest -CargoProfile $Profile -CargoTargetDir $TargetDir
-        Invoke-CargoBuildManifest -ManifestPath $webHostManifest -CargoProfile $Profile -CargoTargetDir $TargetDir
-        Invoke-CargoBuildManifest -ManifestPath $windowsClientManifest -CargoProfile $Profile -CargoTargetDir $TargetDir
-        Invoke-CargoBuildManifest -ManifestPath $windowsPlayerManifest -CargoProfile $Profile -CargoTargetDir $TargetDir
+    } finally {
+        Pop-Location
     }
 }
 

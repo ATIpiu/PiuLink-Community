@@ -126,12 +126,9 @@
     <CustomAction Id="GrantInteractiveRustStreamControl" Directory="System64Folder"
                   ExeCommand="&quot;[System64Folder]sc.exe&quot; sdset PiuLinkRustStream D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"
                   Execute="deferred" Impersonate="no" Return="ignore" />
-    <CustomAction Id="ReconcileCustomPortFirewallRules" Directory="INSTALLFOLDER"
-                  ExeCommand="&quot;[INSTALLFOLDER]piulink-host.exe&quot; reconcile-firewall &quot;[LocalAppDataFolder]PiuLink\RustHost\sunshine.conf&quot;"
-                  Execute="deferred" Impersonate="no" Return="ignore" />
     <?endif?>
     <CustomAction Id="CleanupLegacyPiuLinkServiceOnInstall" Directory="System64Folder"
-                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;if((gp 'HKLM:\SYSTEM\CurrentControlSet\Services\SunshineService' -EA 0).ImagePath -like '*PiuLink Host*'){sc.exe stop SunshineService;sc.exe delete SunshineService}&quot;"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;if((gp 'HKLM:\SYSTEM\CurrentControlSet\Services\SunshineService' -EA 0).ImagePath -like '*PiuLink Host*'){sc.exe stop SunshineService | Out-Null; for($i=0; $i -lt 40; $i++){ $s=Get-Service SunshineService -EA 0; if(-not $s -or $s.Status -eq 'Stopped'){break}; Start-Sleep -Milliseconds 500 }; sc.exe delete SunshineService | Out-Null; for($i=0; $i -lt 20; $i++){ if(-not (Get-Service SunshineService -EA 0)){break}; Start-Sleep -Milliseconds 500 }}&quot;"
                   Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="CleanupPiuLinkDisplayRecoveryOnUninstall" Directory="System64Folder"
                   ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoP -W Hidden -C &quot;ri (Join-Path $env:LOCALAPPDATA PiuLink\DisplayRecovery) -Rec -Fo -EA 0&quot;"
@@ -143,7 +140,6 @@
       <Custom Action="SecureHostInstallFolder" After="InstallFiles" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <?if $(var.RustEngine) = 1 ?>
       <Custom Action="GrantInteractiveRustStreamControl" After="InstallServices" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
-      <Custom Action="ReconcileCustomPortFirewallRules" Before="InstallFinalize" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <?endif?>
       <?if $(var.BundleMicrophone) = 1 ?>
       <Custom Action="RollbackBundledMicrophone" After="InstallFiles" Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
@@ -275,6 +271,7 @@
                                         Profile="all"
                                         Scope="any"
                                         IgnoreFailure="yes" />
+            <?if $(var.PureRust) != 1 ?>
             <firewall:FirewallException Id="DirectTunnelUdpFirewallException"
                                         Name="PiuLink direct P2P tunnel"
                                         Program="[INSTALLFOLDER]piulink-direct.exe"
@@ -282,6 +279,7 @@
                                         Profile="all"
                                         Scope="any"
                                         IgnoreFailure="yes" />
+            <?endif?>
             <RegistryValue Root="HKLM"
                            Key="Software\ATIPiu Labs\PiuLink Host"
                            Name="DisplayCompanionFirewall"

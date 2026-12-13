@@ -23,7 +23,7 @@ mod performance;
 #[cfg(windows)]
 mod stats_hud;
 #[cfg(windows)]
-#[path = "../../portable/client_stream_bar.rs"]
+#[path = "client_stream_bar.rs"]
 mod stream_bar;
 #[cfg(windows)]
 mod system_keys;
@@ -32,7 +32,7 @@ mod virtual_pad;
 #[cfg(windows)]
 mod window;
 #[cfg(windows)]
-#[path = "../../portable/windows_bridge_policy.rs"]
+#[path = "windows_bridge_policy.rs"]
 mod windows_bridge_policy;
 
 #[cfg(windows)]

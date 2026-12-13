@@ -11,6 +11,8 @@ param(
     [switch]$DryRun,
     [string]$RustEngineDir,
     [string]$PrebuiltShareDir,
+    [ValidateSet('0', '1')]
+    [string]$PiuLinkPureRust = '1',
     [string]$AndroidSigningDir,
     [string]$OutputDir,
     [string]$VpsHost = 'atipiu-vps',
@@ -90,6 +92,14 @@ function Initialize-ToolchainEnvironment {
 }
 
 function Resolve-HostVersion {
+    if ($PiuLinkPureRust -eq '1') {
+        $cargoToml = Join-Path $RepoRoot 'apps\windows-host\rust-host\Cargo.toml'
+        $raw = Get-Content -LiteralPath $cargoToml -Raw
+        if ($raw -match '(?m)^version\s*=\s*"([^"]+)"') {
+            return $Matches[1].Trim()
+        }
+        throw "Cannot parse version from $cargoToml."
+    }
     $csproj = Join-Path $RepoRoot 'apps\windows-host\src\PiuLink.Host\PiuLink.Host.csproj'
     [xml]$xml = Get-Content -LiteralPath $csproj -Raw
     return $xml.SelectSingleNode('/Project/PropertyGroup/Version').InnerText.Trim()
@@ -221,13 +231,23 @@ function Build-WindowsRelease(
     $pwshExe = (Get-Command pwsh.exe -ErrorAction SilentlyContinue).Source
     if (-not $pwshExe) { $pwshExe = 'pwsh.exe' }
 
-    & dotnet build (Join-Path $RepoRoot 'apps\windows-host\installers\PiuLink.Host.Setup\PiuLink.Host.Setup.wixproj') `
-        -c Release -o $hostOut `
-        -p:PiuLinkPublicPreview=1 `
-        "-p:PiuLinkRustEngineDirectory=$EngineDir" `
-        "-p:PiuLinkPrebuiltShareDirectory=$ShareDir" `
-        "-p:PiuLinkPowerShellExecutable=$pwshExe" `
-        -p:NuGetAudit=false
+    $hostBuildArgs = @(
+        (Join-Path $RepoRoot 'apps\windows-host\installers\PiuLink.Host.Setup\PiuLink.Host.Setup.wixproj'),
+        '-c', 'Release',
+        '-o', $hostOut,
+        '-p:PiuLinkPublicPreview=1',
+        "-p:PiuLinkPureRust=$PiuLinkPureRust",
+        "-p:PiuLinkRustEngineDirectory=$EngineDir",
+        "-p:PiuLinkPowerShellExecutable=$pwshExe",
+        '-p:NuGetAudit=false'
+    )
+    if ($PiuLinkPureRust -eq '1') {
+        $hostBuildArgs += "-p:PiuLinkRustHostVersion=$HostVersion"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ShareDir)) {
+        $hostBuildArgs += "-p:PiuLinkPrebuiltShareDirectory=$ShareDir"
+    }
+    & dotnet build @hostBuildArgs
     if ($LASTEXITCODE -ne 0) { throw 'Windows Host MSI build failed.' }
 
     & dotnet build (Join-Path $RepoRoot 'apps\windows-client\installers\PiuLink.Client.Setup\PiuLink.Client.Setup.wixproj') `
@@ -331,7 +351,7 @@ if (-not $RustEngineDir) {
         (Join-Path $ParentWork 'release-windows-0235-srgb\engine')
     ) 'pre-staged Rust engine runtime (RustEngineDir)'
 }
-if (-not $PrebuiltShareDir) {
+if (-not $PrebuiltShareDir -and $PiuLinkPureRust -ne '1') {
     $PrebuiltShareDir = Resolve-DefaultInputDir @(
         (Join-Path $ParentWork 'release-windows-0235-srgb\host-payload')
     ) 'prebuilt ShareTarget payload (PrebuiltShareDir)'
@@ -400,7 +420,7 @@ if (-not $SkipBuild) {
     Write-Phase "Building ($($selectedTags -join ', '))"
     if ($Windows -and $Android) {
         $winJob = Start-Job -ScriptBlock {
-            param($scriptPath, $repoRoot, $outDir, $stageDir, $hostVer, $clientVer, $engineDir, $shareDir, $cacheRoot, $pyExe)
+            param($scriptPath, $repoRoot, $outDir, $stageDir, $hostVer, $clientVer, $engineDir, $shareDir, $pureRust, $cacheRoot, $pyExe)
             $ErrorActionPreference = 'Stop'
             $env:PIULINK_RUST_CACHE_ROOT = $cacheRoot
             if ($pyExe) { $env:PYTHON = $pyExe }
@@ -413,9 +433,23 @@ if (-not $SkipBuild) {
             $suiteVerify = Join-Path $outDir 'suite-verify'
             New-Item -ItemType Directory -Force -Path $hostOut, $clientOut, $suiteOut | Out-Null
             Remove-Item -LiteralPath (Join-Path $repoRoot 'work\direct-tunnel-build\piulink-direct.exe') -Force -ErrorAction SilentlyContinue
-            & dotnet build (Join-Path $repoRoot 'apps\windows-host\installers\PiuLink.Host.Setup\PiuLink.Host.Setup.wixproj') `
-                -c Release -o $hostOut -p:PiuLinkPublicPreview=1 "-p:PiuLinkRustEngineDirectory=$engineDir" `
-                "-p:PiuLinkPrebuiltShareDirectory=$shareDir" "-p:PiuLinkPowerShellExecutable=$pwshExe" -p:NuGetAudit=false
+            $hostBuildArgs = @(
+                (Join-Path $repoRoot 'apps\windows-host\installers\PiuLink.Host.Setup\PiuLink.Host.Setup.wixproj'),
+                '-c', 'Release',
+                '-o', $hostOut,
+                '-p:PiuLinkPublicPreview=1',
+                "-p:PiuLinkPureRust=$pureRust",
+                "-p:PiuLinkRustEngineDirectory=$engineDir",
+                "-p:PiuLinkPowerShellExecutable=$pwshExe",
+                '-p:NuGetAudit=false'
+            )
+            if ($pureRust -eq '1') {
+                $hostBuildArgs += "-p:PiuLinkRustHostVersion=$hostVer"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($shareDir)) {
+                $hostBuildArgs += "-p:PiuLinkPrebuiltShareDirectory=$shareDir"
+            }
+            & dotnet build @hostBuildArgs
             if ($LASTEXITCODE -ne 0) { throw 'Windows Host MSI build failed.' }
             & dotnet build (Join-Path $repoRoot 'apps\windows-client\installers\PiuLink.Client.Setup\PiuLink.Client.Setup.wixproj') `
                 -c Release -o $clientOut -p:NuGetAudit=false
@@ -430,7 +464,7 @@ if (-not $SkipBuild) {
             & (Join-Path $repoRoot 'apps\windows-suite\Test-WindowsSuite.ps1') -Bundle $bundlePath -HostMsi $hostMsi -ClientMsi $clientMsi -WorkDirectory $suiteVerify
             if ($LASTEXITCODE -ne 0) { throw 'Windows Suite verification failed.' }
             Copy-Item -LiteralPath $bundlePath -Destination (Join-Path $stageDir $bundleName) -Force
-        } -ArgumentList $PSCommandPath, $RepoRoot, $OutputDir, $StageDir, $HostVersion, $ClientVersion, $RustEngineDir, $PrebuiltShareDir, $env:PIULINK_RUST_CACHE_ROOT, $env:PYTHON
+        } -ArgumentList $PSCommandPath, $RepoRoot, $OutputDir, $StageDir, $HostVersion, $ClientVersion, $RustEngineDir, $PrebuiltShareDir, $PiuLinkPureRust, $env:PIULINK_RUST_CACHE_ROOT, $env:PYTHON
 
         try {
             Build-AndroidRelease -StageDir $StageDir -AndroidVersion $AndroidVersion -SigningDir $AndroidSigningDir

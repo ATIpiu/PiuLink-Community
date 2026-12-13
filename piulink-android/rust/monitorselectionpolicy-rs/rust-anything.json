@@ -1,0 +1,54 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../pure-java-units",
+  "unit": "src/main/java/com/limelight/piulink/MonitorSelectionPolicy.java",
+  "language": "java",
+  "kind": "ffi",
+  "crate_name": "monitorselectionpolicy-rs",
+  "exports": [
+    {
+      "name": "normalize",
+      "file": "src/main/java/com/limelight/piulink/MonitorSelectionPolicy.java",
+      "line": 7,
+      "params": [
+        {
+          "name": "index",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "com.limelight.piulink.MonitorSelectionPolicy.normalize(int index)"
+    },
+    {
+      "name": "functionKeyOffset",
+      "file": "src/main/java/com/limelight/piulink/MonitorSelectionPolicy.java",
+      "line": 8,
+      "params": [
+        {
+          "name": "index",
+          "ts_type": "int",
+          "optional": false,
+          "rest": false,
+          "native_type": "int"
+        }
+      ],
+      "returns": "int",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false,
+      "native_return": "int",
+      "prototype": "com.limelight.piulink.MonitorSelectionPolicy.functionKeyOffset(int index)"
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

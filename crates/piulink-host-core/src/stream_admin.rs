@@ -1,0 +1,817 @@
+//! Pure-Rust client for `piulink-stream-host` local admin HTTPS API (`127.0.0.1:48990`).
+//!
+//! Enrolls authorized client certificates (`action: "enroll"`) and arms
+//! launch permits (`action: "arm"`) via `/api/piulink/device-access` using
+//! the credential stored in Windows Credential Manager (`ATIPiu Labs/PiuLink Host/Sunshine control`).
+
+use crate::tls_identity::compute_spki_sha256_upper;
+use anyhow::{bail, Result};
+use base64::Engine;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
+use subtle::ConstantTimeEq;
+
+const CREDENTIAL_TARGET: &str = "ATIPiu Labs/PiuLink Host/Sunshine control";
+pub const STREAM_ADMIN_PORT: u16 = 48990;
+
+pub fn der_to_pem_certificate(der: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+#[derive(Debug)]
+struct LoopbackSpkiVerifier {
+    expected_spki_upper: Option<String>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ServerCertVerifier for LoopbackSpkiVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if let Some(expected) = &self.expected_spki_upper {
+            let actual = compute_spki_sha256_upper(end_entity)
+                .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+            if actual.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() != 1 {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::BadSignature,
+                ));
+            }
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[cfg(windows)]
+fn read_stream_admin_credentials() -> Option<(String, String)> {
+    use windows_sys::Win32::Security::Credentials::{
+        CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
+    };
+
+    let target: Vec<u16> = CREDENTIAL_TARGET
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
+    unsafe {
+        if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) == 0
+            || cred_ptr.is_null()
+        {
+            return None;
+        }
+        let entry = &*cred_ptr;
+        let user = if !entry.UserName.is_null() {
+            let mut len = 0usize;
+            while len < 512 && *entry.UserName.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(entry.UserName, len))
+        } else {
+            String::new()
+        };
+        let blob_len = entry.CredentialBlobSize as usize;
+        let pass = if !entry.CredentialBlob.is_null() && blob_len >= 2 && blob_len % 2 == 0 {
+            let bytes = std::slice::from_raw_parts(entry.CredentialBlob, blob_len);
+            let u16s: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            String::from_utf16_lossy(&u16s)
+        } else {
+            String::new()
+        };
+        CredFree(cred_ptr as *const _);
+        if user.is_empty() || pass.is_empty() {
+            None
+        } else {
+            Some((user, pass))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn read_stream_admin_credentials() -> Option<(String, String)> {
+    None
+}
+
+fn auth_header_from_credentials() -> Result<String> {
+    let Some((user, pass)) = read_stream_admin_credentials() else {
+        anyhow::bail!("Stream host admin credentials not found in Windows Credential Manager.");
+    };
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    Ok(format!("Basic {basic}"))
+}
+
+fn send_admin_request(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<(u16, serde_json::Value)> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(LoopbackSpkiVerifier {
+        expected_spki_upper: expected_spki_upper.map(|s| s.to_ascii_uppercase()),
+        provider: provider.clone(),
+    });
+    let cfg = Arc::new(
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth(),
+    );
+    let server_name = ServerName::try_from("127.0.0.1")?;
+    let conn = ClientConnection::new(cfg, server_name)?;
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let mut tls = StreamOwned::new(conn, tcp);
+
+    let payload = match body {
+        Some(v) => Some(serde_json::to_vec(v)?),
+        None => None,
+    };
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {auth_header}\r\nConnection: close\r\n"
+    );
+    if let Some(ref bytes) = payload {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            bytes.len()
+        ));
+    }
+    req.push_str("\r\n");
+    tls.write_all(req.as_bytes())?;
+    if let Some(ref bytes) = payload {
+        tls.write_all(bytes)?;
+    }
+    tls.flush()?;
+
+    let mut resp = String::new();
+    let _ = tls.read_to_string(&mut resp);
+    let status_line = resp.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body_str = resp
+        .split_once("\r\n\r\n")
+        .or_else(|| resp.split_once("\n\n"))
+        .map(|(_, b)| b)
+        .unwrap_or("{}");
+    let val: serde_json::Value = serde_json::from_str(body_str).unwrap_or(serde_json::Value::Null);
+    Ok((status_code, val))
+}
+
+fn post_admin_json_response(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let (status, val) = send_admin_request(
+        port,
+        expected_spki_upper,
+        auth_header,
+        "POST",
+        path,
+        Some(body),
+    )?;
+    if status != 200 {
+        bail!("Stream admin {path} failed with HTTP {status}");
+    }
+    Ok(val)
+}
+
+fn post_admin_json(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<()> {
+    let _ = post_admin_json_response(port, expected_spki_upper, auth_header, path, body)?;
+    Ok(())
+}
+
+/// Enrolls the authorized client certificate into `piulink-stream-host` (`48990`).
+pub fn enroll_stream_client(
+    expected_spki_upper: Option<&str>,
+    device_name: &str,
+    peer_cert_der: &[u8],
+    peer_fp_upper: &str,
+) -> Result<()> {
+    let Some((user, pass)) = read_stream_admin_credentials() else {
+        bail!("Stream host admin credentials not found in Windows Credential Manager.");
+    };
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    let auth_header = format!("Basic {basic}");
+    let cert_pem = der_to_pem_certificate(peer_cert_der);
+    let owner_lower = peer_fp_upper.to_ascii_lowercase();
+
+    post_admin_json(
+        STREAM_ADMIN_PORT,
+        expected_spki_upper,
+        &auth_header,
+        "/api/piulink/device-access",
+        &serde_json::json!({
+            "action": "enroll",
+            "name": device_name,
+            "certificate": cert_pem,
+            "owner": owner_lower,
+        }),
+    )
+}
+
+/// Arms a 36-char UUID launch permit (`action: "arm"`) for `(owner, peer_ip)`.
+pub fn arm_stream_launch(
+    expected_spki_upper: Option<&str>,
+    request_id: &str,
+    peer_fp_upper: &str,
+    peer_ip: IpAddr,
+) -> Result<()> {
+    let Some((user, pass)) = read_stream_admin_credentials() else {
+        bail!("Stream host admin credentials not found in Windows Credential Manager.");
+    };
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    let auth_header = format!("Basic {basic}");
+    post_admin_json(
+        STREAM_ADMIN_PORT,
+        expected_spki_upper,
+        &auth_header,
+        "/api/piulink/device-access",
+        &serde_json::json!({
+            "action": "arm",
+            "requestId": request_id.to_ascii_lowercase(),
+            "owner": peer_fp_upper.to_ascii_lowercase(),
+            "address": peer_ip.to_string(),
+        }),
+    )
+}
+
+/// Notifies `piulink-stream-host` (`48990`) that display preparation succeeded (`/api/piulink/prepared`).
+pub fn notify_stream_prepared(
+    expected_spki_upper: Option<&str>,
+    request_id: &str,
+    peer_fp_upper: &str,
+    output_name: Option<&str>,
+) -> Result<()> {
+    let Some((user, pass)) = read_stream_admin_credentials() else {
+        bail!("Stream host admin credentials not found in Windows Credential Manager.");
+    };
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    let auth_header = format!("Basic {basic}");
+    let mut body = serde_json::json!({
+        "requestId": request_id.to_ascii_lowercase(),
+        "owner": peer_fp_upper.to_ascii_lowercase(),
+        "ready": true,
+    });
+    if let Some(out) = output_name.filter(|s| !s.is_empty()) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("output".to_string(), serde_json::json!(out));
+        }
+    }
+    post_admin_json(
+        STREAM_ADMIN_PORT,
+        expected_spki_upper,
+        &auth_header,
+        "/api/piulink/prepared",
+        &body,
+    )
+}
+
+/// Aborts a prepared display lease on `piulink-stream-host` (`48990`).
+pub fn abort_stream_prepared(
+    expected_spki_upper: Option<&str>,
+    request_id: &str,
+    peer_fp_upper: &str,
+) -> Result<()> {
+    let Some((user, pass)) = read_stream_admin_credentials() else {
+        bail!("Stream host admin credentials not found in Windows Credential Manager.");
+    };
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    let auth_header = format!("Basic {basic}");
+    post_admin_json(
+        STREAM_ADMIN_PORT,
+        expected_spki_upper,
+        &auth_header,
+        "/api/piulink/prepared",
+        &serde_json::json!({
+            "requestId": request_id.to_ascii_lowercase(),
+            "owner": peer_fp_upper.to_ascii_lowercase(),
+            "action": "abort",
+        }),
+    )
+}
+
+/// Queries (`desired == None`) or updates (`desired == Some((w, h, fps))`) the live
+/// encoder video mode on `piulink-stream-host` (`48990`) via `/api/piulink/prepared`.
+pub fn live_video_mode(
+    expected_spki_upper: Option<&str>,
+    session_id: &str,
+    peer_fp_upper: &str,
+    desired: Option<(u32, u32, u32)>,
+) -> Result<(u32, u32, u32)> {
+    let Some((user, pass)) = read_stream_admin_credentials() else {
+        bail!("Stream host admin credentials not found in Windows Credential Manager.");
+    };
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    let auth_header = format!("Basic {basic}");
+    let (action, width, height, fps) = match desired {
+        Some((w, h, f)) => ("resize-video", w, h, f),
+        None => ("video-size", 0, 0, 0),
+    };
+    let val = post_admin_json_response(
+        STREAM_ADMIN_PORT,
+        expected_spki_upper,
+        &auth_header,
+        "/api/piulink/prepared",
+        &serde_json::json!({
+            "requestId": session_id.to_ascii_lowercase(),
+            "owner": peer_fp_upper.to_ascii_lowercase(),
+            "action": action,
+            "width": width,
+            "height": height,
+            "fps": fps,
+        }),
+    )?;
+    let aw = val.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let ah = val.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let af = val.get("fps").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    if aw == 0 || ah == 0 {
+        bail!("Encoder did not confirm live video dimensions");
+    }
+    Ok((aw, ah, af))
+}
+
+/// Switches the live capture output on `piulink-stream-host` (`48990`).
+pub fn live_switch_capture(
+    expected_spki_upper: Option<&str>,
+    session_id: &str,
+    peer_fp_upper: &str,
+    output: &str,
+    desired: Option<(u32, u32, u32)>,
+) -> Result<(u32, u32, u32)> {
+    let auth_header = auth_header_from_credentials()?;
+    let (w, h, f) = desired.unwrap_or((0, 0, 0));
+    let val = post_admin_json_response(
+        STREAM_ADMIN_PORT,
+        expected_spki_upper,
+        &auth_header,
+        "/api/piulink/prepared",
+        &serde_json::json!({
+            "requestId": session_id.to_ascii_lowercase(),
+            "owner": peer_fp_upper.to_ascii_lowercase(),
+            "ready": true,
+            "action": "capture",
+            "output": output,
+            "width": w,
+            "height": h,
+            "fps": f,
+        }),
+    )?;
+    let aw = val.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let ah = val.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let af = val.get("fps").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    Ok((aw, ah, af))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualDisplayStatus {
+    pub available: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamAdminDisplay {
+    pub device_id: String,
+    pub display_name: String,
+    pub friendly_name: String,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamHostState {
+    pub active_streams: u32,
+    pub current_application_id: u32,
+    pub live_video_resize: bool,
+    pub live_video_frame_rate: bool,
+    pub per_session_capture_output: bool,
+    pub live_display_inventory: bool,
+    pub displays: Vec<StreamAdminDisplay>,
+}
+
+fn parse_stream_host_state(val: &serde_json::Value) -> StreamHostState {
+    let displays = val
+        .get("displays")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let device_id = item
+                        .get("device_id")
+                        .or_else(|| item.get("deviceId"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if device_id.is_empty() {
+                        return None;
+                    }
+                    let display_name = item
+                        .get("display_name")
+                        .or_else(|| item.get("displayName"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let friendly_name = item
+                        .get("friendly_name")
+                        .or_else(|| item.get("friendlyName"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let is_primary = item
+                        .get("info")
+                        .and_then(|i| i.get("primary"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    Some(StreamAdminDisplay {
+                        device_id,
+                        display_name,
+                        friendly_name,
+                        is_primary,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    StreamHostState {
+        active_streams: val
+            .get("activeStreams")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32,
+        current_application_id: val
+            .get("currentApplicationId")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32,
+        live_video_resize: val
+            .get("liveVideoResize")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        live_video_frame_rate: val
+            .get("liveVideoFrameRate")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        per_session_capture_output: val
+            .get("perSessionCaptureOutput")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        live_display_inventory: val
+            .get("liveDisplayInventory")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        displays,
+    }
+}
+
+fn get_stream_state_at(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+) -> Result<StreamHostState> {
+    let (status, val) = send_admin_request(
+        port,
+        expected_spki_upper,
+        auth_header,
+        "GET",
+        "/api/piulink/state",
+        None,
+    )?;
+    if status != 200 {
+        bail!("Stream admin /api/piulink/state failed with HTTP {status}");
+    }
+    Ok(parse_stream_host_state(&val))
+}
+
+/// Queries live stream count, capabilities, and display inventory from `piulink-stream-host` (`48990`).
+pub fn get_stream_state(expected_spki_upper: Option<&str>) -> Result<StreamHostState> {
+    let auth_header = auth_header_from_credentials()?;
+    get_stream_state_at(STREAM_ADMIN_PORT, expected_spki_upper, &auth_header)
+}
+
+fn virtual_display_action_at(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+    body: &serde_json::Value,
+) -> Result<VirtualDisplayStatus> {
+    let val = post_admin_json_response(
+        port,
+        expected_spki_upper,
+        auth_header,
+        "/api/piulink/virtual-display",
+        body,
+    )?;
+    Ok(VirtualDisplayStatus {
+        available: val.get("available").and_then(|v| v.as_bool()).unwrap_or(false),
+        enabled: val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+    })
+}
+
+/// Queries managed MttVDD virtual display availability and enabled state via `48990`.
+pub fn virtual_display_status(expected_spki_upper: Option<&str>) -> Result<VirtualDisplayStatus> {
+    let auth_header = auth_header_from_credentials()?;
+    virtual_display_action_at(
+        STREAM_ADMIN_PORT,
+        expected_spki_upper,
+        &auth_header,
+        &serde_json::json!({ "action": "status" }),
+    )
+}
+
+/// Enables the managed MttVDD virtual display via `48990` `/api/piulink/virtual-display`.
+pub fn virtual_display_enable(
+    expected_spki_upper: Option<&str>,
+    request_id: &str,
+    peer_fp_upper: &str,
+) -> Result<VirtualDisplayStatus> {
+    let auth_header = auth_header_from_credentials()?;
+    virtual_display_action_at(
+        STREAM_ADMIN_PORT,
+        expected_spki_upper,
+        &auth_header,
+        &serde_json::json!({
+            "action": "enable",
+            "requestId": request_id.to_ascii_lowercase(),
+            "owner": peer_fp_upper.to_ascii_lowercase(),
+        }),
+    )
+}
+
+/// Disables the managed MttVDD virtual display via `48990` `/api/piulink/virtual-display`.
+pub fn virtual_display_disable(expected_spki_upper: Option<&str>) -> Result<VirtualDisplayStatus> {
+    let auth_header = auth_header_from_credentials()?;
+    virtual_display_action_at(
+        STREAM_ADMIN_PORT,
+        expected_spki_upper,
+        &auth_header,
+        &serde_json::json!({ "action": "disable" }),
+    )
+}
+
+fn check_live_session_at(
+    port: u16,
+    expected_spki_upper: Option<&str>,
+    auth_header: &str,
+    session_id: &str,
+    peer_fp_upper: &str,
+) -> Result<bool> {
+    let (status, val) = send_admin_request(
+        port,
+        expected_spki_upper,
+        auth_header,
+        "POST",
+        "/api/piulink/prepared",
+        Some(&serde_json::json!({
+            "requestId": session_id.to_ascii_lowercase(),
+            "owner": peer_fp_upper.to_ascii_lowercase(),
+            "action": "check-live-session",
+        })),
+    )?;
+    if status == 200 {
+        return Ok(val.get("status").and_then(|v| v.as_bool()).unwrap_or(true));
+    }
+    if status == 409 {
+        return Ok(false);
+    }
+    bail!("Stream admin check-live-session failed with HTTP {status}");
+}
+
+/// Checks whether `(session_id, peer_fp_upper)` owns an active live capture session on `48990`.
+pub fn check_live_session(
+    expected_spki_upper: Option<&str>,
+    session_id: &str,
+    peer_fp_upper: &str,
+) -> Result<bool> {
+    let auth_header = auth_header_from_credentials()?;
+    check_live_session_at(
+        STREAM_ADMIN_PORT,
+        expected_spki_upper,
+        &auth_header,
+        session_id,
+        peer_fp_upper,
+    )
+}
+
+/// Registers or updates a display preparation lease on `piulink-stream-host` (`48990`).
+pub fn prepare_display_lease(
+    expected_spki_upper: Option<&str>,
+    request_id: &str,
+    peer_fp_upper: &str,
+    ready: bool,
+    output_name: Option<&str>,
+    mode: Option<&str>,
+) -> Result<()> {
+    let auth_header = auth_header_from_credentials()?;
+    let mut body = serde_json::json!({
+        "requestId": request_id.to_ascii_lowercase(),
+        "owner": peer_fp_upper.to_ascii_lowercase(),
+        "ready": ready,
+    });
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(out) = output_name.filter(|s| !s.is_empty()) {
+            obj.insert("output".to_string(), serde_json::json!(out));
+        }
+        if let Some(m) = mode.filter(|s| !s.is_empty()) {
+            obj.insert("mode".to_string(), serde_json::json!(m));
+        }
+    }
+    post_admin_json(
+        STREAM_ADMIN_PORT,
+        expected_spki_upper,
+        &auth_header,
+        "/api/piulink/prepared",
+        &body,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls_identity::HostTlsIdentity;
+    use rustls::ServerConnection;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn spawn_mock_admin(
+        response_status: u16,
+        response_json: serde_json::Value,
+    ) -> (u16, String, thread::JoinHandle<(String, String)>) {
+        let id = HostTlsIdentity::generate().unwrap();
+        let spki = id.spki_fingerprint_sha256_upper.clone();
+        let cfg = id.build_server_config().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let conn = ServerConnection::new(cfg).unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            let mut reader = BufReader::new(&mut tls);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body_buf = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body_buf).unwrap();
+            }
+            let body_str = String::from_utf8_lossy(&body_buf).to_string();
+            let payload = serde_json::to_vec(&response_json).unwrap();
+            let resp = format!(
+                "HTTP/1.1 {response_status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let inner = reader.into_inner();
+            inner.write_all(resp.as_bytes()).unwrap();
+            inner.write_all(&payload).unwrap();
+            inner.flush().unwrap();
+            (req_line.trim().to_string(), body_str)
+        });
+        (port, spki, handle)
+    }
+
+    #[test]
+    fn get_stream_state_parses_live_state_and_displays() {
+        let (port, spki, handle) = spawn_mock_admin(
+            200,
+            serde_json::json!({
+                "activeStreams": 1,
+                "currentApplicationId": 42,
+                "liveVideoResize": true,
+                "liveVideoFrameRate": true,
+                "perSessionCaptureOutput": true,
+                "liveDisplayInventory": true,
+                "displays": [{
+                    "device_id": "{11111111-1111-1111-1111-111111111111}",
+                    "display_name": "\\\\.\\DISPLAY1",
+                    "friendly_name": "Primary Monitor",
+                    "info": { "primary": true }
+                }]
+            }),
+        );
+        let state = get_stream_state_at(port, Some(&spki), "Basic dGVzdDp0ZXN0").unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "GET /api/piulink/state HTTP/1.1");
+        assert_eq!(state.active_streams, 1);
+        assert!(state.live_video_resize);
+        assert_eq!(state.displays.len(), 1);
+        assert!(state.displays[0].is_primary);
+        assert_eq!(state.displays[0].display_name, "\\\\.\\DISPLAY1");
+    }
+
+    #[test]
+    fn virtual_display_status_and_check_live_session_handle_http_codes() {
+        let (port, spki, handle) = spawn_mock_admin(
+            200,
+            serde_json::json!({ "status": true, "available": true, "enabled": false }),
+        );
+        let st = virtual_display_action_at(
+            port,
+            Some(&spki),
+            "Basic dGVzdDp0ZXN0",
+            &serde_json::json!({ "action": "status" }),
+        )
+        .unwrap();
+        let (req_line, body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /api/piulink/virtual-display HTTP/1.1");
+        assert!(body.contains("\"status\""));
+        assert!(st.available);
+        assert!(!st.enabled);
+
+        let (port2, spki2, handle2) =
+            spawn_mock_admin(409, serde_json::json!({ "status": false }));
+        let active = check_live_session_at(
+            port2,
+            Some(&spki2),
+            "Basic dGVzdDp0ZXN0",
+            "00000000-0000-4000-8000-000000000001",
+            "AABBCC",
+        )
+        .unwrap();
+        let (req_line2, _) = handle2.join().unwrap();
+        assert_eq!(req_line2, "POST /api/piulink/prepared HTTP/1.1");
+        assert!(!active);
+    }
+}
