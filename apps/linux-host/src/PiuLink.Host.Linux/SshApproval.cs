@@ -88,19 +88,26 @@ internal sealed class SshApproval(HostState state)
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
         };
         using var process = Process.Start(start) ?? throw new IOException("Could not run ssh-keygen.");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(4));
+        var ct = timeout.Token;
         try
         {
-            await process.StandardInput.WriteLineAsync(key.AsMemory(), token);
+            await process.StandardInput.WriteLineAsync(key.AsMemory(), ct);
             process.StandardInput.Close();
-            var output = process.StandardOutput.ReadToEndAsync(token);
-            var error = process.StandardError.ReadToEndAsync(token);
-            await process.WaitForExitAsync(token);
+            var output = process.StandardOutput.ReadToEndAsync(ct);
+            var error = process.StandardError.ReadToEndAsync(ct);
+            await process.WaitForExitAsync(ct);
             await error;
             var parts = (await output).Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (process.ExitCode != 0 || parts.Length < 2 || !parts[1].StartsWith("SHA256:", StringComparison.Ordinal))
                 throw new ArgumentException("Invalid OpenSSH public key.");
             return parts[1];
         }
-        finally { if (!process.HasExited) process.Kill(); }
+        finally
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
+        }
     }
 }

@@ -14,6 +14,7 @@ use crate::{
     input::Input,
     listener::HostAddress,
     microphone, network, paired_clients,
+    peer_limit::PeerLimiter,
     session::{DisplaySwitchError, LaunchApplication, Preparation, SessionDisplay, Sessions},
     transfer::{self, Receiver, SendEndpoint, SendTarget, TransferIdentity},
     virtual_displays::VirtualDisplays,
@@ -55,6 +56,8 @@ const HELP: &str =
 const GUARDIAN_POLL: Duration = Duration::from_millis(250);
 const DESKTOP_ART: &[u8] = include_bytes!("../../../host/assets/desktop.png");
 const MAX_CLIENTS: usize = 48;
+// One peer may not hold more than a sixth of the shared connection slots.
+const MAX_CLIENTS_PER_PEER: usize = 8;
 const MAX_ACCESS_CLIENTS: usize = 8;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(25);
 const REQUEST_LIMIT: usize = 24 * 1024;
@@ -448,6 +451,7 @@ pub(crate) fn run() -> Result<()> {
         port: options.port,
         companion_port: options.companion_port,
         connections: AtomicUsize::new(0),
+        peers: PeerLimiter::new(MAX_CLIENTS_PER_PEER),
         access_connections: AtomicUsize::new(0),
         local_display_switch: AtomicBool::new(false),
         revocation_pending: AtomicBool::new(false),
@@ -749,6 +753,7 @@ struct Host {
     port: u16,
     companion_port: u16,
     connections: AtomicUsize,
+    peers: PeerLimiter,
     access_connections: AtomicUsize,
     local_display_switch: AtomicBool,
     revocation_pending: AtomicBool,
@@ -2278,6 +2283,19 @@ impl Host {
     }
 
     fn accept(self: &Arc<Self>, stream: TcpStream, protocol: Protocol) {
+        // Relayed companion connections all arrive from the local tunnel endpoint.
+        let peer_slot = if protocol == Protocol::TunnelCompanion {
+            None
+        } else {
+            let Some(slot) = stream
+                .peer_addr()
+                .ok()
+                .and_then(|peer| self.peers.try_acquire(peer.ip()))
+            else {
+                return;
+            };
+            Some(slot)
+        };
         if self.connections.fetch_add(1, Ordering::Acquire) >= MAX_CLIENTS {
             self.connections.fetch_sub(1, Ordering::Release);
             return;
@@ -2286,6 +2304,7 @@ impl Host {
         let _ = thread::Builder::new()
             .name("piulink-host-http".into())
             .spawn(move || {
+                let _peer_slot = peer_slot;
                 if let Err(error) = connection.0.serve(stream, protocol) {
                     eprintln!("PiuLink {protocol:?} connection closed: {error}");
                 }
@@ -4522,6 +4541,7 @@ mod tests {
             port: LEGACY_GAMESTREAM_PORT,
             companion_port: COMPANION_PORT,
             connections: AtomicUsize::new(0),
+            peers: PeerLimiter::new(MAX_CLIENTS_PER_PEER),
             access_connections: AtomicUsize::new(0),
             local_display_switch: AtomicBool::new(false),
             revocation_pending: AtomicBool::new(false),

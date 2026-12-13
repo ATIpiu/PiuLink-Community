@@ -143,6 +143,10 @@ mod listener;
 #[path = "tests/dual_stack_wire.rs"]
 mod dual_stack_wire;
 #[cfg(windows)]
+#[cfg(test)]
+#[path = "tests/connection_limit_wire.rs"]
+mod connection_limit_wire;
+#[cfg(windows)]
 mod mdns;
 #[cfg(windows)]
 mod media;
@@ -193,6 +197,8 @@ mod session_timeout;
 mod teardown_watchdog;
 #[cfg(windows)]
 mod owned_vdd_client;
+#[cfg(windows)]
+mod peer_limit;
 #[cfg(windows)]
 mod secure_input_wire;
 #[cfg(windows)]
@@ -263,6 +269,7 @@ struct Host {
     name: String,
     port: u16,
     connections: AtomicUsize,
+    peers: peer_limit::PeerLimiter,
     gate: Option<admin::Gate>,
     owned_vdd: Option<owned_vdd_client::Client>,
     upnp: Vec<upnp_worker::Worker>,
@@ -586,7 +593,7 @@ impl Host {
         let peer = HostAddress::from(socket.peer_addr()?);
         let local = HostAddress::from(socket.local_addr()?);
         let _ = socket.set_nodelay(true);
-        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        socket.set_read_timeout(Some(Duration::from_secs(PRE_HEADER_IDLE_SECS)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         if !secure {
             let res = self.request(&mut socket, peer, local, None);
@@ -686,15 +693,32 @@ fn next_connection<T>(incoming: &mut impl Iterator<Item = io::Result<T>>) -> io:
 }
 
 #[cfg(windows)]
+const MAX_CONNECTIONS: usize = 32;
+// One peer may not hold more than a quarter of the shared connection slots.
+#[cfg(windows)]
+const MAX_CONNECTIONS_PER_PEER: usize = 8;
+// A silent or trickling peer is evicted quickly; `request()` keeps the absolute
+// 10s header deadline and the TLS handshake keeps its own 10s deadline.
+#[cfg(windows)]
+const PRE_HEADER_IDLE_SECS: u64 = 2;
+
+#[cfg(windows)]
 fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()> {
     let mut incoming = listener.incoming();
     while let Some(socket) = next_connection(&mut incoming)? {
-        if host.connections.fetch_add(1, Ordering::Relaxed) >= 32 {
+        let Ok(peer) = socket.peer_addr() else {
+            continue;
+        };
+        let Some(peer_slot) = host.peers.try_acquire(peer.ip()) else {
+            continue;
+        };
+        if host.connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
             host.connections.fetch_sub(1, Ordering::Relaxed);
             continue;
         }
         let host = host.clone();
         thread::spawn(move || {
+            let _peer_slot = peer_slot;
             if let Err(error) = host.serve(socket, secure) {
                 eprintln!("Host connection closed: {error}");
             }
@@ -892,6 +916,7 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
         name,
         port,
         connections: AtomicUsize::new(0),
+        peers: peer_limit::PeerLimiter::new(MAX_CONNECTIONS_PER_PEER),
         gate: gated.then(admin::Gate::default),
         owned_vdd,
         upnp,

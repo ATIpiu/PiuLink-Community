@@ -58,7 +58,7 @@ SUITE_DEPS = "libegl1, libopengl0, libharfbuzz0b, libva-x11-2, libfribidi0, libp
 
 def write(path, text, mode=0o644):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text.replace("\r\n", "\n"), encoding="utf-8", newline="\n")
     path.chmod(mode)
 
 

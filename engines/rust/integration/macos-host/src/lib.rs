@@ -79,6 +79,9 @@ mod network;
 #[allow(dead_code)]
 mod paired_clients;
 #[cfg(target_os = "macos")]
+#[path = "../../../host/src/peer_limit.rs"]
+mod peer_limit;
+#[cfg(target_os = "macos")]
 mod server;
 #[cfg(target_os = "macos")]
 mod session;

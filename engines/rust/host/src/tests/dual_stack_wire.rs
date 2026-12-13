@@ -152,6 +152,7 @@ fn paired_and_unpaired_https_over_both_families() {
         name: "Windows dual-stack fixture".into(),
         port: http.local_addr().unwrap().port(),
         connections: AtomicUsize::new(0),
+        peers: crate::peer_limit::PeerLimiter::new(8),
         gate: Some(admin::Gate::default()),
         upnp: Vec::new(),
         discovery: Mutex::new(None),

@@ -53,10 +53,13 @@ internal sealed class LinuxMicrophone(HostState host)
         if (!await IsStreamingAsync(owner, lease, token)) return (false, false);
         using var pactl = Open("pactl", ["list", "short", "sources"], read: true);
         if (pactl == null) return (false, false);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(4));
+        var ct = timeout.Token;
         try
         {
-            var text = await pactl.StandardOutput.ReadToEndAsync(token);
-            await pactl.WaitForExitAsync(token);
+            var text = await pactl.StandardOutput.ReadToEndAsync(ct);
+            await pactl.WaitForExitAsync(ct);
             if (pactl.ExitCode == 0)
             {
                 foreach (var line in text.Split('\n'))
@@ -66,6 +69,10 @@ internal sealed class LinuxMicrophone(HostState host)
                         return (true, fields[^1] == "RUNNING");
                 }
             }
+            return (false, false);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
             return (false, false);
         }
         finally { Stop(pactl); }
@@ -166,7 +173,7 @@ internal sealed class LinuxMicrophone(HostState host)
 
     private static void Stop(Process process)
     {
-        try { if (!process.HasExited) process.Kill(); process.WaitForExit(); }
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); process.WaitForExit(1000); }
         catch (InvalidOperationException) { }
     }
 }

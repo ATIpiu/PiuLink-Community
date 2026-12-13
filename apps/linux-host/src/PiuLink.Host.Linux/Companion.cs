@@ -11,7 +11,12 @@ namespace PiuLink.Host.Linux;
 internal sealed class Companion(HostState state)
 {
     private const int Port = 48011;
-    private readonly SemaphoreSlim _connections = new(24, 24);
+    internal const int MaxConnections = 24;
+    internal const int MaxConnectionsPerPeer = 6;
+    // Bounds the first byte, TLS handshake and request header before any route runs.
+    private static readonly TimeSpan PreambleTimeout = TimeSpan.FromSeconds(3);
+    private readonly SemaphoreSlim _connections = new(MaxConnections, MaxConnections);
+    private readonly PeerConnectionLimiter _peers = new(MaxConnectionsPerPeer);
     private readonly LinuxMicrophone _microphone = new(state);
     private readonly SshApproval _ssh = new(state);
 
@@ -25,34 +30,53 @@ internal sealed class Companion(HostState state)
             while (!shutdown.IsCancellationRequested)
             {
                 var client = await listener.AcceptTcpClientAsync(shutdown);
-                if (_connections.Wait(0)) _ = ServeAsync(client, shutdown);
-                else client.Dispose();
+                if (client.Client.RemoteEndPoint is not IPEndPoint endpoint)
+                {
+                    client.Dispose();
+                    continue;
+                }
+                var peer = PeerConnectionLimiter.Normalize(endpoint.Address);
+                // One peer must not be able to hold every Companion slot with idle sockets.
+                if (!_peers.TryAcquire(peer))
+                {
+                    client.Dispose();
+                    continue;
+                }
+                if (!_connections.Wait(0))
+                {
+                    _peers.Release(peer);
+                    client.Dispose();
+                    continue;
+                }
+                _ = ServeAsync(client, peer, shutdown);
             }
         }
         catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
         finally { listener.Stop(); }
     }
 
-    private async Task ServeAsync(TcpClient client, CancellationToken shutdown)
+    private async Task ServeAsync(TcpClient client, IPAddress peerAddress, CancellationToken shutdown)
     {
         using (client)
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(shutdown))
+        using (var preamble = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))
         {
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            preamble.CancelAfter(PreambleTimeout);
             var token = timeout.Token;
             try
             {
                 var prefix = new byte[1];
-                if (await client.Client.ReceiveAsync(prefix, SocketFlags.Peek, token) == 0) return;
+                if (await client.Client.ReceiveAsync(prefix, SocketFlags.Peek, preamble.Token) == 0) return;
                 var network = client.GetStream();
                 using var certificate = prefix[0] == 22 ? state.LoadCertificate() : null;
                 using var tls = certificate is null ? null : FileTransferTls.Create(network, null, state.IsPaired);
-                if (tls is not null) await FileTransferTls.AcceptAsync(tls, certificate!, token);
+                if (tls is not null) await FileTransferTls.AcceptAsync(tls, certificate!, preamble.Token);
                 var stream = (Stream?)tls ?? network;
                 var address = ((IPEndPoint)client.Client.RemoteEndPoint!).Address;
                 var peer = tls?.RemoteCertificate;
                 var owner = peer is not null && state.IsPaired(peer) ? FileTransferTls.Fingerprint(peer) : null;
-                await RouteAsync(stream, address, owner, token, shutdown);
+                await RouteAsync(stream, address, owner, token, shutdown, preamble.Token);
             }
             catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
             catch (Exception error) when (error is IOException or SocketException or AuthenticationException or
@@ -60,22 +84,27 @@ internal sealed class Companion(HostState state)
             {
                 Console.Error.WriteLine($"Companion connection error: {error.GetType().Name}: {error.Message}");
             }
-            finally { _connections.Release(); }
+            finally
+            {
+                _connections.Release();
+                _peers.Release(peerAddress);
+            }
         }
     }
 
-    private async Task RouteAsync(Stream stream, IPAddress address, string? owner, CancellationToken token, CancellationToken shutdown)
+    private async Task RouteAsync(Stream stream, IPAddress address, string? owner, CancellationToken token,
+        CancellationToken shutdown, CancellationToken header)
     {
         try
         {
-            var request = await ReadLineAsync(stream, 2048, token);
+            var request = await ReadLineAsync(stream, 2048, header);
             var parts = request.Split(' ');
             if (parts.Length != 3 || parts[2] is not ("HTTP/1.1" or "HTTP/1.0")) return;
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var remaining = 8192;
             while (true)
             {
-                var line = await ReadLineAsync(stream, remaining, token);
+                var line = await ReadLineAsync(stream, remaining, header);
                 if (line.Length == 0) break;
                 remaining -= line.Length + 2;
                 var separator = line.IndexOf(':');

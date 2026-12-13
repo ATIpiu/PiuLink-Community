@@ -30,16 +30,27 @@ internal static class X11Display
         {
             return null;
         }
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(4));
+        var ct = timeout.Token;
         try
         {
-            var stdout = process.StandardOutput.ReadToEndAsync(token);
-            var stderr = process.StandardError.ReadToEndAsync(token);
-            await process.WaitForExitAsync(token);
+            var stdout = process.StandardOutput.ReadToEndAsync(ct);
+            var stderr = process.StandardError.ReadToEndAsync(ct);
+            await process.WaitForExitAsync(ct);
             await stderr;
             if (process.ExitCode != 0) return null;
             return Select(await stdout, outputIndex, Environment.GetEnvironmentVariable("PIULINK_SESSION_MODE") == "headless");
         }
-        finally { if (!process.HasExited) process.Kill(); }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            return null;
+        }
+        finally
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
+        }
     }
     internal static LinuxDisplay? Select(string query, int? outputIndex, bool headless)
     {
