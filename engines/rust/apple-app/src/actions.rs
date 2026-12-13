@@ -307,13 +307,14 @@ impl AppleAppController {
         }
         match action {
             // --- Navigation / Modals / Window Chrome ---
-            "close" | "answer-cancel" | "cancel-startup" => {
+            "close" | "home-view" | "answer-cancel" | "cancel-startup" => {
                 self.state.modal = None;
+                self.state.active_view = "home".into();
                 self.state.menu = None;
                 self.state.prompt = None;
                 self.state.awaiting_access = false;
                 self.state.connecting = false;
-                DispatchResult::ok(action, "已关闭弹窗或取消当前操作。")
+                DispatchResult::ok(action, if action == "home-view" { "已返回设备主页。" } else { "已关闭弹窗或取消当前操作。" })
             }
             "menu" => {
                 let x = payload.get("x").and_then(Value::as_f64).unwrap_or(200.0);
@@ -1366,11 +1367,17 @@ impl AppleAppController {
                 if let Some(f) = fps {
                     self.state.live_stream.current_fps = f;
                 }
-                DispatchResult::ok(action, format!("已应用画面模式 {w}x{h}@{}。", self.state.live_stream.current_fps))
+                let msg = format!("已热切换画面 {w}x{h}@{} FPS", self.state.live_stream.current_fps);
+                self.state.toast = Some(msg.clone());
+                DispatchResult::ok(action, msg)
             }
             "live-cmd" | "live-command" => {
                 let cmd = payload.get("cmd").and_then(Value::as_str).unwrap_or("");
-                self.dispatch_live_or_host_cmd(cmd, payload)
+                let res = self.dispatch_live_or_host_cmd(cmd, payload);
+                if res.ok && !res.message.is_empty() {
+                    self.state.toast = Some(res.message.clone());
+                }
+                res
             }
 
             // --- Host Service / Approval / Security / Port / Devices ---
@@ -1588,6 +1595,9 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已断开当前串流会话。")
             }
             "host-invite-copy" | "host-console" | "host-trusted-refresh" => {
+                if action == "host-invite-copy" {
+                    self.state.toast = Some("已复制邀请链接".into());
+                }
                 #[cfg(target_os = "macos")]
                 if action == "host-trusted-refresh" {
                     if let Some(ref rt) = self.mac_rt {

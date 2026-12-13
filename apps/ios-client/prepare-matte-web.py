@@ -190,7 +190,7 @@ function openModal(kind) {''', 1)
           </button>
           <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openUpdates();">
             ${ico('arrowUpRight', 19)}
-            <span><strong>检查应用更新</strong><small>当前版本 v${esc(s.version)}</small></span>
+            <span><strong>检查整包更新</strong><small>当前版本 v${esc(s.version)} · 统一版本更新</small></span>
             ${ico('chevronRight', 17)}
           </button>
           <button class="p-list-item" type="button" onclick="closeModal(); if(native()) native().openLogs();">
@@ -522,6 +522,21 @@ function openAppsModal(uuid) {
 @media (max-width: 380px) {
   #piulink-app .p-connect-row { flex-wrap: wrap; }
 }
+#piulink-app {
+  --accent: #234B53;
+  --piu-primary: #234B53;
+  --piu-on-primary: #FFFFFF;
+}
+#piulink-app[data-piu-theme="dark"] {
+  --piu-bg: #0E151B;
+  --ink: #F1F5F9;
+  --muted: #8DA1B0;
+  --line: rgba(255, 255, 255, 0.07);
+  --accent: #8EC5D0;
+  --piu-primary: #8EC5D0;
+  --piu-on-primary: #0F1C22;
+  --piu-glass-edge: rgba(255, 255, 255, 0.14);
+}
 #piulink-app[data-piu-theme="dark"] .p-tab.is-active {
   background: var(--piu-primary);
   color: var(--piu-on-primary);
@@ -541,14 +556,14 @@ function openAppsModal(uuid) {
   background: rgba(255, 255, 255, 0.06);
   border-color: var(--piu-glass-edge);
 }
-#piulink-app[data-piu-theme="dark"] .p-status { color: #6ee7b7; }
+#piulink-app[data-piu-theme="dark"] .p-status { color: #4ADE80; }
 #piulink-app[data-piu-theme="dark"] .p-status.offline { color: var(--muted); }
-#piulink-app[data-piu-theme="dark"] .p-status.pending { color: #f6c471; }
-#piulink-app[data-piu-theme="dark"] .p-form-error { color: #f6b2ab; }
+#piulink-app[data-piu-theme="dark"] .p-status.pending { color: #FBBF24; }
+#piulink-app[data-piu-theme="dark"] .p-form-error { color: #F87171; }
 #piulink-app[data-piu-theme="dark"] .p-banner.p-error {
-  background: rgba(163, 76, 73, 0.24);
-  border-color: rgba(246, 178, 171, 0.28);
-  color: #f6b2ab;
+  background: rgba(248, 113, 113, 0.16);
+  border-color: rgba(248, 113, 113, 0.30);
+  color: #F87171;
 }
 #piulink-app[data-piu-theme="dark"] .p-modal-foot {
   border-top-color: var(--line);
@@ -635,14 +650,14 @@ function openAppsModal(uuid) {
     background: rgba(255, 255, 255, 0.06);
     border-color: var(--piu-glass-edge);
   }
-  #piulink-app[data-piu-theme="system"] .p-status { color: #6ee7b7; }
+  #piulink-app[data-piu-theme="system"] .p-status { color: #4ADE80; }
   #piulink-app[data-piu-theme="system"] .p-status.offline { color: var(--muted); }
-  #piulink-app[data-piu-theme="system"] .p-status.pending { color: #f6c471; }
-  #piulink-app[data-piu-theme="system"] .p-form-error { color: #f6b2ab; }
+  #piulink-app[data-piu-theme="system"] .p-status.pending { color: #FBBF24; }
+  #piulink-app[data-piu-theme="system"] .p-form-error { color: #F87171; }
   #piulink-app[data-piu-theme="system"] .p-banner.p-error {
-    background: rgba(163, 76, 73, 0.24);
-    border-color: rgba(246, 178, 171, 0.28);
-    color: #f6b2ab;
+    background: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.30);
+    color: #F87171;
   }
   #piulink-app[data-piu-theme="system"] .p-modal-foot {
     border-top-color: var(--line);
@@ -671,10 +686,10 @@ function openAppsModal(uuid) {
     background: rgba(144, 195, 205, 0.16);
     color: var(--accent);
   }
-  #piulink-app[data-piu-theme="system"] #p-window::before { background: rgba(18, 30, 36, 0.72); }
-  #piulink-app[data-piu-theme="system"] #p-modal { background: rgba(24, 38, 46, 0.88); color: var(--ink); }
+  #piulink-app[data-piu-theme="system"] #p-window::before { background: radial-gradient(circle at 22% 18%, #16222B 0%, #0E151B 70%); }
+  #piulink-app[data-piu-theme="system"] #p-modal { background: rgba(28, 37, 44, 0.88); -webkit-backdrop-filter: blur(28px); backdrop-filter: blur(28px); border-color: rgba(255, 255, 255, 0.18); color: #F1F5F9; }
   #piulink-app[data-piu-theme="system"] .p-modal-group,
-  #piulink-app[data-piu-theme="system"] .p-hero-card-mobile { background: rgba(34, 52, 60, 0.78); border-color: var(--piu-glass-edge); color: var(--ink); }
+  #piulink-app[data-piu-theme="system"] .p-hero-card-mobile { background: rgba(24, 32, 38, 0.74); -webkit-backdrop-filter: blur(32px); backdrop-filter: blur(32px); border-color: rgba(255, 255, 255, 0.14); color: #F1F5F9; }
   #piulink-app[data-piu-theme="system"] .p-field,
   #piulink-app[data-piu-theme="system"] select { background: rgba(18, 30, 36, 0.86); color: var(--ink); border-color: var(--piu-glass-edge); }
   #piulink-app[data-piu-theme="system"] .p-brand-btn,
@@ -690,12 +705,25 @@ function openAppsModal(uuid) {
 #piulink-app.p-solid[data-piu-theme="dark"] #p-modal { background: #1c2d34; }
 #piulink-app.p-solid[data-piu-theme="dark"] .p-modal-group,
 #piulink-app.p-solid[data-piu-theme="dark"] .p-hero-card-mobile { background: #22343c; }
-/* 1:1 Toast animation preserving translateX(-50%) centering and safe-area modal inset */
+/* Plan B L4 Top Toast Pill (2.2s, non-blocking) and safe-area modal inset */
 @keyframes p-toast-in {
-  from { opacity: 0; transform: translate(-50%, 16px); }
+  from { opacity: 0; transform: translate(-50%, -12px); }
   to { opacity: 1; transform: translate(-50%, 0); }
 }
-#piulink-app #p-toast { animation: p-toast-in .18s both; }
+#piulink-app #p-toast {
+  top: max(14px, env(safe-area-inset-top, 14px));
+  bottom: auto;
+  border-radius: 999px;
+  min-height: 34px;
+  padding: 6px 16px;
+  background: rgba(20, 28, 34, 0.72);
+  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #F1F5F9;
+  pointer-events: none;
+  animation: p-toast-in .18s both;
+}
 #piulink-app #p-overlay {
   padding-top: max(12px, calc(10px + var(--safe-top, env(safe-area-inset-top, 0px))));
   padding-bottom: max(14px, calc(14px + var(--safe-bottom, env(safe-area-inset-bottom, 0px))));

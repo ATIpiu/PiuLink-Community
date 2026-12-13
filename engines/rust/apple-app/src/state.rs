@@ -474,6 +474,7 @@ pub struct AppleAppState {
     pub busy: bool,
     pub error: String,
     pub modal: Option<String>,
+    pub active_view: String,
     pub menu: Option<MenuPosition>,
     pub settings_scope: String,
     pub settings_tab: String,
@@ -537,6 +538,7 @@ impl AppleAppState {
             busy: false,
             error: String::new(),
             modal: None,
+            active_view: "home".into(),
             menu: None,
             settings_scope: "client".into(),
             settings_tab: "stream".into(),
@@ -594,6 +596,15 @@ impl AppleAppState {
     pub fn sync_projections(&mut self) {
         self.transparent = self.user_transparent && !self.system_reduce_transparency;
         self.reduced_motion = self.user_reduced_motion || self.system_reduced_motion;
+        self.active_view = if self.modal.as_deref() == Some("settings") {
+            if !self.app_store && self.settings_scope == "host" {
+                "host".into()
+            } else {
+                "settings".into()
+            }
+        } else {
+            "home".into()
+        };
         for d in &mut self.devices {
             if d.host_name.is_empty() {
                 d.host_name = d.name.clone();

@@ -15,13 +15,13 @@
 .p-host-head-right { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); max-width: 170px; }
 .p-host-head-right span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .p-host-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--muted); flex: 0 0 auto; }
-.p-host-dot.is-running { background: #2e7d5b; }
-.p-host-dot.is-changing { background: #a86820; }
-.p-host-dot.is-error { background: #ae5550; }
-.p-banner.is-success { background: rgba(46,125,91,.14); border: 1px solid rgba(46,125,91,.32); color: #24684b; }
-.p-banner.is-warning { background: rgba(168,104,32,.14); border: 1px solid rgba(168,104,32,.32); color: #8c5416; }
-#piulink-demo[data-piu-theme="dark"] .p-banner.is-success { color: #7ed4ab; }
-#piulink-demo[data-piu-theme="dark"] .p-banner.is-warning { color: #f0b872; }
+.p-host-dot.is-running { background: var(--pl-ok, #4ADE80); }
+.p-host-dot.is-changing { background: var(--pl-warn, #FBBF24); }
+.p-host-dot.is-error { background: var(--pl-danger, #F87171); }
+.p-banner.is-success { background: var(--pl-ok-bg, rgba(74,222,128,.14)); border: 1px solid rgba(74,222,128,.30); color: #16A34A; }
+.p-banner.is-warning { background: var(--pl-warn-bg, rgba(251,191,36,.14)); border: 1px solid rgba(251,191,36,.30); color: #B45309; }
+#piulink-demo[data-piu-theme="dark"] .p-banner.is-success { color: #4ADE80; }
+#piulink-demo[data-piu-theme="dark"] .p-banner.is-warning { color: #FBBF24; }
 .p-banner-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; align-items: center; }
 .p-compact-pill { min-height: 28px; padding: 4px 10px; font-size: 12px; border-radius: 999px; }
 .p-quick-tools-section { margin-top: 18px; }
@@ -40,9 +40,9 @@
 .p-host-skill-note-actions { display: flex; justify-content: flex-end; margin-top: 2px; }
 #piulink-demo[data-piu-theme="dark"] .p-host-skill-note { background: rgba(45,212,191,.09); border-color: rgba(45,212,191,.22); }
 @media (prefers-color-scheme: dark) {
-  #piulink-demo[data-piu-theme="system"] .p-banner.is-success { color: #7ed4ab; }
-  #piulink-demo[data-piu-theme="system"] .p-banner.is-warning { color: #f0b872; }
-  #piulink-demo[data-piu-theme="system"] .p-host-skill-note { background: rgba(45,212,191,.09); border-color: rgba(45,212,191,.22); }
+  #piulink-demo[data-piu-theme="system"] .p-banner.is-success { color: #4ADE80; }
+  #piulink-demo[data-piu-theme="system"] .p-banner.is-warning { color: #FBBF24; }
+  #piulink-demo[data-piu-theme="system"] .p-host-skill-note { background: rgba(142,197,208,.10); border-color: rgba(142,197,208,.24); }
 }
 .p-settings-scope-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 .p-settings-scope-bar .p-scope-switch { margin-bottom: 0; }
@@ -375,8 +375,8 @@ function inputNew() {
 }
 function about() {
   return '<div class="p-modal-body">'+group('', '<div class="p-about-hero"><div class="p-about-id"><span class="p-about-mark">'+mark(22)+
-    '</span><div class="p-about-meta"><h3>PiuLink ' + (state.isMac ? 'macOS' : 'Linux') + ' 客户端</h3><p>开源跨平台低延迟远程桌面与游戏串流</p></div></div><span class="p-badge">v'+
-    esc(state.version)+'</span></div>')+community()+'</div>'+foot((state.appStore ? '' : withAction('open-updates','检查版本更新'))+close());
+    '</span><div class="p-about-meta"><h3>PiuLink ' + (state.isMac ? 'macOS' : 'Linux') + ' 统一工作台</h3><p>开源跨平台低延迟远程桌面与游戏串流</p></div></div><span class="p-badge">v'+
+    esc(state.version)+'</span></div>')+community()+'</div>'+foot((state.appStore ? '' : withAction('open-updates','检查整包更新'))+close());
 }
 function toggle(key, title, on, description = '') {
   return '<label class="p-setting-row"><span>'+esc(title)+(description?'<small>'+esc(description)+'</small>':'')+
@@ -533,7 +533,27 @@ function renderHostSettingsBody() {
   }
 
   const errBanner = hs.error ? '<div class="p-banner p-error" role="alert" style="margin-bottom:10px">' + glyph('CircleAlert') + '<span>' + esc(hs.error) + '</span></div>' : '';
-  return errBanner + statusBanner + statusGrid + tabsHtml + tabBody;
+  const bentoLeft = '<div class="p-bento-col">' +
+    '<section class="p-bento-card" aria-label="超级屏与运行拓扑">' +
+      '<div class="p-bento-card-head"><strong>超级屏与运行拓扑</strong><span class="p-badge ' + (hs.running ? 'p-badge-ok' : 'p-badge-warn') + '">' + (hs.running ? '服务运行中' : '已停止') + '</span></div>' +
+      '<p class="p-note" style="margin-top:0">当前采集：<strong>' + esc(hs.virtualDisplayStatus || '物理屏采集') + '</strong> · 监听端口 <strong>:' + esc(portNow) + '</strong></p>' +
+      statusGrid +
+      '<div class="p-inline-actions" style="flex-wrap:wrap">' +
+        '<button type="button" class="p-btn p-primary p-compact-pill" data-action="host-settings-cmd" data-cmd="create-vdd" ' + disabled(!hs.canCreateVirtualDisplay) + '>创建虚拟屏幕</button>' +
+        (hs.virtualDisplays || []).map(v =>
+          '<button type="button" class="p-btn p-secondary p-compact-pill" data-action="host-settings-cmd" data-cmd="remove-vdd" data-val="' + esc(v.id) + '">移除虚拟屏 #' + esc(v.id) + '</button>'
+        ).join('') +
+        (streamCount > 0 ? '<button type="button" class="p-btn p-danger p-compact-pill" data-action="host-settings-cmd" data-cmd="disconnect-stream">断开当前串流</button>' : '') +
+      '</div>' +
+    '</section>' +
+    '</div>';
+  const bentoRight = '<div class="p-bento-col">' +
+    '<section class="p-bento-card" aria-label="被控端详细配置">' +
+      '<div class="p-bento-card-head"><strong>本机被控设置</strong>' + tabsHtml + '</div>' +
+      tabBody +
+    '</section>' +
+    '</div>';
+  return errBanner + '<div class="p-cockpit-status-bar">' + statusBanner + '</div><div class="p-bento-grid">' + bentoLeft + bentoRight + '</div>';
 }
 function settings() {
   const defaultPort = state.defaultPort || 48989;
@@ -556,7 +576,13 @@ function settings() {
     if (tab === 'updates') tab = 'stream';
   }
   if (scope === 'host') {
-    return '<div class="p-modal-body">' + scopeSwitch + renderHostSettingsBody() + formError() + '</div>' + foot(close());
+    return '<div class="p-cockpit-shell">' +
+      '<div class="p-cockpit-head">' +
+        '<div class="p-cockpit-title"><h2>本机被控中心</h2><span class="p-badge p-badge-ok">Bento 毛玻璃驾驶舱</span></div>' +
+        scopeSwitch +
+      '</div>' +
+      renderHostSettingsBody() + formError() +
+    '</div>';
   }
 
   const tabs = [['stream','画面与连接'],['appearance','外观体验'],['diagnostics','日志与诊断']]
@@ -591,11 +617,11 @@ function settings() {
     row('diagnostics','上传脱敏诊断摘要','自动过滤 IP、路径与链接，仅在确认后上传','Upload'));
   else if (tab === 'updates') {
     const upd = state.updates || {};
-    body = group('客户端版本','<p class="p-note">当前版本 v'+esc(state.version)+'</p>' +
+    body = group('PiuLink 统一版本','<p class="p-note">当前版本 v'+esc(state.version)+' · 整包统一更新（含控制端与被控端），不再区分独立安装包。</p>' +
       (upd.hasOffered ? '<p class="p-note">发现可用更新，可选择本机旧安装包进行增量复用下载。' +
         (upd.previousInstaller ? '<br>已选旧包：<strong>' + esc(upd.previousInstaller) + '</strong>' : '') + '</p>' : '') +
       '<div class="p-inline-actions">' +
-      withAction('updates', upd.hasOffered ? '下载更新' : '检查更新', 'RefreshCw', 'p-btn p-primary', disabled(state.busy)) +
+      withAction('updates', upd.hasOffered ? '下载整包更新' : '检查整包更新', 'RefreshCw', 'p-btn p-primary', disabled(state.busy)) +
       (upd.hasOffered ? withAction('choose-update-base', '选择旧安装包', 'Folder', 'p-btn p-secondary', disabled(state.busy)) : '') +
       withAction('open-website', '前往官网下载', 'Globe', 'p-btn p-secondary') +
       '</div>');
@@ -671,12 +697,21 @@ function settings() {
         formError());
   }
   const footerActions = tab === 'stream'
-    ? withAction('close','关闭') + withAction('save-settings','保存并应用',null,'p-btn p-primary',disabled(!state.selected||state.busy))
+    ? withAction('home-view','返回设备',null,'p-btn p-secondary') + withAction('save-settings','保存并应用',null,'p-btn p-primary',disabled(!state.selected||state.busy))
     : tab === 'community'
-      ? withAction('export-skill','导出诊断 Skill','ArrowDownToLine','p-btn p-secondary') + withAction('about','关于 PiuLink') + close()
-      : close();
-  return '<div class="p-modal-body">' + (state.appStore ? '' : scopeSwitch) + '<div class="p-tabs">'+tabs.map(([key,text])=>withAction('settings-tab',text,null,'p-tab'+(key===tab?' is-active':''),'data-tab="'+key+'"')).join('')+
-    '</div>'+body+'</div>'+foot(footerActions);
+      ? withAction('export-skill','导出诊断 Skill','ArrowDownToLine','p-btn p-secondary') + withAction('about','关于 PiuLink') + withAction('home-view','返回设备',null,'p-btn p-primary')
+      : withAction('home-view','返回设备',null,'p-btn p-primary');
+  return '<div class="p-cockpit-shell">' +
+    '<div class="p-cockpit-head">' +
+      '<div class="p-cockpit-title"><h2>设置</h2></div>' +
+      (state.appStore ? '' : scopeSwitch) +
+    '</div>' +
+    '<section class="p-bento-card">' +
+      '<div class="p-tabs">' + tabs.map(([key,text])=>withAction('settings-tab',text,null,'p-tab'+(key===tab?' is-active':''),'data-tab="'+key+'"')).join('') + '</div>' +
+      body +
+      '<div class="p-inline-actions" style="justify-content:flex-end;margin-top:8px">' + footerActions + '</div>' +
+    '</section>' +
+  '</div>';
 }
 function apps() {
   if (!state.appsVerified) {
@@ -839,55 +874,60 @@ function prompt() {
     foot(withAction('answer-cancel','取消',null,'p-btn p-ghost')+(auth && info.canRequestOwner?withAction('answer-once','请求 Host 端点击确认'):'' )+
       (auth?'<button type="submit" form="p-auth-form" data-action="answer-password" class="p-btn p-primary">使用密码连接</button>':withAction('answer-confirm',info.confirm||'确认',null,'p-btn p-primary')));
 }
+function paintWorkspace() {
+  paint('#p-home-content', state.modal === 'settings' ? settings() : home());
+}
 function modal() {
   if (state.modal !== 'settings' || scope !== 'host' || hostTab !== 'security') { hostPwdDraft = ''; hostPwdRevealed = false; }
   const mode=state.modal||'';
-  $('#p-overlay').hidden=!mode;
-  $('#p-window').className='p-windows'+(state.connecting?' p-connecting':'')+(mode?' is-modal-open':'')+(['about','settings'].includes(mode)?' is-heavy-modal':'');
-  if (!mode) { paint('#p-modal-content',''); return; }
+  const overlayMode = mode === 'settings' ? '' : mode;
+  const overlayEl = $('#p-overlay');
+  overlayEl.hidden = !overlayMode;
+  overlayEl.className = overlayMode === 'live-stream' ? 'is-drawer-overlay' : '';
+  $('#p-window').className='p-windows'+(state.connecting?' p-connecting':'')+(overlayMode?' is-modal-open':'')+(['about'].includes(overlayMode)?' is-heavy-modal':'')+(mode==='settings'?' is-cockpit-view':'');
+  if (!overlayMode) { paint('#p-modal-content',''); return; }
   const title={new:'新连接',about:'关于 PiuLink · 开源与交流','host-invite':'邀请连接','host-guide':'被控端设置指引',settings:'设置',apps:(state.selected?.name||'电脑')+' · 应用列表',
     discovered:'发现附近的电脑',history:'连接历史路线',routes:(state.selected?.name||'电脑')+' · 连接线路',
     renaming:'重命名线路',remark:'编辑设备备注','edit-address':'编辑默认地址',
     'live-stream':'串流控制 · '+(state.selected?.name||'远程桌面'),
     'host-trusted':'受控端信任设备',
-    authorization:'连接授权',confirm:state.prompt?.title,displays:(state.selected?.name||'电脑')+' · 显示器'}[mode]||'PiuLink';
-  $('#p-modal').className=mode==='host-invite'?'p-modal-qr':['about','settings','apps','routes','live-stream','host-trusted'].includes(mode)?'p-modal-wide':'';
+    authorization:'连接授权',confirm:state.prompt?.title,displays:(state.selected?.name||'电脑')+' · 显示器'}[overlayMode]||'PiuLink';
+  $('#p-modal').className=overlayMode==='live-stream'?'p-modal-drawer':overlayMode==='host-invite'?'p-modal-qr':['confirm','authorization'].includes(overlayMode)?'p-modal-confirm':['about','apps','routes','host-trusted'].includes(overlayMode)?'p-modal-wide':'';
   $('#p-modal').setAttribute('aria-label',title);
   let body;
-  if (mode==='new') body=inputNew();
-  else if (mode==='about') body=about();
-  else if (mode==='host-invite') body=hostInviteModal();
-  else if (mode==='host-guide') body='<div class="p-modal-body">'+group('让电脑接收来自此客户端的连接',
+  if (overlayMode==='new') body=inputNew();
+  else if (overlayMode==='about') body=about();
+  else if (overlayMode==='host-invite') body=hostInviteModal();
+  else if (overlayMode==='host-guide') body='<div class="p-modal-body">'+group('让电脑接收来自此客户端的连接',
     '<p class="p-note" style="margin-top:0">1. 在被控端电脑（Windows / macOS）打开 PiuLink，进入「让此电脑被连接」。<br>2. 默认通信端口为 '+esc(state.defaultPort||48989)+'；若主机启用了自定义端口，请在「客户端设置 → 默认与发现端口」同步开启并填写相同端口。<br>3. 生成邀请链接或二维码后，在左侧「新建连接」导入或扫描即可建立直连。</p>')+'</div>'+foot(close());
-  else if (mode==='settings') body=settings();
-  else if (mode==='live-stream') body=liveStreamModal();
-  else if (mode==='host-trusted') body=hostTrustedModal();
-  else if (mode==='apps') body=apps();
-  else if (mode==='routes') body=routeList();
-  else if (mode==='renaming') body='<div class="p-modal-body"><form id="p-route-rename">'+
+  else if (overlayMode==='live-stream') body=liveStreamModal();
+  else if (overlayMode==='host-trusted') body=hostTrustedModal();
+  else if (overlayMode==='apps') body=apps();
+  else if (overlayMode==='routes') body=routeList();
+  else if (overlayMode==='renaming') body='<div class="p-modal-body"><form id="p-route-rename">'+
     field('线路名称','p-route-rename-value',renameRouteValue,'输入线路名称',80)+formError()+
     '<button type="submit" class="p-btn p-primary p-wide" '+disabled(state.busy)+'>保存修改</button></form></div>'+foot(withAction('back-routes','返回'));
-  else if (mode==='edit-address') body='<div class="p-modal-body"><form id="p-address-form">'+
+  else if (overlayMode==='edit-address') body='<div class="p-modal-body"><form id="p-address-form">'+
     field('默认地址','p-default-address',addressDraft,'192.168.1.26:'+(state.defaultPort||48989))+formError()+
     '<button type="submit" class="p-btn p-primary p-wide" '+disabled(state.busy)+'>保存地址</button></form></div>'+foot(withAction('back-routes','返回'));
-  else if (mode==='remark') body='<div class="p-modal-body"><form id="p-remark-form">'+
+  else if (overlayMode==='remark') body='<div class="p-modal-body"><form id="p-remark-form">'+
     field('设备名称','p-remark-value',remarkDraft,state.selected?.name || '',64)+formError()+
     '<button type="submit" class="p-btn p-primary p-wide" '+disabled(state.busy)+'>保存修改</button></form></div>'+foot(withAction('routes','连接线路管理','History'));
-  else if (mode==='authorization'||mode==='confirm') body=prompt();
-  else if (mode==='displays') body='<div class="p-modal-body">'+((state.displays||[]).map(item=>
+  else if (overlayMode==='authorization'||overlayMode==='confirm') body=prompt();
+  else if (overlayMode==='displays') body='<div class="p-modal-body">'+((state.displays||[]).map(item=>
     row('select-display',item.label,item.selected?'当前设置':'','Monitor','data-id="'+esc(item.id||'')+'"','ArrowRight')).join('')||
     '<div class="p-empty-state">'+glyph('MonitorOff',28)+'<p>尚未读取主机显示器</p></div>')+'</div>'+
     foot(withAction('displays','刷新列表','RefreshCw','p-btn p-secondary',disabled(state.busy))+close());
-  else if (mode==='discovered') body='<div class="p-modal-body">'+
+  else if (overlayMode==='discovered') body='<div class="p-modal-body">'+
     (state.busy?'<p class="p-note">正在局域网发现电脑…</p>': (state.discovered||[]).length?
       '<p class="p-note">点击下方任意主机将其添加到设备列表：</p>'+state.discovered.map((d,i)=>row('save-found',d.name,d.address,'Monitor','data-index="'+i+'"','ArrowRight')).join('') :
       '<div class="p-empty-state">'+glyph('MonitorOff',30)+'<p>未在当前局域网发现可用的 PiuLink Host</p><small class="p-note">请确认目标电脑已启动 PiuLink Host 并处于同一子网。</small></div>')+
     formError()+'</div>'+foot(withAction('new','返回',null,'p-btn p-ghost')+withAction('discover','重新扫描',null,'p-btn p-secondary',disabled(state.busy)));
-  else if (mode==='history') body='<div class="p-modal-body">'+((state.history||[]).map((item,i)=>
+  else if (overlayMode==='history') body='<div class="p-modal-body">'+((state.history||[]).map((item,i)=>
     row('use-history',item.name,item.detail+(item.available?'':' · 线路已删除'),'Link','data-index="'+i+'" '+disabled(!item.available||state.busy),'ArrowRight')).join('')||
     '<div class="p-empty-state">'+glyph('History',28)+'<p>暂无历史连接线路</p></div>')+formError()+'</div>'+foot(close());
   else return;
-  const closeAction = (mode === 'authorization' && state.prompt?.waiting) ? 'cancel-startup' : 'close';
+  const closeAction = (overlayMode === 'authorization' && state.prompt?.waiting) ? 'cancel-startup' : 'close';
   paint('#p-modal-content','<div class="p-modal-head"><h2>'+esc(title)+'</h2>'+
     withAction(closeAction,'','X','p-icon-button','aria-label="关闭面板"')+'</div>'+body);
 }
@@ -941,6 +981,7 @@ window.PiuLinkRender = next => {
     if (window._plForceSyncEnginePath || next.stream.enginePath !== state.stream?.enginePath) {
       streamDraft.enginePath = next.stream.enginePath;
       window._plForceSyncEnginePath = false;
+      seen.delete($('#p-home-content'));
       seen.delete($('#p-modal-content'));
     }
     if (next.stream.displayId !== state.stream?.displayId) streamDraft.displayId = next.stream.displayId;
@@ -957,23 +998,27 @@ window.PiuLinkRender = next => {
   demo.dataset.piuTheme = state.theme || 'light';
   demo.className=(state.transparent===false?'p-solid ':'')+(state.reducedMotion?'p-reduced-motion':'');
   const approvalPending = !state.appStore && !!state.hostSummary?.pendingApproval;
+  const inSettingsView = nextMode === 'settings';
+  const hasOverlayModal = !!nextMode && !inSettingsView;
   paint('#p-titlebar',
     '<div class="p-brand-wrap"><button type="button" class="p-brand-btn" data-action="about" aria-label="关于 PiuLink · 开源与交流">' +
       '<span class="p-brand-icon">' + mark(17) + '</span><span>PiuLink</span><span class="p-brand-tag">开源 · 关于</span>' +
     '</button>' + (approvalPending ? '<span class="p-badge p-badge-warn">有待批准的本机连接</span>' : '') + '</div>' +
     '<div class="p-topbar-right"><div class="p-topbar-actions">' +
       withAction('new','新连接','Plus','p-btn p-ghost','data-act="new" '+disabled(state.busy)) +
-      '<div class="p-settings-split">' +
-        '<button type="button" class="p-settings-trigger" data-action="settings" data-act="settings" aria-label="设置">' +
-          glyph('Settings2',15) + '<span>设置</span>' + (state.appStore ? '' : glyph('ChevronDown',13)) +
-        '</button>' +
-        (state.appStore ? '' : '<div class="p-settings-popover" role="menu" aria-label="设置分类">' +
-          '<button type="button" class="p-settings-pop-item" data-action="settings" role="menuitem">' + glyph('Monitor',16) + '<span><strong>客户端设置</strong><small>画面、高级连接端口与外观</small></span></button>' +
-          '<button type="button" class="p-settings-pop-item" data-action="host-settings" role="menuitem">' + glyph('Shield',16) + '<span><strong>被控端设置</strong><small>连接密码、公网直连与授权设备</small></span></button>' +
-        '</div>') +
-      '</div>' +
+      (inSettingsView
+        ? '<button type="button" class="p-cockpit-back-btn" data-action="home-view" aria-label="返回设备">← 返回设备</button>'
+        : '<div class="p-settings-split">' +
+            '<button type="button" class="p-settings-trigger" data-action="settings" data-act="settings" aria-label="设置">' +
+              glyph('Settings2',15) + '<span>设置</span>' + (state.appStore ? '' : glyph('ChevronDown',13)) +
+            '</button>' +
+            (state.appStore ? '' : '<div class="p-settings-popover" role="menu" aria-label="设置分类">' +
+              '<button type="button" class="p-settings-pop-item" data-action="settings" role="menuitem">' + glyph('Monitor',16) + '<span><strong>客户端设置</strong><small>画面、高级连接端口与外观</small></span></button>' +
+              '<button type="button" class="p-settings-pop-item" data-action="host-settings" role="menuitem">' + glyph('Shield',16) + '<span><strong>被控端设置</strong><small>连接密码、公网直连与授权设备</small></span></button>' +
+            '</div>') +
+          '</div>') +
     '</div></div>');
-  paint('#p-home-content',home());
+  paintWorkspace();
   const footerStatus = (state.connecting && state.status)
     ? state.status
     : state.error
@@ -990,15 +1035,15 @@ window.PiuLinkRender = next => {
     '</div>');
   modal();
   context();
-  $('#p-home').inert=!!nextMode || nextMenu;
-  const tb = $('#p-titlebar'); if (tb) tb.inert = !!nextMode;
+  $('#p-home').inert = hasOverlayModal || nextMenu;
+  const tb = $('#p-titlebar'); if (tb) tb.inert = hasOverlayModal;
   if (focusChanged) {
-    if (nextMode) {
+    if (hasOverlayModal) {
       const initial = $('#p-modal [data-action=answer-cancel]') && nextMode==='confirm' ? $('#p-modal [data-action=answer-cancel]') :
         $('#p-modal textarea:not([readonly]), #p-modal input:not([readonly]):not([type=checkbox]), #p-modal select') || $('#p-modal .p-modal-body '+focusable.split(',').join(', #p-modal .p-modal-body ')) || $('#p-modal '+focusable.split(',').join(', #p-modal '));
       initial?.focus({preventScroll:true});
     } else if (nextMenu) $('#p-context [role=menuitem]')?.focus({preventScroll:true});
-    else (findFocus($('#p-window'),opener)||$('#p-feature-menu')||$('#p-titlebar [data-act=new]'))?.focus({preventScroll:true});
+    else if (!inSettingsView) (findFocus($('#p-window'),opener)||$('#p-feature-menu')||$('#p-titlebar [data-act=new]'))?.focus({preventScroll:true});
   }
   const nextToast=state.toast||'';
   if (nextToast!==seenToast) {
@@ -1009,7 +1054,7 @@ window.PiuLinkRender = next => {
     toast.classList.toggle('is-visible',!!nextToast);
     toast.textContent=nextToast;
     if (nextToast && !state.reducedMotion) { toast.style.animation='none'; void toast.offsetWidth; toast.style.animation=''; }
-    if (nextToast) toastTimeout=setTimeout(()=>{toast.hidden=true;toast.classList.remove('is-visible');},3400);
+    if (nextToast) toastTimeout=setTimeout(()=>{toast.hidden=true;toast.classList.remove('is-visible');},2200);
   }
 };
 document.addEventListener('click', event => {
@@ -1021,16 +1066,16 @@ document.addEventListener('click', event => {
     msg(action,{id:button.dataset.id,x:event.detail?event.clientX:rect.right,y:event.detail?event.clientY:rect.bottom});
     return;
   }
-  if(action==='settings-tab') { tab=button.dataset.tab;modal();return; }
-  if(action==='settings-scope') { scope=button.dataset.scope==='host'?'host':'client'; msg('settings-scope',{scope}); modal(); return; }
-  if(action==='host-tab') { hostTab=button.dataset.tab||'security'; modal(); return; }
-  if(action==='host-toggle-pwd') { hostPwdRevealed=!hostPwdRevealed; modal(); return; }
-  if(action==='host-save-pwd') { msg('host-settings-action',{cmd:'set-password',value:hostPwdDraft}); hostPwdDraft=''; hostPwdRevealed=false; seen.delete($('#p-modal-content')); modal(); return; }
+  if(action==='settings-tab') { tab=button.dataset.tab;paintWorkspace();return; }
+  if(action==='settings-scope') { scope=button.dataset.scope==='host'?'host':'client'; msg('settings-scope',{scope}); paintWorkspace(); return; }
+  if(action==='host-tab') { hostTab=button.dataset.tab||'security'; paintWorkspace(); return; }
+  if(action==='host-toggle-pwd') { hostPwdRevealed=!hostPwdRevealed; paintWorkspace(); return; }
+  if(action==='host-save-pwd') { msg('host-settings-action',{cmd:'set-password',value:hostPwdDraft}); hostPwdDraft=''; hostPwdRevealed=false; seen.delete($('#p-home-content')); paintWorkspace(); return; }
   if(action==='reset-engine' || action==='pick-engine') {
     window._plForceSyncEnginePath = true;
     if(action==='reset-engine' && streamDraft) streamDraft.enginePath = state.stream?.enginePath || '';
-    seen.delete($('#p-modal-content'));
-    if(action==='reset-engine') modal();
+    seen.delete($('#p-home-content'));
+    if(action==='reset-engine') paintWorkspace();
     msg(action,{});
     return;
   }
@@ -1071,7 +1116,7 @@ document.addEventListener('change', event => {
   if(event.target.id==='p-host-port-custom') {
     hostPortCustom = event.target.checked;
     if(!hostPortCustom) msg('host-settings-action', { cmd: 'save-host-port', value: '', flag: false });
-    modal();
+    paintWorkspace();
     return;
   }
   if(event.target.id==='p-host-lang-select') {
@@ -1088,7 +1133,7 @@ document.addEventListener('change', event => {
   if(event.target.id==='p-custom-port-enabled') {
     customPortEnabled=event.target.checked;
     if(!customPortEnabled) msg('save-custom-port',{enabled:false,port:''});
-    modal();
+    paintWorkspace();
     return;
   }
   const key=event.target.dataset.setting;

@@ -520,7 +520,7 @@ fn embedded_macos_matte_html_contains_all_canonical_icons_and_theme() {
     let val: Value = serde_json::to_value(&ctrl.state).unwrap();
     for key in [
         "selected", "devices", "busy", "connecting", "status", "error", "toast", "modal",
-        "menu", "settingsScope", "settingsTab", "hostTab", "formError", "inputAddress",
+        "activeView", "menu", "settingsScope", "settingsTab", "hostTab", "formError", "inputAddress",
         "inputRevision", "discovered", "history", "prompt", "routes", "displays",
         "appsVerified", "appsError", "apps", "version", "appStore", "theme", "transparent",
         "reducedMotion", "isMac", "machineName", "defaultPort", "customPort",
@@ -530,7 +530,89 @@ fn embedded_macos_matte_html_contains_all_canonical_icons_and_theme() {
         assert!(val.get(key).is_some(), "AppleAppState missing top-level Matte key `{key}`");
     }
     assert_eq!(val["isMac"], Value::Bool(true));
+    assert_eq!(val["activeView"], Value::String("home".into()));
     assert!(val["selected"].is_object());
+}
+
+#[test]
+fn plan_b_ide_glass_tokens_cockpit_and_toast_invariants_hold() {
+    let html = piulink_apple_app::markup::build_macos_matte_html().unwrap();
+
+    // 1. Plan B L0-L4 IDE glass elevation & semantic color tokens
+    for token in [
+        "#0E151B",
+        "#16222B",
+        "rgba(24, 32, 38, 0.74)",
+        "--pl-l1-blur: 32px",
+        "rgba(255, 255, 255, 0.14)",
+        "rgba(255, 255, 255, 0.72)",
+        "#234B53",
+        "rgba(22, 30, 36, 0.78)",
+        "--pl-l2-blur: 36px",
+        "rgba(28, 37, 44, 0.88)",
+        "--pl-l3-blur: 28px",
+        "rgba(20, 28, 34, 0.72)",
+        "--pl-l4-blur: 20px",
+        "#8EC5D0",
+        "#F1F5F9",
+        "#8DA1B0",
+        "#4ADE80",
+        "#FBBF24",
+        "#F87171",
+    ] {
+        assert!(html.contains(token), "missing Plan B token `{token}`");
+    }
+
+    // 2. Preserved desktop top bar, bottom eco bar, Bento cockpit, responsive breakpoints,
+    //    unified update wording, 2.2s top toast pill, and NO 高级控制台 button.
+    for required in [
+        "开源 · 关于",
+        "← 返回设备",
+        "默认端口 ",
+        "GitHub 开源",
+        "BUG 反馈群",
+        "博客与社媒",
+        "上传日志反馈",
+        "导出诊断 Skill",
+        "p-bento-grid",
+        "p-modal-drawer",
+        "max-width: 1120px",
+        "max-width: 1200px",
+        "@media (max-width: 920px)",
+        "整包统一更新",
+        "},2200)",
+    ] {
+        assert!(html.contains(required), "missing Plan B layout/UX requirement `{required}`");
+    }
+    assert!(
+        !html.contains("高级控制台"),
+        "Plan B forbids any standalone 高级控制台 button"
+    );
+
+    // 3. Seamless in-window Home <-> Host Bento Cockpit & non-interrupting live stream toast
+    let mut ctrl = AppleAppController::new(false);
+    seed_controller(&mut ctrl);
+    assert_eq!(ctrl.state.active_view, "home");
+
+    assert!(ctrl.dispatch_mac_action("host-settings", &json!({})).ok);
+    assert_eq!(ctrl.state.active_view, "host");
+    assert_eq!(ctrl.state.modal.as_deref(), Some("settings"));
+    assert_eq!(ctrl.state.settings_scope, "host");
+
+    assert!(ctrl.dispatch_mac_action("home-view", &json!({})).ok);
+    assert_eq!(ctrl.state.active_view, "home");
+    assert!(ctrl.state.modal.is_none());
+
+    assert!(ctrl.dispatch_mac_action("settings", &json!({})).ok);
+    assert_eq!(ctrl.state.active_view, "settings");
+    assert_eq!(ctrl.state.settings_scope, "client");
+
+    assert!(ctrl.dispatch_mac_action("live-drawer", &json!({})).ok);
+    assert_eq!(ctrl.state.modal.as_deref(), Some("live-stream"));
+    let hot = ctrl.dispatch_mac_action("live-apply-mode", &json!({ "mode": "2560x1440@120" }));
+    assert!(hot.ok);
+    assert_eq!(ctrl.state.modal.as_deref(), Some("live-stream"));
+    assert!(ctrl.state.toast.as_deref().unwrap_or("").contains("2560x1440"));
 }
 
 #[cfg(target_os = "macos")]
