@@ -55,6 +55,7 @@ pub struct PasteboardPromiseStageCache {
     own_change_count: AtomicI64,
     cancelled: Arc<AtomicBool>,
     active: Mutex<Option<CachedOfferState>>,
+    fulfill_lock: Mutex<()>,
 }
 
 impl PasteboardPromiseStageCache {
@@ -64,6 +65,7 @@ impl PasteboardPromiseStageCache {
             own_change_count: AtomicI64::new(-1),
             cancelled: Arc::new(AtomicBool::new(false)),
             active: Mutex::new(None),
+            fulfill_lock: Mutex::new(()),
         }
     }
 
@@ -141,6 +143,7 @@ impl PasteboardPromiseStageCache {
 
     /// Materializes the offer on first paste and returns cached top-level paths on subsequent pastes.
     pub fn fulfill_offer(&self, offer_id: u64) -> Result<Vec<PathBuf>, VirtualFileError> {
+        let _fulfill_guard = self.fulfill_lock.lock().unwrap_or_else(|p| p.into_inner());
         if self.cancelled.load(Ordering::Acquire) {
             return Err(VirtualFileError::Cancelled { file_index: 0 });
         }
@@ -641,12 +644,27 @@ mod objc_bridge {
     ) {
     }
 
+    #[repr(C)]
+    struct ObjcSuper {
+        receiver: ObjcId,
+        super_class: ObjcClass,
+    }
+
+    extern "C" {
+        fn objc_msgSendSuper(sup: *mut ObjcSuper, op: ObjcSel);
+    }
+
     unsafe extern "C" fn provider_dealloc(this: ObjcId, _cmd: ObjcSel) {
         let ivar = &mut *(object_getIndexedIvars(this).cast::<ProviderIvar>());
         if !ivar.state.is_null() {
             drop(Box::from_raw(ivar.state));
             ivar.state = ptr::null_mut();
         }
+        let mut sup = ObjcSuper {
+            receiver: this,
+            super_class: cls(b"NSObject\0"),
+        };
+        objc_msgSendSuper(&mut sup, sel(b"dealloc\0"));
     }
 
     fn ensure_provider_class() -> ObjcClass {
@@ -727,6 +745,7 @@ mod objc_bridge {
                 let _ = msg2(item, sel(b"setData:forType:\0"), empty_data, transient_type);
                 let _ = msg2(item, sel(b"setData:forType:\0"), empty_data, origin_type);
                 let _ = msg1(arr, sel(b"addObject:\0"), item);
+                let _ = msg0(item, sel(b"release\0"));
                 item_ptrs.push(item as usize);
             }
 
@@ -913,6 +932,76 @@ mod tests {
 
         let res = handle.join().expect("fulfill_offer thread joined");
         assert!(matches!(res, Err(VirtualFileError::Cancelled { .. })), "{res:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_fulfill_offer_serializes_and_fetches_once() {
+        use std::sync::{atomic::AtomicUsize, Barrier};
+
+        struct CountingDelayedReader {
+            calls: AtomicUsize,
+            payload: Vec<u8>,
+        }
+
+        impl RangeReader for CountingDelayedReader {
+            fn read_range(
+                &self,
+                _file_index: usize,
+                offset: u64,
+                length: usize,
+            ) -> Result<Vec<u8>, VirtualFileError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(40));
+                let start = (offset as usize).min(self.payload.len());
+                let end = start.saturating_add(length).min(self.payload.len());
+                Ok(self.payload[start..end].to_vec())
+            }
+
+            fn cancel(&self, _file_index: usize) {}
+        }
+
+        let root = std::env::temp_dir().join(format!("piulink-pb-conc-{}", Uuid::new_v4().simple()));
+        let cache = Arc::new(PasteboardPromiseStageCache::new(root.clone()));
+        let payload = b"hello-pasteboard-concurrent-payload".to_vec();
+        let reader = Arc::new(CountingDelayedReader {
+            calls: AtomicUsize::new(0),
+            payload: payload.clone(),
+        });
+        let entries = vec![PasteboardPromiseTreeEntry {
+            relative_path: "doc.txt".to_string(),
+            is_dir: false,
+            size_bytes: payload.len() as u64,
+            modified_unix_secs: None,
+            source_file_index: Some(0),
+        }];
+        cache
+            .install_offer(99, vec!["doc.txt".to_string()], entries, Arc::clone(&reader) as Arc<dyn RangeReader>)
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let cache_c = Arc::clone(&cache);
+            let barrier_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier_c.wait();
+                cache_c.fulfill_offer(99)
+            }));
+        }
+
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.join().unwrap().expect("concurrent fulfill_offer must succeed"));
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[1], results[2]);
+        assert_eq!(fs::read(&results[0][0]).unwrap(), payload);
+        assert_eq!(
+            reader.calls.load(Ordering::SeqCst),
+            1,
+            "file must be fetched only once across concurrent callers"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

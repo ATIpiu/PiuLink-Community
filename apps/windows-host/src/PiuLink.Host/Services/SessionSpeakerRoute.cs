@@ -13,30 +13,27 @@ internal sealed record SessionSpeakerRoute(Dictionary<Role, string> Original)
     {
         using var devices = new MMDeviceEnumerator();
         var original = new Dictionary<Role, string>();
+        var sawVirtual = false;
         foreach (var role in Roles)
         {
             try
             {
                 using var endpoint = devices.GetDefaultAudioEndpoint(DataFlow.Render, role);
-                if (!string.IsNullOrWhiteSpace(endpoint.ID))
+                if (string.IsNullOrWhiteSpace(endpoint.ID)) continue;
+                if (IsVirtualSpeakerName(endpoint.FriendlyName))
                 {
-                    original.Add(role, endpoint.ID);
+                    sawVirtual = true;
+                    continue;
                 }
+                original.Add(role, endpoint.ID);
             }
             catch (COMException e) when (e.HResult == unchecked((int)0x80070490)) { /* No default yet. */ }
         }
-        return original.Count == 0 ? null : new(original);
+        return original.Count == 0 && !sawVirtual ? null : new(original);
     }
 
-    internal static bool IsVirtualSpeakerName(string? name)
-    {
-        if (string.IsNullOrWhiteSpace(name)) return false;
-        return name.Contains("Steam Streaming Speakers", StringComparison.OrdinalIgnoreCase) ||
-               name.Contains("SteamStreamingSpeakers", StringComparison.OrdinalIgnoreCase) ||
-               name.Contains("PiuLink", StringComparison.OrdinalIgnoreCase) ||
-               name.Contains("VB-Audio", StringComparison.OrdinalIgnoreCase) ||
-               name.Contains("Virtual", StringComparison.OrdinalIgnoreCase);
-    }
+    internal static bool IsVirtualSpeakerName(string? name) =>
+        SpeakerRestorePolicy.IsVirtualSpeakerName(name);
 
     internal bool Restore(TimeSpan? waitBudget = null, TimeSpan? pollInterval = null)
     {
@@ -44,7 +41,7 @@ internal sealed record SessionSpeakerRoute(Dictionary<Role, string> Original)
         var policy = CreatePolicy();
         try
         {
-            return SpeakerRestorePolicy.RestoreRoles(
+            var restoredOriginal = SpeakerRestorePolicy.RestoreRoles(
                 Original,
                 role =>
                 {
@@ -87,11 +84,55 @@ internal sealed record SessionSpeakerRoute(Dictionary<Role, string> Original)
                 },
                 waitBudget,
                 pollInterval);
+
+            var restoredFallback = SpeakerRestorePolicy.RestoreVirtualSpeakerFallbacks(
+                Roles,
+                role =>
+                {
+                    try
+                    {
+                        using var current = devices.GetDefaultAudioEndpoint(DataFlow.Render, role);
+                        return (current.ID, current.FriendlyName);
+                    }
+                    catch (COMException e) when (e.HResult == unchecked((int)0x80070490)) { return (null, null); }
+                },
+                () => FindFirstActivePhysicalSpeakerId(devices),
+                (id, role) =>
+                {
+                    try
+                    {
+                        Marshal.ThrowExceptionForHR(policy.SetDefaultEndpoint(id, role));
+                        return true;
+                    }
+                    catch (COMException)
+                    {
+                        return false;
+                    }
+                });
+
+            return restoredOriginal && restoredFallback;
         }
         finally
         {
             Marshal.ReleaseComObject(policy);
         }
+    }
+
+    private static string? FindFirstActivePhysicalSpeakerId(MMDeviceEnumerator devices)
+    {
+        try
+        {
+            foreach (var candidate in devices.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+            {
+                using (candidate)
+                {
+                    if (!string.IsNullOrWhiteSpace(candidate.ID) && !IsVirtualSpeakerName(candidate.FriendlyName))
+                        return candidate.ID;
+                }
+            }
+        }
+        catch (COMException) { }
+        return null;
     }
 
     private static IPolicyConfig CreatePolicy() => (IPolicyConfig)Activator.CreateInstance(Type.GetTypeFromCLSID(

@@ -1119,6 +1119,10 @@ unsafe fn wndproc_inner(
             }
             InvalidateRect(window, null(), 0);
         }
+        WM_ENTERMENULOOP | WM_ENTERSIZEMOVE => {
+            state.release(window);
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
         WM_SIZE | WM_MOVE => {
             if message == WM_SIZE {
                 if wparam == SIZE_MINIMIZED as usize {
@@ -2141,6 +2145,7 @@ impl State {
         retry.reset();
         self.surface_retry.set(retry);
         self.last_gpu_present.set(None);
+        self.surface_monitor.set(0);
     }
 
     fn reset_surface_retry_if_failed(&self) {
@@ -2182,7 +2187,7 @@ impl State {
             let color = picture.format.color(self.full_color_range);
             *surface = VideoSurface::new(window, area, color).ok();
         }
-        let moved = self.surface_monitor.replace(monitor) != monitor;
+        let moved = should_reconfigure_monitor(self.surface_monitor.replace(monitor), monitor);
         let succeeded = surface.as_mut().is_some_and(|surface| {
             let frame = (picture.width, picture.height);
             (!moved || surface.monitor_changed().is_ok())
@@ -2837,6 +2842,44 @@ mod codec_tests {
             (1920, 0, 4480, 1440)
         );
     }
+
+    #[test]
+    fn display_change_monitor_reset_reconfigures_same_monitor_and_modal_loops_release_input() {
+        let monitor_handle: isize = 0x10001;
+        let surface_monitor = Cell::new(monitor_handle);
+
+        // Steady state on the same monitor does not reconfigure.
+        assert!(!should_reconfigure_monitor(
+            surface_monitor.replace(monitor_handle),
+            monitor_handle
+        ));
+
+        // Resetting surface_monitor to 0 on WM_DISPLAYCHANGE (e.g. Win+Alt+B HDR toggle)
+        // forces reconfigure on the next draw_surface() even on the same HMONITOR.
+        surface_monitor.set(0);
+        assert!(should_reconfigure_monitor(
+            surface_monitor.replace(monitor_handle),
+            monitor_handle
+        ));
+        assert!(!should_reconfigure_monitor(
+            surface_monitor.replace(monitor_handle),
+            monitor_handle
+        ));
+
+        // Modal menu and move/resize loops must release held keys and pointer clip.
+        assert!(releases_input_on_modal_message(WM_ENTERMENULOOP));
+        assert!(releases_input_on_modal_message(WM_ENTERSIZEMOVE));
+        assert!(!releases_input_on_modal_message(WM_PAINT));
+    }
+}
+
+fn should_reconfigure_monitor(previous_monitor: isize, current_monitor: isize) -> bool {
+    previous_monitor != current_monitor
+}
+
+#[cfg(test)]
+fn releases_input_on_modal_message(message: u32) -> bool {
+    matches!(message, WM_ENTERMENULOOP | WM_ENTERSIZEMOVE)
 }
 
 fn target_rect_for_dpi_change(

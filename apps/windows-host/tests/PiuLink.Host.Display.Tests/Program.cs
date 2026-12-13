@@ -573,6 +573,46 @@ Console.WriteLine("PASS speaker restoration waits for HDMI/DP re-enumeration and
 }
 Console.WriteLine("PASS maximized window gather/restore transition and visible-rect verification");
 
+// Virtual speaker/microphone fallback regression tests:
+{
+    Require(SpeakerRestorePolicy.IsVirtualSpeakerName("Steam Streaming Speakers") &&
+            SpeakerRestorePolicy.IsVirtualSpeakerName("Speakers (PiuLink Virtual Audio)") &&
+            SpeakerRestorePolicy.IsVirtualSpeakerName("CABLE Input (VB-Audio Virtual Cable)") &&
+            !SpeakerRestorePolicy.IsVirtualSpeakerName("Speakers (Realtek(R) Audio)"),
+        "Virtual speaker name classification mismatch");
+
+    // Current default stuck on virtual speaker after unplugged original -> switches to active physical speaker.
+    var fallbackWrites = new List<(string Role, string Id)>();
+    var fallbackOk = SpeakerRestorePolicy.RestoreVirtualSpeakerFallbacks(
+        new[] { "Console", "Multimedia", "Communications" },
+        role => role == "Communications"
+            ? ("usb-headset", "Headset Earphone (USB Audio)")
+            : ("steam-virt", "Steam Streaming Speakers"),
+        () => "realtek-spk",
+        (id, role) => { fallbackWrites.Add((role, id)); return true; });
+    Require(fallbackOk &&
+            fallbackWrites.Count == 2 &&
+            fallbackWrites[0] == ("Console", "realtek-spk") &&
+            fallbackWrites[1] == ("Multimedia", "realtek-spk"),
+        "Virtual speaker fallback must switch virtual default roles to first active physical speaker");
+
+    // Microphone restore resolution:
+    // 1. Active original physical mic is restored.
+    Require(SpeakerRestorePolicy.ResolveMicrophoneRestoreEndpoint("piulink-mic", "usb-mic", true, "realtek-mic") == "usb-mic",
+        "Active original microphone must be restored first");
+    // 2. Unplugged original mic falls back to first active physical mic.
+    Require(SpeakerRestorePolicy.ResolveMicrophoneRestoreEndpoint("piulink-mic", "usb-mic", false, "realtek-mic") == "realtek-mic",
+        "Unplugged original microphone must fall back to active physical microphone");
+    // 3. Prior-crash virtual default (null or equal to virtualEndpoint) falls back to active physical mic.
+    Require(SpeakerRestorePolicy.ResolveMicrophoneRestoreEndpoint("piulink-mic", null, false, "realtek-mic") == "realtek-mic" &&
+            SpeakerRestorePolicy.ResolveMicrophoneRestoreEndpoint("piulink-mic", "piulink-mic", true, "realtek-mic") == "realtek-mic",
+        "Prior-crash virtual microphone default must fall back to active physical microphone");
+    // 4. Returns null cleanly when no physical mic exists.
+    Require(SpeakerRestorePolicy.ResolveMicrophoneRestoreEndpoint("piulink-mic", "usb-mic", false, null) is null,
+        "Should return null when neither original nor fallback physical microphone is active");
+}
+Console.WriteLine("PASS virtual speaker and microphone fallback restoration");
+
 internal static class DpiProbe
 {
     [DllImport("user32.dll")]

@@ -79,6 +79,68 @@ internal static class SpeakerRestorePolicy
     internal static readonly TimeSpan DefaultWaitBudget = TimeSpan.FromSeconds(3);
     internal static readonly TimeSpan DefaultPollInterval = TimeSpan.FromMilliseconds(250);
 
+    internal static bool IsVirtualSpeakerName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        return name.Contains("Steam Streaming Speakers", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("SteamStreamingSpeakers", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("PiuLink", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("VB-Audio", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("Virtual", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool RestoreVirtualSpeakerFallbacks<TRole>(
+        IReadOnlyList<TRole> roles,
+        Func<TRole, (string? Id, string? Name)> getCurrentDefault,
+        Func<string?> findFirstActivePhysicalId,
+        Func<string, TRole, bool> setDefaultEndpoint)
+        where TRole : notnull
+    {
+        string? cachedFallback = null;
+        var fallbackResolved = false;
+        var allOk = true;
+        foreach (var role in roles)
+        {
+            var (currentId, currentName) = getCurrentDefault(role);
+            if (!IsVirtualSpeakerName(currentName)) continue;
+            if (!fallbackResolved)
+            {
+                cachedFallback = findFirstActivePhysicalId();
+                fallbackResolved = true;
+            }
+            if (string.IsNullOrWhiteSpace(cachedFallback) ||
+                string.Equals(cachedFallback, currentId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (!setDefaultEndpoint(cachedFallback, role))
+                allOk = false;
+        }
+        return allOk;
+    }
+
+    internal static string? ResolveMicrophoneRestoreEndpoint(
+        string virtualEndpoint,
+        string? originalId,
+        bool originalActive,
+        string? firstActivePhysicalId)
+    {
+        if (!string.IsNullOrWhiteSpace(originalId) &&
+            !string.Equals(originalId, virtualEndpoint, StringComparison.OrdinalIgnoreCase) &&
+            originalActive)
+        {
+            return originalId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(firstActivePhysicalId) &&
+            !string.Equals(firstActivePhysicalId, virtualEndpoint, StringComparison.OrdinalIgnoreCase))
+        {
+            return firstActivePhysicalId;
+        }
+
+        return null;
+    }
+
     /// <summary>
     /// Restores pre-stream default playback endpoints after physical displays are re-enabled.
     /// Waits up to <paramref name="waitBudget"/> for HDMI/DP audio endpoints to re-enumerate

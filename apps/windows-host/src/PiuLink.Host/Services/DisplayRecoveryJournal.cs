@@ -634,6 +634,16 @@ internal static class DisplayRecoveryJournal
             if (!DisplayTopologyService.IsPhysicalDesktopOnly() && DisplayTopologyService.HasAvailablePhysicalDisplay())
                 DisplayTopologyService.RestoreAvailablePhysicalDisplays();
             if (!DisplayTopologyService.IsPhysicalDesktopOnly()) throw new IOException("Windows 未确认物理桌面恢复。");
+            if (VirtualDisplayControlService.IsBundledAdapter() &&
+                DisplayTopologyService.CanDisableManagedVirtualDisplay(ManagedVirtualAdapterInstance)) {
+                try {
+                    var hasManagedTargets = DisplayTopologyService.ManagedVirtualTargets(ManagedVirtualAdapterInstance).Length > 0;
+                    var managedEnabled = hasManagedTargets ||
+                        (await api.ManagedVirtualDisplayAsync("status", credential.Username, credential.Secret, CancellationToken.None)).Enabled;
+                    if (managedEnabled)
+                        await RestoreManagedDriverAsync(api, credential);
+                } catch { }
+            }
         }
         return "桌面恢复完成。";
     }
@@ -692,17 +702,13 @@ internal static class DisplayRecoveryJournal
                 if (active == true) {
                     wasStreaming = true;
                     disconnectedSince = null;
-                    if (entry.Phase == "Ready" || entry.Speaker == null || (oneStream && entry.Phase == "Streaming" && entry.Microphone == null && VirtualMicrophoneDevice.HasNativeDriver)) {
+                    if (entry.Phase == "Ready" || (oneStream && entry.Phase == "Streaming" && entry.Microphone == null && VirtualMicrophoneDevice.HasNativeDriver)) {
                         try {
                             using var writer = new FileStream(Path.Combine(DirectoryPath, "recovery.lock"), FileMode.OpenOrCreate,
                                 FileAccess.ReadWrite, FileShare.None);
                             var current = Read();
                             if (current?.RequestId == entry.RequestId && current.Phase is "Ready" or "Streaming") {
                                 if (current.Phase == "Ready") { current = current with { Phase = "Streaming" }; Save(current); }
-                                if (current.Speaker == null && TryCaptureSpeaker() is { } speaker) {
-                                    current = current with { Speaker = speaker };
-                                    Save(current);
-                                }
                                 if (oneStream && current.Microphone == null && VirtualMicrophoneDevice.HasNativeDriver)
                                     EnsureMicrophone(current);
                             }
@@ -744,9 +750,18 @@ internal static class DisplayRecoveryJournal
                                         !DisplayTopologyService.CanSkipRestore(current.Desktop, false, DisplayTopologyService.CaptureDesktop)) {
                                         DisplayTopologyService.RestoreDesktop(current.Desktop, forceRedrive: current.RequiresDesktopRedrive());
                                     }
+                                    try { current.Microphone?.Switch(restore: true); }
+                                    catch (Exception error) when (error is System.Runtime.InteropServices.COMException or InvalidOperationException or IOException) { }
+                                    try { current.Speaker?.Restore(TimeSpan.FromMilliseconds(500)); }
+                                    catch (Exception error) when (error is System.Runtime.InteropServices.COMException or InvalidOperationException or IOException) { }
                                 })) {
                                     faultAttempts = 2;
                                     nextFaultRetry = DateTimeOffset.UtcNow.AddSeconds(30);
+                                } else if (faultedEntry.ManagedVirtual is { InitiallyEnabled: false, DriverRestored: false } &&
+                                           credential != null &&
+                                           DisplayTopologyService.CanDisableManagedVirtualDisplay(ManagedVirtualAdapterInstance)) {
+                                    try { await RestoreManagedDriverAsync(api, credential); }
+                                    catch { }
                                 }
                             } else {
                                 nextFaultRetry = DateTimeOffset.UtcNow.AddSeconds(faultAttempts switch { 1 => 10, 2 => 30, _ => 60 });
