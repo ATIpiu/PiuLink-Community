@@ -49,7 +49,7 @@
     <color name="plan_b_stream_control_pressed">#24FFFFFF</color>
     <color name="plan_b_stream_hairline">#12FFFFFF</color>
     <color name="plan_b_stream_text_primary">#F1F5F9</color>
-    <color name="plan_b_stream_text_secondary">#8DA1B0</color>
+    <color name="plan_b_stream_text_secondary">#B8CBD9</color>
     <color name="plan_b_stream_ok">#4ADE80</color>
     <color name="plan_b_stream_ok_bg">#244ADE80</color>
     <color name="plan_b_stream_warn">#FBBF24</color>

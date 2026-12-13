@@ -231,6 +231,7 @@ struct ActiveDisplayLease {
 pub struct CompanionContext {
     pub host_fingerprint: String,
     pub authority: Option<Arc<Mutex<DeviceAccessAuthority>>>,
+    pub paired_state_path: Option<std::path::PathBuf>,
     pub recovery: Option<DisplayRecoveryJournal>,
     pub file_transfer: Option<FileTransferManager>,
     pub ssh: Option<SshManager>,
@@ -256,6 +257,7 @@ impl CompanionContext {
         Self {
             host_fingerprint: host_fingerprint.into(),
             authority: None,
+            paired_state_path: None,
             recovery: None,
             file_transfer: None,
             ssh: None,
@@ -297,6 +299,11 @@ impl CompanionContext {
         self
     }
 
+    pub fn with_paired_state_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.paired_state_path = Some(path.into());
+        self
+    }
+
     pub fn with_recovery(mut self, recovery: DisplayRecoveryJournal) -> Self {
         self.recovery = Some(recovery);
         self
@@ -319,15 +326,51 @@ impl CompanionContext {
         self
     }
 
-    fn is_paired_peer(&self, fingerprint: &str) -> bool {
-        let Some(auth) = &self.authority else {
+    fn is_paired_in_state_json(&self, fingerprint: &str) -> bool {
+        let Some(path) = &self.paired_state_path else {
             return false;
         };
-        let guard = auth.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .devices()
-            .iter()
-            .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(fingerprint))
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        let Some(devices) = json
+            .get("root")
+            .and_then(|r| r.get("named_devices"))
+            .and_then(|d| d.as_array())
+        else {
+            return false;
+        };
+        for dev in devices {
+            let Some(pem) = dev.get("cert").and_then(|c| c.as_str()) else {
+                continue;
+            };
+            let mut cursor = std::io::Cursor::new(pem.as_bytes());
+            let first_cert = rustls_pemfile::certs(&mut cursor).next();
+            if let Some(Ok(cert)) = first_cert {
+                if compute_cert_sha256_upper(&cert).eq_ignore_ascii_case(fingerprint) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn is_paired_peer(&self, fingerprint: &str) -> bool {
+        if let Some(auth) = &self.authority {
+            let mut guard = auth.lock().unwrap_or_else(|e| e.into_inner());
+            guard.reload_from_disk();
+            if let Some(existing) = guard
+                .devices()
+                .iter()
+                .find(|d| d.fingerprint.eq_ignore_ascii_case(fingerprint))
+            {
+                return existing.trusted;
+            }
+        }
+        self.is_paired_in_state_json(fingerprint)
     }
 }
 
@@ -587,9 +630,18 @@ fn handle_device_access_tls<S: Read + Write>(
         let already_trusted = {
             let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
             auth.reload_from_disk();
-            auth.devices()
+            if let Some(existing) = auth
+                .devices()
                 .iter()
-                .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(&peer_fp))
+                .find(|d| d.fingerprint.eq_ignore_ascii_case(&peer_fp))
+            {
+                existing.trusted
+            } else if ctx.is_paired_in_state_json(&peer_fp) {
+                let _ = auth.register_device(&peer_fp, device_name, true);
+                true
+            } else {
+                false
+            }
         };
         if already_trusted {
             ("Authorized", "trusted", Some(permit_hex))

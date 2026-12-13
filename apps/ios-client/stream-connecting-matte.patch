@@ -71,7 +71,7 @@
      _tipLabel.textAlignment = NSTextAlignmentCenter;
      _tipLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height * 0.9);
 +#else
-+    [_tipLabel setText:@"  从右侧边缘轻扫打开串流菜单  "];
++    [_tipLabel setText:@"  从左侧边缘轻扫打开串流菜单  "];
 +    _tipLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
 +    _tipLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.78];
 +    _tipLabel.textAlignment = NSTextAlignmentCenter;
@@ -84,7 +84,7 @@
      
      _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
                                              renderView:_streamView
-@@ -279,16 +299,83 @@
+@@ -279,16 +299,82 @@
      }
  #endif
  
@@ -95,7 +95,6 @@
 -#if !TARGET_OS_TV
 +#else
 +    [self installMatteConnectingOverlay];
-+    _exitSwipeRecognizer.edges = UIRectEdgeRight;
      _streamMenuWarnings = YES;
      [self installStreamMenu];
  #endif
@@ -169,7 +168,7 @@
  - (void)insertAbsoluteStreamScrollView {
      _scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
      _scrollView.panGestureRecognizer.minimumNumberOfTouches = 2;
-@@ -1560,10 +1647,6 @@
+@@ -1560,10 +1646,6 @@
      [self layoutStreamViewport];
      _streamMenuBackground.frame = _streamMenuPanel.bounds;
      CGFloat midX = CGRectGetMidX(self.view.bounds);
@@ -180,7 +179,7 @@
      if (_overlayView && !_overlayView.hidden) {
          _overlayView.center = CGPointMake(midX, _overlayView.frame.size.height / 2);
      }
-@@ -1794,6 +1877,9 @@
+@@ -1794,6 +1876,9 @@
          // the first frame of video.
          strongSelf->_stageLabel.hidden = YES;
          strongSelf->_tipLabel.hidden = YES;
@@ -190,7 +189,7 @@
          
  #if !TARGET_OS_TV
          strongSelf->_streamMenuReady = YES;
-@@ -1919,8 +2005,10 @@
+@@ -1919,8 +2004,10 @@
          NSString* lowerCase = [NSString stringWithFormat:@"%s in progress...", stageName];
          NSString* titleCase = [[[lowerCase substringToIndex:1] uppercaseString] stringByAppendingString:[lowerCase substringFromIndex:1]];
          [self->_stageLabel setText:titleCase];
@@ -201,7 +200,7 @@
      });
  }
  
-@@ -2096,6 +2184,10 @@
+@@ -2096,6 +2183,10 @@
      [self prepareStreamPictureInPicture:NO];
  #endif
      [_spinner stopAnimating];

@@ -18,7 +18,7 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 -    preferredWidth.priority = UILayoutPriorityDefaultHigh;
 +    preferredWidth.priority = UILayoutPriorityRequired - 1;
      [NSLayoutConstraint activateConstraints:@[
-         [_streamMenuHandle.rightAnchor constraintEqualToAnchor:safe.rightAnchor],
+         [_streamMenuHandle.leftAnchor constraintEqualToAnchor:safe.leftAnchor],
          [_streamMenuHandle.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
 diff --git a/Limelight/Network/DiscoveryWorker.m b/Limelight/Network/DiscoveryWorker.m
 --- a/Limelight/Network/DiscoveryWorker.m

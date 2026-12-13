@@ -547,13 +547,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             addStreamMenuButton(streamMenuPage(StreamMenuTab.INPUT), R.drawable.ic_shortcut_keys,
                     R.string.shortcut_rail_open, view -> shortcutRailTrigger.performClick());
         }
-        View decorView = getWindow().getDecorView();
-        decorView.post(this::applyResponsiveStreamOverlayLayout);
-        decorView.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
-                applyResponsiveStreamOverlayLayout();
-            }
-        });
+        getWindow().getDecorView().post(this::applyResponsiveStreamOverlayLayout);
         streamOverlayScrim = findViewById(R.id.streamOverlayScrim);
         streamOverlayScrim.setOnClickListener(view -> {
             releaseActiveShortcutRailChord();
@@ -1057,7 +1051,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             }
         }
 
-        getWindow().getDecorView().post(this::applyResponsiveStreamOverlayLayout);
     }
 
     @TargetApi(Build.VERSION_CODES.O)
@@ -2157,7 +2150,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             return true;
         }
 
-        if (shortcutRailOpen && (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
+        if (shortcutRailOpen && (keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
                 keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE || gamepadBack)) {
             if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
                 if (gamepadBack) {
@@ -2726,16 +2719,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void sizeEdgeControl(View view, int width, int height, int y, int inset, boolean right, int windowHeight) {
-        if (view == null) return;
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) view.getLayoutParams();
         params.width = dpToPixels(width);
         params.height = dpToPixels(height);
-        params.gravity = android.view.Gravity.TOP | (right ? android.view.Gravity.RIGHT : android.view.Gravity.LEFT);
+        params.gravity = android.view.Gravity.TOP | (right ? android.view.Gravity.END : android.view.Gravity.LEFT);
         params.topMargin = Math.max(0, windowHeight - params.height) * y / 100;
-        params.setMarginStart(0);
-        params.setMarginEnd(0);
-        params.leftMargin = right ? 0 : dpToPixels(inset);
-        params.rightMargin = right ? dpToPixels(inset) : 0;
+        if (right) params.setMarginEnd(dpToPixels(inset));
+        else params.leftMargin = dpToPixels(inset);
         view.setLayoutParams(params);
     }
 
@@ -2748,65 +2738,24 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         bar.bottomMargin = dpToPixels(StreamLayout.BAR_BOTTOM.read(layoutPrefs));
         bottomShortcutBar.setLayoutParams(bar);
         sizeEdgeControl(streamMenuHandle, StreamLayout.LEFT_WIDTH.read(layoutPrefs), StreamLayout.LEFT_HEIGHT.read(layoutPrefs),
-                StreamLayout.LEFT_Y.read(layoutPrefs), StreamLayout.LEFT_INSET.read(layoutPrefs), true, height);
+                StreamLayout.LEFT_Y.read(layoutPrefs), StreamLayout.LEFT_INSET.read(layoutPrefs), false, height);
         LinearLayout dock = findViewById(R.id.streamQuickDock);
         if (dock == null) return;
         int buttonHeight = StreamLayout.RIGHT_HEIGHT.read(layoutPrefs);
         int buttonWidth = StreamLayout.RIGHT_WIDTH.read(layoutPrefs);
         sizeEdgeControl(dock, buttonWidth, buttonHeight, StreamLayout.RIGHT_Y.read(layoutPrefs),
-                StreamLayout.RIGHT_INSET.read(layoutPrefs), false, height);
+                StreamLayout.RIGHT_INSET.read(layoutPrefs), true, height);
         View keyboard = findViewById(R.id.quickStreamKeyboard);
         keyboard.setLayoutParams(new LinearLayout.LayoutParams(-1, dpToPixels(buttonHeight)));
         int padding = dpToPixels(Math.min(buttonHeight, buttonWidth) / 4);
         keyboard.setPadding(padding, padding, padding, padding);
     }
 
-    private void updateStreamMenuPanelLayout(int containerWidth, int containerHeight) {
-        if (streamMenuPanel == null || containerWidth <= 0 || containerHeight <= 0) return;
-        int rightCutoutInset = 0;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            android.view.WindowInsets rootInsets = getWindow().getDecorView().getRootWindowInsets();
-            if (rootInsets != null) {
-                rightCutoutInset = rootInsets.getInsets(android.view.WindowInsets.Type.displayCutout()).right;
-            }
-        }
-        int drawerMargin = dpToPixels(14);
-        int rightMargin = drawerMargin + rightCutoutInset;
-        int availableWidth = Math.max(1, containerWidth - rightCutoutInset);
-        boolean isTablet = getResources().getConfiguration().smallestScreenWidthDp >= 600;
-        float drawerRatio = isTablet ? 0.34f : 0.46f;
-        int drawerWidth = Math.min(Math.max(1, availableWidth - drawerMargin * 2),
-                clampPixels(Math.round(availableWidth * drawerRatio),
-                        dpToPixels(isTablet ? 320 : 288),
-                        dpToPixels(isTablet ? 420 : 380)));
-
-        FrameLayout.LayoutParams drawerParams = (FrameLayout.LayoutParams)
-                streamMenuPanel.getLayoutParams();
-        drawerParams.gravity = android.view.Gravity.RIGHT | android.view.Gravity.CENTER_VERTICAL;
-        drawerParams.width = drawerWidth;
-        drawerParams.height = FrameLayout.LayoutParams.MATCH_PARENT;
-        drawerParams.topMargin = drawerMargin;
-        drawerParams.bottomMargin = drawerMargin;
-        drawerParams.setMarginStart(0);
-        drawerParams.setMarginEnd(rightMargin);
-        drawerParams.leftMargin = 0;
-        drawerParams.rightMargin = rightMargin;
-        streamMenuPanel.setLayoutParams(drawerParams);
-
-        int drawerInset = clampPixels(Math.round(drawerWidth * 0.045f),
-                dpToPixels(12), dpToPixels(18));
-        streamMenuPanel.setPadding(drawerInset, dpToPixels(16), drawerInset, dpToPixels(14));
-        if (!streamMenuOpen) {
-            streamMenuPanel.setTranslationX(0f);
-        }
-    }
-
     private void applyResponsiveStreamOverlayLayout() {
         if (streamMenuPanel == null || shortcutRail == null) return;
         View decor = getWindow().getDecorView();
-        View container = streamMenuPanel.getParent() instanceof View ? (View) streamMenuPanel.getParent() : decor;
-        int windowWidth = container.getWidth() > 0 ? container.getWidth() : decor.getWidth();
-        int windowHeight = container.getHeight() > 0 ? container.getHeight() : decor.getHeight();
+        int windowWidth = decor.getWidth();
+        int windowHeight = decor.getHeight();
         if (windowWidth <= 0 || windowHeight <= 0) return;
         applyTouchLayout(windowWidth, windowHeight);
 
@@ -2823,25 +2772,38 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             performanceOverlayView.setLayoutParams(statsParams);
         }
 
-        updateStreamMenuPanelLayout(windowWidth, windowHeight);
-
+        boolean isTablet = getResources().getConfiguration().smallestScreenWidthDp >= 600;
+        int drawerMargin = dpToPixels(isTablet ? 16 : 12);
+        float drawerRatio = isTablet ? 0.42f : 0.46f;
+        int drawerWidth = Math.min(Math.max(1, windowWidth - drawerMargin * 2),
+                clampPixels(Math.round(windowWidth * drawerRatio),
+                        dpToPixels(isTablet ? 360 : 296),
+                        dpToPixels(isTablet ? 520 : 440)));
         int rightWidth = clampPixels(Math.round(windowWidth * 0.18f),
                 dpToPixels(150), dpToPixels(210));
         int verticalMargin = clampPixels(Math.round(windowHeight * 0.02f),
                 dpToPixels(6), dpToPixels(24));
 
-        FrameLayout.LayoutParams railParams = (FrameLayout.LayoutParams)
-                shortcutRail.getLayoutParams();
-        railParams.gravity = android.view.Gravity.LEFT | android.view.Gravity.CENTER_VERTICAL;
-        railParams.width = rightWidth;
-        railParams.topMargin = verticalMargin;
-        railParams.bottomMargin = verticalMargin;
-        railParams.setMarginStart(0);
-        railParams.setMarginEnd(0);
-        railParams.leftMargin = 0;
-        railParams.rightMargin = 0;
-        shortcutRail.setLayoutParams(railParams);
+        FrameLayout.LayoutParams drawerParams = (FrameLayout.LayoutParams)
+                streamMenuPanel.getLayoutParams();
+        drawerParams.gravity = android.view.Gravity.RIGHT | android.view.Gravity.CENTER_VERTICAL;
+        drawerParams.width = drawerWidth;
+        drawerParams.topMargin = drawerMargin;
+        drawerParams.bottomMargin = drawerMargin;
+        drawerParams.rightMargin = drawerMargin;
+        drawerParams.leftMargin = 0;
+        streamMenuPanel.setLayoutParams(drawerParams);
 
+        FrameLayout.LayoutParams rightParams = (FrameLayout.LayoutParams)
+                shortcutRail.getLayoutParams();
+        rightParams.width = rightWidth;
+        rightParams.topMargin = verticalMargin;
+        rightParams.bottomMargin = verticalMargin;
+        shortcutRail.setLayoutParams(rightParams);
+
+        int drawerInset = clampPixels(Math.round(drawerWidth * 0.045f),
+                dpToPixels(14), dpToPixels(20));
+        streamMenuPanel.setPadding(drawerInset, dpToPixels(16), drawerInset, dpToPixels(14));
         int rightInset = clampPixels(Math.round(rightWidth * 0.05f),
                 dpToPixels(6), dpToPixels(12));
         shortcutRail.setPadding(rightInset, dpToPixels(10), rightInset, dpToPixels(8));
@@ -3197,7 +3159,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     }, 80);
                 });
                 button.setOnKeyListener((view, keyCode, event) -> {
-                    if (isRemoteDpadEvent(event) && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT &&
+                    if (isRemoteDpadEvent(event) && keyCode == KeyEvent.KEYCODE_DPAD_LEFT &&
                             event.getAction() == KeyEvent.ACTION_DOWN) {
                         releaseActiveShortcutRailChord();
                         setShortcutRailOpen(false, true);
@@ -3603,14 +3565,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         LinearLayout row1 = new LinearLayout(this);
         row1.setOrientation(LinearLayout.HORIZONTAL);
-        row1.setWeightSum(2f);
         TextView keyboardTile = createStreamQuickTile(R.drawable.ic_stream_keyboard, R.string.stream_quick_tile_keyboard, view -> {
             setStreamMenuOpen(false, false);
             toggleKeyboard();
         });
         TextView displayTile = createStreamQuickTile(R.drawable.ic_computer, R.string.stream_quick_tile_display, view -> {
-            selectStreamMenuTab(StreamMenuTab.SCREEN, false);
-            revealStreamMonitors();
+            quickSwitchCapture(0, 0);
         });
         LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         leftLp.setMarginEnd(gap);
@@ -3620,7 +3580,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
-        row2.setWeightSum(2f);
         streamQuickPerfTile = createStreamQuickTile(R.drawable.ic_stream_stats, R.string.stream_quick_tile_perf, view ->
                 setPerformanceOverlayEnabled(!prefConfig.enablePerfOverlay));
         streamQuickTouchTile = createStreamQuickTile(R.drawable.ic_settings_touch,
@@ -3650,14 +3609,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         tile.setEllipsize(android.text.TextUtils.TruncateAt.END);
         tile.setGravity(android.view.Gravity.CENTER_VERTICAL | android.view.Gravity.START);
         tile.setMinHeight(dpToPixels(40));
-        tile.setMinWidth(0);
-        tile.setPaddingRelative(dpToPixels(10), dpToPixels(6), dpToPixels(10), dpToPixels(6));
+        tile.setPaddingRelative(dpToPixels(12), dpToPixels(6), dpToPixels(12), dpToPixels(6));
         tile.setBackgroundResource(R.drawable.bg_stream_action);
         tile.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
         android.graphics.drawable.Drawable icon = getDrawable(iconRes).mutate();
         icon.setTint(ContextCompat.getColor(this, R.color.plan_b_stream_accent));
         tile.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, null, null, null);
-        tile.setCompoundDrawablePadding(dpToPixels(6));
+        tile.setCompoundDrawablePadding(dpToPixels(8));
         tile.setClickable(true);
         tile.setFocusable(true);
         tile.setFocusableInTouchMode(false);
@@ -3699,18 +3657,16 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             slp.bottomMargin = dpToPixels(12);
             scroll.setLayoutParams(slp);
         }
-        tabs.setWeightSum(StreamMenuTab.values().length);
         for (StreamMenuTab tab : StreamMenuTab.values()) {
             TextView button = new TextView(this);
             button.setText(tab.label);
-            button.setTextSize(13f);
+            button.setTextSize(13.5f);
             button.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
             button.setSingleLine(true);
-            button.setEllipsize(android.text.TextUtils.TruncateAt.END);
             button.setGravity(android.view.Gravity.CENTER);
             button.setMinHeight(dpToPixels(38));
-            button.setMinWidth(0);
-            button.setPaddingRelative(dpToPixels(6), dpToPixels(4), dpToPixels(6), dpToPixels(4));
+            button.setMinWidth(dpToPixels(52));
+            button.setPaddingRelative(dpToPixels(10), dpToPixels(4), dpToPixels(10), dpToPixels(4));
             button.setFocusable(true);
             com.limelight.utils.FluidMotion.installPressSpring(button, 0.96f);
             button.setOnClickListener(view -> selectStreamMenuTab(tab, false));
@@ -4299,20 +4255,16 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     private void setStreamMenuOpen(boolean open, boolean animate) {
         if (isHidingOverlays || streamMenuPanel == null || streamMenuHandle == null || open == streamMenuOpen) return;
-        streamMenuPanel.animate().setListener(null).withEndAction(null).cancel();
+        streamMenuPanel.animate().cancel();
         streamMenuOpen = open;
+        if (open) { hidePcKeyboard(); refreshStreamBitrateLabel(); }
         if (open) {
-            applyResponsiveStreamOverlayLayout();
-            hidePcKeyboard();
-            refreshStreamBitrateLabel();
             releaseForwardedKeys();
             if (virtualKeyOverlay != null) virtualKeyOverlay.releaseAllInputs();
             streamView.invalidateInputSession();
         }
         syncKeyboardOwner();
-        int configuredWidth = streamMenuPanel.getLayoutParams() != null ? streamMenuPanel.getLayoutParams().width : 0;
-        int panelWidth = streamMenuPanel.getWidth() > 0 ? streamMenuPanel.getWidth() : configuredWidth;
-        int travel = (panelWidth > 0 ? panelWidth : dpToPixels(360)) + dpToPixels(24);
+        int travel = -((streamMenuPanel.getWidth() > 0 ? streamMenuPanel.getWidth() : dpToPixels(360)) + dpToPixels(24));
         android.view.animation.Interpolator drawerEase = Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
                 ? new android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)
                 : new DecelerateInterpolator();
@@ -4320,15 +4272,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             if (shortcutRailOpen) setShortcutRailOpen(false, false);
             streamMenuHandle.setVisibility(View.GONE);
             streamMenuPanel.setVisibility(View.VISIBLE);
-            if (animate) {
-                streamMenuPanel.setTranslationX(travel);
-                streamMenuPanel.animate().translationX(0f).setDuration(220)
-                        .setInterpolator(drawerEase)
-                        .withEndAction(() -> streamMenuPanel.setTranslationX(0f))
-                        .start();
-            } else {
-                streamMenuPanel.setTranslationX(0f);
-            }
+            streamMenuPanel.setTranslationX(animate ? travel : 0);
+            streamMenuPanel.animate().translationX(0).setDuration(animate ? 220 : 0)
+                    .setInterpolator(drawerEase).start();
             attachStreamDisplayControls();
             revealStreamMenuTab(!streamMenuPanel.isInTouchMode());
             updateStreamOverlayScrim();
@@ -4341,13 +4287,13 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             streamMenuPanel.animate().translationX(travel).setDuration(180)
                     .setInterpolator(drawerEase).withEndAction(() -> {
                         streamMenuPanel.setVisibility(View.GONE);
-                        streamMenuPanel.setTranslationX(0f);
+                        streamMenuPanel.setTranslationX(0);
                         if (!isHidingOverlays) streamMenuHandle.setVisibility(View.VISIBLE);
                     }).start();
         }
         else {
             streamMenuPanel.setVisibility(View.GONE);
-            streamMenuPanel.setTranslationX(0f);
+            streamMenuPanel.setTranslationX(0);
             if (!isHidingOverlays) streamMenuHandle.setVisibility(View.VISIBLE);
         }
         updateStreamOverlayScrim();
@@ -4621,17 +4567,17 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             return false;
         }
 
-        if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && streamMenuHandle != null &&
+        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && streamMenuHandle != null &&
                 !isHidingOverlays) {
-            LimeLog.info("Opening stream menu from DPAD right: device=" +
+            LimeLog.info("Opening stream menu from DPAD left: device=" +
                     event.getDeviceId() + " source=" + event.getSource());
             showStreamMenu();
             return true;
         }
-        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && shortcutRail != null &&
+        if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && shortcutRail != null &&
                 shortcutRailItems != null && shortcutRailItems.getChildCount() > 0 &&
                 !isHidingOverlays) {
-            LimeLog.info("Opening shortcut rail from DPAD left: device=" +
+            LimeLog.info("Opening shortcut rail from DPAD right: device=" +
                     event.getDeviceId() + " source=" + event.getSource());
             if (!shortcutRailOpen) {
                 setShortcutRailOpen(true, true);
@@ -4917,7 +4863,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (open) {
             shortcutRailHandle.setVisibility(View.GONE);
             shortcutRail.setVisibility(View.VISIBLE);
-            shortcutRail.setTranslationX(animate ? -travel : 0);
+            shortcutRail.setTranslationX(animate ? travel : 0);
             shortcutRail.animate()
                     .translationX(0)
                     .setDuration(animate ? 180 : 0)
@@ -4926,7 +4872,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         }
         else if (animate && shortcutRail.getVisibility() == View.VISIBLE) {
             shortcutRail.animate()
-                    .translationX(-travel)
+                    .translationX(travel)
                     .setDuration(160)
                     .setInterpolator(new DecelerateInterpolator())
                     .withEndAction(() -> {

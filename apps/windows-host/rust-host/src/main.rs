@@ -426,6 +426,7 @@ fn run() -> Result<()> {
     let bind_addr: SocketAddr = (bind_ip, companion_port).into();
     let mut companion_ctx = CompanionContext::new(host_fingerprint.clone())
         .with_authority(shared_authority.clone())
+        .with_paired_state_path(config.root_dir.join("state.json"))
         .with_recovery(recovery.clone())
         .with_file_transfer(ft_mgr.clone())
         .with_ssh(ssh_mgr)

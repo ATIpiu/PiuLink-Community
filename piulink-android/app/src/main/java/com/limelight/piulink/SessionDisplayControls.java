@@ -320,7 +320,7 @@ public final class SessionDisplayControls {
         only.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_ios_capsule_switch, 0);
         only.setCompoundDrawablePadding(dp(12));
         only.setBackgroundResource(R.drawable.bg_stream_action);
-        only.setTextColor(ContextCompat.getColor(activity, R.color.home_ink));
+        only.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_primary));
         only.setTextSize(14f);
         only.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         only.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
@@ -384,12 +384,12 @@ public final class SessionDisplayControls {
         nameView.setText(name);
         nameView.setTextSize(15.5f);
         nameView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        nameView.setTextColor(ContextCompat.getColor(activity, R.color.home_ink));
+        nameView.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_primary));
         TextView caption = new TextView(activity);
         caption.setText(current ? activity.getString(R.string.screen_current_caption, detail) : detail);
         caption.setTextSize(12.5f);
         caption.setPadding(0, dp(2), 0, 0);
-        caption.setTextColor(current ? 0xFFD4D8E4 : ContextCompat.getColor(activity, R.color.home_muted));
+        caption.setTextColor(current ? 0xFFE2ECF4 : ContextCompat.getColor(activity, R.color.plan_b_stream_text_secondary));
         text.addView(nameView);
         text.addView(caption);
         LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0, -2, 1);
@@ -933,7 +933,7 @@ public final class SessionDisplayControls {
     private void setChosen(Button button, boolean selected) {
         button.setSelected(selected);
         button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        button.setTextColor(ContextCompat.getColor(activity, selected ? R.color.piulink_on_accent : R.color.home_ink));
+        button.setTextColor(ContextCompat.getColor(activity, selected ? R.color.plan_b_stream_on_accent : R.color.plan_b_stream_text_primary));
         button.setBackgroundResource(selected ? R.drawable.bg_home_desktop : R.drawable.bg_home_add);
     }
 
@@ -973,7 +973,7 @@ public final class SessionDisplayControls {
     private void heading(LinearLayout parent, String text) {
         TextView heading = label(parent, text);
         heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        heading.setTextColor(ContextCompat.getColor(activity, R.color.home_ink));
+        heading.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_primary));
         if (android.os.Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
     }
 
@@ -984,7 +984,7 @@ public final class SessionDisplayControls {
     private TextView label(LinearLayout parent, String text) {
         TextView label = new TextView(activity);
         label.setText(text);
-        label.setTextColor(ContextCompat.getColor(activity, R.color.home_muted));
+        label.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_secondary));
         label.setTextSize(13);
         label.setPadding(dp(4), dp(6), dp(4), dp(10));
         parent.addView(label);
