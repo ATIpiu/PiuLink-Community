@@ -412,6 +412,7 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "piulink-client-core",
+ "piulink-matte-ui",
  "serde",
  "serde_json",
  "uuid",
@@ -432,6 +433,14 @@ dependencies = [
  "time",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "piulink-matte-ui"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

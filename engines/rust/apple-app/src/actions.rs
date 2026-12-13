@@ -270,13 +270,20 @@ impl AppleAppController {
                 action,
                 "save-new"
                     | "delete"
+                    | "remove"
                     | "save-remark"
                     | "save-address"
                     | "save-settings"
                     | "favorite"
+                    | "toggle-favorite"
                     | "connect"
                     | "open-app"
                     | "select-route"
+                    | "route-add"
+                    | "route-select"
+                    | "route-rename"
+                    | "delete-route"
+                    | "save-wake-mac"
                     | "select-display"
                     | "add-discovered"
                     | "use-discovered"
@@ -994,6 +1001,10 @@ impl AppleAppController {
                 DispatchResult::ok(action, "串流已连接。")
             }
             "disconnect-stream" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    rt.stop_stream();
+                }
                 self.state.live_stream.active = false;
                 self.state.live_stream.available = false;
                 if self.state.modal.as_deref() == Some("live-stream") {
@@ -1026,6 +1037,17 @@ impl AppleAppController {
                 DispatchResult::ok(action, "已完成局域网扫描。")
             }
             "refresh-apps" | "refresh-displays" => {
+                #[cfg(target_os = "macos")]
+                if action == "refresh-apps" {
+                    let selected = self.selected_device_mut().cloned();
+                    if let (Some(ref rt), Some(dev)) = (self.mac_rt.as_ref(), selected) {
+                        if let Ok(apps) = rt.refresh_apps(&dev) {
+                            if let Some(d) = self.selected_device_mut() {
+                                d.apps = apps;
+                            }
+                        }
+                    }
+                }
                 self.state.status = format!("已完成 {action}。");
                 DispatchResult::ok(action, format!("已完成 {action}。"))
             }
@@ -1576,17 +1598,31 @@ impl AppleAppController {
             }
             "host-paired-toggle" => {
                 let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                let mut next_enabled = true;
                 if let Some(d) = self.state.host_settings.authorized_devices.iter_mut().find(|d| d.id == id) {
-                    d.enabled = payload.get("enabled").and_then(Value::as_bool).unwrap_or(!d.enabled);
+                    next_enabled = payload.get("enabled").and_then(Value::as_bool).unwrap_or(!d.enabled);
+                    d.enabled = next_enabled;
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let _ = rt.set_device_enabled(id, next_enabled);
                 }
                 DispatchResult::ok(action, "已切换设备启用状态。")
             }
             "host-paired-revoke" => {
                 let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let _ = rt.unpair_device(id);
+                }
                 self.state.host_settings.authorized_devices.retain(|d| d.id != id);
                 DispatchResult::ok(action, "已移除已配对设备。")
             }
             "host-paired-revoke-all" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let _ = rt.unpair_all_devices();
+                }
                 self.state.host_settings.authorized_devices.clear();
                 DispatchResult::ok(action, "已清空所有已配对设备。")
             }
@@ -1765,6 +1801,10 @@ impl AppleAppController {
                 DispatchResult::ok(cmd, "已移除虚拟屏幕。")
             }
             "disconnect-stream" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref mut rt) = self.mac_rt {
+                    rt.stop_stream();
+                }
                 self.state.live_stream.active = false;
                 self.state.live_stream.available = false;
                 if self.state.modal.as_deref() == Some("live-stream") {
@@ -1773,10 +1813,18 @@ impl AppleAppController {
                 DispatchResult::ok(cmd, "已断开串流。")
             }
             "toggle-autostart" => {
-                self.state.host_settings.auto_start = payload
+                let next = payload
                     .get("flag")
                     .and_then(Value::as_bool)
                     .unwrap_or(!self.state.host_settings.auto_start);
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    if let Err(err) = rt.set_auto_start(next) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(cmd, err);
+                    }
+                }
+                self.state.host_settings.auto_start = next;
                 DispatchResult::ok(cmd, "已切换开机自启。")
             }
             "toggle-silentstart" => {
@@ -1808,10 +1856,15 @@ impl AppleAppController {
                 DispatchResult::ok(cmd, "已切换跨网 P2P 邀请。")
             }
             "toggle-session-guardian" => {
-                self.state.host_settings.session_guardian = payload
+                let next = payload
                     .get("flag")
                     .and_then(Value::as_bool)
                     .unwrap_or(!self.state.host_settings.session_guardian);
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let _ = rt.set_session_guardian(next);
+                }
+                self.state.host_settings.session_guardian = next;
                 DispatchResult::ok(cmd, "已切换会话守护。")
             }
             "toggle-openssh" => {
@@ -1911,6 +1964,14 @@ impl AppleAppController {
                 self.state.host_settings.password_enabled = enabled;
                 self.state.host_settings.has_password =
                     self.state.host_settings.password_enabled && self.state.host_settings.password_hash_set;
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    let pwd_opt = if pwd.is_empty() { None } else { Some(pwd) };
+                    if let Err(err) = rt.save_device_access(enabled, pwd_opt, &mut self.state) {
+                        self.state.form_error = Some(err.clone());
+                        return DispatchResult::err(cmd, err);
+                    }
+                }
                 DispatchResult::ok(cmd, "已更新主机连接密码设置。")
             }
             "set-mode" | "select-mode" => {
@@ -1937,9 +1998,37 @@ impl AppleAppController {
                 }
                 DispatchResult::ok(cmd, "已更新界面语言。")
             }
-            "refresh" | "open-console" | "open-inbox" | "open-logs" | "open-screen-access"
+            "view-current-password" => {
+                #[cfg(target_os = "macos")]
+                if let Some(ref rt) = self.mac_rt {
+                    match rt.reveal_device_access_password() {
+                        Ok(pwd) => {
+                            let msg = format!("当前主机密码：{pwd}");
+                            self.state.status = msg.clone();
+                            return DispatchResult::ok(cmd, msg);
+                        }
+                        Err(err) => return DispatchResult::err(cmd, err),
+                    }
+                }
+                DispatchResult::ok(cmd, format!("已执行主机命令 {cmd}。"))
+            }
+            "open-logs" | "open-inbox" => {
+                let mut res = DispatchResult::ok(cmd, format!("已执行主机命令 {cmd}。"));
+                #[cfg(target_os = "macos")]
+                if self.mac_rt.is_some() {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                    let dir = if cmd == "open-logs" {
+                        format!("file://{home}/Library/Logs/PiuLink")
+                    } else {
+                        format!("file://{home}/Downloads/PiuLink")
+                    };
+                    res.external_url = Some(dir);
+                }
+                res
+            }
+            "refresh" | "open-console" | "open-screen-access"
             | "recheck-permissions" | "request-input-access" | "mic-settings" | "send-files"
-            | "view-current-password" => DispatchResult::ok(cmd, format!("已执行主机命令 {cmd}。")),
+            => DispatchResult::ok(cmd, format!("已执行主机命令 {cmd}。")),
             _ => DispatchResult::err(cmd, format!("未知子命令: {cmd}")),
         }
     }

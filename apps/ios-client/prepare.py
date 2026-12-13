@@ -257,6 +257,7 @@ def main():
         apply_patch("live-session-video-mode")
         apply_patch("host-devices")
         apply_patch("apple-audit-fixes")
+        apply_patch("stream-connecting-matte")
         if not args.sources_only:
             if sys.platform != "darwin":
                 parser.error("Building the iOS transport requires Xcode. Use --sources-only to inspect the sources.")

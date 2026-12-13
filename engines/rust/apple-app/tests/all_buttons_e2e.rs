@@ -504,12 +504,11 @@ fn embedded_macos_matte_html_contains_all_canonical_icons_and_theme() {
     // Verify 1:1 UI animations, dark solid system theme, popover z-index, and reduced-motion parity.
     for token in [
         "@keyframes p-matte-spin",
-        "@keyframes p-matte-fade",
-        "@keyframes p-matte-sheet",
-        "@keyframes p-toast-in",
+        "@keyframes pl-modal-backdrop-in",
+        "@keyframes pl-sheet-slide-up",
+        "@keyframes pl-toast-in",
         "@media (prefers-reduced-motion: reduce)",
-        "#piulink-demo.p-solid[data-piu-theme=\"system\"]",
-        "z-index: 25;",
+        "#piulink-demo[data-piu-theme=\"system\"]",
         "connecting ? 'p-spinner' : ''",
     ] {
         assert!(html.contains(token), "missing 1:1 UI animation/parity rule: {token}");

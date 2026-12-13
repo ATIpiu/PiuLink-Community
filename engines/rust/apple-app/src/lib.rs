@@ -1,6 +1,8 @@
 pub mod actions;
 pub mod c_abi;
 #[cfg(target_os = "macos")]
+pub mod client_companion;
+#[cfg(target_os = "macos")]
 pub mod mac_runtime;
 #[cfg(target_os = "macos")]
 pub mod p2p_rendezvous;

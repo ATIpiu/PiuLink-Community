@@ -32,6 +32,7 @@
 @property(nonatomic, assign) NSUInteger recoveryCount;
 @property(nonatomic, strong) NSTimer *pollTimer;
 @property(nonatomic, strong) NSStatusItem *statusItem;
+@property(nonatomic, strong) NSMenuItem *hostToggleMenuItem;
 - (void)handleScriptMessage:(WKScriptMessage *)message;
 - (void)teardown;
 @end
@@ -273,12 +274,23 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     }
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"PiuLink"];
     [menu addItemWithTitle:@"打开 PiuLink 主界面" action:@selector(showMainWindowFromTray:) keyEquivalent:@""];
+    self.hostToggleMenuItem = [menu addItemWithTitle:@"切换本机共享服务" action:@selector(toggleHostFromTray:) keyEquivalent:@""];
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"退出 PiuLink" action:@selector(terminate:) keyEquivalent:@"q"];
     for (NSMenuItem *item in menu.itemArray) {
-        if (item.action == @selector(showMainWindowFromTray:)) item.target = self;
+        if (item.action == @selector(showMainWindowFromTray:) || item.action == @selector(toggleHostFromTray:)) {
+            item.target = self;
+        }
     }
     self.statusItem.menu = menu;
+}
+
+- (void)toggleHostFromTray:(id)sender {
+    (void)sender;
+    if (self.tornDown || !self.app) return;
+    char *r = pl_apple_app_dispatch_mac_json(self.app, "{\"action\":\"host-toggle-service\"}");
+    if (r) pl_apple_app_free_string(r);
+    [self pushRustState];
 }
 
 - (void)showMainWindowFromTray:(id)sender {
@@ -459,8 +471,31 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
                     }
                 }
             }
+            if ([parsed[@"requiresPasswordVerification"] isKindOfClass:NSNumber.class] &&
+                [parsed[@"requiresPasswordVerification"] boolValue]) {
+                NSAlert *alert = [[NSAlert alloc] init];
+                alert.messageText = @"验证主机连接密码";
+                alert.informativeText = @"授予设备永久信任前，请输入当前主机连接密码：";
+                [alert addButtonWithTitle:@"确认信任"];
+                [alert addButtonWithTitle:@"取消"];
+                NSSecureTextField *pwdField = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 240, 24)];
+                alert.accessoryView = pwdField;
+                if ([alert runModal] == NSAlertFirstButtonReturn && pwdField.stringValue.length > 0) {
+                    NSDictionary *retry = @{
+                        @"action": @"host-approval-trust",
+                        @"passwordVerified": @YES,
+                        @"password": pwdField.stringValue
+                    };
+                    NSData *rd = [NSJSONSerialization dataWithJSONObject:retry options:0 error:nil];
+                    if (rd) {
+                        NSString *rs = [[NSString alloc] initWithData:rd encoding:NSUTF8StringEncoding];
+                        char *rr = pl_apple_app_dispatch_mac_json(self.app, rs.UTF8String);
+                        if (rr) pl_apple_app_free_string(rr);
+                    }
+                }
+            }
             [self openValidatedURLString:parsed[@"sshUrl"] allowedSchemes:@[@"ssh"]];
-            [self openValidatedURLString:parsed[@"externalUrl"] allowedSchemes:@[@"https", @"http"]];
+            [self openValidatedURLString:parsed[@"externalUrl"] allowedSchemes:@[@"https", @"http", @"file"]];
         }
     }
     [self pushRustState];

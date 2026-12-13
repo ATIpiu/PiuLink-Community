@@ -1,5 +1,9 @@
 #![cfg(target_os = "macos")]
 
+use crate::client_companion::{
+    self, fetch_applist_via_stream, request_companion_lease, resolve_p2p_invite_client,
+    LiveStreamIpc,
+};
 use crate::p2p_rendezvous::P2pRendezvousRunner;
 use crate::qr::encode_qr_svg_path;
 use crate::state::{
@@ -33,6 +37,7 @@ pub struct HelperPaths {
     pub microphone_bin: PathBuf,
     pub stream_bin: PathBuf,
     pub directory_transfer_bin: PathBuf,
+    pub signer_bin: PathBuf,
     pub direct_bin: Option<PathBuf>,
 }
 
@@ -85,12 +90,22 @@ impl HelperPaths {
         .into_iter()
         .find(|p| p.exists());
 
+        let signer_bin = {
+            let local = helpers_root.join("PiuLinkDeviceSigner");
+            if local.exists() {
+                local
+            } else {
+                PathBuf::from("/Applications/PiuLink.app/Contents/Helpers/PiuLinkDeviceSigner")
+            }
+        };
+
         Self {
             host_bin: host_dir.join("PiuLinkHost"),
             capture_bin: host_dir.join("PiuLinkCapture"),
             virtual_display_bin: host_dir.join("PiuLinkVirtualDisplay"),
             microphone_bin: host_dir.join("PiuLinkMicrophone"),
             directory_transfer_bin: host_dir.join("PiuLinkDirectoryTransfer"),
+            signer_bin,
             direct_bin,
             host_dir,
             stream_bin,
@@ -443,6 +458,8 @@ pub struct MacRuntime {
     active_invitation_id: Option<String>,
     active_invite_secret: Option<String>,
     p2p_runner: Option<P2pRendezvousRunner>,
+    live_ipc: Option<LiveStreamIpc>,
+    p2p_client_child: Option<Child>,
     pub stream_child: Option<Child>,
 }
 
@@ -454,6 +471,8 @@ impl MacRuntime {
             active_invitation_id: None,
             active_invite_secret: None,
             p2p_runner: None,
+            live_ipc: None,
+            p2p_client_child: None,
             stream_child: None,
         }
     }
@@ -593,6 +612,8 @@ impl MacRuntime {
                 &host_name,
                 "--file-inbox",
                 &inbox.display().to_string(),
+                "--clipboard",
+                "true",
                 "--session-guardian-default",
                 "true",
                 "--virtual-displays",
@@ -1069,8 +1090,8 @@ impl MacRuntime {
         if !out.status.success() {
             return Err(format!("检查更新返回退出码 {}", out.status));
         }
-        let val: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
-        if let Some(ver) = val.get("version").and_then(Value::as_str) {
+        let _val: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
+        if let Ok((ver, _name)) = self.check_updates_json(installed) {
             if ver != installed {
                 return Ok(format!("发现新版本 {ver}（当前 {installed}）。"));
             }
@@ -1078,18 +1099,136 @@ impl MacRuntime {
         Ok(format!("当前已是最新版本（{installed}）。"))
     }
 
-    pub fn launch_stream(
-        &mut self,
-        device: &DeviceEntry,
-        app_name: &str,
-        stream: &StreamSettingsState,
-    ) -> Result<(), String> {
-        if !self.paths.stream_bin.exists() {
-            return Err(format!(
-                "未找到 PiuLinkStream：{}",
-                self.paths.stream_bin.display()
-            ));
+    pub fn check_updates_json(&self, installed: &str) -> Result<(String, String), String> {
+        let Some(ref bin) = self.paths.direct_bin else {
+            return Err("未找到更新组件 piulink-direct。".into());
+        };
+        let channel = if cfg!(target_arch = "aarch64") { "mac-arm64" } else { "mac-x64" };
+        let out = Command::new(bin)
+            .args(["update", "check", channel, installed])
+            .output()
+            .map_err(|e| format!("执行更新检查失败：{e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() {
+            return Err(format!("检查更新返回退出码 {}", out.status));
         }
+        let val: Value = serde_json::from_str(stdout.trim())
+            .map_err(|e| format!("解析更新响应失败：{e}"))?;
+        let ver = val.get("version").and_then(Value::as_str).unwrap_or(installed).to_owned();
+        let name = val.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+        Ok((ver, name))
+    }
+
+    pub fn prepare_update(&self, installed: &str, version: &str, sha256: &str) -> Result<String, String> {
+        let Some(ref bin) = self.paths.direct_bin else {
+            return Err("未找到更新组件 piulink-direct。".into());
+        };
+        let channel = if cfg!(target_arch = "aarch64") { "mac-arm64" } else { "mac-x64" };
+        let cache = app_support_dir().join("Updates");
+        let _ = fs::create_dir_all(&cache);
+        let out = Command::new(bin)
+            .args([
+                "update",
+                "prepare-confirmed",
+                channel,
+                installed,
+                &cache.display().to_string(),
+                "",
+                version,
+                sha256,
+            ])
+            .output()
+            .map_err(|e| format!("下载更新失败：{e}"))?;
+        if !out.status.success() {
+            return Err("准备安装包失败。".into());
+        }
+        let val: Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("解析下载结果失败：{e}"))?;
+        val.get("path")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "更新包路径无效。".to_owned())
+    }
+
+    pub fn stop_stream(&mut self) {
+        if let Some(mut ipc) = self.live_ipc.take() {
+            ipc.stop();
+        }
+        if let Some(mut p2p) = self.p2p_client_child.take() {
+            let _ = p2p.kill();
+            let _ = p2p.wait();
+        }
+        if let Some(mut child) = self.stream_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    pub fn reveal_device_access_password(&self) -> Result<String, String> {
+        let json_str = self.send_ipc("Device access reply ", |id| {
+            format!("device-access-reveal-password {id}")
+        })?;
+        let val: Value = serde_json::from_str(&json_str).unwrap_or(Value::Null);
+        val.get("password")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "主机未设置连接密码。".to_owned())
+    }
+
+    pub fn set_device_enabled(&self, dev_id: &str, enabled: bool) -> Result<(), String> {
+        let _ = self.send_ipc("Device reply ", |id| {
+            format!("device-enabled {id} {dev_id} {}", if enabled { "true" } else { "false" })
+        })?;
+        Ok(())
+    }
+
+    pub fn unpair_device(&self, dev_id: &str) -> Result<(), String> {
+        let _ = self.send_ipc("Device reply ", |id| format!("unpair {id} {dev_id}"))?;
+        Ok(())
+    }
+
+    pub fn unpair_all_devices(&self) -> Result<(), String> {
+        let _ = self.send_ipc("Device reply ", |id| format!("unpair-all {id}"))?;
+        Ok(())
+    }
+
+    pub fn set_session_guardian(&self, enabled: bool) -> Result<(), String> {
+        let _ = self.send_ipc("Session guardian reply ", |id| {
+            format!("session-guardian {id} {}", if enabled { "true" } else { "false" })
+        })?;
+        Ok(())
+    }
+
+    pub fn disconnect_session(&self) -> Result<(), String> {
+        let _ = self.send_ipc("Disconnect reply ", |id| format!("disconnect-session {id}"))?;
+        Ok(())
+    }
+
+    pub fn set_auto_start(&self, enabled: bool) -> Result<(), String> {
+        let plist_dir = home_dir().join("Library/LaunchAgents");
+        let _ = fs::create_dir_all(&plist_dir);
+        let plist_path = plist_dir.join("labs.atipiu.piulink.mac.plist");
+        if enabled {
+            let exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "/Applications/PiuLink.app/Contents/MacOS/piulink-mac".into());
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+                 <plist version=\"1.0\"><dict>\n\
+                 <key>Label</key><string>labs.atipiu.piulink.mac</string>\n\
+                 <key>ProgramArguments</key><array><string>{exe}</string></array>\n\
+                 <key>RunAtLoad</key><true/>\n\
+                 </dict></plist>\n"
+            );
+            fs::write(&plist_path, plist).map_err(|e| format!("写入开机自启配置失败：{e}"))?;
+        } else if plist_path.exists() {
+            let _ = fs::remove_file(&plist_path);
+        }
+        Ok(())
+    }
+
+    pub fn refresh_apps(&self, device: &DeviceEntry) -> Result<Vec<String>, String> {
         let target = device
             .routes
             .iter()
@@ -1100,10 +1239,72 @@ impl MacRuntime {
         if target.is_empty() {
             return Err("设备地址为空。".into());
         }
+        fetch_applist_via_stream(&self.paths.stream_bin, target)
+    }
+
+    pub fn authorize_remote_companion(
+        &self,
+        host: &str,
+        companion_port: u16,
+    ) -> Result<String, String> {
+        let _ = client_companion::run_stream_access_init(&self.paths.stream_bin)?;
+        client_companion::read_companion_fingerprint_tcp(host, companion_port)
+    }
+
+    pub fn launch_stream(
+        &mut self,
+        device: &DeviceEntry,
+        app_name: &str,
+        stream: &StreamSettingsState,
+    ) -> Result<(), String> {
+        self.stop_stream();
+        if !self.paths.stream_bin.exists() {
+            return Err(format!(
+                "未找到 PiuLinkStream：{}",
+                self.paths.stream_bin.display()
+            ));
+        }
+        let raw_target = device
+            .routes
+            .iter()
+            .find(|r| r.active)
+            .map(|r| r.address.as_str())
+            .unwrap_or(device.address.as_str())
+            .trim();
+        if raw_target.is_empty() {
+            return Err("设备地址为空。".into());
+        }
+
+        let mut target = raw_target.to_owned();
+        if raw_target.starts_with("https://") || raw_target.starts_with("http://") {
+            if let (Some(frag), Some(direct)) = (raw_target.split('#').nth(1), self.paths.direct_bin.as_ref()) {
+                let parts: Vec<&str> = frag.split('.').collect();
+                if parts.len() >= 2 {
+                    let addrs = resolve_p2p_invite_client(direct, "https://atipiu.org:8443/piulink/", parts[0], parts[1])
+                        .unwrap_or_default();
+                    if let Some(first) = addrs.first() {
+                        target = first.clone();
+                    }
+                }
+            }
+        }
+
         let app = app_name.trim();
         if app.is_empty() || app.starts_with('-') {
             return Err("请选择有效的应用。".into());
         }
+
+        let host_only = target
+            .split(':')
+            .next()
+            .unwrap_or(target.as_str())
+            .trim_matches(|c| c == '[' || c == ']');
+        let req_disp = (!stream.display_id.is_empty()).then_some(stream.display_id.as_str());
+        let lease = request_companion_lease(host_only, 48011, req_disp);
+
+        let ipc = LiveStreamIpc::start(|_line| {});
+        let ipc_path = ipc.as_ref().map(|i| i.socket_path().display().to_string());
+        self.live_ipc = ipc;
 
         let args: Vec<String> = vec![
             "stream".into(),
@@ -1134,14 +1335,27 @@ impl MacRuntime {
             "--no-performance-overlay".into(),
             if stream.hdr { "--hdr" } else { "--no-hdr" }.into(),
             if stream.desktop_mouse { "--absolute-mouse" } else { "--no-absolute-mouse" }.into(),
-            target.to_owned(),
+            target,
             app.to_owned(),
         ];
 
-        let child = Command::new(&self.paths.stream_bin)
-            .args(&args)
+        let mut cmd = Command::new(&self.paths.stream_bin);
+        cmd.args(&args)
             .env("PIULINK_QT_HEADLESS", "1")
             .env("PIULINK_MAC_RUST_CLIENT", "1")
+            .env("PIULINK_REPORT_LIVE_STREAM_MODE", "1")
+            .env("PIULINK_AUTO_BITRATE", if stream.bitrate_mode == "manual" { "0" } else { "1" })
+            .env("PIULINK_AUTO_BITRATE_HOLD_QUALITY_ON_LOSS", if stream.hold_quality_on_loss { "1" } else { "0" });
+        if let Some(ref sock) = ipc_path {
+            cmd.env("PIULINK_STREAM_IPC", sock);
+        }
+        if let Some(ref l) = lease {
+            cmd.env("PIULINK_DISPLAY_LEASE", l);
+        }
+        if !stream.host_gamepad.is_empty() && stream.host_gamepad != "default" {
+            cmd.env("PIULINK_HOST_GAMEPAD", &stream.host_gamepad);
+        }
+        let child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1154,6 +1368,7 @@ impl MacRuntime {
 
 impl Drop for MacRuntime {
     fn drop(&mut self) {
+        self.stop_stream();
         self.stop_host();
     }
 }
@@ -1504,41 +1719,44 @@ pub fn save_hosts_json(devices: &[DeviceEntry], stream: &StreamSettingsState) {
         obj.insert("isFavorite".into(), json!(dev.favorite));
         obj.insert("appAuthorizationRequired".into(), json!(dev.authorization_required));
         obj.insert("recentApplications".into(), json!(dev.apps));
-        if !obj.contains_key("streamSettings") {
-            obj.insert(
-                "streamSettings".into(),
-                json!({
-                    "resolution": stream.resolution,
-                    "framesPerSecond": stream.fps.parse::<u32>().unwrap_or(60),
-                    "bitrateKbps": stream.bitrate,
-                    "displayMode": stream.display_mode,
-                    "videoCodec": stream.codec,
-                    "enableHdr": stream.hdr,
-                    "desktopMouseMode": stream.desktop_mouse,
-                    "gatherWindows": stream.gather_windows,
-                    "autoBitrate": true,
-                    "contentAdaptive": stream.content_adaptive,
-                    "showPerformanceOverlay": false,
-                    "enableVsync": stream.vsync,
-                    "framePacing": stream.frame_pacing,
-                    "audioConfiguration": stream.audio_mode,
-                    "multiController": stream.multiple_gamepads,
-                    "playAudioOnHost": stream.audio_on_host,
-                    "muteOnFocusLoss": stream.mute_on_blur,
-                    "backgroundGamepad": stream.background_gamepad,
-                    "swapGamepadFaceButtons": stream.swap_gamepad_face_buttons,
-                    "enableYuv444": stream.yuv444,
-                    "captureSystemKeys": stream.capture_system_keys,
-                    "colorRange": stream.color_range,
-                    "gamepadDeadzonePercent": stream.gamepad_deadzone_percent,
-                    "displayScalePercent": stream.display_scale_percent,
-                    "shareClipboard": stream.share_clipboard,
-                    "autoBitratePreference": stream.bitrate_mode,
-                    "holdQualityOnLoss": stream.hold_quality_on_loss,
-                    "macSharedRustReceiver": stream.shared_rust,
-                }),
-            );
+        if !stream.display_id.is_empty() {
+            obj.insert("displayId".into(), json!(stream.display_id));
         }
+        obj.insert(
+            "streamSettings".into(),
+            json!({
+                "resolution": stream.resolution,
+                "framesPerSecond": stream.fps.parse::<u32>().unwrap_or(60),
+                "bitrateKbps": stream.bitrate,
+                "displayMode": stream.display_mode,
+                "videoCodec": stream.codec,
+                "enableHdr": stream.hdr,
+                "desktopMouseMode": stream.desktop_mouse,
+                "gatherWindows": stream.gather_windows,
+                "autoBitrate": stream.bitrate_mode != "manual",
+                "contentAdaptive": stream.content_adaptive,
+                "showPerformanceOverlay": false,
+                "enableVsync": stream.vsync,
+                "framePacing": stream.frame_pacing,
+                "audioConfiguration": stream.audio_mode,
+                "multiController": stream.multiple_gamepads,
+                "playAudioOnHost": stream.audio_on_host,
+                "muteOnFocusLoss": stream.mute_on_blur,
+                "backgroundGamepad": stream.background_gamepad,
+                "swapGamepadFaceButtons": stream.swap_gamepad_face_buttons,
+                "enableYuv444": stream.yuv444,
+                "captureSystemKeys": stream.capture_system_keys,
+                "colorRange": stream.color_range,
+                "gamepadDeadzonePercent": stream.gamepad_deadzone_percent,
+                "displayScalePercent": stream.display_scale_percent,
+                "shareClipboard": stream.share_clipboard,
+                "autoBitratePreference": stream.bitrate_mode,
+                "holdQualityOnLoss": stream.hold_quality_on_loss,
+                "hostGamepad": stream.host_gamepad,
+                "hostMicrophone": stream.host_microphone,
+                "macSharedRustReceiver": stream.shared_rust,
+            }),
+        );
         out_arr.push(Value::Object(obj));
     }
 

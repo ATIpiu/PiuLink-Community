@@ -377,6 +377,8 @@ def main():
                         help="Apple provisioning profile authorizing virtual HID for the Host executable")
     parser.add_argument("--preview-virtual-displays", action="store_true",
                         help="include the experimental virtual display helper for direct-distribution builds")
+    parser.add_argument("--pure-rust", action="store_true",
+                        help="package the zero-.NET pure-Rust piulink-mac shell instead of PiuLink.Mac")
     args = parser.parse_args()
     if platform.system() != "Darwin":
         parser.error("The native macOS Host and Client bundle must be built on macOS.")
@@ -450,42 +452,66 @@ def main():
                     "com.apple.security.cs.allow-jit": True,
                     "com.apple.security.cs.allow-unsigned-executable-memory": True,
                 })
-            publish_cmd = [
-                "dotnet", "publish", PROJECT, "-c", "Release", "-r", rid, "--self-contained", "true",
-                "-p:UseAppHost=true", "-p:PublishTrimmed=false", "-p:DebugType=None",
-                "-p:DebugSymbols=false", "-o", binaries,
-            ]
-            if args.app_store:
-                publish_cmd.append("-p:PiuLinkAppStore=true")
-            run(*publish_cmd)
-            run("xcrun", "lipo", binaries / "PiuLink.Mac", "-verify_arch", arch)
-            give_apphost_build_uuid(binaries / "PiuLink.Mac")
-            matte_webview = frameworks / "PiuLinkMatteWebView.dylib"
-            (binaries / matte_webview.name).rename(matte_webview)
-            run("xcrun", "lipo", matte_webview, "-verify_arch", arch)
-            strip_macho_debug(matte_webview)
-            sign(matte_webview, args.sign_identity, "--identifier", f"{bundle_id}.matte-webview",
-                 hardened_runtime=hardened_runtime)
-            # Keep managed assemblies out of the signed code directory. The
-            # apphost resolves the assembly link and finds the runtime beside it.
-            managed = resources / "managed"
-            managed.mkdir()
-            for entry in binaries.iterdir():
-                if entry.name != "PiuLink.Mac":
-                    entry.rename(managed / entry.name)
-            (managed / "createdump").unlink(missing_ok=True)
-            thin_and_strip_macho(managed, arch)
-            tunnel = managed / "piulink-direct"
-            for item in managed.rglob("*"):
-                if item.is_file() and not item.is_symlink() and item != tunnel and is_macho(item):
-                    sign(item, args.sign_identity, hardened_runtime=hardened_runtime)
-            run("xcrun", "lipo", tunnel, "-verify_arch", arch)
-            strip_macho_debug(tunnel)
-            tunnel_opts = ["--identifier", f"{bundle_id}.direct-tunnel"]
-            if child_entitlements is not None:
-                tunnel_opts.extend(["--entitlements", child_entitlements])
-            sign(tunnel, args.sign_identity, *tunnel_opts, hardened_runtime=hardened_runtime)
-            (binaries / "PiuLink.Mac.dll").symlink_to("../Resources/managed/PiuLink.Mac.dll")
+            if args.pure_rust:
+                rust_target = "aarch64-apple-darwin" if arch == "arm64" else "x86_64-apple-darwin"
+                cargo_out = output / "rust-target"
+                apple_app_dir = ROOT / "engines/rust/apple-app"
+                tunnel_dir = ROOT / "engines/rust/tunnel"
+                run("cargo", "build", "--release", "--locked", "--target", rust_target,
+                    "--bin", "piulink-mac", "--manifest-path", apple_app_dir / "Cargo.toml",
+                    "--target-dir", cargo_out)
+                run("cargo", "build", "--release", "--locked", "--target", rust_target,
+                    "--bin", "piulink-direct", "--manifest-path", tunnel_dir / "Cargo.toml",
+                    "--target-dir", cargo_out)
+                frontend_bin = binaries / "piulink-mac"
+                shutil.copy2(cargo_out / rust_target / "release/piulink-mac", frontend_bin)
+                run("xcrun", "lipo", frontend_bin, "-verify_arch", arch)
+                strip_macho_debug(frontend_bin)
+                tunnel = helpers / "piulink-direct"
+                shutil.copy2(cargo_out / rust_target / "release/piulink-direct", tunnel)
+                run("xcrun", "lipo", tunnel, "-verify_arch", arch)
+                strip_macho_debug(tunnel)
+                tunnel_opts = ["--identifier", f"{bundle_id}.direct-tunnel"]
+                if child_entitlements is not None:
+                    tunnel_opts.extend(["--entitlements", child_entitlements])
+                sign(tunnel, args.sign_identity, *tunnel_opts, hardened_runtime=hardened_runtime)
+            else:
+                publish_cmd = [
+                    "dotnet", "publish", PROJECT, "-c", "Release", "-r", rid, "--self-contained", "true",
+                    "-p:UseAppHost=true", "-p:PublishTrimmed=false", "-p:DebugType=None",
+                    "-p:DebugSymbols=false", "-o", binaries,
+                ]
+                if args.app_store:
+                    publish_cmd.append("-p:PiuLinkAppStore=true")
+                run(*publish_cmd)
+                run("xcrun", "lipo", binaries / "PiuLink.Mac", "-verify_arch", arch)
+                give_apphost_build_uuid(binaries / "PiuLink.Mac")
+                matte_webview = frameworks / "PiuLinkMatteWebView.dylib"
+                (binaries / matte_webview.name).rename(matte_webview)
+                run("xcrun", "lipo", matte_webview, "-verify_arch", arch)
+                strip_macho_debug(matte_webview)
+                sign(matte_webview, args.sign_identity, "--identifier", f"{bundle_id}.matte-webview",
+                     hardened_runtime=hardened_runtime)
+                # Keep managed assemblies out of the signed code directory. The
+                # apphost resolves the assembly link and finds the runtime beside it.
+                managed = resources / "managed"
+                managed.mkdir()
+                for entry in binaries.iterdir():
+                    if entry.name != "PiuLink.Mac":
+                        entry.rename(managed / entry.name)
+                (managed / "createdump").unlink(missing_ok=True)
+                thin_and_strip_macho(managed, arch)
+                tunnel = managed / "piulink-direct"
+                for item in managed.rglob("*"):
+                    if item.is_file() and not item.is_symlink() and item != tunnel and is_macho(item):
+                        sign(item, args.sign_identity, hardened_runtime=hardened_runtime)
+                run("xcrun", "lipo", tunnel, "-verify_arch", arch)
+                strip_macho_debug(tunnel)
+                tunnel_opts = ["--identifier", f"{bundle_id}.direct-tunnel"]
+                if child_entitlements is not None:
+                    tunnel_opts.extend(["--entitlements", child_entitlements])
+                sign(tunnel, args.sign_identity, *tunnel_opts, hardened_runtime=hardened_runtime)
+                (binaries / "PiuLink.Mac.dll").symlink_to("../Resources/managed/PiuLink.Mac.dll")
             build_app_icon(resources / ICON_NAME)
             plist_extras = {
                 "NSMicrophoneUsageDescription": "Share this Mac’s microphone with your paired host when you turn on microphone sharing.",
@@ -498,7 +524,7 @@ def main():
                 plist_extras["NSAudioCaptureUsageDescription"] = (
                     "Capture system audio from the default playback device for streaming."
                 )
-            app_info(bundle, "PiuLink.Mac", bundle_id, "PiuLink", version, "12.0", **plist_extras)
+            app_info(bundle, "piulink-mac" if args.pure_rust else "PiuLink.Mac", bundle_id, "PiuLink", version, "12.0", **plist_extras)
             if args.provisioning_profile is not None:
                 shutil.copy2(args.provisioning_profile.resolve(strict=True),
                              bundle / "Contents/embedded.provisionprofile")
@@ -556,11 +582,17 @@ def main():
             recovered = archive_check / bundle.name
             run("codesign", "--verify", "--deep", "--strict", recovered)
             if platform.machine() == arch and not args.app_store:
-                probe = subprocess.run([recovered / "Contents/MacOS/PiuLink.Mac", "--probe-host"],
-                                       capture_output=True, timeout=8)
-                result = json.loads(probe.stdout)
-                if probe.returncode != 2 or not isinstance(result, dict) or result.get("error") != "invalid_arguments":
-                    raise RuntimeError("The extracted frontend did not start in headless probe mode.")
+                if args.pure_rust:
+                    probe = subprocess.run([recovered / "Contents/MacOS/piulink-mac", "--self-test"],
+                                           capture_output=True, timeout=8)
+                    if probe.returncode != 0:
+                        raise RuntimeError("The extracted pure-Rust frontend failed --self-test.")
+                else:
+                    probe = subprocess.run([recovered / "Contents/MacOS/PiuLink.Mac", "--probe-host"],
+                                           capture_output=True, timeout=8)
+                    result = json.loads(probe.stdout)
+                    if probe.returncode != 2 or not isinstance(result, dict) or result.get("error") != "invalid_arguments":
+                        raise RuntimeError("The extracted frontend did not start in headless probe mode.")
             (output / rid).mkdir(parents=True, exist_ok=True)
             bundle.rename(output / rid / bundle.name)
             temporary_archive.rename(archive)
