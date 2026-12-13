@@ -186,7 +186,7 @@ static async Task<int> SetCustomPortAsync(string raw)
     {
         if (!int.TryParse(raw, out var value) || !RustHostPortConfig.IsValidBasePort(value))
         {
-            Console.Error.WriteLine($"Port must be an integer between {RustHostPortConfig.MinPort} and {RustHostPortConfig.MaxPort}, or 'default'.");
+            Console.Error.WriteLine($"Port must be an integer between {RustHostPortConfig.MinPort} and {RustHostPortConfig.MaxPort} whose derived ports do not conflict with reserved ports {RustHostPortConfig.CompanionPort}-{RustHostPortConfig.PrivateCompanionPort}, or 'default'.");
             return 64;
         }
         port = value;

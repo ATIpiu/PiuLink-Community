@@ -81,6 +81,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Windows Super Screen enters and exits on the same paired session", CompanionTests.VerifyWindowsSuperScreen),
     ("macOS unlock is bound to the authenticated host and certificate", CompanionTests.VerifyBoundUnlock),
     ("macOS unlock falls back to CompanionPort on 404 for Linux Host", CompanionTests.VerifyAutoUnlockCompanionFallback),
+    ("GameStreamHttpClient.ParseServerInfo parses PiuLinkCompanionPort with 48011 fallback", CompanionTests.VerifyServerInfoCompanionPort),
     ("PrepareAsync honors 409 display_preparing + retrySamePermit and surfaces 503 display_prepare_failed", CompanionTests.VerifyPrepareRetrySamePermitAndErrors),
     ("Live display and microphone requests carry a known byte count", CompanionTests.CompanionJsonHasContentLength),
     ("Microphone sends real PCM over paired TLS and waits for the Host ACK", GameStreamHostProbeTests.MicrophoneLoopback),

@@ -11,6 +11,7 @@ public static class RustHostPortConfig
     public const int MaxPort = 65514;
     public const int CompanionPort = 48011;
     public const int FileTransferPort = 48012;
+    public const int PrivateCompanionPort = 48013;
 
     private static string ProfileLocalAppData =>
         Environment.GetEnvironmentVariable("PIULINK_PROFILE_LOCALAPPDATA") is { Length: > 0 } overridden
@@ -21,7 +22,18 @@ public static class RustHostPortConfig
         ProfileLocalAppData,
         "PiuLink", "RustHost", "sunshine.conf");
 
-    public static bool IsValidBasePort(int port) => port is >= MinPort and <= MaxPort;
+    private static readonly int[] DerivedOffsets = [0, -5, 1, 9, 10, 11, 21];
+
+    public static bool IsValidBasePort(int port)
+    {
+        if (port is < MinPort or > MaxPort) return false;
+        foreach (var offset in DerivedOffsets)
+        {
+            var derived = port + offset;
+            if (derived is >= CompanionPort and <= PrivateCompanionPort) return false;
+        }
+        return true;
+    }
 
     public static int GetConfiguredHttpPort() =>
         TryReadConfiguredHttpPortFromFile(ConfigPath) ?? DefaultHttpPort;
@@ -31,9 +43,10 @@ public static class RustHostPortConfig
         try
         {
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+            int? lastValid = null;
             foreach (var raw in File.ReadLines(path, Encoding.UTF8))
             {
-                var line = raw.Trim();
+                var line = raw.TrimStart('\uFEFF').Trim();
                 if (line.Length == 0 || line.StartsWith('#') || line.StartsWith(';')) continue;
                 var sep = line.IndexOf('=');
                 if (sep <= 0) continue;
@@ -41,8 +54,9 @@ public static class RustHostPortConfig
                 if (!string.Equals(key, "port", StringComparison.OrdinalIgnoreCase)) continue;
                 var val = line[(sep + 1)..].Trim();
                 if (int.TryParse(val, out var parsed) && IsValidBasePort(parsed))
-                    return parsed;
+                    lastValid = parsed;
             }
+            return lastValid;
         }
         catch
         {
@@ -98,7 +112,8 @@ public static class RustHostPortConfig
     public static void SetConfiguredHttpPort(int? port)
     {
         if (port.HasValue && !IsValidBasePort(port.Value))
-            throw new ArgumentOutOfRangeException(nameof(port), $"端口必须在 {MinPort} 到 {MaxPort} 之间。");
+            throw new ArgumentOutOfRangeException(nameof(port),
+                $"端口必须在 {MinPort} 到 {MaxPort} 之间，且派生端口不能与保留端口 {CompanionPort}-{PrivateCompanionPort} 冲突。");
 
         var path = ConfigPath;
         var dir = Path.GetDirectoryName(path);

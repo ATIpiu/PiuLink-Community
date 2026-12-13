@@ -203,6 +203,7 @@ fn assert_game_status(response: &str, status: u16) {
 }
 
 struct Client {
+    #[allow(dead_code)]
     pem: Vec<u8>,
     cert: CertificateDer<'static>,
     key_file: PathBuf,

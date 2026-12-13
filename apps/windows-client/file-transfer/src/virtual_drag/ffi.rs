@@ -4,11 +4,13 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(windows)]
+use super::VirtualFileDragOutcome;
 use super::{
     sanitize_virtual_file_name, sanitize_virtual_relative_path, serialize_file_group_descriptor_w,
     system_clipboard_has_virtual_origin_marker, RangeReader, VirtualFileDescriptor,
-    VirtualFileDragOutcome, VirtualFileError, VirtualFileStream, VirtualSeekOrigin,
-    DEFAULT_CHUNK_BYTES, DEFAULT_PREFETCH_WINDOW_BYTES,
+    VirtualFileError, VirtualFileStream, VirtualSeekOrigin, DEFAULT_CHUNK_BYTES,
+    DEFAULT_PREFETCH_WINDOW_BYTES,
 };
 
 /// C ABI callback to fetch `[offset, offset + max_len)` bytes for `file_index`.

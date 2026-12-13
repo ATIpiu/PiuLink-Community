@@ -223,6 +223,17 @@ static Task TestCustomBasePortDiscovery()
 
         var cmd = FirewallProbe.BuildCommand(@"C:\Program Files\ATIPiu Labs\PiuLink Host\engine\piulink-stream-host.exe", 52000, apply: true);
         AssertEqual(true, cmd.Contains("$basePort = 52000", StringComparison.Ordinal) && cmd.Contains("$apply = $true", StringComparison.Ordinal));
+
+        // IsValidBasePort: valid boundaries & defaults vs reserved 48011-48013 collisions.
+        foreach (var validPort in new[] { 48989, 47989, 1024, 65514 })
+            AssertEqual(true, RustHostPortConfig.IsValidBasePort(validPort));
+        foreach (var collidingPort in new[] { 47990, 47992, 48001, 48011, 48012, 48013, 48016, 48018 })
+            AssertEqual(false, RustHostPortConfig.IsValidBasePort(collidingPort));
+
+        // TryReadConfiguredHttpPortFromFile: last-wins and skips invalid/colliding lines.
+        var multiConf = Path.Combine(tempRoot, "multi.conf");
+        File.WriteAllText(multiConf, "\uFEFFport = 51000\n# comment\nport = 48001\nport = 52345\nport = 47990\nport = invalid\n");
+        AssertEqual(52345, RustHostPortConfig.TryReadConfiguredHttpPortFromFile(multiConf) ?? 0);
     }
     finally
     {

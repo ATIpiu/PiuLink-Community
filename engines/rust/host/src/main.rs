@@ -903,6 +903,56 @@ fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()
 }
 
 #[cfg(windows)]
+const DEFAULT_INSTALLED_HTTP_PORT: u16 = 48989;
+
+#[cfg(windows)]
+fn is_valid_configured_port(port: u16) -> bool {
+    if !(1024..=65514).contains(&port) {
+        return false;
+    }
+    let derived = [
+        port,
+        port - 5,
+        port + 1,
+        port + 9,
+        port + 10,
+        port + 11,
+        port + 21,
+    ];
+    !derived.iter().any(|p| (48011..=48013).contains(p))
+}
+
+#[cfg(windows)]
+fn parse_configured_port(config: &str) -> Option<u16> {
+    let mut selected = None;
+    for raw in config.trim_start_matches('\u{feff}').lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("port") {
+            if let Ok(port) = value.trim().parse::<u16>() {
+                if is_valid_configured_port(port) {
+                    selected = Some(port);
+                }
+            }
+        }
+    }
+    selected
+}
+
+#[cfg(windows)]
+fn configured_installed_port(profile: &std::path::Path) -> u16 {
+    std::fs::read_to_string(profile.join("sunshine.conf"))
+        .ok()
+        .and_then(|text| parse_configured_port(&text))
+        .unwrap_or(DEFAULT_INSTALLED_HTTP_PORT)
+}
+
+#[cfg(windows)]
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().collect();
     if args.len() == 2 && args[1] == "--recover-audio" {
@@ -949,34 +999,6 @@ fn main() -> Result<()> {
         .filter(|path| !path.is_empty())
         .or_else(|| env::var_os("LOCALAPPDATA"))
         .map(|path| std::path::PathBuf::from(path).join("PiuLink").join("RustHost"));
-const DEFAULT_INSTALLED_HTTP_PORT: u16 = 48989;
-
-fn parse_configured_port(config: &str) -> Option<u16> {
-    for raw in config.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("port") {
-            if let Ok(port) = value.trim().parse::<u16>() {
-                if (1024..=65514).contains(&port) {
-                    return Some(port);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn configured_installed_port(profile: &std::path::Path) -> u16 {
-    std::fs::read_to_string(profile.join("sunshine.conf"))
-        .ok()
-        .and_then(|text| parse_configured_port(&text))
-        .unwrap_or(DEFAULT_INSTALLED_HTTP_PORT)
-}
 
     let (profile, port, name, standalone_bind, gated) = if installed {
         let profile = managed_profile.clone().context("missing Windows user profile")?;
@@ -1354,6 +1376,32 @@ mod engine_benchmarks {
         req.parse(b"POST /piulink/auto-unlock HTTP/1.1\r\nContent-Length: 42\r\n\r\n")
             .unwrap();
         assert_eq!(parse_http_content_length(req.headers), Ok(Some(42)));
+    }
+
+    #[test]
+    fn configured_port_validates_collisions_handles_bom_and_uses_last_wins() {
+        for valid in [48989, 47989, 1024, 65514] {
+            assert!(is_valid_configured_port(valid), "expected valid port {valid}");
+        }
+        for invalid in [
+            0, 1023, 65515, 47990, 47992, 48000, 48001, 48003, 48004, 48010, 48011, 48012,
+            48013, 48016, 48018,
+        ] {
+            assert!(
+                !is_valid_configured_port(invalid),
+                "expected colliding/invalid port {invalid} to be rejected"
+            );
+        }
+
+        // UTF-8 BOM on line 1 is stripped cleanly.
+        assert_eq!(parse_configured_port("\u{feff}port = 49100\n"), Some(49100));
+
+        // Last-wins across multiple valid entries while skipping comments, invalid, and colliding lines.
+        let conf = "\u{feff}# comment\nport = 47989\n; ignored\nport = 48011\nport = bogus\nport = 49200\nport = 47990\nport = 48016\n";
+        assert_eq!(parse_configured_port(conf), Some(49200));
+
+        // Only colliding/invalid ports yields None.
+        assert_eq!(parse_configured_port("port = 48011\nport = 48018\n"), None);
     }
 }
 

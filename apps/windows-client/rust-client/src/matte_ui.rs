@@ -7979,9 +7979,9 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                                         state.write().host_port_error = "请输入有效的数字端口。".to_string();
                                         return;
                                     };
-                                    if !(crate::devices::MIN_CUSTOM_PORT..=crate::devices::MAX_CUSTOM_PORT).contains(&port) {
+                                    if !is_valid_host_base_port(port) {
                                         state.write().host_port_error = format!(
-                                            "被控端口须在 {} 到 {} 之间。",
+                                            "被控端口须在 {} 到 {} 之间，且派生端口不能与保留端口 48011-48013 冲突。",
                                             crate::devices::MIN_CUSTOM_PORT,
                                             crate::devices::MAX_CUSTOM_PORT
                                         );
@@ -9371,6 +9371,31 @@ mod tests {
         assert!(!state.host_port_dirty);
         assert_eq!(state.host_port_toggle_rev, rev_before + 2);
     }
+
+    #[test]
+    fn host_base_port_validation_rejects_reserved_48011_to_48013_collisions() {
+        for valid in [1024u16, 47989, 48989, 65514] {
+            assert!(is_valid_host_base_port(valid), "expected valid port {valid}");
+        }
+        for invalid in [
+            1023u16, 65515, 47990, 47992, 48000, 48001, 48003, 48004, 48010, 48011, 48012, 48013,
+            48016, 48018,
+        ] {
+            assert!(
+                !is_valid_host_base_port(invalid),
+                "expected invalid/colliding port {invalid}"
+            );
+        }
+    }
+}
+
+fn is_valid_host_base_port(port: u16) -> bool {
+    if !(crate::devices::MIN_CUSTOM_PORT..=crate::devices::MAX_CUSTOM_PORT).contains(&port) {
+        return false;
+    }
+    let p = i32::from(port);
+    let derived = [p, p - 5, p + 1, p + 9, p + 10, p + 11, p + 21];
+    !derived.iter().any(|&d| (48011..=48013).contains(&d))
 }
 
 fn resolve_display_modal_settings(

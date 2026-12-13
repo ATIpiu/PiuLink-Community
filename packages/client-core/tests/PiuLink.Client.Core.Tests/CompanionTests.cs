@@ -1604,6 +1604,25 @@ internal static class CompanionTests
         Check(ports.SequenceEqual([47984]), "200 on HTTPS auto-unlock must not send duplicate request to CompanionPort");
     }
 
+    public static Task VerifyServerInfoCompanionPort()
+    {
+        var custom = GameStreamHttpClient.ParseServerInfo(
+            "<root><appversion>7.1.431.-1</appversion><HttpsPort>48984</HttpsPort><PiuLinkCompanionPort>49111</PiuLinkCompanionPort></root>");
+        Check(custom.CompanionPort == 49111, "ParseServerInfo parses custom PiuLinkCompanionPort");
+
+        var missing = GameStreamHttpClient.ParseServerInfo(
+            "<root><appversion>7.1.431.-1</appversion><HttpsPort>48984</HttpsPort></root>");
+        Check(missing.CompanionPort == HostCompanionClient.DefaultPort, "ParseServerInfo falls back to 48011 when PiuLinkCompanionPort is absent");
+
+        foreach (var bad in new[] { "0", "-1", "65536", "not-a-port" })
+        {
+            var invalid = GameStreamHttpClient.ParseServerInfo(
+                $"<root><appversion>7.1.431.-1</appversion><HttpsPort>48984</HttpsPort><PiuLinkCompanionPort>{bad}</PiuLinkCompanionPort></root>");
+            Check(invalid.CompanionPort == HostCompanionClient.DefaultPort, $"ParseServerInfo falls back to 48011 for invalid PiuLinkCompanionPort '{bad}'");
+        }
+        return Task.CompletedTask;
+    }
+
     private sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) { token.ThrowIfCancellationRequested(); return send(request); }
     }
