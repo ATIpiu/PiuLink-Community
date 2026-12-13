@@ -10,6 +10,7 @@ members = [
     "engines/rust/web-session",
     "engines/rust/integration/windows-player",
     "engines/rust/integration/android-core",
+    "engines/rust/apple-app",
     "apps/windows-client/file-transfer",
     "apps/windows-client/rust-client",
     "crates/piulink-matte-ui",
@@ -21,6 +22,8 @@ members = [
 ]
 exclude = [
     "apps/windows-host/rust/*",
+    "engines/rust/integration/macos-host",
+    "engines/rust/integration/portable",
     "piulink-android/rust/*",
 ]
 

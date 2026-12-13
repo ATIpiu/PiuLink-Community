@@ -170,6 +170,25 @@ foreach ($entry in $hostBinaryMap) {
     })
 }
 
+# Stage VCRUNTIME140.dll beside Rust host binaries so clean Windows installs do not require VC++ Redistributable.
+$vcRuntimeCandidates = @(
+    (Join-Path $profileDir 'VCRUNTIME140.dll'),
+    (Join-Path $env:SystemRoot 'System32\VCRUNTIME140.dll')
+)
+$vcRuntimeSource = $vcRuntimeCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+if (-not $vcRuntimeSource) {
+    throw "Required VC++ runtime VCRUNTIME140.dll not found in '$profileDir' or System32."
+}
+$vcRuntimeDest = Join-Path $OutputDir 'VCRUNTIME140.dll'
+Copy-Item -LiteralPath $vcRuntimeSource -Destination $vcRuntimeDest -Force
+$vcRuntimeItem = Get-Item -LiteralPath $vcRuntimeDest
+$vcRuntimeHash = (Get-FileHash -LiteralPath $vcRuntimeDest -Algorithm SHA256).Hash.ToLowerInvariant()
+$allFiles.Add([ordered]@{
+    relativePath = 'VCRUNTIME140.dll'
+    sizeBytes    = [int64]$vcRuntimeItem.Length
+    sha256       = $vcRuntimeHash
+})
+
 # Stage signed drivers if present
 $driverSpecs = @(
     @{ Kind = 'microphone'; Path = $(if ($MicrophoneDriverDir) { $MicrophoneDriverDir } else { Join-Path $repoRoot 'artifacts\PiuLinkMic-signed-x64' }) }

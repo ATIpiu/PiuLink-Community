@@ -200,11 +200,15 @@ $expectedManifests = [ordered]@{
     'moonlight-core'         = 'engines/rust/integration/android-core/Cargo.toml'
     'piulink-stream-core'    = 'engines/rust/integration/portable/Cargo.toml'
     'piulink-web-host'       = 'engines/rust/web-session/Cargo.toml'
+    'piulink-apple-app'      = 'engines/rust/apple-app/Cargo.toml'
     'piulink-file-transfer'  = 'apps/windows-client/file-transfer/Cargo.toml'
+    'piulink-windows-client' = 'apps/windows-client/rust-client/Cargo.toml'
     'piulink-matte-ui'       = 'crates/piulink-matte-ui/Cargo.toml'
+    'piulink-host-core'      = 'crates/piulink-host-core/Cargo.toml'
     'piulink-client-app'     = 'crates/piulink-client-app/Cargo.toml'
+    'piulink-windows-host'   = 'apps/windows-host/rust-host/Cargo.toml'
     'piulink-linux-host'     = 'apps/linux-host/rust-host/Cargo.toml'
-    'piulink-restore-bundle' = 'apps/windows-host/restore-bundle/Cargo.toml'
+    'piulink-linux-client'   = 'apps/linux-client/rust-client/Cargo.toml'
 }
 
 # Each rule entry defines:
@@ -337,18 +341,62 @@ $layerRules = @{
             'piulink-wire', 'piulink-client-core', 'piulink-windows-player',
             'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
             'piulink-stream-core', 'piulink-file-transfer', 'piulink-client-app',
-            'piulink-windows-client', 'piulink-linux-host', 'piulink-restore-bundle',
+            'piulink-host-core', 'piulink-windows-client', 'piulink-windows-host',
+            'piulink-linux-host', 'piulink-linux-client', 'piulink-apple-app',
             'tokio', 'windows', 'windows-sys'
+        )
+    }
+
+    # Shared pure-Rust Host core contracts, pairing, IPC & Win32 service helpers
+    'piulink-host-core' = @{
+        Forbidden = @(
+            'piulink-stream-host', 'piulink-client-engine', 'piulink-windows-player',
+            'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
+            'piulink-stream-core', 'piulink-windows-client', 'piulink-windows-host',
+            'piulink-linux-host', 'piulink-linux-client', 'piulink-apple-app',
+            'piulink-client-app', 'piulink-matte-ui', 'tokio'
         )
     }
 
     # Shared client application contracts & persistence leaf crate
     'piulink-client-app' = @{
         Forbidden = @(
-            'piulink-stream-host', 'piulink-windows-player', 'piulink-macos-capture',
-            'piulink-web-host', 'moonlight-core', 'piulink-stream-core',
-            'piulink-windows-client', 'piulink-linux-host', 'piulink-restore-bundle',
+            'piulink-stream-host', 'piulink-host-core', 'piulink-windows-player',
+            'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
+            'piulink-stream-core', 'piulink-windows-client', 'piulink-windows-host',
+            'piulink-linux-host', 'piulink-linux-client', 'piulink-apple-app',
             'tokio', 'windows', 'windows-sys'
+        )
+    }
+
+    # Pure-Rust Apple (macOS/iOS) client app core
+    'piulink-apple-app' = @{
+        Forbidden = @(
+            'piulink-stream-host', 'piulink-host-core', 'piulink-windows-player',
+            'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
+            'piulink-stream-core', 'piulink-windows-client', 'piulink-windows-host',
+            'piulink-linux-host', 'piulink-linux-client',
+            'windows', 'windows-sys'
+        )
+    }
+
+    # Pure-Rust Windows client desktop shell & CLI
+    'piulink-windows-client' = @{
+        Forbidden = @(
+            'piulink-stream-host', 'piulink-host-core', 'piulink-windows-host',
+            'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
+            'piulink-stream-core', 'piulink-linux-host', 'piulink-linux-client',
+            'piulink-apple-app'
+        )
+    }
+
+    # Pure-Rust Windows host tray app, CLI, share target & restore bundle
+    'piulink-windows-host' = @{
+        Forbidden = @(
+            'piulink-client-engine', 'piulink-windows-player', 'piulink-macos-capture',
+            'moonlight-core', 'piulink-stream-core', 'piulink-windows-client',
+            'piulink-linux-host', 'piulink-linux-client', 'piulink-apple-app',
+            'piulink-client-app'
         )
     }
 
@@ -357,19 +405,19 @@ $layerRules = @{
         Forbidden = @(
             'piulink-client-engine', 'piulink-windows-player', 'piulink-macos-capture',
             'moonlight-core', 'piulink-stream-core', 'piulink-windows-client',
-            'piulink-restore-bundle', 'windows', 'windows-sys'
+            'piulink-windows-host', 'piulink-linux-client', 'piulink-apple-app',
+            'windows', 'windows-sys'
         )
     }
 
-    # Standalone pure-Rust WiX CAB restore utility
-    'piulink-restore-bundle' = @{
+    # Pure-Rust Linux desktop client shell
+    'piulink-linux-client' = @{
         Forbidden = @(
-            'piulink-stream-host', 'piulink-client-engine', 'piulink-tunnel',
-            'piulink-wire', 'piulink-client-core', 'piulink-windows-player',
-            'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
-            'piulink-stream-core', 'piulink-file-transfer', 'piulink-matte-ui',
-            'piulink-client-app', 'piulink-windows-client', 'piulink-linux-host',
-            'tokio'
+            'piulink-stream-host', 'piulink-host-core', 'piulink-windows-host',
+            'piulink-windows-player', 'piulink-windows-client', 'piulink-macos-capture',
+            'piulink-web-host', 'moonlight-core', 'piulink-stream-core',
+            'piulink-linux-host', 'piulink-apple-app',
+            'windows', 'windows-sys'
         )
     }
 }

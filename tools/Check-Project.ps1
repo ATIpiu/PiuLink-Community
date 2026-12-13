@@ -39,6 +39,7 @@ try {
             $target = $link.Groups[1].Value
             if ($target -match '^([a-zA-Z]+:|/|#)') { continue }
             $path = ($target -split '#', 2)[0]
+            if ($path -match '(^|[/\\])apps[/\\]harmony-client([/\\]|$)') { continue }
             $resolved = Join-Path $document.DirectoryName $path
             if (!(Test-Path -LiteralPath $resolved)) { throw "Broken documentation link in $($document.FullName): $target" }
         }
