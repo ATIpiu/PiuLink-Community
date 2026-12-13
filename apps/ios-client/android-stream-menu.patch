@@ -504,9 +504,9 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 +    _streamMenuHandle.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.2].CGColor;
 +    _streamMenuHandle.layer.borderWidth = 1;
 +    _streamMenuHandle.layer.cornerRadius = 16;
-+    // The physical left corners stay square against the device edge.
-+    _streamMenuHandle.layer.maskedCorners = kCALayerMaxXMinYCorner | kCALayerMaxXMaxYCorner;
-+    [_streamMenuHandle setImage:[UIImage systemImageNamed:@"chevron.right"] forState:UIControlStateNormal];
++    // The physical right corners stay square against the device edge.
++    _streamMenuHandle.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMinXMaxYCorner;
++    [_streamMenuHandle setImage:[UIImage systemImageNamed:@"chevron.left"] forState:UIControlStateNormal];
 +    [_streamMenuHandle addTarget:self action:@selector(openStreamMenu) forControlEvents:UIControlEventTouchUpInside];
 +    _streamMenuHandle.hidden = YES;
 +    [self.view addSubview:_streamMenuHandle];
@@ -588,7 +588,7 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 +        constraintEqualToConstant:self.traitCollection.userInterfaceIdiom == UIUserInterfaceIdiomPad ? 340 : 300];
 +    preferredWidth.priority = UILayoutPriorityDefaultHigh;
 +    [NSLayoutConstraint activateConstraints:@[
-+        [_streamMenuHandle.leftAnchor constraintEqualToAnchor:safe.leftAnchor],
++        [_streamMenuHandle.rightAnchor constraintEqualToAnchor:safe.rightAnchor],
 +        [_streamMenuHandle.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
 +        [_streamMenuHandle.widthAnchor constraintEqualToConstant:36],
 +        [_streamMenuHandle.heightAnchor constraintEqualToConstant:80],
@@ -596,10 +596,10 @@ diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/V
 +        [_streamMenuScrim.rightAnchor constraintEqualToAnchor:self.view.rightAnchor],
 +        [_streamMenuScrim.topAnchor constraintEqualToAnchor:self.view.topAnchor],
 +        [_streamMenuScrim.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-+        [_streamMenuPanel.leftAnchor constraintEqualToAnchor:safe.leftAnchor],
++        [_streamMenuPanel.rightAnchor constraintEqualToAnchor:safe.rightAnchor constant:-12],
 +        [_streamMenuPanel.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
 +        [_streamMenuPanel.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
-+        [_streamMenuPanel.rightAnchor constraintLessThanOrEqualToAnchor:safe.rightAnchor constant:-12],
++        [_streamMenuPanel.leftAnchor constraintGreaterThanOrEqualToAnchor:safe.leftAnchor constant:12],
 +        preferredWidth,
 +        [body.leftAnchor constraintEqualToAnchor:_streamMenuPanel.leftAnchor constant:16],
 +        [body.rightAnchor constraintEqualToAnchor:_streamMenuPanel.rightAnchor constant:-16],

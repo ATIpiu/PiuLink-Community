@@ -750,10 +750,13 @@ unsafe fn show_menu(
     if GetClientRect(window, &mut rect) == 0 {
         return MenuAction::default();
     }
-    let (x, y) = anchor.unwrap_or_else(|| {
-        let drawer = compute_drawer_layout(rect.right, rect.bottom);
-        (drawer.x, HEIGHT + drawer.margin)
-    });
+    let (x, y, align_flag) = match anchor {
+        Some((ax, ay)) => (ax, ay, 0x04), // TPM_CENTERALIGN under explicit trigger anchor
+        None => {
+            let drawer = compute_drawer_layout(rect.right, rect.bottom);
+            (drawer.x + drawer.width, HEIGHT + drawer.margin, 0x08) // TPM_RIGHTALIGN to right-side drawer edge
+        }
+    };
     let mut point = Point { x, y };
     if ClientToScreen(window, &mut point) == 0 {
         return MenuAction::default();
@@ -768,7 +771,7 @@ unsafe fn show_menu(
     } else {
         0
     };
-    let selected = TrackPopupMenuEx(menu.0, 0x180 | 0x04, point.x, point.y, window, null_mut());
+    let selected = TrackPopupMenuEx(menu.0, 0x180 | align_flag, point.x, point.y, window, null_mut());
     if timer != 0 {
         KillTimer(null_mut(), timer);
     }
@@ -1462,6 +1465,30 @@ mod tests {
         let narrow_layout = compute_drawer_layout(800, 600);
         assert_eq!(narrow_layout.width, 600);
         assert_eq!(narrow_layout.margin, 12);
+        assert_eq!(narrow_layout.x, 800 - 600 - 12);
+
+        // Right-side alignment and zero-clipping invariants across breakpoints
+        for (w, h) in [
+            (320, 240),
+            (800, 600),
+            (920, 600),
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1080),
+        ] {
+            let layout = compute_drawer_layout(w, h);
+            assert!(layout.x >= layout.margin, "drawer clipped on left for {w}x{h}");
+            assert_eq!(
+                layout.x + layout.width,
+                w - layout.margin,
+                "drawer must stay right-aligned without clipping for {w}x{h}"
+            );
+            assert_eq!(layout.y, layout.margin);
+            assert!(
+                layout.y + layout.height <= h - layout.margin,
+                "drawer clipped on bottom for {w}x{h}"
+            );
+        }
 
         // Drawer pixel surface has transparent 22px rounded corner, L2 glass bg, glacier accent, hairline
         let mut buf = vec![0u32; (420 * 240) as usize];

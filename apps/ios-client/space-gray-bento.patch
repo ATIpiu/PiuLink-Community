@@ -92,6 +92,6 @@
 -    _streamMenuPanel.transform = CGAffineTransformMakeTranslation(-CGRectGetMaxX(_streamMenuPanel.frame), 0);
 -    [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.18 animations:^{
 +    BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
-+    _streamMenuPanel.transform = reduceMotion ? CGAffineTransformIdentity : CGAffineTransformMakeTranslation(-24, 0);
++    _streamMenuPanel.transform = reduceMotion ? CGAffineTransformIdentity : CGAffineTransformMakeTranslation(24, 0);
 +    [UIView animateWithDuration:reduceMotion ? 0 : 0.23 delay:0 usingSpringWithDamping:0.93
 +         initialSpringVelocity:0.3 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
