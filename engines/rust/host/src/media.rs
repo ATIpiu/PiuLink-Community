@@ -1395,10 +1395,15 @@ impl Sender {
         m: Mode,
     ) -> Result<()> {
         let au = &frame.data;
-        self.frame = self
-            .frame
-            .checked_add(frame.skipped_before)
-            .context("frame counter exhausted")?;
+        // A keyframe begins a fresh independently-decodable GOP; do not advance
+        // the wire frame number by locally-discarded pre-IDR frames, otherwise
+        // receivers report local capture-queue drops as massive network loss.
+        if !frame.key {
+            self.frame = self
+                .frame
+                .checked_add(frame.skipped_before)
+                .context("frame counter exhausted")?;
+        }
         let capacity = m.packet - 16;
         let mut header = [0; 8];
         let idr = frame.key;
@@ -1635,8 +1640,9 @@ impl VideoTx {
     }
 
     fn next_wire_frame(&self, frame: &EncodedFrame) -> Result<u32> {
+        let skipped = if frame.key { 0 } else { frame.skipped_before };
         self.frame
-            .checked_add(frame.skipped_before)
+            .checked_add(skipped)
             .and_then(|v| v.checked_add(1))
             .context("frame counter exhausted")
     }
@@ -2208,6 +2214,16 @@ mod tests {
         let previous = tx.frame;
         assert!(tx.enqueue("[::1]:1".parse().unwrap(), frame(), None, mode, true).is_err());
         assert_eq!(tx.frame, previous);
+
+        // A recovery keyframe with locally-dropped pre-IDR frames keeps wire frame
+        // numbers contiguous so receivers do not record false network frame loss.
+        let mut recovery_idr = frame();
+        recovery_idr.skipped_before = 37;
+        assert_eq!(tx.next_wire_frame(&recovery_idr).unwrap(), previous + 1);
+        let mut non_key = frame();
+        non_key.key = false;
+        non_key.skipped_before = 3;
+        assert_eq!(tx.next_wire_frame(&non_key).unwrap(), previous + 4);
     }
 
     #[test]

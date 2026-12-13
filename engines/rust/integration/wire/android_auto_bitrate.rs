@@ -213,6 +213,7 @@ fn feedback_step(
     };
     let carrying_video = (received as f32) >= (applied as f32) * 0.55_f32;
     let elevated = sustained_queue_delay(s, rtt_ms, carrying_video);
+    let low_rtt_lan = rtt_ms > 0 && rtt_ms < 40 && !elevated && !severe_stall;
     if loss >= 0.03 || elevated || applied >= s.encoder_ceiling {
         s.probing_startup = false;
     }
@@ -224,7 +225,10 @@ fn feedback_step(
     } else {
         10
     };
-    s.clean_windows = if lost == 0 && carrying_video && !elevated {
+    let can_recover_clean = lost == 0
+        && !elevated
+        && (carrying_video || (low_rtt_lan && !s.watch_vpn_delay && received > 0));
+    s.clean_windows = if can_recover_clean {
         s.clean_windows.wrapping_add(1)
     } else {
         0
@@ -233,10 +237,30 @@ fn feedback_step(
         return 0;
     }
     let target;
-    let floor = 750.min(s.encoder_ceiling).min(applied);
-    if loss >= 0.10 || s.lossy_windows >= 2 {
-        target = floor
-            .max(applied.wrapping_mul(if loss >= 0.10 { 55 } else { 80 }) / 100);
+    let min_floor = if low_rtt_lan {
+        if s.encoder_ceiling >= 45_000 {
+            16_000
+        } else if s.encoder_ceiling >= 20_000 {
+            12_000
+        } else if s.encoder_ceiling >= 12_000 {
+            8_000
+        } else {
+            750
+        }
+    } else {
+        750
+    };
+    let floor = min_floor.min(s.encoder_ceiling).min(applied);
+    let immediate_cut = loss >= 0.10 && !low_rtt_lan;
+    if immediate_cut || s.lossy_windows >= 2 {
+        let retain_pct = if low_rtt_lan {
+            if loss >= 0.25 { 75 } else { 85 }
+        } else if loss >= 0.10 {
+            55
+        } else {
+            80
+        };
+        target = floor.max(applied.wrapping_mul(retain_pct) / 100);
         if s.last_increase_ms >= 0 && now_ms.wrapping_sub(s.last_increase_ms) < 15_000 {
             s.recovery_delay = s.recovery_delay.wrapping_add(10).min(40);
         }
@@ -458,9 +482,30 @@ pub extern "C" fn pl_android_auto_bitrate_startup(
 
     let local = route == ROUTE_LOCAL;
     let metered = route == ROUTE_METERED;
-    let mut target = if local { base } else { 8_000 };
+    let remote_base = if pixels_per_second >= 3840_i64 * 2160 * 60 {
+        24_000
+    } else if pixels_per_second >= 2560_i64 * 1440 * 60 {
+        16_000
+    } else {
+        8_000
+    };
+    let mut target = if local {
+        base
+    } else if metered {
+        8_000
+    } else {
+        remote_base
+    };
     match tuning {
-        TUNING_QUALITY => target = if local { target * 125 / 100 } else { 14_000 },
+        TUNING_QUALITY => {
+            target = if local {
+                target * 125 / 100
+            } else if metered || remote_base == 8_000 {
+                14_000
+            } else {
+                target * 125 / 100
+            };
+        }
         TUNING_STABLE => target = target * 75 / 100,
         _ => {}
     }
@@ -544,11 +589,19 @@ mod tests {
         );
         assert_eq!(
             budgets(2, 3840, 2160, 60, 1_000_000, false, TUNING_BALANCED, false),
-            (8_000, 8_000)
+            (24_000, 24_000)
         );
         assert_eq!(
             budgets(2, 3840, 2160, 60, 0, false, TUNING_QUALITY, false),
-            (14_000, 14_000)
+            (30_000, 30_000)
+        );
+        assert_eq!(
+            budgets(2, 2560, 1440, 60, 0, false, TUNING_BALANCED, false),
+            (16_000, 16_000)
+        );
+        assert_eq!(
+            budgets(2, 1920, 1080, 60, 1_000_000, false, TUNING_BALANCED, false),
+            (8_000, 8_000)
         );
         assert_eq!(
             budgets(
@@ -640,11 +693,59 @@ mod tests {
                 TUNING_BALANCED,
                 false
             ),
-            (8_000, 8_000)
+            (24_000, 24_000)
         );
         assert_eq!(
             budgets(2, 3840, 2160, 60, 0, false, 99, false),
-            (8_000, 8_000)
+            (24_000, 24_000)
         );
+    }
+
+    #[test]
+    fn low_rtt_lan_4k_ignores_single_idr_burst_and_preserves_text_floor() {
+        let mut s = [0u8; FEEDBACK_STATE_BYTES];
+        unsafe {
+            assert!(pl_android_auto_bitrate_feedback_init(
+                s.as_mut_ptr(),
+                s.len(),
+                false,
+                24_000,
+                24_000,
+                false
+            ));
+        }
+        let step = |buf: &mut [u8; FEEDBACK_STATE_BYTES],
+                    applied: i32,
+                    received: i32,
+                    lost: i32,
+                    frames: i32,
+                    rtt: i32,
+                    now: i64| unsafe {
+            pl_android_auto_bitrate_feedback_step(
+                buf.as_mut_ptr(),
+                buf.len(),
+                applied,
+                received,
+                lost,
+                frames,
+                rtt,
+                now,
+            )
+        };
+
+        // Single 1-second IDR/mode-switch spike (62% loss) on low-RTT LAN must NOT slash bitrate.
+        assert_eq!(step(&mut s, 24_000, 12_000, 37, 60, 11, 1_000), 0);
+        // Clean window resets the transient loss counter.
+        assert_eq!(step(&mut s, 24_000, 18_000, 0, 60, 11, 2_000), 0);
+
+        // Even sustained loss on low-RTT LAN steps down gently and never crushes below the 12 Mbps 4K floor.
+        let mut applied = 24_000;
+        for sec in 3..30 {
+            let target = step(&mut s, applied, 8_000, 20, 60, 12, sec * 1_000);
+            if target > 0 {
+                applied = target;
+            }
+        }
+        assert!(applied >= 12_000, "4K low-RTT LAN crushed to {applied} kbps");
     }
 }

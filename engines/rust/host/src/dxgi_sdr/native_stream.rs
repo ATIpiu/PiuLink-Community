@@ -663,6 +663,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
     let minimum_idr_gap =
         (80 * u64::from(settings.numerator)).div_ceil(1000 * u64::from(settings.denominator));
     let mut pending_idr = false;
+    let mut recovered = false;
     loop {
         if !unsafe { output.factory.IsCurrent().as_bool() } {
             let (is_local_dup, expected_size) = match &stream_input {
@@ -693,7 +694,6 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                 output = fresh;
             }
         }
-        let mut recovered = false;
         loop {
             let cmd = match commands.try_recv() {
                 Ok(cmd) => cmd,
@@ -767,6 +767,7 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         );
         stdout.write_all(&data)?;
         stdout.flush()?;
+        recovered = false;
         frame = frame.checked_add(1).context("frame sequence exhausted")?;
         // Acquire and convert while waiting for the next encode deadline. Sleeping
         // first adds the capture and GPU copy time to every frame interval.
@@ -817,13 +818,68 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
                     || reader.read(0, |slot| converter.render_shared(slot)),
                 )?,
             };
+            // Poll stdin control commands during static keepalive waits so IDR,
+            // reference invalidation, or bitrate updates never stall up to 100ms.
+            let mut wake_for_command = false;
+            loop {
+                match commands.try_recv() {
+                    Ok(cmd) => {
+                        if let Some(visible) = super::capture::cursor_command(&cmd) {
+                            cursor_visible = visible;
+                            if let StreamInput::Local(local, _, _) = &mut stream_input {
+                                if let Some(src) = &mut local.source {
+                                    src.set_cursor_visible(visible);
+                                }
+                            }
+                        } else if cmd == "idr" {
+                            pending_idr = true;
+                            wake_for_command = true;
+                        } else if let Some(range) = cmd.strip_prefix("invalidate ") {
+                            let parsed = range
+                                .split_once(' ')
+                                .and_then(|(f, l)| Some((f.parse().ok()?, l.parse().ok()?)));
+                            apply_invalidation_result(
+                                parsed.and_then(|(f, l)| encoder.invalidate(f, l)),
+                                &mut pending_idr,
+                                &mut recovered,
+                            );
+                            wake_for_command = true;
+                        } else if matches!(cmd.as_str(), "adaptive 0" | "adaptive 1") {
+                            let enabled = cmd == "adaptive 1";
+                            let change = if enabled {
+                                RateChange::Enable
+                            } else {
+                                RateChange::Disable
+                            };
+                            let accepted = encoder.set_rate(change);
+                            let state = if accepted { 1 + u32::from(enabled) } else { 0 };
+                            eprintln!(
+                                "PLADAPT {} {state} {}",
+                                u32::from(enabled),
+                                encoder.target_kbps()
+                            );
+                            wake_for_command = true;
+                        } else if let Some(target) = cmd
+                            .strip_prefix("rate ")
+                            .and_then(|s| s.parse::<u32>().ok())
+                        {
+                            let applied = encoder.set_rate(RateChange::Manual(target));
+                            let confirmed = if applied { encoder.target_kbps() } else { 0 };
+                            eprintln!("PLRATE {target} {confirmed}");
+                            wake_for_command = true;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
             let now = Instant::now();
             let late = now >= due + period;
             if late {
                 due = now;
             }
             timer.wait_until(due)?;
-            if fresh || late || pending_idr {
+            if fresh || late || pending_idr || wake_for_command {
                 break;
             }
         }

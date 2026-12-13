@@ -743,91 +743,7 @@ fn apply_win32_display_mode(
 
 #[cfg(windows)]
 fn set_primary_by_windows_name_impl(target_win_name: &str) -> bool {
-    use std::mem::size_of;
-    use windows_sys::Win32::Graphics::Gdi::{
-        ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_NORESET,
-        CDS_SET_PRIMARY, CDS_UPDATEREGISTRY, DEVMODEW, DISPLAY_DEVICEW, DISP_CHANGE_SUCCESSFUL,
-        DM_POSITION, ENUM_CURRENT_SETTINGS,
-    };
-
-    const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
-    const DISPLAY_DEVICE_PRIMARY_DEVICE: u32 = 0x0000_0004;
-
-    // Collect all active monitors and their current desktop positions.
-    let mut active: Vec<(String, DEVMODEW, bool)> = Vec::new();
-    let mut idx = 0u32;
-    loop {
-        let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
-        dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
-        if unsafe { EnumDisplayDevicesW(std::ptr::null(), idx, &mut dd, 0) } == 0 {
-            break;
-        }
-        idx += 1;
-        if (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 {
-            continue;
-        }
-        let len = dd.DeviceName.iter().position(|&c| c == 0).unwrap_or(dd.DeviceName.len());
-        let name = String::from_utf16_lossy(&dd.DeviceName[..len]);
-        let dev_wide = to_wide_null(&name);
-        let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
-        dm.dmSize = size_of::<DEVMODEW>() as u16;
-        if unsafe { EnumDisplaySettingsW(dev_wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
-            continue;
-        }
-        let is_primary = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
-        active.push((name, dm, is_primary));
-    }
-
-    let Some((_, target_dm, already_primary)) = active
-        .iter()
-        .find(|(name, _, _)| name.eq_ignore_ascii_case(target_win_name))
-    else {
-        return false;
-    };
-    if *already_primary {
-        return true;
-    }
-
-    let offset_x = unsafe { target_dm.Anonymous1.Anonymous2.dmPosition.x };
-    let offset_y = unsafe { target_dm.Anonymous1.Anonymous2.dmPosition.y };
-
-    // Shift every active monitor by (-offset_x, -offset_y) so target lands cleanly at (0, 0)
-    // without scrambling relative layout or DPI.
-    for (name, mut dm, _) in active {
-        let dev_wide = to_wide_null(&name);
-        unsafe {
-            dm.Anonymous1.Anonymous2.dmPosition.x -= offset_x;
-            dm.Anonymous1.Anonymous2.dmPosition.y -= offset_y;
-        }
-        dm.dmFields |= DM_POSITION;
-        let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
-        if name.eq_ignore_ascii_case(target_win_name) {
-            flags |= CDS_SET_PRIMARY;
-        }
-        let rc = unsafe {
-            ChangeDisplaySettingsExW(
-                dev_wide.as_ptr(),
-                &dm,
-                std::ptr::null_mut(),
-                flags,
-                std::ptr::null(),
-            )
-        };
-        if rc != DISP_CHANGE_SUCCESSFUL {
-            return false;
-        }
-    }
-
-    let commit = unsafe {
-        ChangeDisplaySettingsExW(
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-        )
-    };
-    commit == DISP_CHANGE_SUCCESSFUL
+    win32_dc::set_primary_by_windows_name_impl(target_win_name)
 }
 
 #[cfg(windows)]
@@ -1302,6 +1218,7 @@ mod win32_dc {
     const QDC_ONLY_ACTIVE_PATHS: u32 = 2;
     const DISPLAYCONFIG_PATH_ACTIVE: u32 = 1;
     const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = u32::MAX;
+    const DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE: u32 = 1;
 
     const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x20;
     const SDC_VALIDATE: u32 = 0x40;
@@ -1359,11 +1276,11 @@ mod win32_dc {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct ModeInfo {
+    pub(super) struct ModeInfo {
         info_type: u32,
         id: u32,
         adapter_id: Luid,
-        data: [u64; 6],
+        pub(super) data: [u64; 6],
     }
 
     #[repr(C)]
@@ -1807,7 +1724,78 @@ mod win32_dc {
         Ok(false)
     }
 
+    pub(super) fn source_mode_position(m: &ModeInfo) -> (i32, i32) {
+        let x = (m.data[1] >> 32) as u32 as i32;
+        let y = (m.data[2] & 0xFFFF_FFFF) as u32 as i32;
+        (x, y)
+    }
+
+    pub(super) fn set_source_mode_position(m: &mut ModeInfo, x: i32, y: i32) {
+        m.data[1] = (m.data[1] & 0x0000_0000_FFFF_FFFF) | ((x as u32 as u64) << 32);
+        m.data[2] = (m.data[2] & 0xFFFF_FFFF_0000_0000) | (y as u32 as u64);
+    }
+
+    pub(super) fn shift_source_mode_positions(modes: &mut [ModeInfo], ox: i32, oy: i32) {
+        for m in modes.iter_mut() {
+            if m.info_type == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                let (x, y) = source_mode_position(m);
+                set_source_mode_position(m, x.wrapping_sub(ox), y.wrapping_sub(oy));
+            }
+        }
+    }
+
+    pub fn set_primary_by_windows_name_impl(target_win_name: &str) -> bool {
+        let Some((paths, mut modes)) = read_topology(QDC_ONLY_ACTIVE_PATHS) else {
+            return false;
+        };
+        let Some(target_path) = paths
+            .iter()
+            .find(|p| get_source_name(p).eq_ignore_ascii_case(target_win_name))
+        else {
+            return false;
+        };
+        let source_mode = if target_path.source.mode_info_idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+        {
+            modes
+                .get(target_path.source.mode_info_idx as usize)
+                .filter(|m| m.info_type == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        } else {
+            None
+        }
+        .or_else(|| {
+            modes.iter().find(|m| {
+                m.info_type == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+                    && m.adapter_id == target_path.source.adapter_id
+                    && m.id == target_path.source.id
+            })
+        });
+        let Some(target_mode) = source_mode else {
+            return false;
+        };
+        let (ox, oy) = source_mode_position(target_mode);
+        if ox == 0 && oy == 0 {
+            return true;
+        }
+        shift_source_mode_positions(&mut modes, ox, oy);
+        let rc = unsafe {
+            SetDisplayConfig(
+                paths.len() as u32,
+                paths.as_ptr(),
+                modes.len() as u32,
+                modes.as_ptr(),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                    | SDC_APPLY
+                    | SDC_SAVE_TO_DATABASE
+                    | SDC_ALLOW_CHANGES,
+            )
+        };
+        rc == 0
+    }
+
     pub fn restore_available_physical_displays_impl() -> bool {
+        let active_paths = read_topology(QDC_ONLY_ACTIVE_PATHS)
+            .map(|(paths, _)| paths)
+            .unwrap_or_default();
         let Some((all_paths, _)) = read_topology(QDC_ALL_PATHS) else {
             return false;
         };
@@ -1817,6 +1805,26 @@ mod win32_dc {
             .collect();
         if physical.is_empty() {
             return false;
+        }
+
+        // If no virtual display is active and every available physical display is
+        // already active in QDC_ONLY_ACTIVE_PATHS, return immediately without
+        // calling SetDisplayConfig (avoiding unnecessary topology resets/flashes).
+        if !active_paths.is_empty() && active_paths.iter().all(|p| !is_virtual_path(p)) {
+            let active_target_paths: Vec<String> = active_paths
+                .iter()
+                .map(|p| get_target_names(p).1)
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            let all_physical_active = physical.iter().all(|p| {
+                let (_, dev_path) = get_target_names(p);
+                active_target_paths
+                    .iter()
+                    .any(|active| active.eq_ignore_ascii_case(&dev_path))
+            });
+            if all_physical_active {
+                return true;
+            }
         }
 
         // Group by target device path, preferring already-active routes and unique sources.
@@ -1862,31 +1870,35 @@ mod win32_dc {
                     SDC_USE_SUPPLIED_DISPLAY_CONFIG
                         | SDC_APPLY
                         | SDC_NO_OPTIMIZATION
-                        | SDC_ALLOW_CHANGES
-                        | SDC_FORCE_MODE_ENUMERATION,
+                        | SDC_ALLOW_CHANGES,
                 )
             };
             if app == 0 {
-                if let Some((actual_paths, actual_modes)) = read_topology(QDC_ONLY_ACTIVE_PATHS) {
+                if let Some((actual_paths, _)) = read_topology(QDC_ONLY_ACTIVE_PATHS) {
                     if !actual_paths.is_empty()
                         && actual_paths.iter().any(is_known_physical_path)
                         && actual_paths.iter().all(|p| !is_virtual_path(p))
                     {
-                        let _ = unsafe {
-                            SetDisplayConfig(
-                                actual_paths.len() as u32,
-                                actual_paths.as_ptr(),
-                                actual_modes.len() as u32,
-                                actual_modes.as_ptr(),
-                                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_APPLY | SDC_SAVE_TO_DATABASE,
-                            )
-                        };
                         return true;
                     }
                 }
             }
         }
         false
+    }
+
+    #[cfg(test)]
+    pub(super) fn make_test_mode(info_type: u32, x: i32, y: i32) -> ModeInfo {
+        let mut m = ModeInfo {
+            info_type,
+            id: 0,
+            adapter_id: Luid::default(),
+            data: [0x1122_3344_5566_7788, 0x0000_0000_AABB_CCDD, 0xEEFF_0011_0000_0000, 0, 0, 0],
+        };
+        if info_type == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+            set_source_mode_position(&mut m, x, y);
+        }
+        m
     }
 }
 
@@ -1976,5 +1988,29 @@ mod tests {
         assert_eq!(k1.len(), 64);
         assert_eq!(k1, k2);
         assert!(k1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ccd_source_mode_position_shift_preserves_other_fields_and_negative_coords() {
+        let mut modes = vec![
+            win32_dc::make_test_mode(1, 0, 0),
+            win32_dc::make_test_mode(2, 999, 999),
+            win32_dc::make_test_mode(1, 2560, -360),
+        ];
+        let target_before = modes[1].data;
+        let (ox, oy) = win32_dc::source_mode_position(&modes[2]);
+        assert_eq!((ox, oy), (2560, -360));
+
+        win32_dc::shift_source_mode_positions(&mut modes, ox, oy);
+        assert_eq!(win32_dc::source_mode_position(&modes[0]), (-2560, 360));
+        assert_eq!(win32_dc::source_mode_position(&modes[2]), (0, 0));
+        // Non-source mode (info_type == 2) must be untouched.
+        assert_eq!(modes[1].data, target_before);
+        // Adjacent 32-bit halves in data[1] low and data[2] high must be untouched.
+        assert_eq!(modes[0].data[1] & 0xFFFF_FFFF, 0xAABB_CCDD);
+        assert_eq!(modes[0].data[2] >> 32, 0xEEFF_0011);
+        assert_eq!(modes[2].data[1] & 0xFFFF_FFFF, 0xAABB_CCDD);
+        assert_eq!(modes[2].data[2] >> 32, 0xEEFF_0011);
     }
 }
