@@ -4,21 +4,21 @@
         <shape android:shape="rectangle">
             <solid android:color="#40F87171" />
             <stroke android:width="1.5dp" android:color="@color/plan_b_stream_danger" />
-            <corners android:radius="14dp" />
+            <corners android:radius="999dp" />
         </shape>
     </item>
     <item android:state_pressed="true">
         <shape android:shape="rectangle">
-            <solid android:color="#40F87171" />
+            <solid android:color="#3DF87171" />
             <stroke android:width="1dp" android:color="@color/plan_b_stream_danger" />
-            <corners android:radius="14dp" />
+            <corners android:radius="999dp" />
         </shape>
     </item>
     <item>
         <shape android:shape="rectangle">
-            <solid android:color="@color/plan_b_stream_danger_bg" />
-            <stroke android:width="1dp" android:color="#4DF87171" />
-            <corners android:radius="14dp" />
+            <solid android:color="@color/plan_b_stream_danger_pill_bg" />
+            <stroke android:width="1dp" android:color="@color/plan_b_stream_danger_pill_rim" />
+            <corners android:radius="999dp" />
         </shape>
     </item>
 </selector>

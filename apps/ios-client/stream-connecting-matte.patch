@@ -15,7 +15,7 @@
  {
      [super viewDidLoad];
 +
-+    self.view.backgroundColor = [UIColor colorWithRed:11/255.0 green:13/255.0 blue:16/255.0 alpha:1.0];
++    self.view.backgroundColor = [UIColor colorWithRed:14/255.0 green:21/255.0 blue:27/255.0 alpha:1.0];
      
      [self.navigationController setNavigationBarHidden:YES animated:YES];
      
@@ -32,7 +32,7 @@
 -    
 +    _stageLabel.numberOfLines = 2;
 +    _stageLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
-+    _stageLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.72];
++    _stageLabel.textColor = [UIColor colorWithRed:184/255.0 green:203/255.0 blue:217/255.0 alpha:1.0];
 +
      _spinner = [[UIActivityIndicatorView alloc] init];
      [_spinner setUserInteractionEnabled:NO];
@@ -52,7 +52,7 @@
 +    } else {
 +        _spinner.activityIndicatorViewStyle = UIActivityIndicatorViewStyleWhite;
 +    }
-+    _spinner.color = [UIColor whiteColor];
++    _spinner.color = [UIColor colorWithRed:142/255.0 green:197/255.0 blue:208/255.0 alpha:1.0];
 +    [_spinner startAnimating];
 +#endif
      
@@ -73,13 +73,13 @@
 +#else
 +    [_tipLabel setText:@"  从左侧边缘轻扫打开串流菜单  "];
 +    _tipLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-+    _tipLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.78];
++    _tipLabel.textColor = [UIColor colorWithRed:184/255.0 green:203/255.0 blue:217/255.0 alpha:1.0];
 +    _tipLabel.textAlignment = NSTextAlignmentCenter;
-+    _tipLabel.backgroundColor = [UIColor colorWithRed:23/255.0 green:27/255.0 blue:32/255.0 alpha:0.84];
++    _tipLabel.backgroundColor = [UIColor colorWithRed:22/255.0 green:34/255.0 blue:43/255.0 alpha:0.88];
 +    _tipLabel.layer.cornerRadius = 14;
 +    _tipLabel.layer.masksToBounds = YES;
 +    _tipLabel.layer.borderWidth = 1.0;
-+    _tipLabel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
++    _tipLabel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
 +#endif
      
      _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
@@ -104,7 +104,7 @@
 +- (void)installMatteConnectingOverlay {
 +    UIView *card = [[UIView alloc] init];
 +    card.translatesAutoresizingMaskIntoConstraints = NO;
-+    card.backgroundColor = [UIColor colorWithRed:23/255.0 green:27/255.0 blue:32/255.0 alpha:0.88];
++    card.backgroundColor = [UIColor colorWithRed:22/255.0 green:34/255.0 blue:43/255.0 alpha:0.90];
 +    card.layer.cornerRadius = 22;
 +    card.layer.borderWidth = 1.0;
 +    card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
@@ -132,7 +132,7 @@
 +    NSString *appName = self.streamConfig.appName.length ? self.streamConfig.appName : @"Desktop";
 +    titleLabel.text = [NSString stringWithFormat:@"正在连接 · %@", appName];
 +    titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-+    titleLabel.textColor = [UIColor whiteColor];
++    titleLabel.textColor = [UIColor colorWithRed:241/255.0 green:245/255.0 blue:249/255.0 alpha:1.0];
 +    titleLabel.textAlignment = NSTextAlignmentCenter;
 +
 +    _spinner.translatesAutoresizingMaskIntoConstraints = NO;

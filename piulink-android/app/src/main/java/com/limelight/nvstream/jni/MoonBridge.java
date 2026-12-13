@@ -369,6 +369,7 @@ public class MoonBridge {
     public static native int rustStreamBitrateStatus(int target, int ack, long elapsedMs);
     public static native int rustDecoderRecovery(int current, int exceptionKind);
     public static native boolean rustAutoBitrateFeedbackInit(byte[] state, boolean vpn, int startup, int bandwidth, boolean hold);
+    public static native boolean rustAutoBitrateFeedbackSetLocalLan(byte[] state, boolean localLan);
     public static native int rustAutoBitrateFeedbackStep(byte[] state, int applied, int received, int lost, int frames, int rtt, long now);
     public static native long rustAutoBitrateStartup(int route, int width, int height, int fps,
             int downstreamEstimateKbps, boolean saveDataOnMetered, int tuning, boolean vpnInvite);

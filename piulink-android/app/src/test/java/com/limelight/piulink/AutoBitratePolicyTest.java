@@ -77,4 +77,13 @@ public class AutoBitratePolicyTest {
         assertEquals("private", route);
     }
 
+    @Test public void localLanFeedbackFlagEnabledOnlyForConfirmedLocalRoute() {
+        assertTrue(AutoBitrateManager.isLocalLanRoute("local", false));
+        assertFalse(AutoBitrateManager.isLocalLanRoute("local", true));
+        assertFalse(AutoBitrateManager.isLocalLanRoute("remote", false));
+        assertFalse(AutoBitrateManager.isLocalLanRoute("private", false));
+        assertFalse(AutoBitrateManager.isLocalLanRoute("private", true));
+        assertFalse(AutoBitrateManager.isLocalLanRoute("metered", false));
+    }
+
 }

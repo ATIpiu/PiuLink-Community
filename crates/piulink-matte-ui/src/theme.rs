@@ -106,28 +106,28 @@ html, body, #main {
   --piu-bg-cool: #16222B;
   --piu-bg-warm: #121D24;
   --piu-glass-l0: radial-gradient(ellipse at 24% 18%, #16222B 0%, #0E151B 72%);
-  --piu-glass-l1: rgba(24, 32, 38, 0.74);
-  --piu-glass-l2: rgba(22, 30, 36, 0.78);
-  --piu-glass-l3: rgba(28, 37, 44, 0.88);
-  --piu-glass-l4: rgba(20, 28, 34, 0.72);
+  --piu-glass-l1: rgba(22, 34, 43, 0.78);
+  --piu-glass-l2: rgba(22, 34, 43, 0.86);
+  --piu-glass-l3: rgba(28, 42, 51, 0.90);
+  --piu-glass-l4: rgba(14, 21, 27, 0.78);
   --piu-blur-l1: 32px;
   --piu-blur-l2: 36px;
   --piu-blur-l3: 28px;
   --piu-blur-l4: 20px;
   --piu-edge-l1: rgba(255, 255, 255, 0.14);
-  --piu-edge-l2: rgba(255, 255, 255, 0.16);
+  --piu-edge-l2: rgba(255, 255, 255, 0.14);
   --piu-edge-l3: rgba(255, 255, 255, 0.18);
-  --piu-edge-l4: rgba(255, 255, 255, 0.12);
+  --piu-edge-l4: rgba(255, 255, 255, 0.14);
   --piu-shadow-l1: 0 24px 64px rgba(0, 0, 0, 0.45);
   --piu-shadow-l2: 0 20px 56px rgba(0, 0, 0, 0.55);
   --piu-shadow-l3: 0 16px 40px rgba(0, 0, 0, 0.60);
   --piu-shadow-l4: 0 8px 24px rgba(0, 0, 0, 0.35);
   --piu-accent-glacier: #8EC5D0;
   --piu-on-glacier: #0F1C22;
-  --piu-surface-control: rgba(255, 255, 255, 0.08);
-  --piu-border-hairline: rgba(255, 255, 255, 0.07);
+  --piu-surface-control: rgba(28, 42, 51, 0.76);
+  --piu-border-hairline: rgba(255, 255, 255, 0.094);
   --piu-text-primary: #F1F5F9;
-  --piu-text-secondary: #8DA1B0;
+  --piu-text-secondary: #B8CBD9;
   --piu-ok: #4ADE80;
   --piu-ok-bg: rgba(74, 222, 128, 0.14);
   --piu-warn: #FBBF24;
@@ -161,8 +161,8 @@ html, body, #main {
   --piu-shadow-soft: 0 8px 24px rgba(0, 0, 0, 0.28);
   --piu-window-wash: var(--piu-glass-l0);
   --piu-solid-window: #0E151B;
-  --piu-solid-card: #182026;
-  --piu-solid-modal: #1C252C;
+  --piu-solid-card: #16222B;
+  --piu-solid-modal: #1C2A33;
   --piu-solid-overlay: rgba(8, 14, 18, 0.64);
 }
 
@@ -174,28 +174,28 @@ html, body, #main {
     --piu-bg-cool: #16222B;
     --piu-bg-warm: #121D24;
     --piu-glass-l0: radial-gradient(ellipse at 24% 18%, #16222B 0%, #0E151B 72%);
-    --piu-glass-l1: rgba(24, 32, 38, 0.74);
-    --piu-glass-l2: rgba(22, 30, 36, 0.78);
-    --piu-glass-l3: rgba(28, 37, 44, 0.88);
-    --piu-glass-l4: rgba(20, 28, 34, 0.72);
+    --piu-glass-l1: rgba(22, 34, 43, 0.78);
+    --piu-glass-l2: rgba(22, 34, 43, 0.86);
+    --piu-glass-l3: rgba(28, 42, 51, 0.90);
+    --piu-glass-l4: rgba(14, 21, 27, 0.78);
     --piu-blur-l1: 32px;
     --piu-blur-l2: 36px;
     --piu-blur-l3: 28px;
     --piu-blur-l4: 20px;
     --piu-edge-l1: rgba(255, 255, 255, 0.14);
-    --piu-edge-l2: rgba(255, 255, 255, 0.16);
+    --piu-edge-l2: rgba(255, 255, 255, 0.14);
     --piu-edge-l3: rgba(255, 255, 255, 0.18);
-    --piu-edge-l4: rgba(255, 255, 255, 0.12);
+    --piu-edge-l4: rgba(255, 255, 255, 0.14);
     --piu-shadow-l1: 0 24px 64px rgba(0, 0, 0, 0.45);
     --piu-shadow-l2: 0 20px 56px rgba(0, 0, 0, 0.55);
     --piu-shadow-l3: 0 16px 40px rgba(0, 0, 0, 0.60);
     --piu-shadow-l4: 0 8px 24px rgba(0, 0, 0, 0.35);
     --piu-accent-glacier: #8EC5D0;
     --piu-on-glacier: #0F1C22;
-    --piu-surface-control: rgba(255, 255, 255, 0.08);
-    --piu-border-hairline: rgba(255, 255, 255, 0.07);
+    --piu-surface-control: rgba(28, 42, 51, 0.76);
+    --piu-border-hairline: rgba(255, 255, 255, 0.094);
     --piu-text-primary: #F1F5F9;
-    --piu-text-secondary: #8DA1B0;
+    --piu-text-secondary: #B8CBD9;
     --piu-ok: #4ADE80;
     --piu-ok-bg: rgba(74, 222, 128, 0.14);
     --piu-warn: #FBBF24;
@@ -229,8 +229,8 @@ html, body, #main {
     --piu-shadow-soft: 0 8px 24px rgba(0, 0, 0, 0.28);
     --piu-window-wash: var(--piu-glass-l0);
     --piu-solid-window: #0E151B;
-    --piu-solid-card: #182026;
-    --piu-solid-modal: #1C252C;
+    --piu-solid-card: #16222B;
+    --piu-solid-modal: #1C2A33;
     --piu-solid-overlay: rgba(8, 14, 18, 0.64);
   }
 }
@@ -2033,6 +2033,84 @@ html, body, #main {
   background: var(--piu-solid-modal); -webkit-backdrop-filter: none; backdrop-filter: none;
 }
 
+/* Plan B Mist-Teal In-Stream Cockpit: 4-Column Quick Dock, Grouped Bento Cards, Rose-Coral Exit Pill */
+.p-stream-quick-dock {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+#piulink-demo .p-stream-quick-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 54px;
+  padding: 6px 4px;
+  border-radius: 14px;
+  background: rgba(28, 42, 51, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #F1F5F9;
+  font-size: 11.5px;
+  font-weight: 550;
+}
+#piulink-demo .p-stream-quick-tile:hover {
+  background: rgba(36, 54, 66, 0.92);
+  border-color: rgba(142, 197, 208, 0.36);
+}
+#piulink-demo .p-stream-quick-tile.is-active {
+  background: rgba(142, 197, 208, 0.18);
+  border-color: rgba(142, 197, 208, 0.56);
+  color: #8EC5D0;
+  box-shadow: 0 0 18px rgba(142, 197, 208, 0.16);
+}
+.p-stream-bento-card {
+  border-radius: 16px;
+  background: rgba(22, 34, 43, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+  margin-bottom: 10px;
+}
+.p-stream-bento-head {
+  padding: 10px 14px 6px;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  color: #8EC5D0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.094);
+}
+.p-stream-bento-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.094);
+  color: #F1F5F9;
+}
+.p-stream-bento-row:last-child { border-bottom: 0; }
+#piulink-demo .p-stream-exit-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 999px;
+  background: rgba(248, 113, 113, 0.15);
+  border: 1px solid rgba(248, 113, 113, 0.32);
+  color: #FCA5A5;
+  font-size: 13px;
+  font-weight: 600;
+}
+#piulink-demo .p-stream-exit-pill:hover {
+  background: rgba(248, 113, 113, 0.24);
+  border-color: rgba(248, 113, 113, 0.48);
+  color: #F87171;
+}
+
 @keyframes p-matte-spin { to { transform: rotate(360deg); } }
 "#;
 
@@ -2054,33 +2132,33 @@ pub const PLAN_B_GLASS_L0_GRADIENT: &str =
 
 /// Plan B L1 primary glass panel (desktop main cards, settings cockpit, mobile device cards).
 pub const PLAN_B_GLASS_L1: GlassElevationLevel = GlassElevationLevel {
-    bg: "rgba(24, 32, 38, 0.74)",
+    bg: "rgba(22, 34, 43, 0.78)",
     blur_px: 32,
     edge: "rgba(255, 255, 255, 0.14)",
     shadow: "0 24px 64px rgba(0, 0, 0, 0.45)",
 };
 
-/// Plan B L2 in-stream floating control drawer.
+/// Plan B L2 in-stream floating control drawer (Mist-Teal IDE glass).
 pub const PLAN_B_GLASS_L2: GlassElevationLevel = GlassElevationLevel {
-    bg: "rgba(22, 30, 36, 0.78)",
+    bg: "rgba(22, 34, 43, 0.86)",
     blur_px: 36,
-    edge: "rgba(255, 255, 255, 0.16)",
+    edge: "rgba(255, 255, 255, 0.14)",
     shadow: "0 20px 56px rgba(0, 0, 0, 0.55)",
 };
 
-/// Plan B L3 centered modal / QR overlay / dropdown popover.
+/// Plan B L3 centered modal / QR overlay / dropdown popover (`#1C2A33` Mist-Teal glass).
 pub const PLAN_B_GLASS_L3: GlassElevationLevel = GlassElevationLevel {
-    bg: "rgba(28, 37, 44, 0.88)",
+    bg: "rgba(28, 42, 51, 0.90)",
     blur_px: 28,
     edge: "rgba(255, 255, 255, 0.18)",
     shadow: "0 16px 40px rgba(0, 0, 0, 0.60)",
 };
 
-/// Plan B L4 lightweight Toast pill / stream HUD.
+/// Plan B L4 lightweight Toast pill / stream HUD (`#0E151B` deep Mist-Teal glass).
 pub const PLAN_B_GLASS_L4: GlassElevationLevel = GlassElevationLevel {
-    bg: "rgba(20, 28, 34, 0.72)",
+    bg: "rgba(14, 21, 27, 0.78)",
     blur_px: 20,
-    edge: "rgba(255, 255, 255, 0.12)",
+    edge: "rgba(255, 255, 255, 0.14)",
     shadow: "0 8px 24px rgba(0, 0, 0, 0.35)",
 };
 
@@ -2113,10 +2191,10 @@ pub struct PlanBSemanticTokens {
 pub const PLAN_B_SEMANTIC: PlanBSemanticTokens = PlanBSemanticTokens {
     accent_glacier: "#8EC5D0",
     on_accent_glacier: "#0F1C22",
-    surface_control: "rgba(255, 255, 255, 0.08)",
-    border_hairline: "rgba(255, 255, 255, 0.07)",
+    surface_control: "rgba(28, 42, 51, 0.76)",
+    border_hairline: "rgba(255, 255, 255, 0.094)",
     text_primary: "#F1F5F9",
-    text_secondary: "#8DA1B0",
+    text_secondary: "#B8CBD9",
     ok: "#4ADE80",
     ok_bg: "rgba(74, 222, 128, 0.14)",
     warn: "#FBBF24",
@@ -2296,7 +2374,7 @@ mod tests {
         assert_eq!(PLAN_B_SEMANTIC.accent_glacier, "#8EC5D0");
         assert_eq!(PLAN_B_SEMANTIC.on_accent_glacier, "#0F1C22");
         assert_eq!(PLAN_B_SEMANTIC.text_primary, "#F1F5F9");
-        assert_eq!(PLAN_B_SEMANTIC.text_secondary, "#8DA1B0");
+        assert_eq!(PLAN_B_SEMANTIC.text_secondary, "#B8CBD9");
         assert_eq!(PLAN_B_SEMANTIC.ok, "#4ADE80");
         assert_eq!(PLAN_B_SEMANTIC.warn, "#FBBF24");
         assert_eq!(PLAN_B_SEMANTIC.danger, "#F87171");
@@ -2307,5 +2385,8 @@ mod tests {
         assert!(PIULINK_THEME_CSS.contains("@media (max-width: 920px)"));
         assert!(PIULINK_THEME_CSS.contains(".p-bento-grid"));
         assert!(PIULINK_THEME_CSS.contains(".p-cockpit-shell"));
+        assert!(PIULINK_THEME_CSS.contains(".p-stream-quick-dock"));
+        assert!(PIULINK_THEME_CSS.contains(".p-stream-bento-card"));
+        assert!(PIULINK_THEME_CSS.contains(".p-stream-exit-pill"));
     }
 }

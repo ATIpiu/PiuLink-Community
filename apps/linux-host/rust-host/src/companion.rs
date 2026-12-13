@@ -58,23 +58,34 @@ static NEXT_DISPLAY_LEASE_GENERATION: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone)]
 struct ActiveDisplayLease {
     lease_id: String,
+    request_id: Option<String>,
     generation: u64,
     owner: String,
     expires_at: Instant,
 }
 
 impl ActiveDisplayLease {
-    fn new(owner: &str, now: Instant) -> Self {
+    fn new(owner: &str, request_id: Option<&str>, now: Instant) -> Self {
         let generation = NEXT_DISPLAY_LEASE_GENERATION.fetch_add(1, Ordering::Relaxed);
         Self {
             lease_id: Uuid::new_v4().to_string(),
+            request_id: request_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             generation,
             owner: owner.to_string(),
             expires_at: now + DISPLAY_LEASE_TTL,
         }
     }
 
-    fn matches_caller(&self, caller: &str, lease_id: Option<&str>, generation: Option<u64>) -> bool {
+    fn matches_caller(
+        &self,
+        caller: &str,
+        lease_id: Option<&str>,
+        generation: Option<u64>,
+        request_id: Option<&str>,
+    ) -> bool {
         if self.owner != caller {
             return false;
         }
@@ -88,6 +99,13 @@ impl ActiveDisplayLease {
                 return false;
             }
         }
+        if let Some(req_id) = request_id {
+            let matches_request =
+                self.request_id.as_deref() == Some(req_id) || self.lease_id == req_id;
+            if !matches_request {
+                return false;
+            }
+        }
         true
     }
 }
@@ -95,6 +113,7 @@ impl ActiveDisplayLease {
 fn acquire_display_lease(
     leases: &LeaseCell,
     caller: &str,
+    request_id: Option<&str>,
     now: Instant,
 ) -> Option<ActiveDisplayLease> {
     let mut lease_guard = leases.lock().unwrap_or_else(|e| e.into_inner());
@@ -111,7 +130,7 @@ fn acquire_display_lease(
         return None;
     }
     // Same owner supersedes its own stale lease with a fresh lease_id & generation.
-    let next = ActiveDisplayLease::new(caller, now);
+    let next = ActiveDisplayLease::new(caller, request_id, now);
     *lease_guard = Some(next.clone());
     Some(next)
 }
@@ -121,11 +140,20 @@ fn release_display_lease(
     caller: &str,
     lease_id: Option<&str>,
     generation: Option<u64>,
+    request_id: Option<&str>,
+    now: Instant,
 ) -> bool {
     let mut lease_guard = leases.lock().unwrap_or_else(|e| e.into_inner());
     if lease_guard
         .as_ref()
-        .is_some_and(|l| l.matches_caller(caller, lease_id, generation))
+        .is_some_and(|l| l.expires_at <= now)
+    {
+        *lease_guard = None;
+        return false;
+    }
+    if lease_guard
+        .as_ref()
+        .is_some_and(|l| l.matches_caller(caller, lease_id, generation, request_id))
     {
         *lease_guard = None;
         true
@@ -139,12 +167,20 @@ fn renew_display_lease(
     caller: &str,
     lease_id: Option<&str>,
     generation: Option<u64>,
+    request_id: Option<&str>,
     now: Instant,
 ) -> bool {
     let mut lease_guard = leases.lock().unwrap_or_else(|e| e.into_inner());
+    if lease_guard
+        .as_ref()
+        .is_some_and(|l| l.expires_at <= now)
+    {
+        *lease_guard = None;
+        return false;
+    }
     if let Some(lease) = lease_guard
         .as_mut()
-        .filter(|l| l.matches_caller(caller, lease_id, generation))
+        .filter(|l| l.matches_caller(caller, lease_id, generation, request_id))
     {
         lease.expires_at = now + DISPLAY_LEASE_TTL;
         true
@@ -1390,11 +1426,26 @@ fn handle_http_request_io<S: CompanionIo>(
                         .cloned();
                     match target {
                         Some(disp) if validate_selection(&disp, &sel).is_ok() => {
+                            let req_request_id = serde_json::from_slice::<serde_json::Value>(&body)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("requestId")
+                                        .or_else(|| v.get("request_id"))
+                                        .and_then(|id| id.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                });
                             let mut journal_written = false;
                             let mut conflict = false;
                             let mut acquired_lease: Option<ActiveDisplayLease> = None;
                             if let Some(caller) = owner {
-                                match acquire_display_lease(leases, caller, Instant::now()) {
+                                match acquire_display_lease(
+                                    leases,
+                                    caller,
+                                    req_request_id.as_deref(),
+                                    Instant::now(),
+                                ) {
                                     Some(lease) => acquired_lease = Some(lease),
                                     None => conflict = true,
                                 }
@@ -1433,6 +1484,9 @@ fn handle_http_request_io<S: CompanionIo>(
                                     resp["leaseId"] = serde_json::Value::String(lease.lease_id);
                                     resp["leaseGeneration"] =
                                         serde_json::Value::Number(lease.generation.into());
+                                    if let Some(req_id) = lease.request_id {
+                                        resp["requestId"] = serde_json::Value::String(req_id);
+                                    }
                                 }
                                 write_http_json(
                                     stream,
@@ -1475,16 +1529,26 @@ fn handle_http_request_io<S: CompanionIo>(
         }
         ("POST", "/v1/displays/lease") => {
             let mut released: Option<bool> = None;
+            let mut renewed: Option<bool> = None;
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) {
                 if let Some(caller) = owner {
                     let req_lease_id = val
                         .get("leaseId")
                         .or_else(|| val.get("lease_id"))
-                        .and_then(|v| v.as_str());
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     let req_generation = val
                         .get("leaseGeneration")
                         .or_else(|| val.get("generation"))
                         .and_then(|v| v.as_u64());
+                    let req_request_id = val
+                        .get("requestId")
+                        .or_else(|| val.get("request_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let now = Instant::now();
                     match val.get("action").and_then(|v| v.as_str()) {
                         Some("release") | Some("abort") => {
                             released = Some(release_display_lease(
@@ -1492,16 +1556,19 @@ fn handle_http_request_io<S: CompanionIo>(
                                 caller,
                                 req_lease_id,
                                 req_generation,
+                                req_request_id,
+                                now,
                             ));
                         }
                         Some("keepalive") | Some("renew") => {
-                            let _ = renew_display_lease(
+                            renewed = Some(renew_display_lease(
                                 leases,
                                 caller,
                                 req_lease_id,
                                 req_generation,
-                                Instant::now(),
-                            );
+                                req_request_id,
+                                now,
+                            ));
                         }
                         _ => {}
                     }
@@ -1510,6 +1577,9 @@ fn handle_http_request_io<S: CompanionIo>(
             let mut resp = serde_json::json!({ "status": "accepted" });
             if let Some(did_release) = released {
                 resp["released"] = serde_json::Value::Bool(did_release);
+            }
+            if let Some(did_renew) = renewed {
+                resp["renewed"] = serde_json::Value::Bool(did_renew);
             }
             write_http_json(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap())?;
         }
@@ -1792,9 +1862,10 @@ mod tests {
         let leases: LeaseCell = Arc::new(Mutex::new(None));
         let now = Instant::now();
 
-        let lease1 = acquire_display_lease(&leases, "owner-a", now).expect("lease 1");
-        let lease2 = acquire_display_lease(&leases, "owner-a", now + Duration::from_secs(1))
-            .expect("lease 2 supersedes lease 1");
+        let lease1 = acquire_display_lease(&leases, "owner-a", None, now).expect("lease 1");
+        let lease2 =
+            acquire_display_lease(&leases, "owner-a", None, now + Duration::from_secs(1))
+                .expect("lease 2 supersedes lease 1");
         assert_ne!(lease1.lease_id, lease2.lease_id);
         assert!(lease2.generation > lease1.generation);
 
@@ -1804,6 +1875,8 @@ mod tests {
             "owner-a",
             Some(&lease1.lease_id),
             None,
+            None,
+            now + Duration::from_secs(2),
         ));
         // Old session releasing by its stale generation must NOT release the newer active lease.
         assert!(!release_display_lease(
@@ -1811,6 +1884,8 @@ mod tests {
             "owner-a",
             None,
             Some(lease1.generation),
+            None,
+            now + Duration::from_secs(2),
         ));
         // Old session renewing by its stale lease_id must NOT match the newer lease.
         assert!(!renew_display_lease(
@@ -1818,10 +1893,11 @@ mod tests {
             "owner-a",
             Some(&lease1.lease_id),
             None,
+            None,
             now + Duration::from_secs(2),
         ));
         // Newer lease is still active, so another owner is blocked.
-        assert!(acquire_display_lease(&leases, "owner-b", now + Duration::from_secs(2)).is_none());
+        assert!(acquire_display_lease(&leases, "owner-b", None, now + Duration::from_secs(2)).is_none());
 
         // Different owner with lease2's id still cannot release owner-a's lease.
         assert!(!release_display_lease(
@@ -1829,6 +1905,8 @@ mod tests {
             "owner-b",
             Some(&lease2.lease_id),
             Some(lease2.generation),
+            None,
+            now + Duration::from_secs(2),
         ));
 
         // Active session releasing with matching lease_id & generation clears the lease.
@@ -1837,7 +1915,156 @@ mod tests {
             "owner-a",
             Some(&lease2.lease_id),
             Some(lease2.generation),
+            None,
+            now + Duration::from_secs(2),
         ));
-        assert!(acquire_display_lease(&leases, "owner-b", now + Duration::from_secs(3)).is_some());
+        assert!(acquire_display_lease(&leases, "owner-b", None, now + Duration::from_secs(3)).is_some());
+    }
+
+    #[test]
+    fn legacy_request_id_only_renew_and_release_are_scoped_to_matching_lease() {
+        let leases: LeaseCell = Arc::new(Mutex::new(None));
+        let t0 = Instant::now();
+
+        let lease1 = acquire_display_lease(&leases, "owner-a", Some("req-1"), t0)
+            .expect("acquire with legacy requestId");
+        assert_eq!(lease1.request_id.as_deref(), Some("req-1"));
+
+        // Matching legacy requestId-only renew succeeds before expiry.
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(renew_display_lease(
+            &leases,
+            "owner-a",
+            None,
+            None,
+            Some("req-1"),
+            t1,
+        ));
+        // Non-matching requestId cannot renew or release.
+        assert!(!renew_display_lease(
+            &leases,
+            "owner-a",
+            None,
+            None,
+            Some("req-other"),
+            t1 + Duration::from_secs(1),
+        ));
+        assert!(!release_display_lease(
+            &leases,
+            "owner-a",
+            None,
+            None,
+            Some("req-other"),
+            t1 + Duration::from_secs(1),
+        ));
+
+        // Same owner supersedes with req-2; stale req-1 must NOT release or renew req-2.
+        let lease2 = acquire_display_lease(&leases, "owner-a", Some("req-2"), t1 + Duration::from_secs(2))
+            .expect("supersede with req-2");
+        assert_eq!(lease2.request_id.as_deref(), Some("req-2"));
+        assert!(!renew_display_lease(
+            &leases,
+            "owner-a",
+            None,
+            None,
+            Some("req-1"),
+            t1 + Duration::from_secs(3),
+        ));
+        assert!(!release_display_lease(
+            &leases,
+            "owner-a",
+            None,
+            None,
+            Some("req-1"),
+            t1 + Duration::from_secs(3),
+        ));
+
+        // Active req-2 release clears the lease.
+        assert!(release_display_lease(
+            &leases,
+            "owner-a",
+            None,
+            None,
+            Some("req-2"),
+            t1 + Duration::from_secs(4),
+        ));
+        assert!(acquire_display_lease(&leases, "owner-b", Some("req-3"), t1 + Duration::from_secs(5)).is_some());
+    }
+
+    #[test]
+    fn post_expiry_renewal_is_rejected_and_cannot_hijack_newer_session_or_owner() {
+        let leases: LeaseCell = Arc::new(Mutex::new(None));
+        let t0 = Instant::now();
+
+        let lease1 = acquire_display_lease(&leases, "owner-a", Some("req-expired"), t0)
+            .expect("acquire lease 1");
+        let after_expiry = t0 + DISPLAY_LEASE_TTL + Duration::from_secs(1);
+
+        // Renewing an already-expired lease fails and clears it instead of resurrecting it.
+        assert!(!renew_display_lease(
+            &leases,
+            "owner-a",
+            Some(&lease1.lease_id),
+            Some(lease1.generation),
+            Some("req-expired"),
+            after_expiry,
+        ));
+        assert!(leases.lock().unwrap().is_none());
+
+        // Another owner can acquire the display cleanly after expiry.
+        let lease_b = acquire_display_lease(&leases, "owner-b", Some("req-b"), after_expiry)
+            .expect("owner-b acquires after expiry");
+        let b_expiry = lease_b.expires_at;
+
+        // Stale owner-a renewal attempts (with or without IDs) cannot hijack owner-b's active lease.
+        assert!(!renew_display_lease(
+            &leases,
+            "owner-a",
+            Some(&lease1.lease_id),
+            Some(lease1.generation),
+            Some("req-expired"),
+            after_expiry + Duration::from_secs(5),
+        ));
+        assert!(!renew_display_lease(
+            &leases,
+            "owner-a",
+            None,
+            None,
+            None,
+            after_expiry + Duration::from_secs(5),
+        ));
+        assert_eq!(leases.lock().unwrap().as_ref().unwrap().owner, "owner-b");
+        assert_eq!(leases.lock().unwrap().as_ref().unwrap().expires_at, b_expiry);
+
+        // Even when owner-a later acquires a new generation, the expired lease1 cannot renew it.
+        let after_b_expiry = after_expiry + DISPLAY_LEASE_TTL + Duration::from_secs(1);
+        let lease2 = acquire_display_lease(&leases, "owner-a", Some("req-new"), after_b_expiry)
+            .expect("owner-a acquires lease 2");
+        assert!(!renew_display_lease(
+            &leases,
+            "owner-a",
+            Some(&lease1.lease_id),
+            None,
+            None,
+            after_b_expiry + Duration::from_secs(5),
+        ));
+        assert!(!renew_display_lease(
+            &leases,
+            "owner-a",
+            None,
+            Some(lease1.generation),
+            None,
+            after_b_expiry + Duration::from_secs(5),
+        ));
+        assert!(!renew_display_lease(
+            &leases,
+            "owner-a",
+            None,
+            None,
+            Some("req-expired"),
+            after_b_expiry + Duration::from_secs(5),
+        ));
+        assert_eq!(leases.lock().unwrap().as_ref().unwrap().lease_id, lease2.lease_id);
+        assert_eq!(leases.lock().unwrap().as_ref().unwrap().expires_at, lease2.expires_at);
     }
 }

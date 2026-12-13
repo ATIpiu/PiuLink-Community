@@ -14,7 +14,7 @@
     <string name="settings_quick_host_audio">Play audio on PC too</string>
     <string name="stream_quick_tile_keyboard">Keyboard</string>
     <string name="stream_quick_tile_display">Displays</string>
-    <string name="stream_quick_tile_perf">Perf HUD</string>
+    <string name="stream_quick_tile_perf">HUD</string>
     <string name="stream_quick_tile_touch_trackpad">Trackpad</string>
     <string name="stream_quick_tile_touch_direct">Direct Touch</string>
     <string name="stream_toast_applied">Applied · %1$s</string>
@@ -36,4 +36,13 @@
     <string name="stream_toast_fps_applied">Frame rate · %1$d FPS</string>
     <string name="stream_toast_display_applied">Display updated · %1$dx%2$d</string>
     <string name="stream_hot_apply_badge">Live · No Disconnect</string>
+    <string name="stream_badge_live_streaming">● Live</string>
+    <string name="stream_section_display_options">Display &amp; Desktop</string>
+    <string name="stream_section_pointer_touch">Pointer &amp; Touch</string>
+    <string name="stream_section_keyboard">Keyboard &amp; Clipboard</string>
+    <string name="stream_section_shortcuts">Shortcuts &amp; Overlays</string>
+    <string name="stream_section_voice">Voice Input</string>
+    <string name="stream_section_network">Network &amp; Diagnostics</string>
+    <string name="stream_section_bitrate">Bitrate &amp; Advanced</string>
+    <string name="stream_section_session_pip">PiP &amp; Background</string>
 </resources>

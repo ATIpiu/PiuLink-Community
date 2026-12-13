@@ -538,27 +538,32 @@ fn embedded_macos_matte_html_contains_all_canonical_icons_and_theme() {
 fn plan_b_ide_glass_tokens_cockpit_and_toast_invariants_hold() {
     let html = piulink_apple_app::markup::build_macos_matte_html().unwrap();
 
-    // 1. Plan B L0-L4 IDE glass elevation & semantic color tokens
+    // 1. Plan B L0-L4 Mist-Teal IDE glass elevation & semantic color tokens
     for token in [
         "#0E151B",
         "#16222B",
-        "rgba(24, 32, 38, 0.74)",
+        "#1C2A33",
+        "rgba(22, 34, 43, 0.78)",
         "--pl-l1-blur: 32px",
         "rgba(255, 255, 255, 0.14)",
         "rgba(255, 255, 255, 0.72)",
         "#234B53",
-        "rgba(22, 30, 36, 0.78)",
+        "rgba(22, 34, 43, 0.86)",
         "--pl-l2-blur: 36px",
-        "rgba(28, 37, 44, 0.88)",
+        "rgba(28, 42, 51, 0.90)",
         "--pl-l3-blur: 28px",
-        "rgba(20, 28, 34, 0.72)",
+        "rgba(14, 21, 27, 0.78)",
         "--pl-l4-blur: 20px",
         "#8EC5D0",
+        "#0F1C22",
         "#F1F5F9",
-        "#8DA1B0",
+        "#B8CBD9",
         "#4ADE80",
         "#FBBF24",
         "#F87171",
+        "p-stream-quick-dock",
+        "p-stream-bento-card",
+        "p-stream-exit-pill",
     ] {
         assert!(html.contains(token), "missing Plan B token `{token}`");
     }

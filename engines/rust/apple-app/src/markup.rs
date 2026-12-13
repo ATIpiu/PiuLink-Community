@@ -32,10 +32,10 @@ pub const PLAN_B_IDE_GLASS_CSS: &str = r#"
   --pl-l1-highlight: rgba(255, 255, 255, 0.88);
   --pl-l1-shadow: 0 24px 64px rgba(24, 46, 54, 0.12);
 
-  /* L2 Live stream drawer always defaults to deep mist glass to avoid bright glare */
-  --pl-l2-bg: rgba(22, 30, 36, 0.78);
+  /* L2 Live stream drawer always defaults to deep Mist-Teal glass to avoid bright glare */
+  --pl-l2-bg: rgba(22, 34, 43, 0.86);
   --pl-l2-blur: 36px;
-  --pl-l2-border: rgba(255, 255, 255, 0.16);
+  --pl-l2-border: rgba(255, 255, 255, 0.14);
   --pl-l2-shadow: 0 20px 56px rgba(0, 0, 0, 0.55);
 
   --pl-l3-bg: rgba(255, 255, 255, 0.86);
@@ -43,9 +43,9 @@ pub const PLAN_B_IDE_GLASS_CSS: &str = r#"
   --pl-l3-border: rgba(255, 255, 255, 0.72);
   --pl-l3-shadow: 0 16px 40px rgba(20, 40, 48, 0.18);
 
-  --pl-l4-bg: rgba(20, 28, 34, 0.72);
+  --pl-l4-bg: rgba(14, 21, 27, 0.78);
   --pl-l4-blur: 20px;
-  --pl-l4-border: rgba(255, 255, 255, 0.12);
+  --pl-l4-border: rgba(255, 255, 255, 0.14);
   --pl-l4-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
 
   /* Sync legacy Matte variables to Plan B light ice-mist */
@@ -64,10 +64,10 @@ pub const PLAN_B_IDE_GLASS_CSS: &str = r#"
 #piulink-demo[data-piu-theme="dark"] {
   --pl-accent-glacier: #8EC5D0;
   --pl-accent-on: #0F1C22;
-  --pl-surface-control: rgba(255, 255, 255, 0.08);
-  --pl-border-hairline: rgba(255, 255, 255, 0.07);
+  --pl-surface-control: rgba(28, 42, 51, 0.76);
+  --pl-border-hairline: rgba(255, 255, 255, 0.094);
   --pl-text-primary: #F1F5F9;
-  --pl-text-secondary: #8DA1B0;
+  --pl-text-secondary: #B8CBD9;
   --pl-ok: #4ADE80;
   --pl-ok-bg: rgba(74, 222, 128, 0.14);
   --pl-warn: #FBBF24;
@@ -76,56 +76,56 @@ pub const PLAN_B_IDE_GLASS_CSS: &str = r#"
   --pl-danger-bg: rgba(248, 113, 113, 0.16);
 
   --pl-l0-bg: radial-gradient(circle at 22% 18%, #16222B 0%, #0E151B 70%, #0A1015 100%);
-  --pl-l1-bg: rgba(24, 32, 38, 0.74);
+  --pl-l1-bg: rgba(22, 34, 43, 0.78);
   --pl-l1-blur: 32px;
   --pl-l1-border: rgba(255, 255, 255, 0.14);
   --pl-l1-highlight: rgba(255, 255, 255, 0.22);
   --pl-l1-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
 
-  --pl-l2-bg: rgba(22, 30, 36, 0.78);
+  --pl-l2-bg: rgba(22, 34, 43, 0.86);
   --pl-l2-blur: 36px;
-  --pl-l2-border: rgba(255, 255, 255, 0.16);
+  --pl-l2-border: rgba(255, 255, 255, 0.14);
   --pl-l2-shadow: 0 20px 56px rgba(0, 0, 0, 0.55);
 
-  --pl-l3-bg: rgba(28, 37, 44, 0.88);
+  --pl-l3-bg: rgba(28, 42, 51, 0.90);
   --pl-l3-blur: 28px;
   --pl-l3-border: rgba(255, 255, 255, 0.18);
   --pl-l3-shadow: 0 16px 40px rgba(0, 0, 0, 0.60);
 
-  --pl-l4-bg: rgba(20, 28, 34, 0.72);
+  --pl-l4-bg: rgba(14, 21, 27, 0.78);
   --pl-l4-blur: 20px;
-  --pl-l4-border: rgba(255, 255, 255, 0.12);
+  --pl-l4-border: rgba(255, 255, 255, 0.14);
   --pl-l4-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
 
   --piu-bg: #0E151B;
   --piu-bg-cool: #16222B;
-  --piu-bg-warm: #131C23;
+  --piu-bg-warm: #121D24;
   --ink: #F1F5F9;
-  --muted: #8DA1B0;
-  --line: rgba(255, 255, 255, 0.07);
+  --muted: #B8CBD9;
+  --line: rgba(255, 255, 255, 0.094);
   --accent: #8EC5D0;
   --piu-primary: #8EC5D0;
   --piu-primary-hover: #A4D4DE;
   --piu-on-primary: #0F1C22;
   --piu-focus: #8EC5D0;
-  --piu-glass: rgba(24, 32, 38, 0.74);
-  --piu-glass-soft: rgba(255, 255, 255, 0.08);
-  --piu-glass-hover: rgba(255, 255, 255, 0.13);
+  --piu-glass: rgba(22, 34, 43, 0.78);
+  --piu-glass-soft: rgba(28, 42, 51, 0.72);
+  --piu-glass-hover: rgba(36, 54, 66, 0.84);
   --piu-glass-edge: rgba(255, 255, 255, 0.14);
-  --piu-surface-elevated: rgba(28, 37, 44, 0.94);
+  --piu-surface-elevated: rgba(28, 42, 51, 0.94);
   --piu-input-bg: rgba(14, 21, 27, 0.74);
   --piu-input-border: rgba(255, 255, 255, 0.14);
-  --piu-btn-secondary-bg: rgba(255, 255, 255, 0.08);
-  --piu-btn-secondary-hover: rgba(255, 255, 255, 0.14);
+  --piu-btn-secondary-bg: rgba(28, 42, 51, 0.76);
+  --piu-btn-secondary-hover: rgba(36, 54, 66, 0.88);
   --piu-btn-secondary-border: rgba(255, 255, 255, 0.14);
   --piu-error: #F87171;
   --piu-error-bg: rgba(248, 113, 113, 0.16);
-  --piu-error-border: rgba(248, 113, 113, 0.30);
+  --piu-error-border: rgba(248, 113, 113, 0.32);
   --piu-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
   --piu-window-wash: radial-gradient(circle at 22% 18%, rgba(22, 34, 43, 0.62) 0%, rgba(14, 21, 27, 0.72) 72%);
   --piu-solid-window: #0E151B;
-  --piu-solid-card: #182026;
-  --piu-solid-modal: #1C252C;
+  --piu-solid-card: #16222B;
+  --piu-solid-modal: #1C2A33;
   --piu-blur: 32px;
 }
 
@@ -133,10 +133,10 @@ pub const PLAN_B_IDE_GLASS_CSS: &str = r#"
   #piulink-demo[data-piu-theme="system"] {
     --pl-accent-glacier: #8EC5D0;
     --pl-accent-on: #0F1C22;
-    --pl-surface-control: rgba(255, 255, 255, 0.08);
-    --pl-border-hairline: rgba(255, 255, 255, 0.07);
+    --pl-surface-control: rgba(28, 42, 51, 0.76);
+    --pl-border-hairline: rgba(255, 255, 255, 0.094);
     --pl-text-primary: #F1F5F9;
-    --pl-text-secondary: #8DA1B0;
+    --pl-text-secondary: #B8CBD9;
     --pl-ok: #4ADE80;
     --pl-ok-bg: rgba(74, 222, 128, 0.14);
     --pl-warn: #FBBF24;
@@ -145,46 +145,46 @@ pub const PLAN_B_IDE_GLASS_CSS: &str = r#"
     --pl-danger-bg: rgba(248, 113, 113, 0.16);
 
     --pl-l0-bg: radial-gradient(circle at 22% 18%, #16222B 0%, #0E151B 70%, #0A1015 100%);
-    --pl-l1-bg: rgba(24, 32, 38, 0.74);
+    --pl-l1-bg: rgba(22, 34, 43, 0.78);
     --pl-l1-blur: 32px;
     --pl-l1-border: rgba(255, 255, 255, 0.14);
     --pl-l1-highlight: rgba(255, 255, 255, 0.22);
     --pl-l1-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
 
-    --pl-l3-bg: rgba(28, 37, 44, 0.88);
+    --pl-l3-bg: rgba(28, 42, 51, 0.90);
     --pl-l3-blur: 28px;
     --pl-l3-border: rgba(255, 255, 255, 0.18);
     --pl-l3-shadow: 0 16px 40px rgba(0, 0, 0, 0.60);
 
     --piu-bg: #0E151B;
     --piu-bg-cool: #16222B;
-    --piu-bg-warm: #131C23;
+    --piu-bg-warm: #121D24;
     --ink: #F1F5F9;
-    --muted: #8DA1B0;
-    --line: rgba(255, 255, 255, 0.07);
+    --muted: #B8CBD9;
+    --line: rgba(255, 255, 255, 0.094);
     --accent: #8EC5D0;
     --piu-primary: #8EC5D0;
     --piu-primary-hover: #A4D4DE;
     --piu-on-primary: #0F1C22;
     --piu-focus: #8EC5D0;
-    --piu-glass: rgba(24, 32, 38, 0.74);
-    --piu-glass-soft: rgba(255, 255, 255, 0.08);
-    --piu-glass-hover: rgba(255, 255, 255, 0.13);
+    --piu-glass: rgba(22, 34, 43, 0.78);
+    --piu-glass-soft: rgba(28, 42, 51, 0.72);
+    --piu-glass-hover: rgba(36, 54, 66, 0.84);
     --piu-glass-edge: rgba(255, 255, 255, 0.14);
-    --piu-surface-elevated: rgba(28, 37, 44, 0.94);
+    --piu-surface-elevated: rgba(28, 42, 51, 0.94);
     --piu-input-bg: rgba(14, 21, 27, 0.74);
     --piu-input-border: rgba(255, 255, 255, 0.14);
-    --piu-btn-secondary-bg: rgba(255, 255, 255, 0.08);
-    --piu-btn-secondary-hover: rgba(255, 255, 255, 0.14);
+    --piu-btn-secondary-bg: rgba(28, 42, 51, 0.76);
+    --piu-btn-secondary-hover: rgba(36, 54, 66, 0.88);
     --piu-btn-secondary-border: rgba(255, 255, 255, 0.14);
     --piu-error: #F87171;
     --piu-error-bg: rgba(248, 113, 113, 0.16);
-    --piu-error-border: rgba(248, 113, 113, 0.30);
+    --piu-error-border: rgba(248, 113, 113, 0.32);
     --piu-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
     --piu-window-wash: radial-gradient(circle at 22% 18%, rgba(22, 34, 43, 0.62) 0%, rgba(14, 21, 27, 0.72) 72%);
     --piu-solid-window: #0E151B;
-    --piu-solid-card: #182026;
-    --piu-solid-modal: #1C252C;
+    --piu-solid-card: #16222B;
+    --piu-solid-modal: #1C2A33;
     --piu-blur: 32px;
   }
 }
@@ -254,7 +254,7 @@ pub const PLAN_B_IDE_GLASS_CSS: &str = r#"
   border-radius: 10px;
 }
 
-/* L2 Right-Side Live Stream Floating Glass Drawer (always deep mist glass) */
+/* L2 Live Stream Floating Mist-Teal Glass Drawer (always deep mist glass) */
 #piulink-demo #p-overlay.is-drawer-overlay {
   align-items: stretch;
   justify-content: flex-end;
@@ -276,16 +276,47 @@ pub const PLAN_B_IDE_GLASS_CSS: &str = r#"
   box-shadow: var(--pl-l2-shadow);
   color: #F1F5F9;
   --ink: #F1F5F9;
-  --muted: #8DA1B0;
-  --line: rgba(255, 255, 255, 0.07);
+  --muted: #B8CBD9;
+  --line: rgba(255, 255, 255, 0.094);
   --accent: #8EC5D0;
   --piu-primary: #8EC5D0;
+  --piu-primary-hover: #A4D4DE;
   --piu-on-primary: #0F1C22;
-  --piu-glass-soft: rgba(255, 255, 255, 0.08);
-  --piu-glass-hover: rgba(255, 255, 255, 0.14);
+  --piu-glass-soft: rgba(28, 42, 51, 0.78);
+  --piu-glass-hover: rgba(36, 54, 66, 0.88);
   --piu-glass-edge: rgba(255, 255, 255, 0.14);
-  --piu-input-bg: rgba(14, 21, 27, 0.72);
+  --piu-btn-secondary-bg: rgba(28, 42, 51, 0.78);
+  --piu-btn-secondary-hover: rgba(36, 54, 66, 0.90);
+  --piu-btn-secondary-border: rgba(255, 255, 255, 0.14);
+  --piu-input-bg: rgba(14, 21, 27, 0.74);
   animation: pl-drawer-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+#piulink-demo #p-modal.p-modal-drawer .p-modal-group {
+  background: rgba(28, 42, 51, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 16px;
+}
+#piulink-demo #p-modal.p-modal-drawer .p-modal-group-title {
+  color: #8EC5D0;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+}
+#piulink-demo #p-modal.p-modal-drawer .p-btn.p-primary {
+  background: #8EC5D0;
+  color: #0F1C22;
+  border-color: transparent;
+  font-weight: 650;
+}
+#piulink-demo #p-modal.p-modal-drawer .p-btn.p-danger {
+  background: rgba(248, 113, 113, 0.15);
+  border: 1px solid rgba(248, 113, 113, 0.32);
+  color: #FCA5A5;
+}
+#piulink-demo #p-modal.p-modal-drawer .p-btn.p-danger:hover {
+  background: rgba(248, 113, 113, 0.24);
+  border-color: rgba(248, 113, 113, 0.48);
+  color: #F87171;
 }
 @keyframes pl-drawer-in {
   from { opacity: 0; transform: translateX(28px); }
@@ -763,7 +794,7 @@ pub const PLAN_B_IDE_GLASS_CSS: &str = r#"
   backdrop-filter: none;
 }
 #piulink-demo.p-solid #p-modal.p-modal-drawer {
-  background: #161E24;
+  background: #16222B;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }

@@ -267,6 +267,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private TextView streamToastPill;
     private TextView streamQuickPerfTile;
     private TextView streamQuickTouchTile;
+    private LinearLayout streamPointerBentoCard;
+    private LinearLayout streamInputShortcutsCard;
     private final Runnable hideStreamToastRunnable = this::hideStreamToast;
     private LinearLayout streamDisplayContent;
     private MonitorSelection.StreamDisplayAttachment streamDisplayAttachment;
@@ -544,8 +546,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         setupVirtualKeysOverlay();
         setupStreamMenu();
         if (shortcutRailItems.getChildCount() > 0) {
-            addStreamMenuButton(streamMenuPage(StreamMenuTab.INPUT), R.drawable.ic_shortcut_keys,
-                    R.string.shortcut_rail_open, view -> shortcutRailTrigger.performClick());
+            LinearLayout targetCard = streamInputShortcutsCard != null
+                    ? streamInputShortcutsCard
+                    : createStreamBentoSection(streamMenuPage(StreamMenuTab.INPUT), R.string.stream_section_shortcuts);
+            streamInputShortcutsCard = targetCard;
+            addStreamBentoRow(targetCard, R.drawable.ic_shortcut_keys,
+                    R.string.shortcut_rail_open, true, view -> shortcutRailTrigger.performClick());
         }
         getWindow().getDecorView().post(this::applyResponsiveStreamOverlayLayout);
         streamOverlayScrim = findViewById(R.id.streamOverlayScrim);
@@ -2485,12 +2491,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         return !television && UiHelper.isTouchscreenClient(this);
     }
 
-    private void setupBottomShortcuts(LinearLayout input) {
+    private void setupBottomShortcuts(LinearLayout keyboardCard) {
         SharedPreferences prefs = layoutPrefs;
-        android.widget.Switch toggle = addStreamSwitch(input, R.string.drawer_shortcuts, StreamLayout.barEnabled(prefs));
+        android.widget.Switch toggle = addStreamBentoSwitch(keyboardCard, R.string.drawer_shortcuts, StreamLayout.barEnabled(prefs));
         boolean twoRows = prefs.getBoolean(StreamLayout.TWO_ROWS, false);
         usePcKeyboard = prefs.getBoolean(StreamLayout.PC, false);
-        android.widget.Switch keyboard = addStreamSwitch(input, R.string.use_pc_keyboard, usePcKeyboard);
+        android.widget.Switch keyboard = addStreamBentoSwitch(keyboardCard, R.string.use_pc_keyboard, usePcKeyboard);
         keyboard.setOnCheckedChangeListener((button, enabled) -> {
             usePcKeyboard = enabled;
             prefs.edit().putBoolean(StreamLayout.PC, enabled).apply();
@@ -2516,31 +2522,6 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             bottomShortcutsEnabled = enabled;
             updateBottomShortcuts();
         });
-    }
-
-    private android.widget.Switch addStreamSwitch(LinearLayout page, int label, boolean checked) {
-        android.widget.Switch toggle = new android.widget.Switch(this);
-        toggle.setText(label);
-        toggle.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
-        toggle.setTextSize(15f);
-        toggle.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-        toggle.setMinHeight(dpToPixels(48));
-        toggle.setChecked(checked);
-        toggle.setShowText(false);
-        toggle.setThumbDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
-        toggle.setTrackDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
-        toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_stream_capsule_switch, 0);
-        toggle.setCompoundDrawablePadding(dpToPixels(12));
-        toggle.setFocusable(true);
-        toggle.setFocusableInTouchMode(false);
-        toggle.setBackgroundResource(R.drawable.bg_stream_action);
-        toggle.setPaddingRelative(dpToPixels(14), dpToPixels(8), dpToPixels(14), dpToPixels(8));
-        com.limelight.utils.FluidMotion.installPressSpring(toggle, 0.985f);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dpToPixels(7);
-        page.addView(toggle, lp);
-        return toggle;
     }
 
     private SharedPreferences layoutPrefs;
@@ -3396,37 +3377,47 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         LinearLayout screen = streamMenuPage(StreamMenuTab.SCREEN);
         streamDisplayContent = findViewById(R.id.streamMenuDisplayContent);
         if (television) {
-            TextView display = addStreamMenuButton(screen, R.drawable.ic_computer, R.string.quick_switch_screen,
-                    view -> revealStreamMonitors());
+            LinearLayout tvScreenCard = createStreamBentoSection(screen, R.string.stream_section_display_options);
+            TextView display = addStreamBentoRow(tvScreenCard, R.drawable.ic_computer, R.string.quick_switch_screen,
+                    true, view -> revealStreamMonitors());
             if (UiHelper.isTouchscreenClient(this)) installDisplaySwipe(display);
-        }
-        if (usesBottomShortcuts()) {
-            addStreamMenuButton(screen, R.drawable.ic_computer, R.string.save_desktop_cover, view -> {
-                setStreamMenuOpen(false, false);
-                com.limelight.piulink.DesktopCover.save(this, getIntent().getStringExtra(EXTRA_PC_UUID), streamView);
-            });
         }
 
         LinearLayout input = streamMenuPage(StreamMenuTab.INPUT);
-        localCursorMenuButton = addStreamSwitch(input, R.string.title_checkbox_local_cursor, prefConfig.localCursor);
+        streamPointerBentoCard = createStreamBentoSection(input, R.string.stream_section_pointer_touch);
+        localCursorMenuButton = addStreamBentoSwitch(streamPointerBentoCard, R.string.title_checkbox_local_cursor, prefConfig.localCursor);
         localCursorMenuButton.setOnClickListener(v -> setLocalCursorEnabled(!prefConfig.localCursor));
-        addStreamMenuButton(input, R.drawable.ic_stream_keyboard, R.string.shortcut_action_keyboard, view -> {
+        if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
+            touchModeMenuButton = addStreamBentoRow(streamPointerBentoCard, R.drawable.ic_settings_touch,
+                    R.string.stream_touch_mode, true, view -> showTouchModeDialog());
+            touchpadSpeedMenuButton = addStreamBentoRow(streamPointerBentoCard, R.drawable.ic_stream_cursor,
+                    R.string.touchpad_pointer_speed, true, view -> showTouchpadSpeedDialog());
+            refreshTouchModeLabel();
+        }
+
+        LinearLayout keyboardCard = createStreamBentoSection(input, R.string.stream_section_keyboard);
+        addStreamBentoRow(keyboardCard, R.drawable.ic_stream_keyboard, R.string.shortcut_action_keyboard, true, view -> {
             setStreamMenuOpen(false, false);
             toggleKeyboard();
         });
-        addStreamMenuButton(input, R.drawable.ic_stream_keyboard, R.string.stream_send_clipboard, view -> {
+        addStreamBentoRow(keyboardCard, R.drawable.ic_stream_keyboard, R.string.stream_send_clipboard, true, view -> {
             setStreamMenuOpen(false, false);
             sendClipboardTextToHost();
         });
-        if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
-            touchModeMenuButton = addStreamMenuButton(input, R.drawable.ic_settings_touch, R.string.stream_touch_mode,
-                    view -> showTouchModeDialog());
-            touchpadSpeedMenuButton = addStreamMenuButton(input, R.drawable.ic_stream_cursor, R.string.touchpad_pointer_speed,
-                    view -> showTouchpadSpeedDialog());
-            refreshTouchModeLabel();
+        if (usesBottomShortcuts()) {
+            SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
+            addStreamBentoSwitch(keyboardCard, R.string.auto_input_title, prefConfig.autoTextKeyboard)
+                    .setOnCheckedChangeListener((button, enabled) -> {
+                        prefConfig.autoTextKeyboard = enabled;
+                        settings.edit().putBoolean("checkbox_auto_text_keyboard", enabled).apply();
+                    });
+            setupBottomShortcuts(keyboardCard);
         }
+
+        streamInputShortcutsCard = null;
         if (!television || UiHelper.isTouchscreenClient(this)) {
-            virtualKeysMenuButton = addStreamSwitch(input, R.string.menu_virtual_keys,
+            streamInputShortcutsCard = createStreamBentoSection(input, R.string.stream_section_shortcuts);
+            virtualKeysMenuButton = addStreamBentoSwitch(streamInputShortcutsCard, R.string.menu_virtual_keys,
                     virtualKeyOverlay != null && virtualKeyOverlay.isEnabled());
             virtualKeysMenuButton.setOnClickListener(view -> {
                 if (virtualKeyOverlay != null) {
@@ -3436,23 +3427,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     showStreamToast(getString(next ? R.string.stream_toast_vkeys_on : R.string.stream_toast_vkeys_off));
                 }
             });
-            virtualKeysEditMenuButton = addStreamMenuButton(input, R.drawable.ic_settings,
-                    R.string.menu_edit_virtual_keys, view -> {
+            virtualKeysEditMenuButton = addStreamBentoRow(streamInputShortcutsCard, R.drawable.ic_settings,
+                    R.string.menu_edit_virtual_keys, true, view -> {
                         setStreamMenuOpen(false, false);
                         if (virtualKeyOverlay != null) {
                             virtualKeyOverlay.setEditMode(true);
                             updateStreamMenuSettingStates();
                         }
                     });
-        }
-        if (usesBottomShortcuts()) {
-            SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
-            addStreamSwitch(input, R.string.auto_input_title, prefConfig.autoTextKeyboard)
-                    .setOnCheckedChangeListener((button, enabled) -> {
-                        prefConfig.autoTextKeyboard = enabled;
-                        settings.edit().putBoolean("checkbox_auto_text_keyboard", enabled).apply();
-                    });
-            setupBottomShortcuts(input);
         }
 
         micBadge = findViewById(R.id.remoteMicBadge);
@@ -3472,15 +3454,18 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             selectStreamMenuTab(StreamMenuTab.INPUT, false);
             showStreamMenu();
         });
-        micButton = addStreamSwitch(input, R.string.stream_mic_toggle, remoteMic != null);
+        LinearLayout voiceCard = createStreamBentoSection(input, R.string.stream_section_voice);
+        micButton = addStreamBentoSwitch(voiceCard, R.string.stream_mic_toggle, remoteMic != null);
         micButton.setOnClickListener(v -> { clickMicrophone(); updateMicControls(); });
         input.removeView(micDetail);
+        micDetail.setPaddingRelative(dpToPixels(4), 0, dpToPixels(4), dpToPixels(4));
         input.addView(micDetail);
 
         LinearLayout connection = streamMenuPage(StreamMenuTab.CONNECTION);
-        performanceMenuButton = addStreamSwitch(connection, R.string.title_enable_perf_overlay, prefConfig.enablePerfOverlay);
+        LinearLayout networkCard = createStreamBentoSection(connection, R.string.stream_section_network);
+        performanceMenuButton = addStreamBentoSwitch(networkCard, R.string.title_enable_perf_overlay, prefConfig.enablePerfOverlay);
         performanceMenuButton.setOnClickListener(v -> setPerformanceOverlayEnabled(!prefConfig.enablePerfOverlay));
-        android.widget.Switch warnings = addStreamSwitch(connection, R.string.stream_network_warnings, !prefConfig.disableWarnings);
+        android.widget.Switch warnings = addStreamBentoSwitch(networkCard, R.string.stream_network_warnings, !prefConfig.disableWarnings);
         warnings.setOnCheckedChangeListener((button, enabled) -> {
             prefConfig.disableWarnings = !enabled;
             layoutPrefs.edit().putBoolean("checkbox_disable_warnings", !enabled).apply();
@@ -3489,27 +3474,28 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         });
         String peer = getIntent().getStringExtra(EXTRA_HOST);
         if (NetHelper.isActiveNetworkVpn(this) && com.limelight.computers.DirectInviteTunnel.isEndpoint(peer)) {
-            addStreamMenuButton(connection, R.drawable.ic_private_network, R.string.invite_vpn_choice_title,
+            addStreamBentoRow(networkCard, R.drawable.ic_private_network, R.string.invite_vpn_choice_title, true,
                     v -> com.limelight.piulink.InviteVpnChoice.chooseInStream(this, () ->
                             Toast.makeText(this, R.string.invite_vpn_next_session, Toast.LENGTH_LONG).show()));
         }
-        setupAdvancedStreamSettings(connection);
+        LinearLayout bitrateCard = createStreamBentoSection(connection, R.string.stream_section_bitrate);
+        setupAdvancedStreamSettings(bitrateCard);
 
         LinearLayout session = streamMenuPage(StreamMenuTab.SESSION);
-        pipMenuButton = addStreamMenuButton(session, R.drawable.ic_stream_pip, R.string.menu_auto_pip, view ->
+        LinearLayout sessionCard = createStreamBentoSection(session, R.string.stream_section_session_pip);
+        pipMenuButton = addStreamBentoRow(sessionCard, R.drawable.ic_stream_pip, R.string.menu_auto_pip, false, view ->
                 setPipEnabled(!prefConfig.enablePip));
-        backgroundDurationMenuButton = addStreamMenuButton(session, R.drawable.ic_stream_clock, R.string.background_stream_duration,
-                view -> showBackgroundDurationDialog());
-        addStreamMenuButton(session, R.drawable.ic_stream_minimize, R.string.menu_enter_pip, view -> {
+        backgroundDurationMenuButton = addStreamBentoRow(sessionCard, R.drawable.ic_stream_clock,
+                R.string.background_stream_duration, true, view -> showBackgroundDurationDialog());
+        addStreamBentoRow(sessionCard, R.drawable.ic_stream_minimize, R.string.menu_enter_pip, true, view -> {
             setStreamMenuOpen(false, false);
             enterBackgroundFromMenu();
         });
-        streamMenuExit = addStreamMenuButton(findViewById(R.id.streamMenuFooter),
-                R.drawable.ic_stream_disconnect, R.string.stream_tab_exit, view -> {
-                    setStreamMenuOpen(false, false);
-                    if (television) confirmTvLeave();
-                    else disconnectFromStreamMenu();
-                });
+        streamMenuExit = addStreamFooterExitPill(findViewById(R.id.streamMenuFooter), view -> {
+            setStreamMenuOpen(false, false);
+            if (television) confirmTvLeave();
+            else disconnectFromStreamMenu();
+        });
         updateStreamMenuSettingStates();
         selectStreamMenuTab(StreamMenuTab.SCREEN, false);
         streamMenuPanel.setVisibility(View.GONE);
@@ -3563,10 +3549,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private void setupStreamQuickTiles(LinearLayout grid) {
         if (grid == null) return;
         grid.removeAllViews();
-        int gap = dpToPixels(8);
+        int gap = dpToPixels(7);
 
-        LinearLayout row1 = new LinearLayout(this);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout dockRow = new LinearLayout(this);
+        dockRow.setOrientation(LinearLayout.HORIZONTAL);
         TextView keyboardTile = createStreamQuickTile(R.drawable.ic_stream_keyboard, R.string.stream_quick_tile_keyboard, view -> {
             setStreamMenuOpen(false, false);
             toggleKeyboard();
@@ -3574,30 +3560,20 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         TextView displayTile = createStreamQuickTile(R.drawable.ic_computer, R.string.stream_quick_tile_display, view -> {
             quickSwitchCapture(0, 0);
         });
-        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        leftLp.setMarginEnd(gap);
-        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        row1.addView(keyboardTile, leftLp);
-        row1.addView(displayTile, rightLp);
-
-        LinearLayout row2 = new LinearLayout(this);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
         streamQuickPerfTile = createStreamQuickTile(R.drawable.ic_stream_stats, R.string.stream_quick_tile_perf, view ->
                 setPerformanceOverlayEnabled(!prefConfig.enablePerfOverlay));
         streamQuickTouchTile = createStreamQuickTile(R.drawable.ic_settings_touch,
                 prefConfig.touchscreenTrackpad ? R.string.stream_quick_tile_touch_trackpad : R.string.stream_quick_tile_touch_direct,
                 view -> setTouchMode(!prefConfig.touchscreenTrackpad));
-        LinearLayout.LayoutParams leftLp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        leftLp2.setMarginEnd(gap);
-        LinearLayout.LayoutParams rightLp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        row2.addView(streamQuickPerfTile, leftLp2);
-        row2.addView(streamQuickTouchTile, rightLp2);
 
-        LinearLayout.LayoutParams row1Lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        row1Lp.bottomMargin = gap;
-        grid.addView(row1, row1Lp);
-        grid.addView(row2, new LinearLayout.LayoutParams(
+        TextView[] tiles = {keyboardTile, displayTile, streamQuickPerfTile, streamQuickTouchTile};
+        for (int i = 0; i < tiles.length; i++) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dpToPixels(56), 1f);
+            if (i < tiles.length - 1) lp.setMarginEnd(gap);
+            dockRow.addView(tiles[i], lp);
+        }
+
+        grid.addView(dockRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         updateStreamQuickTiles();
     }
@@ -3605,51 +3581,58 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private TextView createStreamQuickTile(int iconRes, int labelRes, View.OnClickListener listener) {
         TextView tile = new TextView(this);
         tile.setText(labelRes);
-        tile.setTextSize(13f);
+        tile.setTextSize(11.5f);
         tile.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         tile.setSingleLine(true);
         tile.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        tile.setGravity(android.view.Gravity.CENTER_VERTICAL | android.view.Gravity.START);
-        tile.setMinHeight(dpToPixels(40));
-        tile.setPaddingRelative(dpToPixels(12), dpToPixels(6), dpToPixels(12), dpToPixels(6));
-        tile.setBackgroundResource(R.drawable.bg_stream_action);
+        tile.setGravity(android.view.Gravity.CENTER);
+        tile.setMinHeight(dpToPixels(56));
+        tile.setPaddingRelative(dpToPixels(4), dpToPixels(7), dpToPixels(4), dpToPixels(6));
+        tile.setBackgroundResource(R.drawable.bg_stream_quick_tile);
         tile.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
         android.graphics.drawable.Drawable icon = getDrawable(iconRes).mutate();
-        icon.setTint(ContextCompat.getColor(this, R.color.plan_b_stream_accent));
-        tile.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, null, null, null);
-        tile.setCompoundDrawablePadding(dpToPixels(8));
+        int iconSize = dpToPixels(20);
+        icon.setBounds(0, 0, iconSize, iconSize);
+        icon.setTint(ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary));
+        tile.setCompoundDrawablesRelative(null, icon, null, null);
+        tile.setCompoundDrawablePadding(dpToPixels(4));
         tile.setClickable(true);
         tile.setFocusable(true);
         tile.setFocusableInTouchMode(false);
-        com.limelight.utils.FluidMotion.installPressSpring(tile, 0.96f);
+        com.limelight.utils.FluidMotion.installPressSpring(tile, 0.95f);
         tile.setOnClickListener(listener);
         return tile;
     }
 
-    private void updateStreamQuickTiles() {
-        if (streamQuickPerfTile != null) {
-            boolean active = prefConfig.enablePerfOverlay;
-            streamQuickPerfTile.setSelected(active);
-            streamQuickPerfTile.setTextColor(ContextCompat.getColor(this,
-                    active ? R.color.plan_b_stream_accent : R.color.plan_b_stream_text_primary));
+    private void updateQuickTileVisual(TextView tile, boolean active) {
+        if (tile == null) return;
+        tile.setSelected(active);
+        int accent = ContextCompat.getColor(this, R.color.plan_b_stream_accent);
+        tile.setTextColor(active ? accent : ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
+        android.graphics.drawable.Drawable[] drawables = tile.getCompoundDrawablesRelative();
+        if (drawables.length > 1 && drawables[1] != null) {
+            drawables[1].mutate().setTint(active ? accent
+                    : ContextCompat.getColor(this, R.color.plan_b_stream_text_secondary));
         }
+    }
+
+    private void updateStreamQuickTiles() {
+        updateQuickTileVisual(streamQuickPerfTile, prefConfig.enablePerfOverlay);
         if (streamQuickTouchTile != null) {
             boolean trackpad = prefConfig.touchscreenTrackpad;
             streamQuickTouchTile.setText(trackpad
                     ? R.string.stream_quick_tile_touch_trackpad
                     : R.string.stream_quick_tile_touch_direct);
-            streamQuickTouchTile.setSelected(trackpad);
-            streamQuickTouchTile.setTextColor(ContextCompat.getColor(this,
-                    trackpad ? R.color.plan_b_stream_accent : R.color.plan_b_stream_text_primary));
+            updateQuickTileVisual(streamQuickTouchTile, trackpad);
         }
     }
 
     private void setupStreamMenuTabs(LinearLayout tabs) {
         float density = getResources().getDisplayMetrics().density;
         android.graphics.drawable.GradientDrawable track = new android.graphics.drawable.GradientDrawable();
-        track.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_control));
+        track.setColor(ContextCompat.getColor(this, R.color.plan_b_stream_bento_card));
         track.setCornerRadius(999f * density);
-        track.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(this, R.color.plan_b_stream_hairline));
+        track.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(this, R.color.plan_b_stream_bento_rim));
         tabs.setBackground(track);
         int pad = dpToPixels(3);
         tabs.setPadding(pad, pad, pad, pad);
@@ -3737,17 +3720,19 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         });
     }
 
-    private void setupAdvancedStreamSettings(LinearLayout page) {
-        TextView advanced = addStreamMenuButton(page, R.drawable.ic_settings, R.string.stream_advanced_settings, null);
-        streamBitrateButton = addStreamMenuButton(page, R.drawable.ic_stream_stats, R.string.title_seekbar_bitrate,
-                view -> showStreamBitrateDialog());
+    private void setupAdvancedStreamSettings(LinearLayout card) {
+        TextView advanced = addStreamBentoRow(card, R.drawable.ic_settings, R.string.stream_advanced_settings, true, null);
+        streamBitrateButton = addStreamBentoRow(card, R.drawable.ic_stream_stats, R.string.title_seekbar_bitrate,
+                true, view -> showStreamBitrateDialog());
         streamBitrateButton.setVisibility(View.GONE);
+        syncBentoCardDividers(card);
         advanced.setOnClickListener(view -> {
             boolean expanded = !view.isSelected();
             view.setSelected(expanded);
             if (Build.VERSION.SDK_INT >= 30)
                 view.setStateDescription(getText(expanded ? R.string.stream_advanced_expanded : R.string.stream_advanced_collapsed));
             streamBitrateButton.setVisibility(expanded ? View.VISIBLE : View.GONE);
+            syncBentoCardDividers(card);
             if (expanded) refreshStreamBitrateLabel();
         });
     }
@@ -3793,6 +3778,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         touchModeMenuButton.setText(title);
         touchModeMenuButton.setContentDescription(title);
         touchpadSpeedMenuButton.setVisibility(prefConfig.touchscreenTrackpad ? View.VISIBLE : View.GONE);
+        syncBentoCardDividers(streamPointerBentoCard);
     }
 
     private void installDisplaySwipe(View row) {
@@ -3920,45 +3906,169 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         setStreamMenuOpen(true, true);
     }
 
-    private TextView addStreamMenuButton(LinearLayout page, int iconResource, int textResource,
-                                         View.OnClickListener clickListener) {
+    private LinearLayout createStreamBentoSection(LinearLayout page, int headerResource) {
+        TextView header = new TextView(this);
+        header.setText(headerResource);
+        header.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_accent));
+        header.setTextSize(11.5f);
+        header.setLetterSpacing(0.04f);
+        header.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        header.setPaddingRelative(dpToPixels(4), page.getChildCount() == 0 ? dpToPixels(2) : dpToPixels(8),
+                dpToPixels(4), dpToPixels(6));
+        if (Build.VERSION.SDK_INT >= 28) header.setAccessibilityHeading(true);
+        page.addView(header, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundResource(R.drawable.bg_stream_bento_card);
+        card.setClipToOutline(true);
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cardLp.bottomMargin = dpToPixels(10);
+        page.addView(card, cardLp);
+        return card;
+    }
+
+    private void addStreamBentoDivider(LinearLayout card) {
+        View divider = new View(this);
+        divider.setTag("bento_divider");
+        divider.setBackgroundColor(ContextCompat.getColor(this, R.color.plan_b_stream_bento_divider));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dpToPixels(1)));
+        lp.setMarginStart(dpToPixels(14));
+        lp.setMarginEnd(dpToPixels(14));
+        card.addView(divider, lp);
+    }
+
+    private void syncBentoCardDividers(LinearLayout card) {
+        if (card == null) return;
+        boolean seenVisibleRow = false;
+        View pendingDivider = null;
+        for (int i = 0; i < card.getChildCount(); i++) {
+            View child = card.getChildAt(i);
+            if ("bento_divider".equals(child.getTag())) {
+                child.setVisibility(View.GONE);
+                pendingDivider = child;
+            } else if (child.getVisibility() == View.VISIBLE) {
+                if (seenVisibleRow && pendingDivider != null) {
+                    pendingDivider.setVisibility(View.VISIBLE);
+                }
+                seenVisibleRow = true;
+                pendingDivider = null;
+            }
+        }
+    }
+
+    private TextView addStreamBentoRow(LinearLayout card, int iconResource, int textResource,
+                                       boolean showChevron, View.OnClickListener clickListener) {
+        if (card.getChildCount() > 0) addStreamBentoDivider(card);
         TextView button = new TextView(this);
         button.setText(textResource);
         android.graphics.drawable.Drawable icon = getDrawable(iconResource).mutate();
-        icon.setTint(ContextCompat.getColor(Game.this, R.color.plan_b_stream_accent));
-        button.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, null, null, null);
+        int iconSize = dpToPixels(20);
+        icon.setBounds(0, 0, iconSize, iconSize);
+        icon.setTint(ContextCompat.getColor(this, R.color.plan_b_stream_accent));
+        android.graphics.drawable.Drawable chevron = null;
+        if (showChevron) {
+            chevron = getDrawable(R.drawable.ic_section_next).mutate();
+            int chevronSize = dpToPixels(12);
+            chevron.setBounds(0, 0, chevronSize, chevronSize);
+            chevron.setTint(0x80B8CBD9);
+        }
+        button.setCompoundDrawablesRelative(icon, null, chevron, null);
         button.setCompoundDrawablePadding(dpToPixels(12));
         button.setContentDescription(getString(textResource));
-        button.setTextColor(ContextCompat.getColor(Game.this, R.color.plan_b_stream_text_primary));
-        if (textResource == R.string.stream_tab_exit) {
-            int color = ContextCompat.getColor(Game.this, R.color.plan_b_stream_danger);
-            icon.setTint(color);
-            button.setTextColor(color);
-        }
-        button.setTextSize(16f);
+        button.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
+        button.setTextSize(14.5f);
+        button.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         button.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
-        button.setBackgroundResource(television ? R.drawable.bg_tv_rail_button
-                : (textResource == R.string.stream_tab_exit ? R.drawable.bg_stream_danger_button : R.drawable.bg_stream_action));
+        button.setBackgroundResource(television ? R.drawable.bg_tv_rail_button : R.drawable.bg_stream_bento_row);
         button.setClickable(true);
         button.setFocusable(true);
-        // In touch mode, a focusable button consumes the first tap to take focus and
-        // invokes its click listener only on the second tap. Keep D-pad focus support,
-        // but let touchscreen taps activate menu actions immediately.
         button.setFocusableInTouchMode(false);
         button.setDefaultFocusHighlightEnabled(false);
-        button.setPaddingRelative(dpToPixels(12), dpToPixels(6), dpToPixels(12), dpToPixels(6));
-        button.setOnClickListener(clickListener);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        button.setPaddingRelative(dpToPixels(14), dpToPixels(10), dpToPixels(14), dpToPixels(10));
         button.setMinHeight(dpToPixels(48));
-        params.bottomMargin = dpToPixels(8);
-        page.addView(button, params);
+        button.setOnClickListener(clickListener);
+        card.addView(button, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         return button;
+    }
+
+    private android.widget.Switch addStreamBentoSwitch(LinearLayout card, int label, boolean checked) {
+        if (card.getChildCount() > 0) addStreamBentoDivider(card);
+        android.widget.Switch toggle = new android.widget.Switch(this);
+        toggle.setText(label);
+        toggle.setTextColor(ContextCompat.getColor(this, R.color.plan_b_stream_text_primary));
+        toggle.setTextSize(14.5f);
+        toggle.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        toggle.setMinHeight(dpToPixels(48));
+        toggle.setChecked(checked);
+        toggle.setShowText(false);
+        toggle.setThumbDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        toggle.setTrackDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_stream_capsule_switch, 0);
+        toggle.setCompoundDrawablePadding(dpToPixels(12));
+        toggle.setFocusable(true);
+        toggle.setFocusableInTouchMode(false);
+        toggle.setDefaultFocusHighlightEnabled(false);
+        toggle.setBackgroundResource(television ? R.drawable.bg_tv_rail_button : R.drawable.bg_stream_bento_row);
+        toggle.setPaddingRelative(dpToPixels(14), dpToPixels(10), dpToPixels(14), dpToPixels(10));
+        com.limelight.utils.FluidMotion.installPressSpring(toggle, 0.99f);
+        card.addView(toggle, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        return toggle;
+    }
+
+    private View addStreamFooterExitPill(LinearLayout footer, View.OnClickListener clickListener) {
+        LinearLayout pill = new LinearLayout(this);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(android.view.Gravity.CENTER);
+        pill.setBackgroundResource(television ? R.drawable.bg_tv_rail_button : R.drawable.bg_stream_danger_button);
+        pill.setClickable(true);
+        pill.setFocusable(true);
+        pill.setFocusableInTouchMode(false);
+        pill.setDefaultFocusHighlightEnabled(false);
+        pill.setMinimumHeight(dpToPixels(44));
+        pill.setPaddingRelative(dpToPixels(16), dpToPixels(0), dpToPixels(16), dpToPixels(0));
+        pill.setContentDescription(getString(R.string.stream_tab_exit));
+        com.limelight.utils.FluidMotion.installPressSpring(pill, 0.97f);
+        pill.setOnClickListener(clickListener);
+
+        int roseText = ContextCompat.getColor(this, R.color.plan_b_stream_danger_pill_text);
+        android.widget.ImageView iconView = new android.widget.ImageView(this);
+        android.graphics.drawable.Drawable icon = getDrawable(R.drawable.ic_stream_disconnect).mutate();
+        icon.setTint(roseText);
+        iconView.setImageDrawable(icon);
+        iconView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dpToPixels(18), dpToPixels(18));
+        iconLp.setMarginEnd(dpToPixels(8));
+        pill.addView(iconView, iconLp);
+
+        TextView label = new TextView(this);
+        label.setText(R.string.stream_tab_exit);
+        label.setTextColor(roseText);
+        label.setTextSize(14.5f);
+        label.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        label.setSingleLine(true);
+        pill.addView(label, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        footer.addView(pill, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dpToPixels(44)));
+        return pill;
     }
 
     private void attachStreamDisplayControls() {
         if (!streamMenuOpen || selectedStreamTab != StreamMenuTab.SCREEN || streamDisplayAttachment != null) return;
         streamDisplayAttachment = showCaptureControls(streamDisplayContent, 0, 0);
+        if (streamDisplayAttachment != null && usesBottomShortcuts()) {
+            streamDisplayAttachment.setDesktopCoverAction(() -> {
+                setStreamMenuOpen(false, false);
+                com.limelight.piulink.DesktopCover.save(this, getIntent().getStringExtra(EXTRA_PC_UUID), streamView);
+            });
+        }
     }
 
     private void detachStreamDisplayControls() {

@@ -492,6 +492,7 @@ public final class MonitorSelection {
 
     public interface StreamDisplayAttachment extends AutoCloseable {
         void revealMonitors();
+        default void setDesktopCoverAction(Runnable action) {}
         @Override void close();
     }
 
@@ -503,6 +504,7 @@ public final class MonitorSelection {
         SessionDisplayControls controls = showSessionPanel(activity, host, address, selection, panel);
         return new StreamDisplayAttachment() {
             @Override public void revealMonitors() { controls.revealMonitors(); }
+            @Override public void setDesktopCoverAction(Runnable action) { controls.setDesktopCoverAction(action); }
             @Override public void close() { controls.close(); }
         };
     }

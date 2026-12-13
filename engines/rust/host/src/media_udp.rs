@@ -138,26 +138,44 @@ impl MediaUdp {
         cookie: Cookie,
         nonblocking: bool,
     ) -> io::Result<Endpoint> {
-        let mut ports = self.0.lock().unwrap();
-        let channel = match ports.get(&address).and_then(Weak::upgrade) {
-            Some(channel) if !channel.stop.load(Ordering::Acquire) => channel,
-            stale => {
-                ports.remove(&address);
-                drop(stale);
-                let mut bound = None;
-                for attempt in 0..5 {
-                    match Channel::bind(address, nonblocking) {
-                        Ok(ch) => {
-                            bound = Some(Arc::new(ch));
-                            break;
-                        }
-                        Err(err) if err.kind() == ErrorKind::AddrInUse && attempt < 4 => {
-                            thread::sleep(Duration::from_millis(60));
-                        }
-                        Err(err) => return Err(err),
-                    }
+        let mut attempt = 0;
+        let (mut ports, channel) = loop {
+            let mut ports = self.0.lock().unwrap();
+            match ports.get(&address).and_then(Weak::upgrade) {
+                Some(channel) if !channel.stop.load(Ordering::Acquire) => {
+                    break (ports, channel);
                 }
-                bound.unwrap()
+                stale => {
+                    ports.remove(&address);
+                    // Release `ports` before dropping a stale channel or binding/sleeping so
+                    // `Endpoint::drop` on another thread can acquire `ports` and close the old
+                    // UDP socket without deadlocking.
+                    drop(ports);
+                    drop(stale);
+                }
+            }
+
+            match Channel::bind(address, nonblocking) {
+                Ok(ch) => {
+                    let channel = Arc::new(ch);
+                    let ports = self.0.lock().unwrap();
+                    if let Some(existing) = ports
+                        .get(&address)
+                        .and_then(Weak::upgrade)
+                        .filter(|existing| !existing.stop.load(Ordering::Acquire))
+                    {
+                        drop(ports);
+                        drop(channel);
+                        let ports = self.0.lock().unwrap();
+                        break (ports, existing);
+                    }
+                    break (ports, channel);
+                }
+                Err(err) if err.kind() == ErrorKind::AddrInUse && attempt < 4 => {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(60));
+                }
+                Err(err) => return Err(err),
             }
         };
         let address = channel.socket.local_addr()?;
@@ -280,6 +298,36 @@ mod tests {
             selected.wait(Duration::from_secs(2)).unwrap(),
             Some(client.local_addr().unwrap())
         );
+    }
+
+    #[test]
+    fn subscribe_releases_ports_lock_during_addr_in_use_retry_so_endpoint_drop_succeeds() {
+        let network = Arc::new(MediaUdp::default());
+        let host: HostAddress = "127.0.0.1".parse().unwrap();
+        let first = network
+            .subscribe(host.with_port(0), host, *b"stale-session-01", true)
+            .unwrap();
+        let fixed = first.socket().local_addr().unwrap();
+
+        // Mark the existing channel stopped so the next `subscribe` takes the stale/rebind path
+        // while `first` still owns the UDP socket until `Endpoint::drop` runs on another thread.
+        first
+            .channel
+            .as_ref()
+            .unwrap()
+            .stop
+            .store(true, Ordering::Release);
+
+        let dropper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            drop(first);
+        });
+
+        let rebound = network
+            .subscribe(fixed, host, *b"fresh-session-02", true)
+            .expect("subscribe must release ports lock while retrying so Endpoint::drop can finish");
+        dropper.join().unwrap();
+        assert_eq!(rebound.socket().local_addr().unwrap(), fixed);
     }
 }
 

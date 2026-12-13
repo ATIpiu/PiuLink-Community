@@ -1223,6 +1223,104 @@ fn run_audio_loop(
     }
 }
 
+trait ControlCommandSink {
+    fn send_input(&mut self, body: &[u8], channel: u8, reliable: bool) -> io::Result<()>;
+    fn send_piulink_control(&mut self, op: i32, val: i32) -> io::Result<()>;
+    fn request_idr(&mut self) -> io::Result<()>;
+}
+
+impl ControlCommandSink for ControlStream {
+    fn send_input(&mut self, body: &[u8], channel: u8, reliable: bool) -> io::Result<()> {
+        ControlStream::send_input(self, body, channel, reliable)
+    }
+
+    fn send_piulink_control(&mut self, op: i32, val: i32) -> io::Result<()> {
+        ControlStream::send_piulink_control(self, op, val)
+    }
+
+    fn request_idr(&mut self) -> io::Result<()> {
+        ControlStream::request_idr(self)
+    }
+}
+
+fn is_fatal_control_send_error(err: &io::Error) -> bool {
+    !matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
+}
+
+fn drain_control_commands<C: ControlCommandSink>(
+    control: &mut C,
+    cmd_rx: &CommandReceiver,
+    pending_cmd: &mut Option<SessionCommand>,
+    sending_text: &mut Option<(String, usize)>,
+    manual_op1_seen: &mut bool,
+    manual_op2_inflight: &mut usize,
+) -> (bool, bool) {
+    let mut flushed = false;
+    let mut send_fatal = false;
+    for _ in 0..128 {
+        if let Some((text, cursor)) = sending_text.as_mut() {
+            let prev_cursor = *cursor;
+            let packet = utf8_input_packet(text, cursor);
+            if let Err(err) = control.send_input(&packet, 6, true) {
+                *cursor = prev_cursor;
+                if is_fatal_control_send_error(&err) {
+                    send_fatal = true;
+                }
+                break;
+            }
+            flushed = true;
+            if *cursor == text.len() {
+                *sending_text = None;
+            }
+            continue;
+        }
+        let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.receiver.try_recv().ok()) else {
+            break;
+        };
+        cmd_rx.pending.fetch_sub(1, Ordering::Relaxed);
+        let send_res = match cmd {
+            SessionCommand::Utf8Text(text) => {
+                *sending_text = Some((text, 0));
+                Ok(())
+            }
+            SessionCommand::Input {
+                bytes,
+                channel,
+                reliable,
+            } => {
+                flushed = true;
+                control.send_input(&bytes, channel, reliable)
+            }
+            SessionCommand::PiuLink { op, value } => {
+                flushed = true;
+                let res = control.send_piulink_control(op, value);
+                if res.is_ok() {
+                    if op == 1 {
+                        *manual_op1_seen = true;
+                    } else if op == 2 && value != 2 {
+                        *manual_op2_inflight = manual_op2_inflight.saturating_add(1);
+                    }
+                }
+                res
+            }
+            SessionCommand::RequestIdr => {
+                flushed = true;
+                control.request_idr()
+            }
+        };
+        if let Err(err) = send_res {
+            if is_fatal_control_send_error(&err) {
+                send_fatal = true;
+                break;
+            }
+        }
+    }
+    (flushed, send_fatal)
+}
+
 fn run_control_loop(
     control: &mut ControlStream,
     cmd_rx: CommandReceiver,
@@ -1249,64 +1347,14 @@ fn run_control_loop(
             (decoded > 0).then_some(decoded),
         );
 
-        let mut flushed = false;
-        let mut send_fatal = false;
-        for _ in 0..128 {
-            if let Some((text, cursor)) = sending_text.as_mut() {
-                let packet = utf8_input_packet(text, cursor);
-                if let Err(err) = control.send_input(&packet, 6, true) {
-                    if err.kind() == io::ErrorKind::BrokenPipe {
-                        send_fatal = true;
-                        break;
-                    }
-                }
-                flushed = true;
-                if *cursor == text.len() {
-                    sending_text = None;
-                }
-                continue;
-            }
-            let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.receiver.try_recv().ok()) else {
-                break;
-            };
-            cmd_rx.pending.fetch_sub(1, Ordering::Relaxed);
-            let send_res = match cmd {
-                SessionCommand::Utf8Text(text) => {
-                    sending_text = Some((text, 0));
-                    Ok(())
-                }
-                SessionCommand::Input {
-                    bytes,
-                    channel,
-                    reliable,
-                } => {
-                    flushed = true;
-                    control.send_input(&bytes, channel, reliable)
-                }
-                SessionCommand::PiuLink { op, value } => {
-                    flushed = true;
-                    let res = control.send_piulink_control(op, value);
-                    if res.is_ok() {
-                        if op == 1 {
-                            manual_op1_seen = true;
-                        } else if op == 2 && value != 2 {
-                            manual_op2_inflight = manual_op2_inflight.saturating_add(1);
-                        }
-                    }
-                    res
-                }
-                SessionCommand::RequestIdr => {
-                    flushed = true;
-                    control.request_idr()
-                }
-            };
-            if let Err(err) = send_res {
-                if err.kind() == io::ErrorKind::BrokenPipe {
-                    send_fatal = true;
-                    break;
-                }
-            }
-        }
+        let (flushed, send_fatal) = drain_control_commands(
+            control,
+            &cmd_rx,
+            &mut pending_cmd,
+            &mut sending_text,
+            &mut manual_op1_seen,
+            &mut manual_op2_inflight,
+        );
         if flushed {
             control.flush();
         }
@@ -1394,7 +1442,7 @@ fn run_control_loop(
                         Ok(()) => control.flush(),
                         Err(err) => {
                             rate.cancel_pending();
-                            if err.kind() == io::ErrorKind::BrokenPipe {
+                            if is_fatal_control_send_error(&err) {
                                 if wait_until_started(&start_gate)
                                     && !stopped.load(Ordering::Acquire)
                                     && terminated
@@ -2263,5 +2311,76 @@ mod tests {
         let queued = decode_rx.recv().unwrap();
         assert_eq!(queued.unit.number, 2);
         assert!(queued.unit.keyframe);
+    }
+
+    #[test]
+    fn utf8_send_queue_error_propagates_fatal_without_dropping_leading_chunk() {
+        use super::{drain_control_commands, CommandSender, ControlCommandSink, SessionCommand};
+        use std::io;
+
+        struct FailingFirstChunkSink {
+            attempts: usize,
+            delivered: Vec<String>,
+        }
+
+        impl ControlCommandSink for FailingFirstChunkSink {
+            fn send_input(&mut self, body: &[u8], _channel: u8, _reliable: bool) -> io::Result<()> {
+                self.attempts += 1;
+                if self.attempts == 1 {
+                    return Err(io::Error::other("enet peer channel closed"));
+                }
+                self.delivered
+                    .push(std::str::from_utf8(&body[8..]).unwrap().to_string());
+                Ok(())
+            }
+
+            fn send_piulink_control(&mut self, _op: i32, _val: i32) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn request_idr(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (tx, rx) = CommandSender::channel();
+        let text = "LEADING-CHUNK-0123456789-ABCDEFG|TRAILING-CHUNK-9876543210".to_string();
+        tx.enqueue(SessionCommand::Utf8Text(text.clone()), true)
+            .unwrap();
+
+        let mut sink = FailingFirstChunkSink {
+            attempts: 0,
+            delivered: Vec::new(),
+        };
+        let mut pending_cmd = None;
+        let mut sending_text = None;
+        let mut manual_op1_seen = false;
+        let mut manual_op2_inflight = 0usize;
+
+        let (flushed, send_fatal) = drain_control_commands(
+            &mut sink,
+            &rx,
+            &mut pending_cmd,
+            &mut sending_text,
+            &mut manual_op1_seen,
+            &mut manual_op2_inflight,
+        );
+
+        assert!(
+            send_fatal,
+            "non-BrokenPipe io::ErrorKind::Other queue error must surface as fatal connection failure"
+        );
+        assert!(!flushed);
+        assert_eq!(sink.attempts, 1, "must abort immediately after failing first chunk");
+        assert!(
+            sink.delivered.is_empty(),
+            "trailing chunks must not be sent after first chunk fails: {:?}",
+            sink.delivered
+        );
+        assert_eq!(
+            sending_text.as_ref().map(|(_, cursor)| *cursor),
+            Some(0),
+            "cursor must not advance past failed leading chunk"
+        );
     }
 }

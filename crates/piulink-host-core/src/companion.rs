@@ -6,14 +6,14 @@
 //! - `0x03`: Returns a 4-byte big-endian length-prefixed JSON `DisplayInventoryResponse`.
 
 use crate::access_authority::DeviceAccessAuthority;
-use crate::clipboard::set_clipboard_text;
+use crate::clipboard::{get_clipboard_text, set_clipboard_text};
 use crate::display_topology::{
     activate_exclusive_display, active_session_output_keys, apply_display_selection,
     capture_desktop_mode, enter_super_screen, exit_super_screen, get_display_scale,
     has_available_mttvdd_target, has_available_virtual_target, resize_display_mode,
     validate_selection_request, DisplaySelectionRequest, MANAGED_VIRTUAL_DISPLAY_ID,
 };
-use crate::file_transfer::FileTransferManager;
+use crate::file_transfer::{FileTransferManager, FileTransferPairResponse};
 use crate::microphone::{MicrophoneSlotGuard, RemoteMicrophoneOutput, FRAME_BYTES};
 use crate::recovery::DisplayRecoveryJournal;
 use crate::ssh::SshManager;
@@ -37,6 +37,8 @@ const DISPLAY_LEASE_TTL: Duration = Duration::from_secs(45);
 const MAX_HEADER_LINES: usize = 32;
 const MAX_HEADER_LINE_BYTES: usize = 4096;
 const MAX_HTTP_BODY_BYTES: usize = 8192;
+const MAX_CLIPBOARD_UTF16_UNITS: usize = 32 * 1024;
+const MAX_CLIPBOARD_BODY_BYTES: usize = MAX_CLIPBOARD_UTF16_UNITS * 6 + 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,6 +229,43 @@ struct ActiveDisplayLease {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct ClipboardSnapshotState {
+    sequence: u32,
+    text: Option<String>,
+    updated_at: String,
+}
+
+impl Default for ClipboardSnapshotState {
+    fn default() -> Self {
+        Self {
+            sequence: 1,
+            text: None,
+            updated_at: utc_rfc3339_plus_secs(0),
+        }
+    }
+}
+
+fn default_microphone_backends() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec!["wasapi".to_string()]
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn is_valid_clipboard_text(text: &str) -> bool {
+    !text.contains('\0')
+        && text
+            .encode_utf16()
+            .take(MAX_CLIPBOARD_UTF16_UNITS + 1)
+            .count()
+            <= MAX_CLIPBOARD_UTF16_UNITS
+}
+
 #[derive(Clone)]
 pub struct CompanionContext {
     pub host_fingerprint: String,
@@ -237,6 +276,8 @@ pub struct CompanionContext {
     pub ssh: Option<SshManager>,
     pub tls_config: Option<Arc<ServerConfig>>,
     pub allow_os_clipboard: bool,
+    clipboard_writer: Option<Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>>,
+    clipboard_state: Arc<Mutex<ClipboardSnapshotState>>,
     pub approval_callback: Option<Arc<dyn Fn(&str, &str) -> bool + Send + Sync>>,
     pub approval_wait_timeout: Duration,
     pub last_input_status: Arc<Mutex<Option<serde_json::Value>>>,
@@ -247,6 +288,8 @@ pub struct CompanionContext {
     virtual_extension_active: Arc<Mutex<bool>>,
     session_displays_lock: Arc<Mutex<()>>,
     microphone_active: Arc<AtomicBool>,
+    microphone_backends: Option<Vec<String>>,
+    microphone_selected_backend: Arc<Mutex<Option<String>>>,
 }
 
 impl CompanionContext {
@@ -263,6 +306,8 @@ impl CompanionContext {
             ssh: None,
             tls_config,
             allow_os_clipboard: false,
+            clipboard_writer: None,
+            clipboard_state: Arc::new(Mutex::new(ClipboardSnapshotState::default())),
             approval_callback: None,
             approval_wait_timeout: Duration::ZERO,
             last_input_status: Arc::new(Mutex::new(None)),
@@ -273,12 +318,55 @@ impl CompanionContext {
             virtual_extension_active: Arc::new(Mutex::new(false)),
             session_displays_lock: Arc::new(Mutex::new(())),
             microphone_active: Arc::new(AtomicBool::new(false)),
+            microphone_backends: None,
+            microphone_selected_backend: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn with_os_clipboard(mut self, enabled: bool) -> Self {
         self.allow_os_clipboard = enabled;
         self
+    }
+
+    pub fn with_clipboard_writer<F>(mut self, writer: F) -> Self
+    where
+        F: Fn(&str) -> anyhow::Result<()> + Send + Sync + 'static,
+    {
+        self.clipboard_writer = Some(Arc::new(writer));
+        self
+    }
+
+    pub fn with_microphone_backends(mut self, backends: Vec<String>) -> Self {
+        self.microphone_backends = Some(backends);
+        self
+    }
+
+    fn resolved_microphone_backends(&self) -> Vec<String> {
+        self.microphone_backends
+            .clone()
+            .unwrap_or_else(default_microphone_backends)
+    }
+
+    fn microphone_capability_json(&self) -> serde_json::Value {
+        let backends = self.resolved_microphone_backends();
+        let supported = !backends.is_empty();
+        let active = self.microphone_active.load(Ordering::Acquire);
+        let selected = self
+            .microphone_selected_backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|b| backends.iter().any(|item| item == b))
+            .or_else(|| backends.first().cloned());
+        serde_json::json!({
+            "supported": supported,
+            "active": active,
+            "backends": backends,
+            "selectedBackend": selected,
+            "backend": selected,
+            "accepted": true,
+            "status": "accepted",
+        })
     }
 
     pub fn with_approval_callback<F>(mut self, cb: F) -> Self
@@ -2082,8 +2170,7 @@ fn handle_http_request<S: Read + Write>(
             }
             write_json_response(reader.into_inner(), 200, &resp)
         }
-        ("POST", "/v1/displays/input-status")
-        | ("POST", "/v1/displays/clipboard") => {
+        ("POST", "/v1/displays/input-status") => {
             if content_length > MAX_HTTP_BODY_BYTES {
                 return write_json_response(
                     reader.into_inner(),
@@ -2106,25 +2193,199 @@ fn handle_http_request<S: Read + Write>(
                 None
             };
 
-            if path == "/v1/displays/input-status" {
-                if let Some(val) = parsed_val {
-                    *ctx.last_input_status
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(val);
+            let is_mic_probe = parsed_val
+                .as_ref()
+                .and_then(|v| v.get("action").and_then(|a| a.as_str()))
+                == Some("virtualMicrophoneUse");
+            if let Some(val) = parsed_val {
+                *ctx.last_input_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(val);
+            }
+
+            if is_mic_probe {
+                write_json_response(reader.into_inner(), 200, &ctx.microphone_capability_json())
+            } else {
+                write_json_response(
+                    reader.into_inner(),
+                    200,
+                    &serde_json::json!({"status": "accepted"}),
+                )
+            }
+        }
+        ("GET", "/v1/displays/microphone") | ("POST", "/v1/displays/microphone") => {
+            if content_length > MAX_HTTP_BODY_BYTES {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_request"}),
+                );
+            }
+            if method == "POST" && content_length > 0 {
+                let mut buf = vec![0u8; content_length];
+                reader.read_exact(&mut buf)?;
+                let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+                    return write_json_response(
+                        reader.into_inner(),
+                        400,
+                        &serde_json::json!({"error": "invalid_request"}),
+                    );
+                };
+                let requested = val
+                    .get("selectedBackend")
+                    .or_else(|| val.get("backend"))
+                    .and_then(|v| v.as_str());
+                if let Some(backend) = requested {
+                    if backend.is_empty() || backend == "auto" {
+                        *ctx.microphone_selected_backend
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                    } else {
+                        let supported_backends = ctx.resolved_microphone_backends();
+                        if !supported_backends.iter().any(|b| b == backend) {
+                            return write_json_response(
+                                reader.into_inner(),
+                                400,
+                                &serde_json::json!({
+                                    "error": "unsupported_microphone_backend",
+                                    "supported": !supported_backends.is_empty(),
+                                    "active": ctx.microphone_active.load(Ordering::Acquire),
+                                    "backends": supported_backends,
+                                    "selectedBackend": serde_json::Value::Null,
+                                    "accepted": false,
+                                }),
+                            );
+                        }
+                        *ctx.microphone_selected_backend
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(backend.to_string());
+                    }
                 }
-            } else if path == "/v1/displays/clipboard" && ctx.allow_os_clipboard {
-                if let Some(text) = parsed_val
-                    .as_ref()
-                    .and_then(|v| v.get("text").and_then(|t| t.as_str()))
-                {
-                    let _ = set_clipboard_text(text);
+            }
+            write_json_response(reader.into_inner(), 200, &ctx.microphone_capability_json())
+        }
+        ("GET", "/v1/displays/clipboard") | ("POST", "/v1/displays/clipboard") => {
+            if content_length > MAX_CLIPBOARD_BODY_BYTES {
+                return write_json_response(
+                    reader.into_inner(),
+                    400,
+                    &serde_json::json!({"error": "invalid_clipboard"}),
+                );
+            }
+            let parsed_val = if method == "POST" && content_length > 0 {
+                let mut buf = vec![0u8; content_length];
+                reader.read_exact(&mut buf)?;
+                let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+                    return write_json_response(
+                        reader.into_inner(),
+                        400,
+                        &serde_json::json!({"error": "invalid_clipboard"}),
+                    );
+                };
+                Some(val)
+            } else {
+                None
+            };
+
+            let incoming_text = parsed_val
+                .as_ref()
+                .and_then(|v| v.get("text"))
+                .and_then(|t| t.as_str());
+            let expected_sequence = parsed_val
+                .as_ref()
+                .and_then(|v| v.get("sequence"))
+                .and_then(|s| s.as_u64())
+                .and_then(|s| u32::try_from(s).ok());
+
+            if let Some(text) = incoming_text {
+                if !is_valid_clipboard_text(text) {
+                    return write_json_response(
+                        reader.into_inner(),
+                        400,
+                        &serde_json::json!({"error": "invalid_clipboard"}),
+                    );
+                }
+            }
+
+            let mut state = ctx
+                .clipboard_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut available = true;
+
+            if ctx.allow_os_clipboard {
+                match get_clipboard_text() {
+                    Ok(os_text) => {
+                        let filtered = os_text.filter(|t| is_valid_clipboard_text(t));
+                        if filtered != state.text {
+                            state.text = filtered;
+                            state.sequence = state.sequence.saturating_add(1).max(1);
+                            state.updated_at = utc_rfc3339_plus_secs(0);
+                        }
+                    }
+                    Err(_) => {
+                        available = false;
+                    }
+                }
+            }
+
+            if let Some(text) = incoming_text {
+                let sequence_matches =
+                    expected_sequence.is_none_or(|expected| expected == state.sequence);
+                if sequence_matches {
+                    let write_res = if let Some(writer) = &ctx.clipboard_writer {
+                        writer(text)
+                    } else if ctx.allow_os_clipboard {
+                        set_clipboard_text(text)
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(err) = write_res {
+                        return write_json_response(
+                            reader.into_inner(),
+                            503,
+                            &serde_json::json!({
+                                "error": "clipboard_unavailable",
+                                "detail": err.to_string(),
+                                "available": false,
+                                "applied": false,
+                                "accepted": false,
+                                "sequence": state.sequence,
+                                "updatedAt": state.updated_at,
+                            }),
+                        );
+                    }
+                    state.text = Some(text.to_string());
+                    state.sequence = state.sequence.saturating_add(1).max(1);
+                    state.updated_at = utc_rfc3339_plus_secs(0);
+                    return write_json_response(
+                        reader.into_inner(),
+                        200,
+                        &serde_json::json!({
+                            "status": "accepted",
+                            "accepted": true,
+                            "available": true,
+                            "applied": true,
+                            "sequence": state.sequence,
+                            "text": serde_json::Value::Null,
+                            "updatedAt": state.updated_at,
+                        }),
+                    );
                 }
             }
 
             write_json_response(
                 reader.into_inner(),
                 200,
-                &serde_json::json!({"status": "accepted"}),
+                &serde_json::json!({
+                    "status": "accepted",
+                    "accepted": true,
+                    "available": available,
+                    "applied": false,
+                    "sequence": state.sequence,
+                    "text": state.text,
+                    "updatedAt": state.updated_at,
+                }),
             )
         }
         ("GET", "/v1/microphone") => {
@@ -2379,17 +2640,13 @@ fn handle_http_request<S: Read + Write>(
                             token: cfg.token.clone(),
                         });
                     }
-                    write_json_response(
-                        reader.into_inner(),
-                        200,
-                        &serde_json::json!({
-                            "status": "paired",
-                            "port": cfg.listen_port,
-                            "token": cfg.token,
-                            "hostFingerprint": ctx.host_fingerprint,
-                            "directoryV1": true
-                        }),
-                    )
+                    let response = FileTransferPairResponse::ready(
+                        &cfg,
+                        ctx.host_fingerprint.clone(),
+                        req.receiver_port.map(|p| p as u16),
+                    );
+                    let response_json = serde_json::to_value(&response).unwrap_or_default();
+                    write_json_response(reader.into_inner(), 200, &response_json)
                 }
                 Err(_) => write_json_response(
                     reader.into_inner(),
@@ -3498,6 +3755,237 @@ mod tests {
         assert!(auth_pw.lock().unwrap().devices().is_empty());
         srv_pw.stop();
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_snapshot_round_trip_monotonic_sequence_and_write_error_propagation() {
+        let (dir, client_id, _, mut server) = start_paired_test_server();
+        let addr = server.local_addr();
+        let req_id = "55555555-5555-4555-8555-555555555555";
+
+        // 1. Initial GET returns structured snapshot with sequence 1.
+        let (st, initial) = send_mtls_http(addr, &client_id, "GET", "/v1/displays/clipboard", None);
+        assert_eq!(st, 200);
+        assert_eq!(initial["sequence"], 1);
+        assert!(initial["text"].is_null());
+        assert_eq!(initial["applied"], false);
+        assert_eq!(initial["available"], true);
+        assert_eq!(initial["accepted"], true);
+        assert!(initial["updatedAt"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // 2. Matching POST writes clipboard, bumps sequence to 2, sets applied=true and text=null.
+        let (st, pushed) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/clipboard",
+            Some(&serde_json::json!({
+                "sessionId": req_id,
+                "sequence": 1,
+                "text": "hello-piulink"
+            })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(pushed["sequence"], 2);
+        assert_eq!(pushed["applied"], true);
+        assert!(pushed["text"].is_null());
+        assert_eq!(pushed["available"], true);
+        assert_eq!(pushed["accepted"], true);
+
+        // 3. Stale sequence POST does not overwrite and returns current host text with applied=false.
+        let (st, conflict) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/clipboard",
+            Some(&serde_json::json!({
+                "sessionId": req_id,
+                "sequence": 1,
+                "text": "stale-overwrite"
+            })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(conflict["sequence"], 2);
+        assert_eq!(conflict["applied"], false);
+        assert_eq!(conflict["text"], "hello-piulink");
+
+        // 4. Subsequent GET returns persisted text and monotonic sequence 2.
+        let (st, readback) =
+            send_mtls_http(addr, &client_id, "GET", "/v1/displays/clipboard", None);
+        assert_eq!(st, 200);
+        assert_eq!(readback["sequence"], 2);
+        assert_eq!(readback["text"], "hello-piulink");
+        assert_eq!(readback["applied"], false);
+
+        server.stop();
+
+        // 5. Write error propagates as HTTP 503 instead of silently returning 200 accepted.
+        let host_id = HostTlsIdentity::generate().unwrap();
+        let auth = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da-clip-err.json")).unwrap(),
+        ));
+        auth.lock()
+            .unwrap()
+            .register_device(&client_id.fingerprint_sha256_upper, "ClipClient", true)
+            .unwrap();
+        let ctx_err = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth)
+            .with_tls_identity(&host_id)
+            .with_clipboard_writer(|_| anyhow::bail!("clipboard locked by another app"));
+        let mut srv_err =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_err)
+                .unwrap();
+        let (st, err_body) = send_mtls_http(
+            srv_err.local_addr(),
+            &client_id,
+            "POST",
+            "/v1/displays/clipboard",
+            Some(&serde_json::json!({
+                "sessionId": req_id,
+                "sequence": 1,
+                "text": "fail-write"
+            })),
+        );
+        assert_eq!(st, 503);
+        assert_eq!(err_body["error"], "clipboard_unavailable");
+        assert_eq!(err_body["applied"], false);
+        assert_eq!(err_body["accepted"], false);
+        srv_err.stop();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn microphone_capability_get_post_and_input_status_return_structured_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-comp-mic-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_id = HostTlsIdentity::generate().unwrap();
+        let client_id = HostTlsIdentity::generate().unwrap();
+        let auth = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da-mic.json")).unwrap(),
+        ));
+        auth.lock()
+            .unwrap()
+            .register_device(&client_id.fingerprint_sha256_upper, "MicClient", true)
+            .unwrap();
+        let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth)
+            .with_tls_identity(&host_id)
+            .with_microphone_backends(vec!["wasapi".to_string(), "usbip".to_string()]);
+        let mut server =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx)
+                .unwrap();
+        let addr = server.local_addr();
+
+        let (st, get_cap) =
+            send_mtls_http(addr, &client_id, "GET", "/v1/displays/microphone", None);
+        assert_eq!(st, 200);
+        assert_eq!(get_cap["supported"], true);
+        assert_eq!(get_cap["active"], false);
+        assert_eq!(get_cap["backends"], serde_json::json!(["wasapi", "usbip"]));
+        assert_eq!(get_cap["selectedBackend"], "wasapi");
+        assert_eq!(get_cap["accepted"], true);
+
+        let (st, post_cap) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/microphone",
+            Some(&serde_json::json!({ "selectedBackend": "usbip" })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(post_cap["supported"], true);
+        assert_eq!(post_cap["selectedBackend"], "usbip");
+        assert_eq!(post_cap["accepted"], true);
+
+        let (st, bad_cap) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/microphone",
+            Some(&serde_json::json!({ "selectedBackend": "invalid-backend" })),
+        );
+        assert_eq!(st, 400);
+        assert_eq!(bad_cap["error"], "unsupported_microphone_backend");
+
+        let (st, probe) = send_mtls_http(
+            addr,
+            &client_id,
+            "POST",
+            "/v1/displays/input-status",
+            Some(&serde_json::json!({
+                "sessionId": "66666666-6666-4666-8666-666666666666",
+                "action": "virtualMicrophoneUse",
+                "capabilitiesOnly": true
+            })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(probe["supported"], true);
+        assert_eq!(probe["backends"], serde_json::json!(["wasapi", "usbip"]));
+        assert_eq!(probe["selectedBackend"], "usbip");
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_transfer_pair_response_includes_transport_and_client_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-comp-ft-pair-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_id = HostTlsIdentity::generate().unwrap();
+        let client_id = HostTlsIdentity::generate().unwrap();
+        let auth = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da-ft.json")).unwrap(),
+        ));
+        auth.lock()
+            .unwrap()
+            .register_device(&client_id.fingerprint_sha256_upper, "TransferClient", true)
+            .unwrap();
+        let ft = FileTransferManager::new(dir.join("file-transfer.json"), dir.join("staging"));
+        let ctx = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth)
+            .with_tls_identity(&host_id)
+            .with_file_transfer(ft);
+        let mut server =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx)
+                .unwrap();
+
+        let (st, resp) = send_mtls_http(
+            server.local_addr(),
+            &client_id,
+            "POST",
+            "/v1/transfer/pair",
+            Some(&serde_json::json!({
+                "deviceId": "windows-0123456789abcdef",
+                "deviceName": "Test Desktop",
+                "transport": "tls-v2",
+                "receiverPort": 48013
+            })),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(resp["status"], "ready");
+        assert_eq!(resp["transport"], "tls-v2");
+        assert_eq!(resp["protocol"], "tls-v2");
+        assert_eq!(resp["tls"], true);
+        assert_eq!(resp["port"], crate::config::FILE_TRANSFER_PORT);
+        assert_eq!(resp["receiverPort"], 48013);
+        assert_eq!(resp["directoryV1"], true);
+        assert_eq!(resp["paired"], true);
+        assert_eq!(
+            resp["hostFingerprint"],
+            host_id.spki_fingerprint_sha256_upper
+        );
+        let token = resp["token"].as_str().expect("token string");
+        assert!((32..=128).contains(&token.len()));
+
+        server.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

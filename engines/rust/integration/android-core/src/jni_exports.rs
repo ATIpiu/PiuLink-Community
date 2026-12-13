@@ -766,6 +766,36 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_rustAutoBitrat
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_rustAutoBitrateFeedbackSetLocalLan<'local>(
+    env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    state: JByteArray<'local>,
+    local_lan: jboolean,
+) -> jboolean {
+    if state.is_null() || env.get_array_length(&state).unwrap_or(0) != 88 {
+        return JNI_FALSE;
+    }
+    let mut bytes = [0i8; 88];
+    if env.get_byte_array_region(&state, 0, &mut bytes).is_err() {
+        return JNI_FALSE;
+    }
+    let u8_ptr = bytes.as_mut_ptr() as *mut u8;
+    let ok = unsafe {
+        piulink_wire::android_auto_bitrate::pl_android_auto_bitrate_feedback_set_local_lan(
+            u8_ptr,
+            88,
+            local_lan == JNI_TRUE,
+        )
+    };
+    if ok {
+        let _ = env.set_byte_array_region(&state, 0, &bytes);
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_rustAutoBitrateFeedbackStep<'local>(
     env: JNIEnv<'local>,

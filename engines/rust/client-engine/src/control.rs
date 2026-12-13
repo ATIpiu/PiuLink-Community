@@ -505,7 +505,7 @@ impl ControlStream {
         self.host
             .peer_mut(self.peer)
             .send(channel, &pkt)
-            .map_err(io::Error::other)
+            .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err))
     }
 }
 

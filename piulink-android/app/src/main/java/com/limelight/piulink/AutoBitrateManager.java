@@ -27,10 +27,16 @@ public final class AutoBitrateManager {
         return new Session(path, budgetKbps, selectedKbps, holdQuality);
     }
 
+    static final int ROUTE_LOCAL = 0;
+
     private static int routeCode(String route) {
-        if ("local".equals(route)) return 0;
+        if ("local".equals(route)) return ROUTE_LOCAL;
         if ("metered".equals(route)) return 1;
         return 2;
+    }
+
+    static boolean isLocalLanRoute(String route, boolean vpnTransport) {
+        return routeCode(route) == ROUTE_LOCAL && !vpnTransport;
     }
 
     private static int tuningCode(String tuningMode) {
@@ -106,6 +112,10 @@ public final class AutoBitrateManager {
             if (!MoonBridge.rustAutoBitrateFeedbackInit(feedbackState, path.vpnTransport,
                     selectedKbps, ceilingKbps, holdQuality)) {
                 throw new IllegalStateException("Could not initialize Rust bitrate feedback state");
+            }
+            if (!MoonBridge.rustAutoBitrateFeedbackSetLocalLan(feedbackState,
+                    isLocalLanRoute(path.route, path.vpnTransport))) {
+                throw new IllegalStateException("Could not configure Rust bitrate LAN state");
             }
         }
 

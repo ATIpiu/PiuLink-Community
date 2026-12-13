@@ -56,6 +56,18 @@
     <color name="plan_b_stream_warn_bg">#24FBBF24</color>
     <color name="plan_b_stream_danger">#F87171</color>
     <color name="plan_b_stream_danger_bg">#29F87171</color>
+    <color name="plan_b_stream_danger_pill_bg">#26F87171</color>
+    <color name="plan_b_stream_danger_pill_rim">#4DF87171</color>
+    <color name="plan_b_stream_danger_pill_text">#FCA5A5</color>
+    <color name="plan_b_stream_quick_tile">#E61E2C36</color>
+    <color name="plan_b_stream_quick_tile_rim">#24FFFFFF</color>
+    <color name="plan_b_stream_quick_tile_active">#288EC5D0</color>
+    <color name="plan_b_stream_bento_card">#B816222B</color>
+    <color name="plan_b_stream_bento_rim">#1FFFFFFF</color>
+    <color name="plan_b_stream_bento_divider">#18FFFFFF</color>
+    <color name="plan_b_stream_display_card">#CC17242C</color>
+    <color name="plan_b_stream_display_card_active">#E61E313C</color>
+    <color name="plan_b_stream_display_rim_active">#708EC5D0</color>
 
     <!-- Semantic Home & Glass Tokens -->
     <color name="home_canvas">@color/piulink_background</color>

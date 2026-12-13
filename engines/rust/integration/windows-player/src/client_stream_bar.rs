@@ -35,26 +35,55 @@ const BUTTONS: [(i32, i32, &str, &str); 2] = [
     (212, 308, "Disconnect", "断开串流"),
 ];
 
-// Plan B · 现代 IDE 质感毛玻璃 (Dark IDE Glass L2/L4 + Glacier Accent)
-pub const PLAN_B_BAR_BG: u32 = 0xff161e24;
-pub const PLAN_B_BAR_EDGE: u32 = 0xff3b444b;
+// Plan B · Mist-Teal IDE Glass (Deep Mist-Teal L0/L2/L4 + Glacier #8EC5D0 Accent)
+#[allow(dead_code)]
+pub const PLAN_B_SURFACE_DEEP: u32 = 0xff0e151b;
+pub const PLAN_B_BAR_BG: u32 = 0xff16222b;
+pub const PLAN_B_CARD_BG: u32 = 0xff1c2a33;
+/// Pre-blended 1px `#24FFFFFF` rim over `#16222B` Mist-Teal glass.
+pub const PLAN_B_BAR_EDGE: u32 = 0xff374149;
+#[allow(dead_code)]
+pub const PLAN_B_GLASS_RIM_ARGB: u32 = 0x24ffffff;
+#[allow(dead_code)]
+pub const PLAN_B_HAIRLINE_ARGB: u32 = 0x18ffffff;
 pub const PLAN_B_ACCENT_GLACIER: u32 = 0xff8ec5d0;
 pub const PLAN_B_ON_GLACIER: u32 = 0xff0f1c22;
-pub const PLAN_B_DANGER_BG: u32 = 0xff3d252b;
+pub const PLAN_B_DANGER_BG: u32 = 0xff392e36;
+pub const PLAN_B_DANGER_RIM: u32 = 0xff5a3a41;
 pub const PLAN_B_DANGER_TEXT: u32 = 0xfff87171;
 pub const PLAN_B_TEXT_PRIMARY: u32 = 0xfff1f5f9;
 #[allow(dead_code)]
-pub const PLAN_B_TEXT_SECONDARY: u32 = 0xff8da1b0;
-pub const PLAN_B_HAIRLINE: u32 = 0xff273037;
+pub const PLAN_B_TEXT_SECONDARY: u32 = 0xffb8cbd9;
+pub const PLAN_B_HAIRLINE: u32 = 0xff2e3c45;
 #[allow(dead_code)]
-pub const PLAN_B_TOAST_BG: u32 = 0xff141c22;
+pub const PLAN_B_TOAST_BG: u32 = 0xff0e151b;
 #[allow(dead_code)]
-pub const PLAN_B_TOAST_EDGE: u32 = 0xff333c43;
+pub const PLAN_B_TOAST_EDGE: u32 = 0xff374149;
 pub const PLAN_B_DRAWER_RADIUS_PX: i32 = 22;
 pub const PLAN_B_DRAWER_MIN_WIDTH_PX: i32 = 420;
 pub const PLAN_B_DRAWER_MAX_WIDTH_PX: i32 = 560;
 pub const PLAN_B_DRAWER_WIDTH_PERCENT: i32 = 42;
+#[allow(dead_code)]
+pub const PLAN_B_SHORTCUT_RAIL_WIDTH_PX: i32 = 64;
 pub const PLAN_B_TOAST_DURATION_MS: u64 = 2200;
+
+/// Compact 4-action quick strip (`键盘`, `切屏`, `HUD`, `触控板`) shared across the Mist-Teal cockpit.
+#[allow(dead_code)]
+pub const PLAN_B_QUICK_ACTIONS: [(&str, &str, &str); 4] = [
+    ("keyboard", "键盘", "Keyboard"),
+    ("switch_display", "切屏", "Display"),
+    ("hud", "HUD", "HUD"),
+    ("touchpad", "触控板", "Touchpad"),
+];
+
+/// Structured 4-tab Bento groups (`屏幕 / 输入 / 连接 / 会话`).
+#[allow(dead_code)]
+pub const PLAN_B_COCKPIT_TABS: [(&str, &str, &str); 4] = [
+    ("screen", "屏幕", "Screen"),
+    ("input", "输入", "Input"),
+    ("connection", "连接", "Connection"),
+    ("session", "会话", "Session"),
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -76,9 +105,10 @@ struct ActiveToast {
 
 static ACTIVE_TOAST: Mutex<Option<ActiveToast>> = Mutex::new(None);
 
-/// Computes the Plan B right-side floating IDE glass drawer geometry:
+/// Computes the Plan B left-side floating Mist-Teal IDE glass drawer geometry:
+/// - Operation logic: Left = menu/drawer, Right = shortcut rail.
 /// - Standard/ultrawide desktop (`>= 920px`): 42% width clamped to `420..=560px`,
-///   `22px` corner radius, `16px` floating margin (`20px` right margin on `>= 1920px`).
+///   `22px` corner radius, `16px` floating margin (`20px` margin on `>= 1920px`).
 /// - Narrow window (`< 920px`): 75% width with `12px` margin so controls stay readable.
 pub fn compute_drawer_layout(window_width: i32, window_height: i32) -> DrawerLayout {
     let w = window_width.max(320);
@@ -99,11 +129,35 @@ pub fn compute_drawer_layout(window_width: i32, window_height: i32) -> DrawerLay
     };
     let drawer_h = (h - margin * 2).max(200);
     DrawerLayout {
-        x: (w - drawer_w - margin).max(margin),
+        x: margin,
         y: margin,
         width: drawer_w,
         height: drawer_h,
         radius: PLAN_B_DRAWER_RADIUS_PX,
+        margin,
+    }
+}
+
+/// Computes the right-side shortcut rail geometry paired with the left-side menu drawer.
+#[allow(dead_code)]
+pub fn compute_shortcut_rail_layout(window_width: i32, window_height: i32) -> DrawerLayout {
+    let w = window_width.max(320);
+    let h = window_height.max(240);
+    let margin = if w >= 1920 {
+        20
+    } else if w < 920 {
+        12
+    } else {
+        16
+    };
+    let rail_w = PLAN_B_SHORTCUT_RAIL_WIDTH_PX.min((w - margin * 2).max(44));
+    let rail_h = (h / 2).clamp(180, (h - margin * 2).max(180));
+    DrawerLayout {
+        x: (w - rail_w - margin).max(margin),
+        y: ((h - rail_h) / 2).max(margin),
+        width: rail_w,
+        height: rail_h,
+        radius: 16,
         margin,
     }
 }
@@ -548,6 +602,8 @@ unsafe fn show_menu(
     let local = |en, zh| if state.chinese { zh } else { en };
     let checked = |active| if active { CHECKED } else { 0 };
     let desktop_status = DISPLAY_STATUS.load(Relaxed);
+    // Bento Group 1: 屏幕 (Screen)
+    menu.append(DISABLED, 0, local("— Screen —", "— 屏幕 —"));
     if state.live_display {
         let disabled = if desktop_status == DISPLAY_PENDING {
             DISABLED
@@ -614,6 +670,64 @@ unsafe fn show_menu(
             menu.append(DISABLED, 0, status);
         }
     }
+    menu.append(
+        0,
+        TOGGLE_FULLSCREEN as usize,
+        if state.fullscreen {
+            local("Exit full screen", "退出全屏")
+        } else {
+            local("Full screen", "进入全屏")
+        },
+    );
+    menu.append(
+        0,
+        MINIMIZE as usize,
+        local("Minimize stream window", "最小化串流窗口"),
+    );
+    if let Some(compact) = compact {
+        menu.append(
+            checked(compact),
+            COMPACT_MENU_ITEM,
+            if compact {
+                local(
+                    "Exit picture-in-picture\tCtrl+Alt+Shift+P",
+                    "退出小窗\tCtrl+Alt+Shift+P",
+                )
+            } else {
+                local(
+                    "Enter picture-in-picture\tCtrl+Alt+Shift+P",
+                    "进入小窗\tCtrl+Alt+Shift+P",
+                )
+            },
+        );
+    }
+
+    // Bento Group 2: 输入 (Input)
+    if view_only.is_some() || state.local_cursor_available {
+        menu.append(SEPARATOR, 0, "");
+        menu.append(DISABLED, 0, local("— Input —", "— 输入 —"));
+        if let Some(view_only) = view_only {
+            menu.append(
+                checked(view_only),
+                VIEW_ONLY_MENU_ITEM,
+                local(
+                    "View-only mode\tCtrl+Alt+Shift+W",
+                    "观看模式（仅查看）\tCtrl+Alt+Shift+W",
+                ),
+            );
+        }
+        if state.local_cursor_available {
+            menu.append(
+                0,
+                TOGGLE_CURSOR as usize,
+                local("Toggle local cursor", "切换本地鼠标指针"),
+            );
+        }
+    }
+
+    // Bento Group 3: 连接 (Connection)
+    menu.append(SEPARATOR, 0, "");
+    menu.append(DISABLED, 0, local("— Connection —", "— 连接 —"));
     if state.ceiling_kbps >= 500 {
         if let Some(quality) = Menu::new() {
             if state.can_restore_auto {
@@ -662,48 +776,15 @@ unsafe fn show_menu(
             menu.submenu(quality, local("Video bitrate", "视频码率"));
         }
     }
+    menu.append(
+        checked(state.stats),
+        TOGGLE_STATS as usize,
+        local("Performance statistics (HUD)", "性能数据 (HUD)"),
+    );
+
+    // Bento Group 4: 会话 (Session)
     menu.append(SEPARATOR, 0, "");
-    menu.append(
-        0,
-        TOGGLE_FULLSCREEN as usize,
-        if state.fullscreen {
-            local("Exit full screen", "退出全屏")
-        } else {
-            local("Full screen", "进入全屏")
-        },
-    );
-    menu.append(
-        0,
-        MINIMIZE as usize,
-        local("Minimize stream window", "最小化串流窗口"),
-    );
-    if let Some(compact) = compact {
-        menu.append(
-            checked(compact),
-            COMPACT_MENU_ITEM,
-            if compact {
-                local(
-                    "Exit picture-in-picture\tCtrl+Alt+Shift+P",
-                    "退出小窗\tCtrl+Alt+Shift+P",
-                )
-            } else {
-                local(
-                    "Enter picture-in-picture\tCtrl+Alt+Shift+P",
-                    "进入小窗\tCtrl+Alt+Shift+P",
-                )
-            },
-        );
-    }
-    if let Some(view_only) = view_only {
-        menu.append(
-            checked(view_only),
-            VIEW_ONLY_MENU_ITEM,
-            local(
-                "View-only mode\tCtrl+Alt+Shift+W",
-                "观看模式（仅查看）\tCtrl+Alt+Shift+W",
-            ),
-        );
-    }
+    menu.append(DISABLED, 0, local("— Session —", "— 会话 —"));
     menu.append(
         checked(state.muted),
         TOGGLE_MUTE as usize,
@@ -723,23 +804,11 @@ unsafe fn show_menu(
             menu.append(DISABLED, 0, &microphone.detail.replace('&', "&&"));
         }
     }
-    menu.append(
-        checked(state.stats),
-        TOGGLE_STATS as usize,
-        local("Performance statistics", "性能数据"),
-    );
-    if state.local_cursor_available {
-        menu.append(
-            0,
-            TOGGLE_CURSOR as usize,
-            local("Toggle local cursor", "切换本地鼠标指针"),
-        );
-    }
     menu.append(SEPARATOR, 0, "");
     menu.append(
         0,
         DISCONNECT as usize,
-        local("Disconnect stream", "断开串流"),
+        local("Disconnect stream", "退出串流"),
     );
     let mut rect = Rect {
         left: 0,
@@ -875,12 +944,16 @@ fn argb_to_gdi_colorref(argb: u32) -> u32 {
 
 fn paint_plan_b_bar_chrome(surface: &mut [u32]) {
     surface.fill(PLAN_B_BAR_BG);
-    // 1px Plan B top & left glass specular highlight border
-    for x in 0..WIDTH as usize {
+    // 1px Plan B Mist-Teal glass rim (`#24FFFFFF` pre-blended over `#16222B`)
+    let w = WIDTH as usize;
+    let h = HEIGHT as usize;
+    for x in 0..w {
         surface[x] = PLAN_B_BAR_EDGE;
+        surface[(h - 1) * w + x] = PLAN_B_BAR_EDGE;
     }
-    for y in 0..HEIGHT as usize {
-        surface[y * WIDTH as usize] = PLAN_B_BAR_EDGE;
+    for y in 0..h {
+        surface[y * w] = PLAN_B_BAR_EDGE;
+        surface[y * w + (w - 1)] = PLAN_B_BAR_EDGE;
     }
     for (index, &(left, right, _, _)) in BUTTONS.iter().enumerate() {
         let color = if index == 1 {
@@ -888,12 +961,26 @@ fn paint_plan_b_bar_chrome(surface: &mut [u32]) {
         } else {
             PLAN_B_ACCENT_GLACIER
         };
-        for row in surface
-            .chunks_exact_mut(WIDTH as usize)
+        let l = left as usize;
+        let r = right as usize;
+        for (row_offset, row) in surface
+            .chunks_exact_mut(w)
             .skip(5)
             .take((HEIGHT - 10) as usize)
+            .enumerate()
         {
-            row[left as usize..right as usize].fill(color);
+            row[l..r].fill(color);
+            if index == 1 && (row_offset == 0 || row_offset == (HEIGHT - 11) as usize) {
+                row[l..r].fill(PLAN_B_DANGER_RIM);
+            }
+        }
+        if index == 1 {
+            for y in 5..(HEIGHT - 5) as usize {
+                surface[y * w + l] = PLAN_B_DANGER_RIM;
+                if r > l {
+                    surface[y * w + (r - 1)] = PLAN_B_DANGER_RIM;
+                }
+            }
         }
     }
 }
@@ -1000,7 +1087,7 @@ pub unsafe extern "C" fn pl_client_stream_bar_draw(
     }
 }
 
-/// Computes and writes the Plan B right-side floating IDE glass drawer layout.
+/// Computes and writes the Plan B left-side floating Mist-Teal IDE glass drawer layout.
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_stream_drawer_layout(
     window_width: i32,
@@ -1014,9 +1101,11 @@ pub unsafe extern "C" fn pl_client_stream_drawer_layout(
     true
 }
 
-/// Paints a Plan B L2 right-side dark IDE glass floating drawer panel (`22px` corner radius,
-/// `1px` top/left glass specular border, `#8EC5D0` glacier header accent bar, and hairline dividers)
-/// into a caller-provided ARGB8888 pixel buffer.
+/// Paints a Plan B L2 left-side Mist-Teal IDE glass floating drawer panel (`22px` corner radius,
+/// `1px` `#24FFFFFF` rim, `#8EC5D0` Glacier header accent bar, compact 4-action quick strip
+/// (`键盘 / 切屏 / HUD / 触控板`), 4-tab Bento strip (`屏幕 / 输入 / 连接 / 会话`), grouped
+/// `#1C2A33` Bento card with hairline dividers, and rose-coral `#F87171` exit pill) into a
+/// caller-provided ARGB8888 pixel buffer.
 #[no_mangle]
 pub unsafe extern "C" fn pl_client_stream_drawer_draw(
     pixels: *mut u32,
@@ -1032,7 +1121,25 @@ pub unsafe extern "C" fn pl_client_stream_drawer_draw(
     let surface = slice::from_raw_parts_mut(pixels, total);
     let r = PLAN_B_DRAWER_RADIUS_PX.min(width / 2).min(height / 2);
     let r_sq = (r * r) as i64;
+    let inner_r_sq = (r - 1).max(0) as i64 * (r - 1).max(0) as i64;
     let w = width as usize;
+
+    // Layout bands inside the Mist-Teal drawer:
+    // - Header: y = 0..54 (Glacier bar + hairline at y=54)
+    // - Quick 4-action strip: y = 64..116 (4 equal Mist-Teal `#1C2A33` tiles)
+    // - 4-tab Bento strip: y = 126..158 (4 equal tabs, tab 0 active Glacier `#8EC5D0`)
+    // - Bento content card: y = 168..(height - 64) (`#1C2A33` card with hairline)
+    // - Footer exit pill: y = (height - 52)..(height - 16) (rose-coral `#392E36` + `#5A3A41` rim)
+    let pad = 16;
+    let inner_w = (width - pad * 2).max(1);
+    let quick_gap = 8;
+    let quick_tile_w = ((inner_w - quick_gap * 3) / 4).max(1);
+    let tab_gap = 6;
+    let tab_w = ((inner_w - tab_gap * 3) / 4).max(1);
+    let footer_top = (height - 52).max(176);
+    let footer_bottom = (height - 16).max(footer_top + 1);
+    let card_top = 168;
+    let card_bottom = (footer_top - 12).max(card_top);
 
     for y in 0..height {
         for x in 0..width {
@@ -1054,13 +1161,72 @@ pub unsafe extern "C" fn pl_client_stream_drawer_draw(
             let idx = (y as usize) * w + (x as usize);
             if dist_sq > r_sq {
                 surface[idx] = 0x00000000;
-            } else if y == 0 || x == 0 || (dist_sq >= (r - 1).max(0) as i64 * (r - 1).max(0) as i64)
+            } else if y == 0 || y == height - 1 || x == 0 || x == width - 1 || dist_sq >= inner_r_sq
             {
                 surface[idx] = PLAN_B_BAR_EDGE;
             } else if y == 54 {
                 surface[idx] = PLAN_B_HAIRLINE;
             } else if (16..20).contains(&y) && (20..88).contains(&x) {
                 surface[idx] = PLAN_B_ACCENT_GLACIER;
+            } else if (64..116).contains(&y) && (pad..width - pad).contains(&x) {
+                let rel_x = x - pad;
+                let stride = quick_tile_w + quick_gap;
+                let col = rel_x / stride;
+                let in_tile = col < 4 && (rel_x % stride) < quick_tile_w;
+                if in_tile {
+                    let tx = rel_x % stride;
+                    let on_border = y == 64 || y == 115 || tx == 0 || tx == quick_tile_w - 1;
+                    surface[idx] = if on_border {
+                        PLAN_B_BAR_EDGE
+                    } else {
+                        PLAN_B_CARD_BG
+                    };
+                } else {
+                    surface[idx] = PLAN_B_BAR_BG;
+                }
+            } else if (126..158).contains(&y) && (pad..width - pad).contains(&x) {
+                let rel_x = x - pad;
+                let stride = tab_w + tab_gap;
+                let col = rel_x / stride;
+                let in_tab = col < 4 && (rel_x % stride) < tab_w;
+                if in_tab {
+                    let tx = rel_x % stride;
+                    let on_border = y == 126 || y == 157 || tx == 0 || tx == tab_w - 1;
+                    surface[idx] = if col == 0 {
+                        PLAN_B_ACCENT_GLACIER
+                    } else if on_border {
+                        PLAN_B_HAIRLINE
+                    } else {
+                        PLAN_B_CARD_BG
+                    };
+                } else {
+                    surface[idx] = PLAN_B_BAR_BG;
+                }
+            } else if height >= 240
+                && (card_top..card_bottom).contains(&y)
+                && (pad..width - pad).contains(&x)
+            {
+                let on_border =
+                    y == card_top || y == card_bottom - 1 || x == pad || x == width - pad - 1;
+                let mid_hairline = card_bottom - card_top >= 48 && y == (card_top + card_bottom) / 2;
+                surface[idx] = if on_border {
+                    PLAN_B_BAR_EDGE
+                } else if mid_hairline {
+                    PLAN_B_HAIRLINE
+                } else {
+                    PLAN_B_CARD_BG
+                };
+            } else if height >= 240
+                && (footer_top..footer_bottom).contains(&y)
+                && (pad..width - pad).contains(&x)
+            {
+                let on_border =
+                    y == footer_top || y == footer_bottom - 1 || x == pad || x == width - pad - 1;
+                surface[idx] = if on_border {
+                    PLAN_B_DANGER_RIM
+                } else {
+                    PLAN_B_DANGER_BG
+                };
             } else {
                 surface[idx] = PLAN_B_BAR_BG;
             }
@@ -1437,7 +1603,8 @@ mod tests {
             assert!(pixels.iter().all(|pixel| pixel >> 24 == 0xff));
             assert_eq!(pixels[0], PLAN_B_BAR_EDGE);
             assert_eq!(pixels[(5 * WIDTH + BUTTONS[0].0) as usize], PLAN_B_ACCENT_GLACIER);
-            assert_eq!(pixels[(5 * WIDTH + BUTTONS[1].0) as usize], PLAN_B_DANGER_BG);
+            assert_eq!(pixels[(5 * WIDTH + BUTTONS[1].0) as usize], PLAN_B_DANGER_RIM);
+            assert_eq!(pixels[(8 * WIDTH + BUTTONS[1].0 + 4) as usize], PLAN_B_DANGER_BG);
             assert!(pixels.contains(&PLAN_B_TEXT_PRIMARY) || pixels.contains(&PLAN_B_ON_GLACIER));
         }
     }
@@ -1445,31 +1612,60 @@ mod tests {
     #[test]
     fn plan_b_drawer_layout_surface_and_hot_apply_toast_match_spec() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Standard 1280x720 desktop: 42% = 537px (within 420..=560), 22px radius, 16px margin
+        // Operation logic: Left = menu/drawer, Right = shortcut rail.
+        // Standard 1280x720 desktop: 42% = 537px (within 420..=560), 22px radius, 16px left margin
         let std_layout = compute_drawer_layout(1280, 720);
         assert_eq!(std_layout.width, 537);
         assert_eq!(std_layout.radius, 22);
         assert_eq!(std_layout.margin, 16);
-        assert_eq!(std_layout.x, 1280 - 537 - 16);
+        assert_eq!(std_layout.x, 16);
 
-        // Ultrawide 2560x1080: clamped to 560px max, 20px right margin
+        let std_rail = compute_shortcut_rail_layout(1280, 720);
+        assert_eq!(std_rail.x, 1280 - PLAN_B_SHORTCUT_RAIL_WIDTH_PX - 16);
+        assert!(std_rail.x > std_layout.x + std_layout.width);
+
+        // Ultrawide 2560x1080: clamped to 560px max, 20px left margin
         let wide_layout = compute_drawer_layout(2560, 1080);
         assert_eq!(wide_layout.width, 560);
         assert_eq!(wide_layout.margin, 20);
-        assert_eq!(wide_layout.x, 2560 - 560 - 20);
+        assert_eq!(wide_layout.x, 20);
 
         // Narrow <920px: 75% width, 12px margin
         let narrow_layout = compute_drawer_layout(800, 600);
         assert_eq!(narrow_layout.width, 600);
         assert_eq!(narrow_layout.margin, 12);
+        assert_eq!(narrow_layout.x, 12);
 
-        // Drawer pixel surface has transparent 22px rounded corner, L2 glass bg, glacier accent, hairline
-        let mut buf = vec![0u32; (420 * 240) as usize];
-        assert!(unsafe { pl_client_stream_drawer_draw(buf.as_mut_ptr(), 420, 240) });
+        // Mist-Teal IDE Glass palette & 4-action / 4-tab cockpit constants
+        assert_eq!(PLAN_B_SURFACE_DEEP, 0xff0e151b);
+        assert_eq!(PLAN_B_BAR_BG, 0xff16222b);
+        assert_eq!(PLAN_B_CARD_BG, 0xff1c2a33);
+        assert_eq!(PLAN_B_ACCENT_GLACIER, 0xff8ec5d0);
+        assert_eq!(PLAN_B_ON_GLACIER, 0xff0f1c22);
+        assert_eq!(PLAN_B_TEXT_PRIMARY, 0xfff1f5f9);
+        assert_eq!(PLAN_B_TEXT_SECONDARY, 0xffb8cbd9);
+        assert_eq!(PLAN_B_DANGER_TEXT, 0xfff87171);
+        assert_eq!(
+            PLAN_B_QUICK_ACTIONS.map(|(_, zh, _)| zh),
+            ["键盘", "切屏", "HUD", "触控板"]
+        );
+        assert_eq!(
+            PLAN_B_COCKPIT_TABS.map(|(_, zh, _)| zh),
+            ["屏幕", "输入", "连接", "会话"]
+        );
+
+        // Drawer pixel surface: transparent 22px corner, Mist-Teal bg, Glacier bar, 4-action quick
+        // strip (`#1C2A33`), 4-tab active Glacier pill, Bento card, and rose-coral exit pill.
+        let mut buf = vec![0u32; (420 * 320) as usize];
+        assert!(unsafe { pl_client_stream_drawer_draw(buf.as_mut_ptr(), 420, 320) });
         assert_eq!(buf[0], 0x00000000);
         assert_eq!(buf[18 * 420 + 30], PLAN_B_ACCENT_GLACIER);
         assert_eq!(buf[54 * 420 + 100], PLAN_B_HAIRLINE);
-        assert_eq!(buf[100 * 420 + 100], PLAN_B_BAR_BG);
+        assert_eq!(buf[80 * 420 + 30], PLAN_B_CARD_BG);
+        assert_eq!(buf[140 * 420 + 30], PLAN_B_ACCENT_GLACIER);
+        assert_eq!(buf[190 * 420 + 40], PLAN_B_CARD_BG);
+        assert_eq!(buf[280 * 420 + 40], PLAN_B_DANGER_BG);
+        assert_eq!(buf[60 * 420 + 100], PLAN_B_BAR_BG);
 
         // 2.2s non-disconnecting hot-apply toast pill
         assert_eq!(PLAN_B_TOAST_DURATION_MS, 2200);

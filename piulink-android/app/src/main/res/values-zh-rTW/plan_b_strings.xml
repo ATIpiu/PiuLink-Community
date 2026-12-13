@@ -14,7 +14,7 @@
     <string name="settings_quick_host_audio">電腦同時發聲</string>
     <string name="stream_quick_tile_keyboard">鍵盤</string>
     <string name="stream_quick_tile_display">切換螢幕</string>
-    <string name="stream_quick_tile_perf">效能 HUD</string>
+    <string name="stream_quick_tile_perf">HUD</string>
     <string name="stream_quick_tile_touch_trackpad">觸控板</string>
     <string name="stream_quick_tile_touch_direct">直接觸控</string>
     <string name="stream_toast_applied">已即時生效 · %1$s</string>
@@ -36,4 +36,13 @@
     <string name="stream_toast_fps_applied">幀率已熱切換 · %1$d FPS</string>
     <string name="stream_toast_display_applied">顯示已熱切換 · %1$dx%2$d</string>
     <string name="stream_hot_apply_badge">即時熱生效 · 不斷線</string>
+    <string name="stream_badge_live_streaming">● 目前串流</string>
+    <string name="stream_section_display_options">顯示與桌面</string>
+    <string name="stream_section_pointer_touch">指標與觸控</string>
+    <string name="stream_section_keyboard">鍵盤與剪貼簿</string>
+    <string name="stream_section_shortcuts">虛擬按鍵與快捷列</string>
+    <string name="stream_section_voice">語音輸入</string>
+    <string name="stream_section_network">網路與監控</string>
+    <string name="stream_section_bitrate">碼率與進階</string>
+    <string name="stream_section_session_pip">子母畫面與背景</string>
 </resources>

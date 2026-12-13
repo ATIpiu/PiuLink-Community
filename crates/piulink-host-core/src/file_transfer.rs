@@ -22,6 +22,45 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+pub const FILE_TRANSFER_TRANSPORT_PROTOCOL: &str = "tls-v2";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTransferPairResponse {
+    pub status: String,
+    pub transport: String,
+    pub port: u16,
+    pub tls: bool,
+    pub protocol: String,
+    pub token: String,
+    pub host_fingerprint: String,
+    pub directory_v1: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receiver_port: Option<u16>,
+    pub paired: bool,
+}
+
+impl FileTransferPairResponse {
+    pub fn ready(
+        cfg: &FileTransferConfig,
+        host_fingerprint: impl Into<String>,
+        receiver_port: Option<u16>,
+    ) -> Self {
+        Self {
+            status: "ready".to_string(),
+            transport: FILE_TRANSFER_TRANSPORT_PROTOCOL.to_string(),
+            port: cfg.listen_port,
+            tls: true,
+            protocol: FILE_TRANSFER_TRANSPORT_PROTOCOL.to_string(),
+            token: cfg.token.clone(),
+            host_fingerprint: host_fingerprint.into(),
+            directory_v1: true,
+            receiver_port,
+            paired: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileTransferPeer {

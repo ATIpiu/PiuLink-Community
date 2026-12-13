@@ -38,10 +38,13 @@ public final class SessionDisplayControls {
     private final String host, session;
     private final LinearLayout panel, content;
     private final TextView status;
-    private final LinearLayout targets, displayPage;
+    private final LinearLayout targets, displayPage, secondarySection, secondaryCard;
     private final CaptureOptions captureOptions;
     private final MonitorSelection.StreamMode streamMode;
     private final Button refreshButton;
+    private Runnable desktopCoverAction;
+    private Boolean singleDisplayChecked;
+    private Runnable singleDisplaySelect;
     private AlertDialog picker;
     private boolean closed;
     private final ExecutorService requests = Executors.newSingleThreadExecutor(r ->
@@ -114,15 +117,18 @@ public final class SessionDisplayControls {
         headerRow.setPaddingRelative(dp(4), dp(8), dp(2), dp(6));
         TextView sectionLabel = new TextView(activity);
         sectionLabel.setText(activity.getString(R.string.session_displays));
-        sectionLabel.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_secondary));
-        sectionLabel.setTextSize(12.5f);
+        sectionLabel.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_accent));
+        sectionLabel.setTextSize(11.5f);
+        sectionLabel.setLetterSpacing(0.04f);
         sectionLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        if (android.os.Build.VERSION.SDK_INT >= 28) sectionLabel.setAccessibilityHeading(true);
         headerRow.addView(sectionLabel, new LinearLayout.LayoutParams(0, -2, 1f));
 
         refreshButton = new Button(activity);
         refreshButton.setText(activity.getString(R.string.monitor_refresh));
         refreshButton.setAllCaps(false);
-        refreshButton.setTextSize(12f);
+        refreshButton.setTextSize(11.5f);
+        refreshButton.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         refreshButton.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_primary));
         refreshButton.setMinHeight(dp(28));
         refreshButton.setMinimumHeight(dp(28));
@@ -131,9 +137,9 @@ public final class SessionDisplayControls {
         refreshButton.setPaddingRelative(dp(11), dp(2), dp(11), dp(2));
         refreshButton.setStateListAnimator(null);
         android.graphics.drawable.GradientDrawable refreshBg = new android.graphics.drawable.GradientDrawable();
-        refreshBg.setColor(ContextCompat.getColor(activity, R.color.plan_b_stream_control));
+        refreshBg.setColor(ContextCompat.getColor(activity, R.color.plan_b_stream_quick_tile));
         refreshBg.setCornerRadius(dp(999));
-        refreshBg.setStroke(Math.max(1, dp(1)), ContextCompat.getColor(activity, R.color.plan_b_stream_rim_l2));
+        refreshBg.setStroke(Math.max(1, dp(1)), ContextCompat.getColor(activity, R.color.plan_b_stream_quick_tile_rim));
         refreshButton.setBackground(refreshBg);
         com.limelight.utils.FluidMotion.installPressSpring(refreshButton);
         refreshButton.setOnClickListener(v -> refresh());
@@ -141,6 +147,29 @@ public final class SessionDisplayControls {
 
         displayPage.addView(headerRow, new LinearLayout.LayoutParams(-1, -2));
         displayPage.addView(targets);
+
+        secondarySection = new LinearLayout(activity);
+        secondarySection.setOrientation(LinearLayout.VERTICAL);
+        secondarySection.setVisibility(View.GONE);
+        TextView secondaryHeader = new TextView(activity);
+        secondaryHeader.setText(R.string.stream_section_display_options);
+        secondaryHeader.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_accent));
+        secondaryHeader.setTextSize(11.5f);
+        secondaryHeader.setLetterSpacing(0.04f);
+        secondaryHeader.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        secondaryHeader.setPaddingRelative(dp(4), dp(8), dp(4), dp(6));
+        if (android.os.Build.VERSION.SDK_INT >= 28) secondaryHeader.setAccessibilityHeading(true);
+        secondarySection.addView(secondaryHeader, new LinearLayout.LayoutParams(-1, -2));
+
+        secondaryCard = new LinearLayout(activity);
+        secondaryCard.setOrientation(LinearLayout.VERTICAL);
+        secondaryCard.setBackgroundResource(R.drawable.bg_stream_bento_card);
+        secondaryCard.setClipToOutline(true);
+        secondarySection.addView(secondaryCard, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout.LayoutParams secondaryLp = new LinearLayout.LayoutParams(-1, -2);
+        secondaryLp.bottomMargin = dp(8);
+        displayPage.addView(secondarySection, secondaryLp);
         parent.addView(panel, new LinearLayout.LayoutParams(-1, -2));
     }
 
@@ -257,6 +286,8 @@ public final class SessionDisplayControls {
         this.inventory = inventory;
         shownKeys.clear();
         targets.removeAllViews();
+        singleDisplayChecked = null;
+        singleDisplaySelect = null;
         if (inventory != null && !inventory.displays.isEmpty()) {
             captureOptions.render(this, inventory);
             if (liveOutputs != null) {
@@ -270,7 +301,83 @@ public final class SessionDisplayControls {
         } else {
             TextView failure = new TextView(activity);
             failure.setText(R.string.screen_targets_retry);
+            failure.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_secondary));
+            failure.setTextSize(13f);
+            failure.setPaddingRelative(dp(4), dp(6), dp(4), dp(8));
             targets.addView(failure);
+        }
+        rebuildSecondaryOptionsCard();
+    }
+
+    void setDesktopCoverAction(Runnable action) {
+        this.desktopCoverAction = action;
+        rebuildSecondaryOptionsCard();
+    }
+
+    private void rebuildSecondaryOptionsCard() {
+        secondaryCard.removeAllViews();
+        boolean hasSingle = singleDisplayChecked != null && singleDisplaySelect != null;
+        boolean hasCover = desktopCoverAction != null;
+        if (!hasSingle && !hasCover) {
+            secondarySection.setVisibility(View.GONE);
+            return;
+        }
+        secondarySection.setVisibility(View.VISIBLE);
+        if (hasSingle) {
+            final boolean checked = singleDisplayChecked;
+            final Runnable select = singleDisplaySelect;
+            CheckBox only = new CheckBox(activity);
+            only.setText(R.string.stream_only_display);
+            only.setChecked(checked);
+            only.setButtonDrawable(null);
+            only.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_stream_capsule_switch, 0);
+            only.setCompoundDrawablePadding(dp(12));
+            only.setBackgroundResource(R.drawable.bg_stream_bento_row);
+            only.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_primary));
+            only.setTextSize(14f);
+            only.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            only.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            only.setMinHeight(dp(48));
+            only.setPaddingRelative(dp(14), dp(10), dp(14), dp(10));
+            only.setFocusable(true);
+            only.setFocusableInTouchMode(false);
+            only.setEnabled(!requesting);
+            only.setOnClickListener(v -> {
+                only.setChecked(checked);
+                runTarget(select);
+            });
+            secondaryCard.addView(only, new LinearLayout.LayoutParams(-1, -2));
+        }
+        if (hasSingle && hasCover) {
+            View divider = new View(activity);
+            divider.setBackgroundColor(ContextCompat.getColor(activity, R.color.plan_b_stream_bento_divider));
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
+            dlp.setMarginStart(dp(14));
+            dlp.setMarginEnd(dp(14));
+            secondaryCard.addView(divider, dlp);
+        }
+        if (hasCover) {
+            TextView cover = new TextView(activity);
+            cover.setText(R.string.save_desktop_cover);
+            cover.setContentDescription(activity.getString(R.string.save_desktop_cover));
+            cover.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_primary));
+            cover.setTextSize(14f);
+            cover.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            cover.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            cover.setMinHeight(dp(48));
+            cover.setPaddingRelative(dp(14), dp(10), dp(14), dp(10));
+            cover.setBackgroundResource(R.drawable.bg_stream_bento_row);
+            Drawable startIcon = activity.getDrawable(R.drawable.ic_computer).mutate();
+            startIcon.setTint(ContextCompat.getColor(activity, R.color.plan_b_stream_accent));
+            Drawable chevron = activity.getDrawable(R.drawable.ic_section_next).mutate();
+            chevron.setTint(0x80B8CBD9);
+            cover.setCompoundDrawablesRelativeWithIntrinsicBounds(startIcon, null, chevron, null);
+            cover.setCompoundDrawablePadding(dp(10));
+            cover.setClickable(true);
+            cover.setFocusable(true);
+            cover.setFocusableInTouchMode(false);
+            cover.setOnClickListener(v -> desktopCoverAction.run());
+            secondaryCard.addView(cover, new LinearLayout.LayoutParams(-1, -2));
         }
     }
 
@@ -313,27 +420,8 @@ public final class SessionDisplayControls {
     }
 
     void addSingleDisplayOption(boolean checked, Runnable select) {
-        CheckBox only = new CheckBox(activity);
-        only.setText(R.string.stream_only_display);
-        only.setChecked(checked);
-        only.setButtonDrawable(null);
-        only.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_ios_capsule_switch, 0);
-        only.setCompoundDrawablePadding(dp(12));
-        only.setBackgroundResource(R.drawable.bg_stream_action);
-        only.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_primary));
-        only.setTextSize(14f);
-        only.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        only.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        only.setMinHeight(dp(46));
-        only.setPaddingRelative(dp(14), dp(8), dp(14), dp(8));
-        com.limelight.utils.FluidMotion.installPressSpring(only, 0.985f);
-        only.setOnClickListener(v -> {
-            only.setChecked(checked);
-            runTarget(select);
-        });
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.bottomMargin = dp(6);
-        targets.addView(only, lp);
+        this.singleDisplayChecked = checked;
+        this.singleDisplaySelect = select;
     }
 
     void addTarget(DisplayInventoryClient.Display display, boolean current, Runnable select, boolean manageOutputs) {
@@ -368,11 +456,15 @@ public final class SessionDisplayControls {
             int actionLabel, Runnable select, boolean manageOutputs) {
         LinearLayout row = new LinearLayout(activity);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPaddingRelative(dp(14), dp(10), dp(12), dp(10));
+        row.setPaddingRelative(dp(14), dp(11), dp(12), dp(11));
         android.graphics.drawable.GradientDrawable card = new android.graphics.drawable.GradientDrawable();
         card.setCornerRadius(dp(16));
-        card.setColor(current ? 0xFF22252E : 0xFF17191E);
-        card.setStroke(Math.max(1, dp(1)), current ? 0xFF454A58 : 0xFF282B33);
+        card.setColor(ContextCompat.getColor(activity, current
+                ? R.color.plan_b_stream_display_card_active
+                : R.color.plan_b_stream_display_card));
+        card.setStroke(Math.max(1, dp(1)), ContextCompat.getColor(activity, current
+                ? R.color.plan_b_stream_display_rim_active
+                : R.color.plan_b_stream_bento_rim));
         row.setBackground(card);
         LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(-1, -2);
         space.bottomMargin = dp(7);
@@ -380,17 +472,43 @@ public final class SessionDisplayControls {
         LinearLayout text = new LinearLayout(activity);
         text.setOrientation(LinearLayout.VERTICAL);
         text.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout titleRow = new LinearLayout(activity);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView nameView = new TextView(activity);
         nameView.setText(name);
-        nameView.setTextSize(15.5f);
+        nameView.setTextSize(15f);
+        nameView.setSingleLine(true);
+        nameView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         nameView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         nameView.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_primary));
+        titleRow.addView(nameView, new LinearLayout.LayoutParams(-2, -2));
+
+        if (current) {
+            TextView liveBadge = new TextView(activity);
+            liveBadge.setText(R.string.stream_badge_live_streaming);
+            liveBadge.setTextSize(10.5f);
+            liveBadge.setSingleLine(true);
+            liveBadge.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            liveBadge.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_ok));
+            android.graphics.drawable.GradientDrawable liveBg = new android.graphics.drawable.GradientDrawable();
+            liveBg.setCornerRadius(dp(999));
+            liveBg.setColor(ContextCompat.getColor(activity, R.color.plan_b_stream_ok_bg));
+            liveBg.setStroke(Math.max(1, dp(1)), 0x454ADE80);
+            liveBadge.setBackground(liveBg);
+            liveBadge.setPaddingRelative(dp(7), dp(1), dp(7), dp(2));
+            LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(-2, -2);
+            badgeLp.setMarginStart(dp(7));
+            titleRow.addView(liveBadge, badgeLp);
+        }
+
         TextView caption = new TextView(activity);
-        caption.setText(current ? activity.getString(R.string.screen_current_caption, detail) : detail);
-        caption.setTextSize(12.5f);
-        caption.setPadding(0, dp(2), 0, 0);
-        caption.setTextColor(current ? 0xFFE2ECF4 : ContextCompat.getColor(activity, R.color.plan_b_stream_text_secondary));
-        text.addView(nameView);
+        caption.setText(detail);
+        caption.setTextSize(12f);
+        caption.setPadding(0, dp(3), 0, 0);
+        caption.setTextColor(current ? 0xFFCFE2EC : ContextCompat.getColor(activity, R.color.plan_b_stream_text_secondary));
+        text.addView(titleRow);
         text.addView(caption);
         LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0, -2, 1);
         textLp.setMarginEnd(dp(10));
@@ -400,15 +518,21 @@ public final class SessionDisplayControls {
             Button choose = new Button(activity);
             choose.setText(actionLabel);
             choose.setAllCaps(false);
-            choose.setTextSize(13f);
+            choose.setTextSize(12.5f);
             choose.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             choose.setContentDescription(actionLabel == R.string.screen_switch ?
                     activity.getString(R.string.screen_switch_to, name) : activity.getString(actionLabel));
-            choose.setTextColor(primaryAction ? 0xFF121316 : 0xFFF2F3F7);
+            choose.setTextColor(ContextCompat.getColor(activity, primaryAction
+                    ? R.color.plan_b_stream_on_accent
+                    : R.color.plan_b_stream_text_primary));
             android.graphics.drawable.GradientDrawable pill = new android.graphics.drawable.GradientDrawable();
             pill.setCornerRadius(dp(999));
-            pill.setColor(primaryAction ? 0xFFF2F3F7 : 0xFF262932);
-            if (!primaryAction) pill.setStroke(Math.max(1, dp(1)), 0xFF393D49);
+            if (primaryAction) {
+                pill.setColor(ContextCompat.getColor(activity, R.color.plan_b_stream_accent));
+            } else {
+                pill.setColor(0x228EC5D0);
+                pill.setStroke(Math.max(1, dp(1)), 0x4D8EC5D0);
+            }
             choose.setBackground(pill);
             choose.setStateListAnimator(null);
             choose.setGravity(Gravity.CENTER);
@@ -432,7 +556,7 @@ public final class SessionDisplayControls {
         toggle.setShowText(false);
         toggle.setThumbDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
         toggle.setTrackDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
-        toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_ios_capsule_switch, 0);
+        toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.bg_stream_capsule_switch, 0);
         toggle.setMinHeight(dp(36));
         toggle.setMinWidth(0);
         toggle.setPaddingRelative(dp(8), 0, 0, 0);
@@ -804,8 +928,8 @@ public final class SessionDisplayControls {
         tile.setPaddingRelative(dp(13), dp(11), dp(12), dp(11));
         android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
         bg.setCornerRadius(dp(16));
-        bg.setColor(0xFF1A1C22);
-        bg.setStroke(Math.max(1, dp(1)), 0xFF2D303A);
+        bg.setColor(ContextCompat.getColor(activity, R.color.plan_b_stream_display_card));
+        bg.setStroke(Math.max(1, dp(1)), ContextCompat.getColor(activity, R.color.plan_b_stream_quick_tile_rim));
         tile.setBackground(bg);
         tile.setClickable(true);
         tile.setFocusable(true);
@@ -818,20 +942,20 @@ public final class SessionDisplayControls {
         top.setGravity(Gravity.CENTER_VERTICAL);
         android.widget.ImageView glyph = new android.widget.ImageView(activity);
         glyph.setImageResource(icon);
-        glyph.setColorFilter(0xFFA0A5B2);
+        glyph.setColorFilter(ContextCompat.getColor(activity, R.color.plan_b_stream_accent));
         top.addView(glyph, new LinearLayout.LayoutParams(dp(15), dp(15)));
 
         TextView cap = new TextView(activity);
         cap.setText(title);
         cap.setTextSize(12f);
-        cap.setTextColor(0xFFA0A5B2);
+        cap.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_secondary));
         cap.setSingleLine(true);
         cap.setPaddingRelative(dp(6), 0, 0, 0);
         top.addView(cap, new LinearLayout.LayoutParams(0, -2, 1f));
 
         android.widget.ImageView arrow = new android.widget.ImageView(activity);
         arrow.setImageResource(R.drawable.ic_section_next);
-        arrow.setColorFilter(0xFF7D8290);
+        arrow.setColorFilter(0x808EC5D0);
         top.addView(arrow, new LinearLayout.LayoutParams(dp(11), dp(11)));
         tile.addView(top, new LinearLayout.LayoutParams(-1, -2));
 
@@ -839,7 +963,7 @@ public final class SessionDisplayControls {
         val.setText(readout);
         val.setTextSize(15.5f);
         val.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        val.setTextColor(0xFFF4F5F8);
+        val.setTextColor(ContextCompat.getColor(activity, R.color.plan_b_stream_text_primary));
         val.setSingleLine(true);
         val.setPadding(0, dp(6), 0, 0);
         tile.addView(val, new LinearLayout.LayoutParams(-1, -2));
@@ -967,6 +1091,10 @@ public final class SessionDisplayControls {
 
     private void setNavigationEnabled(boolean enabled) {
         for (int i = 0; i < targets.getChildCount(); i++) targets.getChildAt(i).setEnabled(enabled);
+        for (int i = 0; i < secondaryCard.getChildCount(); i++) {
+            View child = secondaryCard.getChildAt(i);
+            if (child instanceof CheckBox) child.setEnabled(enabled);
+        }
         refreshButton.setEnabled(enabled);
     }
 

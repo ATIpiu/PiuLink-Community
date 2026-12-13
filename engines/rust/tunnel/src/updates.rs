@@ -284,7 +284,7 @@ fn release_path(origin: &str, r: &Release) -> String {
 fn channel_extension_allowed(channel: &str, name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if channel.starts_with("mac-") {
-        lower.ends_with(".dmg")
+        lower.ends_with(".dmg") || lower.ends_with(".zip")
     } else if channel == "ios-client" {
         lower.ends_with(".ipa")
     } else if channel.starts_with("win-") {
@@ -293,6 +293,39 @@ fn channel_extension_allowed(channel: &str, name: &str) -> bool {
         lower.ends_with(".deb") || lower.ends_with(".appimage") || lower.ends_with(".tar.gz")
     } else if channel.starts_with("android-") {
         lower.ends_with(".apk")
+    } else if channel.starts_with("harmony-") {
+        lower.ends_with(".hap")
+    } else {
+        false
+    }
+}
+
+fn channel_tag_allowed(channel: &str, tag: &str, version: &str) -> bool {
+    let ver = version.trim_start_matches('v');
+    if tag == format!("v{ver}") {
+        return true;
+    }
+    if channel.starts_with("win-") {
+        tag == format!("windows-{ver}")
+    } else if channel.starts_with("android-") {
+        tag == format!("android-{ver}")
+    } else if channel.starts_with("mac-") {
+        tag == format!("macos-{ver}") || tag == format!("mac-{ver}")
+    } else if channel.starts_with("ios-") {
+        tag == format!("ios-{ver}")
+    } else if channel.starts_with("harmony-") {
+        tag == format!("harmony-{ver}")
+    } else if channel.starts_with("linux-host") {
+        tag == format!("linux-host-{ver}") || tag == format!("linux-{ver}")
+    } else if channel == "linux-suite" {
+        tag == format!("linux-suite-{ver}")
+            || tag == format!("linux-{ver}")
+            || tag
+                .strip_prefix("linux-client-")
+                .and_then(parse_version)
+                .is_some()
+    } else if channel.starts_with("linux-") {
+        tag == format!("linux-client-{ver}") || tag == format!("linux-{ver}")
     } else {
         false
     }
@@ -325,8 +358,16 @@ fn apply_macos_quarantine(path: &Path) {
 
 fn check_catalog(origin: &str, channel: &str, installed: [u32; 3]) -> Result<Option<Release>, String> {
     let data = read_url(&format!("{origin}channels.json"), 256 << 10)?;
+    check_catalog_bytes(&data, channel, installed)
+}
+
+fn check_catalog_bytes(
+    data: &[u8],
+    channel: &str,
+    installed: [u32; 3],
+) -> Result<Option<Release>, String> {
     let catalog: HashMap<String, Release> =
-        serde_json::from_slice(&data).map_err(|e| format!("invalid channels.json: {e}"))?;
+        serde_json::from_slice(data).map_err(|e| format!("invalid channels.json: {e}"))?;
     let r = catalog
         .get(channel)
         .cloned()
@@ -334,9 +375,8 @@ fn check_catalog(origin: &str, channel: &str, installed: [u32; 3]) -> Result<Opt
     let Some(candidate) = parse_version(&r.version) else {
         return Err("invalid release version".into());
     };
-    let expected_tag = format!("v{}", r.version.trim_start_matches('v'));
     if !safe_name(&r.tag)
-        || r.tag != expected_tag
+        || !channel_tag_allowed(channel, &r.tag, &r.version)
         || !safe_name(&r.name)
         || !channel_extension_allowed(channel, &r.name)
         || !valid_hash(&r.sha256)
@@ -697,5 +737,41 @@ mod tests {
         .unwrap();
         assert_eq!(hit, "from-official");
         assert_eq!(tried_ok, vec![OFFICIAL.to_string()]);
+    }
+
+    #[test]
+    fn real_channels_json_all_entries_pass_validation() {
+        let raw = include_str!("../../../../updates/channels.json");
+        let catalog: HashMap<String, Release> =
+            serde_json::from_str(raw).expect("parse updates/channels.json");
+        assert!(
+            catalog.len() >= 18,
+            "expected at least 18 channels, got {}",
+            catalog.len()
+        );
+        for (channel, expected) in &catalog {
+            let found = check_catalog_bytes(raw.as_bytes(), channel, [0, 0, 0])
+                .unwrap_or_else(|err| panic!("channel {channel} failed validation: {err}"))
+                .unwrap_or_else(|| panic!("channel {channel} did not report an update"));
+            assert_eq!(&found, expected, "channel {channel} mismatch");
+        }
+    }
+
+    #[test]
+    fn tag_and_extension_validation_handles_platforms_v_tags_and_rejects_invalid() {
+        assert!(channel_tag_allowed("win-suite", "windows-0.2.303", "0.2.303"));
+        assert!(channel_tag_allowed("win-suite", "v0.2.303", "0.2.303"));
+        assert!(!channel_tag_allowed("win-suite", "android-0.2.303", "0.2.303"));
+
+        assert!(channel_tag_allowed("mac-arm64", "macos-0.1.33", "0.1.33"));
+        assert!(channel_tag_allowed("mac-arm64", "v0.1.33", "0.1.33"));
+        assert!(channel_extension_allowed("mac-arm64", "PiuLink-Mac-0.1.33-osx-arm64.zip"));
+        assert!(channel_extension_allowed("mac-arm64", "PiuLink-Mac-0.1.33-osx-arm64.dmg"));
+        assert!(!channel_extension_allowed("mac-arm64", "PiuLink-Mac-0.1.33.exe"));
+
+        assert!(channel_tag_allowed("linux-suite", "linux-client-0.1.19", "0.1.8"));
+        assert!(!channel_tag_allowed("linux-suite", "linux-client-notaversion", "0.1.8"));
+        assert!(channel_tag_allowed("harmony-client", "harmony-0.1.22", "0.1.22"));
+        assert!(channel_extension_allowed("harmony-client", "PiuLink-HarmonyOS-0.1.22-unsigned.hap"));
     }
 }

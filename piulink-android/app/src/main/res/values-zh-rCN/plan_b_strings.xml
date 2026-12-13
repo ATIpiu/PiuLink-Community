@@ -14,7 +14,7 @@
     <string name="settings_quick_host_audio">电脑同时发声</string>
     <string name="stream_quick_tile_keyboard">键盘</string>
     <string name="stream_quick_tile_display">切屏</string>
-    <string name="stream_quick_tile_perf">性能 HUD</string>
+    <string name="stream_quick_tile_perf">HUD</string>
     <string name="stream_quick_tile_touch_trackpad">触控板</string>
     <string name="stream_quick_tile_touch_direct">直接触控</string>
     <string name="stream_toast_applied">已热生效 · %1$s</string>
@@ -36,4 +36,13 @@
     <string name="stream_toast_fps_applied">帧率已热切 · %1$d FPS</string>
     <string name="stream_toast_display_applied">显示已热切 · %1$dx%2$d</string>
     <string name="stream_hot_apply_badge">实时热生效 · 不断连</string>
+    <string name="stream_badge_live_streaming">● 当前串流</string>
+    <string name="stream_section_display_options">显示与桌面</string>
+    <string name="stream_section_pointer_touch">指针与触控</string>
+    <string name="stream_section_keyboard">键盘与剪贴板</string>
+    <string name="stream_section_shortcuts">虚拟按键与快捷栏</string>
+    <string name="stream_section_voice">语音输入</string>
+    <string name="stream_section_network">网络与监控</string>
+    <string name="stream_section_bitrate">码率与高级</string>
+    <string name="stream_section_session_pip">画中画与后台</string>
 </resources>
