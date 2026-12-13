@@ -87,6 +87,19 @@ impl VideoReceiver {
         self.needs_keyframe = true;
     }
 
+    pub fn pending_frame_number(&self) -> Option<u32> {
+        self.frame.as_ref().map(|f| f.number)
+    }
+
+    pub fn expire_pending(&mut self) -> bool {
+        if self.frame.take().is_some() {
+            self.needs_keyframe = true;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn push(&mut self, datagram: &mut [u8]) -> ReceiveEvent {
         if datagram.len() > MAX_DATAGRAM {
             return ReceiveEvent::Discarded;

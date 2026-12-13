@@ -87,8 +87,6 @@ private enum Codec: String {
     func configureProfile(_ encoder: VTCompressionSession) throws {
         if self != .av1 {
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_ProfileLevel, profile)
-        }
-        if hdr || fullChroma {
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_ColorPrimaries, primaries)
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_TransferFunction, transfer)
             try setEncoderProperty(encoder, kVTCompressionPropertyKey_YCbCrMatrix, matrix)
@@ -367,16 +365,31 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
         session = encoder
     }
 
+    private func hasPendingKeyframeRequest() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return needsKeyframe
+    }
+
+    private func strictlyAdvancingPts(_ candidate: CMTime) -> CMTime {
+        guard lastPresentation.isNumeric else { return candidate }
+        if CMTimeCompare(candidate, lastPresentation) > 0 {
+            return candidate
+        }
+        return CMTimeAdd(lastPresentation, CMTime(value: 1, timescale: 1_000_000))
+    }
+
     func requestKeyframe(on queue: DispatchQueue? = nil) {
         lock.lock()
         needsKeyframe = true
         lock.unlock()
         if let queue {
             queue.async { [weak self] in
-                guard let self, let image = self.lastImage, self.lastSourceTime.isNumeric else { return }
+                guard let self, self.hasPendingKeyframeRequest(),
+                      let image = self.lastImage, self.lastSourceTime.isNumeric else { return }
                 let now = DispatchTime.now().uptimeNanoseconds
                 let elapsed = CMTime(value: Int64(now > self.sourceArrival ? now - self.sourceArrival : 1), timescale: 1_000_000_000)
-                let nextPts = CMTimeAdd(self.lastSourceTime, elapsed)
+                let nextPts = self.strictlyAdvancingPts(CMTimeAdd(self.lastSourceTime, elapsed))
                 self.encode(image, pts: nextPts, duration: .invalid)
             }
         }
@@ -427,8 +440,9 @@ private final class CaptureOutput: NSObject, SCStreamOutput, SCStreamDelegate, @
             guard let self, let image = self.lastImage, self.lastSourceTime.isNumeric else { return }
             let now = DispatchTime.now().uptimeNanoseconds
             guard now - self.lastSubmission >= 2_000_000_000 else { return }
-            let elapsed = CMTime(value: Int64(now - self.sourceArrival), timescale: 1_000_000_000)
-            self.encode(image, pts: CMTimeAdd(self.lastSourceTime, elapsed), duration: .invalid)
+            let elapsed = CMTime(value: Int64(now > self.sourceArrival ? now - self.sourceArrival : 1), timescale: 1_000_000_000)
+            let nextPts = self.strictlyAdvancingPts(CMTimeAdd(self.lastSourceTime, elapsed))
+            self.encode(image, pts: nextPts, duration: .invalid)
         }
         idleTimer = timer
         timer.resume()
@@ -1075,7 +1089,10 @@ private struct Capture {
             if !options.codec.fullChroma { configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020 }
         } else {
             configuration = SCStreamConfiguration()
-            if options.codec.fullChroma { configuration.colorSpaceName = CGColorSpace.itur_709 }
+            configuration.colorSpaceName = CGColorSpace.itur_709
+            if !options.codec.fullChroma {
+                configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+            }
         }
         configuration.width = width
         configuration.height = height

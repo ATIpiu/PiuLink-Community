@@ -1540,10 +1540,78 @@ index cd679e0..90b2c65 100644
                  [WakeOnLanManager populateAddress:&addr withPort:port];
                  long err = sendto(wolSocket,
 diff --git a/Limelight/Stream/Connection.m b/Limelight/Stream/Connection.m
-index 7cf6e8e..964cb88 100644
+index 7cf6e8e..93188cd 100644
 --- a/Limelight/Stream/Connection.m
 +++ b/Limelight/Stream/Connection.m
-@@ -545,13 +545,21 @@ -(id) initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer
+@@ -219,9 +219,12 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
+                              decodeUnit:decodeUnit];
+ }
+ 
++static id audioInterruptionObserver = nil;
++
+ static int openAudioOutput(int rate, uint8_t channels, uint16_t samples) {
+     SDL_AudioSpec want, have;
+-    
++
++    SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
+     if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
+         Log(LOG_E, @"Failed to initialize audio subsystem: %s\n", SDL_GetError());
+         return -1;
+@@ -248,8 +251,25 @@ static void startAudioOutput(void) {
+     PLSetPictureInPictureAudioPaused(NO);
+ #endif
+     SDL_PauseAudioDevice(audioDevice, 0);
+-    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
+-        withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
++    AVAudioSession *session = [AVAudioSession sharedInstance];
++    [session setCategory:AVAudioSessionCategoryPlayback
++             withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
++    [session setActive:YES error:nil];
++    if (!audioInterruptionObserver) {
++        audioInterruptionObserver = [[NSNotificationCenter defaultCenter]
++            addObserverForName:AVAudioSessionInterruptionNotification
++                        object:session
++                         queue:[NSOperationQueue mainQueue]
++                    usingBlock:^(NSNotification *note) {
++                        NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
++                        if (typeNum && typeNum.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
++                            [[AVAudioSession sharedInstance] setActive:YES error:nil];
++                            if (audioDevice != 0) {
++                                SDL_PauseAudioDevice(audioDevice, 0);
++                            }
++                        }
++                    }];
++    }
+ }
+ 
+ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, void* context, int flags)
+@@ -286,6 +306,11 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
+ 
+ void ArCleanup(void)
+ {
++    if (audioInterruptionObserver != nil) {
++        [[NSNotificationCenter defaultCenter] removeObserver:audioInterruptionObserver];
++        audioInterruptionObserver = nil;
++    }
++
+     if (opusDecoder != NULL) {
+         opus_multistream_decoder_destroy(opusDecoder);
+         opusDecoder = NULL;
+@@ -362,10 +387,9 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
+     if (atomic_load(&pictureInPictureAudioPaused)) return;
+ #endif
+     if (decodeLen > 0) {
+-        // Provide backpressure on the queue to ensure too many frames don't build up
+-        // in SDL's audio queue.
+-        while (SDL_GetQueuedAudioSize(audioDevice) / audioFrameSize > 10) {
+-            SDL_Delay(1);
++        // Non-blocking drop when SDL's audio queue is backed up so shutdown/interruptions never stall.
++        if (audioFrameSize > 0 && SDL_GetQueuedAudioSize(audioDevice) / (uint32_t)audioFrameSize > 10) {
++            return;
+         }
+         
+         if (SDL_QueueAudio(audioDevice,
+@@ -545,13 +569,21 @@ -(id) initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer
      _streamConfig.bitrate = config.bitRate;
      _streamConfig.supportedVideoFormats = config.supportedVideoFormats;
      _streamConfig.audioConfiguration = config.audioConfiguration;
@@ -1746,6 +1814,248 @@ index 286b73b..676cc26 100644
              stats.networkDroppedFrames / interval,
              latencyString,
              hostProcessingString];
+diff --git a/Limelight/Stream/VideoDecoderRenderer.m b/Limelight/Stream/VideoDecoderRenderer.m
+index b3ddfe0..b55b5d4 100644
+--- a/Limelight/Stream/VideoDecoderRenderer.m
++++ b/Limelight/Stream/VideoDecoderRenderer.m
+@@ -119,14 +119,21 @@ - (void)updateFrameRate:(int)newFrameRate
+ 
+ - (void)start
+ {
+-    _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(displayLinkCallback:)];
+-    if (@available(iOS 15.0, tvOS 15.0, *)) {
+-        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(self->frameRate, self->frameRate, self->frameRate);
+-    }
+-    else {
+-        _displayLink.preferredFramesPerSecond = self->frameRate;
+-    }
+-    [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
++    void (^setup)(void) = ^{
++        if (self->_displayLink) {
++            [self->_displayLink invalidate];
++        }
++        self->_displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(displayLinkCallback:)];
++        if (@available(iOS 15.0, tvOS 15.0, *)) {
++            self->_displayLink.preferredFrameRateRange = CAFrameRateRangeMake(self->frameRate, self->frameRate, self->frameRate);
++        }
++        else {
++            self->_displayLink.preferredFramesPerSecond = self->frameRate;
++        }
++        [self->_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
++    };
++    if ([NSThread isMainThread]) setup();
++    else dispatch_async(dispatch_get_main_queue(), setup);
+ }
+ 
+ // TODO: Refactor this
+@@ -159,7 +166,14 @@ - (void)setPictureInPicturePaused:(BOOL)paused {
+     if (paused == _pictureInPicturePaused) return;
+     _pictureInPicturePaused = paused;
+     PLSetPictureInPictureAudioPaused(paused);
+-    if (!paused) PLRequestIdrFrame();
++    if (!paused) {
++        [displayLayer flush];
++        if (formatDesc != NULL) {
++            CFRelease(formatDesc);
++            formatDesc = NULL;
++        }
++        PLRequestIdrFrame();
++    }
+ }
+ 
+ - (void)reportVideoModeIfReady {
+@@ -248,14 +262,31 @@ - (void)stop
+         _pictureInPictureTimer = nil;
+         _pictureInPicturePaused = NO;
+         PLSetPictureInPictureAudioPaused(NO);
++        if (formatDesc != NULL) {
++            CFRelease(formatDesc);
++            formatDesc = NULL;
++        }
+     };
+     if ([NSThread isMainThread]) teardown();
+     else dispatch_sync(dispatch_get_main_queue(), teardown);
+ #else
+     [_displayLink invalidate];
++    _displayLink = nil;
++    if (formatDesc != NULL) {
++        CFRelease(formatDesc);
++        formatDesc = NULL;
++    }
+ #endif
+ }
+ 
++- (void)dealloc
++{
++    if (formatDesc != NULL) {
++        CFRelease(formatDesc);
++        formatDesc = NULL;
++    }
++}
++
+ #define NALU_START_PREFIX_SIZE 3
+ #define NAL_LENGTH_PREFIX_SIZE 4
+ 
+@@ -487,9 +518,15 @@ - (CMVideoFormatDescriptionRef)createAV1FormatDescriptionForIDRFrame:(NSData*)fr
+     
+     // Referenced the VP9 code in Chrome that performs a similar function
+     // https://source.chromium.org/chromium/chromium/src/+/main:media/gpu/mac/vt_config_util.mm;drc=977dc02c431b4979e34c7792bc3d646f649dacb4;l=155
++    NSData *av1c = [self getAv1CodecConfigurationBox:frameData];
++    if (!av1c) {
++        ff_cbs_fragment_free(&cbsFrag);
++        ff_cbs_close(&cbsCtx);
++        return NULL;
++    }
+     extensions[(__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] =
+     @{
+-        @"av1C" : [self getAv1CodecConfigurationBox:frameData],
++        @"av1C" : av1c,
+     };
+     extensions[@"BitsPerComponent"] = @(bitstreamCtx->bit_depth);
+     
+@@ -517,6 +554,34 @@ - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(i
+ {
+     OSStatus status;
+     
++    // Recover failed/flushed display layer BEFORE building formatDesc so an incoming IDR
++    // frame can immediately re-initialize decoding instead of being dropped.
++    BOOL needsLayerRecovery = (displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed);
++    if (!needsLayerRecovery) {
++        if (@available(iOS 14.0, tvOS 14.0, *)) {
++            needsLayerRecovery = displayLayer.requiresFlushToResumeDecoding;
++        }
++    }
++    if (needsLayerRecovery) {
++        Log(LOG_E, @"Display layer requires recovery (status=%ld): %@", (long)displayLayer.status, displayLayer.error);
++#if !TARGET_OS_TV
++        if (_pictureInPictureTimer || displayLayer.status != AVQueuedSampleBufferRenderingStatusFailed) {
++            [displayLayer flush];
++            if (formatDesc != NULL) {
++                CFRelease(formatDesc);
++                formatDesc = NULL;
++            }
++        } else
++#endif
++        {
++            [self reinitializeDisplayLayer];
++        }
++        if (du->frameType != FRAME_TYPE_IDR) {
++            if (bufferType == BUFFER_TYPE_PICDATA) free(data);
++            return DR_NEED_IDR;
++        }
++    }
++
+     // Construct a new format description object each time we receive an IDR frame
+     if (du->frameType == FRAME_TYPE_IDR) {
+         if (bufferType != BUFFER_TYPE_PICDATA) {
+@@ -633,27 +698,6 @@ - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(i
+         return DR_NEED_IDR;
+     }
+     
+-    // Check for previous decoder errors before doing anything
+-    if (displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+-        Log(LOG_E, @"Display layer rendering failed: %@", displayLayer.error);
+-        
+-        // Recreate the display layer. We are already on the main thread,
+-        // so this is safe to do right here.
+-#if !TARGET_OS_TV
+-        if (_pictureInPictureTimer) {
+-            // AVKit keeps a reference to this layer for the floating window.
+-            [displayLayer flush];
+-        } else
+-#endif
+-        {
+-            [self reinitializeDisplayLayer];
+-        }
+-        
+-        // Request an IDR frame to initialize the new decoder
+-        free(data);
+-        return DR_NEED_IDR;
+-    }
+-    
+     // Now we're decoding actual frame data here
+     CMBlockBufferRef frameBlockBuffer;
+     CMBlockBufferRef dataBlockBuffer;
+@@ -700,6 +744,8 @@ - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(i
+         status = CMBlockBufferAppendBufferReference(frameBlockBuffer, dataBlockBuffer, 0, length, 0);
+         if (status != noErr) {
+             Log(LOG_E, @"CMBlockBufferAppendBufferReference failed: %d", (int)status);
++            CFRelease(dataBlockBuffer);
++            CFRelease(frameBlockBuffer);
+             return DR_NEED_IDR;
+         }
+     }
+@@ -758,7 +804,8 @@ - (void)setHdrMode:(BOOL)enabled {
+     SS_HDR_METADATA hdrMetadata;
+     
+     BOOL hasMetadata = enabled && LiGetHdrMetadata(&hdrMetadata);
+-    BOOL metadataChanged = NO;
++    NSData *nextMdcv = nil;
++    NSData *nextCll = nil;
+     
+     if (hasMetadata && hdrMetadata.displayPrimaries[0].x != 0 && hdrMetadata.maxDisplayLuminance != 0) {
+         // This data is all in big-endian
+@@ -784,15 +831,7 @@ - (void)setHdrMode:(BOOL)enabled {
+         mdcv.luminance_max = __builtin_bswap32((uint32_t)hdrMetadata.maxDisplayLuminance * 10000);
+         mdcv.luminance_min = __builtin_bswap32(hdrMetadata.minDisplayLuminance);
+ 
+-        NSData* newMdcv = [NSData dataWithBytes:&mdcv length:sizeof(mdcv)];
+-        if (masteringDisplayColorVolume == nil || ![newMdcv isEqualToData:masteringDisplayColorVolume]) {
+-            masteringDisplayColorVolume = newMdcv;
+-            metadataChanged = YES;
+-        }
+-    }
+-    else if (masteringDisplayColorVolume != nil) {
+-        masteringDisplayColorVolume = nil;
+-        metadataChanged = YES;
++        nextMdcv = [NSData dataWithBytes:&mdcv length:sizeof(mdcv)];
+     }
+     
+     if (hasMetadata && hdrMetadata.maxContentLightLevel != 0 && hdrMetadata.maxFrameAverageLightLevel != 0) {
+@@ -805,21 +844,30 @@ - (void)setHdrMode:(BOOL)enabled {
+         cll.max_content_light_level = __builtin_bswap16(hdrMetadata.maxContentLightLevel);
+         cll.max_frame_average_light_level = __builtin_bswap16(hdrMetadata.maxFrameAverageLightLevel);
+ 
+-        NSData* newCll = [NSData dataWithBytes:&cll length:sizeof(cll)];
+-        if (contentLightLevelInfo == nil || ![newCll isEqualToData:contentLightLevelInfo]) {
+-            contentLightLevelInfo = newCll;
++        nextCll = [NSData dataWithBytes:&cll length:sizeof(cll)];
++    }
++
++    __weak typeof(self) weakSelf = self;
++    void (^apply)(void) = ^{
++        VideoDecoderRenderer *strongSelf = weakSelf;
++        if (!strongSelf) return;
++        BOOL metadataChanged = NO;
++        if ((nextMdcv == nil) != (strongSelf->masteringDisplayColorVolume == nil) ||
++            (nextMdcv != nil && ![nextMdcv isEqualToData:strongSelf->masteringDisplayColorVolume])) {
++            strongSelf->masteringDisplayColorVolume = nextMdcv;
+             metadataChanged = YES;
+         }
+-    }
+-    else if (contentLightLevelInfo != nil) {
+-        contentLightLevelInfo = nil;
+-        metadataChanged = YES;
+-    }
+-    
+-    // If the metadata changed, request an IDR frame to re-create the CMVideoFormatDescription
+-    if (metadataChanged) {
+-        PLRequestIdrFrame();
+-    }
++        if ((nextCll == nil) != (strongSelf->contentLightLevelInfo == nil) ||
++            (nextCll != nil && ![nextCll isEqualToData:strongSelf->contentLightLevelInfo])) {
++            strongSelf->contentLightLevelInfo = nextCll;
++            metadataChanged = YES;
++        }
++        if (metadataChanged) {
++            PLRequestIdrFrame();
++        }
++    };
++    if ([NSThread isMainThread]) apply();
++    else dispatch_async(dispatch_get_main_queue(), apply);
+ }
+ 
+ @end
 diff --git a/Limelight/Utility/Utils.h b/Limelight/Utility/Utils.h
 index 104599c..eae73bb 100644
 --- a/Limelight/Utility/Utils.h
@@ -2551,7 +2861,7 @@ index 635c8e3..ad9e40d 100644
  }
  
 diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/ViewControllers/StreamFrameViewController.m
-index 9f54cd4..77dd73d 100644
+index 9f54cd4..e31b592 100644
 --- a/Limelight/ViewControllers/StreamFrameViewController.m
 +++ b/Limelight/ViewControllers/StreamFrameViewController.m
 @@ -86,6 +86,7 @@ @implementation StreamFrameViewController {
@@ -2584,7 +2894,7 @@ index 9f54cd4..77dd73d 100644
          if (!detected && displayError) {
              Log(LOG_W, @"Live Windows display query failed: %@", displayError.localizedDescription);
          }
-@@ -718,7 +713,15 @@ - (void)readLiveMacOutputs {
+@@ -718,7 +713,19 @@ - (void)readLiveMacOutputs {
              if (canRestore) owner->_triedSavedWindowsPhysicalMode = YES;
              owner->_windowsSuperScreen = windows;
              owner->_liveMacOutputs = outputs;
@@ -2593,7 +2903,11 @@ index 9f54cd4..77dd73d 100644
 +                if (windows.width > 0 && windows.height > 0) {
 +                    owner.streamConfig.width = (int)windows.width;
 +                    owner.streamConfig.height = (int)windows.height;
-+                    if (windows.frameRate > 0) owner.streamConfig.frameRate = (int)windows.frameRate;
++                    if (windows.frameRate > 0) {
++                        owner.streamConfig.frameRate = (int)windows.frameRate;
++                        PLUpdateRustFrameRate((int)windows.frameRate);
++                        [owner->_streamMan.pictureInPictureRenderer updateFrameRate:(int)windows.frameRate];
++                    }
 +                    owner->_draftVideoMode = (PLStreamMode){owner.streamConfig.width, owner.streamConfig.height, owner.streamConfig.frameRate};
 +                }
 +                PLRequestIdrFrame();
@@ -2601,7 +2915,7 @@ index 9f54cd4..77dd73d 100644
              if (owner->_streamMenuOpen && owner->_streamMenuTab == 0) [owner updateStreamMenuPage];
          });
      });
-@@ -732,12 +735,23 @@ - (void)switchLiveMacOutput:(PLLiveMacOutput *)target from:(PLLiveMacOutput *)cu
+@@ -732,12 +739,27 @@ - (void)switchLiveMacOutput:(PLLiveMacOutput *)target from:(PLLiveMacOutput *)cu
      __weak typeof(self) weakSelf = self;
      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
          NSArray<PLLiveMacOutput *> *outputs = [session capture:target.key from:current.key error:NULL];
@@ -2617,7 +2931,11 @@ index 9f54cd4..77dd73d 100644
 +                if (windows.width > 0 && windows.height > 0) {
 +                    owner.streamConfig.width = (int)windows.width;
 +                    owner.streamConfig.height = (int)windows.height;
-+                    if (windows.frameRate > 0) owner.streamConfig.frameRate = (int)windows.frameRate;
++                    if (windows.frameRate > 0) {
++                        owner.streamConfig.frameRate = (int)windows.frameRate;
++                        PLUpdateRustFrameRate((int)windows.frameRate);
++                        [owner->_streamMan.pictureInPictureRenderer updateFrameRate:(int)windows.frameRate];
++                    }
 +                    owner->_draftVideoMode = (PLStreamMode){owner.streamConfig.width, owner.streamConfig.height, owner.streamConfig.frameRate};
 +                }
 +            }
@@ -2625,7 +2943,7 @@ index 9f54cd4..77dd73d 100644
              if (owner->_streamMenuOpen && owner->_streamMenuTab == 0) [owner updateStreamMenuPage];
              if (!outputs && owner->_streamMenuOpen && owner.viewIfLoaded.window && !owner.presentedViewController) {
                  UIAlertController *alert = [UIAlertController alertControllerWithTitle:
-@@ -772,7 +786,15 @@ - (void)toggleWindowsSuperScreen {
+@@ -772,7 +794,19 @@ - (void)toggleWindowsSuperScreen {
              owner->_liveMacSwitchPending = NO;
              if (!owner->_streamMenuReady || session != owner->_streamMan.liveMacDisplays) return;
              owner->_windowsSuperScreen = current;
@@ -2634,7 +2952,11 @@ index 9f54cd4..77dd73d 100644
 +                if (current.width > 0 && current.height > 0) {
 +                    owner.streamConfig.width = (int)current.width;
 +                    owner.streamConfig.height = (int)current.height;
-+                    if (current.frameRate > 0) owner.streamConfig.frameRate = (int)current.frameRate;
++                    if (current.frameRate > 0) {
++                        owner.streamConfig.frameRate = (int)current.frameRate;
++                        PLUpdateRustFrameRate((int)current.frameRate);
++                        [owner->_streamMan.pictureInPictureRenderer updateFrameRate:(int)current.frameRate];
++                    }
 +                    owner->_draftVideoMode = (PLStreamMode){owner.streamConfig.width, owner.streamConfig.height, owner.streamConfig.frameRate};
 +                }
 +                PLRequestIdrFrame();
@@ -2642,7 +2964,20 @@ index 9f54cd4..77dd73d 100644
              if (owner->_streamMenuOpen && owner->_streamMenuTab == 0) [owner updateStreamMenuPage];
              if (confirmed || !owner->_streamMenuOpen || owner.presentedViewController ||
                  !owner.viewIfLoaded.window) return;
-@@ -957,7 +979,7 @@ - (UIButton *)windowsPhysicalDisplayButton {
+@@ -828,6 +862,12 @@ - (void)resizeWindowsPhysicalDisplay:(NSString *)output mode:(NSDictionary *)mod
+                 owner.streamConfig.height = (int)confirmed.height;
+                 owner->_draftVideoMode.width = (int)confirmed.width;
+                 owner->_draftVideoMode.height = (int)confirmed.height;
++                if (confirmed.frameRate > 0) {
++                    owner.streamConfig.frameRate = (int)confirmed.frameRate;
++                    owner->_draftVideoMode.fps = (int)confirmed.frameRate;
++                    PLUpdateRustFrameRate((int)confirmed.frameRate);
++                    [owner->_streamMan.pictureInPictureRenderer updateFrameRate:(int)confirmed.frameRate];
++                }
+                 if (savePreference) {
+                     [NSUserDefaults.standardUserDefaults setObject:@{@"output": output, @"mode": mode}
+                                                             forKey:preference];
+@@ -957,7 +997,7 @@ - (UIButton *)windowsPhysicalDisplayButton {
          option.state = selected ? UIMenuElementStateOn : UIMenuElementStateOff;
          [items addObject:option];
      }
@@ -2651,7 +2986,7 @@ index 9f54cd4..77dd73d 100644
      UIButton *button = [self streamMenuButton:PLClientText(@"Resolution", @"分辨率")
          symbol:@"aspectratio" action:NULL];
      button.accessibilityIdentifier = @"piulink.stream.windows-physical-resolution";
-@@ -1158,7 +1180,7 @@ - (void)openStreamMenu {
+@@ -1158,7 +1198,7 @@ - (void)openStreamMenu {
      _streamMenuOpen = YES;
      StreamConfiguration *config = self.streamConfig;
      _draftVideoMode = (PLStreamMode){config.width, config.height, config.frameRate};
@@ -2660,7 +2995,7 @@ index 9f54cd4..77dd73d 100644
      [_streamView resignFirstResponder];
      [self setNeedsUpdateOfPrefersPointerLocked];
  
-@@ -1254,6 +1276,13 @@ - (void)prepareStreamPictureInPicture:(BOOL)manual {
+@@ -1254,6 +1294,13 @@ - (void)prepareStreamPictureInPicture:(BOOL)manual {
      if (!layer || _pictureInPicture.contentSource.sampleBufferDisplayLayer == layer ||
          _pictureInPicture.isPictureInPictureActive || _pictureInPictureStarting) return;
  
@@ -2674,7 +3009,7 @@ index 9f54cd4..77dd73d 100644
      AVPictureInPictureControllerContentSource *source =
          [[AVPictureInPictureControllerContentSource alloc] initWithSampleBufferDisplayLayer:layer playbackDelegate:self];
      _pictureInPicture = [[AVPictureInPictureController alloc] initWithContentSource:source];
-@@ -1273,23 +1302,31 @@ - (void)startStreamPictureInPicture {
+@@ -1273,23 +1320,31 @@ - (void)startStreamPictureInPicture {
          return;
      }
      _pictureInPictureStarting = YES;
@@ -2711,7 +3046,7 @@ index 9f54cd4..77dd73d 100644
      if (controller.isPictureInPicturePossible) {
          NSLog(@"PiuLink starting manual picture in picture through AVKit");
          [controller startPictureInPicture];
-@@ -1300,13 +1337,18 @@ - (void)startPictureInPictureWhenReady:(AVPictureInPictureController *)controlle
+@@ -1300,13 +1355,18 @@ - (void)startPictureInPictureWhenReady:(AVPictureInPictureController *)controlle
          [self settlePictureInPictureStartFailure:controller];
          return;
      }
@@ -2731,7 +3066,7 @@ index 9f54cd4..77dd73d 100644
      _pictureInPictureStarting = NO;
      _streamView.userInteractionEnabled = YES;
      [_streamMan.pictureInPictureRenderer setPictureInPictureActive:NO];
-@@ -1321,6 +1363,7 @@ - (void)settlePictureInPictureStartFailure:(AVPictureInPictureController *)contr
+@@ -1321,6 +1381,7 @@ - (void)settlePictureInPictureStartFailure:(AVPictureInPictureController *)contr
  - (void)discardManualPictureInPictureController:(AVPictureInPictureController *)controller {
      if (controller != _pictureInPicture || PLPictureInPictureOnBackground()) return;
      // The system can float full-screen video even when the inline-auto flag is off.
@@ -2739,7 +3074,7 @@ index 9f54cd4..77dd73d 100644
      controller.delegate = nil;
      controller.contentSource = nil;
      _pictureInPicture = nil;
-@@ -1336,19 +1379,25 @@ - (void)showPictureInPictureError {
+@@ -1336,19 +1397,25 @@ - (void)showPictureInPictureError {
  }
  
  - (void)endStreamPictureInPicture {
@@ -2765,7 +3100,7 @@ index 9f54cd4..77dd73d 100644
      [self closeStreamMenu];
      [_inactivityTimer invalidate];
      _inactivityTimer = nil;
-@@ -1357,26 +1406,36 @@ - (void)pictureInPictureControllerWillStartPictureInPicture:(AVPictureInPictureC
+@@ -1357,26 +1424,36 @@ - (void)pictureInPictureControllerWillStartPictureInPicture:(AVPictureInPictureC
  }
  
  - (void)pictureInPictureControllerDidStartPictureInPicture:(AVPictureInPictureController *)controller {
@@ -2802,7 +3137,7 @@ index 9f54cd4..77dd73d 100644
      BOOL restoring = _pictureInPictureRestoring;
      _pictureInPictureRestoring = NO;
      NSLog(@"PiuLink picture in picture stopped (restoring: %@)", restoring ? @"yes" : @"no");
-@@ -1385,22 +1444,26 @@ - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureCon
+@@ -1385,22 +1462,26 @@ - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureCon
          return;
      }
      [self restoreStreamKeyboardFocus];
@@ -2832,7 +3167,7 @@ index 9f54cd4..77dd73d 100644
      _pictureInPicturePaused = !playing;
      [_streamMan.pictureInPictureRenderer setPictureInPicturePaused:!playing];
      [controller invalidatePlaybackState];
-@@ -1408,7 +1471,7 @@ - (void)pictureInPictureController:(AVPictureInPictureController *)controller se
+@@ -1408,7 +1489,7 @@ - (void)pictureInPictureController:(AVPictureInPictureController *)controller se
  }
  
  - (BOOL)pictureInPictureControllerIsPlaybackPaused:(AVPictureInPictureController *)controller {
@@ -2841,7 +3176,7 @@ index 9f54cd4..77dd73d 100644
  }
  
  - (CMTimeRange)pictureInPictureControllerTimeRangeForPlayback:(AVPictureInPictureController *)controller {
-@@ -1487,6 +1550,8 @@ - (void)willMoveToParentViewController:(UIViewController *)parent {
+@@ -1487,6 +1568,8 @@ - (void)willMoveToParentViewController:(UIViewController *)parent {
              [_inactivityTimer invalidate];
              _inactivityTimer = nil;
          }
@@ -2850,7 +3185,7 @@ index 9f54cd4..77dd73d 100644
          [[NSNotificationCenter defaultCenter] removeObserver:self];
      }
  }
-@@ -1573,6 +1638,7 @@ - (void) returnToMainFrame {
+@@ -1573,6 +1656,7 @@ - (void) returnToMainFrame {
      
  #if !TARGET_OS_TV
      [self endStreamPictureInPicture];
@@ -2858,7 +3193,7 @@ index 9f54cd4..77dd73d 100644
      [_streamMan.sessionMicrophone stop];
      _streamMenuReady = NO;
      _streamMenuHandle.hidden = YES;
-@@ -1580,7 +1646,10 @@ - (void) returnToMainFrame {
+@@ -1580,7 +1664,10 @@ - (void) returnToMainFrame {
  #endif
      [_statsUpdateTimer invalidate];
      _statsUpdateTimer = nil;
@@ -2870,7 +3205,7 @@ index 9f54cd4..77dd73d 100644
      [self.navigationController popToRootViewControllerAnimated:YES];
  }
  
-@@ -1589,6 +1658,7 @@ - (void)applicationWillResignActive:(NSNotification *)notification {
+@@ -1589,6 +1676,7 @@ - (void)applicationWillResignActive:(NSNotification *)notification {
  #if !TARGET_OS_TV
      if (notification.object != self.viewIfLoaded.window.windowScene ||
          _pictureInPictureStarting || _pictureInPicture.isPictureInPictureActive) return;
@@ -2878,7 +3213,7 @@ index 9f54cd4..77dd73d 100644
  #endif
      if (_inactivityTimer != nil) {
          [_inactivityTimer invalidate];
-@@ -1709,8 +1779,17 @@ - (void)connectionTerminated:(int)errorCode {
+@@ -1709,8 +1797,17 @@ - (void)connectionTerminated:(int)errorCode {
      unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
      
      dispatch_async(dispatch_get_main_queue(), ^{
@@ -2896,7 +3231,7 @@ index 9f54cd4..77dd73d 100644
          
          NSString* title;
          NSString* message;
-@@ -1777,7 +1856,13 @@ - (void)connectionTerminated:(int)errorCode {
+@@ -1777,7 +1874,13 @@ - (void)connectionTerminated:(int)errorCode {
          [conTermAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
              [self returnToMainFrame];
          }]];
@@ -2911,7 +3246,7 @@ index 9f54cd4..77dd73d 100644
      });
  
      [_streamMan stopStream];
-@@ -1803,8 +1888,14 @@ - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFla
+@@ -1803,8 +1906,14 @@ - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFla
      unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
  
      dispatch_async(dispatch_get_main_queue(), ^{
@@ -2926,7 +3261,7 @@ index 9f54cd4..77dd73d 100644
          
          NSString* message = [NSString stringWithFormat:@"%s failed with error %d", stageName, errorCode];
          if (portTestFlags != 0) {
-@@ -1823,7 +1914,13 @@ - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFla
+@@ -1823,7 +1932,13 @@ - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFla
          [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
              [self returnToMainFrame];
          }]];
@@ -2941,7 +3276,7 @@ index 9f54cd4..77dd73d 100644
      });
      
      [_streamMan stopStream];
-@@ -1843,7 +1940,13 @@ - (void) launchFailed:(NSString*)message {
+@@ -1843,7 +1958,13 @@ - (void) launchFailed:(NSString*)message {
          [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
              [self returnToMainFrame];
          }]];

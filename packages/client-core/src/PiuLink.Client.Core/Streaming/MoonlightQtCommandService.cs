@@ -289,6 +289,7 @@ public sealed class MoonlightQtCommandService
         else process.StartInfo.Environment.Remove("PIULINK_HOST_GAMEPAD");
         if (profile.ColorRange == "limited") process.StartInfo.Environment["COLOR_RANGE_OVERRIDE"] = "0";
         else if (profile.ColorRange == "full") process.StartInfo.Environment["COLOR_RANGE_OVERRIDE"] = "1";
+        else process.StartInfo.Environment.Remove("COLOR_RANGE_OVERRIDE");
         foreach (var argument in arguments)
         {
             process.StartInfo.ArgumentList.Add(argument);

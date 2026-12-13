@@ -27,6 +27,7 @@ pub(crate) struct Audio {
     worker: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone)]
 pub(crate) enum AudioInput {
     SystemCapture(PathBuf),
     HeadlessTone,
@@ -161,20 +162,46 @@ impl Audio {
             .name("piulink-macos-audio".into())
             .spawn(move || {
                 let active = || !running.load(Ordering::Acquire) && !stop.load(Ordering::Acquire);
-                let result = (|| {
+                let result = (|| -> Result<()> {
                     let deadline = Instant::now() + ENDPOINT_TIMEOUT;
+                    let mut target = None;
                     while active() {
-                        if let Some(target) = endpoint.wait(Duration::from_millis(40))? {
-                            return transmit(
-                                input,
-                                &endpoint,
-                                target,
-                                &mut packetizer,
-                                layout,
-                                &active,
-                            );
+                        if let Some(found) = endpoint.wait(Duration::from_millis(40))? {
+                            target = Some(found);
+                            break;
                         }
                         ensure!(Instant::now() < deadline, "no authenticated audio endpoint");
+                    }
+                    let Some(target) = target else {
+                        return Ok(());
+                    };
+                    let mut backoff = Duration::from_millis(250);
+                    while active() {
+                        let started = Instant::now();
+                        match transmit(
+                            input.clone(),
+                            &endpoint,
+                            target,
+                            &mut packetizer,
+                            layout,
+                            &active,
+                        ) {
+                            Ok(()) => return Ok(()),
+                            Err(error) => {
+                                if !active() {
+                                    return Ok(());
+                                }
+                                eprintln!("Stream audio capture interrupted (retrying): {error:#}");
+                                if started.elapsed() >= Duration::from_secs(5) {
+                                    backoff = Duration::from_millis(250);
+                                }
+                                let wake_at = Instant::now() + backoff;
+                                while active() && Instant::now() < wake_at {
+                                    thread::sleep(Duration::from_millis(40));
+                                }
+                                backoff = (backoff * 2).min(Duration::from_secs(2));
+                            }
+                        }
                     }
                     Ok(())
                 })();

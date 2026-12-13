@@ -142,7 +142,10 @@ impl LiveBitrate {
 
     pub fn note_manual_set(&mut self, kbps: i32) {
         if (500..=500_000).contains(&kbps) {
-            self.applied = kbps.min(self.cap);
+            if kbps > self.cap {
+                self.cap = kbps;
+            }
+            self.applied = kbps;
             self.pending = None;
             self.unavailable = false;
         }

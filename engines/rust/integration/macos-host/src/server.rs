@@ -1464,17 +1464,21 @@ impl Host {
     }
 
     fn remove_virtual_display(&self, id: u32) -> std::result::Result<(), &'static str> {
-        let mut access = self.access.lock().unwrap();
-        access.expire();
-        if self.sessions.display_in_use(id)
-            || access
+        let detached = {
+            let mut access = self.access.lock().unwrap();
+            access.expire();
+            if access
                 .pending_display
                 .as_ref()
                 .is_some_and(|lease| lease.display == id)
-        {
-            return Err("display_in_use");
-        }
-        self.virtual_displays.lock().unwrap().remove(id)
+            {
+                return Err("display_in_use");
+            }
+            self.sessions
+                .remove_virtual_if_unused(&self.virtual_displays, id, None)?
+        };
+        drop(detached);
+        Ok(())
     }
 
     fn start_file_receiver(self: &Arc<Self>, files: &FileTransfers) -> Result<Receiver> {
@@ -3169,22 +3173,21 @@ impl Host {
                 let id = before
                     .capture_target(&self.identity.id, displays::CaptureTarget::Output(key))
                     .ok_or(STALE)?;
-                let pending_conflict = {
+                let detached = {
                     let mut access = self.access.lock().unwrap();
                     access.expire();
-                    access
+                    if access
                         .pending_display
                         .as_ref()
                         .is_some_and(|lease| lease.display == id)
+                    {
+                        return Err(PROTECTED);
+                    }
+                    self.sessions
+                        .remove_virtual_if_unused(&self.virtual_displays, id, Some(session))
+                        .map_err(|code| if code == "output_protected" { PROTECTED } else { STALE })?
                 };
-                if self.sessions.display_in_use(id) || pending_conflict {
-                    return Err(PROTECTED);
-                }
-                let mut virtuals = self.virtual_displays.lock().unwrap();
-                if !virtuals.session_ids(session).contains(&id) {
-                    return Err(PROTECTED);
-                }
-                virtuals.remove(id).map_err(|_| STALE)?;
+                drop(detached);
                 (None, Some(id))
             }
             _ => unreachable!("validated virtual display action"),

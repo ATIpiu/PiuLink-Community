@@ -245,7 +245,7 @@ static BOOL mode_id_matches(CFArrayRef modes, int32_t id, Geometry geometry, uns
 }
 
 static BOOL verified_catalog(CGDirectDisplayID display, Geometry initial, unsigned fps) {
-    if (!desktop_available() || !CGDisplayIsActive(display) || CGDisplayIsInMirrorSet(display)) return NO;
+    if (!desktop_available() || CGDisplayIsActive(display) != 1 || CGDisplayIsInMirrorSet(display)) return NO;
     CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
     if (current == NULL) return NO;
     BOOL matches = matches_mode(current, initial, fps);
@@ -327,7 +327,7 @@ static int hold_display(CGDirectDisplayID display, BOOL multi) {
             if (!desktop_available() || (multi && CGDisplayIsInMirrorSet(display))) {
                 return fail("The interactive desktop is no longer available.");
             }
-            if (CGDisplayIsActive(display)) {
+            if (CGDisplayIsActive(display) == 1) {
                 inactive_since = 0;
             } else {
                 uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -391,13 +391,13 @@ static int run(int argc, const char **argv) {
         @autoreleasepool {
             if (!host_pipe_open()) return 0;
             if (!desktop_available()) return fail("The interactive desktop is no longer available.");
-            if (CGDisplayIsActive(id) && CGDisplayPixelsWide(id) == initial.width &&
+            if (CGDisplayIsActive(id) == 1 && CGDisplayPixelsWide(id) == initial.width &&
                 CGDisplayPixelsHigh(id) == initial.height) {
                 if (multi && !check_from_observer(id, initial, fps)) {
                     return fail("The system could not verify the current and alternate virtual display modes.");
                 }
                 if (!host_pipe_open()) return 0;
-                if (multi && (!desktop_available() || !CGDisplayIsActive(id) ||
+                if (multi && (!desktop_available() || CGDisplayIsActive(id) != 1 ||
                               CGDisplayIsInMirrorSet(id) || CGDisplayPixelsWide(id) != initial.width ||
                               CGDisplayPixelsHigh(id) != initial.height)) {
                     return fail("The verified virtual display changed before it was ready.");

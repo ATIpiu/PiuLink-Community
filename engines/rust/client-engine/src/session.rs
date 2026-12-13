@@ -932,6 +932,7 @@ fn run_video_loop(
     let mut window_bytes = 0u64;
     let mut progress = VideoFrameProgress::default();
     let mut window_baseline = (0_u64, 0_u64);
+    let mut partial_frame_since: Option<(u32, Instant)> = None;
 
     while !stopped.load(Ordering::Acquire) {
         if decode_thread.is_finished() || (!first_frame_decoded.load(Ordering::Acquire)
@@ -947,8 +948,23 @@ fn run_video_loop(
         if telemetry.decode_needs_idr.swap(false, Ordering::AcqRel) {
             needs_idr = true;
             receiver.require_keyframe();
-            let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
             last_idr_req = Instant::now();
+        }
+        if let Some((pending_num, since)) = partial_frame_since {
+            if receiver.pending_frame_number() != Some(pending_num) {
+                partial_frame_since = receiver
+                    .pending_frame_number()
+                    .map(|num| (num, Instant::now()));
+            } else if since.elapsed() >= Duration::from_millis(150) {
+                partial_frame_since = None;
+                if receiver.expire_pending() {
+                    needs_idr = true;
+                    if last_idr_req.elapsed() >= Duration::from_millis(120) {
+                        let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
+                        last_idr_req = Instant::now();
+                    }
+                }
+            }
         }
         if let Some(sample) = &telemetry.bitrate_sample {
             let elapsed = window_started.elapsed();
@@ -990,11 +1006,11 @@ fn run_video_loop(
                 if telemetry.decode_needs_idr.swap(false, Ordering::AcqRel) {
                     needs_idr = true;
                     receiver.require_keyframe();
-                    let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
                     last_idr_req = Instant::now();
                 }
                 let ev = receiver.push(&mut dgram[..n]);
                 if !matches!(ev, ReceiveEvent::Discarded) {
+                    window_bytes += n as u64;
                     if let Some(seen) = receiver.latest_seen_frame() {
                         if progress.update(seen, receiver.last_assembled()) {
                             telemetry.video_frames_seen.store(seen, Ordering::Relaxed);
@@ -1004,9 +1020,16 @@ fn run_video_loop(
                         }
                     }
                 }
+                match receiver.pending_frame_number() {
+                    Some(num) => {
+                        if partial_frame_since.is_none_or(|(prev, _)| prev != num) {
+                            partial_frame_since = Some((num, Instant::now()));
+                        }
+                    }
+                    None => partial_frame_since = None,
+                }
                 match ev {
                     ReceiveEvent::Frame(unit) => {
-                        window_bytes += unit.bytes.len() as u64;
                         let is_keyframe = unit.keyframe;
                         if is_keyframe {
                             needs_idr = false;

@@ -405,11 +405,11 @@ def integrate_mac_native_ui(source):
                  "    QSize lastFrameSize;",
                  "    QSize lastFrameSize;\n    QSize lastMacNotifiedSize;")
     replace_once(ffmpeg_cpp,
-                 "                    // VideoToolbox can decode a changed sequence in place. Report the visible\n"
-                 "                    // size for input mapping without interrupting video or asking for a keyframe.\n"
+                 "                    // Report decoded frame size changes (hardware or software) so input mapping\n"
+                 "                    // stays aligned across live display/resolution switches without interrupting video.\n"
                  "                    const QSize frameSize(frame->width, frame->height);",
-                 "                    // VideoToolbox can decode a changed sequence in place. Report the visible\n"
-                 "                    // size for input mapping without interrupting video or asking for a keyframe.\n"
+                 "                    // Report decoded frame size changes (hardware or software) so input mapping\n"
+                 "                    // stays aligned across live display/resolution switches without interrupting video.\n"
                  "                    const QSize frameSize(frame->width, frame->height);\n"
                  "#ifdef Q_OS_DARWIN\n"
                  "                    if (m_FramesOut == 1 || frameSize != lastMacNotifiedSize) {\n"

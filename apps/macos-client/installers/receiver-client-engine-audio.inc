@@ -36,6 +36,10 @@ void Session::arPlayRustPcm(const int16_t* data, size_t count)
     int available = needed;
     void* buffer = renderer->getAudioBuffer(&available);
     if (!buffer || available < needed) {
+        if (!renderer->submitAudio(0)) {
+            delete renderer;
+            session->m_AudioRenderer = nullptr;
+        }
         return;
     }
     if (renderer->getAudioBufferFormat() == IAudioRenderer::AudioFormat::Float32NE) {

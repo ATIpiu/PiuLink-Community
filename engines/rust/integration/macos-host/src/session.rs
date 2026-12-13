@@ -354,7 +354,8 @@ impl Sessions {
 
     pub(crate) fn wake_display_if_interactive(&self) {
         if !self.headless {
-            let _ = display_power::wake_display();
+            let target = self.display.unwrap_or_else(Input::main_display);
+            let _ = display_power::wake_and_wait_active(target, Duration::from_millis(1500));
         }
     }
 
@@ -426,6 +427,34 @@ impl Sessions {
             active.switching.load(Ordering::Acquire)
                 || active.capture_state.lock().unwrap().output.display == id
         })
+    }
+
+    /// Atomically checks display usage and detaches a virtual display under
+    /// `Sessions.registry -> CaptureState -> VirtualDisplays` lock ordering.
+    pub(crate) fn remove_virtual_if_unused(
+        &self,
+        virtuals: &Mutex<VirtualDisplays>,
+        id: u32,
+        session_owner: Option<&Arc<AtomicBool>>,
+    ) -> std::result::Result<crate::virtual_displays::DetachedDisplay, &'static str> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        let in_use = registry.active.as_ref().is_some_and(|active| {
+            active.switching.load(Ordering::Acquire)
+                || active.capture_state.lock().unwrap().output.display == id
+        });
+        if in_use {
+            return Err(if session_owner.is_some() {
+                "output_protected"
+            } else {
+                "display_in_use"
+            });
+        }
+        let mut virtuals = virtuals.lock().unwrap();
+        match session_owner {
+            Some(owner) => virtuals.take_session(id, owner),
+            None => virtuals.take(id),
+        }
     }
 
     pub(crate) fn display_change_in_progress(&self) -> bool {
@@ -680,6 +709,9 @@ impl Sessions {
             .map(|lease| lease.display)
             .or(self.display)
             .unwrap_or_else(Input::main_display);
+        if !self.headless {
+            let _ = display_power::wake_and_wait_active(display, Duration::from_millis(1500));
+        }
         ensure!(
             self.display_available(display),
             "Selected display is unavailable"
@@ -1380,15 +1412,20 @@ impl Session {
         let mut candidate = None;
         let mut desktop_modes = display_modes::Leases::default();
         let mut incumbent_lost = false;
+        let mut desktop_recovery_until: Option<Instant> = None;
         while !self.stop.load(Ordering::Acquire) {
             if candidate.is_none() {
                 if let Ok(request) = self.switch_requests.try_recv() {
+                    let had_desktop = request.desktop.is_some();
                     candidate = self.stage_capture(
                         request,
                         offer,
                         display_active,
                         &mut desktop_modes,
                     );
+                    if candidate.is_none() && had_desktop {
+                        desktop_recovery_until = Some(Instant::now() + Duration::from_secs(2));
+                    }
                 }
             }
             if let Some(result) = candidate
@@ -1408,16 +1445,20 @@ impl Session {
                 });
                 if result.is_ok() {
                     current_display = staged.request.target.display;
+                    desktop_recovery_until = None;
                 } else {
                     if let Some(change) = staged.request.desktop {
+                        desktop_recovery_until = Some(Instant::now() + Duration::from_secs(2));
                         if let Err(failure) = Self::restore_desktop_mode(&mut desktop_modes, change)
                         {
                             result = Err(failure);
                         }
                     }
+                    let incumbent_exited =
+                        incumbent_lost || matches!(capture.child.try_wait(), Ok(Some(_)));
                     // The incumbent stays live. Request a new keyframe if the
                     // candidate used packet counters before losing its socket write.
-                    if incumbent_lost && !self.stop.load(Ordering::Acquire) {
+                    if incumbent_exited && !self.stop.load(Ordering::Acquire) {
                         let current = self.capture_state.lock().unwrap().output;
                         capture = CaptureWorker::start_with_cursor(
                             &self.capture,
@@ -1428,7 +1469,8 @@ impl Session {
                             false,
                             !self.control.cursor_hidden(),
                         )?;
-                    } else if !incumbent_lost {
+                        desktop_recovery_until = None;
+                    } else if !incumbent_exited {
                         capture.request_keyframe();
                     }
                 }
@@ -1491,6 +1533,23 @@ impl Session {
                     // Reconfiguring a display can end its old ScreenCaptureKit source.
                     incumbent_lost = true;
                     thread::sleep(Duration::from_millis(20));
+                }
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected)
+                    if desktop_recovery_until.is_some_and(|until| Instant::now() < until)
+                        && !self.stop.load(Ordering::Acquire) =>
+                {
+                    // Single-shot recovery if incumbent SCStream exited shortly after desktop mode rollback.
+                    desktop_recovery_until = None;
+                    let current = self.capture_state.lock().unwrap().output;
+                    capture = CaptureWorker::start_with_cursor(
+                        &self.capture,
+                        Mode::from(current),
+                        offer.codec,
+                        offer.bitrate_kbps,
+                        current.display,
+                        false,
+                        !self.control.cursor_hidden(),
+                    )?;
                 }
                 Ok(Err(error)) => return Err(error.into()),
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("screen capture stopped"),
@@ -1610,15 +1669,24 @@ fn send_video(
     require_complete: bool,
     mut send: impl FnMut(&[u8]) -> io::Result<usize>,
 ) -> io::Result<bool> {
-    const BATCH_SIZE: usize = 24;
+    const BATCH_SIZE: usize = 16;
     const WOULD_BLOCK_RETRIES: usize = 32;
+    const MAX_FRAME_RETRY_BUDGET: Duration = Duration::from_millis(12);
+    const MAX_PACING_WINDOW_US: u64 = 4_000;
+    let total_batches = packets.len().div_ceil(BATCH_SIZE);
+    let pace_us = if total_batches > 1 {
+        (MAX_PACING_WINDOW_US / (total_batches as u64 - 1)).clamp(80, 400)
+    } else {
+        0
+    };
+    let retry_deadline = Instant::now() + MAX_FRAME_RETRY_BUDGET;
     let mut sent = false;
     for (batch_idx, batch) in packets.chunks(BATCH_SIZE).enumerate() {
         if stop.load(Ordering::Acquire) {
             return Ok(false);
         }
-        if batch_idx > 0 {
-            thread::sleep(Duration::from_micros(100));
+        if batch_idx > 0 && pace_us > 0 {
+            thread::sleep(Duration::from_micros(pace_us));
         }
         for packet in batch {
             let mut attempts = 0;
@@ -1634,16 +1702,24 @@ fn send_video(
                             "partial video datagram",
                         ))
                     }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        if stop.load(Ordering::Acquire) {
+                            return Ok(false);
+                        }
+                        continue;
+                    }
                     Err(error)
                         if error.kind() == io::ErrorKind::WouldBlock
-                            || error.kind() == io::ErrorKind::Interrupted
                             || error.raw_os_error() == Some(libc::ENOBUFS) =>
                     {
                         if require_complete {
                             return Ok(false);
                         }
                         attempts += 1;
-                        if attempts >= WOULD_BLOCK_RETRIES || stop.load(Ordering::Acquire) {
+                        if attempts >= WOULD_BLOCK_RETRIES
+                            || Instant::now() >= retry_deadline
+                            || stop.load(Ordering::Acquire)
+                        {
                             break;
                         }
                         thread::sleep(Duration::from_micros(150));
