@@ -440,6 +440,24 @@ impl Sessions {
         self.codecs
     }
 
+    pub(crate) fn drain_stopping(&self) {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        if registry
+            .active
+            .as_ref()
+            .is_some_and(|active| active.stop.load(Ordering::Acquire))
+        {
+            let stopping_active = registry.active.take();
+            drop(registry);
+            if let Some(active) = stopping_active {
+                active.stop();
+            }
+            let mut registry = self.registry.lock().unwrap();
+            registry.reap();
+        }
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.current_application().is_some()
     }
@@ -517,6 +535,28 @@ impl Sessions {
         }
         let result = operation(capture.output.display, &active.stop);
         (!active.stop.load(Ordering::Acquire)).then_some(result)
+    }
+
+    pub(crate) fn prepared_session_display(
+        &self,
+        owner: &[u8],
+        channel: Channel,
+        request: Uuid,
+    ) -> Option<(u32, Arc<AtomicBool>)> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        let active = registry
+            .active
+            .as_ref()
+            .filter(|active| active.owner == owner)?;
+        active
+            .preparation
+            .filter(|prepared| prepared.request == request && prepared.channel == channel)?;
+        let capture = active.capture_state.lock().unwrap();
+        if !capture.streaming || active.stop.load(Ordering::Acquire) {
+            return None;
+        }
+        Some((capture.output.display, Arc::clone(&active.stop)))
     }
 
     pub(crate) fn prepared_session_token(
@@ -670,21 +710,9 @@ impl Sessions {
             "encrypted RTSP required"
         );
         let fingerprint: [u8; 32] = Sha256::digest(&key[..]).into();
+        self.drain_stopping();
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
-        if registry
-            .active
-            .as_ref()
-            .is_some_and(|active| active.stop.load(Ordering::Acquire))
-        {
-            let stopping_active = registry.active.take();
-            drop(registry);
-            if let Some(active) = stopping_active {
-                active.stop();
-            }
-            registry = self.registry.lock().unwrap();
-            registry.reap();
-        }
         ensure!(
             !registry.stopping && registry.active.is_none(),
             "Host is already streaming"

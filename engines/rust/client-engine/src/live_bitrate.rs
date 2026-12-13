@@ -112,6 +112,14 @@ impl LiveBitrate {
         Some(command)
     }
 
+    pub fn is_pending(&self, op: i32) -> bool {
+        self.pending.is_some_and(|(expected, _)| expected == op)
+    }
+
+    pub fn cancel_pending(&mut self) {
+        self.pending = None;
+    }
+
     pub fn note_manual_set(&mut self, kbps: i32) {
         if (500..=500_000).contains(&kbps) {
             self.applied = kbps.min(self.cap);

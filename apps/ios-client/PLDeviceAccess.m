@@ -71,7 +71,7 @@
     }
     NSString *link = [PiuLinkInvite savedLink:host.uuid];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (attempt.cancelled) return;
+        if (attempt.cancelled) { [request finishWithGrant:nil]; return; }
         NSError *error = nil;
         MobileAccessInvite *invite = link.length ? MobileParseAccessInvite(link, &error) : nil;
         if (error || (invite && [invite.hostID caseInsensitiveCompare:request.hostID] != NSOrderedSame)) {
@@ -123,7 +123,7 @@
             [request fail:@"无法读取主机标识。"]; return;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (attempt.cancelled) return;
+            if (attempt.cancelled) { [request finishWithGrant:nil]; return; }
             UIAlertController *dialog = [UIAlertController alertControllerWithTitle:@"首次通过 IP 连接"
                 message:[NSString stringWithFormat:@"请与 %@ 的电脑首页核对主机标识 %@。", host.name, [request.pin substringToIndex:16]]
                 preferredStyle:UIAlertControllerStyleAlert];
@@ -141,6 +141,12 @@ static NSString *PLConfirmedHostPin(NSString *text) {
 }
 
 - (void)finishWithGrant:(MobileAccessGrant *)grant {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finishWithGrant:grant];
+        });
+        return;
+    }
     if (self.completed) return;
     self.completed = YES;
     void (^callback)(MobileAccessGrant *) = self.done;
@@ -170,7 +176,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
 
 - (void)promptForCustomPortPin {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.attempt.cancelled) return;
+        if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
         UIAlertController *dialog = [UIAlertController alertControllerWithTitle:@"核对主机标识"
             message:[NSString stringWithFormat:@"请从 %@ 的主机设置复制完整的 64 位主机标识。核对后才会连接自定义端口。",
                 self.host.name ?: @"主机"]
@@ -204,7 +210,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
 
 - (void)fail:(NSString *)message {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.attempt.cancelled) return;
+        if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"连接未完成" message:message preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){ [self finishWithGrant:nil]; }]];
         [self presentDialog:alert];
@@ -212,7 +218,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
 }
 - (void)submit:(NSString *)password once:(BOOL)once {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (self.attempt.cancelled) return;
+        if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
         NSError *error = nil;
         NSData *certificate = [CryptoManager readCertFromFile];
         NSData *key = [CryptoManager readKeyFromFile];
@@ -230,13 +236,13 @@ static NSString *PLConfirmedHostPin(NSString *text) {
             Log(LOG_I, @"Protected Host route resolved (HTTPS %u, companion %u)",
                 (unsigned)(self.httpsPort ?: PLDefaultGameStreamHTTPSPort), (unsigned)self.companionPort);
         }
-        if (self.attempt.cancelled) return;
+        if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
         NSTimeInterval authStarted = NSDate.date.timeIntervalSinceReferenceDate;
         MobileAccessGrant *grant = MobileAuthorizeDevice(self.address, self.companionPort, self.pin,
             certificate, key, [PLDeviceSigner new], UIDevice.currentDevice.name, password, self.secret, once, &error);
         int elapsedMs = (int)MAX(0, (NSDate.date.timeIntervalSinceReferenceDate - authStarted) * 1000.0);
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (self.attempt.cancelled) return;
+            if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
             if (error) {
                 if ([error.domain isEqualToString:PLMobileBridgeErrorDomain] &&
                     error.code == PLMobileBridgeErrorDeviceAccessUnreachable) {

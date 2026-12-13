@@ -1395,13 +1395,11 @@ impl Host {
         let result = match (command, args, extra) {
             ("virtual-list", [None, None, None], None) => Ok(()),
             ("virtual-create", args, None) => match args.map(number) {
-                [Some(width), Some(height), Some(fps)] => {
-                    let _access = self.access.lock().unwrap();
-                    self.virtual_displays
-                        .lock()
-                        .unwrap()
-                        .create(width, height, fps)
-                }
+                [Some(width), Some(height), Some(fps)] => self
+                    .virtual_displays
+                    .lock()
+                    .unwrap()
+                    .create(width, height, fps),
                 _ => Err("invalid_request"),
             },
             ("virtual-remove", [Some(id), None, None], None) => {
@@ -1801,6 +1799,25 @@ impl Host {
     }
 
     fn device_access_command(&self, command: &str, payload: &str) -> Result<Value> {
+        if command == "device-access-verify-password" {
+            ensure!(payload.len() <= 1024, "Invalid password request");
+            #[derive(Deserialize)]
+            struct PasswordCheck {
+                password: String,
+            }
+            let check: PasswordCheck = serde_json::from_str(payload)
+                .map_err(|_| anyhow::anyhow!("请输入本机连接密码"))?;
+            let candidate = Zeroizing::new(check.password);
+            self.authority
+                .verify_local_password(&candidate)
+                .map_err(|message| anyhow::anyhow!(message))?;
+            return Ok(json!({
+                "enabled": true,
+                "hasPassword": self.authority.has_password(),
+                "hostFingerprint": self.authority.host_pin(),
+                "trustedDevices": self.authority.trusted_devices(),
+            }));
+        }
         let mut access = self.access.lock().unwrap();
         match command {
             "device-access" if payload.is_empty() => (),
@@ -1824,19 +1841,6 @@ impl Host {
                         approval.sender.take();
                     }
                 }
-            }
-            "device-access-verify-password" => {
-                ensure!(payload.len() <= 1024, "Invalid password request");
-                #[derive(Deserialize)]
-                struct PasswordCheck {
-                    password: String,
-                }
-                let check: PasswordCheck = serde_json::from_str(payload)
-                    .map_err(|_| anyhow::anyhow!("请输入本机连接密码"))?;
-                let candidate = Zeroizing::new(check.password);
-                self.authority
-                    .verify_local_password(&candidate)
-                    .map_err(|message| anyhow::anyhow!(message))?;
             }
             "device-access-revoke-trust" => {
                 let owner = self.authority.revoke_trust(payload)?;
@@ -2648,32 +2652,44 @@ impl Host {
                 let Some(command) = clipboard::Request::parse(&request.body) else {
                     return Ok((400, json!({"error": "invalid_clipboard"})));
                 };
-                match self.sessions.with_prepared_session(
-                    certificate,
-                    channel,
-                    command.id,
-                    |_, stop| clipboard::exchange(helper, &command, stop),
-                ) {
-                    None => (403, json!({"error": "session_required"})),
-                    Some(Ok(Some(snapshot))) => (200, serde_json::to_value(snapshot)?),
-                    Some(Ok(None)) => (409, json!({"error": "clipboard_busy"})),
-                    Some(Err(error)) => {
+                let Some(token) = self
+                    .sessions
+                    .prepared_session_token(certificate, channel, command.id)
+                else {
+                    return Ok((403, json!({"error": "session_required"})));
+                };
+                drop(access);
+                let exchange = clipboard::exchange(helper, &command, &token);
+                if !self
+                    .microphone_token(certificate, channel, command.id)
+                    .is_some_and(|current| Arc::ptr_eq(&token, &current))
+                {
+                    return Ok((403, json!({"error": "session_required"})));
+                }
+                match exchange {
+                    Ok(Some(snapshot)) => (200, serde_json::to_value(snapshot)?),
+                    Ok(None) => (409, json!({"error": "clipboard_busy"})),
+                    Err(error) => {
                         eprintln!("Clipboard exchange failed: {error:#}");
                         (503, json!({"error": "clipboard_unavailable"}))
                     }
                 }
             }
-            ("GET", "/v1/displays") => match self.capture_inventory() {
-                Ok(inventory) => {
-                    let selected = self.sessions.active_display().or(fallback);
-                    (200, inventory.response(&self.identity.id, selected))
+            ("GET", "/v1/displays") => {
+                drop(access);
+                match self.capture_inventory() {
+                    Ok(inventory) => {
+                        let selected = self.sessions.active_display().or(fallback);
+                        (200, inventory.response(&self.identity.id, selected))
+                    }
+                    Err(error) => {
+                        eprintln!("Display inventory unavailable: {error}");
+                        (503, json!({"error": "display_inventory_unavailable"}))
+                    }
                 }
-                Err(error) => {
-                    eprintln!("Display inventory unavailable: {error}");
-                    (503, json!({"error": "display_inventory_unavailable"}))
-                }
-            },
+            }
             ("POST", "/v1/displays/select") => {
+                self.sessions.drain_stopping();
                 if self.sessions.busy() {
                     return Ok((409, json!({"error": "stream_active", "retrySamePermit": protected})));
                 }
@@ -2767,13 +2783,23 @@ impl Host {
                 (403, json!({"error": "session_required"}))
             };
         }
-        match self
+        let Some((display, token)) = self
             .sessions
-            .with_prepared_session(certificate, channel, id, |display, _| action.probe(display))
+            .prepared_session_display(certificate, channel, id)
+        else {
+            return (403, json!({"error": "session_required"}));
+        };
+        drop(access);
+        let status = action.probe(display);
+        if !self
+            .microphone_token(certificate, channel, id)
+            .is_some_and(|current| Arc::ptr_eq(&token, &current))
         {
-            Some(Some(status)) => (200, status),
-            Some(None) => (503, json!({"error": "input_unavailable"})),
-            None => (403, json!({"error": "session_required"})),
+            return (403, json!({"error": "session_required"}));
+        }
+        match status {
+            Some(status) => (200, status),
+            None => (503, json!({"error": "input_unavailable"})),
         }
     }
 
@@ -2782,7 +2808,7 @@ impl Host {
         body: &[u8],
         channel: Channel,
         certificate: &[u8],
-        mut access: MutexGuard<'_, AccessState>,
+        access: MutexGuard<'_, AccessState>,
     ) -> Result<(u16, Value)> {
         let error = |status, code| (status, json!({"error": code}));
         let (id, action) = match displays::session_request(body) {
@@ -2795,6 +2821,9 @@ impl Host {
         else {
             return Ok(error(403, "session_required"));
         };
+        // Release global Host::access before running display probes, virtual display subprocesses,
+        // or capture transitions so live remote microphone streams are never starved.
+        drop(access);
         let current = match self
             .sessions
             .display_session(certificate, channel, id, None)
@@ -2874,6 +2903,15 @@ impl Host {
                 self.add_virtual_session_fields(&mut response, inventory, state, &session);
                 (200, response)
             };
+        let verify_session = || -> Result<bool> {
+            let _access = self.access.lock().unwrap();
+            Ok(self.admitted(certificate)?
+                && (channel.route != ChannelRoute::Tunnel || self.authority.route_enabled(channel))
+                && self
+                    .sessions
+                    .prepared_session_token(certificate, channel, id)
+                    .is_some_and(|current| Arc::ptr_eq(&session, &current)))
+        };
         let resizing_desktop = match action {
             SessionAction::PhysicalMode { .. } => Some(DisplayKind::Physical),
             SessionAction::VirtualMode { .. } => Some(DisplayKind::Virtual),
@@ -2881,14 +2919,24 @@ impl Host {
         };
         let (target, changing_mode, update) = match action {
             SessionAction::List => {
-                return Ok(render(&inventory, current, describe(&inventory, current)));
+                let desktop = describe(&inventory, current);
+                if !verify_session()? {
+                    return Ok(error(403, "session_required"));
+                }
+                return Ok(render(&inventory, current, desktop));
             }
             SessionAction::Create { .. } | SessionAction::Disable(_) => {
-                access.expire();
                 let result = self
-                    .change_virtual_session_display(action, &inventory, current, &session, &access);
+                    .change_virtual_session_display(action, &inventory, current, &session);
                 return Ok(match result {
-                    Ok(after) => render(&after, current, describe(&after, current)),
+                    Ok(after) => {
+                        let desktop = describe(&after, current);
+                        if !verify_session()? {
+                            error(403, "session_required")
+                        } else {
+                            render(&after, current, desktop)
+                        }
+                    }
                     Err((status, code)) => error(status, code),
                 });
             }
@@ -2967,16 +3015,8 @@ impl Host {
             Some(Err(failure)) => return Ok(conflict(failure)),
             None => return Ok(error(403, "session_required")),
         };
-        drop(access);
         let result = update.wait();
-        let _access = self.access.lock().unwrap();
-        if !self.admitted(certificate)?
-            || (channel.route == ChannelRoute::Tunnel && !self.authority.route_enabled(channel))
-            || !self
-                .sessions
-                .prepared_session_token(certificate, channel, id)
-                .is_some_and(|current| Arc::ptr_eq(&session, &current))
-        {
+        if !verify_session()? {
             return Ok(error(403, "session_required"));
         }
         let confirmed = match self
@@ -2993,6 +3033,9 @@ impl Host {
                 if current.display == target.display && (!changing_mode || current == target) =>
             {
                 let desktop = describe(&inventory, current);
+                if !verify_session()? {
+                    return Ok(error(403, "session_required"));
+                }
                 if resizing_desktop.is_some()
                     && !desktop.as_ref().is_some_and(|(kind, desktop)| {
                         Some(*kind) == resizing_desktop
@@ -3050,7 +3093,6 @@ impl Host {
         before: &Inventory,
         current: SessionDisplay,
         session: &Arc<AtomicBool>,
-        access: &AccessState,
     ) -> std::result::Result<Inventory, (u16, &'static str)> {
         const STALE: (u16, &str) = (409, "outputs_changed");
         const PROTECTED: (u16, &str) = (409, "output_protected");
@@ -3087,12 +3129,15 @@ impl Host {
                 let id = before
                     .capture_target(&self.identity.id, displays::CaptureTarget::Output(key))
                     .ok_or(STALE)?;
-                if self.sessions.display_in_use(id)
-                    || access
+                let pending_conflict = {
+                    let mut access = self.access.lock().unwrap();
+                    access.expire();
+                    access
                         .pending_display
                         .as_ref()
                         .is_some_and(|lease| lease.display == id)
-                {
+                };
+                if self.sessions.display_in_use(id) || pending_conflict {
                     return Err(PROTECTED);
                 }
                 let mut virtuals = self.virtual_displays.lock().unwrap();
@@ -3232,9 +3277,18 @@ impl Host {
                 );
                 if h.name.eq_ignore_ascii_case("content-length") {
                     ensure!(content_length.is_none(), "duplicate Content-Length header");
-                    content_length = std::str::from_utf8(h.value)
-                        .ok()
-                        .and_then(|s| s.trim().parse::<usize>().ok());
+                    let value = std::str::from_utf8(h.value)
+                        .context("invalid Content-Length header")?
+                        .trim();
+                    ensure!(
+                        !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+                        "invalid Content-Length header"
+                    );
+                    content_length = Some(
+                        value
+                            .parse::<usize>()
+                            .context("invalid Content-Length header")?,
+                    );
                 }
             }
             (

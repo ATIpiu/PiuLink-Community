@@ -11,7 +11,7 @@ index 7277621..0cdbabb 100644
  
  #if !TARGET_OS_TV
 diff --git a/Limelight/Input/StreamView.m b/Limelight/Input/StreamView.m
-index b69c04a..1379957 100644
+index b69c04a..0b0b3ab 100644
 --- a/Limelight/Input/StreamView.m
 +++ b/Limelight/Input/StreamView.m
 @@ -286,6 +286,21 @@ - (void)zoomStreamVideoBy:(CGFloat)ratio around:(CGPoint)previousMidpoint to:(CG
@@ -122,7 +122,7 @@ index b69c04a..1379957 100644
      CGRect region = CGRectIntersection(self.bounds, videoRect);
      return CGRectIsEmpty(region) ? nil : [UIPointerRegion regionWithRect:region identifier:nil];
  }
-@@ -971,6 +1014,21 @@ - (BOOL)textFieldShouldReturn:(UITextField *)textField {
+@@ -971,6 +1014,26 @@ - (BOOL)textFieldShouldReturn:(UITextField *)textField {
  - (void)textFieldDidEndEditing:(UITextField *)textField {
      [self invalidateQueuedKeyboardInput];
      if (activeKeyboardStream == self) keyOutputToken = [NSProgress progressWithTotalUnitCount:1];
@@ -131,20 +131,25 @@ index b69c04a..1379957 100644
 +    dispatch_async(dispatch_get_main_queue(), ^{
 +        StreamView *strongSelf = weakSelf;
 +        if (!strongSelf || !strongSelf.window || !strongSelf.userInteractionEnabled || strongSelf.isHidden) return;
++        if (strongSelf.window.windowScene.activationState != UISceneActivationStateForegroundActive) return;
 +        UIResponder *responder = strongSelf.nextResponder;
 +        while (responder && ![responder isKindOfClass:UIViewController.class]) {
 +            responder = responder.nextResponder;
 +        }
 +        UIViewController *vc = (UIViewController *)responder;
 +        if (vc && vc.presentedViewController == nil && vc.navigationController.topViewController == vc) {
-+            [strongSelf restoreStreamKeyboardFocus];
++            if ([vc respondsToSelector:@selector(restoreStreamKeyboardFocus)]) {
++                [(id)vc performSelector:@selector(restoreStreamKeyboardFocus)];
++            } else {
++                [strongSelf restoreStreamKeyboardFocus];
++            }
 +        }
 +    });
 +#endif
  }
  
  - (void)invalidateQueuedKeyboardInput {
-@@ -992,13 +1050,14 @@ - (void)onKeyboardPressed:(UITextField *)textField {
+@@ -992,13 +1055,14 @@ - (void)onKeyboardPressed:(UITextField *)textField {
      if (textField.markedTextRange) return;
      NSString *input = textField.text ?: @"";
      if ([input isEqualToString:PLStreamKeyboardSentinel]) return;
@@ -163,7 +168,7 @@ index b69c04a..1379957 100644
  
      NSSet<NSNumber *> *held = [keysDown copy];
      NSProgress *token = keyOutputToken;
-@@ -1037,14 +1096,26 @@ - (void)sendLowLevelEvent:(struct KeyEvent)event {
+@@ -1037,14 +1101,26 @@ - (void)sendLowLevelEvent:(struct KeyEvent)event {
      dispatch_async(keyOutputQueue, ^{ if (token && !token.cancelled) [self emitStreamKeyEvent:event heldKeys:held]; });
  }
  
@@ -196,28 +201,38 @@ index b69c04a..1379957 100644
  
  - (BOOL)canBecomeFirstResponder {
 diff --git a/Limelight/Network/DiscoveryManager.m b/Limelight/Network/DiscoveryManager.m
-index 7bd0bb6..5a2b036 100644
+index 7bd0bb6..63122dd 100644
 --- a/Limelight/Network/DiscoveryManager.m
 +++ b/Limelight/Network/DiscoveryManager.m
-@@ -15,6 +15,17 @@
+@@ -15,6 +15,27 @@
  static MobileSession* directSession;
  static NSString* directHost;
  static NSProgress* directAttempt;
 +static NSUInteger directGeneration;
++static char PLDirectTunnelQueueKey;
++static dispatch_queue_t PLDirectTunnelLifecycleQueue(void) {
++    static dispatch_queue_t queue;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        queue = dispatch_queue_create("labs.atipiu.piulink.direct-tunnel", DISPATCH_QUEUE_SERIAL);
++        dispatch_queue_set_specific(queue, &PLDirectTunnelQueueKey, &PLDirectTunnelQueueKey, NULL);
++    });
++    return queue;
++}
 +static void PLStopDirectSessionOffLock(MobileSession *session) {
 +    if (!session) return;
-+    if (NSThread.isMainThread) {
-+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++    if (dispatch_get_specific(&PLDirectTunnelQueueKey) != NULL) {
++        [session stop];
++    } else {
++        dispatch_async(PLDirectTunnelLifecycleQueue(), ^{
 +            [session stop];
 +        });
-+    } else {
-+        [session stop];
 +    }
 +}
  #endif
  #import "CryptoManager.h"
  #import "HttpManager.h"
-@@ -50,6 +61,7 @@ + (NSString*)savedLink:(NSString*)uuid {
+@@ -50,6 +71,7 @@ + (NSString*)savedLink:(NSString*)uuid {
      return status == errSecItemNotFound ? [NSUserDefaults.standardUserDefaults stringForKey:[self storageKey:uuid]] : nil;
  }
  + (BOOL)saveLink:(NSString*)link uuid:(NSString*)uuid {
@@ -225,81 +240,129 @@ index 7bd0bb6..5a2b036 100644
      NSDictionary *query = [self linkQuery:uuid];
      if (!link) {
          SecItemDelete((__bridge CFDictionaryRef)query);
-@@ -94,13 +106,16 @@ + (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt
+@@ -82,10 +104,20 @@ + (NSString*)hostID:(NSString*)link {
+ #endif
+ }
+ + (NSString*)punch:(NSString*)link pin:(NSData*)pin errorText:(NSString**)message {
+-    return [self punch:link pin:pin attempt:nil errorText:message];
++    return [self punch:link pin:pin attempt:nil createdGeneration:NULL errorText:message];
++}
++
+++ (NSString*)punch:(NSString*)link pin:(NSData*)pin createdGeneration:(NSUInteger*)createdGen errorText:(NSString**)message {
++    return [self punch:link pin:pin attempt:nil createdGeneration:createdGen errorText:message];
+ }
+ 
+ + (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt errorText:(NSString**)message {
++    return [self punch:link pin:pin attempt:attempt createdGeneration:NULL errorText:message];
++}
++
+++ (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt
++ createdGeneration:(NSUInteger*)createdGen errorText:(NSString**)message {
++    if (createdGen) *createdGen = 0;
+ #if !TARGET_OS_TV
+     MobileAccessInvite *invite = MobileParseAccessInvite(link, NULL);
+     if (!invite.hostID.length) return nil;
+@@ -94,58 +126,127 @@ + (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt
                                               @"此邀请仅用于局域网直连。");
          return nil;
      }
-+    MobileSession *sessionToStop = nil;
-+    NSUInteger generation = 0;
-     @synchronized (self) {
-         if (attempt.cancelled) return nil;
-         if (directAttempt.cancelled) {
+-    @synchronized (self) {
+-        if (attempt.cancelled) return nil;
+-        if (directAttempt.cancelled) {
 -            [directSession stop];
-+            sessionToStop = directSession;
-             directSession = nil;
-             directHost = nil;
-             directAttempt = nil;
-+            directGeneration++;
+-            directSession = nil;
+-            directHost = nil;
+-            directAttempt = nil;
++    __block NSString *result = nil;
++    __block NSString *errorMessage = nil;
++    __block NSUInteger created = 0;
++    dispatch_block_t work = ^{
++        MobileSession *sessionToStop = nil;
++        NSUInteger generation = 0;
++        @synchronized (self) {
++            if (attempt.cancelled) return;
++            if (directAttempt.cancelled) {
++                sessionToStop = directSession;
++                directSession = nil;
++                directHost = nil;
++                directAttempt = nil;
++                directGeneration++;
++            }
++            if ([directSession alive]) {
++                if ([link isEqual:directHost]) {
++                    // A committed session is borrowed and never owned by a later request.
++                    if (directAttempt && attempt) directAttempt = attempt;
++                    result = [Utils addressAndPortToAddressPortString:@"127.0.0.1" port:PLGameStreamDedicatedHTTPPort];
++                    return;
++                }
++                NSString *connectedHost = [self hostID:directHost];
++                BOOL sameHost = connectedHost.length &&
++                    [invite.hostID caseInsensitiveCompare:connectedHost] == NSOrderedSame;
++                BOOL canReplaceIdle = attempt != nil && directAttempt == nil;
++                if (!sameHost && !canReplaceIdle) {
++                    errorMessage = @"Another Host is using the P2P connection.";
++                    return;
++                }
++                sessionToStop = directSession;
++                directSession = nil;
++                directHost = nil;
++                directAttempt = nil;
++            } else if (directSession) {
++                sessionToStop = directSession;
++                directSession = nil;
++                directHost = nil;
++                directAttempt = nil;
++            }
++            generation = ++directGeneration;
          }
-         if ([directSession alive]) {
-             if ([link isEqual:directHost]) {
-@@ -108,44 +123,79 @@ + (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt
-                 if (directAttempt && attempt) directAttempt = attempt;
-                 return [Utils addressAndPortToAddressPortString:@"127.0.0.1" port:PLGameStreamDedicatedHTTPPort];
+-        if ([directSession alive]) {
+-            if ([link isEqual:directHost]) {
+-                // A committed session is borrowed and never owned by a later request.
+-                if (directAttempt && attempt) directAttempt = attempt;
+-                return [Utils addressAndPortToAddressPortString:@"127.0.0.1" port:PLGameStreamDedicatedHTTPPort];
++        PLStopDirectSessionOffLock(sessionToStop);
++        if (attempt.cancelled) return;
++
++        NSError *error = nil;
++        MobileSession *started = MobileStartInvite(link, [CryptoManager readCertFromFile], [CryptoManager readKeyFromFile], pin, &error);
++        BOOL discarded = NO;
++        @synchronized (self) {
++            if (attempt.cancelled || directGeneration != generation) {
++                discarded = YES;
++            } else if (started) {
++                directSession = started;
++                directHost = [link copy];
++                directAttempt = attempt;
++                created = generation;
              }
 -            if (message) *message = @"Another Host is using the P2P connection.";
 -            return nil;
--        }
+         }
 -        [directSession stop];
 -        NSError* error = nil;
 -        directSession = MobileStartInvite(link, [CryptoManager readCertFromFile], [CryptoManager readKeyFromFile], pin, &error);
 -        if (attempt.cancelled) {
 -            [directSession stop];
-+            NSString *connectedHost = [self hostID:directHost];
-+            BOOL sameHost = connectedHost.length &&
-+                [invite.hostID caseInsensitiveCompare:connectedHost] == NSOrderedSame;
-+            BOOL canReplaceIdle = attempt != nil && directAttempt == nil;
-+            if (!sameHost && !canReplaceIdle) {
-+                if (message) *message = @"Another Host is using the P2P connection.";
-+                return nil;
-+            }
-+            sessionToStop = directSession;
-+            directSession = nil;
-+            directHost = nil;
-+            directAttempt = nil;
-+        } else if (directSession) {
-+            sessionToStop = directSession;
-             directSession = nil;
-+            directHost = nil;
-+            directAttempt = nil;
-+        }
-+        generation = ++directGeneration;
-+    }
-+    PLStopDirectSessionOffLock(sessionToStop);
-+    if (attempt.cancelled) return nil;
-+
-+    NSError *error = nil;
-+    MobileSession *started = MobileStartInvite(link, [CryptoManager readCertFromFile], [CryptoManager readKeyFromFile], pin, &error);
-+    BOOL discarded = NO;
-+    @synchronized (self) {
-+        if (attempt.cancelled || directGeneration != generation) {
-+            discarded = YES;
-+        } else if (started) {
-+            directSession = started;
-+            directHost = [link copy];
-+            directAttempt = attempt;
+-            directSession = nil;
++        if (discarded) {
++            PLStopDirectSessionOffLock(started);
++            return;
          }
 -        directHost = directSession ? [link copy] : nil;
 -        directAttempt = directSession ? attempt : nil;
 -        if (!directSession && message) *message = error.localizedDescription;
 -        return directSession ? [Utils addressAndPortToAddressPortString:@"127.0.0.1" port:PLGameStreamDedicatedHTTPPort] : nil;
++        if (!started) errorMessage = error.localizedDescription;
++        else result = [Utils addressAndPortToAddressPortString:@"127.0.0.1" port:PLGameStreamDedicatedHTTPPort];
++    };
++    if (dispatch_get_specific(&PLDirectTunnelQueueKey) != NULL) {
++        work();
++    } else {
++        dispatch_sync(PLDirectTunnelLifecycleQueue(), work);
      }
-+    if (discarded) {
-+        PLStopDirectSessionOffLock(started);
-+        return nil;
-+    }
-+    if (!started && message) *message = error.localizedDescription;
-+    return started ? [Utils addressAndPortToAddressPortString:@"127.0.0.1" port:PLGameStreamDedicatedHTTPPort] : nil;
++    if (createdGen) *createdGen = created;
++    if (!result && errorMessage && message) *message = errorMessage;
++    return result;
  #else
      return nil;
  #endif
@@ -317,6 +380,22 @@ index 7bd0bb6..5a2b036 100644
 +            directGeneration++;
          }
      }
++    PLStopDirectSessionOffLock(sessionToStop);
++#endif
++}
+++ (void)closeUnownedGeneration:(NSUInteger)generation forHost:(NSString*)uuid {
++#if !TARGET_OS_TV
++    if (!generation || !uuid.length) return;
++    MobileSession *sessionToStop = nil;
++    @synchronized (self) {
++        if (directSession && directGeneration == generation && directAttempt == nil &&
++            directHost && [uuid caseInsensitiveCompare:[self hostID:directHost]] == NSOrderedSame) {
++            sessionToStop = directSession;
++            directSession = nil;
++            directHost = nil;
++            directGeneration++;
++        }
++    }
 +    PLStopDirectSessionOffLock(sessionToStop);
  #endif
  }
@@ -337,7 +416,7 @@ index 7bd0bb6..5a2b036 100644
  #endif
  }
  
-@@ -161,6 +211,16 @@ + (void)completeAttempt:(NSProgress *)attempt {
+@@ -161,6 +262,16 @@ + (void)completeAttempt:(NSProgress *)attempt {
  - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task willPerformHTTPRedirection:(NSHTTPURLResponse*)response
            newRequest:(NSURLRequest*)request completionHandler:(void (^)(NSURLRequest*))completionHandler { completionHandler(nil); }
  #if !TARGET_OS_TV
@@ -354,7 +433,62 @@ index 7bd0bb6..5a2b036 100644
  + (uint16_t)fileTransferPortForHost:(NSString *)uuid {
      @synchronized (self) {
          if (!uuid.length || ![directSession alive]) return 0;
-@@ -445,7 +505,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -224,11 +335,16 @@ + (BOOL)isLANOnly:(NSString *)link {
+     }] resume];
+     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+     [session invalidateAndCancel];
+-    if (message) *message = status == 404 ? @"The Host is offline or this invitation has closed." : @"Could not resolve this Host invitation.";
+     NSMutableArray *result = [NSMutableArray array];
+-    if (![record[@"hostId"] isKindOfClass:NSString.class] || [uuid caseInsensitiveCompare:record[@"hostId"]] != NSOrderedSame) return result;
++    if (![record[@"hostId"] isKindOfClass:NSString.class] || [uuid caseInsensitiveCompare:record[@"hostId"]] != NSOrderedSame) {
++        if (message) *message = status == 404 ? @"The Host is offline or this invitation has closed." : @"Could not resolve this Host invitation.";
++        return result;
++    }
+     NSArray* ips = record[@"addresses"];
+-    if (![ips isKindOfClass:NSArray.class] || ips.count > 13) return result;
++    if (![ips isKindOfClass:NSArray.class] || ips.count > 13) {
++        if (message) *message = @"Could not resolve this Host invitation.";
++        return result;
++    }
+     for (NSString* ip in ips) {
+         if (![ip isKindOfClass:NSString.class]) continue;
+         struct in_addr v4;
+@@ -252,13 +368,16 @@ + (BOOL)isLANOnly:(NSString *)link {
+ #endif
+         }
+     }
++    if (!result.count && message) {
++        *message = status == 404 ? @"The Host is offline or this invitation has closed." : @"Could not resolve this Host invitation.";
++    }
+     return result;
+ }
+ @end
+ 
+ @implementation DiscoveryManager {
+     NSMutableArray* _hostQueue;
+-    NSMutableSet* _pausedHosts;
++    NSCountedSet* _pausedHosts;
+     id<DiscoveryCallback> _callback;
+     MDNSManager* _mdnsMan;
+     NSOperationQueue* _opQueue;
+@@ -275,7 +394,7 @@ - (id)initWithHosts:(NSArray *)hosts andCallback:(id<DiscoveryCallback>)callback
+     _callback = callback;
+     shouldDiscover = NO;
+     _hostQueue = [NSMutableArray array];
+-    _pausedHosts = [NSMutableSet set];
++    _pausedHosts = [NSCountedSet set];
+     for (TemporaryHost* host in hosts)
+     {
+         [self addHostToDiscovery:host];
+@@ -434,6 +553,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+             hostAddress = [self findAddressMatchingHostID:expected addresses:resolved.array serverInfo:&serverInfoResponse];
+         }
+         if (!hostAddress) {
++            error = nil;
+             TemporaryHost* known = [self getHostInDiscovery:expected];
+             hostAddress = [PiuLinkInvite punch:invitation pin:known.serverCert attempt:attempt errorText:&error];
+             if (hostAddress) serverInfoResponse = [self getServerInfoResponseForAddress:hostAddress];
+@@ -445,7 +565,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
                      else [PiuLinkInvite closeForHost:expected];
                  }
  #if !TARGET_OS_TV
@@ -363,7 +497,7 @@ index 7bd0bb6..5a2b036 100644
                      callback(nil, PLClientText(
                          @"The invited host did not respond at its local addresses, and the remote connection also failed. Connect to the same network as the host or ask for a fresh invite.",
                          @"邀请中的局域网地址没有返回匹配的主机，远程连接也未成功。请连接到与主机相同的网络，或请对方生成新邀请。"));
-@@ -501,7 +561,10 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -501,7 +621,10 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
      TemporaryHost* host = nil;
      if ([serverInfoResponse isStatusOk] && [[serverInfoResponse getStringTag:TAG_UNIQUE_ID] trim].length) {
          host = [[TemporaryHost alloc] init];
@@ -375,7 +509,7 @@ index 7bd0bb6..5a2b036 100644
          host.state = StateOnline;
          [serverInfoResponse populateHost:host];
          if (hostID.length && (!host.uuid.length || [hostID caseInsensitiveCompare:host.uuid] != NSOrderedSame)) {
-@@ -653,22 +716,33 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -653,10 +776,19 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
              if (address.length) [invitedAddresses addObject:address];
          }
      }
@@ -397,11 +531,7 @@ index 7bd0bb6..5a2b036 100644
          ServerInfoResponse *response = [DiscoveryWorker verifiedInfoAtAddress:current httpsPort:port
                                                                   certificate:certificate hostID:uuid];
          NSString *matched = response ? current : nil;
-         NSString *currentAddress = [Utils addressPortStringToAddress:current];
-         NSMutableSet<NSString *> *tried = [NSMutableSet set];
--        if (!port) [tried addObject:current];
-+        [tried addObject:current];
-         NSUInteger remaining = 3;
+@@ -667,8 +799,10 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
          while (!matched && !attempt.cancelled && remaining &&
                 NSProcessInfo.processInfo.systemUptime < expiry) {
              NSArray<NSString *> *advertised = host.bonjourAddresses;
@@ -412,7 +542,7 @@ index 7bd0bb6..5a2b036 100644
                  if ([currentAddress isEqualToString:[Utils addressPortStringToAddress:candidate]]) {
                      [candidates insertObject:candidate atIndex:0];
                  } else {
-@@ -691,6 +765,7 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -691,6 +825,7 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
              if (!matched && remaining && !attempt.cancelled) [NSThread sleepForTimeInterval:0.15];
          }
          dispatch_async(dispatch_get_main_queue(), ^{
@@ -420,7 +550,7 @@ index 7bd0bb6..5a2b036 100644
              if (attempt.cancelled) return;
              NSString *now = host.activeAddress;
              if (!matched || ![host.serverCert isEqualToData:certificate] ||
-@@ -795,8 +870,9 @@ - (BOOL) addHostToDiscovery:(TemporaryHost *)host {
+@@ -795,8 +930,9 @@ - (BOOL) addHostToDiscovery:(TemporaryHost *)host {
          // not have accurate pair state. The fields explicitly copied below
          // are accurate though.
          
@@ -432,8 +562,52 @@ index 7bd0bb6..5a2b036 100644
              existingHost.address = host.address;
          }
          if (host.localAddress != nil) {
+@@ -835,11 +971,14 @@ - (void) removeHostFromDiscovery:(TemporaryHost *)host {
+         }
+         
+         [_hostQueue removeObject:host];
+-        [_pausedHosts removeObject:host];
++        while ([_pausedHosts countForObject:host] > 0) {
++            [_pausedHosts removeObject:host];
++        }
+     }
+ }
+ 
+ - (void) pauseDiscoveryForHost:(TemporaryHost *)host {
++    if (!host) return;
+     @synchronized (_hostQueue) {
+         // Stop any worker for the host
+         for (DiscoveryWorker* worker in [_opQueue operations]) {
+@@ -854,13 +993,23 @@ - (void) pauseDiscoveryForHost:(TemporaryHost *)host {
+ }
+ 
+ - (void) resumeDiscoveryForHost:(TemporaryHost *)host {
++    if (!host) return;
+     @synchronized (_hostQueue) {
+-        // Remove it from the paused hosts list
++        // Remove one pause reference from the paused hosts list
+         [_pausedHosts removeObject:host];
+         
+-        // Start discovery again
+-        if (shouldDiscover) {
+-            [_opQueue addOperation:[self createWorkerForHost:host]];
++        // Start discovery again only if the host is still tracked, unpaused, and has no active worker
++        if (shouldDiscover && [_hostQueue containsObject:host] && [_pausedHosts countForObject:host] == 0) {
++            BOOL hasWorker = NO;
++            for (DiscoveryWorker *worker in [_opQueue operations]) {
++                if ([worker getHost] == host && !worker.isCancelled && !worker.isFinished) {
++                    hasWorker = YES;
++                    break;
++                }
++            }
++            if (!hasWorker) {
++                [_opQueue addOperation:[self createWorkerForHost:host]];
++            }
+         }
+     }
+ }
 diff --git a/Limelight/Network/DiscoveryWorker.m b/Limelight/Network/DiscoveryWorker.m
-index 7cfc0a1..5efcc42 100644
+index 7cfc0a1..e727420 100644
 --- a/Limelight/Network/DiscoveryWorker.m
 +++ b/Limelight/Network/DiscoveryWorker.m
 @@ -13,6 +13,9 @@
@@ -471,14 +645,17 @@ index 7cfc0a1..5efcc42 100644
                  if ([_host.bonjourAddresses containsObject:address]) _host.localAddress = address;
  
                  // The discovery manager must check for an existing pinned identity before saving a new observation.
-@@ -202,16 +216,32 @@ - (void) discoverHost {
+@@ -201,17 +215,34 @@ - (void) discoverHost {
+     }
  
      if (!receivedResponse && !self.cancelled && reconnectInvite) {
-         NSString* address = [PiuLinkInvite punch:reconnectInvite pin:_host.serverCert errorText:NULL];
+-        NSString* address = [PiuLinkInvite punch:reconnectInvite pin:_host.serverCert errorText:NULL];
 -        if (address && !self.cancelled) {
++        NSUInteger createdGen = 0;
++        NSString* address = [PiuLinkInvite punch:reconnectInvite pin:_host.serverCert createdGeneration:&createdGen errorText:NULL];
 +        if (address) {
 +            if (self.cancelled) {
-+                [PiuLinkInvite closeForHost:_host.uuid];
++                [PiuLinkInvite closeUnownedGeneration:createdGen forHost:_host.uuid];
 +                return;
 +            }
              ServerInfoResponse* info = [self requestInfoAtAddress:address cert:_host.serverCert];
@@ -487,7 +664,7 @@ index 7cfc0a1..5efcc42 100644
                  NSString *selectedRoute = _host.selectedConnectionRoute;
 -                if (self.cancelled || (selectedRoute.length && ![selectedRoute isEqualToString:address])) return;
 +                if (self.cancelled || (selectedRoute.length && ![selectedRoute isEqualToString:address])) {
-+                    [PiuLinkInvite closeForHost:_host.uuid];
++                    [PiuLinkInvite closeUnownedGeneration:createdGen forHost:_host.uuid];
 +                    return;
 +                }
  #endif
@@ -502,7 +679,7 @@ index 7cfc0a1..5efcc42 100644
 +#endif
                  [[[DataManager alloc] init] updateHost:_host];
 +            } else {
-+                [PiuLinkInvite closeForHost:_host.uuid];
++                [PiuLinkInvite closeUnownedGeneration:createdGen forHost:_host.uuid];
              }
          }
      }
@@ -550,18 +727,21 @@ index 271185c..88985f8 100644
      }
  }
 diff --git a/Limelight/Network/PiuLinkInvite.h b/Limelight/Network/PiuLinkInvite.h
-index 337ff2b..b7e8047 100644
+index 337ff2b..ad07023 100644
 --- a/Limelight/Network/PiuLinkInvite.h
 +++ b/Limelight/Network/PiuLinkInvite.h
-@@ -3,6 +3,7 @@
+@@ -3,14 +3,18 @@
  @interface PiuLinkInvite : NSObject <NSURLSessionTaskDelegate>
  + (NSString*)hostID:(NSString*)link;
  + (NSString*)savedLink:(NSString*)uuid;
 ++ (BOOL)saveLink:(NSString*)link uuid:(NSString*)uuid;
  + (NSString*)storageKey:(NSString*)uuid;
  + (NSString*)punch:(NSString*)link pin:(NSData*)pin errorText:(NSString**)message;
+++ (NSString*)punch:(NSString*)link pin:(NSData*)pin createdGeneration:(NSUInteger*)createdGen errorText:(NSString**)message;
  + (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt errorText:(NSString**)message;
-@@ -11,6 +12,7 @@
+ + (void)closeForHost:(NSString*)uuid;
+++ (void)closeUnownedGeneration:(NSUInteger)generation forHost:(NSString*)uuid;
+ + (void)closeForAttempt:(NSProgress*)attempt;
  + (void)completeAttempt:(NSProgress*)attempt;
  #if !TARGET_OS_TV
  + (BOOL)isLANOnly:(NSString *)link;
@@ -570,7 +750,7 @@ index 337ff2b..b7e8047 100644
  + (NSArray<NSString *> *)localAddresses:(NSString *)link;
  #endif
 diff --git a/Limelight/Stream/StreamManager.m b/Limelight/Stream/StreamManager.m
-index 286b73b..a6a7c54 100644
+index 286b73b..ab31913 100644
 --- a/Limelight/Stream/StreamManager.m
 +++ b/Limelight/Stream/StreamManager.m
 @@ -42,6 +42,7 @@ @implementation StreamManager {
@@ -685,11 +865,46 @@ index 286b73b..a6a7c54 100644
  }
  
  - (BOOL) launchApp:(HttpManager*)hMan receiveSessionUrl:(NSString**)sessionUrl {
+@@ -356,12 +408,16 @@ - (BOOL) resumeApp:(HttpManager*)hMan receiveSessionUrl:(NSString**)sessionUrl {
+ 
+ - (NSString*) getStatsOverlayText {
+     video_stats_t stats;
++    Connection *connection = nil;
++    @synchronized (self) {
++        connection = _connection;
++    }
+     
+-    if (!_connection) {
++    if (!connection) {
+         return nil;
+     }
+     
+-    if (![_connection getVideoStats:&stats]) {
++    if (![connection getVideoStats:&stats]) {
+         return nil;
+     }
+     
+@@ -386,11 +442,14 @@ - (NSString*) getStatsOverlayText {
+     }
+     
+     float interval = stats.endTime - stats.startTime;
++    if (interval <= 0.0f) {
++        return nil;
++    }
+     return [NSString stringWithFormat:@"Video stream: %dx%d %.2f FPS (Codec: %@)\nFrames dropped by your network connection: %.2f%%\nAverage network latency: %@%@",
+             _config.width,
+             _config.height,
+             stats.totalFrames / interval,
+-            [_connection getActiveCodecName],
++            [connection getActiveCodecName],
+             stats.networkDroppedFrames / interval,
+             latencyString,
+             hostProcessingString];
 diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/ViewControllers/MainFrameViewController.m
-index d6ebcfd..52cc4d9 100644
+index d6ebcfd..afe2d57 100644
 --- a/Limelight/ViewControllers/MainFrameViewController.m
 +++ b/Limelight/ViewControllers/MainFrameViewController.m
-@@ -343,7 +343,23 @@ - (void)alreadyPaired {
+@@ -343,7 +343,24 @@ - (void)alreadyPaired {
                      [self hideLoadingFrame: nil];
                      return;
                  }
@@ -706,6 +921,7 @@ index d6ebcfd..52cc4d9 100644
 +                        }
 +                    }
 +                    if (hasDesktopTarget) {
++                        [self plRecordHost:host];
 +                        [self hideLoadingFrame:^{ [self plOpenDesktopForHost:host]; }];
 +                        return;
 +                    }
@@ -714,7 +930,7 @@ index d6ebcfd..52cc4d9 100644
                  [self updateAppsForHost:host];
                  [self->_appManager stopRetrieving];
                  [self->_appManager retrieveAssetsFromHost:host];
-@@ -553,7 +569,10 @@ - (void) hostClicked:(TemporaryHost *)host view:(UIView *)view {
+@@ -553,7 +570,10 @@ - (void) hostClicked:(TemporaryHost *)host view:(UIView *)view {
              if (host.state == StateOffline) {
                  dispatch_async(dispatch_get_main_queue(), ^{
  #if !TARGET_OS_TV
@@ -726,7 +942,7 @@ index d6ebcfd..52cc4d9 100644
  #endif
                      [self hideLoadingFrame:^{
                          [self showHostSelectionView];
-@@ -577,7 +596,10 @@ - (void) hostClicked:(TemporaryHost *)host view:(UIView *)view {
+@@ -577,7 +597,10 @@ - (void) hostClicked:(TemporaryHost *)host view:(UIView *)view {
                  Log(LOG_W, @"Failed to get server info: %@", serverInfoResp.statusMessage);
                  dispatch_async(dispatch_get_main_queue(), ^{
  #if !TARGET_OS_TV
@@ -738,7 +954,7 @@ index d6ebcfd..52cc4d9 100644
  #endif
                      if (host != self->_selectedHost) {
                          [self hideLoadingFrame:nil];
-@@ -607,11 +629,24 @@ - (void) hostClicked:(TemporaryHost *)host view:(UIView *)view {
+@@ -607,11 +630,24 @@ - (void) hostClicked:(TemporaryHost *)host view:(UIView *)view {
                  __block BOOL paired = NO;
                  dispatch_sync(dispatch_get_main_queue(), ^{
  #if !TARGET_OS_TV
@@ -765,7 +981,7 @@ index d6ebcfd..52cc4d9 100644
                      paired = host.pairState == PairStatePaired;
                  });
                  if (!selected) return;
-@@ -619,9 +654,13 @@ - (void) hostClicked:(TemporaryHost *)host view:(UIView *)view {
+@@ -619,9 +655,13 @@ - (void) hostClicked:(TemporaryHost *)host view:(UIView *)view {
                      Log(LOG_I, @"Already Paired");
                      dispatch_async(dispatch_get_main_queue(), ^{
  #if !TARGET_OS_TV
@@ -780,7 +996,7 @@ index d6ebcfd..52cc4d9 100644
                      });
                  }
                  // Only pair when this was the result of explicit user action
-@@ -634,9 +673,11 @@ - (void) hostClicked:(TemporaryHost *)host view:(UIView *)view {
+@@ -634,9 +674,11 @@ - (void) hostClicked:(TemporaryHost *)host view:(UIView *)view {
                                      (connectionAttempt && self->_plWebRouteAttempt != connectionAttempt)) return;
                                  self->_awaitingAccess = YES;
                                  self->_plWebAccessAttempt = connectionAttempt;
@@ -792,7 +1008,7 @@ index d6ebcfd..52cc4d9 100644
                                      if (connectionAttempt && self->_plWebAccessAttempt != connectionAttempt) return;
                                      self->_plWebAccessAttempt = nil;
                                      self->_awaitingAccess = NO;
-@@ -686,7 +727,10 @@ - (void) hostClicked:(TemporaryHost *)host view:(UIView *)view {
+@@ -686,7 +728,10 @@ - (void) hostClicked:(TemporaryHost *)host view:(UIView *)view {
                      // Not user action, so just return to host screen
                      dispatch_async(dispatch_get_main_queue(), ^{
  #if !TARGET_OS_TV
@@ -804,7 +1020,7 @@ index d6ebcfd..52cc4d9 100644
  #endif
                          [self hideLoadingFrame:^{
                              [self showHostSelectionView];
-@@ -1215,10 +1259,14 @@ - (void)openPreparedStream {
+@@ -1215,10 +1260,14 @@ - (void)openPreparedStream {
              }
              if (self->_selectedHost != host || config != self->_streamConfig ||
                  ![address isEqual:host.activeAddress] || ![config.host isEqual:grant.gameStreamRoute] ||
@@ -820,15 +1036,20 @@ index d6ebcfd..52cc4d9 100644
              [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
          };
          MobileAccessGrant *cached = _pendingGrant;
-@@ -1228,10 +1276,15 @@ - (void)openPreparedStream {
+@@ -1227,11 +1276,19 @@ - (void)openPreparedStream {
+             [config.host isEqual:cached.gameStreamRoute] && config.httpsPort == cached.gameStreamHTTPSPort &&
              NSProcessInfo.processInfo.systemUptime - _grantTime < 25) { launch(cached); return; }
          _awaitingAccess = YES;
-         _plWebAccessAttempt = _plWebRouteAttempt;
+-        _plWebAccessAttempt = _plWebRouteAttempt;
++        NSProgress *accessAttempt = _plWebRouteAttempt;
++        _plWebAccessAttempt = accessAttempt;
 +        [_discMan pauseDiscoveryForHost:host];
          [PLDeviceAccess authorizeHost:host from:self challenge:[self plWebAccessChallengeForHost:host]
 -            attempt:_plWebRouteAttempt completion:launch];
-+            attempt:_plWebRouteAttempt completion:^(MobileAccessGrant *grant) {
++            attempt:accessAttempt completion:^(MobileAccessGrant *grant) {
 +            [self->_discMan resumeDiscoveryForHost:host];
++            if (accessAttempt && self->_plWebAccessAttempt != accessAttempt) return;
++            self->_plWebAccessAttempt = nil;
 +            launch(grant);
 +        }];
          return;
@@ -837,7 +1058,7 @@ index d6ebcfd..52cc4d9 100644
  #endif
      [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
  }
-@@ -1475,7 +1528,15 @@ - (void)appLongClicked:(TemporaryApp *)app view:(UIView *)view {
+@@ -1475,7 +1532,15 @@ - (void)appLongClicked:(TemporaryApp *)app view:(UIView *)view {
                                                                                           preferredStyle:UIAlertControllerStyleAlert];
                                                      [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
                                                      dispatch_async(dispatch_get_main_queue(), ^{
@@ -853,7 +1074,7 @@ index d6ebcfd..52cc4d9 100644
                                                          [self hideLoadingFrame: ^{
                                                              [[self activeViewController] presentViewController:alert animated:YES completion:nil];
                                                          }];
-@@ -1614,12 +1675,20 @@ - (void)prepareForSegue:(UIStoryboardSegue *)segue sender:(id)sender {
+@@ -1614,12 +1679,20 @@ - (void)prepareForSegue:(UIStoryboardSegue *)segue sender:(id)sender {
              }
              if (!selectedApp) return;
  
@@ -874,7 +1095,7 @@ index d6ebcfd..52cc4d9 100644
                  Log(LOG_I, @"Reconnecting with requested stream mode %d × %d at %d FPS",
                      main->_streamConfig.width, main->_streamConfig.height, main->_streamConfig.frameRate);
                  [main openPreparedStream];
-@@ -2830,8 +2899,10 @@ - (void)plUpdateLibraryMenu {
+@@ -2830,8 +2903,10 @@ - (void)plUpdateLibraryMenu {
      }
      [items addObject:[UIAction actionWithTitle:PLClientText(@"Diagnostics", @"日志") image:[UIImage systemImageNamed:@"doc.text"]
          identifier:nil handler:^(UIAction *action) { [weakSelf uploadDiagnosticReport]; }]];
@@ -885,7 +1106,7 @@ index d6ebcfd..52cc4d9 100644
      _plMore.menu = [UIMenu menuWithTitle:@"" children:items];
  }
  
-@@ -2982,9 +3053,17 @@ - (void)viewDidLoad
+@@ -2982,9 +3057,17 @@ - (void)viewDidLoad
      }
  #else
      [self updateHosts];
@@ -903,7 +1124,7 @@ index d6ebcfd..52cc4d9 100644
  #if TARGET_OS_TV
  -(void)handleCollectionViewLongPress:(UILongPressGestureRecognizer *)gestureRecognizer
  {
-@@ -3017,10 +3096,21 @@ -(void)beginForegroundRefresh
+@@ -3017,10 +3100,21 @@ -(void)beginForegroundRefresh
          [_discMan resetDiscoveryState];
          [_discMan startDiscovery];
          
@@ -925,7 +1146,7 @@ index d6ebcfd..52cc4d9 100644
      }
  }
  
-@@ -3029,6 +3119,14 @@ -(void)handlePendingShortcutAction:(NSNotification *)notification
+@@ -3029,6 +3123,14 @@ -(void)handlePendingShortcutAction:(NSNotification *)notification
      // Check if we have a pending shortcut action
      AppDelegate* delegate = (AppDelegate*)[UIApplication sharedApplication].delegate;
      if (delegate.pcUuidToLoad != nil) {
@@ -940,7 +1161,7 @@ index d6ebcfd..52cc4d9 100644
          // Find the host it corresponds to
          TemporaryHost* matchingHost = nil;
          for (TemporaryHost* host in hostList) {
-@@ -3104,10 +3202,6 @@ - (void)viewDidAppear:(BOOL)animated
+@@ -3104,10 +3206,6 @@ - (void)viewDidAppear:(BOOL)animated
                                             selector:@selector(plHostDiscoveryChanged:)
                                                 name:@"PLHostDiscoveryChanged"
                                               object:nil];
@@ -951,7 +1172,7 @@ index d6ebcfd..52cc4d9 100644
      if (_plRestartStream) {
          void (^restart)(void) = _plRestartStream;
          _plRestartStream = nil;
-@@ -3155,9 +3249,15 @@ - (void)viewDidDisappear:(BOOL)animated
+@@ -3155,9 +3253,15 @@ - (void)viewDidDisappear:(BOOL)animated
      // Purge the box art cache
      [_boxArtCache removeAllObjects];
      
@@ -970,7 +1191,7 @@ index d6ebcfd..52cc4d9 100644
  
  - (void) retrieveSavedHosts {
 diff --git a/Limelight/ViewControllers/SettingsViewController.m b/Limelight/ViewControllers/SettingsViewController.m
-index 635c8e3..68a2379 100644
+index 635c8e3..ad9e40d 100644
 --- a/Limelight/ViewControllers/SettingsViewController.m
 +++ b/Limelight/ViewControllers/SettingsViewController.m
 @@ -38,6 +38,11 @@ @implementation SettingsViewController {
@@ -985,36 +1206,7 @@ index 635c8e3..68a2379 100644
  #endif
  }
  
-@@ -264,6 +269,28 @@ - (NSInteger)frameRateSegmentForSettings:(TemporarySettings *)currentSettings {
-     return index == NSNotFound ? 0 : (NSInteger)index;
- }
- 
-+- (NSInteger)codecSegmentForPreference:(uint32_t)preferredCodec {
-+    BOOL hasHevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
-+#if defined(__IPHONE_16_0) || defined(__TVOS_16_0)
-+    BOOL hasAv1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
-+#else
-+    BOOL hasAv1 = NO;
-+#endif
-+    NSInteger last = MAX((NSInteger)0, (NSInteger)self.codecSelector.numberOfSegments - 1);
-+    switch (preferredCodec) {
-+        case CODEC_PREF_H264:
-+            return 0;
-+        case CODEC_PREF_HEVC:
-+            return hasHevc ? 1 : last;
-+        case CODEC_PREF_AV1:
-+            if (!hasAv1) return last;
-+            return hasHevc ? 2 : 1;
-+        case CODEC_PREF_AUTO:
-+        default:
-+            return last;
-+    }
-+}
-+
- - (void)reloadVideoSettings {
-     if (!self.isViewLoaded) {
-         return;
-@@ -294,6 +321,38 @@ - (void)reloadVideoSettings {
+@@ -294,6 +299,38 @@ - (void)reloadVideoSettings {
      _bitrate = bitrateTable[bitrateIndex];
      [self.bitrateSlider setValue:bitrateIndex animated:NO];
      [self updateBitrateText];
@@ -1053,7 +1245,7 @@ index 635c8e3..68a2379 100644
  }
  
  - (void)saveVideoSettings {
-@@ -414,6 +473,7 @@ - (void)configureSettingsLayout {
+@@ -414,6 +451,7 @@ - (void)configureSettingsLayout {
      rateMode.accessibilityLabel = PLClientText(@"Bitrate mode", @"码率模式");
      [rateMode addTarget:self action:@selector(plChangeBitrateMode:)
         forControlEvents:UIControlEventValueChanged];
@@ -1061,7 +1253,7 @@ index 635c8e3..68a2379 100644
      PLSettingsAddControl(picture, rateMode.accessibilityLabel, rateMode);
      UILabel *modeNote = [[UILabel alloc] init];
      modeNote.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-@@ -439,6 +499,7 @@ - (void)configureSettingsLayout {
+@@ -439,6 +477,7 @@ - (void)configureSettingsLayout {
          pip.accessibilityIdentifier = @"piulink.settings.picture-in-picture";
          [pip addTarget:self action:@selector(plChangePictureInPicture:)
        forControlEvents:UIControlEventValueChanged];
@@ -1069,7 +1261,7 @@ index 635c8e3..68a2379 100644
          PLSettingsAddControl(picture, PLClientText(@"Picture in Picture when leaving the app",
                                                   @"离开应用时进入画中画"), pip);
      }
-@@ -471,6 +532,7 @@ - (void)configureSettingsLayout {
+@@ -471,6 +510,7 @@ - (void)configureSettingsLayout {
      sharedEngine.on = PLSharedRustClientEnabled(NSUserDefaults.standardUserDefaults);
      sharedEngine.accessibilityIdentifier = @"piulink.settings.sharedRustClient";
      sharedEngine.accessibilityLabel = sharedEngineTitle;
@@ -1077,7 +1269,7 @@ index 635c8e3..68a2379 100644
      [sharedEngine addAction:[UIAction actionWithHandler:^(UIAction *action) {
          UISwitch *control = (UISwitch *)action.sender;
          [NSUserDefaults.standardUserDefaults setBool:control.on forKey:PLSharedRustClientPreference];
-@@ -531,6 +593,8 @@ - (void)configureSettingsLayout {
+@@ -531,6 +571,8 @@ - (void)configureSettingsLayout {
          toggle.on = [NSUserDefaults.standardUserDefaults boolForKey:key] != inverts;
          toggle.accessibilityLabel = titles[index];
          toggle.accessibilityIdentifier = inverts ? @"piulink.settings.transparency" : @"piulink.settings.reduceMotion";
@@ -1086,7 +1278,7 @@ index 635c8e3..68a2379 100644
          [toggle addAction:[UIAction actionWithHandler:^(UIAction *action) {
              BOOL on = ((UISwitch *)action.sender).on;
              [NSUserDefaults.standardUserDefaults setBool:on != inverts forKey:key];
-@@ -607,12 +671,18 @@ - (void)viewDidLoad {
+@@ -607,12 +649,18 @@ - (void)viewDidLoad {
      // Ensure we pick a bitrate that falls exactly onto a slider notch
      _bitrate = bitrateTable[[self getSliderValueForBitrate:[currentSettings.bitrate intValue]]];
  
@@ -1110,7 +1302,7 @@ index 635c8e3..68a2379 100644
      
      self.resolutionDisplayView.layer.cornerRadius = 10;
      self.resolutionDisplayView.clipsToBounds = YES;
-@@ -690,23 +760,7 @@ - (void)viewDidLoad {
+@@ -690,23 +738,7 @@ - (void)viewDidLoad {
          // they support HEVC decoding (A9 or later).
          [self.resolutionSelector setEnabled:NO forSegmentAtIndex:3];
      }
@@ -1135,8 +1327,32 @@ index 635c8e3..68a2379 100644
      
      if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) || !(AVPlayer.availableHDRModes & AVPlayerHDRModeHDR10)) {
          [self.hdrSelector removeAllSegments];
-@@ -1047,23 +1101,26 @@ - (NSInteger) getChosenFrameRate {
+@@ -1045,25 +1077,50 @@ - (NSInteger) getChosenFrameRate {
+ #endif
+ }
  
++- (NSInteger)codecSegmentForPreference:(uint32_t)preferredCodec {
++    BOOL hasHevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
++#if defined(__IPHONE_16_0) || defined(__TVOS_16_0)
++    BOOL hasAv1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
++#else
++    BOOL hasAv1 = NO;
++#endif
++    NSInteger last = MAX((NSInteger)0, (NSInteger)self.codecSelector.numberOfSegments - 1);
++    switch (preferredCodec) {
++        case CODEC_PREF_H264:
++            return 0;
++        case CODEC_PREF_HEVC:
++            return hasHevc ? 1 : last;
++        case CODEC_PREF_AV1:
++            if (!hasAv1) return last;
++            return hasHevc ? 2 : 1;
++        case CODEC_PREF_AUTO:
++        default:
++            return last;
++    }
++}
++
  - (uint32_t) getChosenCodecPreference {
      // Auto is always the last segment
 -    if (self.codecSelector.selectedSegmentIndex == self.codecSelector.numberOfSegments - 1) {
@@ -1178,7 +1394,7 @@ index 635c8e3..68a2379 100644
  }
  
 diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/ViewControllers/StreamFrameViewController.m
-index 9f54cd4..c022065 100644
+index 9f54cd4..77dd73d 100644
 --- a/Limelight/ViewControllers/StreamFrameViewController.m
 +++ b/Limelight/ViewControllers/StreamFrameViewController.m
 @@ -86,6 +86,7 @@ @implementation StreamFrameViewController {
@@ -1468,7 +1684,16 @@ index 9f54cd4..c022065 100644
  }
  
  - (CMTimeRange)pictureInPictureControllerTimeRangeForPlayback:(AVPictureInPictureController *)controller {
-@@ -1573,6 +1636,7 @@ - (void) returnToMainFrame {
+@@ -1487,6 +1550,8 @@ - (void)willMoveToParentViewController:(UIViewController *)parent {
+             [_inactivityTimer invalidate];
+             _inactivityTimer = nil;
+         }
++        [_statsUpdateTimer invalidate];
++        _statsUpdateTimer = nil;
+         [[NSNotificationCenter defaultCenter] removeObserver:self];
+     }
+ }
+@@ -1573,6 +1638,7 @@ - (void) returnToMainFrame {
      
  #if !TARGET_OS_TV
      [self endStreamPictureInPicture];
@@ -1476,7 +1701,7 @@ index 9f54cd4..c022065 100644
      [_streamMan.sessionMicrophone stop];
      _streamMenuReady = NO;
      _streamMenuHandle.hidden = YES;
-@@ -1580,7 +1644,10 @@ - (void) returnToMainFrame {
+@@ -1580,7 +1646,10 @@ - (void) returnToMainFrame {
  #endif
      [_statsUpdateTimer invalidate];
      _statsUpdateTimer = nil;
@@ -1488,7 +1713,7 @@ index 9f54cd4..c022065 100644
      [self.navigationController popToRootViewControllerAnimated:YES];
  }
  
-@@ -1589,6 +1656,7 @@ - (void)applicationWillResignActive:(NSNotification *)notification {
+@@ -1589,6 +1658,7 @@ - (void)applicationWillResignActive:(NSNotification *)notification {
  #if !TARGET_OS_TV
      if (notification.object != self.viewIfLoaded.window.windowScene ||
          _pictureInPictureStarting || _pictureInPicture.isPictureInPictureActive) return;
@@ -1496,8 +1721,12 @@ index 9f54cd4..c022065 100644
  #endif
      if (_inactivityTimer != nil) {
          [_inactivityTimer invalidate];
-@@ -1711,6 +1779,13 @@ - (void)connectionTerminated:(int)errorCode {
+@@ -1709,8 +1779,17 @@ - (void)connectionTerminated:(int)errorCode {
+     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
+     
      dispatch_async(dispatch_get_main_queue(), ^{
++        [self->_statsUpdateTimer invalidate];
++        self->_statsUpdateTimer = nil;
          // Allow the display to go to sleep now
          [UIApplication sharedApplication].idleTimerDisabled = NO;
 +#if !TARGET_OS_TV
@@ -1510,7 +1739,7 @@ index 9f54cd4..c022065 100644
          
          NSString* title;
          NSString* message;
-@@ -1777,7 +1852,13 @@ - (void)connectionTerminated:(int)errorCode {
+@@ -1777,7 +1856,13 @@ - (void)connectionTerminated:(int)errorCode {
          [conTermAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
              [self returnToMainFrame];
          }]];
@@ -1525,8 +1754,12 @@ index 9f54cd4..c022065 100644
      });
  
      [_streamMan stopStream];
-@@ -1805,6 +1886,10 @@ - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFla
+@@ -1803,8 +1888,14 @@ - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFla
+     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
+ 
      dispatch_async(dispatch_get_main_queue(), ^{
++        [self->_statsUpdateTimer invalidate];
++        self->_statsUpdateTimer = nil;
          // Allow the display to go to sleep now
          [UIApplication sharedApplication].idleTimerDisabled = NO;
 +#if !TARGET_OS_TV
@@ -1536,7 +1769,7 @@ index 9f54cd4..c022065 100644
          
          NSString* message = [NSString stringWithFormat:@"%s failed with error %d", stageName, errorCode];
          if (portTestFlags != 0) {
-@@ -1823,7 +1908,13 @@ - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFla
+@@ -1823,7 +1914,13 @@ - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFla
          [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
              [self returnToMainFrame];
          }]];
@@ -1551,7 +1784,7 @@ index 9f54cd4..c022065 100644
      });
      
      [_streamMan stopStream];
-@@ -1843,7 +1934,13 @@ - (void) launchFailed:(NSString*)message {
+@@ -1843,7 +1940,13 @@ - (void) launchFailed:(NSString*)message {
          [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
              [self returnToMainFrame];
          }]];

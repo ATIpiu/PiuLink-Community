@@ -284,39 +284,37 @@ pub unsafe extern "C" fn pl_client_engine_start_with_bitrate(
     let Some(app_version) = opt_cstr(c.app_version) else {
         return -1;
     };
-    let prev_active = ACTIVE_C_SESSION.swap(true, std::sync::atomic::Ordering::AcqRel);
-    let rc = session::start_connection_with_bitrate(StartParams {
-        address,
-        app_version,
-        rtsp_session_url: opt_cstr(c.rtsp_session_url),
-        server_codec_modes: c.server_codec_modes,
-        width: c.width,
-        height: c.height,
-        fps: c.fps,
-        bitrate_kbps: c.bitrate_kbps,
-        packet_size: c.packet_size,
-        streaming_remotely: c.streaming_remotely,
-        audio_configuration: c.audio_configuration,
-        supported_video_formats: c.supported_video_formats,
-        client_refresh_rate_x100: c.client_refresh_rate_x100,
-        ri_aes_key: c.ri_aes_key,
-        ri_key_id: c.ri_key_id,
-        video_capabilities: c.video_capabilities,
-        color_space: c.color_space,
-        color_range: c.color_range,
-    }, (0..=2).contains(&tuning).then_some(tuning));
-    if rc == -2 {
-        ACTIVE_C_SESSION.store(prev_active, std::sync::atomic::Ordering::Release);
-    } else if rc != 0 {
-        ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
-    }
-    rc
+    session::start_connection_with_bitrate_hook(
+        StartParams {
+            address,
+            app_version,
+            rtsp_session_url: opt_cstr(c.rtsp_session_url),
+            server_codec_modes: c.server_codec_modes,
+            width: c.width,
+            height: c.height,
+            fps: c.fps,
+            bitrate_kbps: c.bitrate_kbps,
+            packet_size: c.packet_size,
+            streaming_remotely: c.streaming_remotely,
+            audio_configuration: c.audio_configuration,
+            supported_video_formats: c.supported_video_formats,
+            client_refresh_rate_x100: c.client_refresh_rate_x100,
+            ri_aes_key: c.ri_aes_key,
+            ri_key_id: c.ri_key_id,
+            video_capabilities: c.video_capabilities,
+            color_space: c.color_space,
+            color_range: c.color_range,
+        },
+        (0..=2).contains(&tuning).then_some(tuning),
+        |active| ACTIVE_C_SESSION.store(active, std::sync::atomic::Ordering::Release),
+    )
 }
 
 #[no_mangle]
 pub extern "C" fn pl_client_engine_stop() {
     ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
     session::stop_connection();
+    ACTIVE_C_SESSION.store(false, std::sync::atomic::Ordering::Release);
     let handles: Vec<_> = TERMINATION_THREADS
         .lock()
         .map(|mut g| g.drain(..).collect())

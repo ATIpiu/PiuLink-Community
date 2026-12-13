@@ -187,16 +187,9 @@ fn bind_direct_dns_v4_socket() -> Option<tokio::net::UdpSocket> {
             }
             #[cfg(windows)]
             {
-                let sock2 = socket2::Socket::from(std_sock);
-                crate::net_iface::set_windows_unicast_if_v4(&sock2, iface.if_index);
-                let std_sock: std::net::UdpSocket = sock2.into();
-                if std_sock.set_nonblocking(true).is_ok() {
-                    if let Ok(tokio_sock) = tokio::net::UdpSocket::from_std(std_sock) {
-                        return Some(tokio_sock);
-                    }
-                }
+                crate::net_iface::set_windows_unicast_if_v4(&std_sock, iface.if_index);
+                crate::net_iface::disable_udp_connreset(&std_sock);
             }
-            #[cfg(not(windows))]
             if std_sock.set_nonblocking(true).is_ok() {
                 if let Ok(tokio_sock) = tokio::net::UdpSocket::from_std(std_sock) {
                     return Some(tokio_sock);

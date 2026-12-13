@@ -178,6 +178,7 @@ impl ControlStream {
             };
             match event {
                 Some(EventNoRef::Connect { peer: p, .. }) if p == peer => {
+                    host.peer_mut(peer).set_timeout(2, 10_000, 10_000);
                     let mode = if encrypted {
                         ControlMode::V2 {
                             sunshine,
@@ -186,7 +187,6 @@ impl ControlStream {
                         }
                     } else {
                         host.flush();
-                        host.peer_mut(peer).set_timeout(2, 10_000, 10_000);
                         let mut iv = Zeroizing::new([0u8; 16]);
                         iv[..4].copy_from_slice(&key_id.to_be_bytes());
                         ControlMode::V1 {

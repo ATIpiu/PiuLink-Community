@@ -247,7 +247,10 @@
     __weak typeof(self) weakSelf = self;
     return ^(NSString *detail, PLDeviceAccessAnswer answer) {
         MainFrameViewController *owner = weakSelf;
-        if (!owner || attempt.cancelled || owner->_plWebRouteAttempt != attempt || host != owner->_selectedHost) return;
+        if (!owner || attempt.cancelled || owner->_plWebRouteAttempt != attempt || host != owner->_selectedHost) {
+            answer(nil, NO, YES);
+            return;
+        }
         owner->_plWebAccessAnswer = answer;
         NSString *defaultPrompt = @"输入连接密码，或请电脑主人授权。";
         NSString *errorText = (detail.length && ![detail isEqualToString:defaultPrompt]) ? detail : @"";

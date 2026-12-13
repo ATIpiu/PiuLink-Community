@@ -86,7 +86,7 @@ macro_rules! access {
                 return false;
             }
             let Some(p) = b.take(mem::size_of::<$t>() as u32) else {
-                if cfg!(any(target_os = "ios", target_env = "ohos", all(target_os = "linux", target_env = "gnu"))) {
+                if cfg!(any(target_os = "ios", target_os = "macos", target_env = "ohos", all(target_os = "linux", target_env = "gnu"))) {
                     ptr::write_unaligned(out, 0);
                 }
                 return false;
@@ -171,7 +171,7 @@ mod tests {
                 assert_eq!(b.position, 15);
                 let mut sentinel = 999;
                 assert!(!BbGet32(&mut b, &mut sentinel));
-                assert_eq!(sentinel, if cfg!(any(target_os = "ios", target_env = "ohos", all(target_os = "linux", target_env = "gnu"))) { 0 } else { 999 });
+                assert_eq!(sentinel, if cfg!(any(target_os = "ios", target_os = "macos", target_env = "ohos", all(target_os = "linux", target_env = "gnu"))) { 0 } else { 999 });
                 assert!(BbAdvanceBuffer(&mut b, -15));
                 let (mut a, mut c, mut d, mut e) = (0, 0, 0, 0);
                 assert!(

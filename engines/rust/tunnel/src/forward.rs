@@ -324,43 +324,39 @@ async fn accept_remote_tcp(
 
 async fn proxy_tcp(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream) -> io::Result<()> {
     let (mut local_read, mut local_write) = tcp.into_split();
-    let (up, down) = tokio::join!(
-        async {
-            let copied = tokio::io::copy(&mut local_read, &mut send).await;
-            match copied {
-                Ok(_) => send.finish().map_err(io::Error::other),
-                Err(err) => {
-                    let _ = send.reset(STREAM_ERROR);
-                    Err(err)
-                }
-            }
-        },
-        async {
-            let copied = tokio::io::copy(&mut recv, &mut local_write).await;
-            match copied {
-                Ok(_) => match local_write.shutdown().await {
-                    Ok(()) => Ok(()),
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::NotConnected
-                                | io::ErrorKind::BrokenPipe
-                                | io::ErrorKind::ConnectionReset
-                        ) =>
-                    {
-                        Ok(())
-                    }
-                    Err(err) => Err(err),
-                },
-                Err(err) => {
-                    let _ = recv.stop(STREAM_ERROR);
-                    Err(err)
-                }
+    let mut up_finished = false;
+    let mut down_finished = false;
+    let up = async {
+        tokio::io::copy(&mut local_read, &mut send).await?;
+        send.finish().map_err(io::Error::other)?;
+        up_finished = true;
+        Ok::<(), io::Error>(())
+    };
+    let down = async {
+        tokio::io::copy(&mut recv, &mut local_write).await?;
+        if let Err(err) = local_write.shutdown().await {
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::NotConnected
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+            ) {
+                return Err(err);
             }
         }
-    );
-    up?;
-    down
+        down_finished = true;
+        Ok::<(), io::Error>(())
+    };
+    let result = tokio::try_join!(up, down);
+    if result.is_err() {
+        if !up_finished {
+            let _ = send.reset(STREAM_ERROR);
+        }
+        if !down_finished {
+            let _ = recv.stop(STREAM_ERROR);
+        }
+    }
+    result.map(|_| ())
 }
 
 async fn read_source_udp(

@@ -387,7 +387,7 @@ def integrate(src, platform):
             text = once(
                 text,
                 "int stopControlStream(void) {\n    stopping = true;\n",
-                "int stopControlStream(void) {\n    pthread_mutex_lock(&plControlExtMutex);\n    plControlExtActive = false;\n    encryptedControlStream = false;\n    stopping = true;\n    pthread_mutex_unlock(&plControlExtMutex);\n",
+                "int stopControlStream(void) {\n    pthread_mutex_lock(&plControlExtMutex);\n    plControlExtActive = false;\n    stopping = true;\n    pthread_mutex_unlock(&plControlExtMutex);\n",
             )
             text = once(
                 text,

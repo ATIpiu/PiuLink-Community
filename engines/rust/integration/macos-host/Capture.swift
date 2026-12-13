@@ -1121,21 +1121,25 @@ private struct Capture {
 
         try await stream.startCapture()
         captureQueue.sync { output.startIdleRefresh(on: captureQueue) }
-        DispatchQueue(label: "org.piulink.macos-capture.stdin").async {
-            while let line = readLine(strippingNewline: true) {
-                let command = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if command == "cursor 0" || command == "cursor 1" {
-                    let show = (command == "cursor 1")
-                    captureQueue.async {
-                        configuration.showsCursor = show
-                        stream.updateConfiguration(configuration) { _ in }
+        var stdinStatus = stat()
+        if fstat(STDIN_FILENO, &stdinStatus) == 0,
+           (stdinStatus.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO) {
+            DispatchQueue(label: "org.piulink.macos-capture.stdin").async {
+                while let line = readLine(strippingNewline: true) {
+                    let command = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if command == "cursor 0" || command == "cursor 1" {
+                        let show = (command == "cursor 1")
+                        captureQueue.async {
+                            configuration.showsCursor = show
+                            stream.updateConfiguration(configuration) { _ in }
+                        }
+                    } else if command == "keyframe" {
+                        output.requestKeyframe(on: captureQueue)
                     }
-                } else if command == "keyframe" {
-                    output.requestKeyframe(on: captureQueue)
                 }
+                // Host closed stdin pipe: exit cleanly instead of leaking an orphaned SCStream.
+                completion.yield(())
             }
-            // Host closed stdin pipe: exit cleanly instead of leaking an orphaned SCStream.
-            completion.yield(())
         }
         var iterator = events.makeAsyncIterator()
         _ = await iterator.next()

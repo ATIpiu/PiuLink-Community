@@ -361,10 +361,14 @@ fn monotonic_millis() -> i64 {
 }
 
 pub fn start_connection(params: StartParams) -> i32 {
-    start_connection_with_bitrate(params, None)
+    start_connection_with_bitrate_hook(params, None, |_| {})
 }
 
-pub(crate) fn start_connection_with_bitrate(params: StartParams, tuning: Option<i32>) -> i32 {
+pub(crate) fn start_connection_with_bitrate_hook(
+    params: StartParams,
+    tuning: Option<i32>,
+    on_active: impl Fn(bool),
+) -> i32 {
     let Ok(_lifecycle) = SESSION_LIFECYCLE.try_lock() else {
         return -2;
     };
@@ -378,8 +382,10 @@ pub(crate) fn start_connection_with_bitrate(params: StartParams, tuning: Option<
         }
     }
     stop_active_session();
+    on_active(true);
     let result = start_session(params, tuning, &stopped);
     if result != 0 {
+        on_active(false);
         if let Ok(mut current) = SESSION_STOP.lock() {
             *current = None;
         }
@@ -1100,7 +1106,7 @@ fn run_control_loop(
     let started = last_rtt_update;
     let mut pending_cmd: Option<SessionCommand> = None;
     let mut sending_text: Option<(String, usize)> = None;
-    let mut manual_op1_inflight = 0usize;
+    let mut manual_op1_seen = false;
     let mut manual_op2_inflight = 0usize;
     while !stopped.load(Ordering::Acquire) {
         let seen = telemetry.video_frames_seen.load(Ordering::Relaxed);
@@ -1152,7 +1158,7 @@ fn run_control_loop(
                     let res = control.send_piulink_control(op, value);
                     if res.is_ok() {
                         if op == 1 {
-                            manual_op1_inflight = manual_op1_inflight.saturating_add(1);
+                            manual_op1_seen = true;
                         } else if op == 2 && value != 2 {
                             manual_op2_inflight = manual_op2_inflight.saturating_add(1);
                         }
@@ -1206,13 +1212,12 @@ fn run_control_loop(
                     IncomingControl::PiuLinkAck { op, value } => {
                         if op == 2 && manual_op2_inflight > 0 && (0..=2).contains(&value) {
                             manual_op2_inflight -= 1;
-                        } else if op == 1 && manual_op1_inflight > 0 {
-                            manual_op1_inflight -= 1;
-                            if let Some(rate) = &mut live_bitrate {
-                                rate.note_manual_set(value);
-                            }
                         } else if let Some(rate) = &mut live_bitrate {
-                            rate.acknowledge(op as i32, value);
+                            if op == 1 && !rate.is_pending(1) && manual_op1_seen {
+                                rate.note_manual_set(value);
+                            } else {
+                                rate.acknowledge(op as i32, value);
+                            }
                         }
                         if let Some(slot) = telemetry.piulink_acks.get(op as usize) {
                             slot.store(value, Ordering::Release);
@@ -1255,8 +1260,23 @@ fn run_control_loop(
                 if let Some((op, value)) =
                     rate.poll(started.elapsed().as_millis() as i64, sample, rtt.max(0))
                 {
-                    let _ = control.send_piulink_control(op, value);
-                    control.flush();
+                    match control.send_piulink_control(op, value) {
+                        Ok(()) => control.flush(),
+                        Err(err) => {
+                            rate.cancel_pending();
+                            if err.kind() == io::ErrorKind::BrokenPipe {
+                                if wait_until_started(&start_gate)
+                                    && !stopped.load(Ordering::Acquire)
+                                    && terminated
+                                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                        .is_ok()
+                                {
+                                    platform::cl_connection_terminated_async(-1);
+                                }
+                                return;
+                            }
+                        }
+                    }
                 }
             }
         }
