@@ -37,23 +37,41 @@ html, body {
   --piu-on-primary: #ffffff;
   --piu-glass: rgba(255, 255, 255, 0.56);
   --piu-glass-soft: rgba(255, 255, 255, 0.44);
-  --piu-glass-edge: rgba(255, 255, 255, 0.84);
-  --piu-surface: rgba(255, 255, 255, 0.90);
+  --piu-glass-hover: rgba(255, 255, 255, 0.80);
+  --piu-glass-edge: rgba(255, 255, 255, 0.86);
+  --piu-surface: rgba(255, 255, 255, 0.92);
+  --piu-surface-elevated: rgba(255, 255, 255, 0.92);
   --piu-input-bg: rgba(255, 255, 255, 0.72);
+  --piu-input-border: rgba(84, 113, 123, 0.22);
+  --piu-btn-secondary-bg: rgba(40, 83, 92, 0.08);
+  --piu-btn-secondary-hover: rgba(40, 83, 92, 0.15);
+  --piu-btn-secondary-border: rgba(40, 83, 92, 0.22);
+  --piu-error: #8f2d26;
+  --piu-error-bg: rgba(164, 68, 60, 0.13);
+  --piu-error-border: rgba(164, 68, 60, 0.28);
   --piu-focus: #427e8e;
+  --piu-disabled-bg: #d2e1e5;
+  --piu-disabled-text: #4d646d;
   --piu-shadow: 0 10px 28px rgba(30, 58, 65, 0.09);
+  --piu-shadow-soft: 0 6px 18px rgba(30, 58, 65, 0.05);
+  --piu-window-wash: linear-gradient(135deg, rgba(255, 255, 255, 0.56) 0%, rgba(247, 250, 248, 0.48) 45%, rgba(238, 245, 244, 0.42) 100%);
   --piu-solid-window: #eef4f3;
   --piu-solid-card: #f4f8f7;
   --piu-solid-modal: #f4f8f6;
-  --piu-error: #934d45;
-  --piu-error-bg: rgba(244, 231, 225, 0.80);
+  --piu-card-bg: rgba(255, 255, 255, 0.68);
+  --piu-card-hover: rgba(255, 255, 255, 0.88);
   --piu-about-bg: linear-gradient(150deg, rgba(255, 255, 255, 0.78), rgba(240, 247, 246, 0.62));
-  --piu-social-bg: rgba(255, 255, 255, 0.68);
-  --piu-social-hover: rgba(255, 255, 255, 0.88);
-  --piu-banner-bg: #ffffff69;
-  --piu-modal-foot-bg: #ffffff24;
-  --piu-modal-foot-border: #ffffff70;
+  --piu-modal-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.84) 0%, rgba(243, 249, 247, 0.72) 55%, rgba(235, 244, 242, 0.78) 100%);
+  --piu-modal-foot-bg: rgba(255, 255, 255, 0.14);
+  --piu-modal-foot-border: rgba(255, 255, 255, 0.44);
+  --piu-banner-bg: rgba(255, 255, 255, 0.42);
   --piu-hover-subtle: rgba(255, 255, 255, 0.46);
+  --piu-inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --piu-radius-panel: 24px;
+  --piu-radius-tile: 18px;
+  --piu-radius-control: 12px;
+  --piu-radius-menu: 14px;
+  --piu-blur: 24px;
   position: relative;
   isolation: isolate;
   width: 100%;
@@ -61,7 +79,7 @@ html, body {
   display: flex;
   flex-direction: column;
   color: var(--ink);
-  font: 14px/1.5 Inter, "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  font: 14px/1.5 Inter, "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
   outline: none;
 }
 #piulink-app[data-piu-theme="dark"] {
@@ -78,23 +96,36 @@ html, body {
   --piu-on-primary: #102b32;
   --piu-glass: rgba(34, 52, 60, 0.76);
   --piu-glass-soft: rgba(28, 44, 52, 0.66);
+  --piu-glass-hover: rgba(44, 67, 77, 0.88);
   --piu-glass-edge: rgba(255, 255, 255, 0.16);
-  --piu-surface: rgba(24, 39, 46, 0.94);
+  --piu-surface: rgba(26, 42, 50, 0.95);
+  --piu-surface-elevated: rgba(26, 42, 50, 0.95);
   --piu-input-bg: rgba(16, 27, 32, 0.72);
+  --piu-input-border: rgba(255, 255, 255, 0.16);
+  --piu-btn-secondary-bg: rgba(255, 255, 255, 0.09);
+  --piu-btn-secondary-hover: rgba(255, 255, 255, 0.16);
+  --piu-btn-secondary-border: rgba(255, 255, 255, 0.18);
+  --piu-error: #f2aaa2;
+  --piu-error-bg: rgba(164, 68, 60, 0.24);
+  --piu-error-border: rgba(242, 170, 162, 0.28);
   --piu-focus: #a5d5df;
+  --piu-disabled-bg: #2d434b;
+  --piu-disabled-text: #8da4ab;
   --piu-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  --piu-shadow-soft: 0 6px 18px rgba(0, 0, 0, 0.20);
+  --piu-window-wash: linear-gradient(145deg, rgba(16, 27, 32, 0.56) 0%, rgba(19, 34, 41, 0.52) 52%, rgba(21, 32, 36, 0.60) 100%);
   --piu-solid-window: #142228;
   --piu-solid-card: #22343c;
   --piu-solid-modal: #1c2d34;
-  --piu-error: #f2aaa2;
-  --piu-error-bg: rgba(164, 68, 60, 0.24);
+  --piu-card-bg: rgba(34, 52, 60, 0.78);
+  --piu-card-hover: rgba(44, 67, 77, 0.92);
   --piu-about-bg: linear-gradient(150deg, rgba(34, 52, 60, 0.84), rgba(24, 39, 46, 0.76));
-  --piu-social-bg: rgba(34, 52, 60, 0.78);
-  --piu-social-hover: rgba(44, 67, 77, 0.92);
-  --piu-banner-bg: rgba(34, 52, 60, 0.72);
+  --piu-modal-bg: rgba(26, 42, 50, 0.95);
   --piu-modal-foot-bg: rgba(16, 27, 32, 0.36);
   --piu-modal-foot-border: rgba(255, 255, 255, 0.12);
+  --piu-banner-bg: rgba(34, 52, 60, 0.72);
   --piu-hover-subtle: rgba(255, 255, 255, 0.08);
+  --piu-inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 @media (prefers-color-scheme: dark) {
   #piulink-app[data-piu-theme="system"] {
@@ -111,23 +142,36 @@ html, body {
     --piu-on-primary: #102b32;
     --piu-glass: rgba(34, 52, 60, 0.76);
     --piu-glass-soft: rgba(28, 44, 52, 0.66);
+    --piu-glass-hover: rgba(44, 67, 77, 0.88);
     --piu-glass-edge: rgba(255, 255, 255, 0.16);
-    --piu-surface: rgba(24, 39, 46, 0.94);
+    --piu-surface: rgba(26, 42, 50, 0.95);
+    --piu-surface-elevated: rgba(26, 42, 50, 0.95);
     --piu-input-bg: rgba(16, 27, 32, 0.72);
+    --piu-input-border: rgba(255, 255, 255, 0.16);
+    --piu-btn-secondary-bg: rgba(255, 255, 255, 0.09);
+    --piu-btn-secondary-hover: rgba(255, 255, 255, 0.16);
+    --piu-btn-secondary-border: rgba(255, 255, 255, 0.18);
+    --piu-error: #f2aaa2;
+    --piu-error-bg: rgba(164, 68, 60, 0.24);
+    --piu-error-border: rgba(242, 170, 162, 0.28);
     --piu-focus: #a5d5df;
+    --piu-disabled-bg: #2d434b;
+    --piu-disabled-text: #8da4ab;
     --piu-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    --piu-shadow-soft: 0 6px 18px rgba(0, 0, 0, 0.20);
+    --piu-window-wash: linear-gradient(145deg, rgba(16, 27, 32, 0.56) 0%, rgba(19, 34, 41, 0.52) 52%, rgba(21, 32, 36, 0.60) 100%);
     --piu-solid-window: #142228;
     --piu-solid-card: #22343c;
     --piu-solid-modal: #1c2d34;
-    --piu-error: #f2aaa2;
-    --piu-error-bg: rgba(164, 68, 60, 0.24);
+    --piu-card-bg: rgba(34, 52, 60, 0.78);
+    --piu-card-hover: rgba(44, 67, 77, 0.92);
     --piu-about-bg: linear-gradient(150deg, rgba(34, 52, 60, 0.84), rgba(24, 39, 46, 0.76));
-    --piu-social-bg: rgba(34, 52, 60, 0.78);
-    --piu-social-hover: rgba(44, 67, 77, 0.92);
-    --piu-banner-bg: rgba(34, 52, 60, 0.72);
+    --piu-modal-bg: rgba(26, 42, 50, 0.95);
     --piu-modal-foot-bg: rgba(16, 27, 32, 0.36);
     --piu-modal-foot-border: rgba(255, 255, 255, 0.12);
+    --piu-banner-bg: rgba(34, 52, 60, 0.72);
     --piu-hover-subtle: rgba(255, 255, 255, 0.08);
+    --piu-inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
 }
 #piulink-app *, #piulink-app *::before, #piulink-app *::after { box-sizing: border-box; }
@@ -188,42 +232,58 @@ html, body {
   background: linear-gradient(120deg, #d7ddde 0%, #ebeef0 48%, #f6f7f7 95%);
   box-shadow: 0 -15px 40px #69766f10, inset 0 2px 0 #ffffff5c;
 }
-#piulink-app[data-piu-theme="dark"] .p-fold-cool { background: linear-gradient(118deg, #132c34 10%, #1d3c46 52%, #244650 92%); }
-#piulink-app[data-piu-theme="dark"] .p-fold-light { background: linear-gradient(145deg, #1a2d34 20%, #23383f 65%, #16242a 100%); }
-#piulink-app[data-piu-theme="dark"] .p-fold-warm { background: linear-gradient(120deg, #17272d 0%, #242d2c 52%, #1d2528 95%); }
-#piulink-app[data-piu-theme="dark"] #p-window::before {
-  background: linear-gradient(145deg, rgba(16, 27, 32, 0.56) 0%, rgba(19, 34, 41, 0.52) 52%, rgba(21, 32, 36, 0.60) 100%);
+#piulink-app[data-piu-theme="dark"] .p-fold-cool {
+  background: linear-gradient(118deg, #132c34 10%, #1d3c46 52%, #244650 92%);
+  box-shadow: inset -18px -2px 30px rgba(144, 195, 205, 0.06), 35px 18px 70px rgba(0, 0, 0, 0.35);
 }
+#piulink-app[data-piu-theme="dark"] .p-fold-light {
+  background: linear-gradient(145deg, #1a2d34 20%, #23383f 65%, #16242a 100%);
+  box-shadow: 0 13px 30px rgba(0, 0, 0, 0.25), inset 0 -2px 0 rgba(255, 255, 255, 0.05);
+}
+#piulink-app[data-piu-theme="dark"] .p-fold-warm {
+  background: linear-gradient(120deg, #17272d 0%, #242d2c 52%, #1d2528 95%);
+  box-shadow: 0 -15px 40px rgba(0, 0, 0, 0.22);
+}
+#piulink-app[data-piu-theme="dark"] .p-status { color: #8ad1ae; }
 #piulink-app[data-piu-theme="dark"] #p-modal,
 #piulink-app[data-piu-theme="dark"] .p-modal-group,
 #piulink-app[data-piu-theme="dark"] .p-hero-card-mobile { background: var(--piu-surface); border-color: var(--piu-glass-edge); }
 #piulink-app[data-piu-theme="dark"] .p-field,
-#piulink-app[data-piu-theme="dark"] .p-setting-row select { background: var(--piu-input-bg); border-color: var(--piu-glass-edge); color: var(--ink); }
+#piulink-app[data-piu-theme="dark"] .p-setting-row select { background: var(--piu-input-bg); border-color: var(--piu-input-border); color: var(--ink); }
 #piulink-app[data-piu-theme="dark"] .p-brand-btn,
 #piulink-app[data-piu-theme="dark"] .p-top-icon,
 #piulink-app[data-piu-theme="dark"] .p-top-new,
 #piulink-app[data-piu-theme="dark"] .p-secondary { background: var(--piu-glass-soft); border-color: var(--piu-glass-edge); color: var(--ink); }
+#piulink-app[data-piu-theme="dark"] .p-brand-icon { background: var(--piu-glass); border-color: var(--piu-glass-edge); color: var(--ink); }
 #piulink-app[data-piu-theme="dark"] .p-glass-screen {
   border-color: #7c929a;
   background: linear-gradient(155deg, #324c57 0%, #1c3039 58%, #253d47 100%);
   box-shadow: 0 0 0 1px rgba(255,255,255,.14), 0 12px 24px rgba(0,0,0,.35);
 }
 @media (prefers-color-scheme: dark) {
-  #piulink-app[data-piu-theme="system"] .p-fold-cool { background: linear-gradient(118deg, #132c34 10%, #1d3c46 52%, #244650 92%); }
-  #piulink-app[data-piu-theme="system"] .p-fold-light { background: linear-gradient(145deg, #1a2d34 20%, #23383f 65%, #16242a 100%); }
-  #piulink-app[data-piu-theme="system"] .p-fold-warm { background: linear-gradient(120deg, #17272d 0%, #242d2c 52%, #1d2528 95%); }
-  #piulink-app[data-piu-theme="system"] #p-window::before {
-    background: linear-gradient(145deg, rgba(16, 27, 32, 0.56) 0%, rgba(19, 34, 41, 0.52) 52%, rgba(21, 32, 36, 0.60) 100%);
+  #piulink-app[data-piu-theme="system"] .p-fold-cool {
+    background: linear-gradient(118deg, #132c34 10%, #1d3c46 52%, #244650 92%);
+    box-shadow: inset -18px -2px 30px rgba(144, 195, 205, 0.06), 35px 18px 70px rgba(0, 0, 0, 0.35);
   }
+  #piulink-app[data-piu-theme="system"] .p-fold-light {
+    background: linear-gradient(145deg, #1a2d34 20%, #23383f 65%, #16242a 100%);
+    box-shadow: 0 13px 30px rgba(0, 0, 0, 0.25), inset 0 -2px 0 rgba(255, 255, 255, 0.05);
+  }
+  #piulink-app[data-piu-theme="system"] .p-fold-warm {
+    background: linear-gradient(120deg, #17272d 0%, #242d2c 52%, #1d2528 95%);
+    box-shadow: 0 -15px 40px rgba(0, 0, 0, 0.22);
+  }
+  #piulink-app[data-piu-theme="system"] .p-status { color: #8ad1ae; }
   #piulink-app[data-piu-theme="system"] #p-modal,
   #piulink-app[data-piu-theme="system"] .p-modal-group,
   #piulink-app[data-piu-theme="system"] .p-hero-card-mobile { background: var(--piu-surface); border-color: var(--piu-glass-edge); }
   #piulink-app[data-piu-theme="system"] .p-field,
-  #piulink-app[data-piu-theme="system"] .p-setting-row select { background: var(--piu-input-bg); border-color: var(--piu-glass-edge); color: var(--ink); }
+  #piulink-app[data-piu-theme="system"] .p-setting-row select { background: var(--piu-input-bg); border-color: var(--piu-input-border); color: var(--ink); }
   #piulink-app[data-piu-theme="system"] .p-brand-btn,
   #piulink-app[data-piu-theme="system"] .p-top-icon,
   #piulink-app[data-piu-theme="system"] .p-top-new,
   #piulink-app[data-piu-theme="system"] .p-secondary { background: var(--piu-glass-soft); border-color: var(--piu-glass-edge); color: var(--ink); }
+  #piulink-app[data-piu-theme="system"] .p-brand-icon { background: var(--piu-glass); border-color: var(--piu-glass-edge); color: var(--ink); }
   #piulink-app[data-piu-theme="system"] .p-glass-screen {
     border-color: #7c929a;
     background: linear-gradient(155deg, #324c57 0%, #1c3039 58%, #253d47 100%);
@@ -242,7 +302,7 @@ html, body {
   padding-bottom: var(--safe-bottom);
   background: transparent;
   isolation: isolate;
-  transition: filter .22s ease, opacity .22s ease, transform .24s cubic-bezier(.22, 1, .36, 1);
+  transition: filter var(--pl-dur-modal) ease, opacity var(--pl-dur-modal) ease, transform var(--pl-dur-page) var(--pl-ease-spring);
 }
 #p-window::before {
   content: "";
@@ -250,15 +310,16 @@ html, body {
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  background: linear-gradient(135deg, #ffffff8c 0%, #f7faf877 43%, #eef5f46b 100%);
-  -webkit-backdrop-filter: blur(23px) saturate(112%);
-  backdrop-filter: blur(23px) saturate(112%);
+  background: var(--piu-window-wash);
+  -webkit-backdrop-filter: blur(var(--piu-blur)) saturate(114%);
+  backdrop-filter: blur(var(--piu-blur)) saturate(114%);
 }
 #piulink-app.p-solid #p-window::before { background: var(--piu-solid-window); -webkit-backdrop-filter: none; backdrop-filter: none; }
 #piulink-app.p-solid .p-hero-card-mobile,
 #piulink-app.p-solid .p-modal-group,
 #piulink-app.p-solid .p-about-card,
 #piulink-app.p-solid .p-social-pill,
+#piulink-app.p-solid .p-more-pill,
 #piulink-app.p-solid .p-target-pill,
 #piulink-app.p-solid .p-banner { background: var(--piu-solid-card); -webkit-backdrop-filter: none; backdrop-filter: none; }
 #piulink-app.p-solid .p-banner.p-error { background: var(--piu-error-bg); color: var(--piu-error); }
@@ -303,37 +364,37 @@ html, body {
   border-radius: 13px;
   font-weight: 640;
   font-size: 15px;
-  background: rgba(255, 255, 255, 0.38);
-  border: 1px solid rgba(255, 255, 255, 0.68);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  background: var(--piu-glass-soft);
+  border: 1px solid var(--piu-glass-edge);
+  box-shadow: var(--piu-inset-highlight);
 }
-#piulink-app .p-brand-btn:hover { background: rgba(255, 255, 255, 0.64); }
+#piulink-app .p-brand-btn:hover { background: var(--piu-glass-hover); }
 .p-brand-icon {
   display: grid;
   place-items: center;
   width: 30px;
   height: 30px;
   border-radius: 9px;
-  background: rgba(255, 255, 255, 0.56);
-  border: 1px solid rgba(255, 255, 255, 0.78);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88);
-  color: #24323a;
+  background: var(--piu-glass);
+  border: 1px solid var(--piu-glass-edge);
+  box-shadow: var(--piu-inset-highlight);
+  color: var(--ink);
 }
 .p-topbar-actions { display: flex; align-items: center; gap: 8px; }
 #piulink-app .p-top-new {
   display: inline-flex; align-items: center; justify-content: center;
   width: 38px; height: 38px; padding: 0; border-radius: 50%;
-  background: rgba(255, 255, 255, 0.42); border: 1px solid rgba(255, 255, 255, 0.68);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.78);
+  background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge);
+  box-shadow: var(--piu-inset-highlight);
 }
-#piulink-app .p-top-new:hover { background: rgba(255, 255, 255, 0.68); }
+#piulink-app .p-top-new:hover { background: var(--piu-glass-hover); }
 #piulink-app .p-top-icon {
   display: inline-flex; align-items: center; justify-content: center;
   width: 38px; height: 38px; border-radius: 50%;
-  background: rgba(255, 255, 255, 0.36); border: 1px solid rgba(255, 255, 255, 0.64);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.78);
+  background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge);
+  box-shadow: var(--piu-inset-highlight);
 }
-#piulink-app .p-top-icon:hover { background: rgba(255, 255, 255, 0.64); }
+#piulink-app .p-top-icon:hover { background: var(--piu-glass-hover); }
 .p-home-single { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .p-port-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
 .p-port-row .p-field { width: 118px; padding: 8px 10px; }
@@ -492,14 +553,14 @@ html, body {
   box-shadow: var(--piu-shadow);
 }
 #piulink-app .p-secondary {
-  background: rgba(255, 255, 255, 0.64);
-  border: 1px solid rgba(255, 255, 255, 0.88);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  background: var(--piu-card-bg);
+  border: 1px solid var(--piu-glass-edge);
+  box-shadow: var(--piu-inset-highlight);
   color: var(--ink);
 }
-#piulink-app .p-secondary:hover { background: rgba(255, 255, 255, 0.86); }
+#piulink-app .p-secondary:hover { background: var(--piu-card-hover); }
 #piulink-app .p-ghost { background: transparent; color: var(--ink); }
-#piulink-app .p-danger { background: #f0e2dd; color: #974a45; }
+#piulink-app .p-danger { background: var(--piu-error-bg); border: 1px solid var(--piu-error-border); color: var(--piu-error); }
 #piulink-app .p-connect-button {
   min-width: 146px; min-height: 46px; padding: 11px 18px; border-radius: 999px;
   font-weight: 600; font-size: 15px; white-space: nowrap;
@@ -511,22 +572,23 @@ html, body {
 }
 #piulink-app .p-more-pill {
   width: 46px; height: 46px; border-radius: 50%;
-  background: rgba(255, 255, 255, 0.58);
-  border: 1px solid rgba(255, 255, 255, 0.86);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  background: var(--piu-card-bg);
+  border: 1px solid var(--piu-glass-edge);
+  box-shadow: var(--piu-inset-highlight);
+  color: var(--ink);
   display: inline-flex; align-items: center; justify-content: center;
 }
-#piulink-app .p-more-pill:hover { background: rgba(255, 255, 255, 0.84); }
+#piulink-app .p-more-pill:hover { background: var(--piu-card-hover); }
 #piulink-app .p-target-pill {
   min-height: 46px; padding: 0 11px 0 13px; border-radius: 999px;
   display: inline-flex; align-items: center; gap: 5px; flex: none;
-  background: rgba(255, 255, 255, 0.58);
-  border: 1px solid rgba(255, 255, 255, 0.86);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  background: var(--piu-card-bg);
+  border: 1px solid var(--piu-glass-edge);
+  box-shadow: var(--piu-inset-highlight);
   color: var(--ink); font-size: 13.5px; font-weight: 560;
   white-space: nowrap;
 }
-#piulink-app .p-target-pill:hover { background: rgba(255, 255, 255, 0.84); }
+#piulink-app .p-target-pill:hover { background: var(--piu-card-hover); }
 #piulink-app .p-target-pill.is-running {
   background: rgba(15, 118, 110, 0.11);
   border-color: rgba(15, 118, 110, 0.34);
@@ -588,26 +650,33 @@ html, body {
 #piulink-app .p-app-chip {
   display: flex; align-items: center; gap: 10px; text-align: left;
   padding: 11px 12px; border-radius: 16px; min-width: 0;
-  background: rgba(255, 255, 255, 0.62);
-  border: 1px solid rgba(255, 255, 255, 0.86);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  background: var(--piu-card-bg);
+  border: 1px solid var(--piu-glass-edge);
+  box-shadow: var(--piu-inset-highlight);
   color: var(--ink);
 }
-#piulink-app .p-app-chip:hover { background: rgba(255, 255, 255, 0.88); }
+#piulink-app .p-app-chip:hover { background: var(--piu-card-hover); }
 #piulink-app .p-app-chip.is-running {
   background: rgba(15, 118, 110, 0.1);
   border-color: rgba(15, 118, 110, 0.34);
-}
-#piulink-app[data-piu-theme="dark"] .p-app-chip {
-  background: rgba(255, 255, 255, 0.06);
-  border-color: rgba(255, 255, 255, 0.1);
-  box-shadow: none;
 }
 #piulink-app[data-piu-theme="dark"] .p-app-chip.is-running {
   background: rgba(20, 184, 166, 0.16);
   border-color: rgba(45, 212, 191, 0.35);
 }
-#piulink-app.p-solid .p-app-chip { background: var(--piu-surface); border-color: var(--line); box-shadow: none; }
+@media (prefers-color-scheme: dark) {
+  #piulink-app[data-piu-theme="system"] .p-target-pill.is-running {
+    background: rgba(20, 184, 166, 0.16);
+    border-color: rgba(45, 212, 191, 0.36);
+    color: #5eead4;
+  }
+  #piulink-app[data-piu-theme="system"] .p-target-count { background: rgba(255, 255, 255, 0.12); color: var(--muted); }
+  #piulink-app[data-piu-theme="system"] .p-launcher-running { background: rgba(20, 184, 166, 0.14); border-color: rgba(45, 212, 191, 0.28); }
+  #piulink-app[data-piu-theme="system"] .p-launcher-tag { background: rgba(20, 184, 166, 0.18); color: #5eead4; }
+  #piulink-app[data-piu-theme="system"] .p-app-chip.is-running { background: rgba(20, 184, 166, 0.16); border-color: rgba(45, 212, 191, 0.35); }
+  #piulink-app[data-piu-theme="system"] .p-app-chip-ico { background: rgba(255, 255, 255, 0.1); }
+}
+#piulink-app.p-solid .p-app-chip { background: var(--piu-solid-card); border-color: var(--line); box-shadow: none; }
 .p-app-chip-ico {
   width: 34px; height: 34px; border-radius: 11px; flex: none;
   display: inline-flex; align-items: center; justify-content: center;
@@ -618,40 +687,6 @@ html, body {
 }
 #piulink-app[data-piu-theme="dark"] .p-app-chip-ico {
   background: rgba(255, 255, 255, 0.1);
-}
-@media (prefers-color-scheme: dark) {
-  #piulink-app[data-piu-theme="system"] .p-target-pill {
-    background: rgba(255, 255, 255, 0.08);
-    border-color: rgba(255, 255, 255, 0.14);
-    box-shadow: none;
-  }
-  #piulink-app[data-piu-theme="system"] .p-target-pill.is-running {
-    background: rgba(20, 184, 166, 0.16);
-    border-color: rgba(45, 212, 191, 0.36);
-    color: #5eead4;
-  }
-  #piulink-app[data-piu-theme="system"] .p-target-count {
-    background: rgba(255, 255, 255, 0.12); color: var(--muted);
-  }
-  #piulink-app[data-piu-theme="system"] .p-launcher-running {
-    background: rgba(20, 184, 166, 0.14);
-    border-color: rgba(45, 212, 191, 0.28);
-  }
-  #piulink-app[data-piu-theme="system"] .p-launcher-tag {
-    background: rgba(20, 184, 166, 0.18); color: #5eead4;
-  }
-  #piulink-app[data-piu-theme="system"] .p-app-chip {
-    background: rgba(255, 255, 255, 0.06);
-    border-color: rgba(255, 255, 255, 0.1);
-    box-shadow: none;
-  }
-  #piulink-app[data-piu-theme="system"] .p-app-chip.is-running {
-    background: rgba(20, 184, 166, 0.16);
-    border-color: rgba(45, 212, 191, 0.35);
-  }
-  #piulink-app[data-piu-theme="system"] .p-app-chip-ico {
-    background: rgba(255, 255, 255, 0.1);
-  }
 }
 .p-app-chip-text { min-width: 0; flex: 1; }
 .p-app-chip-text strong {
@@ -696,7 +731,7 @@ html, body {
   display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0;
   text-align: left; background: transparent; border-radius: 12px; padding: 10px 6px;
 }
-#piulink-app .p-device-main:hover { background: rgba(255, 255, 255, 0.42); }
+#piulink-app .p-device-main:hover { background: var(--piu-hover-subtle); }
 .p-device-name {
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-weight: 550; font-size: 14.5px;
@@ -706,7 +741,7 @@ html, body {
   display: inline-flex; align-items: center; justify-content: center;
   width: 38px; height: 38px; border-radius: 50%; background: transparent;
 }
-#piulink-app .p-icon-button:hover { background: rgba(255, 255, 255, 0.48); }
+#piulink-app .p-icon-button:hover { background: var(--piu-hover-subtle); }
 
 .p-empty {
   display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -799,7 +834,7 @@ html, body {
   justify-content: center;
   padding: 12px 10px calc(14px + var(--safe-bottom));
   background: rgba(24, 42, 52, 0.24);
-  animation: p-fade .18s both;
+  animation: pl-modal-backdrop-in var(--pl-dur-modal) var(--pl-ease-out-expo) both;
 }
 #piulink-app.p-heavy-modal #p-overlay {
   background: rgba(22, 38, 48, 0.34);
@@ -818,25 +853,27 @@ html, body {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.86);
+  border: 1px solid var(--piu-glass-edge);
   border-radius: 26px;
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.84) 0%, rgba(243, 249, 247, 0.72) 55%, rgba(235, 244, 242, 0.78) 100%);
+  background: var(--piu-modal-bg);
   -webkit-backdrop-filter: blur(52px) saturate(145%);
   backdrop-filter: blur(52px) saturate(145%);
   box-shadow:
-    inset 0 1.5px 0 rgba(255, 255, 255, 0.96),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.42),
+    var(--piu-inset-highlight),
     0 24px 64px rgba(18, 36, 46, 0.24),
     0 6px 18px rgba(24, 42, 52, 0.12);
-  animation: p-sheet .2s both;
+  animation: pl-sheet-slide-up var(--pl-dur-page) var(--pl-ease-sheet) both;
+}
+@media (min-width: 640px) {
+  #p-modal { animation: pl-modal-card-in var(--pl-dur-modal) var(--pl-ease-spring) both; }
 }
 #piulink-app.p-solid #p-modal { background: var(--piu-solid-modal); -webkit-backdrop-filter: none; backdrop-filter: none; }
 .p-modal-group {
-  background: rgba(255, 255, 255, 0.68);
-  border: 1px solid rgba(255, 255, 255, 0.88);
+  background: var(--piu-card-bg);
+  border: 1px solid var(--piu-glass-edge);
   border-radius: 16px;
   padding: 2px 12px;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,0.92), 0 2px 8px rgba(28,48,56,0.04);
+  box-shadow: var(--piu-inset-highlight), 0 2px 8px rgba(28,48,56,0.04);
   margin-bottom: 12px;
 }
 .p-about-card {
@@ -847,7 +884,7 @@ html, body {
   border-radius: 18px;
   background: var(--piu-about-bg);
   border: 1px solid var(--piu-glass-edge);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 4px 12px rgba(24, 42, 52, 0.05);
+  box-shadow: var(--piu-inset-highlight), 0 4px 12px rgba(24, 42, 52, 0.05);
   margin-bottom: 14px;
 }
 .p-about-badge {
@@ -857,8 +894,8 @@ html, body {
   display: grid;
   place-items: center;
   flex: none;
-  background: rgba(61, 89, 100, 0.1);
-  border: 1px solid rgba(255, 255, 255, 0.86);
+  background: var(--piu-btn-secondary-bg);
+  border: 1px solid var(--piu-glass-edge);
   color: var(--accent);
   padding: 8px;
 }
@@ -877,12 +914,13 @@ html, body {
   gap: 8px;
   padding: 10px 12px;
   border-radius: 14px;
-  background: var(--piu-social-bg);
+  background: var(--piu-card-bg);
   border: 1px solid var(--piu-glass-edge);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 2px 8px rgba(28, 48, 56, 0.04);
+  box-shadow: var(--piu-inset-highlight), 0 2px 8px rgba(28, 48, 56, 0.04);
+  color: var(--ink);
   text-align: left;
 }
-#piulink-app .p-social-pill:hover { background: var(--piu-social-hover); }
+#piulink-app .p-social-pill:hover { background: var(--piu-card-hover); }
 .p-social-pill span { min-width: 0; }
 .p-social-pill strong { display: block; font-size: 13px; font-weight: 600; }
 .p-social-pill small { display: block; color: var(--muted); font-size: 11.5px; }
@@ -904,12 +942,12 @@ html, body {
 
 .p-field {
   display: block; width: 100%; padding: 11px 13px;
-  border: 1px solid #607f8133; border-radius: 12px;
-  background: #ffffffad; color: var(--ink); outline: none;
+  border: 1px solid var(--piu-input-border); border-radius: 12px;
+  background: var(--piu-input-bg); color: var(--ink); outline: none;
 }
-.p-field:focus { border-color: var(--accent); background: #ffffffde; }
+.p-field:focus { border-color: var(--accent); background: var(--piu-surface-elevated); }
 .p-form-label { display: block; margin: 12px 0 6px; font-size: 13px; font-weight: 600; }
-.p-form-error { color: #a34c49; margin-top: 8px; font-size: 12.5px; }
+.p-form-error { color: var(--piu-error); margin-top: 8px; font-size: 12.5px; }
 .p-note { color: var(--muted); font-size: 12px; line-height: 1.6; margin-top: 10px; }
 .p-divider-label {
   display: flex; align-items: center; gap: 12px; margin: 18px 0 8px;
@@ -927,8 +965,8 @@ html, body {
 #piulink-app .p-list-item > span { flex: 1; min-width: 0; }
 #piulink-app .p-list-item strong { display: block; font-weight: 600; }
 #piulink-app .p-list-item small { display: block; color: var(--muted); margin-top: 2px; }
-#piulink-app .p-list-item.is-danger { color: #974a45; background: #f0e2ddb5; padding: 13px 12px; margin-top: 8px; border-bottom: 0; border-radius: 14px; }
-#piulink-app .p-list-item.is-danger:hover { background: #ebd7d0; }
+#piulink-app .p-list-item.is-danger { color: var(--piu-error); background: var(--piu-error-bg); border: 1px solid var(--piu-error-border); padding: 13px 12px; margin-top: 8px; border-radius: 14px; }
+#piulink-app .p-list-item.is-danger:hover { filter: brightness(0.95); }
 
 .p-setting-row {
   display: flex; align-items: center; justify-content: space-between; gap: 14px;
@@ -937,7 +975,7 @@ html, body {
 .p-setting-row:last-child { border-bottom: 0; }
 .p-setting-row small { display: block; color: var(--muted); margin-top: 2px; }
 .p-setting-row select {
-  max-width: 56%; background: #ffffffb3; border: 1px solid #607f8130;
+  max-width: 56%; background: var(--piu-input-bg); border: 1px solid var(--piu-input-border);
   border-radius: 10px; padding: 7px 10px; color: var(--ink);
 }
 .p-switch {
@@ -975,7 +1013,7 @@ html, body {
   color: #f5f8f9;
   font-size: 13px;
   box-shadow: 0 10px 26px #1d2f2b33;
-  animation: p-sheet .18s both;
+  animation: pl-toast-in var(--pl-dur-modal) var(--pl-ease-spring) both;
 }
 .p-spinner { animation: p-spin .85s linear infinite; }
 #piulink-app.p-reduced *, #piulink-app.p-reduced *::before, #piulink-app.p-reduced *::after {
@@ -988,6 +1026,202 @@ html, body {
   0% { transform: translateX(-100%); }
   50% { transform: translateX(65%); }
   100% { transform: translateX(210%); }
+}
+
+/* ============================================================================
+ * PiuLink Matte Glass — Canonical 1:1 Motion & Page-Transition System
+ * (1:1 mirror of crates/piulink-matte-ui/src/motion.rs)
+ * ============================================================================ */
+:root,
+#piulink-demo,
+#piulink-app {
+  --pl-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --pl-ease-sheet: cubic-bezier(0.32, 0.72, 0, 1);
+  --pl-ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --pl-dur-page: 260ms;
+  --pl-dur-modal: 220ms;
+  --pl-dur-tab: 200ms;
+  --pl-dur-micro: 140ms;
+}
+
+@keyframes pl-page-enter-forward {
+  from { opacity: 0; transform: translate3d(24px, 0, 0) scale(0.985); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes pl-page-exit-forward {
+  from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  to { opacity: 0; transform: translate3d(-18px, 0, 0) scale(0.985); }
+}
+@keyframes pl-page-enter-back {
+  from { opacity: 0; transform: translate3d(-24px, 0, 0) scale(0.985); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes pl-page-exit-back {
+  from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  to { opacity: 0; transform: translate3d(18px, 0, 0) scale(0.985); }
+}
+@keyframes pl-modal-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes pl-modal-card-in {
+  from { opacity: 0; transform: translate3d(0, 12px, 0) scale(0.96); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes pl-sheet-slide-up {
+  from { opacity: 0; transform: translate3d(0, 28px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes pl-tab-panel-in {
+  from { opacity: 0; transform: translate3d(10px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes pl-popover-in {
+  from { opacity: 0; transform: translate3d(0, -6px, 0) scale(0.96); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes pl-toast-in {
+  from { opacity: 0; transform: translate3d(-50%, 16px, 0) scale(0.97); }
+  to { opacity: 1; transform: translate3d(-50%, 0, 0) scale(1); }
+}
+@keyframes pl-shimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+@keyframes pl-status-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 0 0 rgba(96, 143, 117, 0.42); }
+  50% { opacity: 0.86; transform: scale(1.08); box-shadow: 0 0 0 5px rgba(96, 143, 117, 0); }
+}
+
+.pl-page-forward,
+#p-home.pl-page-forward,
+#p-modal.pl-page-forward {
+  animation: pl-page-enter-forward var(--pl-dur-page) var(--pl-ease-spring) both;
+  will-change: transform, opacity;
+}
+.pl-page-back,
+#p-home.pl-page-back,
+#p-modal.pl-page-back {
+  animation: pl-page-enter-back var(--pl-dur-page) var(--pl-ease-spring) both;
+  will-change: transform, opacity;
+}
+.pl-tab-panel {
+  animation: pl-tab-panel-in var(--pl-dur-tab) var(--pl-ease-spring) both;
+  will-change: transform, opacity;
+}
+.pl-modal-backdrop,
+#p-overlay.pl-modal-backdrop {
+  animation: pl-modal-backdrop-in var(--pl-dur-modal) var(--pl-ease-out-expo) both;
+}
+.pl-modal-card,
+#p-modal.pl-modal-card {
+  animation: pl-modal-card-in var(--pl-dur-modal) var(--pl-ease-spring) both;
+  will-change: transform, opacity;
+}
+.pl-sheet,
+#p-modal.pl-sheet {
+  animation: pl-sheet-slide-up var(--pl-dur-page) var(--pl-ease-sheet) both;
+  will-change: transform, opacity;
+}
+.pl-popover,
+#p-context.pl-popover {
+  animation: pl-popover-in var(--pl-dur-micro) var(--pl-ease-spring) both;
+  transform-origin: top right;
+  will-change: transform, opacity;
+}
+.pl-interactive,
+#piulink-demo .pl-interactive,
+#piulink-app .pl-interactive {
+  transition:
+    transform var(--pl-dur-micro) var(--pl-ease-spring),
+    box-shadow var(--pl-dur-micro) var(--pl-ease-out-expo),
+    background var(--pl-dur-micro) ease,
+    border-color var(--pl-dur-micro) ease;
+}
+.pl-interactive:hover:not(:disabled),
+#piulink-demo .pl-interactive:hover:not(:disabled),
+#piulink-app .pl-interactive:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+.pl-interactive:active:not(:disabled),
+#piulink-demo .pl-interactive:active:not(:disabled),
+#piulink-app .pl-interactive:active:not(:disabled) {
+  transform: scale(0.975);
+}
+.pl-toast,
+#p-toast.pl-toast {
+  animation: pl-toast-in var(--pl-dur-modal) var(--pl-ease-spring) both;
+}
+.pl-status-dot-live {
+  animation: pl-status-pulse 2s var(--pl-ease-out-expo) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  #piulink-demo,
+  #piulink-app {
+    --pl-dur-page: 1ms;
+    --pl-dur-modal: 1ms;
+    --pl-dur-tab: 1ms;
+    --pl-dur-micro: 1ms;
+  }
+  .pl-page-forward,
+  .pl-page-back,
+  .pl-tab-panel,
+  .pl-modal-backdrop,
+  .pl-modal-card,
+  .pl-sheet,
+  .pl-popover,
+  .pl-toast,
+  .pl-status-dot-live,
+  #p-home.pl-page-forward,
+  #p-home.pl-page-back,
+  #p-overlay.pl-modal-backdrop,
+  #p-modal.pl-modal-card,
+  #p-modal.pl-sheet,
+  #p-context.pl-popover,
+  #p-toast.pl-toast {
+    animation: none !important;
+    transition: none !important;
+    will-change: auto;
+  }
+  .pl-interactive,
+  .pl-interactive:hover:not(:disabled),
+  .pl-interactive:active:not(:disabled),
+  #piulink-demo .pl-interactive,
+  #piulink-demo .pl-interactive:hover:not(:disabled),
+  #piulink-demo .pl-interactive:active:not(:disabled),
+  #piulink-app .pl-interactive,
+  #piulink-app .pl-interactive:hover:not(:disabled),
+  #piulink-app .pl-interactive:active:not(:disabled) {
+    transition: none !important;
+    transform: none !important;
+  }
+}
+
+.pl-reduced-motion,
+#piulink-demo.pl-reduced-motion,
+#piulink-app.pl-reduced-motion {
+  --pl-dur-page: 1ms;
+  --pl-dur-modal: 1ms;
+  --pl-dur-tab: 1ms;
+  --pl-dur-micro: 1ms;
+}
+.pl-reduced-motion *,
+.pl-reduced-motion *::before,
+.pl-reduced-motion *::after,
+#piulink-demo.pl-reduced-motion *,
+#piulink-demo.pl-reduced-motion *::before,
+#piulink-demo.pl-reduced-motion *::after,
+#piulink-app.pl-reduced-motion *,
+#piulink-app.pl-reduced-motion *::before,
+#piulink-app.pl-reduced-motion *::after {
+  animation: none !important;
+  transition: none !important;
+}
+.pl-reduced-motion .pl-interactive:hover:not(:disabled),
+.pl-reduced-motion .pl-interactive:active:not(:disabled) {
+  transform: none !important;
 }
 </style>
 </head>
@@ -1002,15 +1236,15 @@ html, body {
     <div id="p-window">
       <header id="p-topbar">
         <div class="p-topbar-inner">
-          <button class="p-brand-btn" type="button" onclick="openModal('about')" aria-label="关于 PiuLink 与开源社区">
+          <button class="p-brand-btn pl-interactive" type="button" onclick="openModal('about')" aria-label="关于 PiuLink 与开源社区">
             <div class="p-brand-icon" id="brand-logo"></div>
             <span>PiuLink</span>
           </button>
           <div class="p-topbar-actions">
-            <button class="p-top-new" type="button" aria-label="添加连接" onclick="openModal('new_conn')">
+            <button class="p-top-new pl-interactive" type="button" aria-label="添加连接" onclick="openModal('new_conn')">
               <span id="ico-top-plus"></span>
             </button>
-            <button class="p-top-icon" type="button" aria-label="设置" onclick="openSettings()">
+            <button class="p-top-icon pl-interactive" type="button" aria-label="设置" onclick="openSettings()">
               <span id="ico-top-settings"></span>
             </button>
           </div>
@@ -1078,6 +1312,8 @@ const state = {
   connectingUuid: '',
   connectingText: '',
   modal: '',
+  modalStack: [],
+  modalNavDir: 'initial',
   actionUuid: '',
   addressInput: '',
   addressError: '',
@@ -1190,8 +1426,7 @@ window.onPairingEvent = function(jsonStr) {
       expectedUuid: evt.expectedUuid || '',
       busy: !!evt.busy
     };
-    state.modal = 'pairing';
-    renderModal();
+    openModal('pairing');
   } catch (e) {}
 };
 
@@ -1268,7 +1503,12 @@ window.onToast = function(msg) { showToast(msg); };
 
 window.onAndroidBack = function() {
   if (state.modal) {
-    closeModal();
+    if (state.modalStack.length > 1) {
+      const prevKind = state.modalStack[state.modalStack.length - 2];
+      openModal(prevKind);
+    } else {
+      closeModal();
+    }
     return true;
   }
   if (state.connectingUuid) {
@@ -1282,7 +1522,10 @@ function showToast(msg) {
   if (!msg) return;
   const el = document.getElementById('p-toast');
   el.textContent = msg;
+  el.classList.remove('pl-toast');
   el.style.display = 'block';
+  void el.offsetWidth;
+  el.classList.add('pl-toast');
   clearTimeout(state.toastTimer);
   state.toastTimer = setTimeout(() => { el.style.display = 'none'; }, 2800);
 }
@@ -1317,11 +1560,11 @@ function renderHome() {
         <h1>连接第一台电脑</h1>
         <p>点击右上角 + 或下方按钮，即可扫码、发现或直连电脑。</p>
         <div class="p-empty-actions">
-          <button class="p-btn p-primary" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新建连接</span></button>
-          <button class="p-btn p-secondary" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫描二维码</span></button>
+          <button class="p-btn p-primary pl-interactive" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新建连接</span></button>
+          <button class="p-btn p-secondary pl-interactive" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫描二维码</span></button>
         </div>
         <div class="p-mobile-feedback-row">
-          <button class="p-btn p-secondary p-feedback-pill" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>上传日志反馈</span></button>
+          <button class="p-btn p-secondary p-feedback-pill pl-interactive" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>上传日志反馈</span></button>
         </div>
       </div>`;
     return;
@@ -1350,7 +1593,7 @@ function renderHome() {
               <button class="p-device-main" type="button" data-act="select-connect" data-uuid="${esc(d.uuid)}">
                 ${ico('monitor', 19)}
                 <span class="p-device-name">${esc(oname)}</span>
-                <span class="p-device-meta"><span class="p-dot ${os.dot}"></span><span>${esc(os.text)}</span></span>
+                <span class="p-device-meta"><span class="p-dot ${os.dot}${os.dot === 'online' ? ' pl-status-dot-live' : ''}"></span><span>${esc(os.text)}</span></span>
               </button>
               <button class="p-icon-button" type="button" aria-label="更多操作" data-act="device-actions" data-uuid="${esc(d.uuid)}">${ico('ellipsis', 18)}</button>
             </div>`;
@@ -1382,15 +1625,15 @@ function renderHome() {
           <div class="p-hero-text">
             <div class="p-eyebrow">${eyebrowText}</div>
             <h1>${esc(displayName)}</h1>
-            <div class="p-status ${st.cls}"><span class="p-dot ${st.dot}"></span><span>${esc(st.text)}</span></div>
+            <div class="p-status ${st.cls}"><span class="p-dot ${st.dot}${st.dot === 'online' ? ' pl-status-dot-live' : ''}"></span><span>${esc(st.text)}</span></div>
             <div class="p-connect-row">
-              <button class="p-btn p-primary p-connect-button" type="button" data-act="primary-action" data-uuid="${esc(primary.uuid)}" ${isConn ? 'disabled' : ''}>
+              <button class="p-btn p-primary p-connect-button pl-interactive" type="button" data-act="primary-action" data-uuid="${esc(primary.uuid)}" ${isConn ? 'disabled' : ''}>
                 ${isConn ? ico('loader', 18, 'p-spinner') : ico('arrowUpRight', 18)}
                 <span>${esc(primaryBtnLabel)}</span>
               </button>
               ${isConn
-                ? `<button class="p-btn p-secondary p-apps-pill" type="button" onclick="cancelConnecting()">取消</button>`
-                : `${targetPillHtml}<button class="p-more-pill" type="button" aria-label="设备操作" data-act="device-actions" data-uuid="${esc(primary.uuid)}">${ico('ellipsis', 19)}</button>`}
+                ? `<button class="p-btn p-secondary p-apps-pill pl-interactive" type="button" onclick="cancelConnecting()">取消</button>`
+                : `${targetPillHtml}<button class="p-more-pill pl-interactive" type="button" aria-label="设备操作" data-act="device-actions" data-uuid="${esc(primary.uuid)}">${ico('ellipsis', 19)}</button>`}
             </div>
             ${isConn ? `<div class="p-progress"><span></span></div>` : ''}
             ${heroSub ? `<p class="p-hero-sub">${esc(heroSub)}</p>` : ''}
@@ -1406,11 +1649,11 @@ function renderHome() {
       </div>
       ${othersHtml}
       <div class="p-mobile-bottom-bar">
-        <button class="p-btn p-primary" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新连接</span></button>
-        <button class="p-btn p-secondary" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫一扫</span></button>
+        <button class="p-btn p-primary pl-interactive" type="button" onclick="openModal('new_conn')">${ico('plus', 17)}<span>新连接</span></button>
+        <button class="p-btn p-secondary pl-interactive" type="button" onclick="triggerScanQr()">${ico('qr', 17)}<span>扫一扫</span></button>
       </div>
       <div class="p-mobile-feedback-row">
-        <button class="p-btn p-secondary p-feedback-pill" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>上传日志反馈</span></button>
+        <button class="p-btn p-secondary p-feedback-pill pl-interactive" type="button" onclick="if(native()) native().openLogs();">${ico('upload', 15)}<span>上传日志反馈</span></button>
       </div>
     </div>`;
 }
@@ -1418,6 +1661,12 @@ function renderHome() {
 function selectAndConnect(uuid) {
   state.selectedUuid = uuid;
   renderHome();
+  const root = document.getElementById('home-root');
+  if (root) {
+    root.classList.remove('pl-tab-panel');
+    void root.offsetWidth;
+    root.classList.add('pl-tab-panel');
+  }
   primaryAction(uuid);
 }
 
@@ -1518,10 +1767,11 @@ function applyThemeFlags() {
   app.dataset.piuTheme = theme;
   app.classList.toggle('p-solid', !state.settings.transparent);
   app.classList.toggle('p-reduced', !!state.settings.reducedMotion);
+  app.classList.toggle('pl-reduced-motion', !!state.settings.reducedMotion);
   const prefersDark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
   const isDark = theme === 'dark' || (theme === 'system' && prefersDark);
-  if (native() && typeof native().syncSystemBars === 'function') {
-    try { native().syncSystemBars(isDark); } catch (e) {}
+  if (window.PiuLinkNative && typeof window.PiuLinkNative.syncSystemBars === 'function') {
+    try { window.PiuLinkNative.syncSystemBars(isDark); } catch (e) {}
   }
 }
 if (window.matchMedia) {
@@ -1543,10 +1793,44 @@ function syncModalClasses() {
   app.classList.toggle('p-heavy-modal', open && ['settings', 'quality', 'input', 'audio', 'about'].includes(state.modal));
 }
 
+function applyModalMotion(overlay, modal, navDir) {
+  if (!overlay || !modal) return;
+  if (navDir === 'initial') {
+    overlay.classList.remove('pl-modal-backdrop');
+    void overlay.offsetWidth;
+    overlay.classList.add('pl-modal-backdrop');
+  }
+  modal.classList.remove('pl-sheet', 'pl-modal-card', 'pl-page-forward', 'pl-page-back');
+  void modal.offsetWidth;
+  if (navDir === 'forward') {
+    modal.classList.add('pl-page-forward');
+  } else if (navDir === 'back') {
+    modal.classList.add('pl-page-back');
+  } else {
+    modal.classList.add(window.innerWidth >= 640 ? 'pl-modal-card' : 'pl-sheet');
+  }
+}
+
 function openModal(kind) {
+  const prev = state.modal;
+  if (!prev) {
+    state.modalStack = [kind];
+    state.modalNavDir = 'initial';
+  } else if (prev === kind) {
+    state.modalNavDir = 'none';
+  } else if (state.modalStack.length >= 2 && state.modalStack[state.modalStack.length - 2] === kind) {
+    state.modalStack.pop();
+    state.modalNavDir = 'back';
+  } else {
+    state.modalStack.push(kind);
+    state.modalNavDir = 'forward';
+  }
   state.modal = kind;
   if (kind === 'new_conn') state.addressError = '';
   renderModal();
+  if (state.modalNavDir !== 'none') {
+    applyModalMotion(document.getElementById('p-overlay'), document.getElementById('p-modal'), state.modalNavDir);
+  }
 }
 
 function closeModal() {
@@ -1554,9 +1838,36 @@ function closeModal() {
     native().cancelPairing();
   }
   state.modal = '';
+  state.modalStack = [];
+  state.modalNavDir = 'initial';
   syncModalClasses();
-  document.getElementById('p-overlay').style.display = 'none';
+  const overlay = document.getElementById('p-overlay');
+  const modal = document.getElementById('p-modal');
+  if (overlay) {
+    overlay.classList.remove('pl-modal-backdrop');
+    overlay.style.display = 'none';
+  }
+  if (modal) {
+    modal.classList.remove('pl-sheet', 'pl-modal-card', 'pl-page-forward', 'pl-page-back');
+  }
 }
+
+(function bindModalMotionCleanup() {
+  const overlay = document.getElementById('p-overlay');
+  const modal = document.getElementById('p-modal');
+  if (overlay) {
+    overlay.addEventListener('animationend', function (e) {
+      if (e.target === overlay) overlay.classList.remove('pl-modal-backdrop');
+    });
+  }
+  if (modal) {
+    modal.addEventListener('animationend', function (e) {
+      if (e.target === modal) {
+        modal.classList.remove('pl-sheet', 'pl-modal-card', 'pl-page-forward', 'pl-page-back');
+      }
+    });
+  }
+})();
 
 function closeModalBackdrop(e) {
   if (e.target.id === 'p-overlay') closeModal();

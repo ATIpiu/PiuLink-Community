@@ -30,4 +30,10 @@ public final class BeginnerGuideActivity extends ThemedActivity {
         super.onSaveInstanceState(outState);
         if (guide != null) guide.saveState(outState);
     }
+
+    @Override
+    public void finish() {
+        super.finish();
+        PiuLinkTransitions.applyBack(this);
+    }
 }

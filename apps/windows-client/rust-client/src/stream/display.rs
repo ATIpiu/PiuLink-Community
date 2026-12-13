@@ -194,6 +194,58 @@ impl Inventory {
         self.supports_session_displays || self.supports_virtual_desktop_resize
     }
 
+    pub(crate) fn to_command_displays(&self) -> Vec<crate::commands::Display> {
+        let mut fallback_virtual_modes: Vec<crate::commands::DisplayMode> = Vec::new();
+        for size in &self.virtual_resolutions {
+            for &fps in &self.virtual_refresh_rates {
+                fallback_virtual_modes.push(crate::commands::DisplayMode {
+                    width: size.width,
+                    height: size.height,
+                    fps,
+                });
+            }
+        }
+        fallback_virtual_modes.sort();
+        fallback_virtual_modes.dedup();
+        self.displays
+            .iter()
+            .map(|display| {
+                let mut modes: Vec<crate::commands::DisplayMode> = display
+                    .modes
+                    .iter()
+                    .flatten()
+                    .map(|mode| crate::commands::DisplayMode {
+                        width: mode.width,
+                        height: mode.height,
+                        fps: mode.fps,
+                    })
+                    .collect();
+                modes.sort();
+                modes.dedup();
+                if modes.is_empty() && display.is_virtual {
+                    modes = fallback_virtual_modes.clone();
+                }
+                let mut scale_options = display.scale_options.clone().unwrap_or_default();
+                scale_options.sort();
+                scale_options.dedup();
+                crate::commands::Display {
+                    device_id: display.device_id.clone(),
+                    name: display.name.clone(),
+                    is_primary: display.is_primary,
+                    is_virtual: display.is_virtual,
+                    supports_exclusive_capture: display.supports_exclusive_capture,
+                    width: display.width,
+                    height: display.height,
+                    modes,
+                    scale_percent: display.scale_percent,
+                    scale_options,
+                    supports_window_gathering: Some(self.supports_window_gathering),
+                    supports_display_scaling: Some(self.supports_display_scaling),
+                }
+            })
+            .collect()
+    }
+
     pub fn cli_json(&self) -> Value {
         let displays: Vec<_> = self.displays.iter().map(Display::cli_json).collect();
         let resolutions: Vec<_> = self

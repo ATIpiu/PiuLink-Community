@@ -89,8 +89,11 @@ public final class SettingsPanel extends LinearLayout {
         checkUpdates.setBackgroundResource(R.drawable.bg_home_add);
         checkUpdates.setMinHeight(dp(48));
         checkUpdates.setPaddingRelative(dp(14), 0, dp(14), 0);
-        checkUpdates.setOnClickListener(v -> activity.startActivity(
-                new android.content.Intent(activity, com.limelight.preferences.UpdateActivity.class)));
+        checkUpdates.setOnClickListener(v -> {
+            activity.startActivity(
+                    new android.content.Intent(activity, com.limelight.preferences.UpdateActivity.class));
+            PiuLinkTransitions.applyModalEnter(activity);
+        });
         com.limelight.utils.FluidMotion.installPressSpring(checkUpdates);
         if (touch) {
             checkUpdates.setVisibility(GONE);

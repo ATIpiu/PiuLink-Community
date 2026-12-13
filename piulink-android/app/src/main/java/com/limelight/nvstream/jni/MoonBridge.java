@@ -460,5 +460,11 @@ public class MoonBridge {
 
     public static native boolean guessControllerHasShareButton(int vendorId, int productId);
 
+    public static native boolean nativeSetAAudioEnabled(boolean enabled);
+
+    public static native boolean nativeIsAAudioEnabled();
+
+    public static native boolean nativeIsAAudioActive();
+
     public static native void init();
 }

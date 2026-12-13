@@ -1,4 +1,5 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use jni::{
     objects::{GlobalRef, JByteArray, JClass, JFieldID, JMethodID, JShortArray, JStaticMethodID, JValue},
@@ -9,6 +10,54 @@ use jni::{
 use piulink_client_engine::platform::{
     register_platform_bridge, AudioSink, ClientPlatformBridge, VideoSink,
 };
+
+use crate::aaudio::{self, AAudioSink};
+
+#[derive(Clone, Copy)]
+struct ActiveAudioParams {
+    audio_config: i32,
+    sample_rate: i32,
+    samples_per_frame: i32,
+    channel_count: i32,
+}
+
+struct SharedAAudioSink(Arc<Mutex<Option<AAudioSink>>>);
+
+impl AudioSink for SharedAAudioSink {
+    fn play_sample(&mut self, pcm: &[i16]) {
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(sink) = guard.as_mut() {
+                sink.play_sample(pcm);
+            }
+        }
+    }
+}
+
+static AAUDIO_ENABLED: AtomicBool = AtomicBool::new(true);
+static AAUDIO_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AAUDIO_PARAMS: Mutex<Option<ActiveAudioParams>> = Mutex::new(None);
+static ACTIVE_AAUDIO_SINK: Mutex<Option<Arc<Mutex<Option<AAudioSink>>>>> = Mutex::new(None);
+
+pub fn set_aaudio_enabled(enabled: bool) -> bool {
+    AAUDIO_ENABLED.swap(enabled, Ordering::SeqCst)
+}
+
+pub fn is_aaudio_enabled() -> bool {
+    AAUDIO_ENABLED.load(Ordering::SeqCst)
+}
+
+pub fn is_aaudio_active() -> bool {
+    AAUDIO_ACTIVE.load(Ordering::SeqCst)
+}
+
+fn channel_count_from_audio_config(audio_config: i32) -> i32 {
+    let channels = (audio_config >> 8) & 0xFF;
+    if (1..=8).contains(&channels) {
+        channels
+    } else {
+        2
+    }
+}
 
 pub struct BridgeCache {
     pub jvm: JavaVM,
@@ -70,8 +119,11 @@ impl VideoSink for AndroidVideoSink {
         };
         if data.len() > self.cap {
             let next_cap = data.len().next_power_of_two().max(512 * 1024);
+            let Ok(next_cap_i32) = i32::try_from(next_cap) else {
+                return -1;
+            };
             let gref = env.with_local_frame(4, |env| {
-                let nb = env.new_byte_array(next_cap as i32)?;
+                let nb = env.new_byte_array(next_cap_i32)?;
                 env.new_global_ref(nb)
             });
             let Ok(gref) = gref else {
@@ -109,8 +161,11 @@ impl AudioSink for AndroidAudioSink {
             return;
         };
         if pcm.len() != self.len {
+            let Ok(len_i32) = i32::try_from(pcm.len()) else {
+                return;
+            };
             let gref = env.with_local_frame(4, |env| {
-                let nb = env.new_short_array(pcm.len() as i32)?;
+                let nb = env.new_short_array(len_i32)?;
                 env.new_global_ref(nb)
             });
             let Ok(gref) = gref else {
@@ -175,8 +230,9 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
         let c = cache()?;
         let mut env = c.jvm.attach_current_thread_as_daemon().ok()?;
         let cap = 512 * 1024usize;
+        let cap_i32 = i32::try_from(cap).ok()?;
         let jbuf = match env.with_local_frame(4, |env| {
-            let nb = env.new_byte_array(cap as i32)?;
+            let nb = env.new_byte_array(cap_i32)?;
             env.new_global_ref(nb)
         }) {
             Ok(g) => g,
@@ -188,23 +244,152 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
         Some(Box::new(AndroidVideoSink { cache: c, jbuf, cap }))
     }
     fn ar_init(&self, audio_config: i32, sample_rate: i32, samples_per_frame: i32) -> i32 {
+        let channels = channel_count_from_audio_config(audio_config);
+        let rate = if sample_rate > 0 { sample_rate } else { 48_000 };
+        if channels <= 2 && is_aaudio_enabled() && aaudio::probe_aaudio().available {
+            if let Ok(sink) = AAudioSink::open(rate, channels) {
+                let handle = Arc::new(Mutex::new(Some(sink)));
+                if let Ok(mut guard) = ACTIVE_AAUDIO_SINK.lock() {
+                    if let Some(prev) = guard.replace(handle) {
+                        if let Ok(mut inner) = prev.lock() {
+                            *inner = None;
+                        }
+                    }
+                }
+                if let Ok(mut params) = AAUDIO_PARAMS.lock() {
+                    *params = Some(ActiveAudioParams {
+                        audio_config,
+                        sample_rate: rate,
+                        samples_per_frame,
+                        channel_count: channels,
+                    });
+                }
+                AAUDIO_ACTIVE.store(true, Ordering::SeqCst);
+                return 0;
+            }
+        }
+        AAUDIO_ACTIVE.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = ACTIVE_AAUDIO_SINK.lock() {
+            if let Some(prev) = guard.take() {
+                if let Ok(mut inner) = prev.lock() {
+                    *inner = None;
+                }
+            }
+        }
+        if let Ok(mut params) = AAUDIO_PARAMS.lock() {
+            *params = None;
+        }
         ar_init(audio_config, sample_rate, samples_per_frame)
     }
     fn ar_start(&self) {
-        ar_start();
+        if is_aaudio_active() {
+            let started = ACTIVE_AAUDIO_SINK
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(|handle| {
+                    handle
+                        .lock()
+                        .ok()
+                        .and_then(|mut inner| inner.as_mut().map(|s| s.start().is_ok()))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if started {
+                return;
+            }
+            AAUDIO_ACTIVE.store(false, Ordering::SeqCst);
+            if let Ok(mut guard) = ACTIVE_AAUDIO_SINK.lock() {
+                if let Some(prev) = guard.take() {
+                    if let Ok(mut inner) = prev.lock() {
+                        *inner = None;
+                    }
+                }
+            }
+            if let Some(p) = AAUDIO_PARAMS.lock().ok().and_then(|g| *g) {
+                if ar_init(p.audio_config, p.sample_rate, p.samples_per_frame) == 0 {
+                    ar_start();
+                }
+            }
+        } else {
+            ar_start();
+        }
     }
     fn ar_stop(&self) {
-        ar_stop();
+        if is_aaudio_active() {
+            if let Some(handle) = ACTIVE_AAUDIO_SINK.lock().ok().and_then(|g| g.clone()) {
+                if let Ok(mut inner) = handle.lock() {
+                    if let Some(sink) = inner.as_mut() {
+                        sink.stop();
+                    }
+                }
+            }
+        } else {
+            ar_stop();
+        }
     }
     fn ar_cleanup(&self) {
-        ar_cleanup();
+        if AAUDIO_ACTIVE.swap(false, Ordering::SeqCst) {
+            if let Ok(mut guard) = ACTIVE_AAUDIO_SINK.lock() {
+                if let Some(handle) = guard.take() {
+                    if let Ok(mut inner) = handle.lock() {
+                        *inner = None;
+                    }
+                }
+            }
+            if let Ok(mut params) = AAUDIO_PARAMS.lock() {
+                *params = None;
+            }
+        } else {
+            ar_cleanup();
+        }
     }
     fn open_audio_sink(&self, default_pcm_len: usize) -> Option<Box<dyn AudioSink>> {
+        if is_aaudio_active() {
+            if let Some(handle) = ACTIVE_AAUDIO_SINK.lock().ok().and_then(|g| g.clone()) {
+                let ready = handle
+                    .lock()
+                    .ok()
+                    .and_then(|mut inner| inner.as_mut().map(|s| s.start().is_ok()))
+                    .unwrap_or(false);
+                if ready {
+                    return Some(Box::new(SharedAAudioSink(handle)));
+                }
+            }
+            let params = AAUDIO_PARAMS.lock().ok().and_then(|g| *g);
+            if let Some(p) = params {
+                if let Ok(mut sink) = AAudioSink::open(p.sample_rate, p.channel_count) {
+                    if sink.start().is_ok() {
+                        let handle = Arc::new(Mutex::new(Some(sink)));
+                        if let Ok(mut guard) = ACTIVE_AAUDIO_SINK.lock() {
+                            *guard = Some(handle.clone());
+                        }
+                        return Some(Box::new(SharedAAudioSink(handle)));
+                    }
+                }
+            }
+            AAUDIO_ACTIVE.store(false, Ordering::SeqCst);
+            if let Ok(mut guard) = ACTIVE_AAUDIO_SINK.lock() {
+                if let Some(prev) = guard.take() {
+                    if let Ok(mut inner) = prev.lock() {
+                        *inner = None;
+                    }
+                }
+            }
+            // Fallback to Java AudioTrack: must initialize and start before returning AndroidAudioSink.
+            if let Some(p) = params {
+                if ar_init(p.audio_config, p.sample_rate, p.samples_per_frame) != 0 {
+                    return None;
+                }
+                ar_start();
+            }
+        }
         let c = cache()?;
         let mut env = c.jvm.attach_current_thread_as_daemon().ok()?;
         let len = default_pcm_len.max(480);
+        let len_i32 = i32::try_from(len).ok()?;
         let jbuf = match env.with_local_frame(4, |env| {
-            let nb = env.new_short_array(len as i32)?;
+            let nb = env.new_short_array(len_i32)?;
             env.new_global_ref(nb)
         }) {
             Ok(g) => g,
@@ -217,143 +402,153 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
     }
 }
 
+fn build_bridge_cache(env: &mut JNIEnv<'_>, clazz: &JClass<'_>) -> Option<BridgeCache> {
+    let jvm = env.get_java_vm().ok()?;
+    let bridge_class = env.new_global_ref(clazz).ok()?;
+
+    let dr_setup = env
+        .get_static_method_id(clazz, "bridgeDrSetup", "(IIII)I")
+        .ok()?;
+    let dr_start = env
+        .get_static_method_id(clazz, "bridgeDrStart", "()V")
+        .ok()?;
+    let dr_stop = env
+        .get_static_method_id(clazz, "bridgeDrStop", "()V")
+        .ok()?;
+    let dr_cleanup = env
+        .get_static_method_id(clazz, "bridgeDrCleanup", "()V")
+        .ok()?;
+    let dr_submit = env
+        .get_static_method_id(clazz, "bridgeDrSubmitDecodeUnit", "([BIIIICJJ)I")
+        .ok()?;
+
+    let ar_init = env
+        .get_static_method_id(clazz, "bridgeArInit", "(III)I")
+        .ok()?;
+    let ar_start = env
+        .get_static_method_id(clazz, "bridgeArStart", "()V")
+        .ok()?;
+    let ar_stop = env
+        .get_static_method_id(clazz, "bridgeArStop", "()V")
+        .ok()?;
+    let ar_cleanup = env
+        .get_static_method_id(clazz, "bridgeArCleanup", "()V")
+        .ok()?;
+    let ar_play = env
+        .get_static_method_id(clazz, "bridgeArPlaySample", "([S)V")
+        .ok()?;
+
+    let cl_stage_starting = env
+        .get_static_method_id(clazz, "bridgeClStageStarting", "(I)V")
+        .ok()?;
+    let cl_stage_complete = env
+        .get_static_method_id(clazz, "bridgeClStageComplete", "(I)V")
+        .ok()?;
+    let cl_stage_failed = env
+        .get_static_method_id(clazz, "bridgeClStageFailed", "(II)V")
+        .ok()?;
+    let cl_conn_started = env
+        .get_static_method_id(clazz, "bridgeClConnectionStarted", "()V")
+        .ok()?;
+    let cl_conn_terminated = env
+        .get_static_method_id(clazz, "bridgeClConnectionTerminated", "(I)V")
+        .ok()?;
+    let cl_rumble = env
+        .get_static_method_id(clazz, "bridgeClRumble", "(SSS)V")
+        .ok()?;
+    let cl_conn_status = env
+        .get_static_method_id(clazz, "bridgeClConnectionStatusUpdate", "(I)V")
+        .ok()?;
+    let cl_set_hdr = env
+        .get_static_method_id(clazz, "bridgeClSetHdrMode", "(Z[B)V")
+        .ok()?;
+    let cl_rumble_triggers = env
+        .get_static_method_id(clazz, "bridgeClRumbleTriggers", "(SSS)V")
+        .ok()?;
+    let cl_motion_state = env
+        .get_static_method_id(clazz, "bridgeClSetMotionEventState", "(SBS)V")
+        .ok()?;
+    let cl_controller_led = env
+        .get_static_method_id(clazz, "bridgeClSetControllerLED", "(SBBB)V")
+        .ok()?;
+
+    let codec_step = env
+        .find_class("com/limelight/nvstream/jni/MoonBridge$CodecBackend")
+        .ok()
+        .and_then(|c| env.get_method_id(&c, "step", "(II)I").ok());
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+
+    let (dequeue_output, discard_output, present_output, output_pts) = (|| {
+        let codec_cls = env.find_class("android/media/MediaCodec").ok()?;
+        let info_cls = env.find_class("android/media/MediaCodec$BufferInfo").ok()?;
+        let dq = env
+            .get_method_id(
+                &codec_cls,
+                "dequeueOutputBuffer",
+                "(Landroid/media/MediaCodec$BufferInfo;J)I",
+            )
+            .ok()?;
+        let disc = env
+            .get_method_id(&codec_cls, "releaseOutputBuffer", "(IZ)V")
+            .ok()?;
+        let pres = env
+            .get_method_id(&codec_cls, "releaseOutputBuffer", "(IJ)V")
+            .ok()?;
+        let pts = env
+            .get_field_id(&info_cls, "presentationTimeUs", "J")
+            .ok()?;
+        Some((Some(dq), Some(disc), Some(pres), Some(pts)))
+    })()
+    .unwrap_or((None, None, None, None));
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+
+    Some(BridgeCache {
+        jvm,
+        bridge_class,
+        dr_setup,
+        dr_start,
+        dr_stop,
+        dr_cleanup,
+        dr_submit,
+        ar_init,
+        ar_start,
+        ar_stop,
+        ar_cleanup,
+        ar_play,
+        cl_stage_starting,
+        cl_stage_complete,
+        cl_stage_failed,
+        cl_conn_started,
+        cl_conn_terminated,
+        cl_rumble,
+        cl_conn_status,
+        cl_set_hdr,
+        cl_rumble_triggers,
+        cl_motion_state,
+        cl_controller_led,
+        codec_step,
+        dequeue_output,
+        discard_output,
+        present_output,
+        output_pts,
+    })
+}
+
 pub fn init_bridge(env: &mut JNIEnv<'_>, clazz: &JClass<'_>) {
-    let _ = BRIDGE.get_or_init(|| {
-        let jvm = env.get_java_vm().expect("JavaVM");
-        let bridge_class = env.new_global_ref(clazz).expect("MoonBridge GlobalRef");
-
-        let dr_setup = env
-            .get_static_method_id(clazz, "bridgeDrSetup", "(IIII)I")
-            .expect("bridgeDrSetup");
-        let dr_start = env
-            .get_static_method_id(clazz, "bridgeDrStart", "()V")
-            .expect("bridgeDrStart");
-        let dr_stop = env
-            .get_static_method_id(clazz, "bridgeDrStop", "()V")
-            .expect("bridgeDrStop");
-        let dr_cleanup = env
-            .get_static_method_id(clazz, "bridgeDrCleanup", "()V")
-            .expect("bridgeDrCleanup");
-        let dr_submit = env
-            .get_static_method_id(clazz, "bridgeDrSubmitDecodeUnit", "([BIIIICJJ)I")
-            .expect("bridgeDrSubmitDecodeUnit");
-
-        let ar_init = env
-            .get_static_method_id(clazz, "bridgeArInit", "(III)I")
-            .expect("bridgeArInit");
-        let ar_start = env
-            .get_static_method_id(clazz, "bridgeArStart", "()V")
-            .expect("bridgeArStart");
-        let ar_stop = env
-            .get_static_method_id(clazz, "bridgeArStop", "()V")
-            .expect("bridgeArStop");
-        let ar_cleanup = env
-            .get_static_method_id(clazz, "bridgeArCleanup", "()V")
-            .expect("bridgeArCleanup");
-        let ar_play = env
-            .get_static_method_id(clazz, "bridgeArPlaySample", "([S)V")
-            .expect("bridgeArPlaySample");
-
-        let cl_stage_starting = env
-            .get_static_method_id(clazz, "bridgeClStageStarting", "(I)V")
-            .expect("bridgeClStageStarting");
-        let cl_stage_complete = env
-            .get_static_method_id(clazz, "bridgeClStageComplete", "(I)V")
-            .expect("bridgeClStageComplete");
-        let cl_stage_failed = env
-            .get_static_method_id(clazz, "bridgeClStageFailed", "(II)V")
-            .expect("bridgeClStageFailed");
-        let cl_conn_started = env
-            .get_static_method_id(clazz, "bridgeClConnectionStarted", "()V")
-            .expect("bridgeClConnectionStarted");
-        let cl_conn_terminated = env
-            .get_static_method_id(clazz, "bridgeClConnectionTerminated", "(I)V")
-            .expect("bridgeClConnectionTerminated");
-        let cl_rumble = env
-            .get_static_method_id(clazz, "bridgeClRumble", "(SSS)V")
-            .expect("bridgeClRumble");
-        let cl_conn_status = env
-            .get_static_method_id(clazz, "bridgeClConnectionStatusUpdate", "(I)V")
-            .expect("bridgeClConnectionStatusUpdate");
-        let cl_set_hdr = env
-            .get_static_method_id(clazz, "bridgeClSetHdrMode", "(Z[B)V")
-            .expect("bridgeClSetHdrMode");
-        let cl_rumble_triggers = env
-            .get_static_method_id(clazz, "bridgeClRumbleTriggers", "(SSS)V")
-            .expect("bridgeClRumbleTriggers");
-        let cl_motion_state = env
-            .get_static_method_id(clazz, "bridgeClSetMotionEventState", "(SBS)V")
-            .expect("bridgeClSetMotionEventState");
-        let cl_controller_led = env
-            .get_static_method_id(clazz, "bridgeClSetControllerLED", "(SBBB)V")
-            .expect("bridgeClSetControllerLED");
-
-        let codec_step = env
-            .find_class("com/limelight/nvstream/jni/MoonBridge$CodecBackend")
-            .ok()
-            .and_then(|c| env.get_method_id(&c, "step", "(II)I").ok());
-        if env.exception_check().unwrap_or(false) {
+    if BRIDGE.get().is_none() {
+        if let Some(cache) = build_bridge_cache(env, clazz) {
+            let _ = BRIDGE.set(cache);
+        } else if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
-
-        let (dequeue_output, discard_output, present_output, output_pts) = (|| {
-            let codec_cls = env.find_class("android/media/MediaCodec").ok()?;
-            let info_cls = env.find_class("android/media/MediaCodec$BufferInfo").ok()?;
-            let dq = env
-                .get_method_id(
-                    &codec_cls,
-                    "dequeueOutputBuffer",
-                    "(Landroid/media/MediaCodec$BufferInfo;J)I",
-                )
-                .ok()?;
-            let disc = env
-                .get_method_id(&codec_cls, "releaseOutputBuffer", "(IZ)V")
-                .ok()?;
-            let pres = env
-                .get_method_id(&codec_cls, "releaseOutputBuffer", "(IJ)V")
-                .ok()?;
-            let pts = env
-                .get_field_id(&info_cls, "presentationTimeUs", "J")
-                .ok()?;
-            Some((Some(dq), Some(disc), Some(pres), Some(pts)))
-        })()
-        .unwrap_or((None, None, None, None));
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-        }
-
-        BridgeCache {
-            jvm,
-            bridge_class,
-            dr_setup,
-            dr_start,
-            dr_stop,
-            dr_cleanup,
-            dr_submit,
-            ar_init,
-            ar_start,
-            ar_stop,
-            ar_cleanup,
-            ar_play,
-            cl_stage_starting,
-            cl_stage_complete,
-            cl_stage_failed,
-            cl_conn_started,
-            cl_conn_terminated,
-            cl_rumble,
-            cl_conn_status,
-            cl_set_hdr,
-            cl_rumble_triggers,
-            cl_motion_state,
-            cl_controller_led,
-            codec_step,
-            dequeue_output,
-            discard_output,
-            present_output,
-            output_pts,
-        }
-    });
-    register_platform_bridge(Arc::new(AndroidPlatformBridge));
+    }
+    if BRIDGE.get().is_some() {
+        register_platform_bridge(Arc::new(AndroidPlatformBridge));
+    }
 }
 
 pub fn cache() -> Option<&'static BridgeCache> {
@@ -648,5 +843,29 @@ pub fn ar_play_sample(env: &mut JNIEnv<'_>, c: &BridgeCache, jbuf: &JShortArray<
     }
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_count_decodes_audio_config() {
+        assert_eq!(channel_count_from_audio_config(0x0302CA), 2);
+        assert_eq!(channel_count_from_audio_config(0x3F06CA), 6);
+        assert_eq!(channel_count_from_audio_config(0x63F08CA), 8);
+        assert_eq!(channel_count_from_audio_config(0), 2);
+    }
+
+    #[test]
+    fn aaudio_toggle_roundtrip() {
+        let orig = is_aaudio_enabled();
+        assert_eq!(set_aaudio_enabled(false), orig);
+        assert!(!is_aaudio_enabled());
+        assert!(!set_aaudio_enabled(true));
+        assert!(is_aaudio_enabled());
+        assert!(!is_aaudio_active());
+        set_aaudio_enabled(orig);
     }
 }

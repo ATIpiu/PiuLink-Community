@@ -4358,6 +4358,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "piulink-matte-ui"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "piulink-tunnel"
 version = "0.1.0"
 dependencies = [
@@ -4410,6 +4418,7 @@ dependencies = [
  "opus-pure",
  "piulink-client-core",
  "piulink-file-transfer",
+ "piulink-matte-ui",
  "piulink-tunnel",
  "qrcode",
  "quinn",

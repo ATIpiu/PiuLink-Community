@@ -87,9 +87,39 @@ pub(crate) fn stream_advertisement_cancellable(
     })
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NativeDisplay {
     pub id: String,
     pub name: String,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+    pub supports_exclusive_capture: Option<bool>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub modes: Vec<crate::commands::DisplayMode>,
+    pub scale_percent: Option<u16>,
+    pub scale_options: Vec<u16>,
+    pub supports_window_gathering: Option<bool>,
+    pub supports_display_scaling: Option<bool>,
+}
+
+impl From<NativeDisplay> for crate::commands::Display {
+    fn from(display: NativeDisplay) -> Self {
+        Self {
+            device_id: display.id,
+            name: display.name,
+            is_primary: display.is_primary,
+            is_virtual: display.is_virtual,
+            supports_exclusive_capture: display.supports_exclusive_capture,
+            width: display.width,
+            height: display.height,
+            modes: display.modes,
+            scale_percent: display.scale_percent,
+            scale_options: display.scale_options,
+            supports_window_gathering: display.supports_window_gathering,
+            supports_display_scaling: display.supports_display_scaling,
+        }
+    }
 }
 
 pub(crate) struct PairedHost {
@@ -485,7 +515,33 @@ pub(crate) fn parse_app_list(
 
 pub(crate) fn displays(address: &str, forwarded_port: Option<u16>) -> Result<Vec<NativeDisplay>, String> {
     let host = PairedHost::discover(address)?;
-    let response = host.request(forwarded_port.unwrap_or(host.companion_port()), "GET", "/v1/displays", &[], &[], 128 * 1024)?;
+    let response = host.request(
+        forwarded_port.unwrap_or(host.companion_port()),
+        "GET",
+        "/v1/displays",
+        &[],
+        &[],
+        128 * 1024,
+    )?;
+    require_success(&response)?;
+    parse_displays(&response.body)
+}
+
+pub(crate) fn displays_from_peer(
+    host: &PairedHost,
+    forwarded_port: Option<u16>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<NativeDisplay>, String> {
+    let response = host.request_cancellable(
+        forwarded_port.unwrap_or(host.companion_port()),
+        "GET",
+        "/v1/displays",
+        &[],
+        &[],
+        128 * 1024,
+        Instant::now() + HTTP_TIMEOUT,
+        cancel,
+    )?;
     require_success(&response)?;
     parse_displays(&response.body)
 }
@@ -681,8 +737,30 @@ fn idle(root: Node<'_, '_>, host_id: &str) -> Result<bool, String> {
 
 fn parse_displays(bytes: &[u8]) -> Result<Vec<NativeDisplay>, String> {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Size {
+        width: u32,
+        height: u32,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Mode {
+        width: u32,
+        height: u32,
+        fps: u16,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Inventory {
         displays: Vec<Display>,
+        #[serde(default)]
+        virtual_resolutions: Vec<Size>,
+        #[serde(default)]
+        virtual_refresh_rates: Vec<u16>,
+        #[serde(default)]
+        supports_display_scaling: Option<bool>,
+        #[serde(default)]
+        supports_window_gathering: Option<bool>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -691,12 +769,51 @@ fn parse_displays(bytes: &[u8]) -> Result<Vec<NativeDisplay>, String> {
         device_id: String,
         #[serde(default)]
         name: Option<String>,
+        #[serde(default)]
+        is_primary: bool,
+        #[serde(default)]
+        is_virtual: bool,
+        #[serde(default)]
+        supports_exclusive_capture: Option<bool>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        modes: Option<Vec<Mode>>,
+        #[serde(default)]
+        scale_percent: Option<u16>,
+        #[serde(default)]
+        scale_options: Option<Vec<u16>>,
     }
     let inventory: Inventory =
         serde_json::from_slice(bytes).map_err(|_| "Host 返回的屏幕数据无效。")?;
     if inventory.displays.is_empty() {
         return Err("Host 没有返回可用的屏幕。".into());
     }
+    let fallback_virtual_modes: Vec<crate::commands::DisplayMode> = {
+        let mut out = Vec::new();
+        for size in &inventory.virtual_resolutions {
+            if !(100..=99999).contains(&size.width) || !(100..=99999).contains(&size.height) {
+                continue;
+            }
+            for &fps in &inventory.virtual_refresh_rates {
+                if !(10..=480).contains(&fps) {
+                    continue;
+                }
+                out.push(crate::commands::DisplayMode {
+                    width: size.width,
+                    height: size.height,
+                    fps,
+                });
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    };
+    let supports_window_gathering = inventory.supports_window_gathering;
+    let supports_display_scaling = inventory.supports_display_scaling;
     let mut ids = HashSet::new();
     inventory
         .displays
@@ -710,9 +827,52 @@ fn parse_displays(bytes: &[u8]) -> Result<Vec<NativeDisplay>, String> {
                 .name
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| format!("Display {}", u64::from(display.capture_index) + 1));
+            let mut modes: Vec<crate::commands::DisplayMode> = display
+                .modes
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| {
+                    (100..=99999).contains(&m.width)
+                        && (100..=99999).contains(&m.height)
+                        && (10..=480).contains(&m.fps)
+                })
+                .map(|m| crate::commands::DisplayMode {
+                    width: m.width,
+                    height: m.height,
+                    fps: m.fps,
+                })
+                .collect();
+            modes.sort();
+            modes.dedup();
+            if modes.is_empty() && display.is_virtual {
+                modes = fallback_virtual_modes.clone();
+            }
+            let mut scale_options: Vec<u16> = display
+                .scale_options
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|v| (100..=500).contains(v))
+                .collect();
+            scale_options.sort();
+            scale_options.dedup();
+            let scale_percent = display.scale_percent.filter(|v| (100..=500).contains(v));
+            let (width, height) = match (display.width, display.height) {
+                (Some(w @ 100..=99999), Some(h @ 100..=99999)) => (Some(w), Some(h)),
+                _ => (None, None),
+            };
             Ok(NativeDisplay {
                 id: display.device_id,
                 name,
+                is_primary: display.is_primary,
+                is_virtual: display.is_virtual,
+                supports_exclusive_capture: display.supports_exclusive_capture,
+                width,
+                height,
+                modes,
+                scale_percent,
+                scale_options,
+                supports_window_gathering,
+                supports_display_scaling,
             })
         })
         .collect()
@@ -778,5 +938,60 @@ mod tests {
         assert_eq!(displays[0].name, "Display 3");
         let duplicate = br#"{"displays":[{"captureIndex":0,"deviceId":"A"},{"captureIndex":1,"deviceId":"a","name":"Screen"}]}"#;
         assert!(parse_displays(duplicate).is_err());
+    }
+
+    #[test]
+    fn preserves_rich_display_capabilities_and_virtual_fallback_modes() {
+        let payload = br#"{
+            "supportsWindowGathering": true,
+            "supportsDisplayScaling": false,
+            "virtualResolutions": [{"width": 2560, "height": 1440}],
+            "virtualRefreshRates": [60, 120],
+            "displays": [
+                {
+                    "captureIndex": 0,
+                    "deviceId": "phys-0",
+                    "name": "Primary Monitor",
+                    "isPrimary": true,
+                    "isVirtual": false,
+                    "width": 3840,
+                    "height": 2160,
+                    "scalePercent": 150,
+                    "scaleOptions": [150, 100, 200, 150],
+                    "modes": [
+                        {"width": 3840, "height": 2160, "fps": 120},
+                        {"width": 1920, "height": 1080, "fps": 60}
+                    ]
+                },
+                {
+                    "captureIndex": 1,
+                    "deviceId": "vdd-0",
+                    "name": "Virtual Screen",
+                    "isPrimary": false,
+                    "isVirtual": true,
+                    "supportsExclusiveCapture": true
+                }
+            ]
+        }"#;
+        let parsed = parse_displays(payload).unwrap();
+        assert_eq!(parsed.len(), 2);
+        let phys = &parsed[0];
+        assert!(phys.is_primary);
+        assert!(!phys.is_virtual);
+        assert_eq!(phys.width, Some(3840));
+        assert_eq!(phys.height, Some(2160));
+        assert_eq!(phys.scale_percent, Some(150));
+        assert_eq!(phys.scale_options, vec![100, 150, 200]);
+        assert_eq!(phys.modes.len(), 2);
+        assert_eq!(phys.supports_window_gathering, Some(true));
+        assert_eq!(phys.supports_display_scaling, Some(false));
+
+        let virt = &parsed[1];
+        assert!(virt.is_virtual);
+        assert_eq!(virt.supports_exclusive_capture, Some(true));
+        assert_eq!(virt.modes.len(), 2);
+        assert_eq!(virt.modes[0].width, 2560);
+        assert_eq!(virt.modes[0].fps, 60);
+        assert_eq!(virt.modes[1].fps, 120);
     }
 }

@@ -488,10 +488,13 @@ public class AddComputerManually extends ThemedActivity {
         View scan = findViewById(R.id.scanInvite);
         if (scan != null) {
             scan.setVisibility(getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY) ? View.VISIBLE : View.GONE);
-            scan.setOnClickListener(v -> startActivityForResult(
-                    new com.journeyapps.barcodescanner.ScanOptions().setDesiredBarcodeFormats("QR_CODE")
-                            .setCaptureActivity(com.limelight.piulink.InviteScanActivity.class)
-                            .setOrientationLocked(false).setBeepEnabled(false).setBarcodeImageEnabled(false).createScanIntent(this), 4726));
+            scan.setOnClickListener(v -> {
+                startActivityForResult(
+                        new com.journeyapps.barcodescanner.ScanOptions().setDesiredBarcodeFormats("QR_CODE")
+                                .setCaptureActivity(com.limelight.piulink.InviteScanActivity.class)
+                                .setOrientationLocked(false).setBeepEnabled(false).setBarcodeImageEnabled(false).createScanIntent(this), 4726);
+                com.limelight.piulink.PiuLinkTransitions.applyModalEnter(this);
+            });
         }
         requestOwnerButton = findViewById(R.id.requestOwner);
         requestOwnerButton.setOnClickListener(view ->
@@ -633,5 +636,11 @@ public class AddComputerManually extends ThemedActivity {
     private void showPasswordHelp(int message) {
         passwordHelp.setText(message == 0 ? R.string.access_password_hint : message);
         passwordHelp.setTextColor(ContextCompat.getColor(AddComputerManually.this, message == 0 ? R.color.piulink_text_secondary : R.color.piulink_danger));
+    }
+
+    @Override
+    public void finish() {
+        super.finish();
+        com.limelight.piulink.PiuLinkTransitions.applyBack(this);
     }
 }

@@ -124,17 +124,17 @@ impl ReconfigureControl {
         self.displays.lock().ok()?.take()
     }
 
-    fn publish_displays(&self, displays: Vec<Display>) {
+    pub(crate) fn publish_displays(&self, displays: Vec<Display>) {
         if let Ok(mut slot) = self.displays.lock() {
             *slot = Some(displays);
         }
     }
 
-    fn is_requested(&self) -> bool {
+    pub(crate) fn is_requested(&self) -> bool {
         self.state.load(Ordering::Acquire) == Self::REQUESTED
     }
 
-    fn set_ready(&self, ready: bool) {
+    pub(crate) fn set_ready(&self, ready: bool) {
         self.state.store(
             if ready { Self::READY } else { Self::IDLE },
             Ordering::Release,
@@ -401,16 +401,7 @@ fn run_stream(
         .map_err(PrepareError::message)
         .inspect_err(|err| log_failure(cancel, "connect.control", format!("lease_prepare: {err}")))?;
     if let Some(control) = request.reconfigure {
-        control.publish_displays(
-            inventory
-                .displays
-                .iter()
-                .map(|display| Display {
-                    device_id: display.device_id.clone(),
-                    name: display.name.clone(),
-                })
-                .collect(),
-        );
+        control.publish_displays(inventory.to_command_displays());
     }
     let outcome = playback(
         &player,
@@ -489,6 +480,7 @@ fn playback(
     if let Some(control) = reconfigure {
         control.set_ready(true);
     }
+    (request.on_progress)("串流已连接。");
 
     let stopped = AtomicBool::new(false);
     thread::scope(|scope| {

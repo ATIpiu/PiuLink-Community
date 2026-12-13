@@ -120,4 +120,10 @@ public class UpdateActivity extends ThemedActivity {
                 getString(android.R.string.ok), this::finish);
         return true;
     }
+
+    @Override
+    public void finish() {
+        super.finish();
+        com.limelight.piulink.PiuLinkTransitions.applyModalExit(this);
+    }
 }

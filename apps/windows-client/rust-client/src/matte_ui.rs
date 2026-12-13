@@ -38,11 +38,13 @@ use crate::commands::{
 };
 use crate::devices::routes::{self, HistoryEntry, RouteInfo, RouteKind};
 use crate::matte_icons::{Icon, IconKind, PiuLinkMark};
-use crate::matte_theme::PIULINK_THEME_CSS;
+use crate::matte_theme::{full_theme_css, MotionPreset, NavDirection};
+
+static FULL_MATTE_CSS: std::sync::LazyLock<String> = std::sync::LazyLock::new(full_theme_css);
 use crate::native_files::{FileReceiver, FileSession};
 use crate::settings::{self, AuthorizedDeviceSummary, LocalHostPoll, LocalHostSummary, UpdateRelease};
 use crate::ssh::{self, HostKeyPin, Profile as SshProfile, Session as SshSession, Store as SshStore};
-use crate::stream::ReconfigureControl;
+use crate::stream::{ReconfigureControl, RecoveryPeer};
 use crate::window::{files, qr_import, wide};
 
 const EMBEDDED_ICO: &[u8] = include_bytes!("../../../../assets/brand/exports/windows/piulink-host.ico");
@@ -92,7 +94,7 @@ enum NewConnTab {
     Manual,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ModalKind {
     None,
     NewConnection,
@@ -173,6 +175,7 @@ enum UiEvent {
         serial: u64,
         result: Result<Reply, String>,
     },
+    ReconfigureSaved(Result<Reply, String>),
     ActionFinished(u64, Result<Reply, String>),
     QrImported(Result<qr_import::Import, &'static str>),
     LocalHost {
@@ -233,7 +236,202 @@ enum UiEvent {
         device_key: String,
         codec_modes: Option<u32>,
         gamepad_modes: Vec<&'static str>,
+        displays: Option<Vec<Display>>,
     },
+}
+
+#[derive(Clone, Debug)]
+struct ActiveStreamTarget {
+    target: String,
+    app: Application,
+    privacy: bool,
+    route_id: Option<Uuid>,
+}
+
+enum PendingReconfigure {
+    Saving {
+        target: String,
+        stream: Arc<ReconfigureControl>,
+        cancel: Arc<AtomicBool>,
+    },
+    Stopping {
+        target: String,
+        settings: StreamSettings,
+        display: Option<String>,
+    },
+}
+
+const DEFAULT_RESOLUTIONS: &[&str] = &[
+    "1280x720",
+    "1920x1080",
+    "1920x1200",
+    "2560x1440",
+    "2560x1600",
+    "3440x1440",
+    "3840x2160",
+];
+const DEFAULT_FPS_OPTIONS: &[u16] = &[30, 60, 90, 120, 144, 165];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedDisplayCapabilities {
+    active_display: Option<Display>,
+    resolutions: Vec<String>,
+    fps_options: Vec<u16>,
+    scale_options: Vec<u16>,
+    supports_display_scaling: bool,
+    display_scaling_note: Option<&'static str>,
+    supports_window_gathering: bool,
+    window_gathering_note: Option<&'static str>,
+}
+
+fn parse_resolution_dims(value: &str) -> Option<(u32, u32)> {
+    let (w, h) = value.split_once('x')?;
+    Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+}
+
+fn resolve_display_capabilities(
+    displays: &[Display],
+    selected_display_id: Option<&str>,
+    privacy_enabled: bool,
+    current_resolution: &str,
+    current_fps: u16,
+    current_scale: u16,
+) -> ResolvedDisplayCapabilities {
+    let active_display = if displays.is_empty() {
+        None
+    } else if privacy_enabled {
+        displays
+            .iter()
+            .find(|d| d.is_virtual && d.supports_exclusive_capture.unwrap_or(true))
+            .cloned()
+    } else if let Some(id) = selected_display_id.filter(|s| !s.is_empty()) {
+        displays
+            .iter()
+            .find(|d| d.device_id.eq_ignore_ascii_case(id))
+            .cloned()
+    } else {
+        displays
+            .iter()
+            .find(|d| d.is_primary && !d.is_virtual)
+            .or_else(|| displays.iter().find(|d| !d.is_virtual))
+            .or_else(|| displays.first())
+            .cloned()
+    };
+
+    let mut resolutions: Vec<String> = if let Some(modes) = active_display
+        .as_ref()
+        .map(|d| &d.modes)
+        .filter(|m| !m.is_empty())
+    {
+        let mut dims: Vec<(u32, u32)> = modes.iter().map(|m| (m.width, m.height)).collect();
+        dims.sort();
+        dims.dedup();
+        dims.into_iter().map(|(w, h)| format!("{w}x{h}")).collect()
+    } else {
+        let mut list: Vec<String> = DEFAULT_RESOLUTIONS.iter().map(|s| (*s).to_string()).collect();
+        if let Some((Some(w), Some(h))) = active_display.as_ref().map(|d| (d.width, d.height)) {
+            let native = format!("{w}x{h}");
+            if !list.iter().any(|r| r == &native) {
+                list.push(native);
+            }
+        }
+        list
+    };
+    if !current_resolution.trim().is_empty() && !resolutions.iter().any(|r| r == current_resolution) {
+        resolutions.push(current_resolution.to_string());
+    }
+
+    let mut fps_options: Vec<u16> = if let Some(modes) = active_display
+        .as_ref()
+        .map(|d| &d.modes)
+        .filter(|m| !m.is_empty())
+    {
+        let matched: Vec<u16> = if let Some((w, h)) = parse_resolution_dims(current_resolution) {
+            let mut list: Vec<u16> = modes
+                .iter()
+                .filter(|m| m.width == w && m.height == h)
+                .map(|m| m.fps)
+                .collect();
+            list.sort();
+            list.dedup();
+            list
+        } else {
+            Vec::new()
+        };
+        if !matched.is_empty() {
+            matched
+        } else {
+            let mut all: Vec<u16> = modes.iter().map(|m| m.fps).collect();
+            all.sort();
+            all.dedup();
+            all
+        }
+    } else {
+        DEFAULT_FPS_OPTIONS.to_vec()
+    };
+    if current_fps > 0 && !fps_options.contains(&current_fps) {
+        fps_options.push(current_fps);
+        fps_options.sort();
+        fps_options.dedup();
+    }
+
+    let mut scale_options: Vec<u16> = vec![0];
+    if let Some(opts) = active_display
+        .as_ref()
+        .map(|d| &d.scale_options)
+        .filter(|o| !o.is_empty())
+    {
+        for &opt in opts {
+            if (100..=500).contains(&opt) && !scale_options.contains(&opt) {
+                scale_options.push(opt);
+            }
+        }
+    } else {
+        for opt in crate::profile_settings::StreamExtras::SCALES {
+            if opt != 0 && !scale_options.contains(&opt) {
+                scale_options.push(opt);
+            }
+        }
+    }
+    if current_scale > 0 && !scale_options.contains(&current_scale) {
+        scale_options.push(current_scale);
+    }
+    scale_options.sort();
+    scale_options.dedup();
+
+    let host_supports_scaling = active_display
+        .as_ref()
+        .and_then(|d| d.supports_display_scaling)
+        .or_else(|| displays.first().and_then(|d| d.supports_display_scaling));
+    let (supports_display_scaling, display_scaling_note) = if host_supports_scaling == Some(false) {
+        (false, Some("当前被控端未启用或不支持远程显示缩放"))
+    } else {
+        (true, None)
+    };
+
+    let host_supports_gathering = active_display
+        .as_ref()
+        .and_then(|d| d.supports_window_gathering)
+        .or_else(|| displays.first().and_then(|d| d.supports_window_gathering));
+    let effective_virtual = privacy_enabled || active_display.as_ref().is_some_and(|d| d.is_virtual);
+    let (supports_window_gathering, window_gathering_note) = if host_supports_gathering == Some(false) {
+        (false, Some("当前被控端不支持串流时自动归集窗口，请更新被控端"))
+    } else if effective_virtual {
+        (false, Some("虚拟屏 / 隐私屏模式不使用窗口归集"))
+    } else {
+        (true, None)
+    };
+
+    ResolvedDisplayCapabilities {
+        active_display,
+        resolutions,
+        fps_options,
+        scale_options,
+        supports_display_scaling,
+        display_scaling_note,
+        supports_window_gathering,
+        window_gathering_note,
+    }
 }
 
 #[derive(Clone)]
@@ -251,6 +449,8 @@ struct MatteUiState {
     apps_loading: bool,
     displays: Vec<Display>,
     displays_loading: bool,
+    displays_request_target: Option<String>,
+    host_displays: std::collections::HashMap<String, Vec<Display>>,
     history_entries: Vec<HistoryEntry>,
     device_routes: Vec<RouteInfo>,
     device_routes_fixed: bool,
@@ -268,6 +468,8 @@ struct MatteUiState {
     active_cancel: Option<Arc<AtomicBool>>,
     active_reconfigure: Option<Arc<ReconfigureControl>>,
     active_stream: Option<Arc<AtomicBool>>,
+    active_stream_dest: Option<ActiveStreamTarget>,
+    pending_reconfigure: Option<PendingReconfigure>,
     pending_prompt: Option<PendingPrompt>,
 
     // Add / Edit inputs
@@ -284,8 +486,11 @@ struct MatteUiState {
     edit_unlock_input: String,
     edit_error: String,
 
-    // Modal & Menu
+    // Modal, Navigation Motion & Menu
     modal: ModalKind,
+    nav_dir: NavDirection,
+    view_transition_gen: u64,
+    tab_transition_gen: u64,
     menu_open: bool,
     menu_pos: (f64, f64),
 
@@ -387,6 +592,8 @@ impl MatteUiState {
             apps_loading: false,
             displays: Vec::new(),
             displays_loading: false,
+            displays_request_target: None,
+            host_displays: std::collections::HashMap::new(),
             history_entries: Vec::new(),
             device_routes: Vec::new(),
             device_routes_fixed: false,
@@ -402,6 +609,8 @@ impl MatteUiState {
             active_cancel: None,
             active_reconfigure: None,
             active_stream: None,
+            active_stream_dest: None,
+            pending_reconfigure: None,
             pending_prompt: None,
             new_conn_tab: NewConnTab::Invite,
             new_invite_input: String::new(),
@@ -420,6 +629,9 @@ impl MatteUiState {
             } else {
                 ModalKind::None
             },
+            nav_dir: NavDirection::Forward,
+            view_transition_gen: 0,
+            tab_transition_gen: 0,
             menu_open: false,
             menu_pos: (560.0, 184.0),
             local_host: LocalHostSummary {
@@ -514,6 +726,7 @@ impl MatteUiState {
     }
 
     fn sync_draft_from_selected(&mut self) {
+        self.sync_active_stream_displays();
         if let Some(d) = self.selected_device().cloned() {
             self.draft_settings = d
                 .stream_settings
@@ -545,8 +758,131 @@ impl MatteUiState {
         self.ssh_connecting = false;
     }
 
+    fn modal_depth(modal: &ModalKind) -> u8 {
+        match modal {
+            ModalKind::None => 0,
+            ModalKind::Settings
+            | ModalKind::Apps
+            | ModalKind::Displays
+            | ModalKind::Ssh
+            | ModalKind::Transfer
+            | ModalKind::NewConnection
+            | ModalKind::Discovered
+            | ModalKind::About
+            | ModalKind::HostInviteQr => 1,
+            ModalKind::EditDevice
+            | ModalKind::UnlockCredential
+            | ModalKind::RemoveDeviceConfirm
+            | ModalKind::AuthPrompt
+            | ModalKind::DeviceRoutes
+            | ModalKind::HistoryRoutes { .. } => 2,
+        }
+    }
+
+    fn is_page_modal(modal: &ModalKind) -> bool {
+        matches!(
+            modal,
+            ModalKind::Settings
+                | ModalKind::Apps
+                | ModalKind::Displays
+                | ModalKind::Ssh
+                | ModalKind::Transfer
+        )
+    }
+
+    fn navigate_to_modal(&mut self, next: ModalKind) {
+        if self.modal == next {
+            return;
+        }
+        let cur_depth = Self::modal_depth(&self.modal);
+        let next_depth = Self::modal_depth(&next);
+        self.nav_dir = if next == ModalKind::None || next_depth < cur_depth {
+            NavDirection::Back
+        } else {
+            NavDirection::Forward
+        };
+        self.modal = next;
+        self.view_transition_gen = self.view_transition_gen.wrapping_add(1);
+    }
+
+    fn navigate_back_home(&mut self) {
+        self.navigate_to_modal(ModalKind::None);
+    }
+
+    fn set_settings_scope(&mut self, scope: SettingsScope) {
+        if self.settings_scope != scope {
+            self.nav_dir = match scope {
+                SettingsScope::Host => NavDirection::Forward,
+                SettingsScope::Client => NavDirection::Back,
+            };
+            self.settings_scope = scope;
+            self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
+        }
+    }
+
+    fn set_settings_tab(&mut self, tab: SettingsTab) {
+        if self.settings_tab != tab {
+            self.settings_tab = tab;
+            self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
+        }
+    }
+
+    fn set_host_tab(&mut self, tab: HostSettingsTab) {
+        if self.host_tab != tab {
+            self.host_tab = tab;
+            self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
+        }
+    }
+
+    fn set_new_conn_tab(&mut self, tab: NewConnTab) {
+        if self.new_conn_tab != tab {
+            self.new_conn_tab = tab;
+            self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
+        }
+    }
+
+    fn set_app_filter(&mut self, filter: AppFilter) {
+        if self.app_filter != filter {
+            self.app_filter = filter;
+            self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
+        }
+    }
+
+    fn root_classes(&self) -> String {
+        let mut classes = Vec::with_capacity(3);
+        if self.reduced_motion {
+            classes.push("p-reduced-motion");
+            classes.push("pl-reduced-motion");
+        }
+        if !self.transparent {
+            classes.push("p-solid");
+        }
+        classes.join(" ")
+    }
+
+    fn home_page_class(&self) -> &'static str {
+        if self.modal == ModalKind::None
+            && self.view_transition_gen > 0
+            && self.nav_dir == NavDirection::Back
+        {
+            NavDirection::Back.page_class()
+        } else {
+            ""
+        }
+    }
+
+    fn active_modal_motion_class(&self) -> &'static str {
+        if self.modal == ModalKind::None {
+            ""
+        } else if Self::is_page_modal(&self.modal) {
+            self.nav_dir.page_class()
+        } else {
+            MotionPreset::Modal.class_name()
+        }
+    }
+
     fn open_ssh_device(&mut self, target: &str) -> bool {
-        self.modal = ModalKind::Ssh;
+        self.navigate_to_modal(ModalKind::Ssh);
         if self.ssh_device == target {
             return false;
         }
@@ -579,12 +915,187 @@ impl MatteUiState {
         self.receiver_request.as_ref().is_some_and(|current| Arc::ptr_eq(current, request))
     }
 
+    fn is_streaming_selected_device(&self) -> bool {
+        let selected = self.selected_device().map(|d| d.target());
+        self.active_stream_dest
+            .as_ref()
+            .is_some_and(|dest| selected == Some(dest.target.as_str()))
+            && self.active_reconfigure.is_some()
+    }
+
+    fn is_active_stream_ready(&self) -> bool {
+        self.active_reconfigure
+            .as_ref()
+            .is_some_and(|ctrl| ctrl.is_ready())
+    }
+
+    fn can_reconfigure_active_stream(&self) -> bool {
+        self.is_streaming_selected_device()
+            && self.pending_reconfigure.is_none()
+            && !self
+                .active_cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            && self.is_active_stream_ready()
+    }
+
+    fn sync_active_stream_displays(&mut self) -> bool {
+        let Some(displays) = self
+            .active_reconfigure
+            .as_ref()
+            .and_then(|ctrl| ctrl.take_displays())
+        else {
+            return false;
+        };
+        if let Some(target) = self
+            .active_stream_dest
+            .as_ref()
+            .map(|dest| dest.target.clone())
+        {
+            let selected_matches = self
+                .selected_device()
+                .is_some_and(|d| d.target() == target);
+            self.host_displays.insert(target, displays.clone());
+            if selected_matches {
+                self.displays = displays;
+            }
+        } else {
+            self.displays = displays;
+        }
+        true
+    }
+
+    fn displays_for_selected(&self) -> &[Display] {
+        if let Some(target) = self.selected_device().map(|d| d.target()) {
+            if let Some(list) = self.host_displays.get(target) {
+                return list.as_slice();
+            }
+        }
+        if self.host_displays.is_empty() {
+            self.displays.as_slice()
+        } else {
+            &[]
+        }
+    }
+
+    fn begin_reconfigure_save(
+        &mut self,
+    ) -> Option<(String, StreamSettings, Option<String>, Arc<AtomicBool>)> {
+        if !self.can_reconfigure_active_stream() {
+            return None;
+        }
+        let target = self.active_stream_dest.as_ref()?.target.clone();
+        let stream = self.active_reconfigure.as_ref()?.clone();
+        let settings = self.draft_settings.clone();
+        let display = self.draft_display.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.pending_reconfigure = Some(PendingReconfigure::Saving {
+            target: target.clone(),
+            stream,
+            cancel: cancel.clone(),
+        });
+        Some((target, settings, display, cancel))
+    }
+
+    fn finish_reconfigure_save(&mut self, result: Result<Reply, String>) -> String {
+        let Some(PendingReconfigure::Saving {
+            target,
+            stream,
+            cancel,
+        }) = self
+            .pending_reconfigure
+            .take_if(|phase| matches!(phase, PendingReconfigure::Saving { .. }))
+        else {
+            return String::new();
+        };
+        match result {
+            Ok(Reply::Configured(device)) if device.target() == target => {
+                let settings = device.stream_settings.clone();
+                let display = device.display_id.clone();
+                if let Some(entry) = self.devices.iter_mut().find(|d| d.id == device.id) {
+                    *entry = device;
+                }
+                self.sync_draft_from_selected();
+                let stream_matches = self
+                    .active_stream_dest
+                    .as_ref()
+                    .is_some_and(|dest| dest.target == target)
+                    && self
+                        .selected_device()
+                        .is_some_and(|d| d.target() == target)
+                    && self
+                        .active_reconfigure
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &stream));
+                let not_cancelled = !cancel.load(Ordering::Acquire)
+                    && !self
+                        .active_cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire));
+                if let Some(settings) =
+                    settings.filter(|_| not_cancelled && stream_matches && stream.request_stop())
+                {
+                    self.pending_reconfigure = Some(PendingReconfigure::Stopping {
+                        target,
+                        settings,
+                        display,
+                    });
+                    self.connection_text = "已保存设置，正在关闭当前串流并等待主机恢复…".to_string();
+                    "已保存设置，正在关闭当前串流并等待主机恢复…".to_string()
+                } else {
+                    "已保存设置，下次手动连接时生效。".to_string()
+                }
+            }
+            Ok(Reply::Cancelled) => "已取消应用设置。".to_string(),
+            Err(error) => error,
+            _ => "未收到该设备的设置保存确认。".to_string(),
+        }
+    }
+
+    fn take_pending_reconfigure_restart(
+        &mut self,
+        dest: Option<ActiveStreamTarget>,
+        peer: &RecoveryPeer,
+        cancelled: bool,
+    ) -> Option<(ActiveStreamTarget, StreamSettings, Option<String>)> {
+        let PendingReconfigure::Stopping {
+            target,
+            settings,
+            display,
+        } = self
+            .pending_reconfigure
+            .take_if(|phase| matches!(phase, PendingReconfigure::Stopping { .. }))?
+        else {
+            return None;
+        };
+        if cancelled {
+            return None;
+        }
+        let mut dest = dest?;
+        if dest.target != target
+            || !self
+                .selected_device()
+                .is_some_and(|d| d.target() == dest.target)
+        {
+            return None;
+        }
+        dest.app.id = peer.app_id().or(dest.app.id);
+        Some((dest, settings, display))
+    }
+
     fn cancel_active_work(&mut self) {
         self.connect_serial = self.connect_serial.wrapping_add(1);
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
+        match self.pending_reconfigure.take() {
+            Some(PendingReconfigure::Saving { cancel, .. }) => {
+                cancel.store(true, Ordering::Release);
+            }
+            Some(PendingReconfigure::Stopping { .. }) | None => {}
+        }
         self.active_reconfigure = None;
+        self.active_stream_dest = None;
         self.pending_prompt = None;
         self.connecting = false;
         self.busy = false;
@@ -592,6 +1103,7 @@ impl MatteUiState {
         self.connection_text.clear();
         self.apps_loading = false;
         self.displays_loading = false;
+        self.displays_request_target = None;
     }
 }
 
@@ -968,13 +1480,14 @@ fn effective_host_action_password(s: &MatteUiState) -> Zeroizing<String> {
 fn open_diagnostics_upload(mut state: Signal<MatteUiState>, prefill_error: String) {
     let (desc, exe, tx) = {
         let mut st = state.write();
-        st.settings_tab = SettingsTab::Diagnostics;
+        st.set_settings_scope(SettingsScope::Client);
+        st.set_settings_tab(SettingsTab::Diagnostics);
         st.diag_confirm_open = false;
         st.diag_result.clear();
         if st.diag_desc.trim().is_empty() && !prefill_error.trim().is_empty() {
             st.diag_desc = prefill_error.chars().take(180).collect();
         }
-        st.modal = ModalKind::Settings;
+        st.navigate_to_modal(ModalKind::Settings);
         if st.diag_busy {
             return;
         }
@@ -1129,6 +1642,7 @@ fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
     std::thread::spawn(move || {
         let cancel = AtomicBool::new(false);
         let route = crate::devices::routes::resolve_for_stream(&device_key, &cancel).ok();
+        let mut probed_displays: Option<Vec<Display>> = None;
         let gamepad_modes = route.as_ref().and_then(|route| {
             let discovered;
             let peer = if let Some(peer) = &route.paired_peer { peer } else {
@@ -1137,6 +1651,13 @@ fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
                 ).ok()?;
                 &discovered
             };
+            let forwarded = route
+                .tunnel
+                .as_ref()
+                .and_then(crate::invite::Route::forwarded_companion_port);
+            if let Ok(list) = crate::native_session::displays_from_peer(peer, forwarded, Some(&cancel)) {
+                probed_displays = Some(list.into_iter().map(Display::from).collect());
+            }
             crate::stream::launch::gamepad_modes(peer, &cancel).ok()
         }).unwrap_or_default();
         let codec_modes = route.and_then(|route| {
@@ -1162,6 +1683,7 @@ fn spawn_probe_host_codecs(state: Signal<MatteUiState>) {
             device_key,
             codec_modes,
             gamepad_modes,
+            displays: probed_displays,
         });
     });
 }
@@ -1198,35 +1720,83 @@ fn persist_draft_settings(mut state: Signal<MatteUiState>) {
     });
 }
 
+fn apply_active_stream_reconfigure(mut state: Signal<MatteUiState>) {
+    let Some((target, settings, display, cancel)) = state.write().begin_reconfigure_save() else {
+        return;
+    };
+    let mut defaults = settings.clone();
+    defaults.extras.host_gamepad.clear();
+    defaults.extras.microphone_backend.clear();
+    let _ = crate::devices::save_default_stream_settings(&defaults);
+    announce(state, "正在保存连接设置…");
+    let tx = state.read().tx.clone();
+    std::thread::spawn(move || {
+        let result = crate::devices::handle(Action::Configure(target, settings, display), &cancel);
+        let _ = tx.send(UiEvent::ReconfigureSaved(result));
+    });
+}
+
 fn start_stream(
+    state: Signal<MatteUiState>,
+    target: String,
+    app: String,
+    app_id: Option<u32>,
+    route_id: Option<Uuid>,
+) {
+    start_stream_inner(state, target, app, app_id, route_id, None, None, None, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_stream_inner(
     mut state: Signal<MatteUiState>,
     target: String,
     app: String,
     app_id: Option<u32>,
     route_id: Option<Uuid>,
+    privacy_override: Option<bool>,
+    settings_override: Option<StreamSettings>,
+    display_override: Option<Option<String>>,
+    reconfigure_from: Option<RecoveryPeer>,
 ) {
     let mut s = state.write();
     if s.busy || s.active_stream.as_ref().is_some_and(|running| running.load(Ordering::Acquire)) {
         return;
     }
     let dev = s.devices.iter().find(|d| d.target() == target).cloned();
-    let settings = dev
-        .as_ref()
-        .and_then(|d| d.stream_settings.clone())
-        .unwrap_or_else(crate::devices::load_default_stream_settings);
-    let display = dev.and_then(|d| d.display_id);
-    let privacy = s.privacy_target.as_deref() == Some(target.as_str());
+    let settings = settings_override.unwrap_or_else(|| {
+        dev.as_ref()
+            .and_then(|d| d.stream_settings.clone())
+            .unwrap_or_else(crate::devices::load_default_stream_settings)
+    });
+    let display = display_override.unwrap_or_else(|| dev.and_then(|d| d.display_id));
+    let privacy = privacy_override
+        .unwrap_or_else(|| s.privacy_target.as_deref() == Some(target.as_str()));
     let cancel = Arc::new(AtomicBool::new(false));
     let reconfigure = Arc::new(ReconfigureControl::default());
     let stream_running = Arc::new(AtomicBool::new(true));
+    let is_reconfigure = reconfigure_from.is_some();
     s.active_cancel = Some(cancel.clone());
     s.active_reconfigure = Some(reconfigure.clone());
     s.active_stream = Some(stream_running.clone());
+    s.active_stream_dest = Some(ActiveStreamTarget {
+        target: target.clone(),
+        app: Application {
+            id: app_id,
+            name: app.clone(),
+        },
+        privacy,
+        route_id,
+    });
+    s.pending_reconfigure = None;
     s.busy = true;
     s.connecting = true;
     s.connect_serial = s.connect_serial.wrapping_add(1);
     s.progress = 0.16;
-    s.connection_text = "正在查找可用连接线路…".to_string();
+    s.connection_text = if is_reconfigure {
+        "正在用新设置重新连接…".to_string()
+    } else {
+        "正在查找可用连接线路…".to_string()
+    };
     s.error.clear();
     s.modal = ModalKind::None;
     s.menu_open = false;
@@ -1253,7 +1823,7 @@ fn start_stream(
                 display,
                 settings,
                 privacy,
-                reconfigure_from: None,
+                reconfigure_from,
                 reconfigure,
             },
             &cancel,
@@ -1279,12 +1849,16 @@ fn spawn_action(mut state: Signal<MatteUiState>, action: Action, status_msg: &st
             return;
         }
         let is_apps = matches!(action, Action::Apps(_));
-        let is_displays = matches!(action, Action::Displays(_));
+        let displays_target = match &action {
+            Action::Displays(target) => Some(target.clone()),
+            _ => None,
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         s.active_cancel = Some(cancel.clone());
         s.busy = true;
         s.apps_loading = is_apps;
-        s.displays_loading = is_displays;
+        s.displays_loading = displays_target.is_some();
+        s.displays_request_target = displays_target;
         s.error.clear();
         s.connection_text = status_msg.to_string();
         s.connect_serial = s.connect_serial.wrapping_add(1);
@@ -1373,9 +1947,9 @@ fn App() -> Element {
                             let mut s = state.write();
                             // A pending authentication choice must stay visible until the user answers it.
                             if s.pending_prompt.is_none() {
-                                s.settings_scope = SettingsScope::Host;
-                                s.host_tab = HostSettingsTab::Security;
-                                s.modal = ModalKind::Settings;
+                                s.set_settings_scope(SettingsScope::Host);
+                                s.set_host_tab(HostSettingsTab::Security);
+                                s.navigate_to_modal(ModalKind::Settings);
                                 s.menu_open = false;
                                 drop(s);
                                 spawn_load_authorized_devices(state);
@@ -1441,18 +2015,28 @@ fn App() -> Element {
                             } else {
                                 let mut s = state.write();
                                 s.pending_prompt = Some(pending);
-                                s.modal = ModalKind::AuthPrompt;
+                                s.navigate_to_modal(ModalKind::AuthPrompt);
                             }
                         }
                         UiEvent::Status(serial, msg) => {
                             let mut s = state.write();
                             if s.connect_serial == serial && s.connecting {
-                                s.connection_text = msg;
-                                s.progress = (s.progress + 0.14).min(0.9);
+                                s.sync_active_stream_displays();
+                                if s.is_active_stream_ready() {
+                                    s.progress = 1.0;
+                                    s.connection_text = msg;
+                                } else {
+                                    s.connection_text = msg;
+                                    s.progress = (s.progress + 0.14).min(0.9);
+                                }
                             }
                         }
                         UiEvent::Activity(updated) => {
                             let mut s = state.write();
+                            s.sync_active_stream_displays();
+                            if s.is_active_stream_ready() {
+                                s.progress = 1.0;
+                            }
                             if let Some(id) = updated.id.as_deref() {
                                 if let Some(existing) =
                                     s.devices.iter_mut().find(|d| d.id.as_deref() == Some(id))
@@ -1463,6 +2047,12 @@ fn App() -> Element {
                                 }
                             }
                         }
+                        UiEvent::ReconfigureSaved(result) => {
+                            let message = state.write().finish_reconfigure_save(result);
+                            if !message.is_empty() {
+                                announce(state, message);
+                            }
+                        }
                         UiEvent::StreamFinished { serial, result } => {
                             let is_current = state.read().connect_serial == serial;
                             if !is_current {
@@ -1470,14 +2060,20 @@ fn App() -> Element {
                             }
                             let mut route_retry: Option<(Uuid, String)> = None;
                             let mut notice: Option<String> = None;
+                            let mut restart: Option<(ActiveStreamTarget, StreamSettings, Option<String>, RecoveryPeer)> = None;
                             {
                                 let mut s = state.write();
+                                let was_cancelled = s
+                                    .active_cancel
+                                    .as_ref()
+                                    .is_some_and(|flag| flag.load(Ordering::Acquire));
+                                let finished_dest = s.active_stream_dest.take();
                                 s.active_cancel = None;
                                 s.active_reconfigure = None;
                                 s.active_stream = None;
                                 s.pending_prompt = None;
                                 if s.modal == ModalKind::AuthPrompt {
-                                    s.modal = ModalKind::None;
+                                    s.navigate_back_home();
                                 }
                                 s.busy = false;
                                 s.connecting = false;
@@ -1485,15 +2081,28 @@ fn App() -> Element {
                                 s.connection_text.clear();
                                 match result {
                                     Ok(Reply::StreamClosed) => {
+                                        s.pending_reconfigure = None;
                                         notice = Some("串流会话已结束".to_string());
                                     }
-                                    Ok(Reply::StreamReadyToReconfigure(_)) => {
-                                        notice = Some("串流配置已更新，请重新连接".to_string());
+                                    Ok(Reply::StreamReadyToReconfigure(peer)) => {
+                                        if let Some((dest, settings, display)) = s
+                                            .take_pending_reconfigure_restart(
+                                                finished_dest,
+                                                &peer,
+                                                was_cancelled,
+                                            )
+                                        {
+                                            restart = Some((dest, settings, display, peer));
+                                        } else {
+                                            notice = Some("串流配置已更新，请重新连接".to_string());
+                                        }
                                     }
                                     Ok(Reply::Cancelled) => {
+                                        s.pending_reconfigure = None;
                                         notice = Some("已取消连接".to_string());
                                     }
                                     Ok(Reply::StreamRouteUnavailable(reason)) => {
+                                        s.pending_reconfigure = None;
                                         let log_detail = reason.clone();
                                         std::thread::spawn(move || {
                                             settings::record_event_detail("connect.stream", log_detail);
@@ -1509,13 +2118,17 @@ fn App() -> Element {
                                         }
                                     }
                                     Ok(Reply::StreamInterrupted(_)) => {
+                                        s.pending_reconfigure = None;
                                         std::thread::spawn(move || {
                                             settings::record_event_detail("connect.stream", "stream interrupted");
                                         });
                                         s.error = "远端串流已中断".to_string();
                                     }
-                                    Ok(_) => {}
+                                    Ok(_) => {
+                                        s.pending_reconfigure = None;
+                                    }
                                     Err(err) => {
+                                        s.pending_reconfigure = None;
                                         let log_detail = err.clone();
                                         std::thread::spawn(move || {
                                             settings::record_event_detail("connect.stream", log_detail);
@@ -1524,14 +2137,28 @@ fn App() -> Element {
                                     }
                                 }
                             }
+                            if let Some((dest, settings, display, peer)) = restart {
+                                start_stream_inner(
+                                    state,
+                                    dest.target,
+                                    dest.app.name,
+                                    dest.app.id,
+                                    dest.route_id,
+                                    Some(dest.privacy),
+                                    Some(settings),
+                                    Some(display),
+                                    Some(peer),
+                                );
+                                continue;
+                            }
                             if let Some((pid, reason)) = route_retry {
                                 if let Ok(entries) = routes::connection_history(Some(pid)) {
                                     let mut s = state.write();
                                     s.history_entries = entries;
-                                    s.modal = ModalKind::HistoryRoutes {
+                                    s.navigate_to_modal(ModalKind::HistoryRoutes {
                                         profile_filter: Some(pid),
                                         retry_reason: Some(reason),
-                                    };
+                                    });
                                 } else {
                                     state.write().error = reason;
                                 }
@@ -1558,7 +2185,7 @@ fn App() -> Element {
                                     }
                                     Ok(Reply::Discovered(found)) => {
                                         s.discovered = found;
-                                        s.modal = ModalKind::Discovered;
+                                        s.navigate_to_modal(ModalKind::Discovered);
                                     }
                                     Ok(Reply::Saved(device)) => {
                                         let target = device.target().to_owned();
@@ -1579,7 +2206,7 @@ fn App() -> Element {
                                         s.new_addr_error.clear();
                                         s.edit_error.clear();
                                         clear_host_passwords(&mut s);
-                                        s.modal = ModalKind::None;
+                                        s.navigate_back_home();
                                         refresh_devices = true;
                                         toast_msg = Some("设备已保存".to_string());
                                     }
@@ -1601,14 +2228,14 @@ fn App() -> Element {
                                             .map(|d| d.target().to_owned())
                                             .unwrap_or_default();
                                         s.sync_draft_from_selected();
-                                        s.modal = ModalKind::None;
+                                        s.navigate_back_home();
                                         refresh_devices = true;
                                         toast_msg = Some("已移除设备".to_string());
                                     }
                                     Ok(Reply::Apps { host_id, items }) => {
                                         s.app_host_id = Some(host_id);
                                         s.apps = items;
-                                        s.modal = ModalKind::Apps;
+                                        s.navigate_to_modal(ModalKind::Apps);
                                     }
                                     Ok(Reply::AppFavoriteSaved { device, favorite }) => {
                                         if let Some(entry) =
@@ -1623,8 +2250,15 @@ fn App() -> Element {
                                         });
                                     }
                                     Ok(Reply::Displays(displays)) => {
+                                        let req_target = s
+                                            .displays_request_target
+                                            .take()
+                                            .or_else(|| s.selected_device().map(|d| d.target().to_owned()));
+                                        if let Some(target) = req_target {
+                                            s.host_displays.insert(target, displays.clone());
+                                        }
                                         s.displays = displays;
-                                        s.modal = ModalKind::Displays;
+                                        s.navigate_to_modal(ModalKind::Displays);
                                     }
                                     Ok(Reply::Woken) => {
                                         toast_msg = Some("已发送网络唤醒魔术包".to_string());
@@ -1919,16 +2553,23 @@ fn App() -> Element {
                             device_key,
                             codec_modes,
                             gamepad_modes,
+                            displays,
                         } => {
                             let mut should_persist = false;
                             {
                                 let mut s = state.write();
                                 s.host_gamepad_modes.insert(device_key.clone(), gamepad_modes);
+                                let is_selected = s
+                                    .selected_device()
+                                    .is_some_and(|d| d.target() == device_key);
+                                if let Some(list) = displays {
+                                    s.host_displays.insert(device_key.clone(), list.clone());
+                                    if is_selected {
+                                        s.displays = list;
+                                    }
+                                }
                                 if let Some(modes) = codec_modes {
                                     s.host_codec_modes.insert(device_key.clone(), modes);
-                                    let is_selected = s
-                                        .selected_device()
-                                        .is_some_and(|d| d.target() == device_key);
                                     if is_selected {
                                         let allowed = available_video_codecs(Some(modes));
                                         if !allowed.contains(&s.draft_settings.video_codec.as_str()) {
@@ -2013,11 +2654,12 @@ fn App() -> Element {
     });
 
     let s = state.read();
-    let root_classes = format!(
-        "{}{}",
-        if s.reduced_motion { "p-reduced-motion " } else { "" },
-        if !s.transparent { "p-solid" } else { "" }
-    );
+    let root_classes = s.root_classes();
+    let home_class = s.home_page_class();
+    let nav_dir_attr = match s.nav_dir {
+        NavDirection::Forward => "forward",
+        NavDirection::Back => "back",
+    };
     let data_piu_theme = match s.matte_theme {
         settings::MatteTheme::Light => "light",
         settings::MatteTheme::Dark => "dark",
@@ -2040,11 +2682,12 @@ fn App() -> Element {
     let menu_open = s.menu_open;
     let toast = s.toast.clone();
     let toast_visible = s.toast_visible;
+    let toast_serial = s.toast_serial;
     let approval_pending = s.local_host.approval_id.is_some();
     drop(s);
 
     rsx! {
-        style { "{PIULINK_THEME_CSS}" }
+        style { "{*FULL_MATTE_CSS}" }
         div {
             id: "piulink-demo",
             class: "{root_classes}",
@@ -2067,10 +2710,10 @@ fn App() -> Element {
                             if st.modal == ModalKind::AuthPrompt {
                                 st.pending_prompt = None;
                             }
-                            if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt) {
+                            if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt | ModalKind::UnlockCredential) {
                                 clear_host_passwords(&mut st);
                             }
-                            st.modal = ModalKind::None;
+                            st.navigate_back_home();
                         }
                         if was_settings {
                             persist_draft_settings(state);
@@ -2110,7 +2753,7 @@ fn App() -> Element {
                                     e.stop_propagation();
                                     let mut st = state.write();
                                     st.menu_open = false;
-                                    st.modal = ModalKind::About;
+                                    st.navigate_to_modal(ModalKind::About);
                                 },
                                 span { class: "p-brand-icon",
                                     PiuLinkMark { size: 17 }
@@ -2135,7 +2778,7 @@ fn App() -> Element {
                                         let mut st = state.write();
                                         st.new_addr_error.clear();
                                         st.menu_open = false;
-                                        st.modal = ModalKind::NewConnection;
+                                        st.navigate_to_modal(ModalKind::NewConnection);
                                     },
                                     Icon { kind: IconKind::Plus, size: 15 }
                                     span { "新连接" }
@@ -2151,8 +2794,9 @@ fn App() -> Element {
                                                 let mut st = state.write();
                                                 st.menu_open = false;
                                                 st.sync_draft_from_selected();
-                                                st.settings_tab = SettingsTab::Stream;
-                                                st.modal = ModalKind::Settings;
+                                                st.set_settings_scope(SettingsScope::Client);
+                                                st.set_settings_tab(SettingsTab::Stream);
+                                                st.navigate_to_modal(ModalKind::Settings);
                                             }
                                             spawn_probe_host_codecs(state);
                                         },
@@ -2169,9 +2813,9 @@ fn App() -> Element {
                                                     let mut st = state.write();
                                                     st.menu_open = false;
                                                     st.sync_draft_from_selected();
-                                                    st.settings_scope = SettingsScope::Client;
-                                                    st.settings_tab = SettingsTab::Stream;
-                                                    st.modal = ModalKind::Settings;
+                                                    st.set_settings_scope(SettingsScope::Client);
+                                                    st.set_settings_tab(SettingsTab::Stream);
+                                                    st.navigate_to_modal(ModalKind::Settings);
                                                 }
                                                 spawn_probe_host_codecs(state);
                                             },
@@ -2188,11 +2832,11 @@ fn App() -> Element {
                                                 {
                                                     let mut st = state.write();
                                                     st.menu_open = false;
-                                                    st.settings_scope = SettingsScope::Host;
+                                                    st.set_settings_scope(SettingsScope::Host);
                                                     st.auth_devices_error.clear();
                                                     st.host_pwd_error.clear();
                                                     st.host_port_error.clear();
-                                                    st.modal = ModalKind::Settings;
+                                                    st.navigate_to_modal(ModalKind::Settings);
                                                 }
                                                 spawn_load_authorized_devices(state);
                                                 spawn_load_host_languages(state);
@@ -2244,7 +2888,10 @@ fn App() -> Element {
                         }
                     }
 
-                    main { id: "p-home",
+                    main {
+                        id: "p-home",
+                        class: "{home_class}",
+                        "data-nav-dir": "{nav_dir_attr}",
                         HomeContent { state }
                         HomeFooterBar { state }
                         div { class: "p-home-skill-hint",
@@ -2268,8 +2915,9 @@ fn App() -> Element {
                     }
 
                     div {
+                        key: "toast-{toast_serial}",
                         id: "p-toast",
-                        class: if toast_visible { "is-visible" } else { "" },
+                        class: if toast_visible { "is-visible pl-toast" } else { "" },
                         role: "status",
                         "aria-live": "polite",
                         hidden: !toast_visible,
@@ -2309,6 +2957,7 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
         })
         .unwrap_or_default();
     let connecting = s.connecting;
+    let streaming_ready = s.is_streaming_selected_device() && s.is_active_stream_ready();
     let busy = s.busy;
     let progress = s.progress;
     let connection_text = s.connection_text.clone();
@@ -2374,14 +3023,18 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                             h1 { "{d.name}" }
                                             if connecting {
                                                 p { class: "p-connect-status",
-                                                    "正在通过加密通道启动 PiuLink 串流，可随时取消"
+                                                    if streaming_ready {
+                                                        "串流已连接，可在「设置」中调整画质并应用重连"
+                                                    } else {
+                                                        "正在通过加密通道启动 PiuLink 串流，可随时取消"
+                                                    }
                                                 }
                                             }
                                             div { class: "p-connect-row",
                                                 button {
                                                     r#type: "button",
                                                     id: "p-connect-main",
-                                                    class: "p-btn p-primary p-connect-button",
+                                                    class: "p-btn p-primary p-connect-button pl-interactive",
                                                     disabled: busy,
                                                     title: String::from(if busy { "当前有连接或操作正在进行" } else { "开始桌面串流" }),
                                                     onclick: move |_| {
@@ -2406,9 +3059,9 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                         class: "p-btn p-ghost p-cancel",
                                                         onclick: move |_| {
                                                             state.write().cancel_active_work();
-                                                            announce(state, "已取消当前操作");
+                                                            announce(state, if streaming_ready { "正在断开当前串流" } else { "已取消当前操作" });
                                                         },
-                                                        "取消"
+                                                        if streaming_ready { "断开串流" } else { "取消" }
                                                     }
                                                 }
                                             }
@@ -2435,10 +3088,10 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                                                         if let Ok(entries) = routes::connection_history(Some(pid)) {
                                                                             let mut st = state.write();
                                                                             st.history_entries = entries;
-                                                                            st.modal = ModalKind::HistoryRoutes {
+                                                                            st.navigate_to_modal(ModalKind::HistoryRoutes {
                                                                                 profile_filter: Some(pid),
                                                                                 retry_reason: None,
-                                                                            };
+                                                                            });
                                                                         }
                                                                     },
                                                                     "历史线路"
@@ -2474,7 +3127,7 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                     onclick: move |_| {
                                         let mut st = state.write();
                                         st.new_addr_error.clear();
-                                        st.modal = ModalKind::NewConnection;
+                                        st.navigate_to_modal(ModalKind::NewConnection);
                                     },
                                     Icon { kind: IconKind::Plus, size: 16 }
                                     span { "新建连接" }
@@ -2485,7 +3138,7 @@ fn HomeContent(mut state: Signal<MatteUiState>) -> Element {
                                     onclick: move |_| {
                                         let mut st = state.write();
                                         st.discovered.clear();
-                                        st.modal = ModalKind::Discovered;
+                                        st.navigate_to_modal(ModalKind::Discovered);
                                         drop(st);
                                         spawn_action(state, Action::Discover, "正在搜索附近电脑…");
                                     },
@@ -2686,7 +3339,7 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                             onclick: move |_| {
                                 let mut st = state.write();
                                 st.invite_copied = false;
-                                st.modal = ModalKind::HostInviteQr;
+                                st.navigate_to_modal(ModalKind::HostInviteQr);
                             },
                             Icon { kind: IconKind::QrCode, size: 15 }
                             span { "查看邀请" }
@@ -2707,7 +3360,7 @@ fn HomeHostCard(mut state: Signal<MatteUiState>) -> Element {
                             st.auth_devices_error.clear();
                             st.host_pwd_error.clear();
                             st.host_port_error.clear();
-                            st.modal = ModalKind::Settings;
+                            st.navigate_to_modal(ModalKind::Settings);
                         }
                         spawn_load_authorized_devices(state);
                         spawn_load_host_languages(state);
@@ -2764,7 +3417,7 @@ fn HomeFooterBar(mut state: Signal<MatteUiState>) -> Element {
                     onclick: move |_| {
                         let mut st = state.write();
                         st.menu_open = false;
-                        st.modal = ModalKind::About;
+                        st.navigate_to_modal(ModalKind::About);
                     },
                     Icon { kind: IconKind::Sparkles, size: 14 }
                     span { "博客与社媒" }
@@ -2782,7 +3435,7 @@ fn HomeFooterBar(mut state: Signal<MatteUiState>) -> Element {
                             st.diag_confirm_open = false;
                             st.diag_result.clear();
                             st.logs_loading = true;
-                            st.modal = ModalKind::Settings;
+                            st.navigate_to_modal(ModalKind::Settings);
                             st.tx.clone()
                         };
                         std::thread::spawn(move || {
@@ -2815,7 +3468,7 @@ fn DeviceRow(
     let target_menu = target;
     let dev_name = name.clone();
     rsx! {
-        div { class: "p-device-card",
+        div { class: "p-device-card pl-interactive",
             button {
                 r#type: "button",
                 class: "p-device-main",
@@ -2881,7 +3534,7 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
     rsx! {
         div {
             id: "p-context",
-            class: "is-open",
+            class: "is-open pl-popover",
             style: "{menu_style}",
             role: "menu",
             "aria-label": "设备操作",
@@ -2913,7 +3566,7 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                     st.edit_name_input = edit_name.clone();
                     st.edit_addr_input = edit_addr.clone();
                     st.edit_error.clear();
-                    st.modal = ModalKind::EditDevice;
+                    st.navigate_to_modal(ModalKind::EditDevice);
                 },
                 Icon { kind: IconKind::Pencil, size: 16 }
                 span { "编辑名称与地址" }
@@ -2928,7 +3581,7 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                         st.menu_open = false;
                         st.edit_unlock_input.zeroize();
                         st.edit_error.clear();
-                        st.modal = ModalKind::UnlockCredential;
+                        st.navigate_to_modal(ModalKind::UnlockCredential);
                     },
                     Icon { kind: IconKind::KeyRound, size: 16 }
                     span {
@@ -2968,7 +3621,7 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                                 st.route_add_addr.clear();
                                 st.route_add_label.clear();
                                 st.route_rename_id = None;
-                                st.modal = ModalKind::DeviceRoutes;
+                                st.navigate_to_modal(ModalKind::DeviceRoutes);
                             }
                             Err(err) => announce(state, err),
                         }
@@ -2984,7 +3637,7 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                 onclick: move |_| {
                     let mut st = state.write();
                     st.menu_open = false;
-                    st.modal = ModalKind::Transfer;
+                    st.navigate_to_modal(ModalKind::Transfer);
                 },
                 Icon { kind: IconKind::Send, size: 16 }
                 span { "发送文件" }
@@ -3040,7 +3693,7 @@ fn ContextMenu(mut state: Signal<MatteUiState>) -> Element {
                 onclick: move |_| {
                     let mut st = state.write();
                     st.menu_open = false;
-                    st.modal = ModalKind::RemoveDeviceConfirm;
+                    st.navigate_to_modal(ModalKind::RemoveDeviceConfirm);
                 },
                 Icon { kind: IconKind::Trash2, size: 16 }
                 span { "移除设备" }
@@ -3059,6 +3712,12 @@ fn ssh_store() -> Result<SshStore, ssh::Error> {
 fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
     let modal = s.modal.clone();
+    let view_gen = s.view_transition_gen;
+    let modal_motion = s.active_modal_motion_class();
+    let nav_dir_attr = match s.nav_dir {
+        NavDirection::Forward => "forward",
+        NavDirection::Back => "back",
+    };
     let dev_name = s
         .selected_device()
         .map(|d| d.name.clone())
@@ -3072,12 +3731,19 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
         | ModalKind::DeviceRoutes
     );
     let qr_modal = matches!(modal, ModalKind::HostInviteQr);
-    let modal_class = if qr_modal {
+    let size_class = if qr_modal {
         "p-modal-qr"
     } else if wide_modal {
         "p-modal-wide"
     } else {
         ""
+    };
+    let modal_class = if size_class.is_empty() {
+        modal_motion.to_string()
+    } else if modal_motion.is_empty() {
+        size_class.to_string()
+    } else {
+        format!("{size_class} {modal_motion}")
     };
     let title = match &modal {
         ModalKind::NewConnection => "新连接".to_string(),
@@ -3103,7 +3769,7 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
     rsx! {
         div {
             id: "p-overlay",
-            class: "is-open",
+            class: "is-open pl-modal-backdrop",
             onclick: move |_| {
                 let was_settings = state.read().modal == ModalKind::Settings;
                 {
@@ -3114,15 +3780,17 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
                     if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt | ModalKind::UnlockCredential) {
                         clear_host_passwords(&mut st);
                     }
-                    st.modal = ModalKind::None;
+                    st.navigate_back_home();
                 }
                 if was_settings {
                     persist_draft_settings(state);
                 }
             },
             section {
+                key: "modal-{view_gen}",
                 id: "p-modal",
                 class: "{modal_class}",
+                "data-nav-dir": "{nav_dir_attr}",
                 role: "dialog",
                 "aria-modal": "true",
                 "aria-label": "{title}",
@@ -3144,7 +3812,7 @@ fn ModalOverlay(mut state: Signal<MatteUiState>) -> Element {
                                     if matches!(st.modal, ModalKind::Settings | ModalKind::AuthPrompt | ModalKind::UnlockCredential) {
                                         clear_host_passwords(&mut st);
                                     }
-                                    st.modal = ModalKind::None;
+                                    st.navigate_back_home();
                                 }
                                 if was_settings {
                                     persist_draft_settings(state);
@@ -3305,6 +3973,7 @@ fn combine_host_and_port(host: &str, port: &str) -> String {
 fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
     let tab = s.new_conn_tab;
+    let tab_gen = s.tab_transition_gen;
     let invite_val = s.new_invite_input.clone();
     let name_val = s.new_name_input.clone();
     let addr_val = s.new_addr_input.clone();
@@ -3337,7 +4006,7 @@ fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> Element {
                     class: if tab == NewConnTab::Invite { "p-seg-btn is-active" } else { "p-seg-btn" },
                     onclick: move |_| {
                         let mut st = state.write();
-                        st.new_conn_tab = NewConnTab::Invite;
+                        st.set_new_conn_tab(NewConnTab::Invite);
                         st.new_addr_error.clear();
                     },
                     "邀请链接"
@@ -3349,14 +4018,16 @@ fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> Element {
                     class: if tab == NewConnTab::Manual { "p-seg-btn is-active" } else { "p-seg-btn" },
                     onclick: move |_| {
                         let mut st = state.write();
-                        st.new_conn_tab = NewConnTab::Manual;
+                        st.set_new_conn_tab(NewConnTab::Manual);
                         st.new_addr_error.clear();
                     },
                     "手动地址"
                 }
             }
             form {
+                key: "new-conn-tab-{tab_gen}",
                 id: "p-new-form",
+                class: "pl-tab-panel",
                 onsubmit: move |e| {
                     e.prevent_default();
                     let (cur_tab, name_raw, invite_raw, addr_raw, port_raw) = {
@@ -3532,7 +4203,7 @@ fn render_new_connection_modal(mut state: Signal<MatteUiState>) -> Element {
                             r#type: "button",
                             class: "p-list-item",
                             disabled: busy,
-                            title: String::from(if busy { "当前有其他操作正在进行" } else { "扫描同一局域网内正在运行的 PiuLink Host" }),
+                            title: String::from(if busy { "当前有其他操作正在进行" } else { "从已保存的局域网或邀请路线快速发起连接" }),
                             onclick: move |_| match routes::connection_history(None) {
                                 Ok(entries) => {
                                     let mut st = state.write();
@@ -3951,7 +4622,7 @@ fn render_edit_device_modal(mut state: Signal<MatteUiState>) -> Element {
             button {
                 r#type: "button",
                 class: "p-btn p-ghost",
-                onclick: move |_| { state.write().modal = ModalKind::None; },
+                onclick: move |_| { state.write().navigate_back_home(); },
                 "取消"
             }
             button {
@@ -4285,6 +4956,7 @@ fn render_apps_modal(mut state: Signal<MatteUiState>) -> Element {
         .map(|list| list.iter().map(|a| a.name.to_lowercase()).collect())
         .unwrap_or_default();
     let filter = s.app_filter;
+    let tab_gen = s.tab_transition_gen;
     let search = s.app_search.trim().to_lowercase();
     let mut apps: Vec<Application> = s
         .apps
@@ -4325,30 +4997,34 @@ fn render_apps_modal(mut state: Signal<MatteUiState>) -> Element {
                     button {
                         r#type: "button",
                         class: if filter == AppFilter::All { "p-tab is-active" } else { "p-tab" },
-                        onclick: move |_| { state.write().app_filter = AppFilter::All; },
+                        onclick: move |_| { state.write().set_app_filter(AppFilter::All); },
                         "全部"
                     }
                     button {
                         r#type: "button",
                         class: if filter == AppFilter::Recent { "p-tab is-active" } else { "p-tab" },
-                        onclick: move |_| { state.write().app_filter = AppFilter::Recent; },
+                        onclick: move |_| { state.write().set_app_filter(AppFilter::Recent); },
                         "最近"
                     }
                     button {
                         r#type: "button",
                         class: if filter == AppFilter::Favorites { "p-tab is-active" } else { "p-tab" },
-                        onclick: move |_| { state.write().app_filter = AppFilter::Favorites; },
+                        onclick: move |_| { state.write().set_app_filter(AppFilter::Favorites); },
                         "收藏"
                     }
                 }
             }
             if apps.is_empty() {
-                div { class: "p-empty-state",
+                div {
+                    key: "apps-tab-{tab_gen}",
+                    class: "p-empty-state pl-tab-panel",
                     Icon { kind: IconKind::LayoutGrid, size: 28 }
                     p { "没有匹配的远端应用" }
                 }
             } else {
-                div { class: "p-app-grid",
+                div {
+                    key: "apps-tab-{tab_gen}",
+                    class: "p-app-grid pl-tab-panel",
                     for app in apps {
                         {
                             let app_name = app.name.clone();
@@ -4378,7 +5054,7 @@ fn render_apps_modal(mut state: Signal<MatteUiState>) -> Element {
                             };
                             let mono = app_monogram(&app.name);
                             rsx! {
-                                div { class: "p-app-tile",
+                                div { class: "p-app-tile pl-interactive",
                                     button {
                                         r#type: "button",
                                         class: "p-app-launch",
@@ -4455,31 +5131,47 @@ fn render_apps_modal(mut state: Signal<MatteUiState>) -> Element {
     }
 }
 
-fn render_displays_modal(state: Signal<MatteUiState>) -> Element {
+fn render_displays_modal(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
-    let displays = s.displays.clone();
+    let displays = s.displays_for_selected().to_vec();
     let dev = s.selected_device().cloned();
-    let current_disp = dev.as_ref().and_then(|d| d.display_id.clone());
+    let current_disp = s
+        .draft_display
+        .clone()
+        .or_else(|| dev.as_ref().and_then(|d| d.display_id.clone()));
     let busy = s.busy;
+    let can_reconfigure = s.can_reconfigure_active_stream();
+    let streaming_selected = s.is_streaming_selected_device();
     drop(s);
 
     let dev_id = dev.as_ref().and_then(|d| d.id.clone()).unwrap_or_default();
     let dev_settings = dev.and_then(|d| d.stream_settings).unwrap_or_default();
     let dev_id_auto = dev_id.clone();
     let dev_settings_auto = dev_settings.clone();
+    let action_disabled = if streaming_selected { !can_reconfigure } else { busy } || dev_id.is_empty();
 
     rsx! {
         div { class: "p-modal-body",
             button {
                 r#type: "button",
                 class: "p-list-item",
-                disabled: busy || dev_id.is_empty(),
+                disabled: action_disabled,
                 onclick: move |_| {
-                    spawn_action(
-                        state,
-                        Action::Configure(dev_id_auto.clone(), dev_settings_auto.clone(), None),
-                        "正在保存显示器设置…",
-                    );
+                    if can_reconfigure {
+                        {
+                            let mut st = state.write();
+                            st.draft_display = None;
+                            st.navigate_to_modal(ModalKind::Settings);
+                        }
+                        apply_active_stream_reconfigure(state);
+                    } else {
+                        state.write().draft_display = None;
+                        spawn_action(
+                            state,
+                            Action::Configure(dev_id_auto.clone(), dev_settings_auto.clone(), None),
+                            "正在保存显示器设置…",
+                        );
+                    }
                 },
                 Icon { kind: IconKind::Monitor, size: 17 }
                 span {
@@ -4499,27 +5191,51 @@ fn render_displays_modal(state: Signal<MatteUiState>) -> Element {
                     let is_curr = current_disp.as_deref() == Some(did.as_str());
                     let pid = dev_id.clone();
                     let stgs = dev_settings.clone();
+                    let mut meta_parts: Vec<String> = Vec::new();
+                    if let (Some(w), Some(h)) = (disp.width, disp.height) {
+                        meta_parts.push(format!("{w}x{h}"));
+                    }
+                    if let Some(scale) = disp.scale_percent {
+                        meta_parts.push(format!("{scale}%"));
+                    }
+                    meta_parts.push(disp.device_id.clone());
+                    let subtitle = meta_parts.join(" · ");
+                    let kind_badge = if disp.is_virtual { " 虚拟屏" } else { " 物理屏" };
                     rsx! {
                         button {
                             r#type: "button",
                             class: "p-list-item",
-                            disabled: busy || pid.is_empty(),
+                            disabled: action_disabled,
                             onclick: move |_| {
-                                spawn_action(
-                                    state,
-                                    Action::Configure(pid.clone(), stgs.clone(), Some(did.clone())),
-                                    "正在保存显示器设置…",
-                                );
+                                if can_reconfigure {
+                                    {
+                                        let mut st = state.write();
+                                        st.draft_display = Some(did.clone());
+                                        st.navigate_to_modal(ModalKind::Settings);
+                                    }
+                                    apply_active_stream_reconfigure(state);
+                                } else {
+                                    state.write().draft_display = Some(did.clone());
+                                    spawn_action(
+                                        state,
+                                        Action::Configure(pid.clone(), stgs.clone(), Some(did.clone())),
+                                        "正在保存显示器设置…",
+                                    );
+                                }
                             },
                             Icon { kind: IconKind::Monitor, size: 17 }
                             span {
                                 strong {
                                     "{disp.name}"
+                                    span { class: "p-badge", "{kind_badge}" }
+                                    if disp.is_primary {
+                                        span { class: "p-badge", " 主屏" }
+                                    }
                                     if is_curr {
                                         span { class: "p-badge", " 当前" }
                                     }
                                 }
-                                small { "{disp.device_id}" }
+                                small { "{subtitle}" }
                             }
                             Icon { kind: IconKind::ChevronRight, size: 16 }
                         }
@@ -5128,7 +5844,7 @@ fn CommunitySections() -> Element {
                 for (title, desc, url, icon_kind) in SOCIAL_LINKS.iter().copied() {
                     button {
                         r#type: "button",
-                        class: "p-social-card",
+                        class: "p-social-card pl-interactive",
                         onclick: move |_| open_external_url(url),
                         span { class: "p-social-card-icon",
                             Icon { kind: icon_kind, size: 16 }
@@ -5173,8 +5889,9 @@ fn render_about_modal(mut state: Signal<MatteUiState>) -> Element {
                 class: "p-btn p-secondary",
                 onclick: move |_| {
                     let mut st = state.write();
-                    st.settings_tab = SettingsTab::Updates;
-                    st.modal = ModalKind::Settings;
+                    st.set_settings_scope(SettingsScope::Client);
+                    st.set_settings_tab(SettingsTab::Updates);
+                    st.navigate_to_modal(ModalKind::Settings);
                 },
                 "检查版本更新"
             }
@@ -5192,6 +5909,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
     let scope = s.settings_scope;
     let tab = s.settings_tab;
+    let tab_gen = s.tab_transition_gen;
     let exe_path = s.exe_path.clone();
     let dev = s.selected_device().cloned();
     let dev_id = dev.as_ref().and_then(|d| d.id.clone()).unwrap_or_default();
@@ -5203,6 +5921,19 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
     let codec_options = available_video_codecs(dev_codec_modes);
     let gamepad_modes = dev.as_ref().and_then(|d| s.host_gamepad_modes.get(d.target())).cloned().unwrap_or_default();
     let stgs = s.draft_settings.clone();
+    let draft_display = s.draft_display.clone();
+    let display_caps = resolve_display_capabilities(
+        s.displays_for_selected(),
+        draft_display.as_deref(),
+        privacy_enabled,
+        &stgs.resolution,
+        stgs.frames_per_second,
+        stgs.extras.display_scale_percent,
+    );
+    let loaded_displays_count = s.displays_for_selected().len();
+    let streaming_selected = s.is_streaming_selected_device();
+    let can_reconfigure = s.can_reconfigure_active_stream();
+    let reconfiguring = s.pending_reconfigure.is_some();
     let selected_gamepad = if gamepad_modes.contains(&stgs.extras.host_gamepad.as_str()) { stgs.extras.host_gamepad.clone() } else { String::new() };
     let custom_port_enabled = s.custom_port_enabled;
     let custom_port_input = s.custom_port_input.clone();
@@ -5240,7 +5971,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                     button {
                         r#type: "button",
                         class: if scope == SettingsScope::Client { "p-scope-btn is-active" } else { "p-scope-btn" },
-                        onclick: move |_| { state.write().settings_scope = SettingsScope::Client; },
+                        onclick: move |_| { state.write().set_settings_scope(SettingsScope::Client); },
                         "客户端设置"
                     }
                     button {
@@ -5249,7 +5980,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                         onclick: move |_| {
                             {
                                 let mut st = state.write();
-                                st.settings_scope = SettingsScope::Host;
+                                st.set_settings_scope(SettingsScope::Host);
                                 st.auth_devices_error.clear();
                                 st.host_pwd_error.clear();
                                 st.host_port_error.clear();
@@ -5276,13 +6007,13 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                     button {
                         r#type: "button",
                         class: if tab == SettingsTab::Stream { "p-tab is-active" } else { "p-tab" },
-                        onclick: move |_| { state.write().settings_tab = SettingsTab::Stream; },
+                        onclick: move |_| { state.write().set_settings_tab(SettingsTab::Stream); },
                         "画面与连接"
                     }
                     button {
                         r#type: "button",
                         class: if tab == SettingsTab::Appearance { "p-tab is-active" } else { "p-tab" },
-                        onclick: move |_| { state.write().settings_tab = SettingsTab::Appearance; },
+                        onclick: move |_| { state.write().set_settings_tab(SettingsTab::Appearance); },
                         "外观体验"
                     }
                     button {
@@ -5291,7 +6022,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                         onclick: move |_| {
                             {
                                 let mut st = state.write();
-                                st.settings_tab = SettingsTab::Diagnostics;
+                                st.set_settings_tab(SettingsTab::Diagnostics);
                                 st.logs_loading = true;
                             }
                             let tx = state.read().tx.clone();
@@ -5304,33 +6035,64 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                     button {
                         r#type: "button",
                         class: if tab == SettingsTab::Updates { "p-tab is-active" } else { "p-tab" },
-                        onclick: move |_| { state.write().settings_tab = SettingsTab::Updates; },
+                        onclick: move |_| { state.write().set_settings_tab(SettingsTab::Updates); },
                         "版本与更新"
                     }
                     button {
                         r#type: "button",
                         class: if tab == SettingsTab::Community { "p-tab is-active" } else { "p-tab" },
-                        onclick: move |_| { state.write().settings_tab = SettingsTab::Community; },
+                        onclick: move |_| { state.write().set_settings_tab(SettingsTab::Community); },
                         "社区与反馈"
                     }
                 }
 
-                match tab {
+                div {
+                    key: "settings-tab-{tab_gen}",
+                    class: "pl-tab-panel",
+                    match tab {
                     SettingsTab::Stream => rsx! {
                         section { class: "p-modal-group",
                             div { class: "p-modal-group-title", "画面与码率" }
+                        if streaming_selected || reconfiguring {
+                            div { class: "p-banner", style: "margin-bottom: 10px;",
+                                span {
+                                    if reconfiguring {
+                                        "正在保存设置并重连当前串流…"
+                                    } else if can_reconfigure {
+                                        "当前正在串流此设备，调整参数后点击下方「应用并重连」立即生效。"
+                                    } else {
+                                        "正在建立串流连接，首帧就绪后可应用新设置并重连。"
+                                    }
+                                }
+                            }
+                        }
                         if let Some(d) = dev {
                             div { class: "p-setting-row", style: "margin-top: 0;",
-                                span { class: "p-note", style: "margin: 0;", "当前配置设备：{d.name}（同时更新默认设置）" }
+                                span { class: "p-note", style: "margin: 0;",
+                                    "当前配置设备：{d.name}（同时更新默认设置）"
+                                    if let Some(active_disp) = display_caps.active_display.as_ref() {
+                                        {
+                                            let kind = if active_disp.is_virtual { "虚拟屏" } else { "物理屏" };
+                                            rsx! {
+                                                small { "目标屏幕：{active_disp.name} · {kind}" }
+                                            }
+                                        }
+                                    }
+                                }
                                 {
                                     let target_for_disp = d.target().to_owned();
+                                    let can_open_cached = streaming_selected && loaded_displays_count > 0;
                                     rsx! {
                                         button {
                                             r#type: "button",
                                             class: "p-btn p-ghost",
-                                            disabled: busy,
+                                            disabled: busy && !can_open_cached,
                                             onclick: move |_| {
-                                                spawn_action(state, Action::Displays(target_for_disp.clone()), "正在读取显示器列表…");
+                                                if can_open_cached {
+                                                    state.write().navigate_to_modal(ModalKind::Displays);
+                                                } else {
+                                                    spawn_action(state, Action::Displays(target_for_disp.clone()), "正在读取显示器列表…");
+                                                }
                                             },
                                             "选择目标显示器"
                                         }
@@ -5349,8 +6111,8 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                     state.write().draft_settings.resolution = e.value();
                                     persist_draft_settings(state);
                                 },
-                                for res_opt in ["1280x720", "1920x1080", "1920x1200", "2560x1440", "2560x1600", "3440x1440", "3840x2160"] {
-                                    option { value: "{res_opt}", selected: stgs.resolution == res_opt, "{res_opt}" }
+                                for res_opt in display_caps.resolutions.iter() {
+                                    option { value: "{res_opt}", selected: stgs.resolution == *res_opt, "{res_opt}" }
                                 }
                             }
                         }
@@ -5365,7 +6127,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                         persist_draft_settings(state);
                                     }
                                 },
-                                for fps_opt in [30u16, 60, 90, 120, 144, 165] {
+                                for fps_opt in display_caps.fps_options.iter().copied() {
                                     option { value: "{fps_opt}", selected: stgs.frames_per_second == fps_opt, "{fps_opt} FPS" }
                                 }
                             }
@@ -5491,10 +6253,17 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                         label { class: "p-setting-row",
                             span {
                                 "远程显示缩放"
-                                small { "高分屏办公可指定远程 DPI 缩放，0 表示沿用被控端默认" }
+                                small {
+                                    if let Some(note) = display_caps.display_scaling_note {
+                                        "{note}"
+                                    } else {
+                                        "高分屏办公可指定远程 DPI 缩放，0 表示沿用被控端默认"
+                                    }
+                                }
                             }
                             select {
                                 class: "p-field",
+                                disabled: !display_caps.supports_display_scaling,
                                 value: "{stgs.extras.display_scale_percent}",
                                 onchange: move |e| {
                                     if let Ok(v) = e.value().parse::<u16>() {
@@ -5502,7 +6271,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                                         persist_draft_settings(state);
                                     }
                                 },
-                                for scale in crate::profile_settings::StreamExtras::SCALES {
+                                for scale in display_caps.scale_options.iter().copied() {
                                     option {
                                         value: "{scale}",
                                         selected: stgs.extras.display_scale_percent == scale,
@@ -5544,11 +6313,18 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                         label { class: "p-setting-row",
                             span {
                                 "串流时自动归集窗口"
-                                small { "开始串流时将散落在其他显示器的窗口自动汇集到串流目标屏" }
+                                small {
+                                    if let Some(note) = display_caps.window_gathering_note {
+                                        "{note}"
+                                    } else {
+                                        "开始串流时将散落在其他显示器的窗口自动汇集到串流目标屏"
+                                    }
+                                }
                             }
                             input {
                                 class: "p-switch",
                                 r#type: "checkbox",
+                                disabled: !display_caps.supports_window_gathering,
                                 checked: stgs.extras.gather_windows,
                                 onchange: move |e| {
                                     state.write().draft_settings.extras.gather_windows = e.checked();
@@ -5925,7 +6701,7 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             ] {
                                 button {
                                     r#type: "button",
-                                    class: if current_theme == theme_opt { "p-theme-card is-active" } else { "p-theme-card" },
+                                    class: if current_theme == theme_opt { "p-theme-card is-active pl-interactive" } else { "p-theme-card pl-interactive" },
                                     onclick: move |_| {
                                         state.write().matte_theme = theme_opt;
                                         if let Err(err) = settings::save_matte_theme(theme_opt) {
@@ -6224,13 +7000,14 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                             button {
                                 r#type: "button",
                                 class: "p-btn p-secondary",
-                                onclick: move |_| { state.write().modal = ModalKind::About; },
+                                onclick: move |_| { state.write().navigate_to_modal(ModalKind::About); },
                                 "关于 PiuLink"
                             }
                         }
                     }
                 },
-            }
+                }
+                }
             }
         }
         div { class: "p-modal-foot",
@@ -6241,37 +7018,49 @@ fn render_settings_modal(mut state: Signal<MatteUiState>) -> Element {
                     {
                         let mut st = state.write();
                         clear_host_passwords(&mut st);
-                        st.modal = ModalKind::None;
+                        st.navigate_back_home();
                     }
                     persist_draft_settings(state);
                 },
                 "关闭"
             }
             if scope == SettingsScope::Client && tab == SettingsTab::Stream {
-                button {
-                    r#type: "button",
-                    class: "p-btn p-primary",
-                    disabled: busy,
-                    onclick: move |_| {
-                        let (stgs_save, disp_save) = {
-                            let st = state.read();
-                            (st.draft_settings.clone(), st.draft_display.clone())
-                        };
-                        let default_res = crate::devices::save_default_stream_settings(&stgs_save);
-                        if !dev_id.is_empty() {
-                            spawn_action(
-                                state,
-                                Action::Configure(dev_id.clone(), stgs_save, disp_save),
-                                "正在保存串流设置…",
-                            );
-                        } else {
-                            match default_res {
-                                Ok(()) => announce(state, "默认串流设置已保存"),
-                                Err(err) => announce(state, format!("保存失败：{err}")),
+                if streaming_selected || reconfiguring {
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-primary",
+                        disabled: !can_reconfigure,
+                        onclick: move |_| {
+                            apply_active_stream_reconfigure(state);
+                        },
+                        if reconfiguring { "正在应用并重连…" } else { "应用并重连" }
+                    }
+                } else {
+                    button {
+                        r#type: "button",
+                        class: "p-btn p-primary",
+                        disabled: busy,
+                        onclick: move |_| {
+                            let (stgs_save, disp_save) = {
+                                let st = state.read();
+                                (st.draft_settings.clone(), st.draft_display.clone())
+                            };
+                            let default_res = crate::devices::save_default_stream_settings(&stgs_save);
+                            if !dev_id.is_empty() {
+                                spawn_action(
+                                    state,
+                                    Action::Configure(dev_id.clone(), stgs_save, disp_save),
+                                    "正在保存串流设置…",
+                                );
+                            } else {
+                                match default_res {
+                                    Ok(()) => announce(state, "默认串流设置已保存"),
+                                    Err(err) => announce(state, format!("保存失败：{err}")),
+                                }
                             }
-                        }
-                    },
-                    "保存并应用"
+                        },
+                        "保存并应用"
+                    }
                 }
             }
         }
@@ -6339,6 +7128,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
     let tx = s.tx.clone();
     let host = s.local_host.clone();
     let host_tab = s.host_tab;
+    let host_tab_gen = s.tab_transition_gen;
     let host_langs = s.host_languages.clone();
     let audio_exclude_input = s.host_audio_exclude_input.clone();
     let busy = s.local_host_busy;
@@ -6395,7 +7185,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
 
     rsx! {
         div { class: "p-banner", style: "margin-top: 2px;",
-            span { class: if host.ready { "p-dot online" } else { "p-dot" } }
+            span { class: if host.ready { "p-dot online pl-status-dot-live" } else { "p-dot" } }
             span {
                 if !host.installed {
                     "未检测到本机被控组件"
@@ -6440,26 +7230,26 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
             button {
                 r#type: "button",
                 class: if host_tab == HostSettingsTab::Security { "p-tab is-active" } else { "p-tab" },
-                onclick: move |_| { state.write().host_tab = HostSettingsTab::Security; },
+                onclick: move |_| { state.write().set_host_tab(HostSettingsTab::Security); },
                 "安全与授权"
             }
             button {
                 r#type: "button",
                 class: if host_tab == HostSettingsTab::DisplayRuntime { "p-tab is-active" } else { "p-tab" },
-                onclick: move |_| { state.write().host_tab = HostSettingsTab::DisplayRuntime; },
+                onclick: move |_| { state.write().set_host_tab(HostSettingsTab::DisplayRuntime); },
                 "显示与运行"
             }
             button {
                 r#type: "button",
                 class: if host_tab == HostSettingsTab::Network { "p-tab is-active" } else { "p-tab" },
-                onclick: move |_| { state.write().host_tab = HostSettingsTab::Network; },
+                onclick: move |_| { state.write().set_host_tab(HostSettingsTab::Network); },
                 "网络与端口"
             }
             button {
                 r#type: "button",
                 class: if host_tab == HostSettingsTab::FilesService { "p-tab is-active" } else { "p-tab" },
                 onclick: move |_| {
-                    state.write().host_tab = HostSettingsTab::FilesService;
+                    state.write().set_host_tab(HostSettingsTab::FilesService);
                     spawn_load_host_languages(state);
                 },
                 "文件与服务"
@@ -6506,7 +7296,10 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
             }
         }
 
-        match host_tab {
+        div {
+            key: "host-tab-{host_tab_gen}",
+            class: "pl-tab-panel",
+            match host_tab {
             HostSettingsTab::Security => rsx! {
                 section { class: "p-modal-group",
                     div { class: "p-modal-group-title", "本机连接密码" }
@@ -7214,6 +8007,7 @@ fn render_host_settings_body(mut state: Signal<MatteUiState>) -> Element {
                     }
                 }
             },
+            }
         }
     }
 }
@@ -7390,7 +8184,7 @@ fn render_remove_confirm_modal(mut state: Signal<MatteUiState>) -> Element {
             button {
                 r#type: "button",
                 class: "p-btn p-ghost",
-                onclick: move |_| { state.write().modal = ModalKind::None; },
+                onclick: move |_| { state.write().navigate_back_home(); },
                 "取消"
             }
             button {
@@ -7460,5 +8254,841 @@ fn save_audio_exclude_processes(value: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(last_err.unwrap_or_else(|| "无法写入声音屏蔽配置".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_device(id: &str, name: &str, addr: &str) -> Device {
+        Device {
+            id: Some(id.to_string()),
+            name: name.to_string(),
+            address: addr.to_string(),
+            display_id: Some("display_1".to_string()),
+            stream_settings: Some(StreamSettings::default()),
+            created_at: Some("2026-12-01T00:00:00Z".to_string()),
+            last_connected_at: Some("2026-12-12T10:00:00Z".to_string()),
+            recent_applications: Some(vec!["Desktop".to_string(), "Steam".to_string()]),
+            recent_apps: Some(vec![Application {
+                name: "Desktop".to_string(),
+                id: Some(1),
+            }]),
+            favorite_apps: Some(std::collections::BTreeMap::from([(
+                "host-1".to_string(),
+                BTreeSet::from([1u32]),
+            )])),
+            has_unlock_credential: true,
+        }
+    }
+
+    fn populated_state() -> (MatteUiState, tokio_mpsc::UnboundedReceiver<UiEvent>) {
+        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        let mut s = MatteUiState::new(PathBuf::from("PiuLink.Client.Rust.exe"), tx, false);
+        let id1 = Uuid::new_v4().to_string();
+        let id2 = Uuid::new_v4().to_string();
+        s.devices = vec![
+            sample_device(&id1, "工作站 A", "192.168.1.10"),
+            sample_device(&id2, "客厅主机", "192.168.1.20"),
+        ];
+        s.selected_id = id1;
+        s.app_host_id = Some("host-1".to_string());
+        s.apps = vec![
+            Application { name: "Desktop".to_string(), id: Some(1) },
+            Application { name: "Steam Big Picture".to_string(), id: Some(2) },
+            Application { name: "Windows Terminal".to_string(), id: Some(3) },
+            Application { name: "Blender".to_string(), id: Some(4) },
+        ];
+        s.displays = vec![
+            Display {
+                name: "主显示器 4K".to_string(),
+                device_id: "display_1".to_string(),
+                is_primary: true,
+                is_virtual: false,
+                width: Some(3840),
+                height: Some(2160),
+                scale_percent: Some(150),
+                scale_options: vec![100, 125, 150, 200],
+                supports_window_gathering: Some(true),
+                supports_display_scaling: Some(true),
+                ..Display::default()
+            },
+            Display {
+                name: "PiuLink 超级隐私屏".to_string(),
+                device_id: "vdd_0".to_string(),
+                is_primary: false,
+                is_virtual: true,
+                supports_exclusive_capture: Some(true),
+                width: Some(2560),
+                height: Some(1440),
+                scale_options: vec![100, 125, 150],
+                supports_window_gathering: Some(true),
+                supports_display_scaling: Some(true),
+                ..Display::default()
+            },
+        ];
+        s.local_host = LocalHostSummary {
+            installed: true,
+            ready: true,
+            enabled: true,
+            link: Some(Zeroizing::new("https://blog.atipiu.org/piulink/join#test-token".into())),
+            approval_id: Some(Uuid::new_v4()),
+            approval_label: Some("iPad Pro".to_string()),
+            has_password: true,
+            public_enabled: true,
+            host_port: 47989,
+            addresses: vec!["192.168.1.50".to_string()],
+            host_fingerprint: Some("ABCD1234".to_string()),
+            authorized_device_count: Some(2),
+            auto_start: true,
+            silent_start: true,
+            recover_windows: true,
+            session_guardian: true,
+            vdd_installed: true,
+            vdd_enabled: true,
+            vdd_status: "已启用".to_string(),
+            mic_ready: false,
+            mic_has_package: true,
+            mic_status: "待安装".to_string(),
+            tailscale_ready: true,
+            tailscale_ip: Some("100.64.0.9".to_string()),
+            ssh_running: true,
+            ssh_status: "运行中".to_string(),
+            ssh_username: "atipiu".to_string(),
+            ssh_port: 22,
+            active_stream_count: 1,
+            companion_listening: true,
+            file_transfer_listening: true,
+            file_inbox: r"C:\Users\Public\Downloads".to_string(),
+        };
+        s.auth_devices = vec![
+            AuthorizedDeviceSummary {
+                fingerprint: "AB".repeat(32),
+                name: "MacBook Air".to_string(),
+                trusted: true,
+                last_connected: "2026-12-12T10:00:00Z".to_string(),
+            },
+            AuthorizedDeviceSummary {
+                fingerprint: "CD".repeat(32),
+                name: "Android Tablet".to_string(),
+                trusted: false,
+                last_connected: String::new(),
+            },
+        ];
+        s.host_languages = settings::HostLanguagesState {
+            selected: "zh-CN".to_string(),
+            options: piulink_matte_ui::i18n::supported_languages()
+                .iter()
+                .map(|lang| settings::HostLanguageOption {
+                    code: lang.code.clone(),
+                    display_name: lang.name.clone(),
+                })
+                .collect(),
+        };
+        s.transfers = vec![
+            TransferItem {
+                id: 1,
+                name: "demo.zip".to_string(),
+                detail: "正在发送 1/1".to_string(),
+                progress: 45.0,
+                status: TransferStatus::Sending,
+            },
+            TransferItem {
+                id: 2,
+                name: "notes.txt".to_string(),
+                detail: "远端已确认保存".to_string(),
+                progress: 100.0,
+                status: TransferStatus::Done,
+            },
+            TransferItem {
+                id: 3,
+                name: "broken.bin".to_string(),
+                detail: "连接中断".to_string(),
+                progress: 0.0,
+                status: TransferStatus::Failed,
+            },
+        ];
+        (s, rx)
+    }
+
+    #[derive(Clone)]
+    struct HarnessProps {
+        init: Arc<Mutex<Option<MatteUiState>>>,
+        render_menu: bool,
+        render_modal: bool,
+    }
+
+    impl PartialEq for HarnessProps {
+        fn eq(&self, _other: &Self) -> bool {
+            false
+        }
+    }
+
+    fn render_harness(state: MatteUiState, render_menu: bool, render_modal: bool) {
+        #[component]
+        fn Harness(props: HarnessProps) -> Element {
+            let state = use_signal(move || {
+                props
+                    .init
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("harness state initialized once")
+            });
+            rsx! {
+                div {
+                    HomeContent { state }
+                    HomeFooterBar { state }
+                    if props.render_menu {
+                        ContextMenu { state }
+                    }
+                    if props.render_modal {
+                        ModalOverlay { state }
+                    }
+                }
+            }
+        }
+
+        let props = HarnessProps {
+            init: Arc::new(Mutex::new(Some(state))),
+            render_menu,
+            render_modal,
+        };
+        let mut dom = VirtualDom::new_with_props(Harness, props);
+        dom.rebuild_in_place();
+    }
+
+    #[test]
+    fn every_home_state_modal_tab_and_scope_renders_without_panic() {
+        // 1. Empty Home + Footer
+        let (tx, _rx) = tokio_mpsc::unbounded_channel();
+        let empty = MatteUiState::new(PathBuf::from("PiuLink.Client.Rust.exe"), tx, false);
+        render_harness(empty, false, false);
+
+        // 2. Populated Home + ContextMenu + connecting & error states
+        let (mut s, _rx) = populated_state();
+        s.connecting = true;
+        s.busy = true;
+        s.progress = 0.6;
+        s.connection_text = "正在握手…".to_string();
+        s.error = "连接超时".to_string();
+        s.menu_open = true;
+        render_harness(s, true, false);
+
+        // 3. Every ModalKind variant
+        let pid = Uuid::new_v4();
+        let all_modals: Vec<ModalKind> = vec![
+            ModalKind::None,
+            ModalKind::NewConnection,
+            ModalKind::Discovered,
+            ModalKind::HistoryRoutes {
+                profile_filter: Some(pid),
+                retry_reason: Some("原配对证书已失效".to_string()),
+            },
+            ModalKind::DeviceRoutes,
+            ModalKind::EditDevice,
+            ModalKind::UnlockCredential,
+            ModalKind::Apps,
+            ModalKind::Displays,
+            ModalKind::Ssh,
+            ModalKind::Transfer,
+            ModalKind::About,
+            ModalKind::RemoveDeviceConfirm,
+            ModalKind::HostInviteQr,
+        ];
+        for modal in all_modals {
+            let (mut s, _rx) = populated_state();
+            s.modal = modal;
+            render_harness(s, false, true);
+        }
+
+        // 4. NewConnection Manual tab with Advanced open
+        let (mut s, _rx) = populated_state();
+        s.modal = ModalKind::NewConnection;
+        s.new_conn_tab = NewConnTab::Manual;
+        s.new_advanced_open = true;
+        render_harness(s, false, true);
+
+        // 5. AuthPrompt across all 4 prompt kinds
+        for kind in ["authorize", "compare", "streamReplace", "reconfigure"] {
+            let (mut s, _rx) = populated_state();
+            let (reply_tx, _reply_rx) = std_mpsc::channel();
+            s.pending_prompt = Some(PendingPrompt {
+                prompt: Prompt {
+                    id: 1,
+                    kind: kind.to_string(),
+                    host: "工作站 A".to_string(),
+                    fingerprint: "ABCDEF0123456789ABCDEF0123456789".to_string(),
+                    status: "PasswordRejected".to_string(),
+                    sequence: None,
+                    text: None,
+                },
+                reply: Some(reply_tx),
+                password_input: Zeroizing::new("secret".to_string()),
+            });
+            s.modal = ModalKind::AuthPrompt;
+            render_harness(s, false, true);
+        }
+
+        // 6. Apps modal across All / Recent / Favorites + search filter
+        for filter in [AppFilter::All, AppFilter::Recent, AppFilter::Favorites] {
+            let (mut s, _rx) = populated_state();
+            s.modal = ModalKind::Apps;
+            s.app_filter = filter;
+            s.app_search = "desk".to_string();
+            render_harness(s, false, true);
+        }
+
+        // 7. Settings -> Client across ALL 5 SettingsTab variants
+        for tab in [
+            SettingsTab::Stream,
+            SettingsTab::Appearance,
+            SettingsTab::Diagnostics,
+            SettingsTab::Updates,
+            SettingsTab::Community,
+        ] {
+            let (mut s, _rx) = populated_state();
+            s.modal = ModalKind::Settings;
+            s.settings_scope = SettingsScope::Client;
+            s.settings_tab = tab;
+            s.custom_port_enabled = true;
+            s.diag_confirm_open = true;
+            s.diag_preview = "{\"scope\":\"app-only\"}".to_string();
+            s.update_status = "当前已是最新版本。".to_string();
+            render_harness(s, false, true);
+        }
+
+        // 8. Settings -> Host across ALL 4 HostSettingsTab variants
+        for host_tab in [
+            HostSettingsTab::Security,
+            HostSettingsTab::DisplayRuntime,
+            HostSettingsTab::Network,
+            HostSettingsTab::FilesService,
+        ] {
+            let (mut s, _rx) = populated_state();
+            s.modal = ModalKind::Settings;
+            s.settings_scope = SettingsScope::Host;
+            s.host_tab = host_tab;
+            s.host_port_custom_enabled = true;
+            s.local_host_error = "示例错误".to_string();
+            render_harness(s, false, true);
+        }
+    }
+
+    #[test]
+    fn helpers_and_state_reducers_preserve_security_and_behavior_invariants() {
+        // Device naming & endpoint combination
+        assert_eq!(derive_device_name("  客厅  ", "192.168.1.5"), "客厅");
+        assert_eq!(
+            derive_device_name("", "https://blog.atipiu.org/piulink/join#abc"),
+            "受邀电脑"
+        );
+        assert_eq!(derive_device_name("", "192.168.1.5:47989"), "192.168.1.5");
+
+        assert_eq!(combine_host_and_port("192.168.1.5", "48000"), "192.168.1.5:48000");
+        assert_eq!(combine_host_and_port("192.168.1.5:47989", "48000"), "192.168.1.5:47989");
+        assert_eq!(combine_host_and_port("::1", "48000"), "[::1]:48000");
+        assert_eq!(combine_host_and_port("[::1]", "48000"), "[::1]:48000");
+        assert_eq!(combine_host_and_port("[::1]:47989", "48000"), "[::1]:47989");
+        assert_eq!(
+            combine_host_and_port("https://example.com/join#x", "48000"),
+            "https://example.com/join#x"
+        );
+
+        // Video codecs mask
+        assert_eq!(available_video_codecs(None), vec!["auto", "H.264", "HEVC", "AV1"]);
+        assert_eq!(available_video_codecs(Some(0)), vec!["auto", "H.264"]);
+        assert_eq!(available_video_codecs(Some(0x0100)), vec!["auto", "H.264", "HEVC"]);
+        assert_eq!(available_video_codecs(Some(0x010000)), vec!["auto", "H.264", "AV1"]);
+
+        // App classification & monogram
+        assert!(classify_app("Desktop") == AppCategory::Desktop);
+        assert!(classify_app("远程桌面") == AppCategory::Desktop);
+        assert!(classify_app("Steam") == AppCategory::Game);
+        assert!(classify_app("VS Code Studio") == AppCategory::Tool);
+        assert!(classify_app("Blender") == AppCategory::Other);
+        assert_eq!(app_monogram("blender"), "B");
+        assert_eq!(app_monogram("  "), "A");
+
+        // Prompt status text coverage
+        for status in [
+            "PasswordRejected",
+            "ApprovalTimedOut",
+            "ApprovalInterrupted",
+            "Declined",
+            "Unknown",
+        ] {
+            assert!(!prompt_status_text(status).is_empty());
+        }
+
+        // QR SVG generation
+        let svg = qr_svg_markup_sized("https://blog.atipiu.org/piulink/join#test", 180)
+            .expect("qr svg");
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.contains("width=\"180\""));
+        assert!(svg.contains("<rect"));
+
+        // MatteUiState reducers: clear_host_passwords zeroes ALL password fields
+        let (mut s, _rx) = populated_state();
+        s.host_new_pwd_input = "NewSecret123".to_string();
+        s.host_action_pwd_input = "ActionSecret123".to_string();
+        s.edit_unlock_input = "Pin9988".to_string();
+        clear_host_passwords(&mut s);
+        assert!(s.host_new_pwd_input.is_empty());
+        assert!(s.host_action_pwd_input.is_empty());
+        assert!(s.edit_unlock_input.is_empty());
+
+        // SSH device switching & disconnect
+        assert!(s.open_ssh_device("dev-1"));
+        assert_eq!(s.modal, ModalKind::Ssh);
+        assert!(!s.open_ssh_device("dev-1"));
+        s.ssh_connected = true;
+        s.disconnect_ssh();
+        assert!(!s.ssh_connected);
+        assert!(!s.ssh_connecting);
+
+        // Receiver lifecycle
+        let req1 = s.begin_receiver("工作站 A");
+        assert!(s.is_current_receiver(&req1));
+        let req2 = s.begin_receiver("客厅主机");
+        assert!(req1.load(Ordering::Acquire));
+        assert!(!s.is_current_receiver(&req1));
+        assert!(s.is_current_receiver(&req2));
+        s.stop_receiver();
+        assert!(req2.load(Ordering::Acquire));
+
+        // Cancel active work
+        let cancel = Arc::new(AtomicBool::new(false));
+        s.active_cancel = Some(cancel.clone());
+        s.busy = true;
+        s.connecting = true;
+        s.progress = 0.5;
+        s.cancel_active_work();
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(!s.busy);
+        assert!(!s.connecting);
+        assert_eq!(s.progress, 0.0);
+    }
+
+    #[derive(Default)]
+    struct MutationAttrCollector {
+        classes: Vec<String>,
+        templates: Vec<String>,
+    }
+
+    impl dioxus::dioxus_core::WriteMutations for MutationAttrCollector {
+        fn append_children(&mut self, _id: dioxus::dioxus_core::ElementId, _m: usize) {}
+        fn assign_node_id(&mut self, _path: &'static [u8], _id: dioxus::dioxus_core::ElementId) {}
+        fn create_placeholder(&mut self, _id: dioxus::dioxus_core::ElementId) {}
+        fn create_text_node(&mut self, _value: &str, _id: dioxus::dioxus_core::ElementId) {}
+        fn load_template(&mut self, template: dioxus::dioxus_core::Template, _index: usize, _id: dioxus::dioxus_core::ElementId) {
+            for node in template.roots {
+                self.collect_template_node(node);
+            }
+        }
+        fn replace_node_with(&mut self, _id: dioxus::dioxus_core::ElementId, _m: usize) {}
+        fn replace_placeholder_with_nodes(&mut self, _path: &'static [u8], _m: usize) {}
+        fn insert_nodes_after(&mut self, _id: dioxus::dioxus_core::ElementId, _m: usize) {}
+        fn insert_nodes_before(&mut self, _id: dioxus::dioxus_core::ElementId, _m: usize) {}
+        fn set_attribute(
+            &mut self,
+            name: &'static str,
+            _ns: Option<&'static str>,
+            value: &dioxus::dioxus_core::AttributeValue,
+            _id: dioxus::dioxus_core::ElementId,
+        ) {
+            if name == "class" {
+                if let dioxus::dioxus_core::AttributeValue::Text(text) = value {
+                    self.classes.push(text.clone());
+                }
+            }
+        }
+        fn set_node_text(&mut self, _value: &str, _id: dioxus::dioxus_core::ElementId) {}
+        fn create_event_listener(&mut self, _name: &'static str, _id: dioxus::dioxus_core::ElementId) {}
+        fn remove_event_listener(&mut self, _name: &'static str, _id: dioxus::dioxus_core::ElementId) {}
+        fn remove_node(&mut self, _id: dioxus::dioxus_core::ElementId) {}
+        fn push_root(&mut self, _id: dioxus::dioxus_core::ElementId) {}
+    }
+
+    impl MutationAttrCollector {
+        fn collect_template_node(&mut self, node: &dioxus::dioxus_core::TemplateNode) {
+            if let dioxus::dioxus_core::TemplateNode::Element { attrs, children, .. } = node {
+                for attr in *attrs {
+                    if let dioxus::dioxus_core::TemplateAttribute::Static { name, value, .. } = attr {
+                        if *name == "class" {
+                            self.templates.push((*value).to_string());
+                        }
+                    }
+                }
+                for child in *children {
+                    self.collect_template_node(child);
+                }
+            }
+        }
+
+        fn has_class(&self, needle: &str) -> bool {
+            self.classes
+                .iter()
+                .chain(self.templates.iter())
+                .any(|cls| cls.split_whitespace().any(|tok| tok == needle))
+        }
+    }
+
+    fn render_and_collect_classes(
+        state: MatteUiState,
+        render_menu: bool,
+        render_modal: bool,
+    ) -> MutationAttrCollector {
+        #[component]
+        fn MotionHarness(props: HarnessProps) -> Element {
+            let state = use_signal(move || {
+                props
+                    .init
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("motion harness state initialized once")
+            });
+            let s = state.read();
+            let root_classes = s.root_classes();
+            let home_class = s.home_page_class();
+            let toast_visible = s.toast_visible;
+            let toast_serial = s.toast_serial;
+            drop(s);
+            rsx! {
+                div {
+                    id: "piulink-demo",
+                    class: "{root_classes}",
+                    main {
+                        id: "p-home",
+                        class: "{home_class}",
+                        HomeContent { state }
+                        HomeFooterBar { state }
+                    }
+                    if props.render_menu {
+                        ContextMenu { state }
+                    }
+                    if props.render_modal {
+                        ModalOverlay { state }
+                    }
+                    div {
+                        key: "toast-{toast_serial}",
+                        id: "p-toast",
+                        class: if toast_visible { "is-visible pl-toast" } else { "" },
+                    }
+                }
+            }
+        }
+
+        let props = HarnessProps {
+            init: Arc::new(Mutex::new(Some(state))),
+            render_menu,
+            render_modal,
+        };
+        let mut dom = VirtualDom::new_with_props(MotionHarness, props);
+        let mut collector = MutationAttrCollector::default();
+        dom.rebuild(&mut collector);
+        collector
+    }
+
+    #[test]
+    fn canonical_motion_tokens_keyframes_and_virtualdom_classes_match_1_to_1() {
+        // 1. Full stylesheet contains every canonical motion token, keyframe & utility class
+        let css = &*FULL_MATTE_CSS;
+        for token in crate::matte_theme::MOTION_TOKEN_NAMES {
+            assert!(css.contains(token), "missing motion token in Windows CSS: {token}");
+        }
+        for kf in crate::matte_theme::KEYFRAME_NAMES {
+            assert!(
+                css.contains(&format!("@keyframes {kf}")),
+                "missing motion keyframe in Windows CSS: {kf}"
+            );
+        }
+        for cls in crate::matte_theme::MOTION_CLASS_NAMES {
+            assert!(
+                css.contains(&format!(".{cls}")),
+                "missing motion class in Windows CSS: .{cls}"
+            );
+        }
+
+        // 2. Forward page transition: Home -> Settings (Client tabs)
+        let (mut s, _rx) = populated_state();
+        s.navigate_to_modal(ModalKind::Settings);
+        assert_eq!(s.nav_dir, NavDirection::Forward);
+        assert_eq!(s.active_modal_motion_class(), "pl-page-forward");
+        s.set_settings_tab(SettingsTab::Appearance);
+        let dom = render_and_collect_classes(s, false, true);
+        assert!(dom.has_class("pl-modal-backdrop"), "missing pl-modal-backdrop");
+        assert!(dom.has_class("pl-page-forward"), "missing pl-page-forward on Settings");
+        assert!(dom.has_class("pl-tab-panel"), "missing pl-tab-panel on Settings tab");
+        assert!(dom.has_class("pl-interactive"), "missing pl-interactive on cards/buttons");
+
+        // 3. Settings Host scope & live status dot pulse
+        let (mut s, _rx) = populated_state();
+        s.navigate_to_modal(ModalKind::Settings);
+        s.set_settings_scope(SettingsScope::Host);
+        s.set_host_tab(HostSettingsTab::Network);
+        let dom = render_and_collect_classes(s, false, true);
+        assert!(dom.has_class("pl-tab-panel"), "missing pl-tab-panel on Host tab");
+        assert!(dom.has_class("pl-status-dot-live"), "missing pl-status-dot-live on ready host");
+
+        // 4. Back navigation: Settings -> Home applies pl-page-back on #p-home
+        let (mut s, _rx) = populated_state();
+        s.navigate_to_modal(ModalKind::Apps);
+        assert_eq!(s.active_modal_motion_class(), "pl-page-forward");
+        s.navigate_back_home();
+        assert_eq!(s.nav_dir, NavDirection::Back);
+        assert_eq!(s.home_page_class(), "pl-page-back");
+        let dom = render_and_collect_classes(s, false, false);
+        assert!(dom.has_class("pl-page-back"), "missing pl-page-back when returning Home");
+
+        // 5. Dialog modal spring class (NewConnection / About / HostInviteQr / Edit / Unlock / Remove / AuthPrompt)
+        for dialog in [
+            ModalKind::NewConnection,
+            ModalKind::About,
+            ModalKind::HostInviteQr,
+            ModalKind::EditDevice,
+            ModalKind::UnlockCredential,
+            ModalKind::RemoveDeviceConfirm,
+        ] {
+            let (mut s, _rx) = populated_state();
+            s.navigate_to_modal(dialog);
+            assert_eq!(s.active_modal_motion_class(), "pl-modal-card");
+            let dom = render_and_collect_classes(s, false, true);
+            assert!(dom.has_class("pl-modal-backdrop"));
+            assert!(dom.has_class("pl-modal-card"));
+        }
+
+        // 6. Popover (ContextMenu) + Toast + Reduced Motion root override
+        let (mut s, _rx) = populated_state();
+        s.menu_open = true;
+        s.toast = "已复制".to_string();
+        s.toast_visible = true;
+        s.reduced_motion = true;
+        assert!(s.root_classes().contains("pl-reduced-motion"));
+        assert!(s.root_classes().contains("p-reduced-motion"));
+        let dom = render_and_collect_classes(s, true, false);
+        assert!(dom.has_class("pl-popover"), "missing pl-popover on ContextMenu");
+        assert!(dom.has_class("pl-toast"), "missing pl-toast on visible toast");
+        assert!(dom.has_class("pl-reduced-motion"), "missing pl-reduced-motion on root");
+    }
+
+    #[test]
+    fn active_stream_reconfigure_flow_saves_stops_and_restarts_once() {
+        let (mut s, _rx) = populated_state();
+        let active_id = s.selected_id.clone();
+        let other_id = s.devices[1].target().to_owned();
+        let control = Arc::new(ReconfigureControl::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let dest = ActiveStreamTarget {
+            target: active_id.clone(),
+            app: Application {
+                id: Some(1),
+                name: "Desktop".to_string(),
+            },
+            privacy: false,
+            route_id: None,
+        };
+        s.active_cancel = Some(cancel.clone());
+        s.active_reconfigure = Some(control.clone());
+        s.active_stream_dest = Some(dest.clone());
+        s.busy = true;
+        s.connecting = true;
+
+        // Before first frame, reconfigure is not yet ready.
+        assert!(s.is_streaming_selected_device());
+        assert!(!s.can_reconfigure_active_stream());
+        assert!(s.begin_reconfigure_save().is_none());
+
+        // Publish rich displays and mark stream ready.
+        control.publish_displays(vec![Display {
+            device_id: "vdd_live".to_string(),
+            name: "Live Virtual".to_string(),
+            is_virtual: true,
+            supports_window_gathering: Some(true),
+            supports_display_scaling: Some(true),
+            ..Display::default()
+        }]);
+        control.set_ready(true);
+        assert!(s.can_reconfigure_active_stream());
+        assert!(s.sync_active_stream_displays());
+        assert_eq!(s.displays_for_selected()[0].device_id, "vdd_live");
+
+        // Switching to another device prevents reconfiguring the streaming host.
+        s.selected_id = other_id.clone();
+        assert!(!s.is_streaming_selected_device());
+        assert!(!s.can_reconfigure_active_stream());
+        s.selected_id = active_id.clone();
+        assert!(s.can_reconfigure_active_stream());
+
+        // Trigger reconfigure save with updated settings.
+        s.draft_settings.resolution = "2560x1440".to_string();
+        s.draft_settings.frames_per_second = 120;
+        s.draft_display = Some("vdd_live".to_string());
+        let (target, settings, display, _save_cancel) =
+            s.begin_reconfigure_save().expect("should begin reconfigure save");
+        assert_eq!(target, active_id);
+        assert_eq!(settings.resolution, "2560x1440");
+        assert_eq!(settings.frames_per_second, 120);
+        assert_eq!(display.as_deref(), Some("vdd_live"));
+        assert!(!s.can_reconfigure_active_stream());
+
+        // Complete Configure reply -> requests stream stop and transitions to Stopping.
+        let mut updated = s.devices[0].clone();
+        updated.stream_settings = Some(settings.clone());
+        updated.display_id = display.clone();
+        let notice = s.finish_reconfigure_save(Ok(Reply::Configured(updated)));
+        assert!(notice.contains("正在关闭当前串流"), "unexpected notice: {notice}");
+        assert!(control.is_requested());
+
+        // Stream finishes with StreamReadyToReconfigure -> consumes restart once with peer app_id.
+        let peer = RecoveryPeer::for_window_test();
+        let (restart_dest, restart_settings, restart_display) = s
+            .take_pending_reconfigure_restart(Some(dest.clone()), &peer, false)
+            .expect("should restart stream with updated settings");
+        assert_eq!(restart_dest.target, active_id);
+        assert_eq!(restart_dest.app.id, Some(7));
+        assert_eq!(restart_settings.resolution, "2560x1440");
+        assert_eq!(restart_settings.frames_per_second, 120);
+        assert_eq!(restart_display.as_deref(), Some("vdd_live"));
+        assert!(s
+            .take_pending_reconfigure_restart(Some(dest.clone()), &peer, false)
+            .is_none());
+
+        // Cancellation or device switch must prevent restart.
+        s.pending_reconfigure = Some(PendingReconfigure::Stopping {
+            target: active_id.clone(),
+            settings: settings.clone(),
+            display: display.clone(),
+        });
+        assert!(s
+            .take_pending_reconfigure_restart(Some(dest.clone()), &peer, true)
+            .is_none());
+        s.pending_reconfigure = Some(PendingReconfigure::Stopping {
+            target: active_id,
+            settings,
+            display,
+        });
+        s.selected_id = other_id;
+        assert!(s
+            .take_pending_reconfigure_restart(Some(dest), &peer, false)
+            .is_none());
+
+        // VirtualDom renders Settings modal cleanly while active stream is ready to reconfigure.
+        let (mut render_state, _rx2) = populated_state();
+        let ready_ctrl = Arc::new(ReconfigureControl::default());
+        ready_ctrl.set_ready(true);
+        render_state.active_reconfigure = Some(ready_ctrl);
+        render_state.active_stream_dest = Some(ActiveStreamTarget {
+            target: render_state.selected_id.clone(),
+            app: Application {
+                id: Some(1),
+                name: "Desktop".to_string(),
+            },
+            privacy: false,
+            route_id: None,
+        });
+        render_state.busy = true;
+        render_state.connecting = true;
+        render_state.navigate_to_modal(ModalKind::Settings);
+        let dom = render_and_collect_classes(render_state, false, true);
+        assert!(dom.has_class("p-banner"));
+    }
+
+    #[test]
+    fn display_capabilities_filter_modes_scales_and_preserve_custom_values() {
+        use crate::commands::DisplayMode;
+
+        let physical = Display {
+            device_id: "phys-1".to_string(),
+            name: "Dell 4K".to_string(),
+            is_primary: true,
+            is_virtual: false,
+            width: Some(3840),
+            height: Some(2160),
+            modes: vec![
+                DisplayMode { width: 1920, height: 1080, fps: 60 },
+                DisplayMode { width: 3840, height: 2160, fps: 60 },
+                DisplayMode { width: 3840, height: 2160, fps: 120 },
+            ],
+            scale_percent: Some(150),
+            scale_options: vec![100, 150, 200],
+            supports_window_gathering: Some(true),
+            supports_display_scaling: Some(true),
+            ..Display::default()
+        };
+        let virtual_disp = Display {
+            device_id: "vdd-0".to_string(),
+            name: "PiuLink Virtual".to_string(),
+            is_primary: false,
+            is_virtual: true,
+            supports_exclusive_capture: Some(true),
+            width: Some(2560),
+            height: Some(1440),
+            modes: vec![
+                DisplayMode { width: 1920, height: 1080, fps: 60 },
+                DisplayMode { width: 2560, height: 1440, fps: 90 },
+                DisplayMode { width: 2560, height: 1440, fps: 144 },
+            ],
+            scale_options: vec![100, 125, 175],
+            supports_window_gathering: Some(true),
+            supports_display_scaling: Some(true),
+            ..Display::default()
+        };
+        let displays = vec![physical.clone(), virtual_disp.clone()];
+
+        // 1. Physical display with supported resolution + custom preferred FPS (75) preserved!
+        let caps = resolve_display_capabilities(&displays, None, false, "3840x2160", 75, 150);
+        assert_eq!(caps.active_display.as_ref().unwrap().device_id, "phys-1");
+        assert_eq!(caps.resolutions, vec!["1920x1080", "3840x2160"]);
+        assert_eq!(caps.fps_options, vec![60, 75, 120]);
+        assert_eq!(caps.scale_options, vec![0, 100, 150, 200]);
+        assert!(caps.supports_display_scaling);
+        assert!(caps.supports_window_gathering);
+
+        // 2. Virtual display selected -> respects virtual modes & scale options, disables gather_windows.
+        let v_caps = resolve_display_capabilities(
+            &displays,
+            Some("vdd-0"),
+            false,
+            "2560x1440",
+            144,
+            135,
+        );
+        assert_eq!(v_caps.active_display.as_ref().unwrap().device_id, "vdd-0");
+        assert_eq!(v_caps.resolutions, vec!["1920x1080", "2560x1440"]);
+        assert_eq!(v_caps.fps_options, vec![90, 144]);
+        assert_eq!(v_caps.scale_options, vec![0, 100, 125, 135, 175]);
+        assert!(v_caps.supports_display_scaling);
+        assert!(!v_caps.supports_window_gathering);
+        assert!(v_caps.window_gathering_note.is_some());
+
+        // 3. Privacy mode selects exclusive virtual display and preserves custom saved resolution + FPS.
+        let p_caps = resolve_display_capabilities(&displays, None, true, "2048x1152", 165, 0);
+        assert_eq!(p_caps.active_display.as_ref().unwrap().device_id, "vdd-0");
+        assert!(p_caps.resolutions.contains(&"2048x1152".to_string()));
+        assert!(p_caps.fps_options.contains(&165));
+        assert!(!p_caps.supports_window_gathering);
+
+        // 4. Legacy host reporting supports_display_scaling=false & supports_window_gathering=false.
+        let legacy_host_display = Display {
+            supports_window_gathering: Some(false),
+            supports_display_scaling: Some(false),
+            ..physical
+        };
+        let l_caps = resolve_display_capabilities(
+            &[legacy_host_display],
+            None,
+            false,
+            "1920x1080",
+            60,
+            125,
+        );
+        assert!(!l_caps.supports_display_scaling);
+        assert!(l_caps.display_scaling_note.is_some());
+        assert!(!l_caps.supports_window_gathering);
+        assert!(l_caps.window_gathering_note.is_some());
+        assert!(l_caps.scale_options.contains(&125));
     }
 }

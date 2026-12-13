@@ -91,11 +91,37 @@ impl Default for StreamSettings {
     }
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "camelCase")]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u16,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Display {
     pub device_id: String,
     pub name: String,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_exclusive_capture: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<DisplayMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale_percent: Option<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scale_options: Vec<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_window_gathering: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_display_scaling: Option<bool>,
 }
 
 pub enum Action {
@@ -267,10 +293,7 @@ impl Backend {
                         Reply::Displays(
                             displays
                                 .into_iter()
-                                .map(|display| Display {
-                                    device_id: display.id,
-                                    name: display.name,
-                                })
+                                .map(Display::from)
                                 .collect(),
                         )
                     }),
@@ -556,5 +579,41 @@ mod tests {
         );
         assert!(matches!(result, Ok(Reply::StreamClosed)));
         assert_eq!(delays, vec![2, 5, 2, 5, 10]);
+    }
+
+    #[test]
+    fn display_json_serialization_is_backwards_compatible() {
+        let legacy: Display =
+            serde_json::from_str(r#"{"deviceId":"disp-1","name":"Main Monitor"}"#).unwrap();
+        assert_eq!(legacy.device_id, "disp-1");
+        assert_eq!(legacy.name, "Main Monitor");
+        assert!(!legacy.is_primary);
+        assert!(!legacy.is_virtual);
+        assert!(legacy.modes.is_empty());
+        assert!(legacy.scale_options.is_empty());
+        assert_eq!(legacy.supports_window_gathering, None);
+        assert_eq!(legacy.supports_display_scaling, None);
+
+        let rich = Display {
+            device_id: "vdd-0".into(),
+            name: "Virtual".into(),
+            is_primary: false,
+            is_virtual: true,
+            supports_exclusive_capture: Some(true),
+            width: Some(2560),
+            height: Some(1440),
+            modes: vec![DisplayMode {
+                width: 2560,
+                height: 1440,
+                fps: 120,
+            }],
+            scale_percent: Some(125),
+            scale_options: vec![100, 125, 150],
+            supports_window_gathering: Some(false),
+            supports_display_scaling: Some(true),
+        };
+        let roundtrip: Display =
+            serde_json::from_str(&serde_json::to_string(&rich).unwrap()).unwrap();
+        assert_eq!(roundtrip, rich);
     }
 }

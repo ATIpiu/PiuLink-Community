@@ -180,7 +180,10 @@ public final class MobileSettingsOverview extends LinearLayout {
         addActionRow(toolsCard, R.string.settings_row_view_logs, false, true,
                 () -> activity.startActivity(new Intent(activity, LogActivity.class)));
         versionValue = addActionRow(toolsCard, R.string.check_for_update, true, true,
-                () -> activity.startActivity(new Intent(activity, UpdateActivity.class)));
+                () -> {
+                    activity.startActivity(new Intent(activity, UpdateActivity.class));
+                    PiuLinkTransitions.applyModalEnter(activity);
+                });
         addActionRow(toolsCard, R.string.settings_row_tailscale, false, true,
                 () -> TailscaleLauncher.openAppOrPlayStore(activity));
         addActionRow(toolsCard, R.string.settings_connection_guide, false, true,

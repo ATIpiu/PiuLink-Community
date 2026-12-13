@@ -11,4 +11,10 @@ public final class TerminalHub extends ThemedActivity {
         com.limelight.utils.UiHelper.notifyNewRootView(this);
     }
     @Override protected void onResume() { super.onResume(); panel.refresh(); }
+
+    @Override
+    public void finish() {
+        super.finish();
+        com.limelight.piulink.PiuLinkTransitions.applyBack(this);
+    }
 }

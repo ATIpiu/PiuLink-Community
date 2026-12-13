@@ -134,4 +134,10 @@ public final class InviteScanActivity extends CaptureActivity {
             if (bitmap != null) bitmap.recycle();
         }
     }
+
+    @Override
+    public void finish() {
+        super.finish();
+        PiuLinkTransitions.applyModalExit(this);
+    }
 }

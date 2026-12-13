@@ -44,7 +44,10 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.security.cert.X509Certificate;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Full-screen Matte Glass WebView controller for touchscreen phone/tablet home UI.
@@ -83,6 +86,11 @@ public final class MatteHomeController {
     private final Activity activity;
     private final Callbacks callbacks;
     private final WebView webView;
+    private final ExecutorService appsExecutor = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "PiuLink-MatteApps");
+        t.setDaemon(true);
+        return t;
+    });
 
     private boolean pageLoaded;
     private float lastTopDp = 24f;
@@ -257,7 +265,7 @@ public final class MatteHomeController {
         if (message == null || message.isEmpty()) return;
         runOnUi(() -> {
             if (pageLoaded) {
-                evalJs("if(window.onToast)window.onToast(" + JSONObject.quote(message) + ");");
+                evalJs("if(window.onToast)window.onToast(" + jsQuote(message) + ");");
             } else {
                 Toast.makeText(activity, message, Toast.LENGTH_SHORT).show();
             }
@@ -288,6 +296,7 @@ public final class MatteHomeController {
 
     public void destroy() {
         pageLoaded = false;
+        appsExecutor.shutdownNow();
         ViewGroup parent = webView.getParent() instanceof ViewGroup ? (ViewGroup) webView.getParent() : null;
         if (parent != null) {
             parent.removeView(webView);
@@ -295,6 +304,12 @@ public final class MatteHomeController {
         webView.removeJavascriptInterface("PiuLinkNative");
         webView.stopLoading();
         webView.destroy();
+    }
+
+    private static String jsQuote(String value) {
+        return JSONObject.quote(value != null ? value : "")
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029");
     }
 
     private void applySystemBars(boolean isDark) {
@@ -319,7 +334,7 @@ public final class MatteHomeController {
     private void pushComputers(String json) {
         runOnUi(() -> {
             if (pageLoaded) {
-                evalJs("if(window.onComputersUpdated)window.onComputersUpdated(" + JSONObject.quote(json) + ");");
+                evalJs("if(window.onComputersUpdated)window.onComputersUpdated(" + jsQuote(json) + ");");
             }
         });
     }
@@ -328,7 +343,7 @@ public final class MatteHomeController {
         runOnUi(() -> {
             if (pageLoaded) {
                 evalJs("if(window.onConnectingState)window.onConnectingState("
-                        + active + "," + JSONObject.quote(text) + "," + JSONObject.quote(uuid) + ");");
+                        + active + "," + jsQuote(text) + "," + jsQuote(uuid) + ");");
             }
         });
     }
@@ -336,7 +351,7 @@ public final class MatteHomeController {
     private void pushPairingEvent(String json) {
         runOnUi(() -> {
             if (pageLoaded) {
-                evalJs("if(window.onPairingEvent)window.onPairingEvent(" + JSONObject.quote(json) + ");");
+                evalJs("if(window.onPairingEvent)window.onPairingEvent(" + jsQuote(json) + ");");
             }
         });
     }
@@ -423,7 +438,10 @@ public final class MatteHomeController {
 
         @JavascriptInterface
         public void openSetupWizard() {
-            runOnUi(() -> activity.startActivity(new Intent(activity, SetupActivity.class)));
+            runOnUi(() -> {
+                activity.startActivity(new Intent(activity, SetupActivity.class));
+                PiuLinkTransitions.applyForward(activity);
+            });
         }
 
         @JavascriptInterface
@@ -514,47 +532,68 @@ public final class MatteHomeController {
 
         @JavascriptInterface
         public void loadApps(String uuid) {
-            new Thread(() -> {
-                JSONObject res = new JSONObject();
-                JSONArray items = new JSONArray();
-                String error = "";
-                try {
-                    res.put("uuid", uuid != null ? uuid : "");
-                    ComputerDetails pc = callbacks.findComputer(uuid);
-                    ComputerManagerService.ComputerManagerBinder binder = callbacks.getManagerBinder();
-                    if (pc == null || binder == null) {
-                        error = activity.getString(R.string.error_manager_not_running);
-                    } else if (pc.state != ComputerDetails.State.ONLINE || pc.activeAddress == null) {
-                        error = activity.getString(R.string.error_pc_offline);
-                    } else if (pc.serverCert == null) {
-                        error = activity.getString(R.string.pair_fail);
-                    } else {
-                        NvHTTP http = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(pc),
-                                pc.httpsPort, binder.getUniqueId(), pc.serverCert,
-                                PlatformBinding.getCryptoProvider(activity));
-                        NetHelper.bindToDirectLocalNetwork(activity, http,
-                                ServerHelper.getCurrentAddressFromComputer(pc).address);
-                        List<NvApp> apps = http.getAppList();
-                        items = launcherItems(apps, AppView.readHiddenAppIds(activity, pc.uuid));
+            runOnUi(() -> {
+                if (appsExecutor.isShutdown()) return;
+                ComputerDetails pc = callbacks.findComputer(uuid);
+                ComputerManagerService.ComputerManagerBinder binder = callbacks.getManagerBinder();
+                final String reqUuid = uuid != null ? uuid : "";
+                final boolean hasPcAndBinder = (pc != null && binder != null);
+                final boolean isOnline = hasPcAndBinder && pc.state == ComputerDetails.State.ONLINE && pc.activeAddress != null;
+                final X509Certificate serverCert = hasPcAndBinder ? pc.serverCert : null;
+                ComputerDetails.AddressTuple resolvedAddr = null;
+                if (isOnline) {
+                    try {
+                        resolvedAddr = ServerHelper.getCurrentAddressFromComputer(pc);
+                    } catch (java.io.IOException ignored) {
                     }
-                } catch (Exception e) {
-                    LimeLog.warning("MatteHomeController.loadApps failed: " + e.getMessage());
-                    error = e.getLocalizedMessage() != null && !e.getLocalizedMessage().isEmpty()
-                            ? e.getLocalizedMessage()
-                            : e.getClass().getSimpleName();
                 }
+                final ComputerDetails.AddressTuple currentAddr = resolvedAddr;
+                final int httpsPort = hasPcAndBinder ? pc.httpsPort : 0;
+                final String uniqueId = binder != null ? binder.getUniqueId() : null;
+                final String pcUuid = pc != null ? pc.uuid : reqUuid;
+
                 try {
-                    res.put("items", items);
-                    res.put("error", error);
-                } catch (JSONException ignored) {
+                    appsExecutor.execute(() -> {
+                        JSONObject res = new JSONObject();
+                        JSONArray items = new JSONArray();
+                        String error = "";
+                        try {
+                            res.put("uuid", reqUuid);
+                            if (!hasPcAndBinder) {
+                                error = activity.getString(R.string.error_manager_not_running);
+                            } else if (!isOnline || currentAddr == null) {
+                                error = activity.getString(R.string.error_pc_offline);
+                            } else if (serverCert == null) {
+                                error = activity.getString(R.string.pair_fail);
+                            } else {
+                                NvHTTP http = new NvHTTP(currentAddr,
+                                        httpsPort, uniqueId, serverCert,
+                                        PlatformBinding.getCryptoProvider(activity));
+                                NetHelper.bindToDirectLocalNetwork(activity, http, currentAddr.address);
+                                List<NvApp> apps = http.getAppList();
+                                items = launcherItems(apps, AppView.readHiddenAppIds(activity, pcUuid));
+                            }
+                        } catch (Exception e) {
+                            LimeLog.warning("MatteHomeController.loadApps failed: " + e.getMessage());
+                            error = e.getLocalizedMessage() != null && !e.getLocalizedMessage().isEmpty()
+                                    ? e.getLocalizedMessage()
+                                    : e.getClass().getSimpleName();
+                        }
+                        try {
+                            res.put("items", items);
+                            res.put("error", error);
+                        } catch (JSONException ignored) {
+                        }
+                        final String payload = res.toString();
+                        runOnUi(() -> {
+                            if (pageLoaded) {
+                                evalJs("if(window.onAppsLoaded)window.onAppsLoaded(" + jsQuote(payload) + ");");
+                            }
+                        });
+                    });
+                } catch (java.util.concurrent.RejectedExecutionException ignored) {
                 }
-                final String payload = res.toString();
-                runOnUi(() -> {
-                    if (pageLoaded) {
-                        evalJs("if(window.onAppsLoaded)window.onAppsLoaded(" + JSONObject.quote(payload) + ");");
-                    }
-                });
-            }, "PiuLink Matte loadApps").start();
+            });
         }
 
         @JavascriptInterface
@@ -677,17 +716,26 @@ public final class MatteHomeController {
 
         @JavascriptInterface
         public void openFullSettings() {
-            runOnUi(() -> activity.startActivity(new Intent(activity, StreamSettings.class)));
+            runOnUi(() -> {
+                activity.startActivity(new Intent(activity, StreamSettings.class));
+                PiuLinkTransitions.applyForward(activity);
+            });
         }
 
         @JavascriptInterface
         public void openUpdates() {
-            runOnUi(() -> activity.startActivity(new Intent(activity, UpdateActivity.class)));
+            runOnUi(() -> {
+                activity.startActivity(new Intent(activity, UpdateActivity.class));
+                PiuLinkTransitions.applyModalEnter(activity);
+            });
         }
 
         @JavascriptInterface
         public void openLogs() {
-            runOnUi(() -> activity.startActivity(new Intent(activity, LogActivity.class)));
+            runOnUi(() -> {
+                activity.startActivity(new Intent(activity, LogActivity.class));
+                PiuLinkTransitions.applyForward(activity);
+            });
         }
 
         @JavascriptInterface
@@ -704,16 +752,16 @@ public final class MatteHomeController {
         }
 
         @JavascriptInterface
-        public void requestOwnerApproval() {
-            runOnUi(callbacks::requestOwnerApproval);
-        }
-
-        @JavascriptInterface
         public void syncSystemBars(boolean isDark) {
             runOnUi(() -> {
                 webView.setBackgroundColor(isDark ? BG_COLOR_DARK : BG_COLOR_LIGHT);
                 applySystemBars(isDark);
             });
+        }
+
+        @JavascriptInterface
+        public void requestOwnerApproval() {
+            runOnUi(callbacks::requestOwnerApproval);
         }
     }
 }

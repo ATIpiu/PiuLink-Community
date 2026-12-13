@@ -181,7 +181,10 @@ public class StreamSettings extends ThemedActivity {
             TextView item = addSectionRow(SECTION_TITLES[i], () -> selectSection(section));
             item.setTag(section);
         }
-        addSectionRow(R.string.check_for_update, () -> startActivity(new Intent(this, UpdateActivity.class)));
+        addSectionRow(R.string.check_for_update, () -> {
+            startActivity(new Intent(this, UpdateActivity.class));
+            com.limelight.piulink.PiuLinkTransitions.applyModalEnter(this);
+        });
         addSectionRow(R.string.open_tailscale, () ->
                 com.limelight.utils.TailscaleLauncher.openAppOrPlayStore(this));
         addSectionRow(R.string.setup_guide_title, () -> startActivity(
@@ -200,6 +203,12 @@ public class StreamSettings extends ThemedActivity {
                 return;
             }
         }
+    }
+
+    @Override
+    public void finish() {
+        super.finish();
+        com.limelight.piulink.PiuLinkTransitions.applyBack(this);
     }
 
     private void selectSection(int section) {
@@ -335,6 +344,7 @@ public class StreamSettings extends ThemedActivity {
             return;
         }
         finish();
+        com.limelight.piulink.PiuLinkTransitions.applyBack(this);
 
         // Language changes are handled via configuration changes in Android 13+,
         // so manual activity relaunching is no longer required.
@@ -538,6 +548,7 @@ public class StreamSettings extends ThemedActivity {
             if (updates != null) updates.setSummary(getString(R.string.update_installed_version, com.limelight.BuildConfig.VERSION_NAME));
             if (updates != null) updates.setOnPreferenceClickListener(pref -> {
                 startActivity(new Intent(getActivity(), UpdateActivity.class));
+                com.limelight.piulink.PiuLinkTransitions.applyModalEnter(getActivity());
                 return true;
             });
             Preference viewLogs = findPreference("view_logs");

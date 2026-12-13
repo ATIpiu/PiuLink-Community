@@ -371,6 +371,12 @@ public final class TransferActivity extends ThemedActivity {
         super.onDestroy();
     }
 
+    @Override
+    public void finish() {
+        super.finish();
+        com.limelight.piulink.PiuLinkTransitions.applyModalExit(this);
+    }
+
     private static final class Destination {
         final String name; final ComputerDetails computer;
         Destination(ComputerDetails computer) { this.name=computer.name; this.computer=computer; }

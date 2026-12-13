@@ -267,6 +267,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     private LinearLayout streamDisplayContent;
     private MonitorSelection.StreamDisplayAttachment streamDisplayAttachment;
     private TextView localCursorMenuButton;
+    private TextView virtualKeysMenuButton;
+    private TextView virtualKeysEditMenuButton;
+    private com.limelight.piulink.virtualkeys.VirtualKeyOverlayController virtualKeyOverlay;
     private TextView performanceMenuButton;
     private TextView pipMenuButton;
     private TextView backgroundDurationMenuButton;
@@ -534,6 +537,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         streamView.setTextInputEnabled(false);
 
         setupShortcutRail();
+        setupVirtualKeysOverlay();
         setupStreamMenu();
         if (shortcutRailItems.getChildCount() > 0) {
             addStreamMenuButton(streamMenuPage(StreamMenuTab.INPUT), R.drawable.ic_shortcut_keys,
@@ -980,6 +984,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 if (virtualController != null) {
                     virtualController.hide();
                 }
+                if (virtualKeyOverlay != null) {
+                    virtualKeyOverlay.setHiddenForSystem(true);
+                }
 
                 performanceOverlayView.setVisibility(View.GONE);
                 notificationOverlayView.setVisibility(View.GONE);
@@ -1011,6 +1018,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
                 if (virtualController != null) {
                     virtualController.show();
+                }
+                if (virtualKeyOverlay != null) {
+                    virtualKeyOverlay.setHiddenForSystem(false);
                 }
 
                 if (prefConfig.enablePerfOverlay) {
@@ -1179,6 +1189,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 stopRemoteMicrophone();
             }
             releaseForwardedKeys();
+            if (virtualKeyOverlay != null) {
+                virtualKeyOverlay.releaseAllInputs();
+            }
             if (inputHints != null) inputHints.cancelTap();
         }
         syncKeyboardOwner();
@@ -1494,6 +1507,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (streamView != null) streamView.removeCallbacks(panFrame);
         panFrameTime = 0;
         if (inputHints != null) { inputHints.close(); inputHints = null; }
+        if (virtualKeyOverlay != null) virtualKeyOverlay.releaseAllInputs();
         stopRemoteMicrophone();
         com.limelight.piulink.MonitorSelection.cancel(this);
         String remainingPrep = getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION);
@@ -1594,6 +1608,7 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         if (remoteMic != null) stopRemoteMicrophone();
         else updateMicControls();
         releaseForwardedKeys();
+        if (virtualKeyOverlay != null) virtualKeyOverlay.releaseAllInputs();
         syncKeyboardOwner();
         if (streamView != null) streamView.invalidateInputSession();
         if (isFinishing()) {
@@ -1649,6 +1664,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         if (virtualController != null) {
             virtualController.hide();
+        }
+        if (virtualKeyOverlay != null) {
+            virtualKeyOverlay.releaseAllInputs();
         }
 
         if (conn != null) {
@@ -3318,6 +3336,24 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     view -> showTouchpadSpeedDialog());
             refreshTouchModeLabel();
         }
+        if (!television || UiHelper.isTouchscreenClient(this)) {
+            virtualKeysMenuButton = addStreamSwitch(input, R.string.menu_virtual_keys,
+                    virtualKeyOverlay != null && virtualKeyOverlay.isEnabled());
+            virtualKeysMenuButton.setOnClickListener(view -> {
+                if (virtualKeyOverlay != null) {
+                    virtualKeyOverlay.setEnabled(!virtualKeyOverlay.isEnabled());
+                    updateStreamMenuSettingStates();
+                }
+            });
+            virtualKeysEditMenuButton = addStreamMenuButton(input, R.drawable.ic_settings,
+                    R.string.menu_edit_virtual_keys, view -> {
+                        setStreamMenuOpen(false, false);
+                        if (virtualKeyOverlay != null) {
+                            virtualKeyOverlay.setEditMode(true);
+                            updateStreamMenuSettingStates();
+                        }
+                    });
+        }
         if (usesBottomShortcuts()) {
             SharedPreferences settings = android.preference.PreferenceManager.getDefaultSharedPreferences(this);
             addStreamSwitch(input, R.string.auto_input_title, prefConfig.autoTextKeyboard)
@@ -3391,6 +3427,45 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             setStreamMenuOpen(false, true);
             streamView.requestFocus();
         });
+    }
+
+    private void setupVirtualKeysOverlay() {
+        if (television && !UiHelper.isTouchscreenClient(this)) {
+            return;
+        }
+        FrameLayout layer = findViewById(R.id.virtualKeysLayer);
+        if (layer == null) {
+            return;
+        }
+        virtualKeyOverlay = new com.limelight.piulink.virtualkeys.VirtualKeyOverlayController(
+                this,
+                layer,
+                new com.limelight.piulink.virtualkeys.VirtualKeyInputDispatcher.Sink() {
+                    @Override
+                    public void sendKeyboard(short keyWithPrefix, byte direction, byte modifiers) {
+                        if (connected && conn != null) {
+                            conn.sendKeyboardInput(keyWithPrefix, direction, modifiers, (byte) 0);
+                        }
+                    }
+
+                    @Override
+                    public void sendMouseButton(byte button, boolean down) {
+                        if (connected && conn != null) {
+                            if (down) {
+                                conn.sendMouseButtonDown(button);
+                            } else {
+                                conn.sendMouseButtonUp(button);
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void sendMouseScroll(byte clicks) {
+                        if (connected && conn != null) {
+                            conn.sendMouseScroll(clicks);
+                        }
+                    }
+                });
     }
 
     private void setupStreamMenuTabs(LinearLayout tabs) {
@@ -3961,6 +4036,12 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             ((android.widget.Switch)localCursorMenuButton).setChecked(prefConfig.localCursor);
         else updateBooleanMenuButton(localCursorMenuButton,
                 R.string.title_checkbox_local_cursor, prefConfig.localCursor);
+        if (virtualKeyOverlay != null) {
+            if (virtualKeysMenuButton instanceof android.widget.Switch)
+                ((android.widget.Switch)virtualKeysMenuButton).setChecked(virtualKeyOverlay.isEnabled());
+            else updateBooleanMenuButton(virtualKeysMenuButton,
+                    R.string.menu_virtual_keys, virtualKeyOverlay.isEnabled());
+        }
         if (performanceMenuButton instanceof android.widget.Switch)
             ((android.widget.Switch)performanceMenuButton).setChecked(prefConfig.enablePerfOverlay);
         else updateBooleanMenuButton(performanceMenuButton,
@@ -3993,7 +4074,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         streamMenuPanel.animate().cancel();
         streamMenuOpen = open;
         if (open) { hidePcKeyboard(); refreshStreamBitrateLabel(); }
-        if (open) { releaseForwardedKeys(); streamView.invalidateInputSession(); }
+        if (open) {
+            releaseForwardedKeys();
+            if (virtualKeyOverlay != null) virtualKeyOverlay.releaseAllInputs();
+            streamView.invalidateInputSession();
+        }
         syncKeyboardOwner();
         int travel = streamMenuPanel.getWidth() > 0 ? streamMenuPanel.getWidth() : dpToPixels(300);
         if (open) {
@@ -4544,7 +4629,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         shortcutRailHandle.animate().cancel();
         if (open && streamMenuOpen) setStreamMenuOpen(false, false);
         shortcutRailOpen = open;
-        if (open) { releaseForwardedKeys(); streamView.invalidateInputSession(); }
+        if (open) {
+            releaseForwardedKeys();
+            if (virtualKeyOverlay != null) virtualKeyOverlay.releaseAllInputs();
+            streamView.invalidateInputSession();
+        }
         syncKeyboardOwner();
         int travel = shortcutRail.getWidth() > 0 ? shortcutRail.getWidth() : dpToPixels(190);
         if (open) {
@@ -5471,6 +5560,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
     @Override
     public void onBackPressed() {
+        if (virtualKeyOverlay != null && virtualKeyOverlay.isEditMode()) {
+            virtualKeyOverlay.setEditMode(false);
+            updateStreamMenuSettingStates();
+            return;
+        }
         if (pcKeyboardVisible()) {
             hidePcKeyboard();
             return;
@@ -5528,7 +5622,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             releaseForwardedKeys();
             if (streamView != null) streamView.invalidateInputSession();
             connecting = connected = false;
-            runOnUiThread(() -> { syncKeyboardOwner(); updateInputHints(); });
+            runOnUiThread(() -> {
+                if (virtualKeyOverlay != null) virtualKeyOverlay.releaseAllInputs();
+                syncKeyboardOwner();
+                updateInputHints();
+            });
             autoBitrateHandler.removeCallbacks(contentAdaptiveControlRetry);
             updatePipAutoEnter();
 
@@ -5618,6 +5716,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                     spinner.dismiss();
                     spinner = null;
                 }
+                if (virtualKeyOverlay != null) {
+                    virtualKeyOverlay.releaseAllInputs();
+                }
 
                 if (!displayedFailureDialog) {
                     displayedFailureDialog = true;
@@ -5678,6 +5779,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
                 // Stop processing controller input
                 controllerHandler.stop();
+                if (virtualKeyOverlay != null) {
+                    virtualKeyOverlay.releaseAllInputs();
+                }
 
                 // Ungrab input
                 setInputGrabState(false);
@@ -5803,6 +5907,9 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             @Override
             public void run() {
                 // A late handshake must not resurrect a stream after Home/lock/exit.
+                if (virtualKeyOverlay != null) {
+                    virtualKeyOverlay.releaseAllInputs();
+                }
                 if (streamPageStopped || isFinishing() || isDestroyed()) {
                     if (connecting && conn != null) {
                         stopConnection(null, !television);

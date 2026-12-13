@@ -78,8 +78,14 @@ public final class SetupActivity extends ThemedActivity {
             button(body, R.string.setup_show_computers, v -> showComputers());
         }
         if (step > 0) button(body, R.string.setup_previous, v -> advance(step - 1));
-        button(body, R.string.beginner_guide, v -> startActivity(new Intent(this, BeginnerGuideActivity.class)));
-        button(body, R.string.setup_later, v -> finish());
+        button(body, R.string.beginner_guide, v -> {
+            startActivity(new Intent(this, BeginnerGuideActivity.class));
+            PiuLinkTransitions.applyForward(this);
+        });
+        button(body, R.string.setup_later, v -> {
+            finish();
+            PiuLinkTransitions.applyBack(this);
+        });
         setContentView(scroll);
         UiHelper.notifyNewRootView(this);
         if (UiHelper.isTelevision(this) && primaryAction != null) primaryAction.requestFocus();
@@ -87,6 +93,7 @@ public final class SetupActivity extends ThemedActivity {
 
     private void enterAddress() {
         startActivityForResult(new Intent(this, AddComputerManually.class), ADD_COMPUTER);
+        PiuLinkTransitions.applyForward(this);
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -103,11 +110,15 @@ public final class SetupActivity extends ThemedActivity {
     private void showComputers() {
         startActivity(computersIntent());
         finish();
+        PiuLinkTransitions.applyBack(this);
     }
 
     @Override public void onBackPressed() {
         if (step > 0) advance(step - 1);
-        else super.onBackPressed();
+        else {
+            super.onBackPressed();
+            PiuLinkTransitions.applyBack(this);
+        }
     }
 
     private void text(LinearLayout body, String value, int size) {

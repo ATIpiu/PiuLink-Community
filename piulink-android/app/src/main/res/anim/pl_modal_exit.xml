@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 1:1 with Windows modal exit (220ms, pl-ease-sheet) -->
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:interpolator="@interpolator/pl_ease_sheet"
+    android:shareInterpolator="true"
+    android:duration="220"
+    android:zAdjustment="top"
+    android:fillAfter="true">
+    <scale
+        android:fromXScale="1.0"
+        android:toXScale="0.96"
+        android:fromYScale="1.0"
+        android:toYScale="0.96"
+        android:pivotX="50%"
+        android:pivotY="50%" />
+    <translate
+        android:fromYDelta="0%p"
+        android:toYDelta="2%p" />
+    <alpha
+        android:fromAlpha="1.0"
+        android:toAlpha="0.0" />
+</set>

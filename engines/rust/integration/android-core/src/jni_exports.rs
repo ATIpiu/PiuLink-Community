@@ -1259,6 +1259,43 @@ pub extern "system" fn Java_com_limelight_binding_input_touch_RelativeTouchConte
     if ok { JNI_TRUE } else { JNI_FALSE }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_nativeSetAAudioEnabled(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+    enabled: jboolean,
+) -> jboolean {
+    if bridge::set_aaudio_enabled(enabled == JNI_TRUE) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_nativeIsAAudioEnabled(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+) -> jboolean {
+    if bridge::is_aaudio_enabled() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_nativeIsAAudioActive(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+) -> jboolean {
+    if bridge::is_aaudio_active() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
 #[cfg(target_os = "android")]
 mod native_tunnel_jni {
     use jni::{

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="menu_virtual_keys">Virtual keys (WASD)</string>
+    <string name="menu_edit_virtual_keys">Edit virtual keys</string>
+    <string name="vk_toolbar_add">+ Add</string>
+    <string name="vk_toolbar_bigger">Size +</string>
+    <string name="vk_toolbar_smaller">Size -</string>
+    <string name="vk_toolbar_opacity">Opacity %d%%</string>
+    <string name="vk_toolbar_delete">Delete</string>
+    <string name="vk_toolbar_reset">Reset</string>
+    <string name="vk_toolbar_done">Done</string>
+    <string name="vk_edit_hint">Drag keys to move · Tap a key to resize or delete</string>
+    <string name="vk_add_category_title">Add virtual key</string>
+    <string name="vk_reset_confirm_title">Reset virtual keys?</string>
+    <string name="vk_reset_confirm_message">Restore the default WASD wheel and gaming button layout?</string>
+    <string name="vk_reset_confirm_positive">Reset</string>
+    <string name="vk_select_key_first">Tap a virtual key first</string>
+</resources>
