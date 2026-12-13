@@ -476,6 +476,7 @@ impl AppleAppController {
                 }
                 DispatchResult::ok(action, "已切换被控端标签。")
             }
+            "host-edit-pwd" => DispatchResult::ok(action, "已切换连接密码编辑区。"),
             "new-mode" | "app-filter" => DispatchResult::ok(action, "已更新界面筛选模式。"),
 
             // --- Theme & Appearance ---
@@ -2007,6 +2008,61 @@ impl AppleAppController {
                     self.state.prefs.insert("language".into(), Value::String(lang.to_owned()));
                 }
                 DispatchResult::ok(cmd, "已更新界面语言。")
+            }
+            "toggle-super-screen-isolate" => {
+                let next = payload
+                    .get("flag")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!self.state.host_settings.super_screen_isolate);
+                self.state.host_settings.super_screen_isolate = next;
+                self.state.toast = Some(if next { "已开启超级屏隔离" } else { "已关闭超级屏隔离" }.into());
+                DispatchResult::ok(cmd, "已切换超级屏隔离。")
+            }
+            "toggle-idle-10hz" => {
+                let next = payload
+                    .get("flag")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!self.state.host_settings.idle_low_fps);
+                self.state.host_settings.idle_low_fps = next;
+                self.state.toast = Some(if next { "已开启静态 10Hz 降帧" } else { "已关闭静态 10Hz 降帧" }.into());
+                DispatchResult::ok(cmd, "已切换静态 10Hz 降帧。")
+            }
+            "toggle-unlock-agent" => {
+                let next = payload
+                    .get("flag")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(!self.state.host_settings.unlock_agent_enabled);
+                self.state.host_settings.unlock_agent_enabled = next;
+                self.state.toast = Some(if next { "已开启锁屏无感唤醒代理" } else { "已关闭锁屏无感唤醒代理" }.into());
+                DispatchResult::ok(cmd, "已切换锁屏无感唤醒代理。")
+            }
+            "set-encoder" => {
+                let enc = payload
+                    .get("value")
+                    .or_else(|| payload.get("val"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto");
+                self.state.host_settings.hardware_encoder = enc.to_owned();
+                self.state.toast = Some(format!("硬件编码已切换为 {enc}"));
+                DispatchResult::ok(cmd, "已切换硬件编码器。")
+            }
+            "set-audio-route" => {
+                let route = payload
+                    .get("value")
+                    .or_else(|| payload.get("val"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto-surround");
+                self.state.host_settings.audio_route = route.to_owned();
+                DispatchResult::ok(cmd, "已更新音频路由。")
+            }
+            "set-default-display" => {
+                let disp = payload
+                    .get("value")
+                    .or_else(|| payload.get("val"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("DISPLAY1 · 2560×1440");
+                self.state.host_settings.default_display = disp.to_owned();
+                DispatchResult::ok(cmd, "已更新默认显示器。")
             }
             "view-current-password" => {
                 #[cfg(target_os = "macos")]

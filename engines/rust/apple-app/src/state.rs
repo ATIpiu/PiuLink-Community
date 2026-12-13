@@ -333,6 +333,24 @@ pub struct HostSettingsState {
     pub pending_approval: Option<PendingApproval>,
     pub authorized_devices: Vec<AuthorizedDevice>,
     pub virtual_displays: Vec<VirtualDisplayEntry>,
+    #[serde(default = "default_true")]
+    pub super_screen_isolate: bool,
+    #[serde(default = "default_true")]
+    pub idle_low_fps: bool,
+    #[serde(default)]
+    pub default_display: String,
+    #[serde(default)]
+    pub hardware_encoder: String,
+    #[serde(default = "default_true")]
+    pub unlock_agent_enabled: bool,
+    #[serde(default)]
+    pub audio_route: String,
+    #[serde(default)]
+    pub virtual_gamepad_status: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for HostSettingsState {
@@ -378,6 +396,13 @@ impl Default for HostSettingsState {
             pending_approval: None,
             authorized_devices: Vec::new(),
             virtual_displays: Vec::new(),
+            super_screen_isolate: true,
+            idle_low_fps: true,
+            default_display: "DISPLAY1 · 2560×1440".into(),
+            hardware_encoder: "auto".into(),
+            unlock_agent_enabled: true,
+            audio_route: "auto-surround".into(),
+            virtual_gamepad_status: "ViGEm 已就绪".into(),
         }
     }
 }
@@ -543,7 +568,7 @@ impl AppleAppState {
             settings_scope: "client".into(),
             settings_tab: "stream".into(),
             host_tab: "security".into(),
-            theme: "system".into(),
+            theme: "dark".into(),
             transparent: true,
             reduced_motion: false,
             user_transparent: true,

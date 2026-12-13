@@ -466,17 +466,262 @@ pub const PLAN_B_IDE_GLASS_CSS: &str = r#"
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 0 14px;
-  min-height: 34px;
+  padding: 0 13px;
+  min-height: 30px;
   border-radius: 999px;
   background: var(--pl-surface-control);
   border: 1px solid var(--pl-l1-border);
   color: var(--ink);
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 550;
+  margin-left: 6px;
 }
 #piulink-demo .p-cockpit-back-btn:hover {
   background: var(--piu-glass-hover);
+}
+#piulink-demo .p-settings-trigger.is-active {
+  background: var(--pl-accent-glacier);
+  color: var(--pl-accent-on);
+  border-color: transparent;
+  font-weight: 600;
+}
+#piulink-demo .p-settings-trigger.is-active svg {
+  stroke: var(--pl-accent-on);
+}
+
+/* Master 1 & Master 2 1:1 Cockpit Status Bar, Dual-Monitor SVG & Bento Controls */
+#piulink-demo .p-cockpit-status-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+#piulink-demo .p-cockpit-status-orb {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgba(74, 222, 128, 0.16);
+  border: 1px solid rgba(74, 222, 128, 0.34);
+  flex: none;
+}
+#piulink-demo .p-cockpit-status-orb::after {
+  content: "";
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--pl-ok);
+  box-shadow: 0 0 12px rgba(74, 222, 128, 0.72);
+}
+#piulink-demo .p-cockpit-status-orb.is-stopped {
+  background: rgba(141, 161, 176, 0.14);
+  border-color: rgba(141, 161, 176, 0.28);
+}
+#piulink-demo .p-cockpit-status-orb.is-stopped::after {
+  background: var(--muted);
+  box-shadow: none;
+}
+#piulink-demo .p-cockpit-host-name {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  white-space: nowrap;
+}
+#piulink-demo .p-cockpit-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 550;
+  background: var(--pl-ok-bg);
+  border: 1px solid rgba(74, 222, 128, 0.26);
+  color: var(--pl-ok);
+}
+#piulink-demo .p-cockpit-status-pill.is-stopped {
+  background: var(--pl-surface-control);
+  border-color: var(--pl-border-hairline);
+  color: var(--muted);
+}
+#piulink-demo .p-cockpit-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+#piulink-demo .p-cockpit-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--ink);
+  cursor: pointer;
+}
+#piulink-demo .p-bento-card-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink);
+}
+#piulink-demo .p-dual-monitor-stage {
+  width: 100%;
+  padding: 8px 4px 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+#piulink-demo .p-dual-monitor-stage svg {
+  width: 100%;
+  max-width: 390px;
+  height: auto;
+  display: block;
+}
+#piulink-demo .p-cockpit-split-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr);
+  align-items: center;
+  gap: 14px;
+  padding: 8px 0;
+  border-top: 1px solid var(--pl-border-hairline);
+}
+#piulink-demo .p-cockpit-split-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--pl-border-hairline);
+}
+#piulink-demo .p-cockpit-inline-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+}
+#piulink-demo .p-cockpit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--pl-border-hairline);
+  font-size: 13px;
+  color: var(--ink);
+}
+#piulink-demo .p-cockpit-row:first-of-type {
+  border-top: 0;
+  padding-top: 2px;
+}
+#piulink-demo .p-encoder-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--pl-surface-control);
+  border: 1px solid var(--pl-border-hairline);
+}
+#piulink-demo .p-encoder-btn {
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--muted);
+  background: transparent;
+}
+#piulink-demo .p-encoder-btn:hover {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.06);
+}
+#piulink-demo .p-encoder-btn.is-active {
+  background: var(--pl-accent-glacier);
+  color: var(--pl-accent-on);
+  font-weight: 650;
+}
+#piulink-demo .p-device-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 0;
+}
+#piulink-demo .p-device-status-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--ink);
+}
+#piulink-demo .p-device-status-info small {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+#piulink-demo .p-cockpit-bottom-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--pl-border-hairline);
+  font-size: 12.5px;
+  color: var(--ink);
+}
+#piulink-demo .p-cockpit-strip-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+#piulink-demo .p-cockpit-strip-dot {
+  color: var(--muted);
+  opacity: 0.5;
+}
+#piulink-demo .p-pwd-inline-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--pl-border-hairline);
+}
+#piulink-demo .p-pwd-mask {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--ink);
+}
+#piulink-demo .p-footer-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+#piulink-demo .p-community-pill.is-glacier {
+  background: var(--pl-accent-glacier);
+  color: var(--pl-accent-on);
+  border-color: transparent;
+  font-weight: 600;
+}
+#piulink-demo .p-community-pill.is-glacier:hover {
+  background: var(--piu-primary-hover);
+}
+#piulink-demo .p-home-skill-hint {
+  justify-content: center;
+  text-align: center;
+  opacity: 0.78;
 }
 
 /* Ultrawide Desktop (21:9 / 32:9): cap content container at 1200px */

@@ -564,7 +564,7 @@ fn plan_b_ide_glass_tokens_cockpit_and_toast_invariants_hold() {
     }
 
     // 2. Preserved desktop top bar, bottom eco bar, Bento cockpit, responsive breakpoints,
-    //    unified update wording, 2.2s top toast pill, and NO 高级控制台 button.
+    //    unified update wording, 2.2s top toast pill, and 1:1 master_2 Host Cockpit invariants.
     for required in [
         "开源 · 关于",
         "← 返回设备",
@@ -574,6 +574,25 @@ fn plan_b_ide_glass_tokens_cockpit_and_toast_invariants_hold() {
         "博客与社媒",
         "上传日志反馈",
         "导出诊断 Skill",
+        "被控服务运行中",
+        "复制邀请",
+        "二维码",
+        "服务开启",
+        "显示与超级屏",
+        "超级屏 · 独立虚拟桌面",
+        "实体屏已自动熄灭",
+        "超级屏隔离",
+        "静态 10Hz 降帧",
+        "默认显示器",
+        "硬件编码",
+        "安全与已配对设备",
+        "锁屏无感唤醒代理",
+        "音频、网络与驱动引擎",
+        "音频路由",
+        "虚拟手柄",
+        "P2P 直连穿透",
+        "开机自启",
+        "检查更新",
         "p-bento-grid",
         "p-modal-drawer",
         "max-width: 1120px",
@@ -584,13 +603,16 @@ fn plan_b_ide_glass_tokens_cockpit_and_toast_invariants_hold() {
     ] {
         assert!(html.contains(required), "missing Plan B layout/UX requirement `{required}`");
     }
-    assert!(
-        !html.contains("高级控制台"),
-        "Plan B forbids any standalone 高级控制台 button"
-    );
+    for forbidden in ["高级控制台", "Bento 毛玻璃驾驶舱", "Companion 48011", "data-action=\"host-tab\""] {
+        assert!(
+            !html.contains(forbidden),
+            "1:1 mockup forbids legacy/developer string `{forbidden}`"
+        );
+    }
 
-    // 3. Seamless in-window Home <-> Host Bento Cockpit & non-interrupting live stream toast
+    // 3. Default theme is Dark IDE Mist-Teal Glass, and seamless in-window Home <-> Host Cockpit
     let mut ctrl = AppleAppController::new(false);
+    assert_eq!(ctrl.state.theme, "dark");
     seed_controller(&mut ctrl);
     assert_eq!(ctrl.state.active_view, "home");
 
