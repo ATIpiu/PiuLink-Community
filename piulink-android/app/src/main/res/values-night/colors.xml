@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- PiuLink Matte Glass Dark Frosted Palette -->
+    <!-- PiuLink Matte Glass Dark Frosted Palette (1:1 synced with Windows crates/piulink-matte-ui/src/theme.rs) -->
     <color name="piulink_background">#101B20</color>
     <color name="piulink_rail">#142228</color>
     <color name="piulink_surface">#1A2A32</color>

@@ -1474,15 +1474,11 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         // that case here too.
         if (isInMultiWindowMode) {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            if (decoderRenderer != null) {
-                decoderRenderer.notifyVideoBackground();
-            }
+            decoderRenderer.notifyVideoBackground();
         }
         else {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            if (decoderRenderer != null) {
-                decoderRenderer.notifyVideoForeground();
-            }
+            decoderRenderer.notifyVideoForeground();
         }
 
         // Correct the system UI visibility flags
@@ -1999,12 +1995,76 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
             keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
             keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
             keyCode == KeyEvent.KEYCODE_VOLUME_MUTE ||
-            keyCode == KeyEvent.KEYCODE_HOME ||
-            keyCode == KeyEvent.KEYCODE_BACK) {
+            keyCode == KeyEvent.KEYCODE_HOME) {
+            return false;
+        }
+        if (keyCode == KeyEvent.KEYCODE_BACK &&
+            (prefConfig == null || !prefConfig.externalKeyboardEscPassThrough)) {
             return false;
         }
         
         return true;
+    }
+
+    private boolean isExternalHardwareKeyboardEvent(KeyEvent event) {
+        if (event == null) {
+            return false;
+        }
+        if ((event.getFlags() & (KeyEvent.FLAG_VIRTUAL_HARD_KEY | KeyEvent.FLAG_SOFT_KEYBOARD)) != 0) {
+            return false;
+        }
+        int src = event.getSource();
+        if ((src & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
+                (src & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE) {
+            return false;
+        }
+        if (ControllerHandler.isGameControllerDevice(event.getDevice())) {
+            return false;
+        }
+        return (src & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD
+                && event.getDeviceId() != KeyCharacterMap.VIRTUAL_KEYBOARD;
+    }
+
+    private boolean handleExternalKeyboardEscPassThrough(KeyEvent event) {
+        if (television || streamMenuOpen || shortcutRailOpen || leavingStream) {
+            return false;
+        }
+        if (prefConfig == null || !prefConfig.externalKeyboardEscPassThrough) {
+            return false;
+        }
+        int keyCode = event.getKeyCode();
+        if (keyCode != KeyEvent.KEYCODE_ESCAPE && keyCode != KeyEvent.KEYCODE_BACK) {
+            return false;
+        }
+        if (keyCode == KeyEvent.KEYCODE_BACK && !isExternalHardwareKeyboardEvent(event)) {
+            return false;
+        }
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE &&
+                ((event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0 ||
+                        ControllerHandler.isGameControllerDevice(event.getDevice()))) {
+            return false;
+        }
+        int action = event.getAction();
+        if (action == KeyEvent.ACTION_DOWN) {
+            if (event.getRepeatCount() == 0 && conn != null) {
+                short translated = keyboardTranslator.translate(KeyEvent.KEYCODE_ESCAPE, -1);
+                if (translated != 0) {
+                    sendOwnedKey(event.getDeviceId(), keyCode, KeyEvent.KEYCODE_ESCAPE,
+                            translated, true, (byte) 0, event);
+                }
+            }
+            return true;
+        } else if (action == KeyEvent.ACTION_UP) {
+            if (conn != null) {
+                short translated = keyboardTranslator.translate(KeyEvent.KEYCODE_ESCAPE, -1);
+                if (translated != 0) {
+                    sendOwnedKey(event.getDeviceId(), keyCode, KeyEvent.KEYCODE_ESCAPE,
+                            translated, false, (byte) 0, event);
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     @Override
@@ -2105,6 +2165,10 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
                 suppressOverlayFallbackUntilMs = SystemClock.uptimeMillis() + 750;
                 onBackPressed();
             }
+            return true;
+        }
+
+        if (handleExternalKeyboardEscPassThrough(event)) {
             return true;
         }
 
@@ -3981,10 +4045,8 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
     }
 
     private void prepareReplacementDisplay(int attempt) {
-        String host = getIntent().getStringExtra(EXTRA_HOST);
-        com.limelight.piulink.MonitorSelection.invalidateDisplayCache(host);
         com.limelight.piulink.MonitorSelection.connectDefault(this, getIntent().getStringExtra(EXTRA_PC_UUID),
-                host, getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false),
+                getIntent().getStringExtra(EXTRA_HOST), getIntent().getBooleanExtra(EXTRA_SUPER_SCREEN, false),
                 (index, w, h, fps, id) -> replacePreparedStream(attempt, w, h, fps, id));
     }
 
@@ -5637,16 +5699,15 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
             // Stop may take a few hundred ms to do some network I/O to tell
             // the server we're going away and clean up. Let it run in a separate
-            // thread to keep things smooth for the UI. Capture the stop generation
-            // synchronously so a rapid surface restart cannot be cancelled by this
-            // background stop thread.
-            final int stopGeneration = conn.requestStop();
+            // thread to keep things smooth for the UI. Inside moonlight-common,
+            // we prevent another thread from starting a connection before and
+            // during the process of stopping this one.
             new Thread() {
                 public void run() {
                     boolean switching = quitOwnedSession && afterStopped != null;
                     boolean handoff = switching && reuseDisplayLease && com.limelight.piulink.MonitorSelection.beginSwitch(
                             Game.this, getIntent().getStringExtra(EXTRA_HOST), getIntent().getStringExtra(EXTRA_DISPLAY_PREPARATION));
-                    conn.completeStop(stopGeneration, quitOwnedSession);
+                    conn.stop(quitOwnedSession);
                     if (quitOwnedSession && (!switching || !handoff)) {
                         // Release the display preparation lease immediately when ending the session
                         // (or when a switch handoff failed) so the Host restores defaults promptly.

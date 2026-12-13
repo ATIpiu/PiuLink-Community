@@ -19,11 +19,19 @@ public final class NetworkPathClassifier {
     private NetworkPathClassifier() { }
 
     public static Path classify(String host) {
-        if (host == null) return Path.HOSTNAME_UNKNOWN;
+        return Path.valueOf(classifyName(host));
+    }
+
+    public static boolean isTailscaleManaged(String host) {
+        return "TAILSCALE_MANAGED".equals(classifyName(host));
+    }
+
+    public static String classifyName(String host) {
+        if (host == null) return "HOSTNAME_UNKNOWN";
         String value = host.trim();
-        if (value.isEmpty()) return Path.HOSTNAME_UNKNOWN;
+        if (value.isEmpty()) return "HOSTNAME_UNKNOWN";
         if (value.toLowerCase(Locale.ROOT).endsWith(".ts.net")) {
-            return Path.TAILSCALE_MANAGED;
+            return "TAILSCALE_MANAGED";
         }
         if (value.startsWith("[") && value.endsWith("]")) {
             value = value.substring(1, value.length() - 1);
@@ -32,7 +40,7 @@ public final class NetworkPathClassifier {
         // Never resolve DNS here. This method is called while refreshing the UI,
         // and a hostname may also resolve to a different address than the stream.
         if (!value.contains(":") && !value.matches("[0-9.]+")) {
-            return Path.HOSTNAME_UNKNOWN;
+            return "HOSTNAME_UNKNOWN";
         }
 
         try {
@@ -41,8 +49,8 @@ public final class NetworkPathClassifier {
                 int first = bytes[0] & 0xff;
                 int second = bytes[1] & 0xff;
                 return first == 100 && second >= 64 && second <= 127
-                        ? Path.TAILSCALE_MANAGED
-                        : Path.IPV4_DIRECT;
+                        ? "TAILSCALE_MANAGED"
+                        : "IPV4_DIRECT";
             }
             if (bytes.length == 16) {
                 boolean tailscale = (bytes[0] & 0xff) == 0xfd &&
@@ -51,12 +59,12 @@ public final class NetworkPathClassifier {
                         (bytes[3] & 0xff) == 0x5c &&
                         (bytes[4] & 0xff) == 0xa1 &&
                         (bytes[5] & 0xff) == 0xe0;
-                return tailscale ? Path.TAILSCALE_MANAGED : Path.IPV6_DIRECT;
+                return tailscale ? "TAILSCALE_MANAGED" : "IPV6_DIRECT";
             }
         }
         catch (Exception ignored) {
             // Invalid numeric-looking input is reported as unknown.
         }
-        return Path.HOSTNAME_UNKNOWN;
+        return "HOSTNAME_UNKNOWN";
     }
 }

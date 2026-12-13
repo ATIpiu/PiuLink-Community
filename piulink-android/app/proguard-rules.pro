@@ -19,6 +19,7 @@
 -keepclasseswithmembernames class com.limelight.nvstream.http.HostXml { native <methods>; }
 -keepclasseswithmembernames class com.limelight.nvstream.jni.AndroidSessionDisplayPolicy { native <methods>; }
 -keepclasseswithmembernames class com.limelight.piulink.NativeTunnel { native <methods>; }
+-keepclasseswithmembernames class com.limelight.piulink.PiuLinkRustBridge { native <methods>; }
 
 -dontwarn javax.naming.**
 

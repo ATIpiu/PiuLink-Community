@@ -112,17 +112,51 @@ impl Drop for Monitor {
 struct Capture {
     id: Vec<u16>,
     excluded_pid: Option<u32>,
+    capture_channels: u8,
     client: IAudioClient,
     input: IAudioCaptureClient,
     pcm: Vec<f32>,
+    scratch: Vec<f32>,
     used: usize,
+    stale_partial: u8,
     discontinuities: u64,
     overflows: u64,
     event: Owned<HANDLE>,
 }
 
+fn upmix_stereo_to_surround(stereo: &[f32], output_channels: usize, out: &mut [f32]) {
+    out.fill(0.);
+    if output_channels < 2 {
+        return;
+    }
+    let frames = (stereo.len() / 2).min(out.len() / output_channels);
+    for i in 0..frames {
+        let base = i * output_channels;
+        out[base] = stereo[i * 2];
+        out[base + 1] = stereo[i * 2 + 1];
+    }
+}
+
 impl Capture {
     fn open(endpoint: IMMDevice, id: Vec<u16>, count: u8, samples: usize) -> Result<Self> {
+        match Self::open_with_channels(&endpoint, id.clone(), count, samples) {
+            Ok(capture) => Ok(capture),
+            Err(primary_err) if count > 2 => {
+                eprintln!(
+                    "Audio: {count}-channel WASAPI loopback unsupported by endpoint ({primary_err:#}); falling back to 2-channel loopback with surround upmix"
+                );
+                Self::open_with_channels(&endpoint, id, 2, samples)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_with_channels(
+        endpoint: &IMMDevice,
+        id: Vec<u16>,
+        count: u8,
+        samples: usize,
+    ) -> Result<Self> {
         let event = unsafe { Owned::new(CreateEventW(None, false, false, None)?) };
         let client: IAudioClient = unsafe { endpoint.Activate(CLSCTX_ALL, None) }?;
         let channels = usize::from(count);
@@ -187,10 +221,13 @@ impl Capture {
         Ok(Self {
             id,
             excluded_pid: None,
+            capture_channels: count,
             client,
             input,
             pcm,
+            scratch: vec![0.; samples * channels],
             used: 0,
+            stale_partial: 0,
             discontinuities: 0,
             overflows: 0,
             event,
@@ -198,6 +235,19 @@ impl Capture {
     }
 
     fn open_excluding_pid(pid: u32, count: u8, samples: usize) -> Result<Self> {
+        match Self::open_excluding_pid_with_channels(pid, count, samples) {
+            Ok(capture) => Ok(capture),
+            Err(primary_err) if count > 2 => {
+                eprintln!(
+                    "Audio: {count}-channel process-excluded loopback unsupported ({primary_err:#}); falling back to 2-channel loopback with surround upmix"
+                );
+                Self::open_excluding_pid_with_channels(pid, 2, samples)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_excluding_pid_with_channels(pid: u32, count: u8, samples: usize) -> Result<Self> {
         let event = unsafe { Owned::new(CreateEventW(None, false, false, None)?) };
         let client = crate::audio_exclude::activate_excluding_pid(pid)?;
         let channels = usize::from(count);
@@ -264,30 +314,60 @@ impl Capture {
         Ok(Self {
             id: Vec::new(),
             excluded_pid: Some(pid),
+            capture_channels: count,
             client,
             input,
             pcm,
+            scratch: vec![0.; samples * channels],
             used: 0,
+            stale_partial: 0,
             discontinuities: 0,
             overflows: 0,
             event,
         })
     }
-    fn read(&mut self, channels: u8, frame: &mut [f32], continuous: bool) -> i32 {
-        wasapi::read_frame(
+    fn read(&mut self, output_channels: u8, frame: &mut [f32], continuous: bool) -> i32 {
+        if self.capture_channels == output_channels {
+            return wasapi::read_frame(
+                &self.input,
+                self.event.0,
+                self.capture_channels.into(),
+                &mut self.pcm,
+                &mut self.used,
+                &mut self.stale_partial,
+                frame,
+                continuous,
+                |event| match event {
+                    1 => self.discontinuities += 1,
+                    2 => self.overflows += 1,
+                    _ => (),
+                },
+            );
+        }
+        let frames = frame.len() / usize::from(output_channels);
+        let needed = frames * usize::from(self.capture_channels);
+        if self.scratch.len() != needed {
+            self.scratch.resize(needed, 0.);
+        }
+        let code = wasapi::read_frame(
             &self.input,
             self.event.0,
-            channels.into(),
+            self.capture_channels.into(),
             &mut self.pcm,
             &mut self.used,
-            frame,
+            &mut self.stale_partial,
+            &mut self.scratch,
             continuous,
             |event| match event {
                 1 => self.discontinuities += 1,
                 2 => self.overflows += 1,
                 _ => (),
             },
-        )
+        );
+        if code == wasapi::OK {
+            upmix_stereo_to_surround(&self.scratch, usize::from(output_channels), frame);
+        }
+        code
     }
 }
 impl Drop for Capture {
@@ -398,6 +478,35 @@ mod tests {
     }
 
     #[test]
+    fn upmix_stereo_to_surround_maps_front_left_and_right_cleanly() {
+        let stereo = [0.25f32, -0.5, 0.75, 0.125];
+        let mut out51 = [9.0f32; 12];
+        upmix_stereo_to_surround(&stereo, 6, &mut out51);
+        assert_eq!(
+            out51,
+            [0.25, -0.5, 0.0, 0.0, 0.0, 0.0, 0.75, 0.125, 0.0, 0.0, 0.0, 0.0]
+        );
+        let mut out71 = [9.0f32; 16];
+        upmix_stereo_to_surround(&stereo, 8, &mut out71);
+        assert_eq!(
+            out71,
+            [
+                0.25, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.75, 0.125, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0
+            ]
+        );
+    }
+
+    #[test]
+    fn fade_out_tail_ramps_last_samples_to_zero() {
+        let mut pcm = [1.0f32; 8];
+        wasapi::fade_out_tail(&mut pcm, 2);
+        assert_eq!(pcm[6], 0.0);
+        assert_eq!(pcm[7], 0.0);
+        assert!(pcm[0] > pcm[2] && pcm[2] > pcm[4] && pcm[4] > pcm[6]);
+    }
+
+    #[test]
     fn unavailable_endpoint_supplies_silence_during_retry() {
         let mut capture = Loopback::new(2, 240, true);
         capture.invalidate();
@@ -452,9 +561,6 @@ impl Loopback {
 
     fn refresh_for(&mut self, target_pid: Option<u32>) -> Result<()> {
         self.exclude_check_at = Instant::now() + EXCLUDE_POLL_INTERVAL;
-        if self.monitor.is_none() {
-            self.monitor = Some(Monitor::new()?);
-        }
         if let Some(pid) = target_pid {
             if self.capture.as_ref().is_none_or(|c| c.excluded_pid != Some(pid)) {
                 self.capture = None;
@@ -462,6 +568,9 @@ impl Loopback {
             }
             self.unavailable = false;
             return Ok(());
+        }
+        if self.monitor.is_none() {
+            self.monitor = Some(Monitor::new()?);
         }
         let (endpoint, id) = self.monitor.as_ref().unwrap().current()?;
         if self

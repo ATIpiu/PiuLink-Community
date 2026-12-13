@@ -770,9 +770,11 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
         frame = frame.checked_add(1).context("frame sequence exhausted")?;
         // Acquire and convert while waiting for the next encode deadline. Sleeping
         // first adds the capture and GPU copy time to every frame interval.
-        // As in Sunshine, send changed desktop images at the negotiated rate and
-        // repeat a stationary image after two ticks to keep the decoder active.
-        for _ in 0..2 {
+        // Send changed desktop images immediately at the negotiated rate; when the
+        // image is stationary, throttle keepalive repeats to ~10 Hz to avoid high
+        // idle GPU utilization at 120/144/240 FPS.
+        let keepalive_ticks = static_keepalive_skip_limit(period);
+        for _ in 0..keepalive_ticks {
             due += period;
             let fresh = match &mut stream_input {
                 StreamInput::Local(local, _, _) => {
@@ -828,10 +830,29 @@ pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
     }
 }
 
+fn static_keepalive_skip_limit(period: Duration) -> u32 {
+    // Target ~10 Hz keepalive when the desktop is completely stationary so idle
+    // GPU NVENC usage does not scale linearly with 120/144/240 FPS while active
+    // frames still break out immediately on the very first tick.
+    let period_us = period.as_micros().max(1);
+    ((100_000u128 + period_us / 2) / period_us).clamp(2, 24) as u32
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{apply_invalidation_result, desktop_codec_color, sample_shared_frame, Colorspace};
+    use super::{
+        apply_invalidation_result, desktop_codec_color, sample_shared_frame,
+        static_keepalive_skip_limit, Colorspace,
+    };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn static_keepalive_caps_idle_repeats_near_ten_hz() {
+        assert_eq!(static_keepalive_skip_limit(Duration::from_secs_f64(1.0 / 30.0)), 3);
+        assert_eq!(static_keepalive_skip_limit(Duration::from_secs_f64(1.0 / 60.0)), 6);
+        assert_eq!(static_keepalive_skip_limit(Duration::from_secs_f64(1.0 / 120.0)), 12);
+        assert_eq!(static_keepalive_skip_limit(Duration::from_secs_f64(1.0 / 240.0)), 24);
+    }
 
     #[test]
     fn rec709_desktops_signal_srgb_at_both_depths_and_ranges() {

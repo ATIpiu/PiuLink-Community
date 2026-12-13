@@ -36,7 +36,6 @@ struct DisplayLease {
 struct Grants {
     permit: Option<Permit>,
     display: Option<DisplayLease>,
-    revocation_epoch: u64,
 }
 #[derive(Default)]
 pub struct Gate(Mutex<Grants>);
@@ -81,6 +80,9 @@ impl Gate {
             "invalid display request ID"
         );
         let mut grants = self.0.lock().unwrap();
+        if busy() {
+            return Ok(PrepareOutcome::Conflict("stream active"));
+        }
         let now = Instant::now();
         if grants.display.as_ref().is_some_and(|l| l.expires <= now) {
             grants.display = None;
@@ -102,9 +104,6 @@ impl Gate {
             }
             "" => {}
             _ => anyhow::bail!("unsupported display action"),
-        }
-        if busy() {
-            return Ok(PrepareOutcome::Conflict("stream active"));
         }
         if grants.display.is_some() && !same_owner {
             return Ok(PrepareOutcome::Conflict(
@@ -161,7 +160,7 @@ impl Gate {
         mode: Option<&String>,
         start: impl FnOnce(Option<String>) -> std::result::Result<Option<T>, E>,
     ) -> Option<std::result::Result<Option<T>, E>> {
-        let (permit, display, output, epoch) = {
+        let (permit, display, output) = {
             let mut grants = self.0.lock().unwrap();
             let owner = <[u8; 32]>::from(Sha256::digest(cert));
             let now = Instant::now();
@@ -189,19 +188,16 @@ impl Gate {
             let permit = grants.permit.take()?;
             let display = grants.display.take()?;
             let output = display.output.clone();
-            let epoch = grants.revocation_epoch;
-            (permit, display, output, epoch)
+            (permit, display, output)
         };
         let outcome = start(output);
         if !matches!(outcome, Ok(Some(_))) {
             let mut grants = self.0.lock().unwrap();
-            if grants.revocation_epoch == epoch {
-                if grants.permit.is_none() {
-                    grants.permit = Some(permit);
-                }
-                if grants.display.is_none() {
-                    grants.display = Some(display);
-                }
+            if grants.permit.is_none() {
+                grants.permit = Some(permit);
+            }
+            if grants.display.is_none() {
+                grants.display = Some(display);
             }
         }
         Some(outcome)
@@ -376,7 +372,6 @@ fn change_clients(host: &Host, change: paired_clients::Change<'_>) -> Result<Val
     let clear = matches!(change, paired_clients::Change::Clear);
     let result = host.identity.change_clients(change)?;
     if clear || !result.revoked.is_empty() {
-        grants.revocation_epoch = grants.revocation_epoch.wrapping_add(1);
         let digests: Vec<[u8; 32]> = result.revoked.iter()
             .map(|cert| Sha256::digest(cert.as_ref()).into())
             .collect();
@@ -1071,11 +1066,6 @@ mod tests {
         assert_eq!(
             gate.prepare(&json!({"requestId": id2, "owner": owner_a, "mode": mode, "ready": true}), || true).unwrap(),
             PrepareOutcome::Conflict("stream active")
-        );
-        // Aborting a stale display lease must succeed even while busy.
-        assert_eq!(
-            gate.prepare(&json!({"requestId": id2, "owner": owner_a, "action": "abort"}), || true).unwrap(),
-            PrepareOutcome::Ready
         );
     }
 

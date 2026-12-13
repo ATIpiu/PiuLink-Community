@@ -81,6 +81,7 @@ public class PreferenceConfiguration {
     private static final String GAMEPAD_MOTION_SENSORS_PREF_STRING = "checkbox_gamepad_motion_sensors";
     private static final String GAMEPAD_MOTION_FALLBACK_PREF_STRING = "checkbox_gamepad_motion_fallback";
     private static final String KEYBOARD_INTERCEPTOR_PREF_STRING = "checkbox_keyboard_interceptor";
+    private static final String EXTERNAL_KEYBOARD_ESC_PASSTHROUGH_PREF_STRING = "checkbox_external_keyboard_esc_passthrough";
     private static final String SHORTCUT_RAIL_ENABLED_PREF_STRING = "checkbox_shortcut_rail";
     private static final String SHORTCUT_RAIL_ACTIONS_PREF_STRING = "multiselect_shortcut_rail_actions";
 
@@ -128,6 +129,7 @@ public class PreferenceConfiguration {
     private static final boolean DEFAULT_GAMEPAD_MOTION_SENSORS = true;
     private static final boolean DEFAULT_GAMEPAD_MOTION_FALLBACK = false;
     private static final boolean DEFAULT_KEYBOARD_INTERCEPTOR = false;
+    private static final boolean DEFAULT_EXTERNAL_KEYBOARD_ESC_PASSTHROUGH = true;
     private static final boolean DEFAULT_SHORTCUT_RAIL_ENABLED = true;
 
     public static final int FRAME_PACING_MIN_LATENCY = 0;
@@ -159,6 +161,7 @@ public class PreferenceConfiguration {
     public int oscOpacity;
     public boolean stretchVideo, enableSops, playHostAudio, disableWarnings;
     public boolean keyboardInterceptor;
+    public boolean externalKeyboardEscPassThrough;
     public boolean shortcutRailEnabled;
     public Set<String> shortcutRailActions;
     public String language;
@@ -771,6 +774,8 @@ public class PreferenceConfiguration {
         config.gamepadMotionSensors = prefs.getBoolean(GAMEPAD_MOTION_SENSORS_PREF_STRING, DEFAULT_GAMEPAD_MOTION_SENSORS);
         config.gamepadMotionSensorsFallbackToDevice = prefs.getBoolean(GAMEPAD_MOTION_FALLBACK_PREF_STRING, DEFAULT_GAMEPAD_MOTION_FALLBACK);
         config.keyboardInterceptor = prefs.getBoolean(KEYBOARD_INTERCEPTOR_PREF_STRING, DEFAULT_KEYBOARD_INTERCEPTOR);
+        config.externalKeyboardEscPassThrough = prefs.getBoolean(
+                EXTERNAL_KEYBOARD_ESC_PASSTHROUGH_PREF_STRING, DEFAULT_EXTERNAL_KEYBOARD_ESC_PASSTHROUGH);
         config.shortcutRailEnabled = prefs.getBoolean(
                 SHORTCUT_RAIL_ENABLED_PREF_STRING, DEFAULT_SHORTCUT_RAIL_ENABLED);
         config.shortcutRailActions = prefs.getStringSet(

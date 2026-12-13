@@ -12,13 +12,11 @@ mod portable_audio_packet;
 #[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
 mod portable_stream;
 #[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
-#[path = "../../integration/macos-host/src/control.rs"]
 mod portable_control;
 #[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
 #[path = "../../integration/wire/macos_video_block.rs"]
 mod video_block;
 #[cfg(any(not(any(windows, target_os = "macos")), all(test, windows)))]
-#[path = "../../integration/macos-host/src/video.rs"]
 mod portable_video;
 #[cfg(windows)]
 mod adapter_mac;

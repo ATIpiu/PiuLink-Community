@@ -851,9 +851,10 @@ public class NvHTTP {
                     .build();
             OkHttpClient client = performAndroidTlsHack(httpClientShortConnectTimeout)
                     .newBuilder()
-                    .callTimeout(2, TimeUnit.SECONDS)
+                    .callTimeout(5, TimeUnit.SECONDS)
                     .build();
             try (Response resp = client.newCall(request).execute()) {
+                LimeLog.info("triggerAutoUnlock primary status=" + resp.code());
                 if (resp.code() == 404 && httpsPort != companionPort) {
                     HttpUrl companionUrl = baseHttpsUrl.newBuilder()
                             .port(companionPort)
@@ -867,8 +868,8 @@ public class NvHTTP {
                             .url(companionUrl)
                             .post(fallbackBody)
                             .build();
-                    try (Response ignored = client.newCall(fallbackReq).execute()) {
-                        // Best-effort Companion fallback for Sunshine-backed Linux hosts.
+                    try (Response fallbackResp = client.newCall(fallbackReq).execute()) {
+                        LimeLog.info("triggerAutoUnlock companion status=" + fallbackResp.code());
                     }
                 }
             }

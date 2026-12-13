@@ -12,9 +12,9 @@
     <color name="piulink_blue_pressed">#314953</color>
     <color name="piulink_blue_soft">#DCE6E9</color>
     <color name="piulink_purple">#4C6B77</color>
-    <color name="piulink_success">#2E7D5B</color>
-    <color name="piulink_warning">#B8742A</color>
-    <color name="piulink_danger">#B84A44</color>
+    <color name="piulink_success">#1F6346</color>
+    <color name="piulink_warning">#8C5214</color>
+    <color name="piulink_danger">#9E342E</color>
     <color name="piulink_danger_fill">#F9E6E5</color>
     <color name="piulink_danger_rim">#38B84A44</color>
     <color name="piulink_divider">#26324E58</color>

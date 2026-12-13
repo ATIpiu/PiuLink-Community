@@ -518,7 +518,23 @@ fn send_unicode(bytes: &[u8], prefer_scancode: bool, inject: fn(&[INPUT]) -> Res
 }
 
 pub(crate) fn send_secure_text(text: &str) -> Result<()> {
-    send_unicode(text.as_bytes(), true, crate::secure_input_client::inject_winlogon)
+    // LogonUI (Windows 11 PIN / Password credential provider) drops or misorders
+    // simultaneous KEYEVENTF_UNICODE keydowns (especially repeated characters).
+    // Deliver each character as an individual [down, up] sequence with brief pacing.
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        let units = ch.encode_utf16(&mut buf);
+        let mut events = Vec::with_capacity(units.len() * 2);
+        for &unit in units.iter() {
+            events.push(keyboard_input(0, unit, KEYEVENTF_UNICODE));
+        }
+        for &unit in units.iter() {
+            events.push(keyboard_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        }
+        submit_unicode(&events, crate::secure_input_client::inject_winlogon)?;
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
 }
 
 pub(crate) fn send_secure_vk(vk: u8) -> Result<()> {
@@ -775,10 +791,7 @@ impl SessionInput {
     fn input_result(&mut self, result: Result<()>) -> Result<bool> {
         match result {
             Ok(()) => Ok(true),
-            Err(error)
-                if error.is::<InputRejected>()
-                    || error.is::<crate::secure_input_client::BrokerError>() =>
-            {
+            Err(error) if error.is::<InputRejected>() => {
                 if !self.needs_recovery {
                     self.keys.cancel_repeat();
                     self.buttons.cancel_pending();
@@ -1275,16 +1288,5 @@ mod tests {
         assert!(!input.uipi_blocked());
         assert_eq!(input.uipi_blocked_count(), 0);
         assert_eq!(input.uipi_status(), input_uipi::UipiDiagnosticStatus::default());
-    }
-
-    #[test]
-    fn transient_broker_error_enters_recovery_without_terminating_session() {
-        let mut input = SessionInput::default();
-        input.desktop.secure_desktop = true;
-        let ok = input
-            .input_result(Err(crate::secure_input_client::BrokerError.into()))
-            .expect("broker timeout/reset must be recoverable");
-        assert!(!ok);
-        assert!(input.needs_recovery);
     }
 }

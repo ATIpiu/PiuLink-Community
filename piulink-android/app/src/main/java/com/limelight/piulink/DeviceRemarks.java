@@ -34,19 +34,10 @@ public final class DeviceRemarks {
 
     public static String displayName(Context context, ComputerDetails details) {
         if (details == null) return "";
-        String remark = get(context, details.uuid);
-        if (!remark.isEmpty()) return remark;
-        return details.name != null ? details.name : "";
+        return DeviceRemarkPolicy.resolveDisplayName(get(context, details.uuid), details.name);
     }
 
     public static String sanitize(String raw) {
-        if (raw == null) return "";
-        StringBuilder out = new StringBuilder(Math.min(raw.length(), MAX_LENGTH));
-        String trimmed = raw.trim();
-        for (int i = 0; i < trimmed.length() && out.length() < MAX_LENGTH; i++) {
-            char c = trimmed.charAt(i);
-            if (!Character.isISOControl(c)) out.append(c);
-        }
-        return out.toString().trim();
+        return DeviceRemarkPolicy.sanitize(raw);
     }
 }

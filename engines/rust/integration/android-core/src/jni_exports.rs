@@ -18,15 +18,7 @@ fn jstr_opt(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
     if s.is_null() {
         return None;
     }
-    match env.get_string(s) {
-        Ok(val) => Some(val.into()),
-        Err(_) => {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
-            None
-        }
-    }
+    env.get_string(s).ok().map(Into::into)
 }
 
 #[no_mangle]
@@ -1257,43 +1249,6 @@ pub extern "system" fn Java_com_limelight_binding_input_touch_RelativeTouchConte
         )
     };
     if ok { JNI_TRUE } else { JNI_FALSE }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_nativeSetAAudioEnabled(
-    _env: JNIEnv<'_>,
-    _clazz: JClass<'_>,
-    enabled: jboolean,
-) -> jboolean {
-    if bridge::set_aaudio_enabled(enabled == JNI_TRUE) {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_nativeIsAAudioEnabled(
-    _env: JNIEnv<'_>,
-    _clazz: JClass<'_>,
-) -> jboolean {
-    if bridge::is_aaudio_enabled() {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_limelight_nvstream_jni_MoonBridge_nativeIsAAudioActive(
-    _env: JNIEnv<'_>,
-    _clazz: JClass<'_>,
-) -> jboolean {
-    if bridge::is_aaudio_active() {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
 }
 
 #[cfg(target_os = "android")]

@@ -136,6 +136,11 @@
             android:summary="@string/summary_checkbox_absolute_mouse_mode"
             android:defaultValue="false" />
         <com.limelight.preferences.DetailCheckPreference
+            android:key="checkbox_external_keyboard_esc_passthrough"
+            android:title="@string/title_checkbox_external_keyboard_esc_passthrough"
+            android:summary="@string/summary_checkbox_external_keyboard_esc_passthrough"
+            android:defaultValue="true" />
+        <com.limelight.preferences.DetailCheckPreference
             android:key="checkbox_keyboard_interceptor"
             android:title="@string/title_checkbox_keyboard_interceptor"
             android:summary="@string/summary_checkbox_keyboard_interceptor"

@@ -480,6 +480,8 @@
     <!-- Accessibility Service Strings -->
     <string name="accessibility_service_label">PiuLink Keyboard Interceptor</string>
     <string name="accessibility_service_desc">Enables PiuLink to intercept system-level keyboard shortcuts (such as Alt+Tab, Windows key, Ctrl+Shift+Esc, Alt+F4, and Win+D) and send them to the streamed PC.</string>
+    <string name="title_checkbox_external_keyboard_esc_passthrough">Send external keyboard Esc to PC</string>
+    <string name="summary_checkbox_external_keyboard_esc_passthrough">When enabled, pressing Esc (or keyboard Back) on an external physical keyboard sends Esc to the remote PC instead of opening the leave-stream prompt.</string>
     <string name="title_checkbox_keyboard_interceptor">Intercept system key shortcuts</string>
     <string name="summary_checkbox_keyboard_interceptor">Intercept system shortcuts (Alt+Tab, Win, Ctrl+Shift+Esc, etc.) and forward them to the stream. Requires enabling the PiuLink Keyboard Interceptor in accessibility settings.</string>
     <string name="accessibility_settings_unavailable">Unable to open Accessibility settings</string>

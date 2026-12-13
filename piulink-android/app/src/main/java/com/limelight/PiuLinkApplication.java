@@ -5,10 +5,17 @@ import android.app.Application;
 
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public final class PiuLinkApplication extends Application {
     // Both activity lifecycle events and session cleanup notifications run on the main thread.
     private final Set<AppView> resumedAppLists = new HashSet<>();
+    private final ExecutorService rustInitExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "PiuLink-RustInit");
+        t.setDaemon(true);
+        return t;
+    });
     private int visibleActivities;
 
     void refreshRunningAppForHost(String hostUuid) {
@@ -22,6 +29,13 @@ public final class PiuLinkApplication extends Application {
         super.onCreate();
         DiagnosticReport.install(this);
         LimeLog.initialize(this);
+        final Application appContext = this;
+        rustInitExecutor.execute(() -> {
+            com.limelight.piulink.PiuLinkRustBridge.initializeAndProbe(appContext);
+            if (BuildConfig.DEBUG) {
+                com.limelight.piulink.PiuLinkRustBridge.runSelfTest(appContext);
+            }
+        });
         registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
             public void onActivityResumed(Activity activity) {
                 if (activity instanceof AppView) resumedAppLists.add((AppView) activity);

@@ -93,50 +93,97 @@ pub(crate) unsafe fn drain(
     }
 }
 
-// The RTP sender owns the clock. Consume a ready device event without making
-// a silent or stalled endpoint block the sender. In sparse mode, retain partial
-// PCM until the next signal supplies enough samples for one full packet.
+// The RTP sender owns the clock. Consume ready WASAPI packets without making
+// a silent or stalled endpoint block the sender. Avoid zero-padding partial
+// live waveforms (which creates audible periodic clicks when the 5 ms RTP
+// pacer outruns the 10 ms WASAPI loopback cadence): wait briefly or hold a
+// partial frame for one tick, and smoothly fade out if playback truly stops.
 pub(crate) fn read_frame(
     input: &IAudioCaptureClient,
     event: *mut c_void,
     channels: u32,
     buffer: &mut [f32],
     used: &mut usize,
+    stale_partial: &mut u8,
     frame: &mut [f32],
     continuous: bool,
-    report: impl FnMut(u32),
+    mut report: impl FnMut(u32),
 ) -> i32 {
     if !(1..=8).contains(&channels) || *used > buffer.len() || frame.len() > buffer.len() {
         return ERROR;
     }
-    if *used < buffer.len() {
-        let wait_ms = if continuous && *used < frame.len() { 3 } else { 0 };
-        match unsafe { WaitForSingleObjectEx(event, wait_ms, 0) } {
-            WAIT_OBJECT_0 => {
-                let status = unsafe { drain(input, channels, buffer, used, report) };
-                if status != OK {
-                    return status;
+    if *used < frame.len() {
+        // Clear any pending event signal, then unconditionally drain queued
+        // WASAPI packets so coalesced loopback events are never missed.
+        let wait = unsafe { WaitForSingleObjectEx(event, 0, 0) };
+        if wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT {
+            return ERROR;
+        }
+        let status = unsafe { drain(input, channels, buffer, used, &mut report) };
+        if status != OK {
+            return status;
+        }
+        // If we have a partial live frame, wait briefly (2 ms) for the next
+        // WASAPI packet to complete it instead of cutting the waveform.
+        if continuous && *used > 0 && *used < frame.len() {
+            match unsafe { WaitForSingleObjectEx(event, 2, 0) } {
+                WAIT_OBJECT_0 | WAIT_TIMEOUT => {
+                    let status = unsafe { drain(input, channels, buffer, used, &mut report) };
+                    if status != OK {
+                        return status;
+                    }
                 }
+                _ => return ERROR,
             }
-            WAIT_TIMEOUT => {}
-            _ => return ERROR,
         }
     }
-    let max_backlog = frame.len().saturating_mul(12).min(buffer.len());
-    if *used > max_backlog {
-        let excess = *used - max_backlog;
-        buffer.copy_within(excess..*used, 0);
-        *used -= excess;
+    if *used >= frame.len() {
+        *stale_partial = 0;
+        let n = frame.len();
+        frame.copy_from_slice(&buffer[..n]);
+        buffer.copy_within(n..*used, 0);
+        *used -= n;
+        return OK;
     }
-    if !continuous && *used < frame.len() {
+    if !continuous {
         return TIMEOUT;
     }
-    let n = frame.len().min(*used);
+    if *used == 0 {
+        *stale_partial = 0;
+        frame.fill(0.);
+        return OK;
+    }
+    // Hold partial samples for one tick so the next 5 ms cycle can emit a
+    // full contiguous frame without hard zero-padding clicks.
+    *stale_partial = stale_partial.saturating_add(1);
+    if *stale_partial < 2 {
+        return TIMEOUT;
+    }
+    // Playback actually stopped mid-packet: smoothly fade out the remaining
+    // tail to avoid a DC pop, then pad with silence.
+    let n = *used;
     frame[..n].copy_from_slice(&buffer[..n]);
+    fade_out_tail(&mut frame[..n], channels as usize);
     frame[n..].fill(0.);
-    buffer.copy_within(n..*used, 0);
-    *used -= n;
+    *used = 0;
+    *stale_partial = 0;
     OK
+}
+
+pub(crate) fn fade_out_tail(samples: &mut [f32], channels: usize) {
+    if channels == 0 || samples.len() < channels {
+        return;
+    }
+    let total_frames = samples.len() / channels;
+    let ramp_frames = total_frames.min(16);
+    let start_frame = total_frames - ramp_frames;
+    for i in 0..ramp_frames {
+        let gain = (ramp_frames - 1 - i) as f32 / ramp_frames as f32;
+        let base = (start_frame + i) * channels;
+        for ch in 0..channels {
+            samples[base + ch] *= gain;
+        }
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn pl_wasapi_sample(

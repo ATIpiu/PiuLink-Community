@@ -1,0 +1,549 @@
+//! Unified `PiuLinkRustApp` JNI bindings backed by `piulink-client-app`,
+//! `aaudio`, and `mediacodec_ndk`.
+
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+use jni::{
+    objects::{JClass, JString},
+    sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE},
+    JNIEnv,
+};
+use piulink_client_app::{
+    build_wol_packet, send_wol, ComputerRecord, ComputerRegistry, StreamPrefs, VideoCodecPref,
+    WOL_PACKET_LEN,
+};
+use serde::Serialize;
+
+use crate::{aaudio, bridge, mediacodec_ndk};
+
+struct RustAppState {
+    data_dir: Option<PathBuf>,
+    registry: ComputerRegistry,
+    prefs: StreamPrefs,
+}
+
+impl RustAppState {
+    fn new() -> Self {
+        Self {
+            data_dir: None,
+            registry: ComputerRegistry::new(),
+            prefs: StreamPrefs::default(),
+        }
+    }
+
+    fn init_dir(&mut self, dir: PathBuf) {
+        let reg_path = dir.join("piulink_computers.json");
+        let prefs_path = dir.join("piulink_prefs.json");
+        if let Ok(reg) = ComputerRegistry::load_from_file(&reg_path) {
+            self.registry = reg;
+        }
+        if let Ok(prefs) = StreamPrefs::load_from_file(&prefs_path) {
+            self.prefs = prefs;
+        }
+        self.data_dir = Some(dir);
+    }
+}
+
+static APP_STATE: OnceLock<Mutex<RustAppState>> = OnceLock::new();
+
+fn app_state() -> &'static Mutex<RustAppState> {
+    APP_STATE.get_or_init(|| Mutex::new(RustAppState::new()))
+}
+
+fn jstr(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    match env.get_string(s) {
+        Ok(val) => Some(val.into()),
+        Err(_) => {
+            let _ = env.exception_clear();
+            None
+        }
+    }
+}
+
+fn return_jstring(env: &mut JNIEnv<'_>, text: &str) -> jstring {
+    env.new_string(text)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CapabilityProbeReport {
+    core_version: &'static str,
+    data_dir: Option<String>,
+    computer_count: usize,
+    aaudio: aaudio::AAudioCapabilities,
+    mediacodec_ndk: mediacodec_ndk::MediaCodecNdkCapabilities,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpResult {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes_sent: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeProbeCapabilities<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    data_dir: JString<'local>,
+) -> jstring {
+    let dir_opt = jstr(&mut env, &data_dir).filter(|s| !s.trim().is_empty());
+    let computer_count = {
+        let mut guard = app_state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref dir) = dir_opt {
+            guard.init_dir(PathBuf::from(dir));
+        }
+        guard.registry.len()
+    };
+
+    let report = CapabilityProbeReport {
+        core_version: env!("CARGO_PKG_VERSION"),
+        data_dir: dir_opt,
+        computer_count,
+        aaudio: aaudio::probe_aaudio(),
+        mediacodec_ndk: mediacodec_ndk::probe_mediacodec_ndk(),
+    };
+    let json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
+    return_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeListComputers<'local>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+) -> jstring {
+    let json = {
+        let guard = app_state().lock().unwrap_or_else(|e| e.into_inner());
+        guard.registry.to_json().unwrap_or_else(|_| "{}".to_string())
+    };
+    return_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeUpsertComputer<'local>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    record_json: JString<'local>,
+) -> jstring {
+    let Some(raw) = jstr(&mut env, &record_json) else {
+        let res = serde_json::to_string(&OpResult {
+            ok: false,
+            bytes_sent: None,
+            error: Some("null recordJson".into()),
+        })
+        .unwrap_or_default();
+        return return_jstring(&mut env, &res);
+    };
+
+    let outcome = (|| -> anyhow::Result<()> {
+        let record: ComputerRecord = serde_json::from_str(&raw)?;
+        let mut guard = app_state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut next_registry = guard.registry.clone();
+        next_registry.upsert(record)?;
+        if let Some(dir) = &guard.data_dir {
+            next_registry.save_to_file(&dir.join("piulink_computers.json"))?;
+        }
+        guard.registry = next_registry;
+        Ok(())
+    })();
+
+    let res = match outcome {
+        Ok(()) => OpResult {
+            ok: true,
+            bytes_sent: None,
+            error: None,
+        },
+        Err(err) => OpResult {
+            ok: false,
+            bytes_sent: None,
+            error: Some(err.to_string()),
+        },
+    };
+    let json = serde_json::to_string(&res).unwrap_or_default();
+    return_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeRemoveComputer<'local>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    uuid: JString<'local>,
+) -> jboolean {
+    let Some(id) = jstr(&mut env, &uuid) else {
+        return JNI_FALSE;
+    };
+    let mut guard = app_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut next_registry = guard.registry.clone();
+    let removed = next_registry.remove(&id).is_some();
+    if removed {
+        if let Some(dir) = &guard.data_dir {
+            if next_registry
+                .save_to_file(&dir.join("piulink_computers.json"))
+                .is_err()
+            {
+                return JNI_FALSE;
+            }
+        }
+        guard.registry = next_registry;
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeGetStreamPrefs<'local>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+) -> jstring {
+    let json = {
+        let guard = app_state().lock().unwrap_or_else(|e| e.into_inner());
+        guard.prefs.to_json().unwrap_or_else(|_| "{}".to_string())
+    };
+    return_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeSaveStreamPrefs<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    prefs_json: JString<'local>,
+) -> jstring {
+    let Some(raw) = jstr(&mut env, &prefs_json) else {
+        let res = serde_json::to_string(&OpResult {
+            ok: false,
+            bytes_sent: None,
+            error: Some("null prefsJson".into()),
+        })
+        .unwrap_or_default();
+        return return_jstring(&mut env, &res);
+    };
+
+    let outcome = (|| -> anyhow::Result<()> {
+        let prefs = StreamPrefs::from_json(&raw)?;
+        let mut guard = app_state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dir) = &guard.data_dir {
+            prefs.save_to_file(&dir.join("piulink_prefs.json"))?;
+        }
+        guard.prefs = prefs;
+        Ok(())
+    })();
+
+    let res = match outcome {
+        Ok(()) => OpResult {
+            ok: true,
+            bytes_sent: None,
+            error: None,
+        },
+        Err(err) => OpResult {
+            ok: false,
+            bytes_sent: None,
+            error: Some(err.to_string()),
+        },
+    };
+    let json = serde_json::to_string(&res).unwrap_or_default();
+    return_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeSendWol<'local>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    mac: JString<'local>,
+    target_host: JString<'local>,
+    port: jint,
+) -> jstring {
+    let mac_str = jstr(&mut env, &mac).unwrap_or_default();
+    let host_str = jstr(&mut env, &target_host).unwrap_or_default();
+    if !(1..=u16::MAX as i32).contains(&port) {
+        let res = OpResult {
+            ok: false,
+            bytes_sent: None,
+            error: Some(format!("WOL port out of range (1..=65535): {port}")),
+        };
+        let json = serde_json::to_string(&res).unwrap_or_default();
+        return return_jstring(&mut env, &json);
+    }
+    let port_u16 = port as u16;
+
+    let res = match send_wol(&mac_str, &host_str, port_u16) {
+        Ok(bytes) => OpResult {
+            ok: true,
+            bytes_sent: Some(bytes),
+            error: None,
+        },
+        Err(err) => OpResult {
+            ok: false,
+            bytes_sent: None,
+            error: Some(err.to_string()),
+        },
+    };
+    let json = serde_json::to_string(&res).unwrap_or_default();
+    return_jstring(&mut env, &json)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SelfTestCheck {
+    name: &'static str,
+    ok: bool,
+    detail: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SelfTestReport {
+    ok: bool,
+    data_dir: Option<String>,
+    aaudio_backend_enabled: bool,
+    checks: Vec<SelfTestCheck>,
+}
+
+fn run_self_test_inner(data_dir: Option<&str>) -> SelfTestReport {
+    let base_dir = data_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+
+    let mut checks = Vec::new();
+
+    // 1. ComputerRegistry add/list/update/remove + disk round-trip
+    let reg_res = (|| -> anyhow::Result<String> {
+        let reg_path = base_dir.join("piulink_selftest_computers.json");
+        let _ = std::fs::remove_file(&reg_path);
+
+        let mut reg = ComputerRegistry::new();
+        let mut pc = ComputerRecord::new("selftest-uuid-1", "SelfTest-Host", "192.168.1.99");
+        pc.mac_address = Some("AA:BB:CC:DD:EE:FF".into());
+        reg.upsert(pc)?;
+        if reg.len() != 1 || reg.list().len() != 1 {
+            anyhow::bail!("expected 1 computer after add");
+        }
+
+        let mut updated = ComputerRecord::new("selftest-uuid-1", "SelfTest-Host-v2", "192.168.1.100");
+        updated.mac_address = Some("AA:BB:CC:DD:EE:FF".into());
+        reg.upsert(updated)?;
+        reg.save_to_file(&reg_path)?;
+
+        let mut reloaded = ComputerRegistry::load_from_file(&reg_path)?;
+        let _ = std::fs::remove_file(&reg_path);
+        let found = reloaded
+            .get_by_uuid("selftest-uuid-1")
+            .ok_or_else(|| anyhow::anyhow!("missing record after reload"))?;
+        if found.name != "SelfTest-Host-v2" || found.preferred_address() != Some("192.168.1.100") {
+            anyhow::bail!(
+                "unexpected reloaded record: {} @ {:?}",
+                found.name,
+                found.preferred_address()
+            );
+        }
+
+        let removed = reloaded.remove("selftest-uuid-1");
+        if removed.is_none() || !reloaded.is_empty() {
+            anyhow::bail!("remove failed");
+        }
+        Ok("add/list/update/save/load/remove verified".to_string())
+    })();
+    checks.push(SelfTestCheck {
+        name: "computer_registry_roundtrip",
+        ok: reg_res.is_ok(),
+        detail: reg_res.unwrap_or_else(|e| e.to_string()),
+    });
+
+    // 2. StreamPrefs save/load round-trip
+    let prefs_res = (|| -> anyhow::Result<String> {
+        let prefs_path = base_dir.join("piulink_selftest_prefs.json");
+        let _ = std::fs::remove_file(&prefs_path);
+
+        let prefs = StreamPrefs {
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_kbps: 45_000,
+            codec: VideoCodecPref::Av1,
+            ..StreamPrefs::default()
+        };
+        prefs.validate()?;
+        prefs.save_to_file(&prefs_path)?;
+        let loaded = StreamPrefs::load_from_file(&prefs_path)?;
+        let _ = std::fs::remove_file(&prefs_path);
+        if loaded != prefs {
+            anyhow::bail!("reloaded StreamPrefs mismatch");
+        }
+        Ok(format!(
+            "{}x{}@{}fps {}kbps {:?}",
+            loaded.width, loaded.height, loaded.fps, loaded.bitrate_kbps, loaded.codec
+        ))
+    })();
+    checks.push(SelfTestCheck {
+        name: "stream_prefs_roundtrip",
+        ok: prefs_res.is_ok(),
+        detail: prefs_res.unwrap_or_else(|e| e.to_string()),
+    });
+
+    // 3. build_wol_packet verification
+    let wol_res = (|| -> anyhow::Result<String> {
+        let pkt = build_wol_packet("AA:BB:CC:DD:EE:FF")?;
+        if pkt.len() != WOL_PACKET_LEN {
+            anyhow::bail!("unexpected WOL packet len: {}", pkt.len());
+        }
+        if pkt[..6] != [0xFF; 6] {
+            anyhow::bail!("invalid WOL sync header");
+        }
+        let mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        for i in 0..16 {
+            if pkt[6 + i * 6..12 + i * 6] != mac {
+                anyhow::bail!("invalid WOL MAC repetition at index {i}");
+            }
+        }
+        Ok(format!("{WOL_PACKET_LEN}-byte magic packet verified"))
+    })();
+    checks.push(SelfTestCheck {
+        name: "build_wol_packet",
+        ok: wol_res.is_ok(),
+        detail: wol_res.unwrap_or_else(|e| e.to_string()),
+    });
+
+    // 4. AAudio probe
+    let aaudio_caps = aaudio::probe_aaudio();
+    let aaudio_ok = aaudio_caps.available && aaudio_caps.symbols_loaded == aaudio_caps.symbols_total;
+    checks.push(SelfTestCheck {
+        name: "aaudio_probe",
+        ok: aaudio_ok,
+        detail: if aaudio_ok {
+            format!(
+                "available ({}/{} symbols, backend_enabled={})",
+                aaudio_caps.symbols_loaded,
+                aaudio_caps.symbols_total,
+                bridge::is_aaudio_enabled()
+            )
+        } else {
+            aaudio_caps.error.unwrap_or_else(|| {
+                format!(
+                    "unavailable ({}/{} symbols)",
+                    aaudio_caps.symbols_loaded, aaudio_caps.symbols_total
+                )
+            })
+        },
+    });
+
+    // 5. AMediaCodec / ANativeWindow probe (lazy decoder probe on explicit self-test)
+    let media_caps = mediacodec_ndk::probe_mediacodec_ndk_with_decoders();
+    let media_ok = media_caps.mediandk_available
+        && media_caps.android_window_available
+        && media_caps.mediandk_symbols_loaded == media_caps.mediandk_symbols_total
+        && media_caps.window_symbols_loaded == media_caps.window_symbols_total;
+    checks.push(SelfTestCheck {
+        name: "mediacodec_ndk_probe",
+        ok: media_ok,
+        detail: if media_ok {
+            format!(
+                "mediandk {}/{}, window {}/{}, decoders={:?}",
+                media_caps.mediandk_symbols_loaded,
+                media_caps.mediandk_symbols_total,
+                media_caps.window_symbols_loaded,
+                media_caps.window_symbols_total,
+                media_caps.probed_decoders
+            )
+        } else {
+            media_caps.error.unwrap_or_else(|| "mediacodec ndk unavailable".into())
+        },
+    });
+
+    // 6. Real AAudioStream open / start / stop / close
+    #[cfg(unix)]
+    {
+        let aaudio_stream_res = aaudio::AAudioSink::open(48_000, 2).and_then(|mut sink| {
+            sink.start()?;
+            let detail = format!(
+                "opened+started+stopped+closed (rate={}Hz, ch={}, burst={})",
+                sink.sample_rate(),
+                sink.channel_count(),
+                sink.frames_per_burst()
+            );
+            sink.stop();
+            drop(sink);
+            Ok(detail)
+        });
+        checks.push(SelfTestCheck {
+            name: "aaudio_stream_open_close",
+            ok: aaudio_stream_res.is_ok(),
+            detail: aaudio_stream_res.unwrap_or_else(|e| e),
+        });
+    }
+
+    // 7. Real AMediaCodec H.264 (video/avc) create / configure / start / stop / delete
+    #[cfg(unix)]
+    {
+        let codec_res =
+            mediacodec_ndk::NdkVideoDecoder::new("video/avc", 1280, 720, None).and_then(|mut dec| {
+                dec.start()?;
+                drop(dec);
+                Ok("video/avc 1280x720 created+configured+started+stopped+deleted".to_string())
+            });
+        checks.push(SelfTestCheck {
+            name: "mediacodec_h264_create_delete",
+            ok: codec_res.is_ok(),
+            detail: codec_res.unwrap_or_else(|e| e),
+        });
+    }
+
+    let ok = checks.iter().all(|c| c.ok);
+    SelfTestReport {
+        ok,
+        data_dir: Some(base_dir.to_string_lossy().into_owned()),
+        aaudio_backend_enabled: bridge::is_aaudio_enabled(),
+        checks,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeRunSelfTest<'local>(
+    mut env: JNIEnv<'local>,
+    _clazz: JClass<'local>,
+    data_dir: JString<'local>,
+) -> jstring {
+    let dir_opt = jstr(&mut env, &data_dir);
+    let report = run_self_test_inner(dir_opt.as_deref());
+    let json = serde_json::to_string(&report).unwrap_or_else(|_| "{\"ok\":false}".to_string());
+    return_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeSetAAudioEnabled(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+    enabled: jboolean,
+) -> jboolean {
+    let prev = bridge::set_aaudio_enabled(enabled == JNI_TRUE);
+    if prev {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_piulink_PiuLinkRustBridge_nativeIsAAudioEnabled(
+    _env: JNIEnv<'_>,
+    _clazz: JClass<'_>,
+) -> jboolean {
+    if bridge::is_aaudio_enabled() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}

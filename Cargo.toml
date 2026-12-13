@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "engines/rust",
+    "engines/rust/client-core",
+    "engines/rust/tunnel",
+    "engines/rust/integration/wire",
+    "engines/rust/client-engine",
+    "engines/rust/host",
+    "engines/rust/web-session",
+    "engines/rust/integration/windows-player",
+    "engines/rust/integration/android-core",
+    "apps/windows-client/file-transfer",
+    "apps/windows-client/rust-client",
+    "crates/piulink-matte-ui",
+    "crates/piulink-host-core",
+    "crates/piulink-client-app",
+    "apps/windows-host/rust-host",
+    "apps/linux-host/rust-host",
+    "apps/linux-client/rust-client",
+]
+exclude = [
+    "apps/windows-host/rust/*",
+    "piulink-android/rust/*",
+]
+
+# Unwind-safe release profile for Windows host/client binaries.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Size/JNI-optimized release profile for Android native libraries (libmoonlight-core.so).
+[profile.release-android]
+inherits = "release"
+panic = "abort"
+strip = "debuginfo"

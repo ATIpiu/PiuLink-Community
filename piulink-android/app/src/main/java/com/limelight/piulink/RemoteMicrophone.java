@@ -45,8 +45,8 @@ public final class RemoteMicrophone {
     private volatile Socket transport = new Socket();
     private final Thread worker = new Thread(this::run, "PiuLink microphone");
     private volatile boolean stopped;
-    private volatile AudioRecord activeRecorder;
     private final Object recorderLock = new Object();
+    private volatile AudioRecord activeRecorder;
     private final AtomicLong acknowledged = new AtomicLong();
 
     public RemoteMicrophone(Context context, String host, int port, String session, X509Certificate pinnedHost, String requestedBackend, Listener listener) {
@@ -67,7 +67,11 @@ public final class RemoteMicrophone {
         synchronized (recorderLock) {
             AudioRecord recorder = activeRecorder;
             if (recorder != null) {
-                try { recorder.stop(); } catch (IllegalStateException ignored) {}
+                try {
+                    if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                        recorder.stop();
+                    }
+                } catch (IllegalStateException ignored) {}
             }
         }
         worker.interrupt();
