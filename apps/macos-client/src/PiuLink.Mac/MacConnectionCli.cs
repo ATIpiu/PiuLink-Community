@@ -48,10 +48,11 @@ internal static class MacConnectionCli
 
     private static async Task<int> ProbeRemoteAsync(string input, TextWriter output, CancellationToken token)
     {
-        var endpoint = HostEndpoint.Parse(input);
+        int defaultPort = MainWindow.ReadEffectiveDefaultPort();
+        var endpoint = HostEndpoint.Parse(input, defaultPort);
         var candidates = HasExplicitPort(input)
             ? [endpoint.Port]
-            : new[] { MacHostPortConfig.DefaultHttpPort, MacHostPortConfig.LegacyHttpPort };
+            : new[] { defaultPort, MacHostPortConfig.DefaultHttpPort, MacHostPortConfig.LegacyHttpPort }.Distinct().ToArray();
         if (candidates.Any(port => port is < 6 or > 65514))
             throw new FormatException("该端口无法派生 HTTPS 和 RTSP 端口。");
         await output.WriteLineAsync($"远端连接探测 · {endpoint.Host}").ConfigureAwait(false);

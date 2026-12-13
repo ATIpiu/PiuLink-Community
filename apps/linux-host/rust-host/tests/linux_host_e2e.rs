@@ -1254,18 +1254,43 @@ fn companion_per_peer_limiter_null_exclusive_and_same_owner_lease_supersede() {
     assert!(r3.starts_with("HTTP/1.1 409 Conflict"), "{r3}");
     assert!(r3.contains("stream_active"), "{r3}");
 
-    // Owner A aborts lease -> owner B succeeds
+    // Owner A keepalive extends TTL and keeps owner B blocked with 409
+    let keepalive_body = r#"{"action":"keepalive"}"#;
+    let keepalive_req = format!(
+        "POST /v1/displays/lease HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        keepalive_body.len(),
+        keepalive_body
+    );
+    let r_ka = mtls_http_request(addr, host_fp, cert_a.clone(), key_a.clone(), &keepalive_req);
+    assert!(r_ka.starts_with("HTTP/1.1 200 OK"), "{r_ka}");
+    let r_still_busy = mtls_http_request(addr, host_fp, cert_b.clone(), key_b.clone(), &req_null);
+    assert!(r_still_busy.starts_with("HTTP/1.1 409 Conflict"), "{r_still_busy}");
+
+    // Owner A releases lease ("release") -> owner B succeeds
+    let release_body = r#"{"action":"release"}"#;
+    let release_req = format!(
+        "POST /v1/displays/lease HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        release_body.len(),
+        release_body
+    );
+    let r_release = mtls_http_request(addr, host_fp, cert_a.clone(), key_a.clone(), &release_req);
+    assert!(r_release.starts_with("HTTP/1.1 200 OK"), "{r_release}");
+
+    let r4 = mtls_http_request(addr, host_fp, cert_b.clone(), key_b.clone(), &req_null);
+    assert!(r4.starts_with("HTTP/1.1 200 OK"), "{r4}");
+
+    // Owner B aborts lease ("abort") -> owner A succeeds
     let abort_body = r#"{"action":"abort"}"#;
     let abort_req = format!(
         "POST /v1/displays/lease HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
         abort_body.len(),
         abort_body
     );
-    let r_abort = mtls_http_request(addr, host_fp, cert_a, key_a, &abort_req);
+    let r_abort = mtls_http_request(addr, host_fp, cert_b, key_b, &abort_req);
     assert!(r_abort.starts_with("HTTP/1.1 200 OK"), "{r_abort}");
 
-    let r4 = mtls_http_request(addr, host_fp, cert_b, key_b, &req_null);
-    assert!(r4.starts_with("HTTP/1.1 200 OK"), "{r4}");
+    let r5 = mtls_http_request(addr, host_fp, cert_a, key_a, &req_null);
+    assert!(r5.starts_with("HTTP/1.1 200 OK"), "{r5}");
 
     server.stop();
     let _ = std::fs::remove_dir_all(&root);

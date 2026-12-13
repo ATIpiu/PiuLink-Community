@@ -68,8 +68,11 @@ async function sha(bytes: Uint8Array): Promise<string> {
 }
 
 async function blocks(r: HapRelease): Promise<Block[]> {
-  try { return await readBlocks(cdn + raw, r); }
-  catch { return await readBlocks(raw, r); }
+  try { return await readBlocks(official, r); }
+  catch {
+    try { return await readBlocks(cdn + raw, r); }
+    catch { return await readBlocks(raw, r); }
+  }
 }
 
 async function readBlocks(origin: string, r: HapRelease): Promise<Block[]> {

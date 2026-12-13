@@ -1391,15 +1391,28 @@ fn handle_http_request_io<S: CompanionIo>(
         }
         ("POST", "/v1/displays/lease") => {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) {
-                if val.get("action").and_then(|v| v.as_str()) == Some("abort") {
-                    if let Some(caller) = owner {
-                        let mut lease_guard = leases.lock().unwrap_or_else(|e| e.into_inner());
-                        if lease_guard
-                            .as_ref()
-                            .is_some_and(|l| l.owner == caller)
-                        {
-                            *lease_guard = None;
+                if let Some(caller) = owner {
+                    match val.get("action").and_then(|v| v.as_str()) {
+                        Some("release") | Some("abort") => {
+                            let mut lease_guard =
+                                leases.lock().unwrap_or_else(|e| e.into_inner());
+                            if lease_guard
+                                .as_ref()
+                                .is_some_and(|l| l.owner == caller)
+                            {
+                                *lease_guard = None;
+                            }
                         }
+                        Some("keepalive") | Some("renew") => {
+                            let mut lease_guard =
+                                leases.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(lease) =
+                                lease_guard.as_mut().filter(|l| l.owner == caller)
+                            {
+                                lease.expires_at = Instant::now() + DISPLAY_LEASE_TTL;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }

@@ -12,7 +12,7 @@
 +    NSString *hints = MobileParseAccessInvite(link, nil).hints;
 +    if (hints.length) {
 +        for (NSString *hint in [hints componentsSeparatedByString:@"~"]) {
-+            [addresses addObject:(![hint hasPrefix:@"["] && [hint rangeOfString:@":"].location != [hint rangeOfString:@":" options:NSBackwardsSearch].location) ? [NSString stringWithFormat:@"[%@]", hint] : hint];
++            [addresses addObject:[hint containsString:@":"] ? [NSString stringWithFormat:@"[%@]", hint] : hint];
 +        }
 +    }
 +#endif

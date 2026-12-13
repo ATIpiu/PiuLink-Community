@@ -830,6 +830,18 @@ impl MatteUiState {
         self.route_op_busy = false;
     }
 
+    fn revert_host_port_controls(&mut self) {
+        let port = if self.local_host.host_port == 0 {
+            crate::devices::DEFAULT_PORT
+        } else {
+            self.local_host.host_port
+        };
+        self.host_port_custom_enabled = port != crate::devices::DEFAULT_PORT;
+        self.host_port_input = port.to_string();
+        self.host_port_dirty = false;
+        self.host_port_toggle_rev = self.host_port_toggle_rev.saturating_add(1);
+    }
+
     fn navigate_to_modal(&mut self, next: ModalKind) {
         if self.modal == next {
             return;
@@ -2489,10 +2501,13 @@ fn App() -> Element {
                                     std::thread::spawn(move || settings::record_event_detail("app.error", detail));
                                     match kind {
                                         HostUpdateKind::Password => s.host_pwd_error = err.clone(),
-                                        HostUpdateKind::Public | HostUpdateKind::Port => {
+                                        HostUpdateKind::Public => {
+                                            s.public_toggle_rev =
+                                                s.public_toggle_rev.saturating_add(1);
+                                        }
+                                        HostUpdateKind::Port => {
                                             s.host_port_error = err.clone();
-                                            s.public_toggle_rev += 1;
-                                            s.host_port_toggle_rev += 1;
+                                            s.revert_host_port_controls();
                                         }
                                         HostUpdateKind::General => {}
                                     }
@@ -9324,6 +9339,37 @@ mod tests {
             )
             .expect("should restart with privacy enabled");
         assert!(restarted_dest.privacy);
+    }
+
+    #[test]
+    fn failed_host_port_update_reverts_toggle_input_dirty_and_bumps_rev() {
+        let (tx, _rx) = tokio_mpsc::unbounded_channel();
+        let mut state = MatteUiState::new(PathBuf::new(), tx, false);
+        state.local_host.host_port = 50200;
+        state.host_port_custom_enabled = false;
+        state.host_port_input = "48989".to_string();
+        state.host_port_dirty = true;
+        let rev_before = state.host_port_toggle_rev;
+
+        state.revert_host_port_controls();
+        assert!(state.host_port_custom_enabled);
+        assert_eq!(state.host_port_input, "50200");
+        assert!(!state.host_port_dirty);
+        assert_eq!(state.host_port_toggle_rev, rev_before + 1);
+
+        // Falls back to DEFAULT_PORT when local_host.host_port == 0.
+        state.local_host.host_port = 0;
+        state.host_port_custom_enabled = true;
+        state.host_port_input = "50200".to_string();
+        state.host_port_dirty = true;
+        state.revert_host_port_controls();
+        assert!(!state.host_port_custom_enabled);
+        assert_eq!(
+            state.host_port_input,
+            crate::devices::DEFAULT_PORT.to_string()
+        );
+        assert!(!state.host_port_dirty);
+        assert_eq!(state.host_port_toggle_rev, rev_before + 2);
     }
 }
 

@@ -17,8 +17,9 @@ internal static class MacClientProbe
             await output.WriteLineAsync(JsonSerializer.Serialize(Result("invalid_arguments"), Json)).ConfigureAwait(false);
             return 2;
         }
+        int defaultPort = MainWindow.ReadEffectiveDefaultPort();
         HostEndpoint endpoint;
-        try { endpoint = HostEndpoint.Parse(address); }
+        try { endpoint = HostEndpoint.Parse(address, defaultPort); }
         catch (FormatException)
         {
             await output.WriteLineAsync(JsonSerializer.Serialize(Result("invalid_address"), Json)).ConfigureAwait(false);
@@ -30,11 +31,15 @@ internal static class MacClientProbe
         try
         {
             result = await GameStreamHostProbe.ReadAsync(endpoint, deadline.Token).ConfigureAwait(false);
-            if (!MacConnectionCli.HasExplicitPort(address) && endpoint.Port == MacHostPortConfig.DefaultHttpPort &&
-                result.Error is "unreachable" or "invalid_host")
+            if (!MacConnectionCli.HasExplicitPort(address) && result.Error is "unreachable" or "invalid_host")
             {
-                endpoint = endpoint with { Port = MacHostPortConfig.LegacyHttpPort };
-                result = await GameStreamHostProbe.ReadAsync(endpoint, deadline.Token).ConfigureAwait(false);
+                foreach (int fallbackPort in new[] { MacHostPortConfig.DefaultHttpPort, MacHostPortConfig.LegacyHttpPort })
+                {
+                    if (fallbackPort == endpoint.Port) continue;
+                    endpoint = endpoint with { Port = fallbackPort };
+                    result = await GameStreamHostProbe.ReadAsync(endpoint, deadline.Token).ConfigureAwait(false);
+                    if (result.Error is not ("unreachable" or "invalid_host")) break;
+                }
             }
         }
         catch (OperationCanceledException) { result = Result("timeout", endpoint); }

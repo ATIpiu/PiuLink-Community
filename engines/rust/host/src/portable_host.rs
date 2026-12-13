@@ -117,6 +117,17 @@ struct PortableHost {
     pending_session: Mutex<Option<PortableSession>>,
 }
 
+fn canonical_local_ip(local: SocketAddr) -> IpAddr {
+    crate::listener::HostAddress::from(local).ip()
+}
+
+fn format_rtsp_authority(local: SocketAddr, rtsp_port: u16) -> String {
+    match canonical_local_ip(local) {
+        IpAddr::V4(v4) => format!("{v4}:{rtsp_port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{rtsp_port}"),
+    }
+}
+
 fn escape_xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -351,7 +362,7 @@ impl PortableHost {
                     }
                 }
             }
-            "/serverinfo" => (200, self.server_info(local.ip(), authenticated)),
+            "/serverinfo" => (200, self.server_info(canonical_local_ip(local), authenticated)),
             "/pair" if authenticated && q.get("phrase").map(String::as_str) == Some("pairchallenge") => {
                 (200, "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><paired>1</paired></root>".into())
             }
@@ -391,10 +402,7 @@ impl PortableHost {
                 *pending = Some(PortableSession { owner: owner.to_vec(), stream });
                 let rtsp_port = self.port + 21;
                 let field = if path == "/resume" { "resume" } else { "gamesession" };
-                let host_fmt = match local.ip() {
-                    IpAddr::V4(v4) => format!("{v4}:{rtsp_port}"),
-                    IpAddr::V6(v6) => format!("[{v6}]:{rtsp_port}"),
-                };
+                let host_fmt = format_rtsp_authority(local, rtsp_port);
                 (
                     200,
                     format!(
@@ -892,5 +900,16 @@ mod tests {
         let (server_sock, _) = listener.accept().unwrap();
         host.handle_rtsp_client(server_sock).unwrap();
         client.join().unwrap();
+    }
+
+    #[test]
+    fn canonicalizes_ipv4_mapped_ipv6_for_local_ip_and_session_url() {
+        let mapped: SocketAddr = "[::ffff:192.168.1.5]:48989".parse().unwrap();
+        assert_eq!(canonical_local_ip(mapped), IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)));
+        assert_eq!(format_rtsp_authority(mapped, 49010), "192.168.1.5:49010");
+
+        let native_v6: SocketAddr = "[2001:db8::1]:48989".parse().unwrap();
+        assert_eq!(canonical_local_ip(native_v6), "2001:db8::1".parse::<IpAddr>().unwrap());
+        assert_eq!(format_rtsp_authority(native_v6, 49010), "[2001:db8::1]:49010");
     }
 }

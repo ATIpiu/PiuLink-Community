@@ -197,19 +197,22 @@ static BOOL PLMicWait(dispatch_semaphore_t signal) {
 @property (nonatomic, strong) PLMicWire *wire;
 @property (atomic, strong) PLMicWire *probe;
 - (BOOL)start;
+- (BOOL)restartAudioQueue;
 - (void)stop;
 - (NSData *)takeFrame;
 @end
 
 @implementation PLMicCapture {
     NSCondition *_condition;
+    NSObject *_audioLock;
     NSMutableData *_pcm;
     AudioQueueRef _audio;
+    BOOL _started;
     NSString *_category, *_mode;
     AVAudioSessionCategoryOptions _options;
 }
 - (instancetype)init {
-    if ((self = [super init])) { _condition = [NSCondition new]; _pcm = [NSMutableData data]; _wire = [PLMicWire new]; }
+    if ((self = [super init])) { _condition = [NSCondition new]; _audioLock = [NSObject new]; _pcm = [NSMutableData data]; _wire = [PLMicWire new]; }
     return self;
 }
 - (void)enqueueBytes:(const void *)bytes count:(UInt32)count {
@@ -226,10 +229,8 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     [capture enqueueBytes:buffer->mAudioData count:buffer->mAudioDataByteSize];
     AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
 }
-- (BOOL)start {
-    if (self.cancelled) return NO;
+- (BOOL)configureAudioSession {
     AVAudioSession *session = AVAudioSession.sharedInstance;
-    _category = session.category; _mode = session.mode; _options = session.categoryOptions;
     // Keep streaming playback active while requesting the input route. Only restore
     // this category if it is still the category we installed.
     AVAudioSessionCategoryOptions options = AVAudioSessionCategoryOptionDefaultToSpeaker |
@@ -239,10 +240,11 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
 #else
     options |= AVAudioSessionCategoryOptionAllowBluetooth;
 #endif
-    if (![session setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeDefault options:options error:nil]) {
-        _category = nil; return NO;
-    }
-    if (![session setActive:YES error:nil]) return NO;
+    if (![session setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeDefault options:options error:nil])
+        return NO;
+    return [session setActive:YES error:nil];
+}
+- (BOOL)openAudioQueueLocked {
     AudioStreamBasicDescription format = {.mSampleRate = 16000, .mFormatID = kAudioFormatLinearPCM,
         .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked, .mBytesPerPacket = 2,
         .mFramesPerPacket = 1, .mBytesPerFrame = 2, .mChannelsPerFrame = 1, .mBitsPerChannel = 16};
@@ -250,9 +252,43 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     for (unsigned i = 0; i < 4; i++) {
         AudioQueueBufferRef buffer = NULL;
         if (AudioQueueAllocateBuffer(_audio, 640, &buffer) != noErr ||
-            AudioQueueEnqueueBuffer(_audio, buffer, 0, NULL) != noErr) return NO;
+            AudioQueueEnqueueBuffer(_audio, buffer, 0, NULL) != noErr) {
+            AudioQueueDispose(_audio, true); _audio = NULL;
+            return NO;
+        }
     }
-    return AudioQueueStart(_audio, NULL) == noErr;
+    if (AudioQueueStart(_audio, NULL) != noErr) {
+        AudioQueueDispose(_audio, true); _audio = NULL;
+        return NO;
+    }
+    return YES;
+}
+- (BOOL)start {
+    @synchronized (_audioLock) {
+        if (self.cancelled) return NO;
+        AVAudioSession *session = AVAudioSession.sharedInstance;
+        _category = session.category; _mode = session.mode; _options = session.categoryOptions;
+        if (![self configureAudioSession]) {
+            _category = nil; return NO;
+        }
+        if (![self openAudioQueueLocked]) return NO;
+        _started = YES;
+        return YES;
+    }
+}
+- (BOOL)restartAudioQueue {
+    @synchronized (_audioLock) {
+        if (self.cancelled || !_started) return NO;
+        if (_audio) {
+            AudioQueueRef oldQueue = _audio;
+            _audio = NULL;
+            AudioQueueStop(oldQueue, true);
+            AudioQueueDispose(oldQueue, true);
+        }
+        if (self.cancelled) return NO;
+        if (![self configureAudioSession]) return NO;
+        return [self openAudioQueueLocked];
+    }
 }
 - (NSData *)takeFrame {
     [_condition lock];
@@ -271,11 +307,14 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     [self.probe cancel];
     [self.wire cancel];
     [_condition lock]; [_pcm setLength:0]; [_condition broadcast]; [_condition unlock];
-    if (_audio) { AudioQueueStop(_audio, true); AudioQueueDispose(_audio, true); _audio = NULL; }
-    AVAudioSession *session = AVAudioSession.sharedInstance;
-    if (_category && [session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord])
-        [session setCategory:_category mode:_mode options:_options error:nil];
-    _category = nil;
+    @synchronized (_audioLock) {
+        _started = NO;
+        if (_audio) { AudioQueueStop(_audio, true); AudioQueueDispose(_audio, true); _audio = NULL; }
+        AVAudioSession *session = AVAudioSession.sharedInstance;
+        if (_category && [session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord])
+            [session setCategory:_category mode:_mode options:_options error:nil];
+        _category = nil;
+    }
 }
 @end
 
@@ -301,6 +340,10 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
             name:UIApplicationDidEnterBackgroundNotification object:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(interruption:)
             name:AVAudioSessionInterruptionNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(routeChanged:)
+            name:AVAudioSessionRouteChangeNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(mediaServicesReset:)
+            name:AVAudioSessionMediaServicesWereResetNotification object:nil];
     }
     return self;
 }
@@ -310,6 +353,33 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
 - (void)interruption:(NSNotification *)note {
     if ([note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] == AVAudioSessionInterruptionTypeBegan)
         [self background:note];
+}
+- (void)restartCurrentCapture {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        PLMicCapture *capture = self->_current;
+        if (!capture || capture.cancelled) return;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [capture restartAudioQueue];
+        });
+    });
+}
+- (void)routeChanged:(NSNotification *)note {
+    NSUInteger reason = [note.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+    switch (reason) {
+        case AVAudioSessionRouteChangeReasonNewDeviceAvailable:
+        case AVAudioSessionRouteChangeReasonOldDeviceUnavailable:
+        case AVAudioSessionRouteChangeReasonOverride:
+        case AVAudioSessionRouteChangeReasonWakeFromSleep:
+        case AVAudioSessionRouteChangeReasonNoSuitableRouteForCategory:
+        case AVAudioSessionRouteChangeReasonRouteConfigurationChange:
+            [self restartCurrentCapture];
+            break;
+        default:
+            break;
+    }
+}
+- (void)mediaServicesReset:(NSNotification *)note {
+    [self restartCurrentCapture];
 }
 - (void)finish:(PLMicCapture *)capture message:(NSString *)message {
     if (capture != _current) return;

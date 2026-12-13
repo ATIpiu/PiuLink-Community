@@ -627,12 +627,13 @@ public sealed partial class MainWindow : Window
 
     private string CustomPortPath => Path.Combine(Path.GetDirectoryName(repository.FilePath)!, "custom-port.txt");
 
-    private int? ConfiguredCustomPort()
+    internal static int? ReadConfiguredCustomPort(string? directory = null)
     {
         try
         {
-            if (!File.Exists(CustomPortPath)) return null;
-            var raw = File.ReadAllText(CustomPortPath).Trim();
+            var path = Path.Combine(directory ?? DesktopPlatform.Config, "custom-port.txt");
+            if (!File.Exists(path)) return null;
+            var raw = File.ReadAllText(path).Trim();
             if (int.TryParse(raw, out var port) &&
                 port is >= LanHostDiscoveryService.MinCustomPort and <= LanHostDiscoveryService.MaxCustomPort)
                 return port;
@@ -640,6 +641,11 @@ public sealed partial class MainWindow : Window
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         return null;
     }
+
+    internal static int ReadEffectiveDefaultPort(string? directory = null) =>
+        ReadConfiguredCustomPort(directory) ?? HostEndpoint.DefaultSunshineHttpPort;
+
+    private int? ConfiguredCustomPort() => ReadConfiguredCustomPort(Path.GetDirectoryName(repository.FilePath)!);
 
     private int EffectiveDefaultPort => ConfiguredCustomPort() ?? HostEndpoint.DefaultSunshineHttpPort;
 
