@@ -45,6 +45,7 @@ public final class RemoteMicrophone {
     private final Thread worker = new Thread(this::run, "PiuLink microphone");
     private volatile boolean stopped;
     private volatile AudioRecord activeRecorder;
+    private final Object recorderLock = new Object();
     private final AtomicLong acknowledged = new AtomicLong();
 
     public RemoteMicrophone(Context context, String host, int port, String session, X509Certificate pinnedHost, String requestedBackend, Listener listener) {
@@ -62,9 +63,11 @@ public final class RemoteMicrophone {
     public void stop() {
         stopped = true;
         closeTransport();
-        AudioRecord recorder = activeRecorder;
-        if (recorder != null) {
-            try { recorder.stop(); } catch (IllegalStateException ignored) {}
+        synchronized (recorderLock) {
+            AudioRecord recorder = activeRecorder;
+            if (recorder != null) {
+                try { recorder.stop(); } catch (IllegalStateException ignored) {}
+            }
         }
         worker.interrupt();
     }
@@ -146,7 +149,9 @@ public final class RemoteMicrophone {
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, MicrophoneWire.FRAME_SAMPLES * 6));
         } catch (IllegalArgumentException | UnsupportedOperationException error) { throw new CaptureFailure(); }
         AcousticEchoCanceler echo = null;
-        activeRecorder = recorder;
+        synchronized (recorderLock) {
+            activeRecorder = recorder;
+        }
         try {
             if (recorder.getState() != AudioRecord.STATE_INITIALIZED) throw new CaptureFailure();
             if (AcousticEchoCanceler.isAvailable()) {
@@ -191,12 +196,15 @@ public final class RemoteMicrophone {
                 }
             }
         } finally {
-            try {
-                if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) recorder.stop();
-            } finally {
+            synchronized (recorderLock) {
                 activeRecorder = null;
-                if (echo != null) echo.release();
-                recorder.release();
+                try {
+                    if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) recorder.stop();
+                } catch (IllegalStateException ignored) {
+                } finally {
+                    if (echo != null) echo.release();
+                    recorder.release();
+                }
             }
         }
     }

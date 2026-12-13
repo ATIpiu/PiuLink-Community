@@ -136,7 +136,7 @@ public partial class MainWindow : ILocalSettings
                 "移除配对", MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel,
                 primaryLabel: "移除配对") != MessageBoxResult.OK) return;
             body.IsEnabled = false;
-            try { await _sunshineApi.RevokePairingAsync(selected.Id, auth.Username, auth.Secret); await Load(); }
+            try { await RevokeEnginePairingCompletelyAsync(selected.Id, auth); await Load(); }
             catch (Exception ex) { status.Text = ex.Message; }
             finally { body.IsEnabled = true; }
         };

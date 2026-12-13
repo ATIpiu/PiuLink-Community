@@ -402,7 +402,7 @@ fn handle_device_action(action: Action, cancelled: &AtomicBool) -> Result<Reply,
                 .string("macAddress")
                 .ok_or("设备没有可用于唤醒的 MAC 地址。请在设备在线时重新连接一次。")?;
             // Use the saved address even when the Host is offline and its invite cannot resolve.
-            let endpoint = Endpoint::parse(&profile.device()?.address)?;
+            let endpoint = Endpoint::parse_persisted(&profile.device()?.address)?;
             network::wake(&endpoint, mac, cancelled)?;
             Ok(Reply::Woken)
         }
@@ -686,6 +686,11 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn set_custom_port_for_test(port: u16) {
+    CUSTOM_PORT_CACHE.store(port, Ordering::Release);
 }
 
 #[cfg(test)]

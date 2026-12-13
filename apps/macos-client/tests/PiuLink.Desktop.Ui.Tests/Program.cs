@@ -776,6 +776,98 @@ internal static class Program
               MacStreamClipboard.ShouldBlockSensitiveClipboard("AKIAIOSFODNN7EXAMPLE") &&
               !MacStreamClipboard.ShouldBlockSensitiveClipboard("Hello from PiuLink remote desktop"),
             "Mac clipboard privacy filter blocks sensitive secrets while allowing normal text");
+
+        await CheckLiveModeIpcAndSerializationAsync(engineRepo, token);
+    }
+
+    private static async Task CheckLiveModeIpcAndSerializationAsync(JsonHostRepository repository, CancellationToken token)
+    {
+        int inFlight = 0, maxInFlight = 0, requestCount = 0;
+        bool failNext = false;
+        var hostWindow = new MainWindow(repository);
+        try
+        {
+            using var source = new StreamReader(new MemoryStream());
+            using var companion = new HostCompanionClient();
+            using var http = new HttpClient(new DelegateHttpHandler(async (req, ct) =>
+            {
+                int current = Interlocked.Increment(ref inFlight);
+                if (current > maxInFlight) maxInFlight = current;
+                try
+                {
+                    Interlocked.Increment(ref requestCount);
+                    await Task.Delay(60, ct);
+                    if (failNext)
+                        return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                    string outputId = new('a', 64);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent($$$"""
+                            {"outputs":[{"key":"{{{outputId}}}","active":true,"virtual":false,"capture":true}],
+                             "encodedVideo":{"width":1920,"height":1080,"fps":60}}
+                            """)
+                    };
+                }
+                finally { Interlocked.Decrement(ref inFlight); }
+            }));
+            using var control = (GameStreamSessionControl)Activator.CreateInstance(typeof(GameStreamSessionControl),
+                BindingFlags.Instance | BindingFlags.NonPublic, null,
+                [HostEndpoint.Parse("127.0.0.1:48989"), "test-host", null, http, 48011, null], null)!;
+            var liveType = typeof(MainWindow).GetNestedType("LiveModeSession", BindingFlags.NonPublic)!;
+            var firstFrame = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var live = (IDisposable)Activator.CreateInstance(liveType,
+                [hostWindow, Guid.NewGuid(), companion, control, Guid.NewGuid().ToString("D"), "auto", 0, source, firstFrame, null])!;
+
+            // Attach a synthetic IPC pipe to capture outbound lines.
+            var pipeType = liveType.GetNestedType("IpcClientPipe", BindingFlags.NonPublic)!;
+            using var pipeMemory = new MemoryStream();
+            using var pipeWriter = new StreamWriter(pipeMemory, Encoding.UTF8, leaveOpen: true) { AutoFlush = true };
+            var pipe = Activator.CreateInstance(pipeType, [pipeWriter, new SemaphoreSlim(1, 1)])!;
+            var ipcClients = (System.Collections.IList)liveType.GetField("ipcClients", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(live)!;
+            var ipcLock = liveType.GetField("ipcLock", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(live)!;
+            lock (ipcLock) ipcClients.Add(pipe);
+            string ReadPipe() => Encoding.UTF8.GetString(pipeMemory.ToArray());
+
+            var exec = liveType.GetMethod("ExecuteCommandAsync", BindingFlags.Public | BindingFlags.Instance)!;
+            Task Exec(string cmd, string? value = null, bool fromReceiver = false) =>
+                (Task)exec.Invoke(live, [cmd, value, null, null, null, fromReceiver])!;
+
+            await Exec("toggle-fullscreen", "true", fromReceiver: true);
+            await Exec("fullscreen-state", "false", fromReceiver: true);
+            await Exec("toggle-compact", "true", fromReceiver: true);
+            await Exec("toggle-mute", "true", fromReceiver: true);
+            await Task.Delay(50, token);
+            string receiverOriginLines = ReadPipe();
+            Check(!receiverOriginLines.Contains("\"set-fullscreen\"", StringComparison.Ordinal) &&
+                  !receiverOriginLines.Contains("\"set-compact\"", StringComparison.Ordinal) &&
+                  !receiverOriginLines.Contains("\"set-mute\"", StringComparison.Ordinal),
+                "receiver-initiated toggle/fullscreen-state actions do not echo set-* commands back");
+
+            await Exec("toggle-fullscreen", null, fromReceiver: false);
+            await Task.Delay(50, token);
+            Check(ReadPipe().Contains("\"set-fullscreen\"", StringComparison.Ordinal),
+                "UI-initiated toggle-fullscreen sends set-fullscreen command to receiver");
+
+            // Serialize overlapping refresh commands.
+            await Task.WhenAll(Exec("refresh"), Exec("refresh"));
+            Check(maxInFlight == 1 && requestCount >= 2, "concurrent LiveMode display commands are serialized");
+
+            // Surface Companion 503 error in snapshot instead of swallowing silently.
+            failNext = true;
+            await Exec("refresh");
+            var snapshot = liveType.GetMethod("ToWebSnapshot", BindingFlags.Public | BindingFlags.Instance)!
+                .Invoke(live, [true, true, false])!;
+            string displayDetail = (string)snapshot.GetType().GetProperty("DisplayDetail")!.GetValue(snapshot)!;
+            Check(displayDetail.Contains("主机屏幕服务暂不可用", StringComparison.Ordinal),
+                "LiveMode surfaces Companion 503 errors in DisplayDetail");
+        }
+        finally { hostWindow.Close(); }
+    }
+
+    private sealed class DelegateHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            handler(request, cancellationToken);
     }
 
     private sealed class UnidentifiedCaptureResponse : HttpMessageHandler

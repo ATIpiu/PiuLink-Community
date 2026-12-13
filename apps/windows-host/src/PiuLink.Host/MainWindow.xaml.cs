@@ -358,6 +358,8 @@ public partial class MainWindow : Window
         return IntPtr.Zero;
     }
 
+    private int _sshApprovalInFlight;
+
     private async Task<bool> AuthorizeSshDeviceAsync(SshAuthorizationRequest request, CancellationToken cancellationToken)
     {
         var defaults = SshDefaults.Read();
@@ -369,19 +371,32 @@ public partial class MainWindow : Window
             if (authorizedStatus.OpenSsh != "已启动") await SshTerminalSetup.SetOpenSshAsync(true);
             return true;
         }
-        var blob = Convert.FromBase64String(key.Split(' ')[1]);
-        var fingerprint = "SHA256:" + Convert.ToBase64String(SHA256.HashData(blob)).TrimEnd('=');
-        var approved = await ShowModelessApprovalDialogAsync(
-            "PiuLink 终端连接",
-            $"手机“{request.DeviceName}”正在请求 SSH 终端连接。\n\n来源：{request.RemoteAddress}\n设备指纹：{fingerprint}\n\n允许后，这部手机可连接当前 Windows 账户的终端。仅在这是你的设备时允许。",
-            cancellationToken);
-        if (!approved || cancellationToken.IsCancellationRequested) return false;
-        var sshStatus = await SshTerminalSetup.ProbeAsync();
-        if (sshStatus.OpenSsh != "已启动") await SshTerminalSetup.SetOpenSshAsync(true);
-        cancellationToken.ThrowIfCancellationRequested();
-        await SshKeyAuthorization.AuthorizeAsync(key, defaults.Username);
-        await _log.WriteAsync($"Authorized SSH device {request.DeviceName} from {request.RemoteAddress} ({fingerprint}). TrustedNetwork={IsTrustedPairingRequest(request.RemoteAddress)}");
-        return true;
+        if (Interlocked.CompareExchange(ref _sshApprovalInFlight, 1, 0) != 0)
+        {
+            return false;
+        }
+        try
+        {
+            var blob = Convert.FromBase64String(key.Split(' ')[1]);
+            var fingerprint = "SHA256:" + Convert.ToBase64String(SHA256.HashData(blob)).TrimEnd('=');
+            using var approvalTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            using var linkedApproval = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, approvalTimeout.Token);
+            var approved = await ShowModelessApprovalDialogAsync(
+                "PiuLink 终端连接",
+                $"手机“{request.DeviceName}”正在请求 SSH 终端连接。\n\n来源：{request.RemoteAddress}\n设备指纹：{fingerprint}\n\n允许后，这部手机可连接当前 Windows 账户的终端。仅在这是你的设备时允许。",
+                linkedApproval.Token);
+            if (!approved || linkedApproval.IsCancellationRequested) return false;
+            var sshStatus = await SshTerminalSetup.ProbeAsync();
+            if (sshStatus.OpenSsh != "已启动") await SshTerminalSetup.SetOpenSshAsync(true);
+            cancellationToken.ThrowIfCancellationRequested();
+            await SshKeyAuthorization.AuthorizeAsync(key, defaults.Username);
+            await _log.WriteAsync($"Authorized SSH device {request.DeviceName} from {request.RemoteAddress} ({fingerprint}). TrustedNetwork={IsTrustedPairingRequest(request.RemoteAddress)}");
+            return true;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _sshApprovalInFlight, 0);
+        }
     }
 
     private Task<FileTransferPairResponse?> PairFileTransferDeviceAsync(FileTransferPairRequest request, CancellationToken cancellationToken)

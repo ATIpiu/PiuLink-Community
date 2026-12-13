@@ -69,6 +69,8 @@ public sealed partial class MainWindow
         private bool disposed;
         private HostCompanionClient.LiveSessionModes? latestSnapshot;
         private bool? latestWindowsSuperScreen;
+        private string? lastDisplayError;
+        private readonly SemaphoreSlim commandGate = new(1, 1);
         private bool muted;
         private string micState = "off";
         private string micDetail = "正在确认主机虚拟麦克风。";
@@ -432,13 +434,15 @@ public sealed partial class MainWindow
                             catch (Exception ex) { _ = LocalLog.WriteAsync("LiveMode telemetry UI update failed: " + ex.Message); }
                         });
                     }
-                    else if (type == "action" && root.TryGetProperty("cmd", out var cmdProp) && cmdProp.ValueKind == JsonValueKind.String)
+                    else if (type == "action" &&
+                        ((root.TryGetProperty("cmd", out var cmdProp) && cmdProp.ValueKind == JsonValueKind.String) ||
+                         (root.TryGetProperty("action", out cmdProp) && cmdProp.ValueKind == JsonValueKind.String)))
                     {
                         var cmd = cmdProp.GetString()!;
                         string? val = root.TryGetProperty("value", out var v) ? v.ValueKind == JsonValueKind.String ? v.GetString() : v.GetRawText() : null;
                         Dispatcher.UIThread.Post(async () =>
                         {
-                            try { await ExecuteCommandAsync(cmd, val); }
+                            try { await ExecuteCommandAsync(cmd, val, fromReceiver: true); }
                             catch (Exception ex) { await LocalLog.WriteAsync("LiveMode IPC command failed: " + ex.Message); }
                         });
                     }
@@ -548,7 +552,8 @@ public sealed partial class MainWindow
             bitrateKbps,
             ceilingKbps,
             bitrateStatus,
-            displayStatus = latestSnapshot?.CaptureUnidentified == true ? "未确认采集屏幕" : "",
+            displayStatus = !string.IsNullOrEmpty(lastDisplayError) ? lastDisplayError
+                : latestSnapshot?.CaptureUnidentified == true ? "未确认采集屏幕" : "",
         };
 
         private object BuildIpcDisplaysPayload()
@@ -601,8 +606,8 @@ public sealed partial class MainWindow
                     r.Key, r.Name, r.Virtual, r.Capture, r.Active, r.CaptureAllowed, r.RemoveAllowed
                 }).ToArray();
             var activeOut = outputs.FirstOrDefault(o => o.Capture);
-            string displayDetail = activeOut != null
-                ? $"当前串流屏幕 · {activeOut.Name}"
+            string displayDetail = !string.IsNullOrEmpty(lastDisplayError) ? lastDisplayError
+                : activeOut != null ? $"当前串流屏幕 · {activeOut.Name}"
                 : latestSnapshot?.CaptureUnidentified == true ? "主机未报告当前采集的屏幕"
                 : currentW > 0 ? $"{currentW} × {currentH} · {currentFps} fps" : "";
             return new
@@ -643,17 +648,22 @@ public sealed partial class MainWindow
             };
         }
 
-        public async Task ExecuteCommandAsync(string cmd, string? value = null, int? width = null, int? height = null, int? fps = null)
+        public async Task ExecuteCommandAsync(string cmd, string? value = null, int? width = null, int? height = null, int? fps = null, bool fromReceiver = false)
         {
             if (disposed || sessionToken.IsCancellationRequested) return;
+            static bool ParseToggle(string? raw, bool current) =>
+                bool.TryParse(raw, out var explicitValue) ? explicitValue : !current;
             switch (cmd)
             {
                 case "disconnect":
                     owner.DisconnectActiveClientStream();
                     return;
+                case "fullscreen-state":
+                    if (bool.TryParse(value, out var fsState)) fullscreenMode = fsState;
+                    break;
                 case "toggle-mute":
-                    muted = !muted;
-                    SendIpcCommand("set-mute", muted);
+                    muted = ParseToggle(value, muted);
+                    if (!fromReceiver) SendIpcCommand("set-mute", muted);
                     break;
                 case "toggle-mic":
                     if (!micAvailable) return;
@@ -671,20 +681,20 @@ public sealed partial class MainWindow
                     }
                     break;
                 case "toggle-hud":
-                    hudVisible = !hudVisible;
-                    SendIpcCommand("set-hud", hudVisible);
+                    hudVisible = ParseToggle(value, hudVisible);
+                    if (!fromReceiver) SendIpcCommand("set-hud", hudVisible);
                     break;
                 case "toggle-cursor":
-                    localCursor = !localCursor;
-                    SendIpcCommand("set-cursor", localCursor);
+                    localCursor = ParseToggle(value, localCursor);
+                    if (!fromReceiver) SendIpcCommand("set-cursor", localCursor);
                     break;
                 case "toggle-compact":
-                    compactMode = !compactMode;
-                    SendIpcCommand("set-compact", compactMode);
+                    compactMode = ParseToggle(value, compactMode);
+                    if (!fromReceiver) SendIpcCommand("set-compact", compactMode);
                     break;
                 case "toggle-fullscreen":
-                    fullscreenMode = !fullscreenMode;
-                    SendIpcCommand("set-fullscreen", fullscreenMode);
+                    fullscreenMode = ParseToggle(value, fullscreenMode);
+                    if (!fromReceiver) SendIpcCommand("set-fullscreen", fullscreenMode);
                     break;
                 case "set-auto-bitrate":
                     autoBitrate = true;
@@ -702,70 +712,109 @@ public sealed partial class MainWindow
                     break;
                 case "refresh":
                 case "refresh-displays":
-                    await RefreshSnapshotAsync(null, sessionToken);
-                    break;
                 case "create-virtual":
-                    if (latestSnapshot is { CanCreateVirtualDisplay: true } prevCreate)
-                        await RefreshSnapshotAsync(async t => await companion.CreateLiveVirtualDisplayAsync(control, lease, prevCreate, t), sessionToken);
-                    break;
                 case "capture-output":
                 case "select-display":
-                    if (latestSnapshot is { } prevCap && !string.IsNullOrEmpty(value))
-                        await RefreshSnapshotAsync(async t => await companion.CaptureLiveSessionOutputAsync(control, lease, prevCap, value, t), sessionToken);
-                    break;
                 case "remove-virtual":
-                    if (latestSnapshot is { } prevRem && !string.IsNullOrEmpty(value))
-                        await RefreshSnapshotAsync(async t => await companion.RemoveLiveVirtualDisplayAsync(control, lease, prevRem, value, t), sessionToken);
-                    break;
                 case "toggle-super-screen":
-                    if (latestSnapshot is { } prevSuper && latestWindowsSuperScreen is bool superOn)
-                        await RefreshSnapshotAsync(async t =>
-                        {
-                            var actual = await companion.ChangeWindowsSuperScreenAsync(control, lease, prevSuper, !superOn, t);
-                            return superOn ? await RestorePhysicalModeAsync(actual, t) : actual;
-                        }, sessionToken, TimeSpan.FromSeconds(55));
-                    break;
                 case "set-mode":
                 case "select-mode":
-                    if (latestSnapshot is { Stream: { } stream } prevMode)
-                    {
-                        int targetW = width ?? prevMode.Stream.Mode.Width;
-                        int targetH = height ?? prevMode.Stream.Mode.Height;
-                        int targetFps = fps ?? prevMode.Stream.Mode.Fps;
-                        if (!string.IsNullOrEmpty(value) && value.Contains('x', StringComparison.OrdinalIgnoreCase))
-                        {
-                            var parts = value.Split('x', '@');
-                            if (parts.Length >= 2 && int.TryParse(parts[0], out var pw) && int.TryParse(parts[1], out var ph))
-                            { targetW = pw; targetH = ph; }
-                            if (parts.Length >= 3 && int.TryParse(parts[2], out var pf)) targetFps = pf;
-                        }
-                        var selected = new HostDisplayMode(targetW, targetH, targetFps);
-                        var screen = prevMode.Virtual ?? prevMode.Physical;
-                        var targetDesktopMode = screen?.Modes
-                            .Where(m => m.Width == selected.Width && m.Height == selected.Height)
-                            .OrderByDescending(m => m.Fps == screen.Current.Fps).ThenByDescending(m => m.Fps).FirstOrDefault();
-                        bool resizeDesktop = screen is not null && targetDesktopMode is not null &&
-                            (selected.Width != screen.Current.Width || selected.Height != screen.Current.Height ||
-                             selected.Width != stream.Mode.Width || selected.Height != stream.Mode.Height);
-                        await RefreshSnapshotAsync(async t =>
-                        {
-                            if (!resizeDesktop)
-                                return await companion.ChangeLiveSessionStreamModeAsync(control, lease, stream.Key, selected, t);
-                            var actual = prevMode.Virtual is not null
-                                ? await companion.ChangeLiveVirtualDisplayModeAsync(control, lease, prevMode, targetDesktopMode!, t)
-                                : await companion.ChangeLivePhysicalDisplayAsync(control, lease, prevMode, targetDesktopMode!, t);
-                            if (actual.Stream is { } updatedStream && updatedStream.Mode.Fps != selected.Fps)
-                                actual = await companion.ChangeLiveSessionStreamModeAsync(control, lease, updatedStream.Key,
-                                    new HostDisplayMode(updatedStream.Mode.Width, updatedStream.Mode.Height, selected.Fps), t);
-                            return actual;
-                        }, sessionToken);
-                    }
+                    await ExecuteSerializedDisplayCommandAsync(cmd, value, width, height, fps);
                     break;
             }
             BroadcastIpcState();
             refreshControls?.Invoke();
             owner.RefreshWebMatte();
         }
+
+        private async Task ExecuteSerializedDisplayCommandAsync(string cmd, string? value, int? width, int? height, int? fps)
+        {
+            bool acquired = false;
+            try
+            {
+                await commandGate.WaitAsync(sessionToken);
+                acquired = true;
+                if (disposed || sessionToken.IsCancellationRequested) return;
+                switch (cmd)
+                {
+                    case "refresh":
+                    case "refresh-displays":
+                        await RefreshSnapshotAsync(null, sessionToken);
+                        break;
+                    case "create-virtual":
+                        if (latestSnapshot is { CanCreateVirtualDisplay: true } prevCreate)
+                            await RefreshSnapshotAsync(async t => await companion.CreateLiveVirtualDisplayAsync(control, lease, prevCreate, t), sessionToken);
+                        break;
+                    case "capture-output":
+                    case "select-display":
+                        if (latestSnapshot is { } prevCap && !string.IsNullOrEmpty(value))
+                            await RefreshSnapshotAsync(async t => await companion.CaptureLiveSessionOutputAsync(control, lease, prevCap, value, t), sessionToken);
+                        break;
+                    case "remove-virtual":
+                        if (latestSnapshot is { } prevRem && !string.IsNullOrEmpty(value))
+                            await RefreshSnapshotAsync(async t => await companion.RemoveLiveVirtualDisplayAsync(control, lease, prevRem, value, t), sessionToken);
+                        break;
+                    case "toggle-super-screen":
+                        if (latestSnapshot is { } prevSuper && latestWindowsSuperScreen is bool superOn)
+                            await RefreshSnapshotAsync(async t =>
+                            {
+                                var actual = await companion.ChangeWindowsSuperScreenAsync(control, lease, prevSuper, !superOn, t);
+                                return superOn ? await RestorePhysicalModeAsync(actual, t) : actual;
+                            }, sessionToken, TimeSpan.FromSeconds(55));
+                        break;
+                    case "set-mode":
+                    case "select-mode":
+                        if (latestSnapshot is { Stream: { } stream } prevMode)
+                        {
+                            int targetW = width ?? prevMode.Stream.Mode.Width;
+                            int targetH = height ?? prevMode.Stream.Mode.Height;
+                            int targetFps = fps ?? prevMode.Stream.Mode.Fps;
+                            if (!string.IsNullOrEmpty(value) && value.Contains('x', StringComparison.OrdinalIgnoreCase))
+                            {
+                                var parts = value.Split('x', '@');
+                                if (parts.Length >= 2 && int.TryParse(parts[0], out var pw) && int.TryParse(parts[1], out var ph))
+                                { targetW = pw; targetH = ph; }
+                                if (parts.Length >= 3 && int.TryParse(parts[2], out var pf)) targetFps = pf;
+                            }
+                            var selected = new HostDisplayMode(targetW, targetH, targetFps);
+                            var screen = prevMode.Virtual ?? prevMode.Physical;
+                            var targetDesktopMode = screen?.Modes
+                                .Where(m => m.Width == selected.Width && m.Height == selected.Height)
+                                .OrderByDescending(m => m.Fps == screen.Current.Fps).ThenByDescending(m => m.Fps).FirstOrDefault();
+                            bool resizeDesktop = screen is not null && targetDesktopMode is not null &&
+                                (selected.Width != screen.Current.Width || selected.Height != screen.Current.Height ||
+                                 selected.Width != stream.Mode.Width || selected.Height != stream.Mode.Height);
+                            await RefreshSnapshotAsync(async t =>
+                            {
+                                if (!resizeDesktop)
+                                    return await companion.ChangeLiveSessionStreamModeAsync(control, lease, stream.Key, selected, t);
+                                var actual = prevMode.Virtual is not null
+                                    ? await companion.ChangeLiveVirtualDisplayModeAsync(control, lease, prevMode, targetDesktopMode!, t)
+                                    : await companion.ChangeLivePhysicalDisplayAsync(control, lease, prevMode, targetDesktopMode!, t);
+                                if (actual.Stream is { } updatedStream && updatedStream.Mode.Fps != selected.Fps)
+                                    actual = await companion.ChangeLiveSessionStreamModeAsync(control, lease, updatedStream.Key,
+                                        new HostDisplayMode(updatedStream.Mode.Width, updatedStream.Mode.Height, selected.Fps), t);
+                                return actual;
+                            }, sessionToken);
+                        }
+                        break;
+                }
+            }
+            catch (OperationCanceledException) when (sessionToken.IsCancellationRequested) { }
+            finally
+            {
+                if (acquired) commandGate.Release();
+            }
+        }
+
+        private static string DescribeLiveDisplayError(Exception error) => error switch
+        {
+            TimeoutException => "切换屏幕或画质超时，请重试。",
+            HttpRequestException { StatusCode: System.Net.HttpStatusCode.Conflict } => "主机屏幕状态正在变更，请稍后重试。",
+            HttpRequestException { StatusCode: System.Net.HttpStatusCode.ServiceUnavailable } => "主机屏幕服务暂不可用，请稍后重试。",
+            _ when !string.IsNullOrWhiteSpace(error.Message) => error.Message,
+            _ => "切换屏幕或画质失败，请重试。"
+        };
 
         private async Task RefreshSnapshotAsync(Func<CancellationToken, Task<HostCompanionClient.LiveSessionModes?>>? change,
             CancellationToken token, TimeSpan? timeout = null)
@@ -780,9 +829,15 @@ public sealed partial class MainWindow
                 latestWindowsSuperScreen = snapshot is null ? null :
                     await companion.ReadWindowsSuperScreenAsync(control, snapshot, deadline.Token);
                 latestSnapshot = snapshot;
+                lastDisplayError = null;
                 BroadcastIpcDisplays();
             }
-            catch (Exception error) when (MacStreamClipboard.IsUnavailable(error)) { }
+            catch (Exception error) when (!token.IsCancellationRequested && MacStreamClipboard.IsUnavailable(error))
+            {
+                lastDisplayError = DescribeLiveDisplayError(error);
+                _ = LocalLog.WriteAsync("LiveMode companion command failed: " + error.Message);
+                if (!disposed) Dispatcher.UIThread.Post(() => { if (!owner.closed) owner.status.Text = lastDisplayError; });
+            }
         }
 
         public async Task OpenAsync()
@@ -903,6 +958,7 @@ public sealed partial class MainWindow
 
             void UpdateControls()
             {
+                if (!pending && !string.IsNullOrEmpty(lastDisplayError)) detail.Text = lastDisplayError;
                 micBtn.IsEnabled = micAvailable && micState != "stopping";
                 micBtn.Content = !micAvailable ? "麦克风回传不可用" : activeMicrophone == null ? "共享本机麦克风" : "停止共享麦克风";
                 encodedControls.IsVisible = current?.Stream is not null;

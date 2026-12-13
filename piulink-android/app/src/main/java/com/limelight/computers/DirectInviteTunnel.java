@@ -619,17 +619,18 @@ public final class DirectInviteTunnel {
             try {
                 while (session.alive()) {
                     Thread.sleep(10000);
-                    JSONObject stats = new JSONObject(session.statsJSON());
-                    long bytes = stats.optLong("UDPBytesSent") + stats.optLong("UDPBytesRecv");
-                    if (bytes != previousBytes) {
-                        previousBytes = bytes;
-                        LimeLog.info("PiuLink P2P media bytes=" + bytes + " dropped=" + stats.optLong("DroppedDatagrams"));
+                    try {
+                        JSONObject stats = new JSONObject(session.statsJSON());
+                        long bytes = stats.optLong("UDPBytesSent") + stats.optLong("UDPBytesRecv");
+                        if (bytes != previousBytes) {
+                            previousBytes = bytes;
+                            LimeLog.info("PiuLink P2P media bytes=" + bytes + " dropped=" + stats.optLong("DroppedDatagrams"));
+                        }
+                    } catch (JSONException failure) {
+                        com.limelight.LimeLog.warning("DirectInviteTunnel stats JSON parse failed: " + failure.getMessage());
                     }
                 }
             } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-            catch (JSONException failure) {
-            com.limelight.LimeLog.warning("DirectInviteTunnel signaling JSON parse failed: " + failure.getMessage());
-        }
             finally { stopPath(id, path); }
         }, "PiuLink P2P session");
         worker.setDaemon(true);

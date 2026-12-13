@@ -874,13 +874,72 @@ public partial class MainWindow
         }
     }
 
+    private async Task RevokeEnginePairingCompletelyAsync(string pairingId, SunshineDeviceCredential credential)
+    {
+        var matchingAccessKeys = new List<string>();
+        var matchingFingerprints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (DeviceAccessRequested())
+        {
+            try
+            {
+                foreach (var device in GetDeviceAccess().Authority.GetDevices())
+                {
+                    var ids = PairedDisplaySecurity.PairingIds(device.StreamCertificate);
+                    if (ids.Any(id => string.Equals(id, pairingId, StringComparison.OrdinalIgnoreCase)) ||
+                        string.Equals(device.StreamCertificate, pairingId, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(device.KeyFingerprint, pairingId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchingAccessKeys.Add(device.KeyFingerprint);
+                        if (!string.IsNullOrWhiteSpace(device.StreamCertificate))
+                            matchingFingerprints.Add(device.StreamCertificate);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        try
+        {
+            foreach (var peer in _fileTransferPairings.Peers())
+            {
+                if (string.IsNullOrWhiteSpace(peer.CertificateFingerprint)) continue;
+                var ids = PairedDisplaySecurity.PairingIds(peer.CertificateFingerprint);
+                if (ids.Any(id => string.Equals(id, pairingId, StringComparison.OrdinalIgnoreCase)) ||
+                    string.Equals(peer.CertificateFingerprint, pairingId, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchingFingerprints.Add(peer.CertificateFingerprint);
+                }
+            }
+        }
+        catch { }
+
+        await _sunshineApi.RevokePairingAsync(pairingId, credential.Username, credential.Secret);
+
+        if (matchingAccessKeys.Count > 0 && DeviceAccessRequested())
+        {
+            var access = GetDeviceAccess();
+            foreach (var key in matchingAccessKeys)
+            {
+                try { await access.RemoveAsync(key, CancellationToken.None); }
+                catch { }
+            }
+        }
+
+        foreach (var fingerprint in matchingFingerprints)
+        {
+            try { _fileTransferPairings.RemoveByCertificate(fingerprint); }
+            catch { }
+        }
+    }
+
     private async Task RevokeAuthorizedEntryAsync(AuthorizedDeviceEntry entry)
     {
         try
         {
             if (entry.IsEnginePairing && ReadSunshineCredential() is { } credential)
             {
-                await _sunshineApi.RevokePairingAsync(entry.Id, credential.Username, credential.Secret);
+                await RevokeEnginePairingCompletelyAsync(entry.Id, credential);
             }
             else if (entry.IsDeviceAccessRecord && DeviceAccessRequested())
             {

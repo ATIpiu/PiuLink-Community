@@ -787,6 +787,8 @@ static void plRevealCursorForChrome();
 @property(nonatomic, assign) NSRect savedStreamFrame;
 @property(nonatomic, assign) NSWindowLevel savedStreamLevel;
 @property(nonatomic, assign) BOOL appliedCompactState;
+@property(nonatomic, assign) BOOL fullscreenTransitionInFlight;
+@property(nonatomic, assign) CFAbsoluteTime fullscreenTransitionDeadline;
 @property(nonatomic, assign) BOOL menuCurrentlyOpen;
 @property(nonatomic, assign) CFAbsoluteTime capsuleRevealUntil;
 
@@ -1533,7 +1535,15 @@ void ipcLoop() {
 
     self.attachedWindow = nsWin;
     self.appliedCompactState = NO;
+    self.fullscreenTransitionInFlight = NO;
+    self.fullscreenTransitionDeadline = 0;
     gCompactActive.store(false, std::memory_order_release);
+
+    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self selector:@selector(onWindowWillChangeFullScreen:) name:NSWindowWillEnterFullScreenNotification object:nsWin];
+    [nc addObserver:self selector:@selector(onWindowWillChangeFullScreen:) name:NSWindowWillExitFullScreenNotification object:nsWin];
+    [nc addObserver:self selector:@selector(onWindowDidEnterFullScreen:) name:NSWindowDidEnterFullScreenNotification object:nsWin];
+    [nc addObserver:self selector:@selector(onWindowDidExitFullScreen:) name:NSWindowDidExitFullScreenNotification object:nsWin];
 
     BOOL isFs = ((nsWin.styleMask & NSWindowStyleMaskFullScreen) != 0) ||
                 ((SDL_GetWindowFlags(sdlWindow) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0);
@@ -1586,9 +1596,54 @@ void ipcLoop() {
         [self.chromeRoot removeFromSuperview];
         self.chromeRoot = nil;
     }
+    if (self.attachedWindow) {
+        NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+        [nc removeObserver:self name:NSWindowWillEnterFullScreenNotification object:self.attachedWindow];
+        [nc removeObserver:self name:NSWindowWillExitFullScreenNotification object:self.attachedWindow];
+        [nc removeObserver:self name:NSWindowDidEnterFullScreenNotification object:self.attachedWindow];
+        [nc removeObserver:self name:NSWindowDidExitFullScreenNotification object:self.attachedWindow];
+    }
     self.attachedWindow = nil;
     self.hasSavedStreamFrame = NO;
     self.appliedCompactState = NO;
+    self.fullscreenTransitionInFlight = NO;
+    self.fullscreenTransitionDeadline = 0;
+}
+
+- (void)onWindowWillChangeFullScreen:(NSNotification*)note {
+    if (note.object != self.attachedWindow) return;
+    self.fullscreenTransitionInFlight = YES;
+    self.fullscreenTransitionDeadline = CFAbsoluteTimeGetCurrent() + 2.5;
+}
+
+- (void)onWindowDidEnterFullScreen:(NSNotification*)note {
+    if (note.object != self.attachedWindow) return;
+    self.fullscreenTransitionInFlight = NO;
+    self.fullscreenTransitionDeadline = 0;
+    gFullscreenActive.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        gUiState.fullscreen = true;
+        syncRustStateLocked();
+    }
+    sendActionJson("fullscreen-state", @YES);
+    [self layoutAndRefreshChrome];
+    [self triggerVideoViewportRecalc];
+}
+
+- (void)onWindowDidExitFullScreen:(NSNotification*)note {
+    if (note.object != self.attachedWindow) return;
+    self.fullscreenTransitionInFlight = NO;
+    self.fullscreenTransitionDeadline = 0;
+    gFullscreenActive.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        gUiState.fullscreen = false;
+        syncRustStateLocked();
+    }
+    sendActionJson("fullscreen-state", @NO);
+    [self layoutAndRefreshChrome];
+    [self triggerVideoViewportRecalc];
 }
 
 - (void)layoutAndRefreshChrome {
@@ -2014,6 +2069,12 @@ void ipcLoop() {
     NSWindow* target = self.attachedWindow;
     if (!target || compact == self.appliedCompactState) return;
     if ((target.styleMask & NSWindowStyleMaskFullScreen) != 0 && compact) {
+        if (self.fullscreenTransitionInFlight &&
+            CFAbsoluteTimeGetCurrent() < self.fullscreenTransitionDeadline) {
+            return;
+        }
+        self.fullscreenTransitionInFlight = YES;
+        self.fullscreenTransitionDeadline = CFAbsoluteTimeGetCurrent() + 2.5;
         [target toggleFullScreen:nil];
         return;
     }
@@ -2064,11 +2125,17 @@ void ipcLoop() {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSWindow* target = self.attachedWindow;
         if (!target) return;
+        if (self.fullscreenTransitionInFlight &&
+            CFAbsoluteTimeGetCurrent() < self.fullscreenTransitionDeadline) {
+            return;
+        }
         if (self.appliedCompactState) {
             [self applyCompactModeOnMainThread:NO animate:NO];
         }
         BOOL isFs = (target.styleMask & NSWindowStyleMaskFullScreen) != 0;
         if (toggle || isFs != fullscreen) {
+            self.fullscreenTransitionInFlight = YES;
+            self.fullscreenTransitionDeadline = CFAbsoluteTimeGetCurrent() + 2.5;
             self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 5.0;
             [target toggleFullScreen:nil];
         }
@@ -2245,8 +2312,15 @@ void ipcLoop() {
 
 - (void)onToggleFullscreen:(id)sender {
     (void)sender;
-    [self applyFullscreenMode:YES toggle:YES];
-    sendActionJson("toggle-fullscreen", nil);
+    if (self.fullscreenTransitionInFlight &&
+        CFAbsoluteTimeGetCurrent() < self.fullscreenTransitionDeadline) {
+        return;
+    }
+    BOOL targetFs = self.attachedWindow
+        ? ((self.attachedWindow.styleMask & NSWindowStyleMaskFullScreen) == 0)
+        : !gFullscreenActive.load(std::memory_order_relaxed);
+    [self applyFullscreenMode:targetFs toggle:NO];
+    sendActionJson("toggle-fullscreen", @(targetFs));
 }
 
 - (void)onMinimize:(id)sender {

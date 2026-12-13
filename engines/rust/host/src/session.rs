@@ -208,6 +208,8 @@ impl Launch {
 struct Registry {
     stopping: bool,
     launching: bool,
+    launching_owner: Option<Vec<u8>>,
+    launching_revoked: bool,
     rtsp: Option<TcpListener>,
     active: Vec<Active>,
     application: Option<Arc<ApplicationSession>>,
@@ -223,7 +225,10 @@ struct LaunchReservation<'a> {
 impl Drop for LaunchReservation<'_> {
     fn drop(&mut self) {
         if self.active {
-            self.registry.lock().unwrap().launching = false;
+            let mut registry = self.registry.lock().unwrap();
+            registry.launching = false;
+            registry.launching_owner = None;
+            registry.launching_revoked = false;
         }
     }
 }
@@ -454,6 +459,8 @@ impl Sessions {
             return Ok(None);
         }
         registry.launching = true;
+        registry.launching_owner = Some(owner.to_vec());
+        registry.launching_revoked = false;
         let mut reservation = LaunchReservation {
             registry: &self.registry,
             active: true,
@@ -668,10 +675,16 @@ impl Sessions {
         let worker_stop = stop.clone();
         let worker_done = done.clone();
         let mut registry = self.registry.lock().unwrap();
+        let revoked_during_launch = registry.launching_revoked;
         registry.launching = false;
+        registry.launching_owner = None;
+        registry.launching_revoked = false;
         reservation.active = false;
-        if registry.stopping {
-            eprintln!("Session launch rejected (503): registry entered stopping state during setup");
+        if registry.stopping || revoked_during_launch {
+            eprintln!(
+                "Session launch rejected (503): stopping={} revoked_during_launch={}",
+                registry.stopping, revoked_during_launch
+            );
             return Ok(None);
         }
         ensure!(
@@ -843,7 +856,10 @@ impl Sessions {
         CancelOutcome::Finished
     }
     pub fn stop_clients(&self, revoked: impl Fn(&[u8]) -> bool) {
-        let registry = self.registry.lock().unwrap();
+        let mut registry = self.registry.lock().unwrap();
+        if registry.launching_owner.as_deref().is_some_and(&revoked) {
+            registry.launching_revoked = true;
+        }
         if let Some(app) = registry.application.as_ref().filter(|app| revoked(&app.owner)) {
             app.stop.store(true, Ordering::Release);
         }
@@ -1603,6 +1619,24 @@ mod tests {
         assert!(sessions.display_busy(&[0; 32]));
         sessions.stop_clients(|owner| owner == [2]);
         assert!(second_stop.flag().load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn revoking_client_during_launch_marks_in_flight_launch_revoked() {
+        let done = Arc::new(AtomicBool::new(true));
+        let sessions = test_sessions(active_session(vec![9], done));
+        {
+            let mut reg = sessions.registry.lock().unwrap();
+            reg.launching = true;
+            reg.launching_owner = Some(vec![7, 8]);
+            reg.launching_revoked = false;
+        }
+        // Revoking an unrelated client must not affect the launching owner.
+        sessions.stop_clients(|owner| owner == [1, 2]);
+        assert!(!sessions.registry.lock().unwrap().launching_revoked);
+        // Revoking the launching owner marks launching_revoked so launch rejects before active.push.
+        sessions.stop_clients(|owner| owner == [7, 8]);
+        assert!(sessions.registry.lock().unwrap().launching_revoked);
     }
 
     #[test]

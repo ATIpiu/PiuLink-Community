@@ -75,10 +75,42 @@ pub(crate) fn valid_credential(credential: &str) -> bool {
         && !credential.contains('\0')
 }
 
+fn session_has_signed_in_user() -> bool {
+    unsafe {
+        use windows_sys::Win32::System::RemoteDesktop::{
+            WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
+            WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+        };
+        let mut buffer = std::ptr::null_mut();
+        let mut bytes = 0u32;
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSUserName,
+            &mut buffer,
+            &mut bytes,
+        ) == 0
+            || buffer.is_null()
+        {
+            return false;
+        }
+        let has_user = bytes >= 2 && *(buffer as *const u16) != 0;
+        WTSFreeMemory(buffer.cast());
+        has_user
+    }
+}
+
+fn can_auto_unlock_state(locked: bool, prelogin: bool, secure_desktop: bool, signed_in: bool) -> bool {
+    locked || (prelogin && secure_desktop && !signed_in)
+}
+
 pub(crate) fn can_auto_unlock() -> bool {
-    crate::media::session_locked()
-        || (std::env::var_os("PIULINK_PRELOGIN_ADMIN_TOKEN").is_some()
-            && crate::media::secure_desktop_active())
+    can_auto_unlock_state(
+        crate::media::session_locked(),
+        std::env::var_os("PIULINK_PRELOGIN_ADMIN_TOKEN").is_some(),
+        crate::media::secure_desktop_active(),
+        session_has_signed_in_user(),
+    )
 }
 
 pub(crate) fn trigger(credential: Zeroizing<String>) -> Outcome {
@@ -187,5 +219,16 @@ mod tests {
         guard.finish();
         assert!(!guard.try_begin(t0 + Duration::from_secs(5)));
         assert!(guard.try_begin(t0 + COOLDOWN + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn adopted_prelogin_worker_does_not_auto_unlock_uac_after_sign_in() {
+        // Before sign-in at boot Winlogon: prelogin + secure_desktop allows auto-unlock.
+        assert!(can_auto_unlock_state(false, true, true, false));
+        // After sign-in on a UAC prompt (secure_desktop=true, locked=false, signed_in=true): must NOT auto-unlock.
+        assert!(!can_auto_unlock_state(false, true, true, true));
+        // Real Lock Screen after sign-in: must allow auto-unlock.
+        assert!(can_auto_unlock_state(true, true, true, true));
+        assert!(can_auto_unlock_state(true, false, true, true));
     }
 }

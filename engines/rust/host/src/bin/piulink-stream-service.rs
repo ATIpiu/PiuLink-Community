@@ -913,9 +913,9 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         drop(self.prelogin_bridge.take());
-        drop(self.secure_input_helper.take());
-        drop(self.display_broker.take());
         let Some(child) = self.child.take() else {
+            drop(self.secure_input_helper.take());
+            drop(self.display_broker.take());
             return;
         };
         let mut code = 1;
@@ -927,6 +927,8 @@ impl Drop for Worker {
             && unsafe { GetExitCodeProcess(child.process.as_raw_handle(), &mut code) } != 0
             && code == 0;
         drop(child); // Reap the job, including any remaining capture or application processes.
+        drop(self.secure_input_helper.take());
+        drop(self.display_broker.take());
         if !clean {
             // Use the original account even if another console user is now active.
             let repair = if let Some(local_app_data) = self.prelogin_local_app_data.as_ref() {
