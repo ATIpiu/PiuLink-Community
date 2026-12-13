@@ -10,6 +10,15 @@ name = "piulink_apple_app"
 path = "src/lib.rs"
 crate-type = ["rlib", "staticlib"]
 
+[[bin]]
+name = "piulink-mac"
+path = "src/bin/piulink-mac.rs"
+required-features = ["markup"]
+
+[features]
+default = ["markup"]
+markup = []
+
 [dependencies]
 piulink-client-core = { path = "../client-core" }
 serde = { version = "1", features = ["derive"] }

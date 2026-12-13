@@ -260,7 +260,7 @@ def main():
         if not args.sources_only:
             if sys.platform != "darwin":
                 parser.error("Building the iOS transport requires Xcode. Use --sources-only to inspect the sources.")
-            subprocess.run([sys.executable, staged / "portable/apple.py", "ios", Path(temp) / "apple-core"], check=True)
+            subprocess.run([sys.executable, rust_root / "integration/portable/apple.py", "ios", Path(temp) / "apple-core"], check=True)
             shutil.copytree(Path(temp) / "apple-core/PiuLinkCore.xcframework", checkout / "PiuLinkCore.xcframework")
             transport = sources.parents[1] / "engines/rust/tunnel"
             shutil.copytree(transport / "licenses", checkout / "PiuLink-Transport-Licenses")

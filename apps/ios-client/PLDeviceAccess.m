@@ -16,7 +16,7 @@
 @interface PLDeviceAccess ()
 @property (strong) UIViewController *presenter;
 @property (strong) TemporaryHost *host;
-@property (copy) NSString *address, *gameStreamRoute, *hostID, *pin, *secret;
+@property (copy) NSString *address, *gameStreamRoute, *hostID, *pin, *secret, *deviceName;
 @property (nonatomic) uint16_t httpsPort, companionPort, unpairedPortHint;
 @property (nonatomic) BOOL retriedWithoutSecret, completed;
 @property (copy) void (^done)(MobileAccessGrant *);
@@ -62,6 +62,7 @@
     request.done = completion;
     request.gameStreamRoute = host.activeAddress;
     request.address = [Utils addressPortStringToAddress:request.gameStreamRoute];
+    request.deviceName = UIDevice.currentDevice.name;
     request.hostID = host.uuid;
     request.httpsPort = host.httpsPort;
     NSData *pairedCertificate = host.serverCert;
@@ -217,7 +218,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
     });
 }
 - (void)submit:(NSString *)password once:(BOOL)once {
-    NSString *deviceName = UIDevice.currentDevice.name;
+    NSString *deviceName = self.deviceName.length ? self.deviceName : @"iOS";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         if (self.attempt.cancelled) { [self finishWithGrant:nil]; return; }
         NSError *error = nil;

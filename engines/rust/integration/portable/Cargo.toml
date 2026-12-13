@@ -20,7 +20,7 @@ subtle = "2"
 zeroize = "1"
 
 [target.'cfg(not(target_env = "ohos"))'.dependencies]
-piulink-apple-app = { path = "../../apple-app" }
+piulink-apple-app = { path = "../../apple-app", default-features = false }
 piulink-client-core = { path = "../../client-core" }
 piulink-client-engine = { path = "../../client-engine" }
 piulink-tunnel = { path = "../../tunnel" }

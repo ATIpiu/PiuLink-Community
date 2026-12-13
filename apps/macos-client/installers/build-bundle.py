@@ -473,6 +473,7 @@ def main():
             for entry in binaries.iterdir():
                 if entry.name != "PiuLink.Mac":
                     entry.rename(managed / entry.name)
+            (managed / "createdump").unlink(missing_ok=True)
             thin_and_strip_macho(managed, arch)
             tunnel = managed / "piulink-direct"
             for item in managed.rglob("*"):

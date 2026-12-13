@@ -247,7 +247,8 @@ static UIViewController *topPresenterFor(UIViewController *owner) {
 }
 
 static void showUploadForm(UIViewController *owner, NSString *draft) {
-    if (!owner.viewIfLoaded.window || diagnosticUploadInFlight) return;
+    UIViewController *presenter = topPresenterFor(owner);
+    if (!presenter.viewIfLoaded.window || presenter.presentedViewController || diagnosticUploadInFlight) return;
     UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"上传诊断日志？"
         message:@"用了什么设备和功能？当时做了什么？遇到了什么？\n例如：iPad 打开 P2P 邀请，切换网络后提示连接超时。\n描述与系统版本、架构和 CPU 核心数随日志摘要发送，请勿填写密码、配对码或私人邀请链接。"
         preferredStyle:UIAlertControllerStyleAlert];
@@ -341,9 +342,7 @@ static void showUploadForm(UIViewController *owner, NSString *draft) {
         }] resume];
         [session finishTasksAndInvalidate];
     }]];
-    if (!owner.presentedViewController) {
-        [owner presentViewController:confirm animated:YES completion:nil];
-    }
+    [presenter presentViewController:confirm animated:YES completion:nil];
 }
 
 void PLConfirmDiagnosticUpload(UIViewController *owner) {
