@@ -197,7 +197,7 @@ mod session_timeout;
 mod teardown_watchdog;
 #[cfg(windows)]
 mod owned_vdd_client;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 mod peer_limit;
 #[cfg(windows)]
 mod secure_input_wire;
@@ -260,6 +260,132 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct DeadlineStream {
+    inner: std::net::TcpStream,
+    deadline: std::time::Instant,
+    max_idle: Option<std::time::Duration>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl DeadlineStream {
+    pub(crate) fn new(
+        inner: std::net::TcpStream,
+        deadline: std::time::Instant,
+        max_idle: Option<std::time::Duration>,
+    ) -> Self {
+        Self {
+            inner,
+            deadline,
+            max_idle,
+        }
+    }
+
+    pub(crate) fn set_deadline(&mut self, deadline: std::time::Instant) {
+        self.deadline = deadline;
+    }
+
+    pub(crate) fn get_ref(&self) -> &std::net::TcpStream {
+        &self.inner
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut std::net::TcpStream {
+        &mut self.inner
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl std::io::Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connection deadline exceeded",
+            ));
+        }
+        let timeout = match self.max_idle {
+            Some(idle) => remaining.min(idle),
+            None => remaining,
+        };
+        self.inner.set_read_timeout(Some(timeout))?;
+        self.inner.read(buf)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl std::io::Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct ConnectionGuard {
+    active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl ConnectionGuard {
+    pub(crate) fn try_acquire(
+        active: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max: usize,
+    ) -> Option<Self> {
+        let mut curr = active.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if curr >= max {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                curr,
+                curr + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self { active: active.clone() }),
+                Err(next) => curr = next,
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn parse_http_content_length(
+    headers: &[httparse::Header<'_>],
+) -> std::result::Result<Option<usize>, &'static str> {
+    let mut content_length: Option<usize> = None;
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err("transfer_encoding_not_supported");
+        }
+        if h.name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err("duplicate_content_length");
+            }
+            let val = std::str::from_utf8(h.value)
+                .map_err(|_| "invalid_content_length")?
+                .trim();
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid_content_length");
+            }
+            let parsed = val.parse::<usize>().map_err(|_| "invalid_content_length")?;
+            content_length = Some(parsed);
+        }
+    }
+    Ok(content_length)
+}
+
 #[cfg(windows)]
 struct Host {
     catalog: app_catalog::Catalog,
@@ -274,6 +400,37 @@ struct Host {
     owned_vdd: Option<owned_vdd_client::Client>,
     upnp: Vec<upnp_worker::Worker>,
     discovery: Mutex<Option<mdns::Publisher>>,
+}
+
+#[cfg(windows)]
+struct HostConnectionGuard(Arc<Host>);
+
+#[cfg(windows)]
+impl HostConnectionGuard {
+    fn try_acquire(host: &Arc<Host>, max: usize) -> Option<Self> {
+        let mut curr = host.connections.load(Ordering::Acquire);
+        loop {
+            if curr >= max {
+                return None;
+            }
+            match host.connections.compare_exchange_weak(
+                curr,
+                curr + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(host))),
+                Err(next) => curr = next,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HostConnectionGuard {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[cfg(windows)]
@@ -376,12 +533,20 @@ impl Host {
             );
             method_is_post = method == "POST";
             path_owned = p.to_owned();
-            content_length = req
-                .headers
-                .iter()
-                .find(|h| h.name.eq_ignore_ascii_case("content-length"))
-                .and_then(|h| std::str::from_utf8(h.value).ok())
-                .and_then(|s| s.trim().parse::<usize>().ok());
+            content_length = match parse_http_content_length(req.headers) {
+                Ok(len) => len,
+                Err(_) => {
+                    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"400\"/>";
+                    let response = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    stream.write_all(response.as_bytes())?;
+                    stream.flush()?;
+                    return Ok(());
+                }
+            };
             for (key, value) in form_urlencoded::parse(query.as_bytes()) {
                 ensure!(
                     q.insert(key.to_ascii_lowercase(), value.into_owned())
@@ -589,26 +754,33 @@ impl Host {
         Ok(())
     }
 
-    fn serve(&self, mut socket: TcpStream, secure: bool) -> Result<()> {
+    fn serve(&self, socket: TcpStream, secure: bool) -> Result<()> {
         let peer = HostAddress::from(socket.peer_addr()?);
         let local = HostAddress::from(socket.local_addr()?);
         let _ = socket.set_nodelay(true);
-        socket.set_read_timeout(Some(Duration::from_secs(PRE_HEADER_IDLE_SECS)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut deadline_sock = DeadlineStream::new(
+            socket,
+            Instant::now() + Duration::from_secs(10),
+            Some(Duration::from_secs(PRE_HEADER_IDLE_SECS)),
+        );
         if !secure {
-            let res = self.request(&mut socket, peer, local, None);
+            let res = self.request(&mut deadline_sock, peer, local, None);
             thread::sleep(Duration::from_millis(25));
-            let _ = socket.shutdown(std::net::Shutdown::Write);
-            let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
-            let _ = socket.read(&mut [0u8; 64]);
+            let _ = deadline_sock.get_ref().shutdown(std::net::Shutdown::Write);
+            let _ = deadline_sock
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_millis(250)));
+            let _ = deadline_sock.get_mut().read(&mut [0u8; 64]);
             return res;
         }
         let (tls, paired) = self.identity.tls()?;
         let mut conn = ServerConnection::new(tls)?;
-        let deadline = Instant::now() + Duration::from_secs(10);
         while conn.is_handshaking() {
-            ensure!(Instant::now() < deadline, "TLS handshake timed out");
-            conn.complete_io(&mut socket)?;
+            let (rd, wr) = conn.complete_io(&mut deadline_sock)?;
+            if rd == 0 && wr == 0 && conn.is_handshaking() {
+                anyhow::bail!("TLS handshake EOF");
+            }
         }
         let certificate = conn
             .peer_certificates()
@@ -616,14 +788,18 @@ impl Host {
             .context("missing client certificate")?;
         ensure!(paired.contains(certificate), "client certificate is not paired");
         let owner = certificate.as_ref().to_vec();
-        let mut tls_stream = StreamOwned::new(conn, socket);
+        deadline_sock.set_deadline(Instant::now() + Duration::from_secs(10));
+        let mut tls_stream = StreamOwned::new(conn, deadline_sock);
         self.request(&mut tls_stream, peer, local, Some(&owner))?;
         tls_stream.conn.send_close_notify();
         tls_stream.flush()?;
         thread::sleep(Duration::from_millis(25));
-        let _ = tls_stream.sock.shutdown(std::net::Shutdown::Write);
-        let _ = tls_stream.sock.set_read_timeout(Some(Duration::from_millis(250)));
-        let _ = tls_stream.sock.read(&mut [0u8; 64]);
+        let _ = tls_stream.sock.get_ref().shutdown(std::net::Shutdown::Write);
+        let _ = tls_stream
+            .sock
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = tls_stream.sock.get_mut().read(&mut [0u8; 64]);
         Ok(())
     }
 
@@ -712,17 +888,15 @@ fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()
         let Some(peer_slot) = host.peers.try_acquire(peer.ip()) else {
             continue;
         };
-        if host.connections.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS {
-            host.connections.fetch_sub(1, Ordering::Relaxed);
+        let Some(conn_guard) = HostConnectionGuard::try_acquire(&host, MAX_CONNECTIONS) else {
             continue;
-        }
-        let host = host.clone();
+        };
         thread::spawn(move || {
             let _peer_slot = peer_slot;
-            if let Err(error) = host.serve(socket, secure) {
+            let conn_guard = conn_guard;
+            if let Err(error) = conn_guard.0.serve(socket, secure) {
                 eprintln!("Host connection closed: {error}");
             }
-            host.connections.fetch_sub(1, Ordering::Relaxed);
         });
     }
     Ok(())
@@ -1083,6 +1257,103 @@ mod engine_benchmarks {
             black_box(body);
         });
         println!("BENCH admin-browse-system32: {:.3} us ({:.2} ms)", browse_us, browse_us / 1000.0);
+    }
+
+    #[test]
+    fn deadline_stream_evicts_one_byte_tls_dripper() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_pem, key_pem) = bootstrap::windows::new_identity().unwrap();
+        std::fs::write(dir.path().join("host.pem"), &cert_pem).unwrap();
+        std::fs::write(dir.path().join("host-key.pem"), key_pem.as_bytes()).unwrap();
+        let id = Identity::open(dir.path()).unwrap();
+        let (client_pem, _) = bootstrap::windows::new_identity().unwrap();
+        id.authorize_named(std::str::from_utf8(&client_pem).unwrap(), "DripTest")
+            .unwrap();
+        let (tls, _) = id.tls().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(&[0x16, 0x03, 0x01, 0x40, 0x00]);
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(80));
+                if s.write_all(&[0x00]).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (server_sock, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let mut deadline_sock = DeadlineStream::new(
+            server_sock,
+            started + Duration::from_millis(350),
+            Some(Duration::from_secs(2)),
+        );
+        let mut conn = ServerConnection::new(tls).unwrap();
+        let mut timed_out = false;
+        while conn.is_handshaking() {
+            match conn.complete_io(&mut deadline_sock) {
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                    timed_out = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected handshake error: {e:?}"),
+            }
+        }
+        assert!(timed_out, "1-byte TLS dripper must time out at cumulative deadline");
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "dripper bypassed cumulative deadline: {:?}",
+            started.elapsed()
+        );
+        let _ = client.join();
+    }
+
+    #[test]
+    fn connection_guard_decrements_on_panic_and_enforces_cap() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let g1 = ConnectionGuard::try_acquire(&active, 1).unwrap();
+        assert!(ConnectionGuard::try_acquire(&active, 1).is_none());
+        drop(g1);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+
+        let active_panic = active.clone();
+        let res = std::panic::catch_unwind(move || {
+            let _g = ConnectionGuard::try_acquire(&active_panic, 1).unwrap();
+            panic!("simulated handler panic");
+        });
+        assert!(res.is_err());
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn http_header_parser_rejects_transfer_encoding_and_bad_content_length() {
+        let mut buf = [httparse::EMPTY_HEADER; 8];
+        let mut req = httparse::Request::new(&mut buf);
+        req.parse(b"POST /piulink/auto-unlock HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
+        assert!(parse_http_content_length(req.headers).is_err());
+
+        let mut buf = [httparse::EMPTY_HEADER; 8];
+        let mut req = httparse::Request::new(&mut buf);
+        req.parse(b"POST /piulink/auto-unlock HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n")
+            .unwrap();
+        assert!(parse_http_content_length(req.headers).is_err());
+
+        let mut buf = [httparse::EMPTY_HEADER; 8];
+        let mut req = httparse::Request::new(&mut buf);
+        req.parse(b"POST /piulink/auto-unlock HTTP/1.1\r\nContent-Length: +12\r\n\r\n")
+            .unwrap();
+        assert!(parse_http_content_length(req.headers).is_err());
+
+        let mut buf = [httparse::EMPTY_HEADER; 8];
+        let mut req = httparse::Request::new(&mut buf);
+        req.parse(b"POST /piulink/auto-unlock HTTP/1.1\r\nContent-Length: 42\r\n\r\n")
+            .unwrap();
+        assert_eq!(parse_http_content_length(req.headers), Ok(Some(42)));
     }
 }
 

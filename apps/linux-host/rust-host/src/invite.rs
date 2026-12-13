@@ -1,11 +1,13 @@
 //! Invite link enable/rotate/disable and rendezvous registration payload builder.
 
 use crate::host_state::{encode_upper_hex, now_epoch_secs, HostStateStore};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
-pub const OFFICIAL_INVITE_SERVICE: &str = "https://invite.piulink.app/";
+pub const OFFICIAL_INVITE_SERVICE: &str = "https://atipiu.org:8443/piulink/";
 pub const INVITE_TTL_SECS: u64 = 90;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +32,8 @@ pub struct InviteStatusReport {
     pub http_port: u16,
 }
 
-/// Normalizes an invite rendezvous service URL (`"official"` maps to `OFFICIAL_INVITE_SERVICE`).
+/// Normalizes an invite rendezvous service URL (`"official"` maps to `OFFICIAL_INVITE_SERVICE`),
+/// aligned with `packages/rendezvous/HostInvite.cs:NormalizeService`.
 pub fn normalize_service_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("official") {
@@ -42,20 +45,25 @@ pub fn normalize_service_url(raw: &str) -> Result<String> {
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         bail!("Invalid invite service URL: contains whitespace or control characters.");
     }
-    if trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('&') {
-        bail!("Invalid invite service URL: query/fragment delimiters are not permitted.");
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '?' | '#' | '&' | '\\' | '@'))
+    {
+        bail!("Invalid invite service URL: query/fragment/credential delimiters are not permitted.");
     }
     let rest = &trimmed["https://".len()..];
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    let (authority, path_rest) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
         bail!("Invalid invite service URL authority: {trimmed}");
     }
-    let normalized = if trimmed.ends_with('/') {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}/")
-    };
-    Ok(normalized)
+    let trimmed_path = path_rest.trim_end_matches('/');
+    if !matches!(trimmed_path, "" | "/piulink") {
+        bail!("Invalid invite service URL path (expected / or /piulink/): {trimmed}");
+    }
+    Ok(format!("https://{authority}/piulink/"))
 }
 
 pub fn generate_owner_token() -> String {
@@ -64,32 +72,29 @@ pub fn generate_owner_token() -> String {
     encode_upper_hex(&bytes)
 }
 
-fn percent_encode_query_value(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
-        if unreserved {
-            out.push(byte as char);
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(&mut out, "%{byte:02X}");
-        }
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
     }
     out
 }
 
+/// Formats an invite link compatible with `packages/rendezvous/HostInvite.cs`:
+/// `<serviceBase>join#<sha256_lower_hex("{owner}\n{hostId}")>.<hostId_uuid_D>`.
 pub fn format_invite_link(
-    host_fingerprint: &str,
+    host_id: &str,
     owner_token: &str,
     service_url: &str,
-    http_port: u16,
-) -> String {
-    let host_enc = percent_encode_query_value(host_fingerprint);
-    let token_enc = percent_encode_query_value(owner_token);
-    let service_enc = percent_encode_query_value(service_url);
-    format!(
-        "piulink://invite?host={host_enc}&token={token_enc}&port={http_port}&service={service_enc}"
-    )
+) -> Result<String> {
+    let parsed_id = Uuid::parse_str(host_id.trim())
+        .with_context(|| format!("invalid UUID host ID for invite link: {host_id}"))?;
+    let host_id_d = parsed_id.hyphenated().to_string();
+    let service_base = normalize_service_url(service_url)?;
+    let room_input = format!("{owner_token}\n{host_id_d}");
+    let room = encode_lower_hex(&Sha256::digest(room_input.as_bytes()));
+    Ok(format!("{service_base}join#{room}.{host_id_d}"))
 }
 
 pub struct InviteManager;
@@ -130,13 +135,15 @@ impl InviteManager {
             .owner_token
             .clone()
             .unwrap_or_else(generate_owner_token);
-        let service_url = store.data().invite.service_url.clone();
+        let service_url = normalize_service_url(&store.data().invite.service_url)?;
         let http_port = store.data().active_http_port();
         let fp = store.host_fingerprint().to_string();
-        let link = format_invite_link(&fp, &owner_token, &service_url, http_port);
+        let host_id = store.host_id().to_string();
+        let link = format_invite_link(&host_id, &owner_token, &service_url)?;
 
         let inv = &mut store.data_mut().invite;
         inv.enabled = true;
+        inv.service_url = service_url.clone();
         inv.owner_token = Some(owner_token.clone());
         inv.last_link = Some(link.clone());
         store.save()?;

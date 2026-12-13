@@ -45,25 +45,76 @@ pub fn send_wol(mac: &str, target_host: &str, port: u16) -> Result<usize> {
     };
     let port = if port == 0 { DEFAULT_WOL_PORT } else { port };
 
-    let target_addr = (host, port)
+    let target_addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .with_context(|| format!("resolve WOL target {host}:{port}"))?
-        .next()
-        .with_context(|| format!("no socket address resolved for WOL target {host}:{port}"))?;
-
-    let bind_addr = match target_addr {
-        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-    };
-
-    let socket = UdpSocket::bind(bind_addr).context("bind UDP socket for WOL")?;
-    if target_addr.is_ipv4() {
-        socket
-            .set_broadcast(true)
-            .context("enable SO_BROADCAST on WOL socket")?;
+        .collect();
+    if target_addrs.is_empty() {
+        bail!("no socket address resolved for WOL target {host}:{port}");
     }
-    let sent = socket
-        .send_to(&packet, target_addr)
-        .with_context(|| format!("send WOL packet to {target_addr}"))?;
-    Ok(sent)
+
+    send_wol_to_addrs(&packet, &target_addrs, |addr, data| {
+        let bind_addr = match addr {
+            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        };
+        let socket = UdpSocket::bind(bind_addr).context("bind UDP socket for WOL")?;
+        if addr.is_ipv4() {
+            socket
+                .set_broadcast(true)
+                .context("enable SO_BROADCAST on WOL socket")?;
+        }
+        socket
+            .send_to(data, addr)
+            .with_context(|| format!("send WOL packet to {addr}"))
+    })
+}
+
+fn send_wol_to_addrs(
+    packet: &[u8; WOL_PACKET_LEN],
+    addrs: &[SocketAddr],
+    mut send_one: impl FnMut(SocketAddr, &[u8]) -> Result<usize>,
+) -> Result<usize> {
+    let mut sent = None;
+    let mut last_error = None;
+    for &addr in addrs {
+        match send_one(addr, packet) {
+            Ok(bytes) => {
+                if sent.is_none() {
+                    sent = Some(bytes);
+                }
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+    if let Some(bytes) = sent {
+        Ok(bytes)
+    } else {
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no WOL target addresses")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_wol_tries_all_resolved_addresses_and_succeeds_if_any_succeeds() {
+        let packet = build_wol_packet("AA:BB:CC:DD:EE:FF").unwrap();
+        let addrs = vec![
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 9)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 9)),
+        ];
+        let mut attempted = Vec::new();
+        let sent = send_wol_to_addrs(&packet, &addrs, |addr, data| {
+            attempted.push(addr);
+            if addr.is_ipv6() {
+                bail!("ipv6 unreachable");
+            }
+            Ok(data.len())
+        })
+        .unwrap();
+        assert_eq!(sent, WOL_PACKET_LEN);
+        assert_eq!(attempted, addrs);
+    }
 }

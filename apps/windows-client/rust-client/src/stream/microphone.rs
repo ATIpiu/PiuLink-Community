@@ -103,7 +103,6 @@ fn share(
     let mut notify = Some(ready);
     let mut frame = FrameBuilder::new();
     let mut last_capture = Instant::now();
-    let mut last_mute_check = last_capture;
 
     while !stopped() {
         transport.pump()?;
@@ -111,10 +110,6 @@ fn share(
             if let Some(notify) = notify.take().filter(|_| !stopped()) {
                 notify(transport.take_device_name());
             }
-        }
-        if last_mute_check.elapsed() >= Duration::from_millis(500) {
-            capture.require_unmuted()?;
-            last_mute_check = Instant::now();
         }
         if capture.read(cancel, |bytes, silence, discontinuity| {
             if discontinuity {

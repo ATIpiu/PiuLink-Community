@@ -110,9 +110,19 @@ static BOOL PLMicWait(dispatch_semaphore_t signal) {
         else if (state == nw_connection_state_failed || state == nw_connection_state_cancelled) dispatch_semaphore_signal(ready);
     });
     nw_connection_start(c);
-    return PLMicWait(ready) && connected;
+    BOOL waited = PLMicWait(ready);
+    nw_connection_set_state_changed_handler(c, nil);
+    if (!(waited && connected)) { [self cancel]; return NO; }
+    return YES;
 }
-- (void)cancel { self.cancelled = YES; nw_connection_t c = self.connection; if (c) nw_connection_cancel(c); }
+- (void)cancel {
+    self.cancelled = YES;
+    nw_connection_t c = self.connection;
+    if (c) {
+        nw_connection_set_state_changed_handler(c, nil);
+        nw_connection_cancel(c);
+    }
+}
 - (void)dealloc { [self cancel]; }
 - (BOOL)write:(NSData *)data {
     nw_connection_t c = self.connection;

@@ -700,7 +700,10 @@ impl DisplayRestoreJournal {
         Ok(())
     }
 
-    pub fn repair_desktop(&self) -> Result<RepairDesktopReport> {
+    pub fn repair_desktop_with<F>(&self, mut runner: F) -> Result<RepairDesktopReport>
+    where
+        F: FnMut(&DisplayCommandPlan) -> Result<()>,
+    {
         let Some(entry) = self.load_pending() else {
             return Ok(RepairDesktopReport {
                 had_pending_journal: false,
@@ -712,14 +715,74 @@ impl DisplayRestoreJournal {
         };
         let session_id = entry.session_id.clone();
         let commands = entry.restore_commands.clone();
+        for cmd in &commands {
+            runner(cmd).with_context(|| {
+                format!(
+                    "display restore command failed (journal retained at {}): {} {}",
+                    self.path.display(),
+                    cmd.program,
+                    cmd.args.join(" ")
+                )
+            })?;
+        }
         self.clear()?;
         Ok(RepairDesktopReport {
             had_pending_journal: true,
             restored_session_id: Some(session_id.clone()),
             planned_commands: commands,
-            message: format!("Cleared pending display recovery journal for session {session_id}."),
+            message: format!(
+                "Restored desktop displays and cleared pending recovery journal for session {session_id}."
+            ),
         })
     }
+
+    pub fn repair_desktop_dry_run(&self) -> Result<RepairDesktopReport> {
+        let Some(entry) = self.load_pending() else {
+            return Ok(RepairDesktopReport {
+                had_pending_journal: false,
+                restored_session_id: None,
+                planned_commands: Vec::new(),
+                message: "No pending display recovery journal found; desktop state is clean."
+                    .to_string(),
+            });
+        };
+        let session_id = entry.session_id.clone();
+        let commands = entry.restore_commands.clone();
+        Ok(RepairDesktopReport {
+            had_pending_journal: true,
+            restored_session_id: Some(session_id.clone()),
+            planned_commands: commands,
+            message: format!(
+                "Dry run: pending display recovery journal for session {session_id} retained."
+            ),
+        })
+    }
+
+    pub fn repair_desktop(&self) -> Result<RepairDesktopReport> {
+        self.repair_desktop_with(execute_display_command)
+    }
+}
+
+fn execute_display_command(plan: &DisplayCommandPlan) -> Result<()> {
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&plan.args);
+    let output = run_command_with_timeout(cmd, DISPLAY_SUBPROCESS_TIMEOUT).ok_or_else(|| {
+        anyhow::anyhow!(
+            "failed to spawn or timed out running {} {}",
+            plan.program,
+            plan.args.join(" ")
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "{} exited with {}: {}",
+            plan.program,
+            output.status,
+            stderr.trim()
+        );
+    }
+    Ok(())
 }
 
 pub fn plan_restore_commands(

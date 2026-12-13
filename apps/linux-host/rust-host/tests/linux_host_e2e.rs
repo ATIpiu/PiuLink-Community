@@ -190,9 +190,33 @@ fn display_restore_journal_roundtrip_and_repair() {
     assert_eq!(journal.load_pending().unwrap().session_id, entry.session_id);
     assert_eq!(entry.restore_commands[0].program, "xrandr");
 
-    let report = journal.repair_desktop().unwrap();
+    // Dry-run reports planned commands without clearing the journal.
+    let dry = journal.repair_desktop_dry_run().unwrap();
+    assert!(dry.had_pending_journal);
+    assert!(!dry.planned_commands.is_empty());
+    assert!(journal.load_pending().is_some());
+
+    // Failed restore command MUST retain the journal on disk.
+    let err = journal
+        .repair_desktop_with(|_| anyhow::bail!("simulated xrandr failure"))
+        .unwrap_err();
+    assert!(err.to_string().contains("display restore command failed"));
+    assert!(journal.load_pending().is_some());
+
+    // Successful execution runs all commands and clears the journal.
+    let mut executed = Vec::new();
+    let report = journal
+        .repair_desktop_with(|plan| {
+            executed.push(plan.program.clone());
+            Ok(())
+        })
+        .unwrap();
     assert!(report.had_pending_journal);
-    assert_eq!(report.restored_session_id.as_deref(), Some(entry.session_id.as_str()));
+    assert_eq!(
+        report.restored_session_id.as_deref(),
+        Some(entry.session_id.as_str())
+    );
+    assert_eq!(executed, vec!["xrandr".to_string()]);
     assert!(!report.planned_commands.is_empty());
     assert!(journal.load_pending().is_none());
 
@@ -355,20 +379,43 @@ fn invite_lifecycle_enable_rotate_disable_and_service_validation() {
     let root = temp_root("invite");
     let mut store = HostStateStore::open(XdgPaths::from_root(root.clone())).unwrap();
 
+    assert_eq!(OFFICIAL_INVITE_SERVICE, "https://atipiu.org:8443/piulink/");
     assert_eq!(
         normalize_service_url("official").unwrap(),
         OFFICIAL_INVITE_SERVICE
     );
     assert_eq!(
         normalize_service_url("https://relay.example.com").unwrap(),
-        "https://relay.example.com/"
+        "https://relay.example.com/piulink/"
     );
+    assert_eq!(
+        normalize_service_url("https://relay.example.com/piulink").unwrap(),
+        "https://relay.example.com/piulink/"
+    );
+    assert!(normalize_service_url("https://relay.example.com/other").is_err());
     assert!(normalize_service_url("http://insecure.example.com").is_err());
+
+    // Official service invite link matches HostInvite.Parse format:
+    // https://atipiu.org:8443/piulink/join#<64-lower-hex>.<uuid-D>
+    let (official_link, _) = InviteManager::enable(&mut store).unwrap();
+    let official_frag = official_link
+        .strip_prefix("https://atipiu.org:8443/piulink/join#")
+        .expect("official invite link must start with official /piulink/join#");
+    let (room_hex, id_str) = official_frag
+        .split_once('.')
+        .expect("invite fragment must be <room>.<hostId>");
+    assert_eq!(room_hex.len(), 64);
+    assert!(room_hex
+        .chars()
+        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+    assert_eq!(id_str, store.host_id());
+    assert!(Uuid::parse_str(id_str).is_ok());
+    InviteManager::disable(&mut store).unwrap();
 
     InviteManager::set_service(&mut store, "https://relay.example.com").unwrap();
     let (link1, reg1) = InviteManager::enable(&mut store).unwrap();
-    assert!(link1.starts_with("piulink://invite?host="));
-    assert_eq!(reg1.service_url, "https://relay.example.com/");
+    assert!(link1.starts_with("https://relay.example.com/piulink/join#"));
+    assert_eq!(reg1.service_url, "https://relay.example.com/piulink/");
     assert_eq!(reg1.ttl_secs, 90);
 
     // Cannot change service while invite is active
@@ -513,7 +560,7 @@ fn cli_binary_e2e_status_doctor_displays_port_invite_repair_ssh() {
     assert!(inv_json["link"]
         .as_str()
         .unwrap()
-        .starts_with("piulink://invite?host="));
+        .starts_with("https://atipiu.org:8443/piulink/join#"));
     assert!(run_cli(&["invite", "rotate"]).status.success());
     assert!(run_cli(&["invite", "disable"]).status.success());
 
@@ -683,13 +730,21 @@ fn sanitization_and_ssh_dedup_and_comment_preservation() {
     assert!(normalize_service_url("https://relay.example.com/#frag").is_err());
     assert!(normalize_service_url("https://user@relay.example.com/").is_err());
     assert!(normalize_service_url("https://relay.example.com/a&b").is_err());
-    let link = piulink_linux_host::invite::format_invite_link(
+    assert!(piulink_linux_host::invite::format_invite_link(
         "AABB",
         "TOK",
         "https://relay.example.com/",
-        48989,
-    );
-    assert!(link.contains("service=https%3A%2F%2Frelay.example.com%2F"));
+    )
+    .is_err());
+    let host_uuid = "12345678-1234-4234-8234-123456789abc";
+    let link = piulink_linux_host::invite::format_invite_link(
+        host_uuid,
+        "TOK",
+        "https://relay.example.com/",
+    )
+    .unwrap();
+    assert!(link.starts_with("https://relay.example.com/piulink/join#"));
+    assert!(link.ends_with(&format!(".{host_uuid}")));
 
     // SSH key RFC 4253 inner type validation & fingerprint deduplication across comments
     // Key blob has inner type "ssh-ed25519" but outer claims "ssh-rsa"

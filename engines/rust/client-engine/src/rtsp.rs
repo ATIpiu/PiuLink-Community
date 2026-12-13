@@ -469,29 +469,38 @@ fn resolve_rtsp_peer(
     Ok((peer_addr, encrypted))
 }
 
-fn cleartext_rtsp_message_len(reply: &[u8]) -> io::Result<Option<usize>> {
+fn cleartext_rtsp_message_len(reply: &[u8], expect_body: bool) -> io::Result<Option<usize>> {
     let Some(pos) = reply.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Ok(None);
     };
     let header_end = pos + 4;
     let headers = std::str::from_utf8(&reply[..pos])
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid RTSP header"))?;
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut has_content_type = false;
     for line in headers.split("\r\n").skip(1) {
         if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("Content-Length") {
-                content_length = value.trim().parse::<usize>().map_err(|_| {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("Content-Length") {
+                content_length = Some(value.trim().parse::<usize>().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "Invalid RTSP Content-Length")
-                })?;
-                break;
+                })?);
+            } else if name.eq_ignore_ascii_case("Content-Type") {
+                has_content_type = true;
             }
         }
     }
-    let total = header_end
-        .checked_add(content_length)
-        .filter(|&len| len <= MAX_MESSAGE)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RTSP reply too large"))?;
-    Ok((reply.len() >= total).then_some(total))
+    if let Some(length) = content_length {
+        let total = header_end
+            .checked_add(length)
+            .filter(|&len| len <= MAX_MESSAGE)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RTSP reply too large"))?;
+        Ok((reply.len() >= total).then_some(total))
+    } else if expect_body || has_content_type || reply.len() > header_end {
+        Ok(None)
+    } else {
+        Ok(Some(header_end))
+    }
 }
 
 struct RtspClient<'a> {
@@ -566,7 +575,7 @@ impl RtspClient<'_> {
                 method == "DESCRIBE",
             )?
         } else {
-            self.exchange_tcp(message, body)?
+            self.exchange_tcp(message, body, method == "DESCRIBE")?
         };
         if resp.status != 200 {
             return Err(io::Error::other(format!(
@@ -577,7 +586,12 @@ impl RtspClient<'_> {
         Ok(resp)
     }
 
-    fn exchange_tcp(&mut self, mut message: Vec<u8>, body: &[u8]) -> io::Result<RtspResponse> {
+    fn exchange_tcp(
+        &mut self,
+        mut message: Vec<u8>,
+        body: &[u8],
+        expect_body: bool,
+    ) -> io::Result<RtspResponse> {
         let deadline = Instant::now() + EXCHANGE_TIMEOUT;
         message.extend_from_slice(body);
         if let Some(key) = self.key {
@@ -687,7 +701,7 @@ impl RtspClient<'_> {
                         break;
                     }
                 } else if self.key.is_none() {
-                    if let Some(total) = cleartext_rtsp_message_len(&reply)? {
+                    if let Some(total) = cleartext_rtsp_message_len(&reply, expect_body)? {
                         reply.truncate(total);
                         break;
                     }
@@ -1244,5 +1258,38 @@ mod tests {
         client.exchange("PLAY", "/", &[], &[]).unwrap();
         server.join().unwrap();
         assert_eq!(accepts.load(AtomicOrdering::SeqCst), 3);
+    }
+
+    #[test]
+    fn cleartext_rtsp_message_len_handles_content_length_describe_eof_and_bodyless_replies() {
+        // 1. Explicit Content-Length waits for full body and returns exact total length.
+        let partial = b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 5\r\n\r\nabc";
+        assert_eq!(cleartext_rtsp_message_len(partial, true).unwrap(), None);
+        let full = b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 5\r\n\r\nabcdeEXTRA";
+        assert_eq!(
+            cleartext_rtsp_message_len(full, true).unwrap(),
+            Some(full.len() - 5)
+        );
+
+        // 2. Missing Content-Length on DESCRIBE, Content-Type, or already-received body bytes returns None (read to EOF).
+        let describe_no_cl = b"RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n";
+        assert_eq!(
+            cleartext_rtsp_message_len(describe_no_cl, true).unwrap(),
+            None
+        );
+        let with_ct = b"RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: application/sdp\r\n\r\n";
+        assert_eq!(cleartext_rtsp_message_len(with_ct, false).unwrap(), None);
+        let with_trailing_body = b"RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\nv=0\r\n";
+        assert_eq!(
+            cleartext_rtsp_message_len(with_trailing_body, false).unwrap(),
+            None
+        );
+
+        // 3. Bodyless non-DESCRIBE reply without Content-Length or Content-Type completes at header_end.
+        let bodyless = b"RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: 123\r\n\r\n";
+        assert_eq!(
+            cleartext_rtsp_message_len(bodyless, false).unwrap(),
+            Some(bodyless.len())
+        );
     }
 }

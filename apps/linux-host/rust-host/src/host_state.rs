@@ -201,7 +201,7 @@ impl Default for InviteState {
     fn default() -> Self {
         Self {
             enabled: false,
-            service_url: "https://invite.piulink.app/".to_string(),
+            service_url: crate::invite::OFFICIAL_INVITE_SERVICE.to_string(),
             owner_token: None,
             last_link: None,
             warning_dismissed: false,
@@ -209,10 +209,16 @@ impl Default for InviteState {
     }
 }
 
+fn generate_host_id() -> String {
+    Uuid::new_v4().hyphenated().to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostStateData {
     pub version: u32,
+    #[serde(default = "generate_host_id")]
+    pub host_id: String,
     pub host_fingerprint: String,
     pub custom_port: Option<u16>,
     pub active_port: Option<u16>,
@@ -229,6 +235,7 @@ impl HostStateData {
     pub fn new_random() -> Self {
         Self {
             version: 1,
+            host_id: generate_host_id(),
             host_fingerprint: generate_host_fingerprint(),
             custom_port: None,
             active_port: None,
@@ -384,10 +391,28 @@ impl HostStateStore {
                 .and_then(|raw| serde_json::from_str::<HostStateData>(&raw).ok())
             {
                 Some(mut parsed) => {
-                    if crate::invite::normalize_service_url(&parsed.invite.service_url).is_err() {
+                    if parsed
+                        .invite
+                        .service_url
+                        .trim()
+                        .eq_ignore_ascii_case("https://invite.piulink.app/")
+                    {
                         parsed.invite.service_url =
                             crate::invite::OFFICIAL_INVITE_SERVICE.to_string();
                         needs_save = true;
+                    } else {
+                        match crate::invite::normalize_service_url(&parsed.invite.service_url) {
+                            Ok(norm) if norm != parsed.invite.service_url => {
+                                parsed.invite.service_url = norm;
+                                needs_save = true;
+                            }
+                            Err(_) => {
+                                parsed.invite.service_url =
+                                    crate::invite::OFFICIAL_INVITE_SERVICE.to_string();
+                                needs_save = true;
+                            }
+                            Ok(_) => {}
+                        }
                     }
                     parsed
                 }
@@ -405,6 +430,10 @@ impl HostStateStore {
             HostStateData::new_random()
         };
 
+        if Uuid::parse_str(&data.host_id).is_err() {
+            data.host_id = generate_host_id();
+            needs_save = true;
+        }
         if data.host_fingerprint != tls_identity.fingerprint {
             data.host_fingerprint = tls_identity.fingerprint.clone();
             needs_save = true;
@@ -448,6 +477,10 @@ impl HostStateStore {
 
     pub fn host_fingerprint(&self) -> &str {
         &self.data.host_fingerprint
+    }
+
+    pub fn host_id(&self) -> &str {
+        &self.data.host_id
     }
 
     pub fn set_custom_port(&mut self, port: Option<u16>) -> Result<()> {

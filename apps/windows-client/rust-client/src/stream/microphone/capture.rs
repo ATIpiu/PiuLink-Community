@@ -41,7 +41,6 @@ impl Drop for Apartment {
 pub(super) struct Source {
     client: IAudioClient,
     capture: IAudioCaptureClient,
-    volume: Option<IAudioEndpointVolume>,
     capacity: u32,
 }
 
@@ -87,14 +86,9 @@ impl Source {
             Ok(Self {
                 client,
                 capture,
-                volume,
                 capacity,
             })
         }
-    }
-
-    pub(super) fn require_unmuted(&self) -> Result<(), Failure> {
-        require_unmuted(self.volume.as_ref())
     }
 
     pub(super) fn read(

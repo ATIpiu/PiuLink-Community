@@ -479,6 +479,15 @@ fn run() -> Result<()> {
                 println!("{}", report.message);
             }
         }
+        ["repair-desktop", "--dry-run"] => {
+            let journal = DisplayRestoreJournal::new(paths.display_journal_file());
+            let report = journal.repair_desktop_dry_run()?;
+            if opts.json {
+                print_value(&report)?;
+            } else {
+                println!("{}", report.message);
+            }
+        }
         ["ssh"] | ["ssh", "list"] => {
             let auth_path = match opts.authorized_keys {
                 Some(p) => p,
