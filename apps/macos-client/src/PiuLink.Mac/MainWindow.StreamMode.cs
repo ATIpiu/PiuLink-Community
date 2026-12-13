@@ -73,6 +73,7 @@ public sealed partial class MainWindow
         private string micState = "off";
         private string micDetail = "正在确认主机虚拟麦克风。";
         private bool micAvailable;
+        private readonly bool autoMicrophoneOnDemand;
         private readonly string microphoneBackend;
         private CancellationTokenSource? activeMicrophone;
         private static string CaptureHelper => Path.Combine(DesktopPlatform.MacHelpers, "PiuLinkMicrophoneCapture");
@@ -111,6 +112,7 @@ public sealed partial class MainWindow
             this.control = control;
             this.lease = lease;
             this.receiverPid = receiverPid;
+            autoMicrophoneOnDemand = owner.ReadWebStreamExtras(hostId).AutoMicrophoneOnDemand;
             var profile = owner.saved.FirstOrDefault(h => h.Id == hostId)?.StreamSettings ?? StreamProfile.Default;
             autoBitrate = profile.AutoBitrate;
             bitrateKbps = profile.BitrateKbps;
@@ -158,6 +160,18 @@ public sealed partial class MainWindow
             if (disposed) return;
             micDetail = micAvailable ? "可将本机输入共享到主机虚拟麦克风。" : "主机未确认可用的虚拟麦克风，或本机缺少采集组件。";
             RefreshMicrophone();
+            if (micAvailable && autoMicrophoneOnDemand && !sessionToken.IsCancellationRequested)
+                Dispatcher.UIThread.Post(StartMicrophoneIfAvailable);
+        }
+
+        private void StartMicrophoneIfAvailable()
+        {
+            if (disposed || !micAvailable || activeMicrophone != null || sessionToken.IsCancellationRequested) return;
+            micState = "starting";
+            micDetail = "等待本机麦克风权限与主机音频回执。";
+            activeMicrophone = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+            RefreshMicrophone();
+            _ = ShareMicrophoneAsync(activeMicrophone);
         }
 
         private void RefreshMicrophone()

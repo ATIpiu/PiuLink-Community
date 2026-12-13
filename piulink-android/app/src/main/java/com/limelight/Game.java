@@ -1461,11 +1461,15 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
         // that case here too.
         if (isInMultiWindowMode) {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            decoderRenderer.notifyVideoBackground();
+            if (decoderRenderer != null) {
+                decoderRenderer.notifyVideoBackground();
+            }
         }
         else {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            decoderRenderer.notifyVideoForeground();
+            if (decoderRenderer != null) {
+                decoderRenderer.notifyVideoForeground();
+            }
         }
 
         // Correct the system UI visibility flags

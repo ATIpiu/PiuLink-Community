@@ -88,7 +88,7 @@ impl Producer {
             while let Some(stale) = queue.frames.pop_front() {
                 queue.dropped.add(stale);
             }
-            if !queue.waiting_for_key {
+            if !queue.waiting_for_key || frame.skipped_before != 0 {
                 queue.request_key = true;
             }
             queue.waiting_for_key = true;
@@ -206,6 +206,26 @@ mod tests {
         assert!(consumer.take_keyframe_request());
         producer.push(frame(5, true));
         assert_eq!(consumer.try_recv().unwrap().skipped_before, 3);
+    }
+
+    #[test]
+    fn oversized_idr_skip_while_waiting_for_key_rearms_keyframe_request() {
+        let (producer, consumer) = channel(2);
+        producer.push(frame(0, true));
+        assert_eq!(consumer.try_recv().unwrap().native_index, Some(0));
+        // Overflow queue so waiting_for_key becomes true and first IDR is requested.
+        producer.push(frame(1, false));
+        producer.push(frame(2, false));
+        producer.push(frame(3, false));
+        assert!(consumer.take_keyframe_request());
+        // Simulate an oversized IDR dropped by EncodedFrame::read (skipped_before = 1 on next P-frame).
+        let mut after_oversized_idr = frame(5, false);
+        after_oversized_idr.skipped_before = 1;
+        producer.push(after_oversized_idr);
+        assert!(
+            consumer.take_keyframe_request(),
+            "oversized IDR skip while waiting_for_key must re-arm keyframe request"
+        );
     }
 
     #[test]

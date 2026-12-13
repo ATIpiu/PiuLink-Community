@@ -284,6 +284,8 @@ public sealed class MoonlightQtCommandService
         process.StartInfo.Environment["PIULINK_DISPLAY_LEASE"] = displayLease;
         if (profile.HostGamepad is "ds5" or "ds4" or "x360") process.StartInfo.Environment["PIULINK_HOST_GAMEPAD"] = profile.HostGamepad;
         else process.StartInfo.Environment.Remove("PIULINK_HOST_GAMEPAD");
+        process.StartInfo.Environment["PIULINK_GAMEPAD_DEADZONE_PERCENT"] =
+            profile.GamepadDeadzonePercent.ToString(System.Globalization.CultureInfo.InvariantCulture);
         if (profile.ColorRange == "limited") process.StartInfo.Environment["COLOR_RANGE_OVERRIDE"] = "0";
         else if (profile.ColorRange == "full") process.StartInfo.Environment["COLOR_RANGE_OVERRIDE"] = "1";
         foreach (var argument in arguments)

@@ -356,6 +356,8 @@ typedef NS_ENUM(NSInteger, PiuLinkPillStyle) {
 @property(nonatomic, retain) NSTrackingArea* trackingArea;
 @end
 
+static void plRevealCursorForChrome();
+
 @implementation PiuLinkCapsuleButton
 
 - (instancetype)initWithFrame:(NSRect)frame title:(NSString*)title style:(PiuLinkPillStyle)style menuArrow:(BOOL)arrow {
@@ -415,7 +417,7 @@ typedef NS_ENUM(NSInteger, PiuLinkPillStyle) {
 - (void)mouseEntered:(NSEvent*)event {
     (void)event;
     _hovered = YES;
-    SDL_ShowCursor(SDL_ENABLE);
+    plRevealCursorForChrome();
     [self setNeedsDisplay:YES];
 }
 
@@ -749,11 +751,13 @@ typedef NS_ENUM(NSInteger, PiuLinkPillStyle) {
 @property(nonatomic, retain) NSTextField* preHostLabel;
 @property(nonatomic, retain) PiuLinkLoadingCardView* preLoadingCard;
 @property(nonatomic, retain) NSTimer* preAnimTimer;
+@property(nonatomic, assign) BOOL closingPreConnectProgrammatically;
 @property(nonatomic, assign) BOOL hasSavedPreFrame;
 @property(nonatomic, assign) NSRect savedPreFrame;
 
 @property(nonatomic, retain) id localMouseMonitor;
 @property(nonatomic, assign) PiuLinkCapsuleButton* activePressedButton;
+@property(nonatomic, assign) BOOL cursorRevealedByChrome;
 
 @property(nonatomic, assign) NSWindow* attachedWindow;
 @property(nonatomic, retain) PiuLinkChromeRootView* chromeRoot;
@@ -796,6 +800,8 @@ typedef NS_ENUM(NSInteger, PiuLinkPillStyle) {
 - (void)applyCompactMode:(BOOL)compact;
 - (void)applyFullscreenMode:(BOOL)fullscreen toggle:(BOOL)toggle;
 - (void)performImmediateDisconnect;
+- (void)revealCursorForChrome;
+- (void)restoreCursorAfterChromeIfNeeded;
 @end
 
 namespace {
@@ -1201,6 +1207,10 @@ void ipcLoop() {
     self.preHeaderCancelBtn = cancelHeaderBtn;
     self.preHostLabel = sub;
     self.preLoadingCard = card;
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onPreConnectWindowWillClose:)
+                                                 name:NSWindowWillCloseNotification
+                                               object:win];
     [self installLocalMouseMonitorIfNeeded];
 
     [NSApp activateIgnoringOtherApps:YES];
@@ -1234,16 +1244,49 @@ void ipcLoop() {
 }
 
 - (void)closePreConnectWindow {
+    [self.preAnimTimer invalidate];
+    self.preAnimTimer = nil;
     if (self.preConnectWindow) {
-        self.savedPreFrame = self.preConnectWindow.frame;
+        NSWindow* win = self.preConnectWindow;
+        [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                        name:NSWindowWillCloseNotification
+                                                      object:win];
+        self.savedPreFrame = win.frame;
         self.hasSavedPreFrame = YES;
-        [self.preConnectWindow orderOut:nil];
-        [self.preConnectWindow close];
+        self.closingPreConnectProgrammatically = YES;
+        [win orderOut:nil];
+        [win close];
+        self.closingPreConnectProgrammatically = NO;
         self.preConnectWindow = nil;
         self.preHeaderBar = nil;
         self.preHeaderCancelBtn = nil;
         self.preHostLabel = nil;
         self.preLoadingCard = nil;
+    }
+}
+
+- (void)onPreConnectWindowWillClose:(NSNotification*)note {
+    if (note.object != self.preConnectWindow || self.closingPreConnectProgrammatically) {
+        return;
+    }
+    NSWindow* win = self.preConnectWindow;
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:NSWindowWillCloseNotification
+                                                  object:win];
+    [self.preAnimTimer invalidate];
+    self.preAnimTimer = nil;
+    self.preConnectWindow = nil;
+    self.preHeaderBar = nil;
+    self.preHeaderCancelBtn = nil;
+    self.preHostLabel = nil;
+    self.preLoadingCard = nil;
+    if (!self.attachedWindow) {
+        pl_client_stream_controls_request_disconnect();
+        sendActionJson("disconnect", nil);
+        SDL_Event ev = {};
+        ev.type = SDL_QUIT;
+        SDL_PushEvent(&ev);
+        QCoreApplication::exit(0);
     }
 }
 
@@ -1848,15 +1891,19 @@ void ipcLoop() {
                 }
             }
             if (hitBtn != nil) {
-                SDL_ShowCursor(SDL_ENABLE);
+                [self revealCursorForChrome];
             } else if (evWin == self.attachedWindow && self.chromeRoot) {
                 NSPoint ptInRoot = [self.chromeRoot convertPoint:winPt fromView:nil];
-                if ((self.chromeRoot.headerBar && !self.chromeRoot.headerBar.isHidden &&
+                BOOL overChrome =
+                    (self.chromeRoot.headerBar && !self.chromeRoot.headerBar.isHidden &&
                      NSPointInRect(ptInRoot, self.chromeRoot.headerBar.frame)) ||
                     (self.chromeRoot.floatingCapsule && !self.chromeRoot.floatingCapsule.isHidden &&
                      self.chromeRoot.floatingCapsule.alphaValue > 0.15 &&
-                     NSPointInRect(ptInRoot, self.chromeRoot.floatingCapsule.frame))) {
-                    SDL_ShowCursor(SDL_ENABLE);
+                     NSPointInRect(ptInRoot, self.chromeRoot.floatingCapsule.frame));
+                if (overChrome) {
+                    [self revealCursorForChrome];
+                } else {
+                    [self restoreCursorAfterChromeIfNeeded];
                 }
             }
             if (type == NSEventTypeLeftMouseDragged && self.activePressedButton != nil) {
@@ -1907,17 +1954,42 @@ void ipcLoop() {
     }];
 }
 
+- (BOOL)wantsLocalCursorHidden {
+    if (self.menuCurrentlyOpen) return NO;
+    std::lock_guard<std::mutex> lock(gStateMutex);
+    return gUiState.hasFirstFrame && !gUiState.localCursor;
+}
+
+- (void)revealCursorForChrome {
+    if ([self wantsLocalCursorHidden]) {
+        self.cursorRevealedByChrome = YES;
+    }
+    SDL_ShowCursor(SDL_ENABLE);
+}
+
+- (void)restoreCursorAfterChromeIfNeeded {
+    if (!self.cursorRevealedByChrome) return;
+    self.cursorRevealedByChrome = NO;
+    if ([self wantsLocalCursorHidden]) {
+        SDL_ShowCursor(SDL_DISABLE);
+    }
+}
+
 - (void)noteMouseActivityAtX:(int)mx y:(int)my inSdlWindow:(SDL_Window*)sdlWindow {
     (void)mx;
     if (isHeadlessLoopbackMode() || !self.chromeRoot) return;
     if (gFullscreenActive.load(std::memory_order_relaxed) || gCompactActive.load(std::memory_order_relaxed)) {
         if (my <= 72) {
-            SDL_ShowCursor(SDL_ENABLE);
+            [self revealCursorForChrome];
             self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 3.5;
             [self layoutAndRefreshChrome];
+        } else {
+            [self restoreCursorAfterChromeIfNeeded];
         }
     } else if (my <= kHeaderHeightPt + 4) {
-        SDL_ShowCursor(SDL_ENABLE);
+        [self revealCursorForChrome];
+    } else {
+        [self restoreCursorAfterChromeIfNeeded];
     }
     (void)sdlWindow;
 }
@@ -1938,45 +2010,53 @@ void ipcLoop() {
     SDL_PushEvent(&ev);
 }
 
+- (void)applyCompactModeOnMainThread:(BOOL)compact animate:(BOOL)animate {
+    NSWindow* target = self.attachedWindow;
+    if (!target || compact == self.appliedCompactState) return;
+    if ((target.styleMask & NSWindowStyleMaskFullScreen) != 0 && compact) {
+        [target toggleFullScreen:nil];
+        return;
+    }
+    if (compact) {
+        self.savedStreamFrame = target.frame;
+        self.savedStreamLevel = target.level;
+        self.hasSavedStreamFrame = YES;
+        NSRect visible = target.screen ? target.screen.visibleFrame : [NSScreen mainScreen].visibleFrame;
+        CGFloat w = 420.0;
+        CGFloat videoH = std::max<CGFloat>(180.0, self.savedStreamFrame.size.height - kHeaderHeightPt);
+        CGFloat aspect = (self.savedStreamFrame.size.width > 0)
+            ? (videoH / self.savedStreamFrame.size.width)
+            : (9.0 / 16.0);
+        CGFloat h = std::round(std::max<CGFloat>(210.0, std::min<CGFloat>(340.0, w * aspect)));
+        NSRect pipFrame = NSMakeRect(NSMaxX(visible) - w - 20.0, NSMinY(visible) + 20.0, w, h);
+        self.appliedCompactState = YES;
+        gCompactActive.store(true, std::memory_order_release);
+        self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 4.5;
+        target.level = NSFloatingWindowLevel;
+        [target setFrame:pipFrame display:YES animate:animate];
+    } else {
+        self.appliedCompactState = NO;
+        gCompactActive.store(false, std::memory_order_release);
+        if (self.hasSavedStreamFrame) {
+            target.level = self.savedStreamLevel;
+            [target setFrame:self.savedStreamFrame display:YES animate:animate];
+        } else {
+            target.level = NSNormalWindowLevel;
+        }
+    }
+    [self layoutAndRefreshChrome];
+    [self triggerVideoViewportRecalc];
+}
+
 - (void)applyCompactMode:(BOOL)compact {
     if (isHeadlessLoopbackMode()) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSWindow* target = self.attachedWindow;
-        if (!target || compact == self.appliedCompactState) return;
-        if ((target.styleMask & NSWindowStyleMaskFullScreen) != 0 && compact) {
-            [target toggleFullScreen:nil];
-            return;
-        }
-        if (compact) {
-            self.savedStreamFrame = target.frame;
-            self.savedStreamLevel = target.level;
-            self.hasSavedStreamFrame = YES;
-            NSRect visible = target.screen ? target.screen.visibleFrame : [NSScreen mainScreen].visibleFrame;
-            CGFloat w = 420.0;
-            CGFloat videoH = std::max<CGFloat>(180.0, self.savedStreamFrame.size.height - kHeaderHeightPt);
-            CGFloat aspect = (self.savedStreamFrame.size.width > 0)
-                ? (videoH / self.savedStreamFrame.size.width)
-                : (9.0 / 16.0);
-            CGFloat h = std::round(std::max<CGFloat>(210.0, std::min<CGFloat>(340.0, w * aspect)));
-            NSRect pipFrame = NSMakeRect(NSMaxX(visible) - w - 20.0, NSMinY(visible) + 20.0, w, h);
-            self.appliedCompactState = YES;
-            gCompactActive.store(true, std::memory_order_release);
-            self.capsuleRevealUntil = CFAbsoluteTimeGetCurrent() + 4.5;
-            target.level = NSFloatingWindowLevel;
-            [target setFrame:pipFrame display:YES animate:YES];
-        } else {
-            self.appliedCompactState = NO;
-            gCompactActive.store(false, std::memory_order_release);
-            if (self.hasSavedStreamFrame) {
-                target.level = self.savedStreamLevel;
-                [target setFrame:self.savedStreamFrame display:YES animate:YES];
-            } else {
-                target.level = NSNormalWindowLevel;
-            }
-        }
-        [self layoutAndRefreshChrome];
-        [self triggerVideoViewportRecalc];
-    });
+    if ([NSThread isMainThread]) {
+        [self applyCompactModeOnMainThread:compact animate:YES];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self applyCompactModeOnMainThread:compact animate:YES];
+        });
+    }
 }
 
 - (void)applyFullscreenMode:(BOOL)fullscreen toggle:(BOOL)toggle {
@@ -1985,7 +2065,7 @@ void ipcLoop() {
         NSWindow* target = self.attachedWindow;
         if (!target) return;
         if (self.appliedCompactState) {
-            [self applyCompactMode:NO];
+            [self applyCompactModeOnMainThread:NO animate:NO];
         }
         BOOL isFs = (target.styleMask & NSWindowStyleMaskFullScreen) != 0;
         if (toggle || isFs != fullscreen) {
@@ -2471,6 +2551,10 @@ void piulinkMacNotifyMouseActivity(SDL_Window* window, int mouseX, int mouseY) {
     [[PiuLinkMacStreamBarController shared] noteMouseActivityAtX:mouseX y:mouseY inSdlWindow:window];
 }
 
+static void plRevealCursorForChrome() {
+    [[PiuLinkMacStreamBarController shared] revealCursorForChrome];
+}
+
 void piulinkMacNotifyFirstFrame(int width, int height, int fps, const char* codecName) {
     bool wasFirst = false;
     bool showLocal = false;
@@ -2488,6 +2572,13 @@ void piulinkMacNotifyFirstFrame(int width, int height, int fps, const char* code
     if (wasFirst && qgetenv("PIULINK_REPORT_LIVE_STREAM_MODE") == "1") {
         std::fputs("PIULINK_FIRST_FRAME\n", stdout);
         std::fflush(stdout);
+    }
+    if (wasFirst) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PiuLinkMacStreamBarController* ctrl = [PiuLinkMacStreamBarController shared];
+            [ctrl.preAnimTimer invalidate];
+            ctrl.preAnimTimer = nil;
+        });
     }
     if (wasFirst && showLocal) {
         applyEngineLocalCursor(true);

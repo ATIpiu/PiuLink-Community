@@ -149,12 +149,25 @@ pub fn play(
     let mut video_data = [0; 4096];
     let mut audio_data = [0; 4096];
     let mut text = None::<TextTransfer>;
+    struct HdrMetadataGuard;
+    impl Drop for HdrMetadataGuard {
+        fn drop(&mut self) {
+            crate::presentation::set_active_hdr10_metadata(None);
+        }
+    }
+    let _hdr_metadata_guard = HdrMetadataGuard;
     while !stopped.load(Ordering::Acquire) {
         hooks.service_presentation()?;
         if !control.service(|kind, payload| {
             if hdr && kind == HDR_STATUS {
                 if let Some(enabled) = payload.first() {
-                    host_hdr = Some(*enabled != 0);
+                    let active = *enabled != 0;
+                    host_hdr = Some(active);
+                    crate::presentation::set_active_hdr10_metadata(
+                        active
+                            .then(|| crate::presentation::Hdr10Metadata::from_hdr_status_payload(payload))
+                            .flatten(),
+                    );
                 }
             }
             hooks.control(kind, payload);

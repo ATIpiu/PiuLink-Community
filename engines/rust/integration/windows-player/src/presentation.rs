@@ -1,5 +1,5 @@
 use crate::d3d_video::hardware_device;
-use std::mem::ManuallyDrop;
+use std::{mem::ManuallyDrop, sync::Mutex};
 use windows::{
     core::{Error, Interface, Result},
     Win32::{
@@ -86,10 +86,100 @@ impl VideoColor {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Hdr10Metadata {
+    pub red_primary: [u16; 2],
+    pub green_primary: [u16; 2],
+    pub blue_primary: [u16; 2],
+    pub white_point: [u16; 2],
+    pub max_mastering_luminance: u32,
+    pub min_mastering_luminance: u32,
+    pub max_content_light_level: u16,
+    pub max_frame_average_light_level: u16,
+}
+
+impl Hdr10Metadata {
+    /// Parse the 27-byte `0x010e` HDR_STATUS payload (1-byte enabled flag + 13 little-endian u16 fields).
+    pub fn from_hdr_status_payload(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 27 || payload[0] == 0 {
+            return None;
+        }
+        let mut fields = [0u16; 13];
+        for (dst, chunk) in fields.iter_mut().zip(payload[1..27].chunks_exact(2)) {
+            *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+        }
+        if fields.iter().all(|&value| value == 0) {
+            return None;
+        }
+        let max_fall = if fields[11] != 0 {
+            fields[11]
+        } else {
+            fields[12]
+        };
+        Some(Self {
+            red_primary: [fields[0], fields[1]],
+            green_primary: [fields[2], fields[3]],
+            blue_primary: [fields[4], fields[5]],
+            white_point: [fields[6], fields[7]],
+            max_mastering_luminance: u32::from(fields[8]),
+            min_mastering_luminance: u32::from(fields[9]),
+            max_content_light_level: fields[10],
+            max_frame_average_light_level: max_fall,
+        })
+    }
+
+    fn to_dxgi(self) -> DXGI_HDR_METADATA_HDR10 {
+        DXGI_HDR_METADATA_HDR10 {
+            RedPrimary: self.red_primary,
+            GreenPrimary: self.green_primary,
+            BluePrimary: self.blue_primary,
+            WhitePoint: self.white_point,
+            MaxMasteringLuminance: self.max_mastering_luminance,
+            MinMasteringLuminance: self.min_mastering_luminance,
+            MaxContentLightLevel: self.max_content_light_level,
+            MaxFrameAverageLightLevel: self.max_frame_average_light_level,
+        }
+    }
+}
+
+static ACTIVE_HDR10_METADATA: Mutex<Option<Hdr10Metadata>> = Mutex::new(None);
+
+pub fn set_active_hdr10_metadata(metadata: Option<Hdr10Metadata>) {
+    if let Ok(mut slot) = ACTIVE_HDR10_METADATA.lock() {
+        *slot = metadata;
+    }
+}
+
+fn active_hdr10_metadata() -> Option<Hdr10Metadata> {
+    ACTIVE_HDR10_METADATA.lock().ok().and_then(|slot| *slot)
+}
+
+fn check_color_space_support_result(hdr: bool, result: Result<u32>) -> Result<()> {
+    match result {
+        Ok(support)
+            if support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 == 0 =>
+        {
+            Err(Error::from(DXGI_ERROR_UNSUPPORTED))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if !hdr && err.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn set_color_space_result(hdr: bool, result: Result<()>) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) if !hdr && err.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 pub struct D3dPresenter {
     window: HWND,
     color: VideoColor,
     inner: Option<PresenterInner>,
+    applied_hdr_metadata: Option<Hdr10Metadata>,
 }
 
 struct PresenterInner {
@@ -111,12 +201,14 @@ impl D3dPresenter {
             return Err(Error::from(E_INVALIDARG));
         }
         let inner = PresenterInner::new(window, size, color)?;
-        let presenter = Self {
+        let mut presenter = Self {
             window,
             color,
             inner: Some(inner),
+            applied_hdr_metadata: None,
         };
         presenter.configure_color_space()?;
+        presenter.sync_hdr_metadata();
         Ok(presenter)
     }
 
@@ -137,8 +229,10 @@ impl D3dPresenter {
             unsafe {
                 self.inner = Some(PresenterInner::new(self.window, target, self.color)?);
             }
+            self.applied_hdr_metadata = None;
             self.configure_color_space()?;
         }
+        self.sync_hdr_metadata();
         match self.present_inner(data, source, target, vsync) {
             Ok(()) => Ok(()),
             Err(err) if is_device_lost(err.code()) => {
@@ -147,7 +241,9 @@ impl D3dPresenter {
                     self.inner = None;
                     self.inner = Some(PresenterInner::new(self.window, target, self.color)?);
                 }
+                self.applied_hdr_metadata = None;
                 self.configure_color_space()?;
+                self.sync_hdr_metadata();
                 self.present_inner(data, source, target, vsync)
             }
             Err(err) => Err(err),
@@ -210,29 +306,49 @@ impl D3dPresenter {
         let Some(inner) = self.inner.as_ref() else {
             return Err(Error::from(E_UNEXPECTED));
         };
+        let hdr = inner.renderer.color.hdr();
         let (_, _, _, space) = inner.renderer.color.format();
         unsafe {
-            match inner.chain.CheckColorSpaceSupport(space) {
-                Ok(support)
-                    if support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 == 0 =>
-                {
-                    if inner.renderer.color.hdr() {
-                        return Ok(());
-                    }
-                    return Err(Error::from(DXGI_ERROR_UNSUPPORTED));
+            check_color_space_support_result(hdr, inner.chain.CheckColorSpaceSupport(space))?;
+            set_color_space_result(hdr, inner.chain.SetColorSpace1(space))?;
+            if hdr {
+                if let Some(meta) = active_hdr10_metadata() {
+                    apply_swapchain_hdr10_metadata(&inner.chain, meta);
                 }
-                Ok(_) => {}
-                Err(err) if err.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => return Ok(()),
-                Err(err) => return Err(err),
             }
-            match inner.chain.SetColorSpace1(space) {
-                Ok(()) => Ok(()),
-                Err(err) if err.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => Ok(()),
-                Err(_) if inner.renderer.color.hdr() => Ok(()),
-                Err(err) => Err(err),
-            }
+            Ok(())
         }
     }
+
+    fn sync_hdr_metadata(&mut self) {
+        if !self.color.hdr() {
+            return;
+        }
+        let Some(meta) = active_hdr10_metadata() else {
+            return;
+        };
+        if self.applied_hdr_metadata == Some(meta) {
+            return;
+        }
+        if let Some(inner) = self.inner.as_ref() {
+            unsafe {
+                apply_swapchain_hdr10_metadata(&inner.chain, meta);
+            }
+            self.applied_hdr_metadata = Some(meta);
+        }
+    }
+}
+
+unsafe fn apply_swapchain_hdr10_metadata(chain: &IDXGISwapChain3, metadata: Hdr10Metadata) {
+    let Ok(chain4) = chain.cast::<IDXGISwapChain4>() else {
+        return;
+    };
+    let dxgi_meta = metadata.to_dxgi();
+    let bytes = std::slice::from_raw_parts(
+        (&dxgi_meta as *const DXGI_HDR_METADATA_HDR10).cast::<u8>(),
+        std::mem::size_of::<DXGI_HDR_METADATA_HDR10>(),
+    );
+    let _ = chain4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes));
 }
 
 impl PresenterInner {
@@ -712,5 +828,59 @@ mod tests {
             gpu.context.Unmap(&staging, 0);
             result
         }
+    }
+
+    #[test]
+    fn hdr_color_space_rejects_sdr_display_and_set_failure() {
+        let unsupported = check_color_space_support_result(true, Ok(0));
+        assert_eq!(unsupported.unwrap_err().code(), DXGI_ERROR_UNSUPPORTED);
+
+        let set_failed = set_color_space_result(true, Err(Error::from(DXGI_ERROR_UNSUPPORTED)));
+        assert_eq!(set_failed.unwrap_err().code(), DXGI_ERROR_UNSUPPORTED);
+
+        let hdr_not_avail =
+            set_color_space_result(true, Err(Error::from(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE)));
+        assert_eq!(
+            hdr_not_avail.unwrap_err().code(),
+            DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+        );
+
+        // SDR path keeps tolerating DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.
+        assert!(
+            set_color_space_result(false, Err(Error::from(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE)))
+                .is_ok()
+        );
+        assert!(check_color_space_support_result(
+            true,
+            Ok(DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn parses_hdr10_status_payload_including_host_full_frame_fallback() {
+        assert_eq!(Hdr10Metadata::from_hdr_status_payload(&[0; 27]), None);
+        assert_eq!(Hdr10Metadata::from_hdr_status_payload(&[1; 10]), None);
+        let mut all_zero_enabled = [0u8; 27];
+        all_zero_enabled[0] = 1;
+        assert_eq!(Hdr10Metadata::from_hdr_status_payload(&all_zero_enabled), None);
+
+        let fields: [u16; 13] = [
+            35400, 14600, 8500, 39850, 6550, 2300, 15635, 16450, 1000, 500, 800, 0, 400,
+        ];
+        let mut payload = [0u8; 27];
+        payload[0] = 1;
+        for (chunk, value) in payload[1..].chunks_exact_mut(2).zip(fields) {
+            chunk.copy_from_slice(&value.to_le_bytes());
+        }
+        let parsed = Hdr10Metadata::from_hdr_status_payload(&payload).unwrap();
+        assert_eq!(parsed.red_primary, [35400, 14600]);
+        assert_eq!(parsed.green_primary, [8500, 39850]);
+        assert_eq!(parsed.blue_primary, [6550, 2300]);
+        assert_eq!(parsed.white_point, [15635, 16450]);
+        assert_eq!(parsed.max_mastering_luminance, 1000);
+        assert_eq!(parsed.min_mastering_luminance, 500);
+        assert_eq!(parsed.max_content_light_level, 800);
+        assert_eq!(parsed.max_frame_average_light_level, 400);
     }
 }

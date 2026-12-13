@@ -766,7 +766,7 @@ impl Capture {
         deadline: Option<Instant>,
         wake_idle_desktop: bool,
         feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
-        notify_hdr: impl FnOnce(Option<hdr::Metadata>) -> Result<()>,
+        mut notify_hdr: impl FnMut(Option<hdr::Metadata>) -> Result<()>,
     ) -> Result<(Self, crate::input::PointerTarget)> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Dxgi::{
@@ -881,8 +881,16 @@ impl Capture {
             m, &encoder_path()?, &ordered, deadline, wake_idle_desktop, secure_desktop, feeds,
         )?;
         eprintln!("Video capture output: {index}");
+        let effective_hdr = if matches!(capture.source, DesktopSource::Gdi { .. }) {
+            if m.control_v13 && metadata.is_some() {
+                let _ = notify_hdr(None);
+            }
+            None
+        } else {
+            metadata
+        };
         capture.output_id = output_id;
-        capture.hdr = metadata;
+        capture.hdr = effective_hdr;
         capture.secure_desktop = secure_desktop;
         Ok((
             capture,
@@ -1737,6 +1745,7 @@ pub fn stream(
     let mut capture = None;
     let mut capture_generation = 0;
     let mut first_sent = false;
+    let mut stall_idr_requested = false;
     let mut audio_socket = Some(audio);
     let mut sound = None;
     let mut connected = false;
@@ -2097,6 +2106,7 @@ pub fn stream(
                     if refresh.pending.is_some() && is_key {
                         refresh.pending.take();
                     }
+                    stall_idr_requested = false;
                     received_frame = Instant::now();
                     continue;
                 }
@@ -2116,7 +2126,18 @@ pub fn stream(
                     if capture.rate_request.is_none()
                         && received_frame.elapsed() >= Duration::from_secs(3)
                     {
-                        refresh.request(mode, capture);
+                        if capture.native_rate() && !stall_idr_requested {
+                            if let Some(pipe) = capture.child.stdin_mut() {
+                                refresh.request_native_idr(pipe);
+                                stall_idr_requested = true;
+                            } else {
+                                refresh.request(mode, capture);
+                            }
+                        } else if !stall_idr_requested
+                            || received_frame.elapsed() >= Duration::from_secs(5)
+                        {
+                            refresh.request(mode, capture);
+                        }
                     }
                     let timeout = Duration::from_secs(if secure_desktop_active() { 15 } else { 10 });
                     ensure!(

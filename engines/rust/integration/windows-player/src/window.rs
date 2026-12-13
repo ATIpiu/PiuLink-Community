@@ -1095,7 +1095,11 @@ unsafe fn wndproc_inner(
         WM_DPICHANGED => {
             state.chrome.replace(Some(std::rc::Rc::new(Chrome::new(window))));
             state.reset_surface_retry();
-            if let Some(next) = (lparam as *const RECT).as_ref() {
+            if let Some(next) = target_rect_for_dpi_change(
+                state.windowed.get().is_some(),
+                State::monitor_rect(window),
+                (lparam as *const RECT).as_ref().copied(),
+            ) {
                 SetWindowPos(
                     window,
                     null_mut(),
@@ -1109,6 +1113,9 @@ unsafe fn wndproc_inner(
         }
         windows_sys::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
             state.reset_surface_retry();
+            if state.windowed.get().is_some() {
+                state.fit_fullscreen_monitor(window);
+            }
             InvalidateRect(window, null(), 0);
         }
         WM_SIZE | WM_MOVE => {
@@ -2091,6 +2098,29 @@ impl State {
         self.update_pointer_lock(window);
     }
 
+    unsafe fn monitor_rect(window: HWND) -> Option<RECT> {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcMonitor)
+    }
+
+    unsafe fn fit_fullscreen_monitor(&self, window: HWND) {
+        if let Some(rect) = Self::monitor_rect(window) {
+            SetWindowPos(
+                window,
+                null_mut(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+
     fn reset_surface_retry(&self) {
         let mut retry = self.surface_retry.get();
         retry.reset();
@@ -2766,6 +2796,43 @@ mod codec_tests {
         retry.reset();
         assert!(!retry.is_permanently_unavailable());
         assert!(retry.can_attempt(now));
+    }
+
+    #[test]
+    fn fullscreen_dpi_change_uses_monitor_rect_instead_of_scaled_suggestion() {
+        let monitor = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let scaled_suggestion = RECT {
+            left: 1920,
+            top: 0,
+            right: 4480,
+            bottom: 1440,
+        };
+        let fs = target_rect_for_dpi_change(true, Some(monitor), Some(scaled_suggestion)).unwrap();
+        assert_eq!((fs.left, fs.top, fs.right, fs.bottom), (1920, 0, 3840, 1080));
+
+        let win =
+            target_rect_for_dpi_change(false, Some(monitor), Some(scaled_suggestion)).unwrap();
+        assert_eq!(
+            (win.left, win.top, win.right, win.bottom),
+            (1920, 0, 4480, 1440)
+        );
+    }
+}
+
+fn target_rect_for_dpi_change(
+    fullscreen: bool,
+    monitor_rect: Option<RECT>,
+    suggested: Option<RECT>,
+) -> Option<RECT> {
+    if fullscreen {
+        monitor_rect
+    } else {
+        suggested
     }
 }
 

@@ -108,6 +108,7 @@ public sealed partial class MainWindow : Window
     {
         this.repository = repository;
         this.useMatteWeb = useMatteWeb;
+        engine.Text = LoadSavedEnginePath();
         bool mac = OperatingSystem.IsMacOS();
         SyncMacThemeVariant();
         Classes.Add("matte-workspace");
@@ -1193,7 +1194,8 @@ public sealed partial class MainWindow : Window
             await using var linuxMic = OperatingSystem.IsLinux() ? new LinuxMicrophoneSession(this, companion, control, lease, bundledLinux, profile.HostMicrophone) : null;
             liveMode?.EnableSaving();
             if (canUseClipboard && control is not null && !string.IsNullOrEmpty(lease))
-                await WaitForStreamWithClipboardAsync(exit, companion.OpenClipboard(control, lease));
+                await WaitForStreamWithClipboardAsync(exit, companion.OpenClipboard(control, lease),
+                    ReadWebStreamExtras(host.Id).ClipboardPrivacyFilter);
             else await exit;
             receiverMayBeRunning = false;
             bool normalExit = process.ExitCode == 0 || userRequestedStreamDisconnect;
@@ -1232,7 +1234,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task WaitForStreamWithClipboardAsync(Task exit, HostCompanionClient.ClipboardChannel clipboard)
+    private async Task WaitForStreamWithClipboardAsync(Task exit, HostCompanionClient.ClipboardChannel clipboard, bool privacyFilter = false)
     {
         using (clipboard)
         using (var session = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token))
@@ -1245,7 +1247,7 @@ public sealed partial class MainWindow : Window
 
             async Task SynchronizeAsync()
             {
-                try { await MacStreamClipboard.RunAsync(clipboard, session.Token); }
+                try { await MacStreamClipboard.RunAsync(clipboard, session.Token, privacyFilter); }
                 catch (OperationCanceledException) when (session.IsCancellationRequested) { }
                 catch (Exception error) when (MacStreamClipboard.IsUnavailable(error))
                 {
@@ -1592,8 +1594,64 @@ public sealed partial class MainWindow : Window
         });
         if (closed || files.Count != 1 || !files[0].Path.IsFile) return;
         engine.Text = files[0].Path.LocalPath;
+        SaveCustomEnginePath(engine.Text);
         status.Text = $"已选择{EngineName}：{Path.GetFileName(engine.Text)}。";
         RefreshWebMatte();
+    }
+
+    private string CustomEnginePathFile => Path.Combine(Path.GetDirectoryName(repository.FilePath)!, "engine-path.txt");
+
+    internal string CurrentEnginePathForTests => engine.Text ?? "";
+
+    internal void SetCustomEnginePathForTests(string? path)
+    {
+        engine.Text = string.IsNullOrWhiteSpace(path) ? DesktopPlatform.FindEngine() : path.Trim();
+        SaveCustomEnginePath(path);
+    }
+
+    private string LoadSavedEnginePath()
+    {
+        try
+        {
+            if (File.Exists(CustomEnginePathFile))
+            {
+                var savedPath = File.ReadAllText(CustomEnginePathFile).Trim();
+                if (!string.IsNullOrEmpty(savedPath) && Path.IsPathFullyQualified(savedPath) && File.Exists(savedPath))
+                    return savedPath;
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        return DesktopPlatform.FindEngine();
+    }
+
+    private void SaveCustomEnginePath(string? value)
+    {
+        var trimmed = value?.Trim() ?? "";
+        var path = CustomEnginePathFile;
+        var defaultPath = DesktopPlatform.FindEngine();
+        try
+        {
+            if (string.IsNullOrEmpty(trimmed) || string.Equals(trimmed, defaultPath, StringComparison.Ordinal))
+            {
+                if (File.Exists(path)) File.Delete(path);
+                return;
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var temporary = path + "-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllText(temporary, trimmed);
+                File.Move(temporary, path, overwrite: true);
+            }
+            finally
+            {
+                try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            _ = LocalLog.WriteAsync("Could not save the custom engine path.");
+        }
     }
 
     private bool SelectHostDisplay(string? id)

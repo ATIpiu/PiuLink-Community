@@ -518,6 +518,7 @@ public sealed partial class MainWindow
                     return;
                 case "reset-engine":
                     engine.Text = DesktopPlatform.FindEngine();
+                    SaveCustomEnginePath(null);
                     status.Text = "已恢复默认接收器路径。";
                     return;
                 case "refresh-displays":
@@ -913,7 +914,10 @@ public sealed partial class MainWindow
             SelectHostDisplay(displayIdProp.GetString());
         if (draft.TryGetProperty("enginePath", out var engineProp) && engineProp.ValueKind == JsonValueKind.String &&
             engineProp.GetString() is { Length: <= 1024 } engineText)
+        {
             engine.Text = engineText.Trim();
+            SaveCustomEnginePath(engine.Text);
+        }
         next.Validate();
         ApplyStreamSettings(next);
         var nextExtras = currentExtras with

@@ -20,7 +20,7 @@ if (Environment.GetEnvironmentVariable("PIULINK_TEST_PROTECTED_SIGNER") is { } s
 if (args.Length > 2 && args[0] == "stream" &&
     Environment.GetEnvironmentVariable("PIULINK_TEST_EXTERNAL_LEASE_RECORD") is { } leaseRecord)
 {
-    await File.WriteAllTextAsync(leaseRecord, $"{args[^2]}|{Environment.GetEnvironmentVariable("PIULINK_DISPLAY_LEASE")}");
+    await File.WriteAllTextAsync(leaseRecord, $"{args[^2]}|{Environment.GetEnvironmentVariable("PIULINK_DISPLAY_LEASE")}|{Environment.GetEnvironmentVariable("PIULINK_GAMEPAD_DEADZONE_PERCENT")}");
     return 0;
 }
 
@@ -260,17 +260,17 @@ static async Task TestExternalDisplayLease()
     {
         var receiver = new MoonlightQtCommandService(Path.Combine(AppContext.BaseDirectory,
             "PiuLink.Client.Core.Tests" + (OperatingSystem.IsWindows() ? ".exe" : "")));
-        foreach (var (target, value, expected) in new[]
+        foreach (var (target, value, expected, deadzone) in new[]
         {
-            (endpoint, lease, lease),
-            (alternate, "", ""),
-            (alternate, (string?)null, legacy)
+            (endpoint, lease, lease, 7),
+            (alternate, "", "", 15),
+            (alternate, (string?)null, legacy, 0)
         })
         {
-            using var child = receiver.LaunchExternalStream(target, "Desktop", StreamProfile.Default, value);
+            using var child = receiver.LaunchExternalStream(target, "Desktop", StreamProfile.Default with { GamepadDeadzonePercent = deadzone }, value);
             await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
             Equal(0, child.ExitCode);
-            Equal($"{target.MoonlightTarget}|{expected}", await File.ReadAllTextAsync(result));
+            Equal($"{target.MoonlightTarget}|{expected}|{deadzone}", await File.ReadAllTextAsync(result));
         }
     }
     finally

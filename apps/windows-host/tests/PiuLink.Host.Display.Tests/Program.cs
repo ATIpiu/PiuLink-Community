@@ -524,6 +524,55 @@ Require(PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(true, "Aborted", 
 }
 Console.WriteLine("PASS speaker restoration waits for HDMI/DP re-enumeration and distinguishes retryable vs absent");
 
+// WindowPlacementService maximized gather/restore & VerifyPendingRestores regression tests:
+{
+    Require(WindowPlacementService.PlacementShowCommandsForMove(WindowPlacementService.SwShowMaximized)
+            .SequenceEqual([WindowPlacementService.SwShowNormal, WindowPlacementService.SwShowMaximized]),
+        "Moving or restoring a maximized window must transition through SW_SHOWNORMAL -> SW_SHOWMAXIMIZED");
+    Require(WindowPlacementService.PlacementShowCommandsForMove(WindowPlacementService.SwShowNormal)
+            .SequenceEqual([WindowPlacementService.SwShowNormal]) &&
+            WindowPlacementService.PlacementShowCommandsForMove(WindowPlacementService.SwShowMinimized)
+            .SequenceEqual([WindowPlacementService.SwShowMinimized]),
+        "Non-maximized windows must keep their single show command");
+
+    var normalRect = new WindowPlacementService.NativeRect(100, 100, 1100, 700);
+    var target4kBounds = new System.Drawing.Rectangle(0, 0, 3840, 2160);
+    var target4kWork = new System.Drawing.Rectangle(0, 0, 3840, 2112);
+    var target1080pBounds = new System.Drawing.Rectangle(3840, 0, 1920, 1080);
+    var target1080pWork = new System.Drawing.Rectangle(3840, 0, 1920, 1040);
+
+    // Properly maximized on 4K target (including standard 8px DWM frame overhang).
+    Require(WindowPlacementService.IsRestoredPlacementSatisfied(
+            normalRect, normalRect, WindowPlacementService.SwShowMaximized,
+            new WindowPlacementService.NativeRect(-8, -8, 3848, 2120), target4kBounds, target4kWork),
+        "Properly maximized window on target monitor must pass verification");
+
+    // Maximized window still stuck on streaming 1080p monitor even though NormalPosition already matches.
+    Require(!WindowPlacementService.IsRestoredPlacementSatisfied(
+            normalRect, normalRect, WindowPlacementService.SwShowMaximized,
+            new WindowPlacementService.NativeRect(3832, -8, 5768, 1048), target4kBounds, target4kWork),
+        "Maximized window stuck on wrong monitor must fail verification even if NormalPosition matches");
+
+    // 4K maximized window overflowing onto 1080p monitor (previous SwpNoSize bug).
+    Require(!WindowPlacementService.IsRestoredPlacementSatisfied(
+            normalRect, normalRect, WindowPlacementService.SwShowMaximized,
+            new WindowPlacementService.NativeRect(3832, -8, 7688, 2120), target1080pBounds, target1080pWork),
+        "4K maximized window overflowing on 1080p monitor must fail verification");
+
+    // 1080p maximized window shrunken in a 4K monitor corner.
+    Require(!WindowPlacementService.IsRestoredPlacementSatisfied(
+            normalRect, normalRect, WindowPlacementService.SwShowMaximized,
+            new WindowPlacementService.NativeRect(0, 0, 1920, 1040), target4kBounds, target4kWork),
+        "1080p maximized window shrunken on 4K monitor must fail verification");
+
+    // Normal window still passes when NormalPosition matches.
+    Require(WindowPlacementService.IsRestoredPlacementSatisfied(
+            normalRect, normalRect, WindowPlacementService.SwShowNormal,
+            null, target4kBounds, target4kWork),
+        "Normal restored window must pass when NormalPosition matches");
+}
+Console.WriteLine("PASS maximized window gather/restore transition and visible-rect verification");
+
 internal static class DpiProbe
 {
     [DllImport("user32.dll")]

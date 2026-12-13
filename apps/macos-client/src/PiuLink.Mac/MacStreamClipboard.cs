@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using PiuLink.Client.Core.Models;
 using PiuLink.Client.Core.Networking;
 using PiuLink.Client.Core.Streaming;
@@ -51,7 +52,7 @@ internal static class MacStreamClipboard
         }
     }
 
-    internal static async Task RunAsync(HostCompanionClient.ClipboardChannel channel, CancellationToken token)
+    internal static async Task RunAsync(HostCompanionClient.ClipboardChannel channel, CancellationToken token, bool privacyFilter = false)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(550));
         var started = Stopwatch.StartNew();
@@ -69,8 +70,23 @@ internal static class MacStreamClipboard
         var local = await ExchangeAsync(null, null, token) ?? throw new IOException("无法读取 Mac 剪贴板状态。");
         var sync = new StreamClipboardSync(local.Sequence, remote!.Sequence);
         while (await timer.WaitForNextTickAsync(token))
-            await sync.PollAsync((sequence, text, ct) => ExchangeAsync(sequence, text, ct), channel.ExchangeAsync, token);
+        {
+            await sync.PollAsync(async (sequence, text, ct) =>
+            {
+                var snapshot = await ExchangeAsync(sequence, text, ct);
+                if (snapshot is not null && text is null && privacyFilter && ShouldBlockSensitiveClipboard(snapshot.Text))
+                    return snapshot with { Text = null };
+                return snapshot;
+            }, channel.ExchangeAsync, token);
+        }
     }
+
+    private static readonly Regex SensitiveSecretPattern = new(
+        @"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|piulink://|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\bsk-[A-Za-z0-9_-]{20,}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b)",
+        RegexOptions.Compiled);
+
+    internal static bool ShouldBlockSensitiveClipboard(string? text) =>
+        !string.IsNullOrWhiteSpace(text) && SensitiveSecretPattern.IsMatch(text);
 
     private static async Task<Snapshot?> ExchangeAsync(uint? sequence, string? text, CancellationToken token)
     {

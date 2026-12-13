@@ -742,6 +742,40 @@ internal static class Program
             }
         }
         finally { window.Close(); }
+
+        var engineRepoDir = Path.Combine(directory, "engine-path-persist");
+        Directory.CreateDirectory(engineRepoDir);
+        var fakeEngine = Path.Combine(engineRepoDir, "custom-receiver");
+        File.WriteAllText(fakeEngine, "stub");
+        var engineRepo = new JsonHostRepository(Path.Combine(engineRepoDir, "hosts.json"));
+        var writerWindow = new MainWindow(engineRepo);
+        try
+        {
+            writerWindow.SetCustomEnginePathForTests(fakeEngine);
+            Check(writerWindow.CurrentEnginePathForTests == fakeEngine, "custom engine path updates in memory");
+        }
+        finally { writerWindow.Close(); }
+        var restoredWindow = new MainWindow(engineRepo);
+        try
+        {
+            Check(restoredWindow.CurrentEnginePathForTests == fakeEngine, "custom engine path persists across restarts");
+        }
+        finally { restoredWindow.Close(); }
+        File.Delete(fakeEngine);
+        var fallbackWindow = new MainWindow(engineRepo);
+        try
+        {
+            Check(fallbackWindow.CurrentEnginePathForTests == DesktopPlatform.FindEngine(),
+                "missing custom engine path falls back to the default bundled engine");
+        }
+        finally { fallbackWindow.Close(); }
+
+        Check(MacStreamClipboard.ShouldBlockSensitiveClipboard("-----BEGIN OPENSSH PRIVATE KEY-----\nabc") &&
+              MacStreamClipboard.ShouldBlockSensitiveClipboard("piulink://invite/abc123") &&
+              MacStreamClipboard.ShouldBlockSensitiveClipboard("token: ghp_1234567890abcdefghij123456") &&
+              MacStreamClipboard.ShouldBlockSensitiveClipboard("AKIAIOSFODNN7EXAMPLE") &&
+              !MacStreamClipboard.ShouldBlockSensitiveClipboard("Hello from PiuLink remote desktop"),
+            "Mac clipboard privacy filter blocks sensitive secrets while allowing normal text");
     }
 
     private sealed class UnidentifiedCaptureResponse : HttpMessageHandler

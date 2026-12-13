@@ -9,12 +9,12 @@ internal sealed record WindowMoveResult(int Moved, int AlreadyOnTarget, int Fail
 internal static class WindowPlacementService
 {
     private const uint GwOwner = 4;
-    private const uint SwpNoSize = 0x0001;
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
     private const uint SwpAsyncWindowPos = 0x4000;
-    private const int SwShowMinimized = 2;
-    private const int SwShowMaximized = 3;
+    internal const int SwShowNormal = 1;
+    internal const int SwShowMinimized = 2;
+    internal const int SwShowMaximized = 3;
 
     internal readonly record struct PlacementMonitor(string Source, string? TargetPath, System.Drawing.Rectangle WorkArea);
 
@@ -170,7 +170,7 @@ internal static class WindowPlacementService
                 placement.ShowCommand = current.ShowCommand;
                 placement.Flags = (placement.Flags & ~2) | (current.Flags & 2);
                 placement.Flags |= 4; // WPF_ASYNCWINDOWPLACEMENT: never hang on another app.
-                if (SetWindowPlacement(saved.Handle, ref placement))
+                if (ApplyWindowPlacement(saved.Handle, placement))
                 {
                     moved++;
                     PendingRestores[saved.Handle] = new(saved, placement, 1, now + 500);
@@ -220,15 +220,24 @@ internal static class WindowPlacementService
             // A failed CCD read is different from a completed read without this target.
             if (targets is null && saved.Monitor.TargetPath is not null &&
                 now - pending.RetryAfter < DesktopRecoveryTracker.MonitorReturnGraceMilliseconds) continue;
-            if (FindRecordedMonitor(saved.Monitor, monitors, targets) is null)
+            var originalMonitor = FindRecordedMonitor(saved.Monitor, monitors, targets);
+            if (originalMonitor is null)
             {
                 PendingRestores.Remove(entry.Key);
                 failed++;
                 continue;
             }
             var current = new WindowPlacement { Length = Marshal.SizeOf<WindowPlacement>() };
+            NativeRect? visibleRect = GetWindowRect(saved.Handle, out var rect) ? rect : null;
             if (GetWindowPlacement(saved.Handle, ref current) &&
-                PlacementMatches(current.NormalPosition, pending.Placement.NormalPosition, 3))
+                IsRestoredPlacementSatisfied(
+                    current.NormalPosition,
+                    pending.Placement.NormalPosition,
+                    current.ShowCommand,
+                    visibleRect,
+                    originalMonitor.Bounds,
+                    originalMonitor.WorkingArea,
+                    3))
             {
                 PendingRestores.Remove(entry.Key);
                 continue;
@@ -241,7 +250,7 @@ internal static class WindowPlacementService
                 continue;
             }
             var placement = pending.Placement;
-            if (SetWindowPlacement(saved.Handle, ref placement))
+            if (ApplyWindowPlacement(saved.Handle, placement))
             {
                 PendingRestores[entry.Key] = pending with { Attempts = pending.Attempts + 1, RetryAfter = now + 500 };
                 retried++;
@@ -260,6 +269,47 @@ internal static class WindowPlacementService
         Math.Abs(actual.Top - expected.Top) <= tolerance &&
         Math.Abs(actual.Right - expected.Right) <= tolerance &&
         Math.Abs(actual.Bottom - expected.Bottom) <= tolerance;
+
+    // On Windows, calling SetWindowPlacement(SW_SHOWMAXIMIZED) on an already-maximized window
+    // only updates rcNormalPosition without moving or resizing the maximized frame to the new
+    // monitor. Transitioning through SW_SHOWNORMAL -> SW_SHOWMAXIMIZED (both async) moves the
+    // window onto the target monitor and lets Windows compute the target's exact work area/DPI.
+    internal static int[] PlacementShowCommandsForMove(int showCommand) =>
+        showCommand == SwShowMaximized ? [SwShowNormal, SwShowMaximized] : [showCommand];
+
+    internal static bool IsRestoredPlacementSatisfied(
+        NativeRect actualNormal,
+        NativeRect expectedNormal,
+        int actualShowCommand,
+        NativeRect? actualVisibleRect,
+        System.Drawing.Rectangle targetBounds,
+        System.Drawing.Rectangle targetWorkArea,
+        int tolerance = 3)
+    {
+        if (!PlacementMatches(actualNormal, expectedNormal, tolerance)) return false;
+        if (actualShowCommand != SwShowMaximized) return true;
+        if (actualVisibleRect is not { } visible) return false;
+        var centerX = visible.Left + (visible.Right - visible.Left) / 2;
+        var centerY = visible.Top + (visible.Bottom - visible.Top) / 2;
+        if (!targetBounds.Contains(centerX, centerY)) return false;
+        var width = visible.Right - visible.Left;
+        var height = visible.Bottom - visible.Top;
+        // Allow standard DWM maximized border overhang (+8px per edge) and minor rounding.
+        return width >= targetWorkArea.Width - 24 && width <= targetWorkArea.Width + 32 &&
+               height >= targetWorkArea.Height - 24 && height <= targetWorkArea.Height + 32;
+    }
+
+    private static bool ApplyWindowPlacement(IntPtr window, WindowPlacement placement)
+    {
+        placement.Flags |= 4; // WPF_ASYNCWINDOWPLACEMENT: never hang on another app.
+        foreach (var showCommand in PlacementShowCommandsForMove(placement.ShowCommand))
+        {
+            var step = placement;
+            step.ShowCommand = showCommand;
+            if (!SetWindowPlacement(window, ref step)) return false;
+        }
+        return true;
+    }
 
     public static void ResetStreamLayout()
     {
@@ -575,19 +625,7 @@ internal static class WindowPlacementService
         if (placement.ShowCommand == SwShowMaximized)
         {
             placement.NormalPosition = ScreenToPlacement(window, translated, target);
-            if (!SetWindowPlacement(window, ref placement))
-            {
-                return false;
-            }
-
-            return SetWindowPos(
-                window,
-                IntPtr.Zero,
-                targetArea.Left,
-                targetArea.Top,
-                0,
-                0,
-                SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpAsyncWindowPos);
+            return ApplyWindowPlacement(window, placement);
         }
 
         return SetWindowPos(
