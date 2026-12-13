@@ -151,6 +151,12 @@ def gamepad_profile_entitlements(profile):
 
 def sign_host(bundle, identity, gamepad_profile, hardened_runtime=False):
     if gamepad_profile is None:
+        if hardened_runtime:
+            with tempfile.TemporaryDirectory(prefix="piulink-host-sign-") as staging:
+                entitlement_file = Path(staging) / "host.entitlements"
+                entitlement_file.write_bytes(plistlib.dumps({"com.apple.security.device.audio-input": True}))
+                sign(bundle, identity, "--entitlements", entitlement_file, hardened_runtime=hardened_runtime)
+            return
         sign(bundle, identity, hardened_runtime=hardened_runtime)
         return
     profile_path, profile, entitlements = gamepad_profile
@@ -158,7 +164,10 @@ def sign_host(bundle, identity, gamepad_profile, hardened_runtime=False):
     with tempfile.TemporaryDirectory(prefix="piulink-host-sign-") as staging:
         staging = Path(staging)
         entitlement_file = staging / "host.entitlements"
-        entitlement_file.write_bytes(plistlib.dumps(entitlements))
+        merged = dict(entitlements)
+        if hardened_runtime:
+            merged["com.apple.security.device.audio-input"] = True
+        entitlement_file.write_bytes(plistlib.dumps(merged))
         sign(bundle, identity, "--entitlements", entitlement_file, hardened_runtime=hardened_runtime)
         certificate_prefix = staging / "signing-cert"
         run("codesign", "-d", f"--extract-certificates={certificate_prefix}", bundle)
@@ -271,7 +280,14 @@ def build_host(bundle, version, arch, cargo_output, identity, gamepad_profile, p
         run("xcrun", "lipo", executable, "-verify_arch", arch)
     for binary_item in (host, directory_transfer, audio, clipboard, microphone):
         strip_macho_debug(binary_item)
-    sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture", hardened_runtime=hardened_runtime)
+    if hardened_runtime:
+        with tempfile.TemporaryDirectory(prefix="piulink-audio-sign-") as audio_stage:
+            audio_ent = Path(audio_stage) / "audio.entitlements"
+            audio_ent.write_bytes(plistlib.dumps({"com.apple.security.device.audio-input": True}))
+            sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture",
+                 "--entitlements", audio_ent, hardened_runtime=hardened_runtime)
+    else:
+        sign(audio, identity, "--identifier", "labs.atipiu.piulink.mac.audio-capture", hardened_runtime=hardened_runtime)
     if opus_archive is not None:
         opus = binaries / "libPiuLinkOpus.dylib"
         exports = ("encoder_create", "encoder_ctl", "encode_float", "encoder_destroy", "packet_pad")
@@ -395,7 +411,7 @@ def main():
     check_receiver(receiver, [RUNTIMES[rid] for rid in runtimes])
     for rid in runtimes:
         arch = RUNTIMES[rid]
-        hardened_runtime = args.hardened_runtime or (args.sign_identity != "-")
+        hardened_runtime = args.hardened_runtime or (args.sign_identity != "-" and not args.app_store)
         bundle_id = args.bundle_id
         signature_label = "appstore" if args.app_store else ("unsigned" if args.sign_identity == "-" else "signed")
         archive = output / f"PiuLink-Mac-{version}-{rid}-{signature_label}.zip"
@@ -407,9 +423,10 @@ def main():
             stage = Path(staging)
             bundle = stage / "PiuLink.app"
             binaries = bundle / "Contents/MacOS"
+            frameworks = bundle / "Contents/Frameworks"
             helpers = bundle / "Contents/Helpers"
             resources = bundle / "Contents/Resources"
-            for directory in (binaries, helpers, resources):
+            for directory in (binaries, frameworks, helpers, resources):
                 directory.mkdir(parents=True, exist_ok=True)
             app_entitlements = None
             child_entitlements = None
@@ -420,8 +437,8 @@ def main():
                     "com.apple.security.network.server": True,
                     "com.apple.security.files.user-selected.read-write": True,
                     "com.apple.security.device.audio-input": True,
+                    "com.apple.security.device.microphone": True,
                     "com.apple.security.cs.allow-jit": True,
-                    "com.apple.security.cs.allow-unsigned-executable-memory": True,
                 })
                 child_entitlements = write_entitlements(stage / "PiuLinkHelper.entitlements", {
                     "com.apple.security.app-sandbox": True,
@@ -443,7 +460,7 @@ def main():
             run(*publish_cmd)
             run("xcrun", "lipo", binaries / "PiuLink.Mac", "-verify_arch", arch)
             give_apphost_build_uuid(binaries / "PiuLink.Mac")
-            matte_webview = helpers / "PiuLinkMatteWebView.dylib"
+            matte_webview = frameworks / "PiuLinkMatteWebView.dylib"
             (binaries / matte_webview.name).rename(matte_webview)
             run("xcrun", "lipo", matte_webview, "-verify_arch", arch)
             strip_macho_debug(matte_webview)
@@ -485,8 +502,16 @@ def main():
                 shutil.copy2(args.provisioning_profile.resolve(strict=True),
                              bundle / "Contents/embedded.provisionprofile")
             shutil.copy2(INSTALLERS.parent / "README.md", resources)
+            privacy_manifest = ROOT / "apps/ios-client/PrivacyInfo.xcprivacy"
+            if privacy_manifest.is_file():
+                shutil.copy2(privacy_manifest, resources / "PrivacyInfo.xcprivacy")
             receiver_copy = helpers / "PiuLinkStream.app"
             run("ditto", receiver, receiver_copy)
+            receiver_info_path = receiver_copy / "Contents/Info.plist"
+            if receiver_info_path.is_file():
+                receiver_info = plistlib.loads(receiver_info_path.read_bytes())
+                receiver_info["CFBundleIdentifier"] = f"{bundle_id}.stream"
+                receiver_info_path.write_bytes(plistlib.dumps(receiver_info, sort_keys=False))
             prune_qt_bloat(receiver_copy)
             thin_and_strip_macho(receiver_copy, arch)
             if args.app_store or hardened_runtime:

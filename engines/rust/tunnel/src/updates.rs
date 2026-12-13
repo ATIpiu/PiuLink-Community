@@ -281,6 +281,48 @@ fn release_path(origin: &str, r: &Release) -> String {
     format!("{origin}{}/{}", r.tag, r.name)
 }
 
+fn channel_extension_allowed(channel: &str, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if channel.starts_with("mac-") {
+        lower.ends_with(".dmg")
+    } else if channel == "ios-client" {
+        lower.ends_with(".ipa")
+    } else if channel.starts_with("win-") {
+        lower.ends_with(".exe") || lower.ends_with(".msi")
+    } else if channel.starts_with("linux-") {
+        lower.ends_with(".deb") || lower.ends_with(".appimage") || lower.ends_with(".tar.gz")
+    } else if channel.starts_with("android-") {
+        lower.ends_with(".apk")
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_quarantine(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let name = c"com.apple.quarantine";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let value = format!("0081;{now:08x};PiuLink;");
+    unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        );
+    }
+}
+
 fn check_catalog(origin: &str, channel: &str, installed: [u32; 3]) -> Result<Option<Release>, String> {
     let data = read_url(&format!("{origin}channels.json"), 256 << 10)?;
     let catalog: HashMap<String, Release> =
@@ -292,8 +334,11 @@ fn check_catalog(origin: &str, channel: &str, installed: [u32; 3]) -> Result<Opt
     let Some(candidate) = parse_version(&r.version) else {
         return Err("invalid release version".into());
     };
+    let expected_tag = format!("v{}", r.version.trim_start_matches('v'));
     if !safe_name(&r.tag)
+        || r.tag != expected_tag
         || !safe_name(&r.name)
+        || !channel_extension_allowed(channel, &r.name)
         || !valid_hash(&r.sha256)
         || !valid_hash(&r.map_sha256)
         || r.bytes < 1
@@ -542,6 +587,8 @@ fn prepare_from(
         if digest_file(&tmp_path).as_deref() != Some(r.sha256.as_str()) {
             return Err((true, "installer SHA-256 mismatch".into()));
         }
+        #[cfg(target_os = "macos")]
+        apply_macos_quarantine(&tmp_path);
         if let Err(e) = fs::rename(&tmp_path, &target) {
             if digest_file(&target).as_deref() != Some(r.sha256.as_str()) {
                 return Err((false, e.to_string()));

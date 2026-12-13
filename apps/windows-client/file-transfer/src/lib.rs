@@ -15,6 +15,9 @@ pub use directory::{
 
 pub mod virtual_drag;
 
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as UnixOpenOptionsExt;
+
 #[cfg(windows)]
 use std::os::windows::{
     ffi::{OsStrExt, OsStringExt},
@@ -168,12 +171,17 @@ impl Inbox {
         if !(1..=512).contains(&name.len()) || expected > MAXIMUM_BYTES {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        if !fs::symlink_metadata(&folder)?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid file inbox"));
+        }
         let folder = fs::canonicalize(folder)?;
         let temporary = folder.join(format!(".piulink-{}.tmp", Uuid::new_v4().simple()));
         let mut open = OpenOptions::new();
         open.write(true).create_new(true);
         #[cfg(windows)]
         open.share_mode(0);
+        #[cfg(unix)]
+        open.mode(0o600);
         let file = open.open(&temporary)?;
         Ok(Self {
             folder,
@@ -279,7 +287,9 @@ fn existing_digest(
     #[cfg(windows)]
     open.share_mode(1)
         .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    let mut file = open.open(path)?;
+    #[cfg(target_os = "macos")]
+    open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = open.open(path)?;
     let opened = file.metadata()?;
     if !opened.is_file() || opened.len() != size {
         return Ok(None);
@@ -289,11 +299,17 @@ fn existing_digest(
         return Ok(None);
     }
     let mut hash = Sha256::new();
+    let mut reader = file.take(size.saturating_add(1));
     let mut bytes = [0; MAXIMUM_CHUNK];
+    let mut examined = 0u64;
     while alive() {
-        let count = file.read(&mut bytes)?;
+        let count = reader.read(&mut bytes)?;
         if count == 0 {
-            return Ok(Some(hash.finalize()));
+            return Ok((examined == size).then(|| hash.finalize()));
+        }
+        examined = examined.saturating_add(count as u64);
+        if examined > size {
+            return Ok(None);
         }
         hash.update(&bytes[..count]);
     }

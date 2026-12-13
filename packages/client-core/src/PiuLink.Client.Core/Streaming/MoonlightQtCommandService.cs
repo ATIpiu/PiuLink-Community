@@ -152,10 +152,10 @@ public sealed class MoonlightQtCommandService
 
     // Stock Moonlight.app supports Qt command-line options but has no PiuLink telemetry pipe.
     public Process LaunchExternalStream(HostEndpoint endpoint, string app, StreamProfile profile, string? displayLease = null,
-        bool reportLiveStreamMode = false, bool preferSharedRustClient = false) =>
+        bool reportLiveStreamMode = false, bool preferSharedRustClient = false, string? streamIpcPath = null) =>
         StartInteractiveProcess(MoonlightCommandBuilder.Stream(endpoint, app, profile, integratedEngine: false), null, profile, endpoint,
             AutoCodecPolicy.Decide(endpoint, profile), displayLease ?? GameStreamHttpClient.PreparedRequests.GetValueOrDefault(endpoint.Host, ""),
-            reportLiveStreamMode: reportLiveStreamMode, preferSharedRustClient: preferSharedRustClient);
+            reportLiveStreamMode: reportLiveStreamMode, preferSharedRustClient: preferSharedRustClient, streamIpcPath: streamIpcPath);
 
     public async Task<MoonlightCommandResult> ExecuteAsync(
         IReadOnlyList<string> arguments,
@@ -250,7 +250,8 @@ public sealed class MoonlightQtCommandService
 
     private Process StartInteractiveProcess(IReadOnlyList<string> arguments, string? enginePipeName, StreamProfile profile,
         HostEndpoint endpoint, AutoCodecDecision codecPolicy, string displayLease,
-        bool sessionDisplayControl = false, bool reportLiveStreamMode = false, bool preferSharedRustClient = false)
+        bool sessionDisplayControl = false, bool reportLiveStreamMode = false, bool preferSharedRustClient = false,
+        string? streamIpcPath = null)
     {
         var process = new Process
         {
@@ -265,6 +266,8 @@ public sealed class MoonlightQtCommandService
         };
         if (reportLiveStreamMode) process.StartInfo.Environment[ReportLiveStreamModeVariable] = "1";
         else process.StartInfo.Environment.Remove(ReportLiveStreamModeVariable);
+        if (!string.IsNullOrEmpty(streamIpcPath)) process.StartInfo.Environment["PIULINK_STREAM_IPC"] = streamIpcPath;
+        else process.StartInfo.Environment.Remove("PIULINK_STREAM_IPC");
         if (preferSharedRustClient) process.StartInfo.Environment["PIULINK_MAC_RUST_CLIENT"] = "1";
         else process.StartInfo.Environment.Remove("PIULINK_MAC_RUST_CLIENT");
         process.StartInfo.Environment["PIULINK_QT_HEADLESS"] = "1";

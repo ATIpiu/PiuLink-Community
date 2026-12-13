@@ -112,7 +112,6 @@ void *PiuLinkMatteCreateWithLifecycle(const char *markup, MatteMessage callback,
     configuration.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
     [configuration.userContentController addScriptMessageHandler:controller name:@"piulink"];
     PLMatteWebView *view = [[PLMatteWebView alloc] initWithFrame:NSZeroRect configuration:configuration];
-    [view setValue:@NO forKey:@"drawsBackground"];
     if (@available(macOS 12.0, *)) {
         view.underPageBackgroundColor = NSColor.clearColor;
     }

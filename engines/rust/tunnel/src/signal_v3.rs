@@ -414,6 +414,14 @@ pub struct SignalV3Client {
     stopping: Arc<AtomicBool>,
 }
 
+impl Drop for SignalV3Client {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.ticket.zeroize();
+        self.key.zeroize();
+    }
+}
+
 impl SignalV3Client {
     pub fn new(
         transport: Arc<dyn SignalTransport>,

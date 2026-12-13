@@ -1,3 +1,125 @@
+diff --git a/Limelight/Crypto/CryptoManager.m b/Limelight/Crypto/CryptoManager.m
+index ee1daa8..5553d60 100644
+--- a/Limelight/Crypto/CryptoManager.m
++++ b/Limelight/Crypto/CryptoManager.m
+@@ -8,6 +8,7 @@
+ 
+ #import "CryptoManager.h"
+ #import "mkcert.h"
++#import <Security/Security.h>
+ 
+ #include <openssl/sha.h>
+ #include <openssl/x509.h>
+@@ -174,25 +175,100 @@ - (NSData *)signData:(NSData *)data withKey:(NSData *)key {
+     return signedData;
+ }
+ 
+++ (NSDictionary*) keychainQueryForItem:(NSString*)item {
++    return @{
++        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
++        (__bridge id)kSecAttrService: @"labs.atipiu.piulink.client.identity",
++        (__bridge id)kSecAttrAccount: item ?: @"",
++    };
++}
++
+++ (NSString*) legacyDocumentsPathForItem:(NSString*)item {
++    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
++    NSString *documentsDirectory = [paths firstObject];
++    return documentsDirectory ? [documentsDirectory stringByAppendingPathComponent:item] : nil;
++}
++
+++ (NSString*) fallbackProtectedPathForItem:(NSString*)item {
++    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
++    NSString *supportDir = [[paths firstObject] stringByAppendingPathComponent:@"PiuLinkIdentity"];
++    if (!supportDir) return nil;
++    NSFileManager *fm = [NSFileManager defaultManager];
++    [fm createDirectoryAtPath:supportDir withIntermediateDirectories:YES attributes:nil error:nil];
++    NSURL *dirUrl = [NSURL fileURLWithPath:supportDir isDirectory:YES];
++    [dirUrl setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
++    return [supportDir stringByAppendingPathComponent:item];
++}
++
+ + (NSData*) readCryptoObject:(NSString*)item {
++    if (!item.length) return nil;
++    NSMutableDictionary *query = [[self keychainQueryForItem:item] mutableCopy];
++    query[(__bridge id)kSecReturnData] = @YES;
++    CFTypeRef value = NULL;
++    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &value);
++    NSData *keychainData = CFBridgingRelease(value);
++    if (status == errSecSuccess && keychainData.length) {
++        return keychainData;
++    }
+ #if TARGET_OS_TV
+-    return [[NSUserDefaults standardUserDefaults] dataForKey:item];
++    NSData *legacy = [[NSUserDefaults standardUserDefaults] dataForKey:item];
++    if (legacy.length) {
++        [self writeCryptoObject:item data:legacy];
++        return legacy;
++    }
+ #else
+-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+-    NSString *documentsDirectory = [paths objectAtIndex:0];
+-    NSString *file = [documentsDirectory stringByAppendingPathComponent:item];
+-    return [NSData dataWithContentsOfFile:file];
++    NSString *legacyPath = [self legacyDocumentsPathForItem:item];
++    NSData *legacy = legacyPath ? [NSData dataWithContentsOfFile:legacyPath] : nil;
++    if (legacy.length) {
++        [self writeCryptoObject:item data:legacy];
++        return legacy;
++    }
++    NSString *fallbackPath = [self fallbackProtectedPathForItem:item];
++    if (fallbackPath) {
++        NSData *fallback = [NSData dataWithContentsOfFile:fallbackPath];
++        if (fallback.length) return fallback;
++    }
+ #endif
++    return nil;
+ }
+ 
+ + (void) writeCryptoObject:(NSString*)item data:(NSData*)data {
++    if (!item.length || !data.length) return;
++    NSDictionary *query = [self keychainQueryForItem:item];
++    NSDictionary *fields = @{
++        (__bridge id)kSecValueData: data,
++        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
++    };
++    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)fields);
++    if (status == errSecItemNotFound) {
++        NSMutableDictionary *addItem = [query mutableCopy];
++        [addItem addEntriesFromDictionary:fields];
++        status = SecItemAdd((__bridge CFDictionaryRef)addItem, NULL);
++    }
++    if (status == errSecSuccess) {
++#if TARGET_OS_TV
++        [[NSUserDefaults standardUserDefaults] removeObjectForKey:item];
++#else
++        NSString *legacyPath = [self legacyDocumentsPathForItem:item];
++        if (legacyPath) [[NSFileManager defaultManager] removeItemAtPath:legacyPath error:nil];
++        NSString *fallbackPath = [self fallbackProtectedPathForItem:item];
++        if (fallbackPath) [[NSFileManager defaultManager] removeItemAtPath:fallbackPath error:nil];
++#endif
++        return;
++    }
+ #if TARGET_OS_TV
+     [[NSUserDefaults standardUserDefaults] setObject:data forKey:item];
+ #else
+-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+-    NSString *documentsDirectory = [paths objectAtIndex:0];
+-    NSString *file = [documentsDirectory stringByAppendingPathComponent:item];
+-    [data writeToFile:file atomically:NO];
++    NSString *fallbackPath = [self fallbackProtectedPathForItem:item];
++    if (fallbackPath) {
++        [data writeToFile:fallbackPath
++                  options:NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication
++                    error:nil];
++        NSURL *fileUrl = [NSURL fileURLWithPath:fallbackPath];
++        [fileUrl setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
++        NSString *legacyPath = [self legacyDocumentsPathForItem:item];
++        if (legacyPath) [[NSFileManager defaultManager] removeItemAtPath:legacyPath error:nil];
++    }
+ #endif
+ }
+ 
 diff --git a/Limelight/Input/ControllerSupport.m b/Limelight/Input/ControllerSupport.m
 index f70231b..6dc3ca3 100644
 --- a/Limelight/Input/ControllerSupport.m
@@ -435,7 +557,7 @@ index b69c04a..21caeaf 100644
  
  - (BOOL)canBecomeFirstResponder {
 diff --git a/Limelight/Network/DiscoveryManager.m b/Limelight/Network/DiscoveryManager.m
-index 7bd0bb6..5f01b1c 100644
+index 7bd0bb6..f423fcf 100644
 --- a/Limelight/Network/DiscoveryManager.m
 +++ b/Limelight/Network/DiscoveryManager.m
 @@ -15,6 +15,27 @@
@@ -466,15 +588,24 @@ index 7bd0bb6..5f01b1c 100644
  #endif
  #import "CryptoManager.h"
  #import "HttpManager.h"
-@@ -50,6 +71,7 @@ + (NSString*)savedLink:(NSString*)uuid {
-     return status == errSecItemNotFound ? [NSUserDefaults.standardUserDefaults stringForKey:[self storageKey:uuid]] : nil;
+@@ -47,9 +68,15 @@ + (NSString*)savedLink:(NSString*)uuid {
+     OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &value);
+     NSData *data = CFBridgingRelease(value);
+     if (status == errSecSuccess) return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+-    return status == errSecItemNotFound ? [NSUserDefaults.standardUserDefaults stringForKey:[self storageKey:uuid]] : nil;
++    if (status == errSecItemNotFound) {
++        NSString *legacy = [NSUserDefaults.standardUserDefaults stringForKey:[self storageKey:uuid]];
++        if (legacy.length) [self saveLink:legacy uuid:uuid];
++        return legacy;
++    }
++    return nil;
  }
  + (BOOL)saveLink:(NSString*)link uuid:(NSString*)uuid {
 +    if (!uuid.length) return NO;
      NSDictionary *query = [self linkQuery:uuid];
      if (!link) {
          SecItemDelete((__bridge CFDictionaryRef)query);
-@@ -82,10 +104,20 @@ + (NSString*)hostID:(NSString*)link {
+@@ -82,10 +109,20 @@ + (NSString*)hostID:(NSString*)link {
  #endif
  }
  + (NSString*)punch:(NSString*)link pin:(NSData*)pin errorText:(NSString**)message {
@@ -496,7 +627,7 @@ index 7bd0bb6..5f01b1c 100644
  #if !TARGET_OS_TV
      MobileAccessInvite *invite = MobileParseAccessInvite(link, NULL);
      if (!invite.hostID.length) return nil;
-@@ -94,58 +126,127 @@ + (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt
+@@ -94,58 +131,127 @@ + (NSString*)punch:(NSString*)link pin:(NSData*)pin attempt:(NSProgress*)attempt
                                               @"此邀请仅用于局域网直连。");
          return nil;
      }
@@ -650,7 +781,7 @@ index 7bd0bb6..5f01b1c 100644
  #endif
  }
  
-@@ -161,6 +262,16 @@ + (void)completeAttempt:(NSProgress *)attempt {
+@@ -161,6 +267,16 @@ + (void)completeAttempt:(NSProgress *)attempt {
  - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task willPerformHTTPRedirection:(NSHTTPURLResponse*)response
            newRequest:(NSURLRequest*)request completionHandler:(void (^)(NSURLRequest*))completionHandler { completionHandler(nil); }
  #if !TARGET_OS_TV
@@ -667,7 +798,7 @@ index 7bd0bb6..5f01b1c 100644
  + (uint16_t)fileTransferPortForHost:(NSString *)uuid {
      @synchronized (self) {
          if (!uuid.length || ![directSession alive]) return 0;
-@@ -224,11 +335,16 @@ + (BOOL)isLANOnly:(NSString *)link {
+@@ -224,11 +340,16 @@ + (BOOL)isLANOnly:(NSString *)link {
      }] resume];
      dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
      [session invalidateAndCancel];
@@ -687,7 +818,7 @@ index 7bd0bb6..5f01b1c 100644
      for (NSString* ip in ips) {
          if (![ip isKindOfClass:NSString.class]) continue;
          struct in_addr v4;
-@@ -252,13 +368,16 @@ + (BOOL)isLANOnly:(NSString *)link {
+@@ -252,13 +373,16 @@ + (BOOL)isLANOnly:(NSString *)link {
  #endif
          }
      }
@@ -705,7 +836,7 @@ index 7bd0bb6..5f01b1c 100644
      id<DiscoveryCallback> _callback;
      MDNSManager* _mdnsMan;
      NSOperationQueue* _opQueue;
-@@ -275,7 +394,7 @@ - (id)initWithHosts:(NSArray *)hosts andCallback:(id<DiscoveryCallback>)callback
+@@ -275,7 +399,7 @@ - (id)initWithHosts:(NSArray *)hosts andCallback:(id<DiscoveryCallback>)callback
      _callback = callback;
      shouldDiscover = NO;
      _hostQueue = [NSMutableArray array];
@@ -714,15 +845,71 @@ index 7bd0bb6..5f01b1c 100644
      for (TemporaryHost* host in hosts)
      {
          [self addHostToDiscovery:host];
-@@ -434,6 +553,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -325,15 +449,36 @@ + (BOOL) isProhibitedAddress:(NSString*)address {
+     struct addrinfo hints;
+     struct addrinfo* result;
+     int err;
+-    if (!address.length || [address containsString:@":"]) return NO;
++    if (!address.length) return NO;
++    NSString *clean = address;
++    if ([clean hasPrefix:@"["] && [clean hasSuffix:@"]"] && clean.length > 2) {
++        clean = [clean substringWithRange:NSMakeRange(1, clean.length - 2)];
++    }
++    NSRange scopeIdx = [clean rangeOfString:@"%"];
++    if (scopeIdx.location != NSNotFound) {
++        clean = [clean substringToIndex:scopeIdx.location];
++    }
++    if ([clean containsString:@":"]) {
++        struct in6_addr addr6;
++        if (inet_pton(AF_INET6, [clean UTF8String], &addr6) == 1) {
++            if (IN6_IS_ADDR_V4MAPPED(&addr6)) {
++                uint32_t v4 = 0;
++                memcpy(&v4, &addr6.s6_addr[12], sizeof(v4));
++                return ![DiscoveryManager isAddressLAN:v4];
++            }
++            if (IN6_IS_ADDR_LINKLOCAL(&addr6) || IN6_IS_ADDR_LOOPBACK(&addr6) || (addr6.s6_addr[0] & 0xfe) == 0xfc) {
++                return NO;
++            }
++            return YES;
++        }
++        return YES;
++    }
+ 
+     // We're explicitly using AF_INET here because we don't want to
+     // ever receive a synthesized IPv6 address here, even on NAT64.
+-    // IPv6 addresses are not restricted here because we cannot easily
+-    // tell whether they are local or not.
+     memset(&hints, 0, sizeof(hints));
+     hints.ai_family = AF_INET;
+-    err = getaddrinfo([address UTF8String], NULL, &hints, &result);
++    err = getaddrinfo([clean UTF8String], NULL, &hints, &result);
+     if (err != 0 || result == NULL) {
+         Log(LOG_W, @"getaddrinfo(%@) failed: %d", address, err);
+         return NO;
+@@ -415,6 +560,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+ #else
+     BOOL lanOnly = NO;
+ #endif
++    BOOL punchedTunnel = NO;
+     ServerInfoResponse* serverInfoResponse = nil;
+     if (expected) {
+         NSString *error = nil;
+@@ -434,9 +580,13 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
              hostAddress = [self findAddressMatchingHostID:expected addresses:resolved.array serverInfo:&serverInfoResponse];
          }
          if (!hostAddress) {
 +            error = nil;
              TemporaryHost* known = [self getHostInDiscovery:expected];
              hostAddress = [PiuLinkInvite punch:invitation pin:known.serverCert attempt:attempt errorText:&error];
-             if (hostAddress) serverInfoResponse = [self getServerInfoResponseForAddress:hostAddress];
-@@ -445,7 +565,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+-            if (hostAddress) serverInfoResponse = [self getServerInfoResponseForAddress:hostAddress];
++            if (hostAddress) {
++                punchedTunnel = YES;
++                serverInfoResponse = [self getServerInfoResponseForAddress:hostAddress];
++            }
+             NSString *found = [[serverInfoResponse getStringTag:TAG_UNIQUE_ID] trim];
+             if (!hostAddress || ![serverInfoResponse isStatusOk] || !found.length ||
+                 [expected caseInsensitiveCompare:found] != NSOrderedSame) {
+@@ -445,7 +595,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
                      else [PiuLinkInvite closeForHost:expected];
                  }
  #if !TARGET_OS_TV
@@ -731,7 +918,16 @@ index 7bd0bb6..5f01b1c 100644
                      callback(nil, PLClientText(
                          @"The invited host did not respond at its local addresses, and the remote connection also failed. Connect to the same network as the host or ask for a fresh invite.",
                          @"邀请中的局域网地址没有返回匹配的主机，远程连接也未成功。请连接到与主机相同的网络，或请对方生成新邀请。"));
-@@ -501,7 +621,10 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -489,7 +639,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+ #endif
+     BOOL standardLanIPv4 = standardPort && inet_pton(AF_INET, networkAddress.UTF8String, &numericAddress) == 1 &&
+         [DiscoveryManager isAddressLAN:numericAddress.s_addr];
+-    NSString* prohibitedAddressMessage = [NSString stringWithFormat: @"Moonlight only supports adding PCs on your local network on %s.",
++    NSString* prohibitedAddressMessage = [NSString stringWithFormat: @"PiuLink only supports adding PCs on your local network on %s.",
+     #if TARGET_OS_TV
+                                    "tvOS"
+     #else
+@@ -501,7 +651,10 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
      TemporaryHost* host = nil;
      if ([serverInfoResponse isStatusOk] && [[serverInfoResponse getStringTag:TAG_UNIQUE_ID] trim].length) {
          host = [[TemporaryHost alloc] init];
@@ -743,7 +939,39 @@ index 7bd0bb6..5f01b1c 100644
          host.state = StateOnline;
          [serverInfoResponse populateHost:host];
          if (hostID.length && (!host.uuid.length || [hostID caseInsensitiveCompare:host.uuid] != NSOrderedSame)) {
-@@ -616,7 +739,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+@@ -529,9 +682,11 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+             // Enforce LAN restriction for App Store Guideline 4.2.7a
+             if (prohibitedAddress) {
+                 // We have a prohibited address. This might be because the user specified their WAN address
+-                // instead of their LAN address. If that's the case, we'll try their LAN address and if we
+-                // can reach it through that address, we'll allow it.
+-                ServerInfoResponse* lanInfo = [self getServerInfoResponseForAddress:host.localAddress];
++                // instead of their LAN address. Validate that host.localAddress is itself a non-prohibited
++                // LAN address before probing it.
++                NSString *lanHostAddr = [Utils addressPortStringToAddress:host.localAddress];
++                ServerInfoResponse* lanInfo = (lanHostAddr.length && ![DiscoveryManager isProhibitedAddress:lanHostAddr])
++                    ? [self getServerInfoResponseForAddress:host.localAddress] : nil;
+                 if ([lanInfo isStatusOk]) {
+                     TemporaryHost* lanHost = [[TemporaryHost alloc] init];
+                     [lanInfo populateHost:lanHost];
+@@ -551,11 +706,15 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+                 }
+             }
+             else {
+-                // It's an RFC 1918 IPv4 address or IPv6 address which counts as LAN
++                // It's an RFC 1918 IPv4 address or local IPv6 address which counts as LAN
+                 prohibitedAddress = NO;
+             }
+             
+             if (prohibitedAddress) {
++                if (punchedTunnel) {
++                    if (attempt) [PiuLinkInvite closeForAttempt:attempt];
++                    else [PiuLinkInvite closeForHost:host.uuid];
++                }
+                 callback(nil, prohibitedAddressMessage);
+                 return;
+             }
+@@ -616,7 +775,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
  
  #if !TARGET_OS_TV
  - (BOOL)canRecoverLANRouteForHost:(TemporaryHost *)host {
@@ -752,7 +980,7 @@ index 7bd0bb6..5f01b1c 100644
      NSString *route = host.activeAddress ?: host.localAddress ?: host.address;
      NSString *address = [Utils addressPortStringToAddress:route];
      if (!address.length) return NO;
-@@ -653,10 +776,19 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -653,10 +812,19 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
              if (address.length) [invitedAddresses addObject:address];
          }
      }
@@ -774,7 +1002,7 @@ index 7bd0bb6..5f01b1c 100644
          ServerInfoResponse *response = [DiscoveryWorker verifiedInfoAtAddress:current httpsPort:port
                                                                   certificate:certificate hostID:uuid];
          NSString *matched = response ? current : nil;
-@@ -667,8 +799,10 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -667,8 +835,10 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
          while (!matched && !attempt.cancelled && remaining &&
                 NSProcessInfo.processInfo.systemUptime < expiry) {
              NSArray<NSString *> *advertised = host.bonjourAddresses;
@@ -785,7 +1013,7 @@ index 7bd0bb6..5f01b1c 100644
                  if ([currentAddress isEqualToString:[Utils addressPortStringToAddress:candidate]]) {
                      [candidates insertObject:candidate atIndex:0];
                  } else {
-@@ -691,6 +825,7 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
+@@ -691,6 +861,7 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
              if (!matched && remaining && !attempt.cancelled) [NSThread sleepForTimeInterval:0.15];
          }
          dispatch_async(dispatch_get_main_queue(), ^{
@@ -793,7 +1021,7 @@ index 7bd0bb6..5f01b1c 100644
              if (attempt.cancelled) return;
              NSString *now = host.activeAddress;
              if (!matched || ![host.serverCert isEqualToData:certificate] ||
-@@ -795,8 +930,9 @@ - (BOOL) addHostToDiscovery:(TemporaryHost *)host {
+@@ -795,8 +966,9 @@ - (BOOL) addHostToDiscovery:(TemporaryHost *)host {
          // not have accurate pair state. The fields explicitly copied below
          // are accurate though.
          
@@ -805,7 +1033,7 @@ index 7bd0bb6..5f01b1c 100644
              existingHost.address = host.address;
          }
          if (host.localAddress != nil) {
-@@ -835,11 +971,14 @@ - (void) removeHostFromDiscovery:(TemporaryHost *)host {
+@@ -835,11 +1007,14 @@ - (void) removeHostFromDiscovery:(TemporaryHost *)host {
          }
          
          [_hostQueue removeObject:host];
@@ -821,7 +1049,7 @@ index 7bd0bb6..5f01b1c 100644
      @synchronized (_hostQueue) {
          // Stop any worker for the host
          for (DiscoveryWorker* worker in [_opQueue operations]) {
-@@ -854,13 +993,23 @@ - (void) pauseDiscoveryForHost:(TemporaryHost *)host {
+@@ -854,13 +1029,23 @@ - (void) pauseDiscoveryForHost:(TemporaryHost *)host {
  }
  
  - (void) resumeDiscoveryForHost:(TemporaryHost *)host {

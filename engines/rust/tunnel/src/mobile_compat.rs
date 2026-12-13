@@ -545,17 +545,34 @@ pub fn authorize_device_at(
         hex_upper(&Sha256::digest(&client_cert_der))
     );
     let sig = sign_fn(transcript.as_bytes())?;
-    let mut proof = serde_json::json!({
-        "key": STANDARD.encode(pub_key),
-        "signature": STANDARD.encode(&sig),
-        "name": name,
-        "invitation": if invite_bytes.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(STANDARD.encode(&*invite_bytes)) },
-        "requestApproval": once,
-        "directAddress": invite_bytes.is_empty(),
-    });
-    if !password.is_empty() {
-        proof["password"] = serde_json::Value::String(password.to_owned());
+    let key_b64 = STANDARD.encode(pub_key);
+    let sig_b64 = STANDARD.encode(&sig);
+    let invite_b64 = if invite_bytes.is_empty() {
+        None
+    } else {
+        Some(Zeroizing::new(STANDARD.encode(&*invite_bytes)))
+    };
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AccessProof<'a> {
+        key: &'a str,
+        signature: &'a str,
+        name: &'a str,
+        invitation: Option<&'a str>,
+        request_approval: bool,
+        direct_address: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        password: Option<&'a str>,
     }
+    let proof = AccessProof {
+        key: &key_b64,
+        signature: &sig_b64,
+        name,
+        invitation: invite_b64.as_deref().map(String::as_str),
+        request_approval: once,
+        direct_address: invite_bytes.is_empty(),
+        password: (!password.is_empty()).then_some(password),
+    };
     let payload = Zeroizing::new(serde_json::to_vec(&proof).map_err(|e| e.to_string())?);
     if payload.len() > 4096 {
         return Err("device proof is too large".into());
@@ -1741,22 +1758,28 @@ pub fn start_invite(
         .read_json()
         .map_err(|_| "invalid invitation response".to_string())?;
 
+    if pinned_der.is_empty() && details.host_key.is_empty() {
+        return Err("Host invitation is missing a verified Host certificate pin".into());
+    }
     if !pinned_der.is_empty() && pinned_der != peer.cert.as_slice() {
         return Err("Host certificate differs from the saved pairing".into());
     }
-    let (_, parsed_cert) =
+    let (rest, parsed_cert) =
         parse_x509_certificate(&peer.cert).map_err(|_| "invalid Host certificate".to_string())?;
+    if !rest.is_empty() {
+        return Err("invalid Host certificate".into());
+    }
     if !details.host_key.is_empty()
         && hex_upper(&Sha256::digest(parsed_cert.public_key().raw)) != details.host_key
     {
         return Err("Host certificate differs from the invitation".into());
     }
-    if !details.host_key.is_empty() && peer.public_direct.as_deref() == Some("disabled") {
+    if peer.public_direct.as_deref() == Some("disabled") {
         return Err("主机的公网入口未开启。请在被控电脑开启「允许公网直连」，也可以连接到同一局域网后重试".into());
     }
     let host_pub = RsaPublicKey::from_public_key_der(parsed_cert.public_key().raw)
         .map_err(|_| "invalid Host public key".to_string())?;
-    if host_pub.size() < 256 {
+    if !(256..=512).contains(&host_pub.size()) {
         return Err("invalid Host public key".into());
     }
 

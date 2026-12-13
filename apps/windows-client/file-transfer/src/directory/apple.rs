@@ -19,8 +19,12 @@ pub(super) struct SourceDirectory(File);
 
 impl SourceDirectory {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
-        // Strip trailing `/` so macOS POSIX path resolution cannot follow a root symlink past O_NOFOLLOW.
+        // Reject raw `.`/`..` segments (e.g. `/tmp/link/.`) and strip trailing `/` so
+        // macOS POSIX path resolution cannot follow a root symlink past O_NOFOLLOW.
         let raw = path.as_os_str().as_encoded_bytes();
+        if raw.split(|&b| b == b'/').any(|seg| seg == b"." || seg == b"..") {
+            return Err(invalid("directory path must not contain '.' or '..' segments"));
+        }
         let trimmed = if raw.len() > 1 {
             let end = raw.iter().rposition(|&b| b != b'/').map_or(1, |i| i + 1);
             unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&raw[..end]) }

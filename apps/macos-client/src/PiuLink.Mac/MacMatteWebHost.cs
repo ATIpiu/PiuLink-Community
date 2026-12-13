@@ -222,7 +222,12 @@ internal sealed class MacMatteWebHost : NativeControlHost
     private static NativeApi? LoadNative()
     {
         if (!OperatingSystem.IsMacOS()) return null;
-        foreach (string directory in new[] { AppContext.BaseDirectory, DesktopPlatform.MacHelpers })
+        foreach (string directory in new[]
+        {
+            AppContext.BaseDirectory,
+            Path.GetFullPath(Path.Combine(DesktopPlatform.MacHelpers, "..", "Frameworks")),
+            DesktopPlatform.MacHelpers
+        })
         {
             if (!NativeLibrary.TryLoad(Path.Combine(directory, "PiuLinkMatteWebView.dylib"), out IntPtr library)) continue;
             try

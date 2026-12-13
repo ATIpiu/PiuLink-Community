@@ -102,9 +102,71 @@ public sealed partial class MainWindow
         private readonly List<IpcClientPipe> ipcClients = [];
         private readonly object ipcLock = new();
 
+        internal sealed class PreparedIpcEndpoint : IDisposable
+        {
+            public string DirectoryPath { get; }
+            public string SocketPath { get; }
+            public Socket Listener { get; }
+            private bool transferred;
+
+            public PreparedIpcEndpoint(string directoryPath, string socketPath, Socket listener)
+            {
+                DirectoryPath = directoryPath;
+                SocketPath = socketPath;
+                Listener = listener;
+            }
+
+            public void MarkTransferred() => transferred = true;
+
+            public void Dispose()
+            {
+                if (transferred) return;
+                try { Listener.Dispose(); } catch { }
+                CleanupIpcPaths(SocketPath, DirectoryPath);
+            }
+        }
+
+        internal static PreparedIpcEndpoint? TryPrepareIpcEndpoint()
+        {
+            if (OperatingSystem.IsWindows()) return null;
+            string? dir = null;
+            string? socketPath = null;
+            Socket? listener = null;
+            try
+            {
+                string baseDir = Path.GetTempPath();
+                dir = Path.Combine(baseDir, $"pl-ipc-{Guid.NewGuid().ToString("N")[..12]}");
+                Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                socketPath = Path.Combine(dir, "s.sock");
+                listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+                listener.Bind(new UnixDomainSocketEndPoint(socketPath));
+                File.SetUnixFileMode(socketPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                listener.Listen(4);
+                var prepared = new PreparedIpcEndpoint(dir, socketPath, listener);
+                listener = null;
+                return prepared;
+            }
+            catch (Exception error) when (error is IOException or SocketException or UnauthorizedAccessException)
+            {
+                try { listener?.Dispose(); } catch { }
+                CleanupIpcPaths(socketPath, dir);
+                _ = LocalLog.WriteAsync("Could not prepare live stream IPC socket: " + error.Message);
+                return null;
+            }
+        }
+
+        private static void CleanupIpcPaths(string? socketPath, string? dirPath)
+        {
+            try { if (!string.IsNullOrEmpty(socketPath) && File.Exists(socketPath)) File.Delete(socketPath); } catch { }
+            try { if (!string.IsNullOrEmpty(dirPath) && Directory.Exists(dirPath)) Directory.Delete(dirPath, recursive: true); } catch { }
+        }
+
+        private readonly string? ipcDirectoryPath;
+
         public LiveModeSession(MainWindow owner, Guid hostId, HostCompanionClient companion, GameStreamSessionControl control,
             string lease, string microphoneBackend, int receiverPid, StreamReader output, TaskCompletionSource<bool> firstFrame,
-            Action<string>? onDiagnosticLine = null)
+            Action<string>? onDiagnosticLine = null, PreparedIpcEndpoint? preparedIpc = null)
         {
             this.owner = owner;
             this.hostId = hostId;
@@ -118,7 +180,28 @@ public sealed partial class MainWindow
             bitrateKbps = profile.BitrateKbps;
             ceilingKbps = Math.Max(profile.BitrateKbps, 20000);
             fullscreenMode = string.Equals(profile.DisplayMode, "fullscreen", StringComparison.OrdinalIgnoreCase);
-            ipcSocketPath = Path.Combine(Path.GetTempPath(), $"piulink-stream-{Environment.ProcessId}.sock");
+            if (preparedIpc is not null)
+            {
+                preparedIpc.MarkTransferred();
+                ipcDirectoryPath = preparedIpc.DirectoryPath;
+                ipcSocketPath = preparedIpc.SocketPath;
+                ipcListener = preparedIpc.Listener;
+            }
+            else
+            {
+                var fallback = TryPrepareIpcEndpoint();
+                if (fallback is not null)
+                {
+                    fallback.MarkTransferred();
+                    ipcDirectoryPath = fallback.DirectoryPath;
+                    ipcSocketPath = fallback.SocketPath;
+                    ipcListener = fallback.Listener;
+                }
+                else
+                {
+                    ipcSocketPath = string.Empty;
+                }
+            }
             session = CancellationTokenSource.CreateLinkedTokenSource(owner.lifetime.Token);
             sessionToken = session.Token;
             owner.activeLiveMode = this;
@@ -350,18 +433,8 @@ public sealed partial class MainWindow
 
         private void StartIpcServer()
         {
-            try
-            {
-                if (File.Exists(ipcSocketPath)) File.Delete(ipcSocketPath);
-                ipcListener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-                ipcListener.Bind(new UnixDomainSocketEndPoint(ipcSocketPath));
-                ipcListener.Listen(4);
-                _ = AcceptIpcClientsAsync();
-            }
-            catch (Exception error) when (error is IOException or SocketException or UnauthorizedAccessException)
-            {
-                _ = LocalLog.WriteAsync("Could not start live stream IPC socket: " + error.Message);
-            }
+            if (ipcListener is null) return;
+            _ = AcceptIpcClientsAsync();
         }
 
         private async Task AcceptIpcClientsAsync()
@@ -1215,7 +1288,7 @@ public sealed partial class MainWindow
                 }
                 ipcClients.Clear();
             }
-            try { if (File.Exists(ipcSocketPath)) File.Delete(ipcSocketPath); } catch { }
+            CleanupIpcPaths(ipcSocketPath, ipcDirectoryPath);
             if (owner.activeLiveMode == this)
             {
                 owner.activeLiveMode = null;

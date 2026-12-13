@@ -45,10 +45,16 @@ public sealed partial class App : Application
             var connectTarget = OperatingSystem.IsMacOS() ? desktop.Args switch
             {
                 ["--connect-host", var t] => t,
+#if DEBUG
                 ["--connect-host", var t, "--connect-password", _] => t,
+#endif
                 _ => null
             } : null;
+#if DEBUG
             var connectPassword = OperatingSystem.IsMacOS() && desktop.Args is ["--connect-host", _, "--connect-password", var pwd] ? pwd : null;
+#else
+            string? connectPassword = null;
+#endif
             var window = new MainWindow {
                 StartupHostProbe = OperatingSystem.IsMacOS() && desktop.Args is ["--check-host", var address] ? address : null,
                 StartupConnectHost = connectTarget,

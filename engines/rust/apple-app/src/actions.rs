@@ -238,6 +238,14 @@ impl AppleAppController {
     fn dispatch_mac_action_inner(&mut self, action: &str, payload: &Value) -> DispatchResult {
         self.state.form_error = None;
         self.state.toast = None;
+        if self.state.app_store
+            && (matches!(
+                action,
+                "updates" | "open-updates" | "choose-update-base" | "open-website" | "host"
+            ) || action.starts_with("host-"))
+        {
+            return DispatchResult::err(action, "App Store 版本不支持该操作。");
+        }
         match action {
             // --- Navigation / Modals / Window Chrome ---
             "close" | "answer-cancel" | "cancel-startup" => {
@@ -337,19 +345,26 @@ impl AppleAppController {
             "settings" | "host-settings" | "host" => {
                 self.state.menu = None;
                 self.state.modal = Some("settings".into());
-                self.state.settings_tab = payload
+                let requested_tab = payload
                     .get("tab")
                     .and_then(Value::as_str)
-                    .unwrap_or("stream")
-                    .to_owned();
+                    .unwrap_or("stream");
+                self.state.settings_tab = if self.state.app_store && requested_tab == "updates" {
+                    "stream"
+                } else {
+                    requested_tab
+                }
+                .to_owned();
                 self.state.host_tab = payload
                     .get("hostTab")
                     .or_else(|| payload.get("tab"))
                     .and_then(Value::as_str)
                     .unwrap_or("security")
                     .to_owned();
-                if action == "host-settings" || action == "host"
-                    || payload.get("scope").and_then(Value::as_str) == Some("host")
+                if !self.state.app_store
+                    && (action == "host-settings"
+                        || action == "host"
+                        || payload.get("scope").and_then(Value::as_str) == Some("host"))
                 {
                     self.state.settings_scope = "host".into();
                 } else {
@@ -362,11 +377,19 @@ impl AppleAppController {
                     .get("scope")
                     .and_then(Value::as_str)
                     .unwrap_or("client");
-                self.state.settings_scope = if scope == "host" { "host" } else { "client" }.into();
+                self.state.settings_scope = if !self.state.app_store && scope == "host" {
+                    "host"
+                } else {
+                    "client"
+                }
+                .into();
                 DispatchResult::ok(action, format!("设置范围切换为 {}。", self.state.settings_scope))
             }
             "settings-tab" => {
                 if let Some(tab) = payload.get("tab").and_then(Value::as_str) {
+                    if self.state.app_store && tab == "updates" {
+                        return DispatchResult::err(action, "App Store 版本不支持应用内更新。");
+                    }
                     self.state.settings_tab = tab.to_owned();
                 }
                 DispatchResult::ok(action, "已切换设置标签。")

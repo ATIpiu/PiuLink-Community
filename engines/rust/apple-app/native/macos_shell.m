@@ -218,7 +218,6 @@ static PLRustMacShell *gActiveRustMacShell = nil;
     self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.webView.navigationDelegate = self;
     self.webView.hidden = YES;
-    [self.webView setValue:@NO forKey:@"drawsBackground"];
     if (@available(macOS 12.0, *)) {
         self.webView.underPageBackgroundColor = NSColor.clearColor;
     }

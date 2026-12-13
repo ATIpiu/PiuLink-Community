@@ -18,7 +18,7 @@ name = "piulink-update-map"
 path = "src/bin/piulink-update-map.rs"
 
 [dependencies]
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 async-trait = "0.1"
 base64 = "0.22"
 flate2 = "1"

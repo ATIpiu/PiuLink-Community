@@ -23,7 +23,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -36,6 +36,91 @@ pub(crate) const PORT: u16 = 48012;
 const MAGIC: &[u8; 8] = b"PIULINK1";
 const DIRECTORY_MAGIC: &[u8; 8] = b"PIUDIR01";
 const MAX_BYTES: u64 = 2_147_483_648;
+const MAX_INFLIGHT_RESERVED_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+const MIN_DISK_FREE_BYTES: u64 = 512 * 1024 * 1024;
+static INFLIGHT_RESERVED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+struct DiskReservation(u64);
+
+impl DiskReservation {
+    fn acquire(inbox: &Path, bytes: u64) -> Result<Self> {
+        let mut prev = INFLIGHT_RESERVED_BYTES.load(Ordering::Acquire);
+        loop {
+            let next = prev
+                .checked_add(bytes)
+                .filter(|&v| v <= MAX_INFLIGHT_RESERVED_BYTES)
+                .ok_or_else(|| anyhow!("concurrent file transfer disk quota exceeded"))?;
+            match INFLIGHT_RESERVED_BYTES.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+        let guard = Self(bytes);
+        if let Some(avail) = available_disk_bytes(inbox) {
+            ensure!(
+                avail >= bytes.saturating_add(MIN_DISK_FREE_BYTES),
+                "insufficient disk space in file inbox"
+            );
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for DiskReservation {
+    fn drop(&mut self) {
+        INFLIGHT_RESERVED_BYTES.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
+fn available_disk_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    let stat = unsafe { stat.assume_init() };
+    let block = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    Some((stat.f_bavail as u64).saturating_mul(block))
+}
+
+pub(crate) fn sweep_stale_temps(inbox: &Path) {
+    let Ok(meta) = fs::symlink_metadata(inbox) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(inbox) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(item_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if text.starts_with(".piulink-folder-") && text.ends_with(".tmp") && item_meta.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else if text.starts_with(".piulink-") && text.ends_with(".tmp") && item_meta.is_file() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
 const BUFFER: usize = 65_536;
 const CONNECT: Duration = Duration::from_secs(4);
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -759,6 +844,9 @@ fn receive_file(
         "file transfer authorization rejected"
     );
     let name = std::str::from_utf8(name)?;
+    if header.kind == PayloadKind::Directory {
+        validate_directory_name(name).context("invalid directory name")?;
+    }
     check_active(stopped, total)?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -766,6 +854,12 @@ fn receive_file(
         .create(inbox)
         .context("cannot create file inbox")?;
     ensure!(fs::symlink_metadata(inbox)?.is_dir(), "invalid file inbox");
+    let reserve = if header.kind == PayloadKind::Directory {
+        header.size.saturating_mul(2)
+    } else {
+        header.size
+    };
+    let _disk_guard = DiskReservation::acquire(inbox, reserve)?;
     let mut temporary = TempBuilder::new()
         .prefix(".piulink-")
         .suffix(".tmp")
@@ -773,11 +867,20 @@ fn receive_file(
     let mut hash = Sha256::new();
     let mut remaining = header.size;
     let mut buffer = vec![0; BUFFER];
+    let mut last_auth_check = Instant::now();
     while remaining > 0 {
         stream.sock.deadline(IDLE);
         let length = remaining.min(BUFFER as u64) as usize;
         let count = stream.read(&mut buffer[..length])?;
         ensure!(count != 0, "file transfer interrupted");
+        if last_auth_check.elapsed() >= Duration::from_millis(200) {
+            check_active(stopped, total)?;
+            ensure!(
+                authorize(cert, device, token),
+                "file transfer authorization revoked"
+            );
+            last_auth_check = Instant::now();
+        }
         temporary.write_all(&buffer[..count])?;
         if header.kind == PayloadKind::File {
             hash.update(&buffer[..count]);

@@ -750,7 +750,7 @@ public sealed partial class MainWindow
             Title = "锁屏自动解锁密码", Width = 440, SizeToContent = SizeToContent.Height,
             CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner,
         };
-        var input = new TextBox
+        var input = new SecureEntryTextBox
         {
             PasswordChar = '•',
             MaxLength = 128,
@@ -783,14 +783,24 @@ public sealed partial class MainWindow
             } },
         };
         dialog.Opened += (_, _) => input.Focus();
-        if (!await dialog.ShowDialog<bool>(this) || closed) return;
+        bool confirmed;
+        string entered;
+        try
+        {
+            confirmed = await dialog.ShowDialog<bool>(this);
+            entered = input.Text ?? string.Empty;
+        }
+        finally
+        {
+            input.Text = string.Empty;
+        }
+        if (!confirmed || closed) return;
         if (clearRequested)
         {
             PiuLink.Client.Core.Storage.UnlockCredentialStore.Remove(host.Id);
             status.Text = "已清除该电脑的锁屏自动解锁密码。";
             return;
         }
-        var entered = input.Text ?? string.Empty;
         if (entered.Length == 0) return;
         var endpoint = await ResolveHostAsync(host, lifetime.Token);
         var expected = host.PairedHostId ?? (ActiveInviteLink(host) is { } invite ? PiuLink.Rendezvous.HostInvite.Parse(invite)?.HostId : null)

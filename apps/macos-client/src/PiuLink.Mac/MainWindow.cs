@@ -196,6 +196,18 @@ public sealed partial class MainWindow : Window
         openUpdateButton.Click += (_, _) => {
             if (string.IsNullOrWhiteSpace(preparedUpdatePath)) return;
             try {
+                var info = new FileInfo(preparedUpdatePath);
+                bool validInstaller = info.Exists && info.LinkTarget is null &&
+                    (OperatingSystem.IsMacOS()
+                        ? preparedUpdatePath.EndsWith(".dmg", StringComparison.OrdinalIgnoreCase)
+                        : preparedUpdatePath.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase) ||
+                          preparedUpdatePath.EndsWith(".deb", StringComparison.OrdinalIgnoreCase) ||
+                          preparedUpdatePath.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase));
+                if (!validInstaller)
+                {
+                    status.Text = "安装包类型异常，已阻止自动打开。";
+                    return;
+                }
                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(preparedUpdatePath) { UseShellExecute = true });
             } catch (Exception launchError) when (launchError is System.ComponentModel.Win32Exception or InvalidOperationException) {
                 try {
@@ -1128,12 +1140,14 @@ public sealed partial class MainWindow : Window
             bool reportLiveMode = bundledMac && !string.IsNullOrEmpty(lease);
             bool preferSharedRust = mac && profile.MacSharedRustReceiver != false &&
                 string.Equals(receiver.ExecutablePath, DesktopPlatform.BundledMacEngine, StringComparison.Ordinal);
+            using var preparedIpc = reportLiveMode && control is not null ? LiveModeSession.TryPrepareIpcEndpoint() : null;
             Process launched;
             {
                 token.ThrowIfCancellationRequested();
                 if (mac) await GameStreamSessionControl.TriggerSavedMacUnlockAsync(endpoint, host.Id, token);
                 launched = receiver.LaunchExternalStream(endpoint, app, profile, lease,
-                    reportLiveStreamMode: bundledMac, preferSharedRustClient: preferSharedRust);
+                    reportLiveStreamMode: bundledMac, preferSharedRustClient: preferSharedRust,
+                    streamIpcPath: preparedIpc?.SocketPath);
             }
             using var process = launched;
             activeClientStreamProcess = process;
@@ -1151,7 +1165,7 @@ public sealed partial class MainWindow : Window
             if (process.StartInfo.RedirectStandardError)
                 _ = LiveModeSession.ObserveErrorOutputAsync(process.StandardError, RecordReceiverDiagnostic, lifetime.Token);
             using var liveMode = reportLiveMode && control is not null
-                ? new LiveModeSession(this, host.Id, companion, control, lease!, profile.HostMicrophone, process.Id, process.StandardOutput, firstFrame, RecordReceiverDiagnostic) : null;
+                ? new LiveModeSession(this, host.Id, companion, control, lease!, profile.HostMicrophone, process.Id, process.StandardOutput, firstFrame, RecordReceiverDiagnostic, preparedIpc) : null;
             if (bundledMac && liveMode == null)
                 _ = LiveModeSession.ObserveOutputAsync(process.StandardOutput, firstFrame, null, lifetime.Token, RecordReceiverDiagnostic);
             receiverMayBeRunning = true;

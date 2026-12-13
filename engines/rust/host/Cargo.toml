@@ -10,7 +10,7 @@ name = "macos-host-protocol"
 path = "../integration/macos-host/tests/headless_protocol.rs"
 
 [dependencies]
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 anyhow = "1"
 base64ct = { version = "1", features = ["alloc"] }
 cbc = "0.1.2"

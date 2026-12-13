@@ -280,6 +280,14 @@ pub struct StartParams {
     pub color_range: i32,
 }
 
+impl Drop for StartParams {
+    fn drop(&mut self) {
+        for byte in &mut self.ri_aes_key {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+    }
+}
+
 fn parse_version_quad(version: &str) -> Option<[i32; 4]> {
     let mut parts = version.trim().split('.');
     Some([

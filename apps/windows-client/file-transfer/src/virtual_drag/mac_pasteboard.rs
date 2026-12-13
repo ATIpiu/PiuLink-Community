@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -8,7 +9,15 @@ use std::{
     },
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
 use uuid::Uuid;
+
+const MAX_PROMISE_ENTRIES: usize = 65_536;
+const MAX_PROMISE_DEPTH: usize = 64;
+const MAX_PROMISE_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_PROMISE_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 use super::{
     record_virtual_clipboard_sequence, sanitize_virtual_relative_path, RangeReader,
@@ -100,7 +109,14 @@ impl PasteboardPromiseStageCache {
         entries: Vec<PasteboardPromiseTreeEntry>,
         reader: Arc<dyn RangeReader>,
     ) -> Result<usize, VirtualFileError> {
+        if entries.len() > MAX_PROMISE_ENTRIES || top_names.len() > MAX_PROMISE_ENTRIES {
+            return Err(VirtualFileError::InvalidFileName {
+                raw: format!("{} entries", entries.len()),
+                reason: "pasteboard promise exceeds maximum entry count".to_string(),
+            });
+        }
         let mut clean_tops = Vec::with_capacity(top_names.len());
+        let mut seen_tops = HashSet::with_capacity(top_names.len());
         for name in top_names {
             let safe = sanitize_virtual_relative_path(&name, '/')?;
             if safe.contains('/') {
@@ -110,12 +126,52 @@ impl PasteboardPromiseStageCache {
                         .to_string(),
                 });
             }
+            if !seen_tops.insert(safe.to_uppercase()) {
+                return Err(VirtualFileError::InvalidFileName {
+                    raw: name,
+                    reason: "duplicate or case-colliding top-level promise item".to_string(),
+                });
+            }
             clean_tops.push(safe);
         }
 
         let mut clean_entries = Vec::with_capacity(entries.len());
+        let mut seen_paths = HashSet::with_capacity(entries.len());
+        let mut total_bytes = 0u64;
         for mut item in entries {
             item.relative_path = sanitize_virtual_relative_path(&item.relative_path, '/')?;
+            if item.relative_path.split('/').count() > MAX_PROMISE_DEPTH {
+                return Err(VirtualFileError::InvalidFileName {
+                    raw: item.relative_path,
+                    reason: "pasteboard promise path exceeds maximum nesting depth".to_string(),
+                });
+            }
+            if !seen_paths.insert(item.relative_path.to_uppercase()) {
+                return Err(VirtualFileError::InvalidFileName {
+                    raw: item.relative_path,
+                    reason: "duplicate or case-colliding promise entry path".to_string(),
+                });
+            }
+            if !item.is_dir {
+                if item.size_bytes > MAX_PROMISE_FILE_BYTES {
+                    return Err(VirtualFileError::InvalidFileName {
+                        raw: item.relative_path,
+                        reason: "pasteboard promise file exceeds maximum size".to_string(),
+                    });
+                }
+                total_bytes = total_bytes.checked_add(item.size_bytes).ok_or_else(|| {
+                    VirtualFileError::InvalidFileName {
+                        raw: item.relative_path.clone(),
+                        reason: "pasteboard promise total byte size overflow".to_string(),
+                    }
+                })?;
+                if total_bytes > MAX_PROMISE_TOTAL_BYTES {
+                    return Err(VirtualFileError::InvalidFileName {
+                        raw: item.relative_path,
+                        reason: "pasteboard promise exceeds total byte quota".to_string(),
+                    });
+                }
+            }
             clean_entries.push(item);
         }
 
@@ -126,7 +182,9 @@ impl PasteboardPromiseStageCache {
                 let _ = fs::remove_dir_all(&prev.offer_dir);
             }
         }
-        let offer_dir = self.stage_root.join(format!("offer-{offer_id}"));
+        let offer_dir = self
+            .stage_root
+            .join(format!("offer-{offer_id}-{}", Uuid::new_v4().simple()));
         let count = clean_tops.len();
         *guard = Some(CachedOfferState {
             offer_id,
@@ -168,13 +226,28 @@ impl PasteboardPromiseStageCache {
             }
         }
 
+        if let Ok(meta) = fs::symlink_metadata(&self.stage_root) {
+            if !meta.is_dir() {
+                return Err(VirtualFileError::LocalIo {
+                    context: "verify_mac_promise_stage_root",
+                    reason: "staging root must be a non-symlink directory".to_string(),
+                });
+            }
+        }
+        create_private_dir_all(&self.stage_root, "create_mac_promise_stage_root")?;
+        if !fs::symlink_metadata(&self.stage_root)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(VirtualFileError::LocalIo {
+                context: "verify_mac_promise_stage_root",
+                reason: "staging root must be a non-symlink directory".to_string(),
+            });
+        }
         if state.offer_dir.exists() {
             let _ = fs::remove_dir_all(&state.offer_dir);
         }
-        fs::create_dir_all(&state.offer_dir).map_err(|err| VirtualFileError::LocalIo {
-            context: "create_mac_promise_stage_dir",
-            reason: err.to_string(),
-        })?;
+        create_private_dir_all(&state.offer_dir, "create_mac_promise_stage_dir")?;
 
         for entry in &state.entries {
             if self.cancelled.load(Ordering::Acquire) {
@@ -185,10 +258,7 @@ impl PasteboardPromiseStageCache {
             }
             let target_path = join_relative_under(&state.offer_dir, &entry.relative_path)?;
             if entry.is_dir {
-                fs::create_dir_all(&target_path).map_err(|err| VirtualFileError::LocalIo {
-                    context: "create_mac_promise_subdir",
-                    reason: err.to_string(),
-                })?;
+                create_private_dir_all(&target_path, "create_mac_promise_subdir")?;
                 continue;
             }
             let file_index = entry
@@ -198,10 +268,7 @@ impl PasteboardPromiseStageCache {
                     total_files: state.entries.len(),
                 })?;
             if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent).map_err(|err| VirtualFileError::LocalIo {
-                    context: "create_mac_promise_parent",
-                    reason: err.to_string(),
-                })?;
+                create_private_dir_all(parent, "create_mac_promise_parent")?;
             }
             if let Err(err) = stream_entry_to_target(
                 &target_path,
@@ -271,6 +338,44 @@ fn join_relative_under(base: &Path, clean_rel: &str) -> Result<PathBuf, VirtualF
     Ok(out)
 }
 
+fn create_private_dir_all(path: &Path, context: &'static str) -> Result<(), VirtualFileError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path).map_err(|err| VirtualFileError::LocalIo {
+        context,
+        reason: err.to_string(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_from = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid source path"))?;
+    let c_to = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid target path"))?;
+    let rc = unsafe { libc::renamex_np(c_from.as_ptr(), c_to.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "target path already exists",
+        ));
+    }
+    fs::rename(from, to)
+}
+
 fn stream_entry_to_target(
     final_path: &Path,
     file_index: usize,
@@ -293,9 +398,11 @@ fn stream_entry_to_target(
     }
     let stream = VirtualFileStream::new(file_index, desc, reader);
     let part_path = parent.join(format!(".piulink-pb-{}.part", Uuid::new_v4().simple()));
-    let mut part_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut open = OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    open.mode(0o600);
+    let mut part_file = open
         .open(&part_path)
         .map_err(|err| VirtualFileError::LocalIo {
             context: "open_mac_promise_part",
@@ -332,7 +439,7 @@ fn stream_entry_to_target(
         let _ = fs::remove_file(&part_path);
         return Err(err);
     }
-    if let Err(err) = fs::rename(&part_path, final_path) {
+    if let Err(err) = rename_exclusive(&part_path, final_path) {
         let _ = fs::remove_file(&part_path);
         return Err(VirtualFileError::LocalIo {
             context: "rename_mac_promise_part",

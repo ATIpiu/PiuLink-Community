@@ -858,6 +858,7 @@ struct FileTransfers {
 
 impl FileTransfers {
     fn open(profile: &Path, port: u16, inbox: PathBuf) -> Result<Self> {
+        transfer::sweep_stale_temps(&inbox);
         Ok(Self {
             identity: TransferIdentity::load(profile)?,
             peers: TransferPeers::open(profile)?,
@@ -1822,7 +1823,8 @@ impl Host {
         match command {
             "device-access" if payload.is_empty() => (),
             "device-access-reveal-password" if payload.is_empty() => {
-                return Ok(json!({"currentPassword": self.authority.current_password()}));
+                let current = self.authority.current_password();
+                return Ok(json!({"currentPassword": current.as_deref()}));
             }
             "device-access-set" => {
                 ensure!(payload.len() <= 4096, "Invalid device access settings");
@@ -3238,14 +3240,14 @@ impl Host {
         owner: Option<&[u8]>,
         deadline: Instant,
     ) -> Result<()> {
-        let mut header = Vec::with_capacity(1024);
-        let mut buffer = [0; 2048];
+        let mut header = Zeroizing::new(Vec::with_capacity(1024));
+        let mut buffer = Zeroizing::new([0u8; 2048]);
         while !header.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
             ensure!(
                 Instant::now() < deadline && header.len() < REQUEST_LIMIT,
                 "HTTP request limit"
             );
-            let size = stream.read(&mut buffer)?;
+            let size = stream.read(&mut *buffer)?;
             ensure!(size != 0, "HTTP peer closed");
             header.extend_from_slice(&buffer[..size]);
         }
@@ -3310,41 +3312,55 @@ impl Host {
         let mut status_message: Option<String> = None;
         let (code, body) = match (path, paired) {
             ("/piulink/auto-unlock", Some(cert)) if method_is_post => {
-                let admitted = {
+                let authorized = {
                     let _access = self.access.lock().unwrap();
-                    self.admitted(cert)?
+                    let route_ok = enrollment_transport::local_route(local, remote)
+                        || (local.ip().is_loopback()
+                            && remote.ip().is_loopback()
+                            && self.authority.tunnel_active());
+                    route_ok
+                        && self.admitted(cert)?
+                        && (self
+                            .authority
+                            .has_active_grant(certificate_owner(cert), local, remote)
+                            || self.sessions.resume_application(cert).is_some())
                 };
-                if !admitted {
-                    header.fill(0);
-                    buffer.fill(0);
+                if !authorized {
                     (403, String::new())
                 } else {
                     const MAX_UNLOCK_BODY: usize = 1024;
                     let total_len = content_length.unwrap_or(0);
                     if total_len == 0 || total_len > MAX_UNLOCK_BODY {
-                        header.fill(0);
-                        buffer.fill(0);
                         (400, "<auto_unlock>invalid</auto_unlock>".into())
                     } else {
                         let mut raw_body = Zeroizing::new(Vec::with_capacity(total_len));
                         let already = &header[body_offset..];
                         let take_now = already.len().min(total_len);
                         raw_body.extend_from_slice(&already[..take_now]);
-                        if raw_body.len() < total_len {
-                            let start = raw_body.len();
-                            raw_body.resize(total_len, 0);
-                            stream.read_exact(&mut raw_body[start..])?;
+                        while raw_body.len() < total_len {
+                            ensure!(Instant::now() < deadline, "HTTP auto-unlock body timeout");
+                            let remaining = total_len - raw_body.len();
+                            let chunk = remaining.min(buffer.len());
+                            let n = stream.read(&mut buffer[..chunk])?;
+                            ensure!(n != 0, "HTTP peer closed");
+                            raw_body.extend_from_slice(&buffer[..n]);
                         }
-                        header.fill(0);
-                        buffer.fill(0);
                         #[derive(Deserialize)]
                         struct AutoUnlockBody {
                             credential: String,
                         }
+                        impl Drop for AutoUnlockBody {
+                            fn drop(&mut self) {
+                                use zeroize::Zeroize;
+                                self.credential.zeroize();
+                            }
+                        }
                         match serde_json::from_slice::<AutoUnlockBody>(&raw_body) {
-                            Ok(payload) if crate::auto_unlock::valid_credential(&payload.credential) => {
-                                let outcome =
-                                    crate::auto_unlock::trigger(Zeroizing::new(payload.credential));
+                            Ok(mut payload)
+                                if crate::auto_unlock::valid_credential(&payload.credential) =>
+                            {
+                                let cred = Zeroizing::new(std::mem::take(&mut payload.credential));
+                                let outcome = crate::auto_unlock::trigger(cred);
                                 (200, format!("<auto_unlock>{}</auto_unlock>", outcome.as_str()))
                             }
                             _ => (400, "<auto_unlock>invalid</auto_unlock>".into()),
@@ -3352,11 +3368,7 @@ impl Host {
                     }
                 }
             }
-            ("/piulink/auto-unlock", None) if method_is_post => {
-                header.fill(0);
-                buffer.fill(0);
-                (403, String::new())
-            }
+            ("/piulink/auto-unlock", None) if method_is_post => (403, String::new()),
             ("/serverinfo", paired) => {
                 let _access = self.access.lock().unwrap();
                 let paired = args.contains_key("uniqueid")

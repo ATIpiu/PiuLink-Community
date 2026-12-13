@@ -35,7 +35,7 @@ use std::{
 use time::OffsetDateTime;
 use tokio::sync::{mpsc as asynchronous, oneshot};
 use webrtc_util::Conn;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const FILE_TRANSFER_PORT: u16 = 48012;
 pub const DESKTOP_FILE_RECEIVE_PORT: u16 = 48013;
@@ -64,7 +64,7 @@ impl Role {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Lease {
     #[serde(default)]
@@ -76,6 +76,27 @@ pub struct Lease {
     pub host_client_id: String,
     #[serde(default, with = "optional_rfc3339")]
     pub expires_at: Option<OffsetDateTime>,
+}
+
+impl std::fmt::Debug for Lease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lease")
+            .field("service_base", &self.service_base)
+            .field("lease_id", &self.lease_id)
+            .field("ticket", &"[redacted]")
+            .field("transport_key", &"[redacted]")
+            .field("source_client_id", &self.source_client_id)
+            .field("host_client_id", &self.host_client_id)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.ticket.zeroize();
+        self.transport_key.zeroize();
+    }
 }
 
 mod optional_rfc3339 {
@@ -250,14 +271,17 @@ impl Config {
         if &self.client_id != expected_id {
             return Err("client ID does not match the lease role".into());
         }
-        let raw_key = URL_SAFE_NO_PAD
-            .decode(&self.lease.transport_key)
-            .map_err(|_| "transport key must be a 32-byte base64url value".to_string())?;
+        let raw_key = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(&self.lease.transport_key)
+                .map_err(|_| "transport key must be a 32-byte base64url value".to_string())?,
+        );
         if raw_key.len() != 32 {
             return Err("transport key must be a 32-byte base64url value".into());
         }
         let mut secret = Zeroizing::new([0u8; 32]);
         secret.copy_from_slice(&raw_key);
+        self.lease.transport_key.zeroize();
 
         let listen_ip: IpAddr = self
             .listen_host

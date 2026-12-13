@@ -113,12 +113,24 @@ def main():
         import plistlib
         info = checkout / "Limelight/Limelight-Info.plist"
         info_data = plistlib.loads(info.read_bytes())
-        info_data["NSMicrophoneUsageDescription"] = "点按共享麦克风后，PiuLink 将本机声音发送给当前配对的串流主机。"
+        info_data["UIRequiredDeviceCapabilities"] = ["arm64"]
+        info_data["NSMicrophoneUsageDescription"] = (
+            "When you turn on microphone sharing, PiuLink sends audio from your device to your paired streaming host."
+        )
         info.write_bytes(plistlib.dumps(info_data, sort_keys=False))
+        zh_strings = checkout / "Limelight/zh-Hans.lproj/InfoPlist.strings"
+        if zh_strings.is_file():
+            zh_text = zh_strings.read_text(encoding="utf-8")
+            if "NSMicrophoneUsageDescription" not in zh_text:
+                if zh_text and not zh_text.endswith("\n"):
+                    zh_text += "\n"
+                zh_text += '"NSMicrophoneUsageDescription" = "点按共享麦克风后，PiuLink 将本机声音发送给当前配对的串流主机。";\n'
+                zh_strings.write_text(zh_text, encoding="utf-8")
         for name in ("PLAndroidTheme.h", "PLAndroidHome.h", "PLDiagnostics.h", "PLDiagnostics.m", "PLUpdate.h", "PLUpdate.m",
                      "PLDeviceAccess.h", "PLDeviceAccess.m", "PLMobileBridge.h", "PLMobileBridge.m", "PLHostDevices.h", "PLHostDevices.m",
                      "PLStreamEngine.h", "PLStreamEngine.m", "PLSharedRustRoute.h", "PLInviteScanner.h", "PLInviteScanner.m",
-                     "PLPictureInPicture.h", "PLPreparedResume.h", "PLSendFile.h", "PLMatteWebHome.h", "PLMatteWebActions.inc"):
+                     "PLPictureInPicture.h", "PLPreparedResume.h", "PLSendFile.h", "PLMatteWebHome.h", "PLMatteWebActions.inc",
+                     "PrivacyInfo.xcprivacy"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)
         for asset in ("PLHostCover.imageset", "PLRailMark.imageset"):
             shutil.copytree(sources / asset, checkout / "Limelight/Images.xcassets" / asset)
@@ -163,6 +175,25 @@ def main():
         if count != 2:
             raise ValueError("Unexpected iOS deployment target settings")
         project_text = project_text.replace("Mobile.xcframework", "PiuLinkCore.xcframework")
+        if "PrivacyInfo.xcprivacy" not in project_text:
+            project_text = project_text.replace(
+                "/* Begin PBXBuildFile section */",
+                "/* Begin PBXBuildFile section */\n\t\t504C50524956000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 504C50524956000000000002 /* PrivacyInfo.xcprivacy */; };",
+                1,
+            )
+            project_text = project_text.replace(
+                "/* Begin PBXFileReference section */",
+                "/* Begin PBXFileReference section */\n\t\t504C50524956000000000002 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = Limelight/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };",
+                1,
+            )
+            resource_anchor = "FB290E7919B37D81004C83CF /* iPad.storyboard in Resources */,"
+            if project_text.count(resource_anchor) != 1:
+                raise ValueError("Unexpected iOS resources phase anchor for PrivacyInfo.xcprivacy")
+            project_text = project_text.replace(
+                resource_anchor,
+                resource_anchor + "\n\t\t\t\t504C50524956000000000001 /* PrivacyInfo.xcprivacy in Resources */,",
+                1,
+            )
         if args.app_store:
             project_text, macro_count = re.subn(
                 r'(PRODUCT_BUNDLE_IDENTIFIER = labs\.atipiu\.piulink\.ios;)',

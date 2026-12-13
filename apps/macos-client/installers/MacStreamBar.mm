@@ -1063,16 +1063,33 @@ void ipcLoop() {
             continue;
         }
 
+        // Authenticate the IPC server: must be our parent PiuLink process running under the same effective UID.
+        pid_t peerPid = -1;
+        socklen_t peerPidLen = sizeof(peerPid);
+        uid_t peerUid = static_cast<uid_t>(-1);
+        gid_t peerGid = static_cast<gid_t>(-1);
+        if (::getsockopt(fd, 0 /* SOL_LOCAL */, LOCAL_PEERPID, &peerPid, &peerPidLen) != 0 ||
+            peerPidLen != sizeof(peerPid) || peerPid != ::getppid() ||
+            ::getpeereid(fd, &peerUid, &peerGid) != 0 || peerUid != ::geteuid()) {
+            ::close(fd);
+            std::this_thread::sleep_for(std::chrono::milliseconds(350));
+            continue;
+        }
+
         {
             std::lock_guard<std::mutex> lock(gSocketMutex);
             gSocketFd = fd;
         }
+        constexpr size_t kMaxIpcLineBytes = 64 * 1024;
         std::string buffer;
         char chunk[4096];
         while (gRunning.load()) {
             ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
             if (n <= 0) {
                 if (n < 0 && errno == EINTR) continue;
+                break;
+            }
+            if (buffer.size() + static_cast<size_t>(n) > kMaxIpcLineBytes) {
                 break;
             }
             buffer.append(chunk, static_cast<size_t>(n));

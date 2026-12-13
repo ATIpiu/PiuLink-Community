@@ -62,6 +62,13 @@ struct PunchCrypto {
     punch_key: [u8; 32],
 }
 
+impl Drop for PunchCrypto {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.punch_key.zeroize();
+    }
+}
+
 impl PunchCrypto {
     fn new(secret: &[u8; 32], lease_id: &str) -> Self {
         let hk = Hkdf::<Sha256>::new(Some(lease_id.as_bytes()), secret);
