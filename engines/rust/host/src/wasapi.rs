@@ -109,8 +109,9 @@ pub(crate) fn read_frame(
     if !(1..=8).contains(&channels) || *used > buffer.len() || frame.len() > buffer.len() {
         return ERROR;
     }
-    if *used < frame.len() {
-        match unsafe { WaitForSingleObjectEx(event, 0, 0) } {
+    if *used < buffer.len() {
+        let wait_ms = if continuous && *used < frame.len() { 3 } else { 0 };
+        match unsafe { WaitForSingleObjectEx(event, wait_ms, 0) } {
             WAIT_OBJECT_0 => {
                 let status = unsafe { drain(input, channels, buffer, used, report) };
                 if status != OK {
@@ -120,6 +121,12 @@ pub(crate) fn read_frame(
             WAIT_TIMEOUT => {}
             _ => return ERROR,
         }
+    }
+    let max_backlog = frame.len().saturating_mul(12).min(buffer.len());
+    if *used > max_backlog {
+        let excess = *used - max_backlog;
+        buffer.copy_within(excess..*used, 0);
+        *used -= excess;
     }
     if !continuous && *used < frame.len() {
         return TIMEOUT;

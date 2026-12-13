@@ -775,7 +775,10 @@ impl SessionInput {
     fn input_result(&mut self, result: Result<()>) -> Result<bool> {
         match result {
             Ok(()) => Ok(true),
-            Err(error) if error.is::<InputRejected>() => {
+            Err(error)
+                if error.is::<InputRejected>()
+                    || error.is::<crate::secure_input_client::BrokerError>() =>
+            {
                 if !self.needs_recovery {
                     self.keys.cancel_repeat();
                     self.buttons.cancel_pending();
@@ -1272,5 +1275,16 @@ mod tests {
         assert!(!input.uipi_blocked());
         assert_eq!(input.uipi_blocked_count(), 0);
         assert_eq!(input.uipi_status(), input_uipi::UipiDiagnosticStatus::default());
+    }
+
+    #[test]
+    fn transient_broker_error_enters_recovery_without_terminating_session() {
+        let mut input = SessionInput::default();
+        input.desktop.secure_desktop = true;
+        let ok = input
+            .input_result(Err(crate::secure_input_client::BrokerError.into()))
+            .expect("broker timeout/reset must be recoverable");
+        assert!(!ok);
+        assert!(input.needs_recovery);
     }
 }

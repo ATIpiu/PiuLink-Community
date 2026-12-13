@@ -66,7 +66,11 @@ public class NsdManagerDiscoveryAgent extends MdnsDiscoveryAgent {
                 synchronized (listenerLock) {
                     if (pendingListener != this) {
                         // If we registered another discovery listener in the meantime, stop this one
-                        nsdManager.stopServiceDiscovery(this);
+                        if (nsdManager != null) {
+                            try {
+                                nsdManager.stopServiceDiscovery(this);
+                            } catch (IllegalArgumentException ignored) {}
+                        }
                         return;
                     }
 
@@ -140,8 +144,10 @@ public class NsdManagerDiscoveryAgent extends MdnsDiscoveryAgent {
                     LimeLog.info("NSD: Machine lost: " + nsdServiceInfo.getServiceName());
 
                     NsdManager.ServiceInfoCallback serviceInfoCallback = serviceCallbacks.remove(nsdServiceInfo.getServiceName());
-                    if (serviceInfoCallback != null) {
-                        nsdManager.unregisterServiceInfoCallback(serviceInfoCallback);
+                    if (serviceInfoCallback != null && nsdManager != null) {
+                        try {
+                            nsdManager.unregisterServiceInfoCallback(serviceInfoCallback);
+                        } catch (IllegalArgumentException ignored) {}
                     }
                 }
             }
@@ -156,6 +162,9 @@ public class NsdManagerDiscoveryAgent extends MdnsDiscoveryAgent {
     @Override
     public void startDiscovery(int discoveryIntervalMs) {
         synchronized (listenerLock) {
+            if (nsdManager == null) {
+                return;
+            }
             // Register a new service discovery listener if there's not already one starting or running
             if (pendingListener == null && activeListener == null) {
                 pendingListener = createDiscoveryListener();
@@ -174,7 +183,11 @@ public class NsdManagerDiscoveryAgent extends MdnsDiscoveryAgent {
 
             // Unregister the service discovery listener
             if (activeListener != null) {
-                nsdManager.stopServiceDiscovery(activeListener);
+                if (nsdManager != null) {
+                    try {
+                        nsdManager.stopServiceDiscovery(activeListener);
+                    } catch (IllegalArgumentException ignored) {}
+                }
 
                 // Even though listener stoppage is asynchronous, the listener is gone as far as
                 // we're concerned. We null this right now to ensure pending callbacks know it's
@@ -185,8 +198,12 @@ public class NsdManagerDiscoveryAgent extends MdnsDiscoveryAgent {
             }
 
             // Unregister all service info callbacks
-            for (NsdManager.ServiceInfoCallback callback : serviceCallbacks.values()) {
-                nsdManager.unregisterServiceInfoCallback(callback);
+            if (nsdManager != null) {
+                for (NsdManager.ServiceInfoCallback callback : serviceCallbacks.values()) {
+                    try {
+                        nsdManager.unregisterServiceInfoCallback(callback);
+                    } catch (IllegalArgumentException ignored) {}
+                }
             }
             serviceCallbacks.clear();
         }

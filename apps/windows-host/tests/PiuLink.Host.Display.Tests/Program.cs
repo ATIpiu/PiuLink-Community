@@ -466,6 +466,153 @@ Require(PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(true, "Aborted", 
         PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(false, "Aborted", TimeSpan.Zero) == 2000 &&
         PhysicalDisplayRecoveryPolicy.GuardianPollMilliseconds(true, "Streaming", TimeSpan.Zero) == 2000,
     "Only a newly released, still active stream needs fast teardown checks");
+// SpeakerRestorePolicy regression tests:
+{
+    var polls = 0;
+    var restoredIds = new List<string>();
+    var sleeps = 0;
+    var ok = SpeakerRestorePolicy.RestoreRoles(
+        new Dictionary<string, string> { ["Multimedia"] = "hdmi-1" },
+        _ => "virtual-speaker",
+        _ => ++polls >= 3 ? SpeakerEndpointState.Active : SpeakerEndpointState.Absent,
+        (id, _) => { restoredIds.Add(id); return true; },
+        TimeSpan.FromSeconds(3),
+        TimeSpan.FromMilliseconds(250),
+        _ => sleeps++);
+    Require(ok && restoredIds.SequenceEqual(["hdmi-1"]) && sleeps == 2,
+        "SpeakerRestorePolicy must wait for re-enumerating HDMI/DP audio endpoints");
+}
+{
+    var sleeps = 0;
+    var setCalls = 0;
+    var ok = SpeakerRestorePolicy.RestoreRoles(
+        new Dictionary<string, string> { ["Multimedia"] = "unplugged-usb" },
+        _ => "virtual-speaker",
+        _ => SpeakerEndpointState.Absent,
+        (_, _) => { setCalls++; return true; },
+        TimeSpan.FromSeconds(1),
+        TimeSpan.FromMilliseconds(250),
+        _ => sleeps++);
+    Require(ok && setCalls == 0 && sleeps == 4,
+        "Permanently absent speaker after wait budget must not wedge recovery journal");
+}
+{
+    var ok = SpeakerRestorePolicy.RestoreRoles(
+        new Dictionary<string, string> { ["Multimedia"] = "hdmi-1" },
+        _ => "virtual-speaker",
+        _ => SpeakerEndpointState.Active,
+        (_, _) => false,
+        TimeSpan.FromMilliseconds(500),
+        TimeSpan.FromMilliseconds(250),
+        _ => { });
+    Require(!ok,
+        "Retryable COM failure on active speaker must return false so journal is not silently deleted");
+}
+{
+    var sleeps = 0;
+    var setCalls = 0;
+    var ok = SpeakerRestorePolicy.RestoreRoles(
+        new Dictionary<string, string> { ["Multimedia"] = "hdmi-1" },
+        _ => "hdmi-1",
+        _ => SpeakerEndpointState.Active,
+        (_, _) => { setCalls++; return true; },
+        TimeSpan.FromSeconds(3),
+        TimeSpan.FromMilliseconds(250),
+        _ => sleeps++);
+    Require(ok && setCalls == 0 && sleeps == 0,
+        "Already-restored speaker must skip immediately");
+}
+Console.WriteLine("PASS speaker restoration waits for HDMI/DP re-enumeration and distinguishes retryable vs absent");
+
+// WindowPlacementService maximized gather/restore & VerifyPendingRestores regression tests:
+{
+    Require(WindowPlacementService.PlacementShowCommandsForMove(WindowPlacementService.SwShowMaximized)
+            .SequenceEqual([WindowPlacementService.SwShowNormal, WindowPlacementService.SwShowMaximized]),
+        "Moving or restoring a maximized window must transition through SW_SHOWNORMAL -> SW_SHOWMAXIMIZED");
+    Require(WindowPlacementService.PlacementShowCommandsForMove(WindowPlacementService.SwShowNormal)
+            .SequenceEqual([WindowPlacementService.SwShowNormal]) &&
+            WindowPlacementService.PlacementShowCommandsForMove(WindowPlacementService.SwShowMinimized)
+            .SequenceEqual([WindowPlacementService.SwShowMinimized]),
+        "Non-maximized windows must keep their single show command");
+
+    var normalRect = new WindowPlacementService.NativeRect(100, 100, 1100, 700);
+    var target4kBounds = new System.Drawing.Rectangle(0, 0, 3840, 2160);
+    var target4kWork = new System.Drawing.Rectangle(0, 0, 3840, 2112);
+    var target1080pBounds = new System.Drawing.Rectangle(3840, 0, 1920, 1080);
+    var target1080pWork = new System.Drawing.Rectangle(3840, 0, 1920, 1040);
+
+    // Properly maximized on 4K target (including standard 8px DWM frame overhang).
+    Require(WindowPlacementService.IsRestoredPlacementSatisfied(
+            normalRect, normalRect, WindowPlacementService.SwShowMaximized,
+            new WindowPlacementService.NativeRect(-8, -8, 3848, 2120), target4kBounds, target4kWork),
+        "Properly maximized window on target monitor must pass verification");
+
+    // Maximized window still stuck on streaming 1080p monitor even though NormalPosition already matches.
+    Require(!WindowPlacementService.IsRestoredPlacementSatisfied(
+            normalRect, normalRect, WindowPlacementService.SwShowMaximized,
+            new WindowPlacementService.NativeRect(3832, -8, 5768, 1048), target4kBounds, target4kWork),
+        "Maximized window stuck on wrong monitor must fail verification even if NormalPosition matches");
+
+    // 4K maximized window overflowing onto 1080p monitor (previous SwpNoSize bug).
+    Require(!WindowPlacementService.IsRestoredPlacementSatisfied(
+            normalRect, normalRect, WindowPlacementService.SwShowMaximized,
+            new WindowPlacementService.NativeRect(3832, -8, 7688, 2120), target1080pBounds, target1080pWork),
+        "4K maximized window overflowing on 1080p monitor must fail verification");
+
+    // 1080p maximized window shrunken in a 4K monitor corner.
+    Require(!WindowPlacementService.IsRestoredPlacementSatisfied(
+            normalRect, normalRect, WindowPlacementService.SwShowMaximized,
+            new WindowPlacementService.NativeRect(0, 0, 1920, 1040), target4kBounds, target4kWork),
+        "1080p maximized window shrunken on 4K monitor must fail verification");
+
+    // Normal window still passes when NormalPosition matches.
+    Require(WindowPlacementService.IsRestoredPlacementSatisfied(
+            normalRect, normalRect, WindowPlacementService.SwShowNormal,
+            null, target4kBounds, target4kWork),
+        "Normal restored window must pass when NormalPosition matches");
+}
+Console.WriteLine("PASS maximized window gather/restore transition and visible-rect verification");
+
+// Virtual speaker/microphone fallback regression tests:
+{
+    Require(SpeakerRestorePolicy.IsVirtualSpeakerName("Steam Streaming Speakers") &&
+            SpeakerRestorePolicy.IsVirtualSpeakerName("Speakers (PiuLink Virtual Audio)") &&
+            SpeakerRestorePolicy.IsVirtualSpeakerName("CABLE Input (VB-Audio Virtual Cable)") &&
+            !SpeakerRestorePolicy.IsVirtualSpeakerName("Speakers (Realtek(R) Audio)"),
+        "Virtual speaker name classification mismatch");
+
+    // Current default stuck on virtual speaker after unplugged original -> switches to active physical speaker.
+    var fallbackWrites = new List<(string Role, string Id)>();
+    var fallbackOk = SpeakerRestorePolicy.RestoreVirtualSpeakerFallbacks(
+        new[] { "Console", "Multimedia", "Communications" },
+        role => role == "Communications"
+            ? ("usb-headset", "Headset Earphone (USB Audio)")
+            : ("steam-virt", "Steam Streaming Speakers"),
+        () => "realtek-spk",
+        (id, role) => { fallbackWrites.Add((role, id)); return true; });
+    Require(fallbackOk &&
+            fallbackWrites.Count == 2 &&
+            fallbackWrites[0] == ("Console", "realtek-spk") &&
+            fallbackWrites[1] == ("Multimedia", "realtek-spk"),
+        "Virtual speaker fallback must switch virtual default roles to first active physical speaker");
+
+    // Microphone restore resolution:
+    // 1. Active original physical mic is restored.
+    Require(SpeakerRestorePolicy.ResolveMicrophoneRestoreEndpoint("piulink-mic", "usb-mic", true, "realtek-mic") == "usb-mic",
+        "Active original microphone must be restored first");
+    // 2. Unplugged original mic falls back to first active physical mic.
+    Require(SpeakerRestorePolicy.ResolveMicrophoneRestoreEndpoint("piulink-mic", "usb-mic", false, "realtek-mic") == "realtek-mic",
+        "Unplugged original microphone must fall back to active physical microphone");
+    // 3. Prior-crash virtual default (null or equal to virtualEndpoint) falls back to active physical mic.
+    Require(SpeakerRestorePolicy.ResolveMicrophoneRestoreEndpoint("piulink-mic", null, false, "realtek-mic") == "realtek-mic" &&
+            SpeakerRestorePolicy.ResolveMicrophoneRestoreEndpoint("piulink-mic", "piulink-mic", true, "realtek-mic") == "realtek-mic",
+        "Prior-crash virtual microphone default must fall back to active physical microphone");
+    // 4. Returns null cleanly when no physical mic exists.
+    Require(SpeakerRestorePolicy.ResolveMicrophoneRestoreEndpoint("piulink-mic", "usb-mic", false, null) is null,
+        "Should return null when neither original nor fallback physical microphone is active");
+}
+Console.WriteLine("PASS virtual speaker and microphone fallback restoration");
+
 internal static class DpiProbe
 {
     [DllImport("user32.dll")]

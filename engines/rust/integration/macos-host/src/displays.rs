@@ -200,12 +200,20 @@ const UNSUPPORTED: SelectionError = SelectionError {
     code: "display_mode_unavailable",
 };
 
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Selection {
     request_id: String,
     device_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     exclusive: bool,
     gather_windows: Option<bool>,
     scale_percent: Option<u32>,
@@ -668,6 +676,19 @@ mod tests {
             );
         }
         assert!(Inventory::decode(br#"[{"id":1,"width":1280,"height":720,"main":true},{"id":1,"width":640,"height":480,"main":false}]"#).is_err());
+        let null_exclusive = json!({
+            "requestId": REQUEST,
+            "deviceId": "macos:1",
+            "exclusive": null,
+            "gatherWindows": null,
+            "width": null,
+            "height": null,
+            "fps": null,
+            "scalePercent": null
+        });
+        assert!(inventory
+            .selection(null_exclusive.to_string().as_bytes(), None)
+            .is_ok());
         assert_eq!(
             abort_request(
                 json!({"requestId": REQUEST, "action": "abort"})

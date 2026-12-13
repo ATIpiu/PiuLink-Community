@@ -76,7 +76,7 @@
 +            if (!owner) return;
 +            owner->_liveMacSwitchPending = NO;
 +            if (!owner->_streamMenuReady || session != owner->_streamMan.liveMacDisplays) return;
-+            owner->_liveMacOutputs = outputs;
++            if (outputs) { owner->_liveMacOutputs = outputs; PLRequestIdrFrame(); }
 +            if (owner->_streamMenuOpen && owner->_streamMenuTab == 0) [owner updateStreamMenuPage];
 +            if (!outputs && owner->_streamMenuOpen && owner.viewIfLoaded.window && !owner.presentedViewController) {
 +                UIAlertController *alert = [UIAlertController alertControllerWithTitle:

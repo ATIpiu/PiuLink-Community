@@ -162,6 +162,7 @@ pub async fn probe_stun_batch(
                         }
                     }
                 }
+                Ok(Err(e)) if crate::net_iface::is_transient_udp_recv_error(&e) => continue,
                 Ok(Err(_)) | Err(_) => break,
             }
         }

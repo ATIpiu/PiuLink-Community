@@ -175,6 +175,10 @@ impl EnginePipe {
                 )
             } == 0
             {
+                if unsafe { GetLastError() } == ERROR_NO_DATA {
+                    wait(cancel, TICK)?;
+                    continue;
+                }
                 return Err(win_error("无法发送串流控制指令"));
             }
             if count == 0 {

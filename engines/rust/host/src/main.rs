@@ -143,6 +143,10 @@ mod listener;
 #[path = "tests/dual_stack_wire.rs"]
 mod dual_stack_wire;
 #[cfg(windows)]
+#[cfg(test)]
+#[path = "tests/connection_limit_wire.rs"]
+mod connection_limit_wire;
+#[cfg(windows)]
 mod mdns;
 #[cfg(windows)]
 mod media;
@@ -193,6 +197,8 @@ mod session_timeout;
 mod teardown_watchdog;
 #[cfg(windows)]
 mod owned_vdd_client;
+#[cfg(not(target_os = "macos"))]
+mod peer_limit;
 #[cfg(windows)]
 mod secure_input_wire;
 #[cfg(windows)]
@@ -254,6 +260,132 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct DeadlineStream {
+    inner: std::net::TcpStream,
+    deadline: std::time::Instant,
+    max_idle: Option<std::time::Duration>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl DeadlineStream {
+    pub(crate) fn new(
+        inner: std::net::TcpStream,
+        deadline: std::time::Instant,
+        max_idle: Option<std::time::Duration>,
+    ) -> Self {
+        Self {
+            inner,
+            deadline,
+            max_idle,
+        }
+    }
+
+    pub(crate) fn set_deadline(&mut self, deadline: std::time::Instant) {
+        self.deadline = deadline;
+    }
+
+    pub(crate) fn get_ref(&self) -> &std::net::TcpStream {
+        &self.inner
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut std::net::TcpStream {
+        &mut self.inner
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl std::io::Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connection deadline exceeded",
+            ));
+        }
+        let timeout = match self.max_idle {
+            Some(idle) => remaining.min(idle),
+            None => remaining,
+        };
+        self.inner.set_read_timeout(Some(timeout))?;
+        self.inner.read(buf)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl std::io::Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct ConnectionGuard {
+    active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl ConnectionGuard {
+    pub(crate) fn try_acquire(
+        active: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        max: usize,
+    ) -> Option<Self> {
+        let mut curr = active.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if curr >= max {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                curr,
+                curr + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self { active: active.clone() }),
+                Err(next) => curr = next,
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn parse_http_content_length(
+    headers: &[httparse::Header<'_>],
+) -> std::result::Result<Option<usize>, &'static str> {
+    let mut content_length: Option<usize> = None;
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err("transfer_encoding_not_supported");
+        }
+        if h.name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err("duplicate_content_length");
+            }
+            let val = std::str::from_utf8(h.value)
+                .map_err(|_| "invalid_content_length")?
+                .trim();
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid_content_length");
+            }
+            let parsed = val.parse::<usize>().map_err(|_| "invalid_content_length")?;
+            content_length = Some(parsed);
+        }
+    }
+    Ok(content_length)
+}
+
 #[cfg(windows)]
 struct Host {
     catalog: app_catalog::Catalog,
@@ -263,10 +395,42 @@ struct Host {
     name: String,
     port: u16,
     connections: AtomicUsize,
+    peers: peer_limit::PeerLimiter,
     gate: Option<admin::Gate>,
     owned_vdd: Option<owned_vdd_client::Client>,
     upnp: Vec<upnp_worker::Worker>,
     discovery: Mutex<Option<mdns::Publisher>>,
+}
+
+#[cfg(windows)]
+struct HostConnectionGuard(Arc<Host>);
+
+#[cfg(windows)]
+impl HostConnectionGuard {
+    fn try_acquire(host: &Arc<Host>, max: usize) -> Option<Self> {
+        let mut curr = host.connections.load(Ordering::Acquire);
+        loop {
+            if curr >= max {
+                return None;
+            }
+            match host.connections.compare_exchange_weak(
+                curr,
+                curr + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(host))),
+                Err(next) => curr = next,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HostConnectionGuard {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[cfg(windows)]
@@ -369,12 +533,20 @@ impl Host {
             );
             method_is_post = method == "POST";
             path_owned = p.to_owned();
-            content_length = req
-                .headers
-                .iter()
-                .find(|h| h.name.eq_ignore_ascii_case("content-length"))
-                .and_then(|h| std::str::from_utf8(h.value).ok())
-                .and_then(|s| s.trim().parse::<usize>().ok());
+            content_length = match parse_http_content_length(req.headers) {
+                Ok(len) => len,
+                Err(_) => {
+                    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"400\"/>";
+                    let response = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    stream.write_all(response.as_bytes())?;
+                    stream.flush()?;
+                    return Ok(());
+                }
+            };
             for (key, value) in form_urlencoded::parse(query.as_bytes()) {
                 ensure!(
                     q.insert(key.to_ascii_lowercase(), value.into_owned())
@@ -507,15 +679,25 @@ impl Host {
                         client, Some(app), &q, peer, local, output, settings, prepared_display,
                     )
                 };
-                let result = match &self.gate {
-                    Some(gate) => {
-                        gate.launch(q.get("piulinkprepared"), client, peer, q.get("mode"), start)
-                    }
-                    None => Some(start(None)),
+                let confirmed = match &self.gate {
+                    Some(gate) => gate.launch_checked(
+                        q.get("piulinkprepared"),
+                        client,
+                        peer,
+                        q.get("mode"),
+                        |output| {
+                            start(output).and_then(|pending| {
+                                pending.map(session::Launch::wait).transpose()
+                            })
+                        },
+                    ),
+                    None => Some(
+                        start(None).and_then(|pending| {
+                            pending.map(session::Launch::wait).transpose()
+                        }),
+                    ),
                 };
                 let field = if resume { "resume" } else { "gamesession" };
-                let confirmed = result
-                    .map(|r| r.and_then(|pending| pending.map(session::Launch::wait).transpose()));
                 match confirmed {
                     None => {
                         eprintln!("Host {path} rejected with 403: approval gate denied ({peer:?})");
@@ -572,26 +754,33 @@ impl Host {
         Ok(())
     }
 
-    fn serve(&self, mut socket: TcpStream, secure: bool) -> Result<()> {
+    fn serve(&self, socket: TcpStream, secure: bool) -> Result<()> {
         let peer = HostAddress::from(socket.peer_addr()?);
         let local = HostAddress::from(socket.local_addr()?);
         let _ = socket.set_nodelay(true);
-        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut deadline_sock = DeadlineStream::new(
+            socket,
+            Instant::now() + Duration::from_secs(10),
+            Some(Duration::from_secs(PRE_HEADER_IDLE_SECS)),
+        );
         if !secure {
-            let res = self.request(&mut socket, peer, local, None);
+            let res = self.request(&mut deadline_sock, peer, local, None);
             thread::sleep(Duration::from_millis(25));
-            let _ = socket.shutdown(std::net::Shutdown::Write);
-            let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
-            let _ = socket.read(&mut [0u8; 64]);
+            let _ = deadline_sock.get_ref().shutdown(std::net::Shutdown::Write);
+            let _ = deadline_sock
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_millis(250)));
+            let _ = deadline_sock.get_mut().read(&mut [0u8; 64]);
             return res;
         }
         let (tls, paired) = self.identity.tls()?;
         let mut conn = ServerConnection::new(tls)?;
-        let deadline = Instant::now() + Duration::from_secs(10);
         while conn.is_handshaking() {
-            ensure!(Instant::now() < deadline, "TLS handshake timed out");
-            conn.complete_io(&mut socket)?;
+            let (rd, wr) = conn.complete_io(&mut deadline_sock)?;
+            if rd == 0 && wr == 0 && conn.is_handshaking() {
+                anyhow::bail!("TLS handshake EOF");
+            }
         }
         let certificate = conn
             .peer_certificates()
@@ -599,14 +788,18 @@ impl Host {
             .context("missing client certificate")?;
         ensure!(paired.contains(certificate), "client certificate is not paired");
         let owner = certificate.as_ref().to_vec();
-        let mut tls_stream = StreamOwned::new(conn, socket);
+        deadline_sock.set_deadline(Instant::now() + Duration::from_secs(10));
+        let mut tls_stream = StreamOwned::new(conn, deadline_sock);
         self.request(&mut tls_stream, peer, local, Some(&owner))?;
         tls_stream.conn.send_close_notify();
         tls_stream.flush()?;
         thread::sleep(Duration::from_millis(25));
-        let _ = tls_stream.sock.shutdown(std::net::Shutdown::Write);
-        let _ = tls_stream.sock.set_read_timeout(Some(Duration::from_millis(250)));
-        let _ = tls_stream.sock.read(&mut [0u8; 64]);
+        let _ = tls_stream.sock.get_ref().shutdown(std::net::Shutdown::Write);
+        let _ = tls_stream
+            .sock
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = tls_stream.sock.get_mut().read(&mut [0u8; 64]);
         Ok(())
     }
 
@@ -624,6 +817,7 @@ impl Host {
             upnp.stop();
         }
         let display = display_modes::recover_pending();
+        release_leased_owned_vdd(self.owned_vdd.as_ref());
         if let Err(error) = audio_route::recover_on_start()
             .and(audio_route::recover_display_context()) {
             eprintln!("Audio restoration at service stop: {error}");
@@ -676,22 +870,106 @@ fn next_connection<T>(incoming: &mut impl Iterator<Item = io::Result<T>>) -> io:
 }
 
 #[cfg(windows)]
+const MAX_CONNECTIONS: usize = 32;
+// One peer may not hold more than a quarter of the shared connection slots.
+#[cfg(windows)]
+const MAX_CONNECTIONS_PER_PEER: usize = 8;
+// A silent or trickling peer is evicted quickly; `request()` keeps the absolute
+// 10s header deadline and the TLS handshake keeps its own 10s deadline.
+#[cfg(windows)]
+const PRE_HEADER_IDLE_SECS: u64 = 2;
+
+#[cfg(windows)]
 fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()> {
     let mut incoming = listener.incoming();
     while let Some(socket) = next_connection(&mut incoming)? {
-        if host.connections.fetch_add(1, Ordering::Relaxed) >= 32 {
-            host.connections.fetch_sub(1, Ordering::Relaxed);
+        let Ok(peer) = socket.peer_addr() else {
             continue;
-        }
-        let host = host.clone();
+        };
+        let Some(peer_slot) = host.peers.try_acquire(peer.ip()) else {
+            continue;
+        };
+        let Some(conn_guard) = HostConnectionGuard::try_acquire(&host, MAX_CONNECTIONS) else {
+            continue;
+        };
         thread::spawn(move || {
-            if let Err(error) = host.serve(socket, secure) {
+            let _peer_slot = peer_slot;
+            let conn_guard = conn_guard;
+            if let Err(error) = conn_guard.0.serve(socket, secure) {
                 eprintln!("Host connection closed: {error}");
             }
-            host.connections.fetch_sub(1, Ordering::Relaxed);
         });
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn owned_vdd_lease_active() -> bool {
+    let base = env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    base.join("PiuLink").join("owned-vdd-lease.marker").is_file()
+}
+
+#[cfg(windows)]
+fn release_leased_owned_vdd(owned_vdd: Option<&owned_vdd_client::Client>) {
+    let Some(client) = owned_vdd else {
+        return;
+    };
+    if owned_vdd_lease_active() && display::safe_owned_monitor_detach().unwrap_or(false) {
+        let _ = client.request(owned_vdd_client::Action::Disable);
+    }
+}
+
+#[cfg(windows)]
+const DEFAULT_INSTALLED_HTTP_PORT: u16 = 48989;
+
+#[cfg(windows)]
+fn is_valid_configured_port(port: u16) -> bool {
+    if !(1024..=65514).contains(&port) {
+        return false;
+    }
+    let derived = [
+        port,
+        port - 5,
+        port + 1,
+        port + 9,
+        port + 10,
+        port + 11,
+        port + 21,
+    ];
+    !derived.iter().any(|p| (48011..=48013).contains(p))
+}
+
+#[cfg(windows)]
+fn parse_configured_port(config: &str) -> Option<u16> {
+    let mut selected = None;
+    for raw in config.trim_start_matches('\u{feff}').lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("port") {
+            if let Ok(port) = value.trim().parse::<u16>() {
+                if is_valid_configured_port(port) {
+                    selected = Some(port);
+                }
+            }
+        }
+    }
+    selected
+}
+
+#[cfg(windows)]
+fn configured_installed_port(profile: &std::path::Path) -> u16 {
+    std::fs::read_to_string(profile.join("sunshine.conf"))
+        .ok()
+        .and_then(|text| parse_configured_port(&text))
+        .unwrap_or(DEFAULT_INSTALLED_HTTP_PORT)
 }
 
 #[cfg(windows)]
@@ -741,34 +1019,6 @@ fn main() -> Result<()> {
         .filter(|path| !path.is_empty())
         .or_else(|| env::var_os("LOCALAPPDATA"))
         .map(|path| std::path::PathBuf::from(path).join("PiuLink").join("RustHost"));
-const DEFAULT_INSTALLED_HTTP_PORT: u16 = 48989;
-
-fn parse_configured_port(config: &str) -> Option<u16> {
-    for raw in config.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("port") {
-            if let Ok(port) = value.trim().parse::<u16>() {
-                if (1024..=65514).contains(&port) {
-                    return Some(port);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn configured_installed_port(profile: &std::path::Path) -> u16 {
-    std::fs::read_to_string(profile.join("sunshine.conf"))
-        .ok()
-        .and_then(|text| parse_configured_port(&text))
-        .unwrap_or(DEFAULT_INSTALLED_HTTP_PORT)
-}
 
     let (profile, port, name, standalone_bind, gated) = if installed {
         let profile = managed_profile.clone().context("missing Windows user profile")?;
@@ -843,6 +1093,9 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
         sessions.enable_teardown_watchdog()?;
     }
     sessions.recover_display_on_start();
+    if installed {
+        release_leased_owned_vdd(owned_vdd.as_ref());
+    }
     let audio_recovery = audio_route::recover_while_running()
         .and(audio_route::recover_display_context());
     if let Err(error) = &audio_recovery {
@@ -882,6 +1135,7 @@ fn configured_installed_port(profile: &std::path::Path) -> u16 {
         name,
         port,
         connections: AtomicUsize::new(0),
+        peers: peer_limit::PeerLimiter::new(MAX_CONNECTIONS_PER_PEER),
         gate: gated.then(admin::Gate::default),
         owned_vdd,
         upnp,
@@ -1048,6 +1302,129 @@ mod engine_benchmarks {
             black_box(body);
         });
         println!("BENCH admin-browse-system32: {:.3} us ({:.2} ms)", browse_us, browse_us / 1000.0);
+    }
+
+    #[test]
+    fn deadline_stream_evicts_one_byte_tls_dripper() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_pem, key_pem) = bootstrap::windows::new_identity().unwrap();
+        std::fs::write(dir.path().join("host.pem"), &cert_pem).unwrap();
+        std::fs::write(dir.path().join("host-key.pem"), key_pem.as_bytes()).unwrap();
+        let id = Identity::open(dir.path()).unwrap();
+        let (client_pem, _) = bootstrap::windows::new_identity().unwrap();
+        id.authorize_named(std::str::from_utf8(&client_pem).unwrap(), "DripTest")
+            .unwrap();
+        let (tls, _) = id.tls().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(&[0x16, 0x03, 0x01, 0x40, 0x00]);
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(80));
+                if s.write_all(&[0x00]).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (server_sock, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let mut deadline_sock = DeadlineStream::new(
+            server_sock,
+            started + Duration::from_millis(350),
+            Some(Duration::from_secs(2)),
+        );
+        let mut conn = ServerConnection::new(tls).unwrap();
+        let mut timed_out = false;
+        while conn.is_handshaking() {
+            match conn.complete_io(&mut deadline_sock) {
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                    timed_out = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected handshake error: {e:?}"),
+            }
+        }
+        assert!(timed_out, "1-byte TLS dripper must time out at cumulative deadline");
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "dripper bypassed cumulative deadline: {:?}",
+            started.elapsed()
+        );
+        let _ = client.join();
+    }
+
+    #[test]
+    fn connection_guard_decrements_on_panic_and_enforces_cap() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let g1 = ConnectionGuard::try_acquire(&active, 1).unwrap();
+        assert!(ConnectionGuard::try_acquire(&active, 1).is_none());
+        drop(g1);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+
+        let active_panic = active.clone();
+        let res = std::panic::catch_unwind(move || {
+            let _g = ConnectionGuard::try_acquire(&active_panic, 1).unwrap();
+            panic!("simulated handler panic");
+        });
+        assert!(res.is_err());
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn http_header_parser_rejects_transfer_encoding_and_bad_content_length() {
+        let mut buf = [httparse::EMPTY_HEADER; 8];
+        let mut req = httparse::Request::new(&mut buf);
+        req.parse(b"POST /piulink/auto-unlock HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
+        assert!(parse_http_content_length(req.headers).is_err());
+
+        let mut buf = [httparse::EMPTY_HEADER; 8];
+        let mut req = httparse::Request::new(&mut buf);
+        req.parse(b"POST /piulink/auto-unlock HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n")
+            .unwrap();
+        assert!(parse_http_content_length(req.headers).is_err());
+
+        let mut buf = [httparse::EMPTY_HEADER; 8];
+        let mut req = httparse::Request::new(&mut buf);
+        req.parse(b"POST /piulink/auto-unlock HTTP/1.1\r\nContent-Length: +12\r\n\r\n")
+            .unwrap();
+        assert!(parse_http_content_length(req.headers).is_err());
+
+        let mut buf = [httparse::EMPTY_HEADER; 8];
+        let mut req = httparse::Request::new(&mut buf);
+        req.parse(b"POST /piulink/auto-unlock HTTP/1.1\r\nContent-Length: 42\r\n\r\n")
+            .unwrap();
+        assert_eq!(parse_http_content_length(req.headers), Ok(Some(42)));
+    }
+
+    #[test]
+    fn configured_port_validates_collisions_handles_bom_and_uses_last_wins() {
+        for valid in [48989, 47989, 1024, 65514] {
+            assert!(is_valid_configured_port(valid), "expected valid port {valid}");
+        }
+        for invalid in [
+            0, 1023, 65515, 47990, 47992, 48000, 48001, 48003, 48004, 48010, 48011, 48012,
+            48013, 48016, 48018,
+        ] {
+            assert!(
+                !is_valid_configured_port(invalid),
+                "expected colliding/invalid port {invalid} to be rejected"
+            );
+        }
+
+        // UTF-8 BOM on line 1 is stripped cleanly.
+        assert_eq!(parse_configured_port("\u{feff}port = 49100\n"), Some(49100));
+
+        // Last-wins across multiple valid entries while skipping comments, invalid, and colliding lines.
+        let conf = "\u{feff}# comment\nport = 47989\n; ignored\nport = 48011\nport = bogus\nport = 49200\nport = 47990\nport = 48016\n";
+        assert_eq!(parse_configured_port(conf), Some(49200));
+
+        // Only colliding/invalid ports yields None.
+        assert_eq!(parse_configured_port("port = 48011\nport = 48018\n"), None);
     }
 }
 

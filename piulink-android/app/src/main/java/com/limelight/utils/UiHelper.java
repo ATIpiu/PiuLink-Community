@@ -85,16 +85,38 @@ public class UiHelper {
         setGameModeStatus(context, false, false);
     }
 
-    static int preferredNightMode(Context context) {
+    public static int preferredNightMode(Context context) {
         String theme = android.preference.PreferenceManager.getDefaultSharedPreferences(context)
                 .getString("display_theme", "light");
-        return "dark".equals(theme) ? Configuration.UI_MODE_NIGHT_YES : Configuration.UI_MODE_NIGHT_NO;
+        if ("dark".equals(theme)) {
+            return Configuration.UI_MODE_NIGHT_YES;
+        }
+        if ("system".equals(theme)) {
+            return Configuration.UI_MODE_NIGHT_UNDEFINED;
+        }
+        return Configuration.UI_MODE_NIGHT_NO;
+    }
+
+    public static boolean isDarkThemeResolved(Context context) {
+        int preferred = preferredNightMode(context);
+        if (preferred == Configuration.UI_MODE_NIGHT_YES) {
+            return true;
+        }
+        if (preferred == Configuration.UI_MODE_NIGHT_NO) {
+            return false;
+        }
+        int systemNight = context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        return systemNight == Configuration.UI_MODE_NIGHT_YES;
     }
 
     public static Configuration themeOverride(Context context) {
+        int preferred = preferredNightMode(context);
+        if (preferred == Configuration.UI_MODE_NIGHT_UNDEFINED) {
+            return null;
+        }
         Configuration override = new Configuration();
         // Leave density, orientation, locale and UI type under system control.
-        override.uiMode = preferredNightMode(context);
+        override.uiMode = preferred;
         return override;
     }
 

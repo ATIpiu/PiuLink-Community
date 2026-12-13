@@ -75,16 +75,34 @@ struct Active {
 pub(crate) fn resolve(link: &str, cached: &str, cancelled: &AtomicBool) -> Result<Route, String> {
     static ACTIVE: OnceLock<Mutex<HashMap<Uuid, Active>>> = OnceLock::new();
     let invite = Invite::parse(link)?;
-    let invite_digest = Sha256::digest(link.trim().as_bytes()).into();
-    let active = ACTIVE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut active = loop {
-        check(cancelled)?;
-        match active.try_lock() {
-            Ok(guard) => break guard,
-            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(50)),
-            Err(TryLockError::Poisoned(_)) => return Err("无法读取邀请连接状态。".into()),
+    let invite_digest: [u8; 32] = Sha256::digest(link.trim().as_bytes()).into();
+    let active_map = ACTIVE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let mut active = lock_active(active_map, cancelled)?;
+        active.retain(|_, item| item.tunnel.strong_count() != 0);
+        if let Some((live, digest)) = active
+            .get(&invite.host_id)
+            .and_then(|entry| Some((entry.tunnel.upgrade()?, entry.invite_digest)))
+            .filter(|(tunnel, _)| tunnel.is_live())
+        {
+            if digest != invite_digest {
+                return Err("此设备的另一条邀请仍在使用。请先关闭原来的串流或文件传输。".into());
+            }
+            return Ok(make_route(
+                &invite,
+                format!("{}:{}", live.address(), crate::devices::DEFAULT_PORT),
+                Some(live),
+            ));
         }
-    };
+    }
+
+    match invite.resolve_direct(cached, cancelled) {
+        Ok(endpoint) => return Ok(make_route(&invite, endpoint.moonlight_target(), None)),
+        Err(DirectInviteError::Invalid(message)) => return Err(message),
+        Err(DirectInviteError::Unavailable) => {}
+    }
+    let tunnel = Arc::new(connect(&invite, cancelled)?);
+    let mut active = lock_active(active_map, cancelled)?;
     active.retain(|_, item| item.tunnel.strong_count() != 0);
     if let Some((live, digest)) = active
         .get(&invite.host_id)
@@ -94,15 +112,12 @@ pub(crate) fn resolve(link: &str, cached: &str, cancelled: &AtomicBool) -> Resul
         if digest != invite_digest {
             return Err("此设备的另一条邀请仍在使用。请先关闭原来的串流或文件传输。".into());
         }
-        return Ok(make_route(&invite, format!("{}:{}", live.address(), crate::devices::DEFAULT_PORT), Some(live)));
+        return Ok(make_route(
+            &invite,
+            format!("{}:{}", live.address(), crate::devices::DEFAULT_PORT),
+            Some(live),
+        ));
     }
-
-    match invite.resolve_direct(cached, cancelled) {
-        Ok(endpoint) => return Ok(make_route(&invite, endpoint.moonlight_target(), None)),
-        Err(DirectInviteError::Invalid(message)) => return Err(message),
-        Err(DirectInviteError::Unavailable) => {}
-    }
-    let tunnel = Arc::new(connect(&invite, cancelled)?);
     let address = format!("{}:{}", tunnel.address(), crate::devices::DEFAULT_PORT);
     active.insert(
         invite.host_id,
@@ -112,6 +127,20 @@ pub(crate) fn resolve(link: &str, cached: &str, cancelled: &AtomicBool) -> Resul
         },
     );
     Ok(make_route(&invite, address, Some(tunnel)))
+}
+
+fn lock_active<'a>(
+    active: &'a Mutex<HashMap<Uuid, Active>>,
+    cancelled: &AtomicBool,
+) -> Result<std::sync::MutexGuard<'a, HashMap<Uuid, Active>>, String> {
+    loop {
+        check(cancelled)?;
+        match active.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(50)),
+            Err(TryLockError::Poisoned(_)) => return Err("无法读取邀请连接状态。".into()),
+        }
+    }
 }
 
 fn make_route(invite: &Invite<'_>, address: String, tunnel: Option<Arc<native::Tunnel>>) -> Route {

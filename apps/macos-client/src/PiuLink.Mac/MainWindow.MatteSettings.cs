@@ -218,7 +218,6 @@ public sealed partial class MainWindow
             {
                 clipboardOn ? "剪贴板同步已开" : "剪贴板同步已关",
                 extras.ClipboardPrivacyFilter ? "隐私保护已开" : "隐私保护已关",
-                extras.VirtualFileDrag ? "虚拟文件拖拽已开" : "虚拟文件拖拽已关",
             };
             if (profile.GatherWindows) officeParts.Add("自动归集窗口");
             summaryOffice.Text = string.Join(" · ", officeParts);

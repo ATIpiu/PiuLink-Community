@@ -21,7 +21,7 @@ use piulink_windows_player::{
 use serde::Deserialize;
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, Read},
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     os::windows::ffi::OsStrExt,
@@ -339,12 +339,26 @@ impl Drop for PaintBuffer {
     }
 }
 
+#[link(name = "imm32")]
+extern "system" {
+    fn ImmAssociateContext(hwnd: HWND, himc: isize) -> isize;
+}
+
+#[derive(Clone, Copy)]
+enum HotkeyAction {
+    Close,
+    Release,
+    OpenMenu,
+    ToggleFullscreen,
+}
+
 struct State {
     stop: Arc<AtomicBool>,
     picture: FrameSlot,
     input: mpsc::Sender<Input>,
     keys: RefCell<BTreeSet<u8>>,
     shortcut_keys: RefCell<BTreeSet<u8>>,
+    hotkey_keys: RefCell<BTreeMap<u8, HotkeyAction>>,
     mapping: RefCell<KeyMap>,
     buttons: RefCell<BTreeSet<u8>>,
     mouse: Cell<Option<(i32, i32)>>,
@@ -352,6 +366,8 @@ struct State {
     absolute_clip: AbsoluteClip,
     pointer_region_override: Cell<Option<bool>>,
     pointer_lock_suspended: Cell<bool>,
+    menu_open: Cell<bool>,
+    pending_close: Cell<bool>,
     fullscreen_pointer_lock: bool,
     pointer_video_size: Cell<Option<(u32, u32)>>,
     absolute: Cell<bool>,
@@ -373,7 +389,7 @@ struct State {
     virtual_pad: RefCell<Option<VirtualPad>>,
     surface: RefCell<Option<VideoSurface>>,
     stats_hud: RefCell<StatsHud>,
-    surface_unavailable: Cell<bool>,
+    surface_retry: Cell<SurfaceRetryState>,
     surface_monitor: Cell<isize>,
     last_gpu_present: Cell<Option<GpuPresentKey>>,
     last_chrome_layout: Cell<Option<ChromeLayout>>,
@@ -763,6 +779,7 @@ fn new_state(
         input,
         keys: RefCell::new(BTreeSet::new()),
         shortcut_keys: RefCell::new(BTreeSet::new()),
+        hotkey_keys: RefCell::new(BTreeMap::new()),
         mapping: RefCell::new(mapping),
         buttons: RefCell::new(BTreeSet::new()),
         mouse: Cell::new(None),
@@ -770,6 +787,8 @@ fn new_state(
         absolute_clip: AbsoluteClip::default(),
         pointer_region_override: Cell::new(None),
         pointer_lock_suspended: Cell::new(false),
+        menu_open: Cell::new(false),
+        pending_close: Cell::new(false),
         fullscreen_pointer_lock: config.display_mode == "fullscreen",
         pointer_video_size: Cell::new(None),
         absolute: Cell::new(config.desktop_mouse_mode),
@@ -791,7 +810,7 @@ fn new_state(
         virtual_pad: RefCell::new(None),
         surface: RefCell::new(None),
         stats_hud: RefCell::new(StatsHud::default()),
-        surface_unavailable: Cell::new(false),
+        surface_retry: Cell::new(SurfaceRetryState::default()),
         surface_monitor: Cell::new(0),
         last_gpu_present: Cell::new(None),
         last_chrome_layout: Cell::new(None),
@@ -871,6 +890,7 @@ pub fn run() -> io::Result<()> {
         if window.is_null() {
             return Err(io::Error::last_os_error());
         }
+        ImmAssociateContext(window, 0);
         let gamepad_input = if config.show_virtual_gamepad {
             VirtualPad::create(window, false).ok().map(|pad| {
                 let input = pad.input();
@@ -973,7 +993,9 @@ pub fn run() -> io::Result<()> {
         });
         let mut message = MSG::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&message);
+            if !(state.playing.get() && matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)) {
+                TranslateMessage(&message);
+            }
             DispatchMessageW(&message);
         }
         state.stop.store(true, Ordering::Release);
@@ -1072,7 +1094,13 @@ unsafe fn wndproc_inner(
         }
         WM_DPICHANGED => {
             state.chrome.replace(Some(std::rc::Rc::new(Chrome::new(window))));
-            if let Some(next) = (lparam as *const RECT).as_ref() {
+            state.reset_surface_retry();
+            let suggested = (lparam as *const RECT).as_ref().copied();
+            if let Some(next) = target_rect_for_dpi_change(
+                state.windowed.get().is_some(),
+                State::monitor_rect_for_dpi_change(window, suggested),
+                suggested,
+            ) {
                 SetWindowPos(
                     window,
                     null_mut(),
@@ -1084,6 +1112,17 @@ unsafe fn wndproc_inner(
                 );
             }
         }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
+            state.reset_surface_retry();
+            if state.windowed.get().is_some() {
+                state.fit_fullscreen_monitor(window);
+            }
+            InvalidateRect(window, null(), 0);
+        }
+        WM_ENTERMENULOOP | WM_ENTERSIZEMOVE => {
+            state.release(window);
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
         WM_SIZE | WM_MOVE => {
             if message == WM_SIZE {
                 if wparam == SIZE_MINIMIZED as usize {
@@ -1091,6 +1130,8 @@ unsafe fn wndproc_inner(
                     if let Ok(mut hud) = state.stats_hud.try_borrow_mut() {
                         hud.hide();
                     }
+                } else {
+                    state.reset_surface_retry_if_failed();
                 }
                 state
                     .controls
@@ -1168,6 +1209,9 @@ unsafe fn wndproc_inner(
             DestroyWindow(window);
         }
         SESSION_ENDED if wparam == 1 && state.auto_reconnect => {
+            if state.menu_open.get() {
+                EndMenu();
+            }
             state.playing.set(false);
             if let Ok(mut hud) = state.stats_hud.try_borrow_mut() {
                 hud.hide();
@@ -1194,6 +1238,9 @@ unsafe fn wndproc_inner(
             }
         }
         SESSION_ENDED if !state.playing.get() || wparam != 0 => {
+            if state.menu_open.get() {
+                EndMenu();
+            }
             KillTimer(window, SPINNER);
             state.playing.set(false);
             if let Ok(mut hud) = state.stats_hud.try_borrow_mut() {
@@ -1228,6 +1275,11 @@ unsafe fn wndproc_inner(
                 state.user_closed.set(true);
             }
             state.stop.store(true, Ordering::Release);
+            if state.menu_open.get() {
+                state.pending_close.set(true);
+                EndMenu();
+                return 0;
+            }
             state.update_system_keys(window);
             state.release(window);
             if let Ok(mut surface) = state.surface.try_borrow_mut() {
@@ -1254,6 +1306,7 @@ unsafe fn wndproc_inner(
             state.update_system_keys(window);
             state.release(window);
             state.shortcut_keys.borrow_mut().clear();
+            state.hotkey_keys.borrow_mut().clear();
         }
         WM_CAPTURECHANGED => {
             state.release_buttons();
@@ -1283,6 +1336,9 @@ unsafe fn wndproc_inner(
             return DefWindowProcW(window, message, wparam, lparam);
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | SYSTEM_KEY => {
+            if wparam == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_PROCESSKEY as usize {
+                return 0;
+            }
             if message == SYSTEM_KEY
                 && (!state.controls.focused.load(Ordering::Relaxed)
                     || state.compact.get().is_some())
@@ -1322,33 +1378,48 @@ unsafe fn wndproc_inner(
             ) {
                 return 0;
             }
-            if wparam == VK_ESCAPE as usize && !state.playing.get() {
-                if released {
-                    PostMessageW(window, WM_CLOSE, 0, 0);
+            if released {
+                if let Some(action) = state.hotkey_keys.borrow_mut().remove(&code) {
+                    match action {
+                        HotkeyAction::Close => {
+                            PostMessageW(window, WM_CLOSE, 0, 0);
+                        }
+                        HotkeyAction::Release => state.release(window),
+                        HotkeyAction::OpenMenu => state.open_menu(window),
+                        HotkeyAction::ToggleFullscreen => state.toggle_fullscreen(window),
+                    }
+                    return 0;
                 }
+            } else if state.hotkey_keys.borrow().contains_key(&code) {
+                return 0;
+            }
+            let hotkey = if state.keys.borrow().contains(&code) {
+                None
+            } else if wparam == VK_ESCAPE as usize && !state.playing.get() {
+                Some(HotkeyAction::Close)
             } else if code == b'Z'
                 && modifiers & 7 == 7
                 && state.playing.get()
                 && !state.absolute.get()
             {
-                if released {
-                    state.release(window);
-                }
+                Some(HotkeyAction::Release)
             } else if code == b'O' && modifiers & 7 == 7 && state.playing.get() {
-                if released {
-                    state.open_menu(window);
-                }
+                Some(HotkeyAction::OpenMenu)
             } else if wparam == VK_F11 as usize && state.playing.get() {
-                if released {
-                    state.toggle_fullscreen(window);
-                }
+                Some(HotkeyAction::ToggleFullscreen)
             } else if wparam == VK_ESCAPE as usize
                 && GetKeyState(VK_CONTROL as i32) < 0
                 && GetKeyState(VK_MENU as i32) < 0
             {
-                if released {
-                    PostMessageW(window, WM_CLOSE, 0, 0);
+                Some(HotkeyAction::Close)
+            } else {
+                None
+            };
+            if let Some(action) = hotkey {
+                if !released {
+                    state.hotkey_keys.borrow_mut().insert(code, action);
                 }
+                return 0;
             } else if state.playing.get() && !state.view_only() && released {
                 if state.keys.borrow_mut().remove(&code) {
                     state.map_key(code, released, modifiers, 0);
@@ -1619,8 +1690,14 @@ impl State {
             });
         let compact = Some(self.compact.get().is_some());
         let view_only = Some(self.view_only());
+        self.menu_open.set(true);
         let action = stream_bar::native_menu(window, &state, anchor, microphone, compact, view_only);
+        self.menu_open.set(false);
         self.pointer_lock_suspended.set(false);
+        if self.pending_close.replace(false) {
+            PostMessageW(window, WM_CLOSE, 0, 0);
+            return;
+        }
         self.update_system_keys(window);
         match action.kind {
             1 => self.toggle_fullscreen(window),
@@ -2026,6 +2103,58 @@ impl State {
         self.update_pointer_lock(window);
     }
 
+    unsafe fn monitor_rect_from_handle(monitor: HMONITOR) -> Option<RECT> {
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcMonitor)
+    }
+
+    unsafe fn monitor_rect(window: HWND) -> Option<RECT> {
+        Self::monitor_rect_from_handle(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST))
+    }
+
+    unsafe fn monitor_rect_for_dpi_change(window: HWND, suggested: Option<RECT>) -> Option<RECT> {
+        suggested
+            .and_then(|rect| {
+                Self::monitor_rect_from_handle(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST))
+            })
+            .or_else(|| Self::monitor_rect(window))
+    }
+
+    unsafe fn fit_fullscreen_monitor(&self, window: HWND) {
+        if let Some(rect) = Self::monitor_rect(window) {
+            SetWindowPos(
+                window,
+                null_mut(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+
+    fn reset_surface_retry(&self) {
+        let mut retry = self.surface_retry.get();
+        retry.reset();
+        self.surface_retry.set(retry);
+        self.last_gpu_present.set(None);
+        self.surface_monitor.set(0);
+    }
+
+    fn reset_surface_retry_if_failed(&self) {
+        let retry = self.surface_retry.get();
+        if retry.consecutive_failures > 0 || retry.permanently_failed {
+            self.reset_surface_retry();
+        }
+    }
+
     unsafe fn draw_surface(
         &self,
         window: HWND,
@@ -2033,7 +2162,12 @@ impl State {
         area: RECT,
         overlays: [Option<RECT>; 3],
     ) -> bool {
-        if self.surface_unavailable.get() {
+        if area.right <= area.left || area.bottom <= area.top {
+            return false;
+        }
+        let now = Instant::now();
+        let mut retry = self.surface_retry.get();
+        if !retry.can_attempt(now) {
             return false;
         }
         let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) as isize;
@@ -2053,7 +2187,7 @@ impl State {
             let color = picture.format.color(self.full_color_range);
             *surface = VideoSurface::new(window, area, color).ok();
         }
-        let moved = self.surface_monitor.replace(monitor) != monitor;
+        let moved = should_reconfigure_monitor(self.surface_monitor.replace(monitor), monitor);
         let succeeded = surface.as_mut().is_some_and(|surface| {
             let frame = (picture.width, picture.height);
             (!moved || surface.monitor_changed().is_ok())
@@ -2065,8 +2199,11 @@ impl State {
         if !succeeded {
             surface.take();
             self.last_gpu_present.set(None);
-            self.surface_unavailable.set(true);
+            retry.record_failure(now);
+            self.surface_retry.set(retry);
         } else {
+            retry.record_success();
+            self.surface_retry.set(retry);
             self.last_gpu_present.set(Some(key));
         }
         succeeded
@@ -2076,7 +2213,7 @@ impl State {
         if !self.controls.painting.load(Ordering::Relaxed) {
             return false;
         }
-        if self.surface_unavailable.get() {
+        if !self.surface_retry.get().can_attempt(Instant::now()) {
             return true;
         }
         let Some(frame) = self.picture.lock().ok().and_then(|slot| slot.clone()) else {
@@ -2113,13 +2250,12 @@ impl State {
         if let (Some(skin), Some(panel)) = (chrome.as_ref(), stats_panel) {
             if let Ok(info) = self.controls.performance.lock() {
                 let lines = info.lines(frame.width, frame.height);
-                let _ = self
-                    .stats_hud
-                    .borrow_mut()
-                    .update(window, skin, panel, &lines);
+                if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
+                    let _ = hud.update(window, skin, panel, &lines);
+                }
             }
-        } else {
-            self.stats_hud.borrow_mut().hide();
+        } else if let Ok(mut hud) = self.stats_hud.try_borrow_mut() {
+            hud.hide();
         }
         let overlays = [toolbar, None, mic_panel];
         let layout = ChromeLayout {
@@ -2220,7 +2356,12 @@ impl State {
             }
             _ => false,
         };
-        if presenting && !on_gpu && frame.as_ref().is_some_and(|frame| frame.format.hdr()) {
+        if presenting
+            && !on_gpu
+            && target.is_some_and(|area| area.right > area.left && area.bottom > area.top)
+            && self.surface_retry.get().is_permanently_unavailable()
+            && frame.as_ref().is_some_and(|frame| frame.format.hdr())
+        {
             self.failure.set(Some(
                 "无法继续 HDR 播放。请检查当前显示器的 Windows HDR 设置。",
             ));
@@ -2514,11 +2655,18 @@ impl Bitmap {
         };
         match frame.format {
             PictureFormat::Nv12 => {
-                let (y, uv) = frame.bytes.split_at(width * height);
-                for (row, luma) in y.chunks_exact(width).enumerate() {
-                    let chroma = &uv[(row / 2) * width..(row / 2 + 1) * width];
-                    for (pair, uv) in luma.chunks_exact(2).zip(chroma.chunks_exact(2)) {
-                        pixels.extend(pair.iter().map(|&y| convert(y, uv[0], uv[1])));
+                let y_len = width.saturating_mul(height);
+                if frame.bytes.len() >= y_len {
+                    let (y, uv) = frame.bytes.split_at(y_len);
+                    let chroma_rows = if width > 0 { uv.len() / width } else { 0 };
+                    if chroma_rows > 0 {
+                        for (row, luma) in y.chunks_exact(width).enumerate() {
+                            let chroma_row = (row / 2).min(chroma_rows - 1);
+                            let chroma = &uv[chroma_row * width..(chroma_row + 1) * width];
+                            for (pair, uv) in luma.chunks_exact(2).zip(chroma.chunks_exact(2)) {
+                                pixels.extend(pair.iter().map(|&y| convert(y, uv[0], uv[1])));
+                            }
+                        }
                     }
                 }
             }
@@ -2636,5 +2784,154 @@ mod codec_tests {
             resolve_video_codec("AV1", Some(0x0001), false, false, true).unwrap(),
             Codec::H264
         );
+    }
+
+    #[test]
+    fn gpu_surface_retry_backs_off_without_permanent_latch_and_resets_on_display_change() {
+        let mut retry = SurfaceRetryState::default();
+        let t0 = Instant::now();
+        assert!(retry.can_attempt(t0));
+        assert!(!retry.is_permanently_unavailable());
+
+        // Single GPU TDR / display-switch failure enters backoff without latching permanently.
+        retry.record_failure(t0);
+        assert!(!retry.is_permanently_unavailable());
+        assert!(!retry.can_attempt(t0 + Duration::from_millis(100)));
+        assert!(retry.can_attempt(t0 + GPU_SURFACE_RETRY_BACKOFF));
+
+        // Success clears failure count.
+        retry.record_success();
+        assert_eq!(retry.consecutive_failures, 0);
+        assert!(!retry.is_permanently_unavailable());
+
+        // Exhausting bounded retries marks permanently unavailable until display change / resize resets it.
+        let mut now = t0;
+        for _ in 0..GPU_SURFACE_MAX_RETRIES {
+            retry.record_failure(now);
+            now += GPU_SURFACE_RETRY_BACKOFF;
+        }
+        assert!(retry.is_permanently_unavailable());
+        assert!(!retry.can_attempt(now + Duration::from_secs(10)));
+
+        retry.reset();
+        assert!(!retry.is_permanently_unavailable());
+        assert!(retry.can_attempt(now));
+    }
+
+    #[test]
+    fn fullscreen_dpi_change_uses_monitor_rect_instead_of_scaled_suggestion() {
+        let monitor = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let scaled_suggestion = RECT {
+            left: 1920,
+            top: 0,
+            right: 4480,
+            bottom: 1440,
+        };
+        let fs = target_rect_for_dpi_change(true, Some(monitor), Some(scaled_suggestion)).unwrap();
+        assert_eq!((fs.left, fs.top, fs.right, fs.bottom), (1920, 0, 3840, 1080));
+
+        let win =
+            target_rect_for_dpi_change(false, Some(monitor), Some(scaled_suggestion)).unwrap();
+        assert_eq!(
+            (win.left, win.top, win.right, win.bottom),
+            (1920, 0, 4480, 1440)
+        );
+    }
+
+    #[test]
+    fn display_change_monitor_reset_reconfigures_same_monitor_and_modal_loops_release_input() {
+        let monitor_handle: isize = 0x10001;
+        let surface_monitor = Cell::new(monitor_handle);
+
+        // Steady state on the same monitor does not reconfigure.
+        assert!(!should_reconfigure_monitor(
+            surface_monitor.replace(monitor_handle),
+            monitor_handle
+        ));
+
+        // Resetting surface_monitor to 0 on WM_DISPLAYCHANGE (e.g. Win+Alt+B HDR toggle)
+        // forces reconfigure on the next draw_surface() even on the same HMONITOR.
+        surface_monitor.set(0);
+        assert!(should_reconfigure_monitor(
+            surface_monitor.replace(monitor_handle),
+            monitor_handle
+        ));
+        assert!(!should_reconfigure_monitor(
+            surface_monitor.replace(monitor_handle),
+            monitor_handle
+        ));
+
+        // Modal menu and move/resize loops must release held keys and pointer clip.
+        assert!(releases_input_on_modal_message(WM_ENTERMENULOOP));
+        assert!(releases_input_on_modal_message(WM_ENTERSIZEMOVE));
+        assert!(!releases_input_on_modal_message(WM_PAINT));
+    }
+}
+
+fn should_reconfigure_monitor(previous_monitor: isize, current_monitor: isize) -> bool {
+    previous_monitor != current_monitor
+}
+
+#[cfg(test)]
+fn releases_input_on_modal_message(message: u32) -> bool {
+    matches!(message, WM_ENTERMENULOOP | WM_ENTERSIZEMOVE)
+}
+
+fn target_rect_for_dpi_change(
+    fullscreen: bool,
+    monitor_rect: Option<RECT>,
+    suggested: Option<RECT>,
+) -> Option<RECT> {
+    if fullscreen {
+        monitor_rect
+    } else {
+        suggested
+    }
+}
+
+const GPU_SURFACE_MAX_RETRIES: u32 = 5;
+const GPU_SURFACE_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SurfaceRetryState {
+    consecutive_failures: u32,
+    retry_after: Option<Instant>,
+    permanently_failed: bool,
+}
+
+impl SurfaceRetryState {
+    fn can_attempt(&self, now: Instant) -> bool {
+        !self.permanently_failed && self.retry_after.is_none_or(|until| now >= until)
+    }
+
+    fn is_permanently_unavailable(&self) -> bool {
+        self.permanently_failed
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.retry_after = None;
+        self.permanently_failed = false;
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= GPU_SURFACE_MAX_RETRIES {
+            self.permanently_failed = true;
+            self.retry_after = None;
+        } else {
+            self.retry_after = Some(now + GPU_SURFACE_RETRY_BACKOFF);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.retry_after = None;
+        self.permanently_failed = false;
     }
 }

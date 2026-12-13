@@ -286,8 +286,14 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 terminalButton.setVisibility(View.GONE);
                 tailscaleButton.setVisibility(View.GONE);
             }
-            settingsButton.setOnClickListener(v -> startActivity(new Intent(this, StreamSettings.class)));
-            terminalButton.setOnClickListener(v -> startActivity(new Intent(this, com.limelight.piulink.ssh.TerminalHub.class)));
+            settingsButton.setOnClickListener(v -> {
+                startActivity(new Intent(this, StreamSettings.class));
+                com.limelight.piulink.PiuLinkTransitions.applyForward(this);
+            });
+            terminalButton.setOnClickListener(v -> {
+                startActivity(new Intent(this, com.limelight.piulink.ssh.TerminalHub.class));
+                com.limelight.piulink.PiuLinkTransitions.applyForward(this);
+            });
             tailscaleButton.setOnClickListener(v -> TailscaleLauncher.openAppOrPlayStore(this));
         }
         homeTabs = new com.limelight.piulink.HomeTabs(this);
@@ -324,6 +330,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             @Override
             public void onClick(View v) {
                 startActivity(new Intent(PcView.this, com.limelight.piulink.SetupActivity.class));
+                com.limelight.piulink.PiuLinkTransitions.applyForward(PcView.this);
             }
         });
 
@@ -427,6 +434,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                 if (scanned != null && !scanned.trim().isEmpty()) {
                     startActivityForResult(new Intent(this, AddComputerManually.class)
                             .putExtra(AddComputerManually.EXTRA_AUTO_ADD_HOST, scanned.trim()), REQUEST_DESKTOP_ROUTE);
+                    com.limelight.piulink.PiuLinkTransitions.applyForward(this);
                 }
             }
             return;
@@ -446,6 +454,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
                     transfer.setClipData(files);
                     transfer.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                     startActivityForResult(transfer, REQUEST_MATTE_SEND_FILES);
+                    com.limelight.piulink.PiuLinkTransitions.applyModalEnter(this);
                 }
             }
             return;
@@ -475,14 +484,17 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         }
         int title = pc == null ? R.string.connection_history :
                 autoFailed ? R.string.route_choose_after_failure : R.string.connection_methods;
-        com.limelight.preferences.ConnectionRoutePicker.show(this, managerBinder, pc == null ? null : pc.uuid, title, (host, route) ->
+        com.limelight.preferences.ConnectionRoutePicker.show(this, managerBinder, pc == null ? null : pc.uuid, title, (host, route) -> {
                 startActivityForResult(new Intent(this, AddComputerManually.class)
                         .putExtra(AddComputerManually.EXTRA_ROUTE_HOST, host.uuid)
-                        .putExtra(AddComputerManually.EXTRA_ROUTE_KEY, route.key), REQUEST_DESKTOP_ROUTE));
+                        .putExtra(AddComputerManually.EXTRA_ROUTE_KEY, route.key), REQUEST_DESKTOP_ROUTE);
+                com.limelight.piulink.PiuLinkTransitions.applyForward(this);
+        });
     }
 
     private void openAddComputer() {
         startActivityForResult(new Intent(this, AddComputerManually.class), REQUEST_DESKTOP_ROUTE);
+        com.limelight.piulink.PiuLinkTransitions.applyForward(this);
     }
 
     @Override
@@ -809,6 +821,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         startActivityForResult(new Intent(this, AddComputerManually.class)
                 .putExtra(AddComputerManually.EXTRA_AUTO_ADD_HOST, computer.activeAddress.toString())
                 .putExtra(AddComputerManually.EXTRA_EXPECTED_HOST, computer.uuid), REQUEST_DESKTOP_ROUTE);
+        com.limelight.piulink.PiuLinkTransitions.applyForward(this);
     }
 
     private void doPair(final ComputerDetails computer, boolean announcePairing) {
@@ -1589,6 +1602,7 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
         Intent intent = new Intent(this, com.limelight.piulink.ssh.TerminalHub.class);
         if (address != null) intent.putExtra("host", address.address);
         startActivity(intent);
+        com.limelight.piulink.PiuLinkTransitions.applyForward(this);
     }
 
     private void configureMatteEdgeToEdge() {
@@ -1656,12 +1670,14 @@ public class PcView extends ThemedActivity implements AdapterFragmentCallbacks {
             @Override
             public void scanQr(Intent scanIntent) {
                 startActivityForResult(scanIntent, REQUEST_MATTE_SCAN_QR);
+                com.limelight.piulink.PiuLinkTransitions.applyModalEnter(PcView.this);
             }
 
             @Override
             public void addManual(String raw) {
                 startActivityForResult(new Intent(PcView.this, AddComputerManually.class)
                         .putExtra(AddComputerManually.EXTRA_AUTO_ADD_HOST, raw), REQUEST_DESKTOP_ROUTE);
+                com.limelight.piulink.PiuLinkTransitions.applyForward(PcView.this);
             }
 
             @Override

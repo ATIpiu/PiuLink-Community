@@ -58,6 +58,13 @@ try
             return 0;
         case ["set-port", var portArg]:
             return await SetCustomPortAsync(portArg);
+        case ["reconcile-firewall", .. var configPaths]:
+        {
+            var customPort = RustHostPortConfig.FindConfiguredCustomHttpPort(configPaths.FirstOrDefault());
+            if (!customPort.HasValue) return 0;
+            var health = await new FirewallProbe(new ProcessRunner()).ApplyConfiguredPortsAsync(customPort.Value, token);
+            return health.IsReady ? 0 : 1;
+        }
         case ["check", .. var checkFlags] when checkFlags.All(f => f is "--json" or "--upload" or "--dry-run" or "--yes"):
             return await RunSelfCheckAsync(checkFlags.Contains("--json"), checkFlags.Contains("--upload"), checkFlags.Contains("--dry-run"), checkFlags.Contains("--yes"), token);
         case ["upload-logs", .. var uploadFlags]:
@@ -179,7 +186,7 @@ static async Task<int> SetCustomPortAsync(string raw)
     {
         if (!int.TryParse(raw, out var value) || !RustHostPortConfig.IsValidBasePort(value))
         {
-            Console.Error.WriteLine($"Port must be an integer between {RustHostPortConfig.MinPort} and {RustHostPortConfig.MaxPort}, or 'default'.");
+            Console.Error.WriteLine($"Port must be an integer between {RustHostPortConfig.MinPort} and {RustHostPortConfig.MaxPort} whose derived ports do not conflict with reserved ports {RustHostPortConfig.CompanionPort}-{RustHostPortConfig.PrivateCompanionPort}, or 'default'.");
             return 64;
         }
         port = value;
@@ -441,18 +448,32 @@ static async Task<int> ProbeRemoteHostAsync(string target, CancellationToken tok
     if (target.StartsWith('['))
     {
         var close = target.IndexOf(']');
-        if (close > 1)
+        if (close <= 1)
         {
-            host = target[1..close];
-            if (close + 2 < target.Length && target[close + 1] == ':' && int.TryParse(target[(close + 2)..], out var p))
-                explicitPort = p;
+            Console.Error.WriteLine($"Invalid host target: {target}");
+            return 64;
+        }
+        host = target[1..close];
+        if (close + 1 < target.Length)
+        {
+            if (target[close + 1] != ':' || !int.TryParse(target[(close + 2)..], out var p) || p is < 1 or > 65535)
+            {
+                Console.Error.WriteLine($"Invalid port in target: {target}");
+                return 64;
+            }
+            explicitPort = p;
         }
     }
     else if (target.Count(c => c == ':') == 1)
     {
         var idx = target.IndexOf(':');
         host = target[..idx];
-        if (int.TryParse(target[(idx + 1)..], out var p)) explicitPort = p;
+        if (string.IsNullOrWhiteSpace(host) || !int.TryParse(target[(idx + 1)..], out var p) || p is < 1 or > 65535)
+        {
+            Console.Error.WriteLine($"Invalid port in target: {target}");
+            return 64;
+        }
+        explicitPort = p;
     }
 
     var candidateBasePorts = explicitPort.HasValue
@@ -473,6 +494,11 @@ static async Task<int> ProbeRemoteHostAsync(string target, CancellationToken tok
         Console.WriteLine($"Checking port block (base {basePort}):");
         foreach (var (name, port) in checkPorts)
         {
+            if (port is < 1 or > 65535)
+            {
+                Console.WriteLine($"  [SKIP] TCP {port,-5} {name} (derived port out of 1..65535 range)");
+                continue;
+            }
             var sw = Stopwatch.StartNew();
             try
             {

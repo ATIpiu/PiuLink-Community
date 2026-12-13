@@ -21,13 +21,14 @@ internal sealed class SshApproval(HostState state)
             return request?.ExpiresAt > DateTimeOffset.UtcNow ? request : null;
         }
         catch (FileNotFoundException) { return null; }
+        catch (JsonException) { return null; }
     }
 
     internal async Task<bool> RequestAsync(string key, string device, string address, CancellationToken shutdown)
     {
         if (device.Length is < 1 or > 80 || device.Any(char.IsControl) ||
             key.Length is < 32 or > 2048 ||
-            !Regex.IsMatch(key, @"\A(?:ssh-rsa|ssh-ed25519) [A-Za-z0-9+/]+={0,2}(?: [A-Za-z0-9_-]{1,80})?\z"))
+            !Regex.IsMatch(key, @"\A(?:ssh-rsa|ssh-ed25519) [A-Za-z0-9+/]+={0,2}(?: [A-Za-z0-9_.@+-]{1,80})?\z"))
             throw new ArgumentException("Invalid SSH key or device name.");
         if (!_slot.Wait(0)) return false;
         try
@@ -60,14 +61,19 @@ internal sealed class SshApproval(HostState state)
         if (request is null || request.Id != id || request.Fingerprint != fingerprint ||
             await FingerprintAsync(request.Key, token) != fingerprint)
             throw new IOException("The pending SSH request or fingerprint does not match.");
-        var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh");
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrWhiteSpace(home))
+            throw new IOException("Could not determine the current user's home directory.");
+        var directory = Path.Combine(home, ".ssh");
+        if (Directory.Exists(directory) && (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Add this key manually because ~/.ssh is a symbolic link.");
         Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var path = Path.Combine(directory, "authorized_keys");
+        if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Add this key manually because authorized_keys is a symbolic link.");
         var previous = File.Exists(path) ? File.ReadAllText(path) : "";
         if (!previous.Split('\n').Any(line => line.Trim() == request.Key))
         {
-            if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("Add this key manually because authorized_keys is a symbolic link.");
             using var file = new FileStream(path, new FileStreamOptions
             {
                 Access = FileAccess.Write, Mode = FileMode.Append, Share = FileShare.Read,
@@ -87,19 +93,26 @@ internal sealed class SshApproval(HostState state)
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
         };
         using var process = Process.Start(start) ?? throw new IOException("Could not run ssh-keygen.");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(4));
+        var ct = timeout.Token;
         try
         {
-            await process.StandardInput.WriteLineAsync(key.AsMemory(), token);
+            await process.StandardInput.WriteLineAsync(key.AsMemory(), ct);
             process.StandardInput.Close();
-            var output = process.StandardOutput.ReadToEndAsync(token);
-            var error = process.StandardError.ReadToEndAsync(token);
-            await process.WaitForExitAsync(token);
+            var output = process.StandardOutput.ReadToEndAsync(ct);
+            var error = process.StandardError.ReadToEndAsync(ct);
+            await process.WaitForExitAsync(ct);
             await error;
             var parts = (await output).Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (process.ExitCode != 0 || parts.Length < 2 || !parts[1].StartsWith("SHA256:", StringComparison.Ordinal))
                 throw new ArgumentException("Invalid OpenSSH public key.");
             return parts[1];
         }
-        finally { if (!process.HasExited) process.Kill(); }
+        finally
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
+        }
     }
 }

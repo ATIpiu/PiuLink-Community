@@ -29,11 +29,7 @@ impl AbsoluteClip {
             return;
         };
         if let Some(previous) = self.0.get() {
-            if !holds_clip(&previous) {
-                self.0.set(None);
-                return;
-            }
-            if same_rect(&previous, &region) {
+            if holds_clip(&previous) && same_rect(&previous, &region) {
                 return;
             }
         }
@@ -106,7 +102,8 @@ impl RelativeMouse {
             self.release();
             return false;
         };
-        if !holds_clip(&active.clip) || (!same_rect(&clip, &active.clip) && ClipCursor(&clip) == 0)
+        if (!holds_clip(&active.clip) || !same_rect(&clip, &active.clip))
+            && ClipCursor(&clip) == 0
         {
             self.release();
             return false;

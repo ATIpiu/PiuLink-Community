@@ -1,0 +1,228 @@
+package com.limelight.piulink.virtualkeys;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import com.limelight.nvstream.input.MouseButtonPacket;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * Persistence, UU-style default gaming layout, and categorized preset catalog for virtual keys.
+ */
+public final class VirtualKeyLayoutStore {
+    public static final String PREFS_NAME = "piulink_virtual_keys_v1";
+    private static final String KEY_ENABLED = "enabled";
+    private static final String KEY_OPACITY = "opacity";
+    private static final String KEY_ITEMS = "items_json";
+
+    public static final int DEFAULT_OPACITY = 70;
+    public static final int MIN_OPACITY = 20;
+    public static final int MAX_OPACITY = 100;
+
+    private VirtualKeyLayoutStore() {}
+
+    public static final class PresetEntry {
+        public final String title;
+        public final String type;
+        public final String label;
+        public final int vk;
+        public final byte mouseButton;
+        public final byte scrollDelta;
+        public final float sizeDp;
+        public final boolean toggle;
+
+        PresetEntry(String title, String type, String label, int vk, byte mouseButton, byte scrollDelta, float sizeDp, boolean toggle) {
+            this.title = title;
+            this.type = type;
+            this.label = label;
+            this.vk = vk;
+            this.mouseButton = mouseButton;
+            this.scrollDelta = scrollDelta;
+            this.sizeDp = sizeDp;
+            this.toggle = toggle;
+        }
+
+        public VirtualKeyItem instantiate(float xPercent, float yPercent) {
+            String id = "vk_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+            return new VirtualKeyItem(id, type, label, vk, mouseButton, scrollDelta, xPercent, yPercent, sizeDp, toggle);
+        }
+    }
+
+    public static final class PresetCategory {
+        public final String name;
+        public final List<PresetEntry> entries;
+
+        PresetCategory(String name, List<PresetEntry> entries) {
+            this.name = name;
+            this.entries = entries;
+        }
+    }
+
+    public static boolean isEnabled(Context context) {
+        return prefs(context).getBoolean(KEY_ENABLED, false);
+    }
+
+    public static void setEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply();
+    }
+
+    public static int getOpacity(Context context) {
+        return clampOpacity(prefs(context).getInt(KEY_OPACITY, DEFAULT_OPACITY));
+    }
+
+    public static void setOpacity(Context context, int opacity) {
+        prefs(context).edit().putInt(KEY_OPACITY, clampOpacity(opacity)).apply();
+    }
+
+    public static int clampOpacity(int opacity) {
+        return Math.max(MIN_OPACITY, Math.min(MAX_OPACITY, opacity));
+    }
+
+    public static List<VirtualKeyItem> loadLayout(Context context) {
+        String raw = prefs(context).getString(KEY_ITEMS, null);
+        return deserialize(raw);
+    }
+
+    public static void saveLayout(Context context, List<VirtualKeyItem> items) {
+        prefs(context).edit().putString(KEY_ITEMS, serialize(items)).apply();
+    }
+
+    public static List<VirtualKeyItem> resetLayout(Context context) {
+        List<VirtualKeyItem> defaults = defaultGamingLayout();
+        saveLayout(context, defaults);
+        return defaults;
+    }
+
+    private static SharedPreferences prefs(Context context) {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    public static List<VirtualKeyItem> defaultGamingLayout() {
+        List<VirtualKeyItem> items = new ArrayList<>();
+        // Left side: WASD wheel + common movement modifiers & menu keys
+        items.add(new VirtualKeyItem("default_wasd", VirtualKeyItem.TYPE_WASD_WHEEL, "WASD", 0, (byte) 0, (byte) 0, 0.15f, 0.72f, 156f, false));
+        items.add(key("default_shift", "Shift", 0xA0, 0.07f, 0.44f, 54f, false));
+        items.add(key("default_ctrl", "Ctrl", 0xA2, 0.07f, 0.29f, 52f, false));
+        items.add(key("default_tab", "Tab", 0x09, 0.18f, 0.16f, 50f, false));
+        items.add(key("default_esc", "Esc", 0x1B, 0.07f, 0.14f, 48f, false));
+
+        // Right side: mouse primary/secondary, jump, interact & skills
+        items.add(mouse("default_lmb", "左键", MouseButtonPacket.BUTTON_LEFT, 0.86f, 0.66f, 74f));
+        items.add(mouse("default_rmb", "右键", MouseButtonPacket.BUTTON_RIGHT, 0.75f, 0.75f, 62f));
+        items.add(key("default_space", "Space", 0x20, 0.88f, 0.85f, 66f, false));
+        items.add(key("default_e", "E", 0x45, 0.77f, 0.50f, 54f, false));
+        items.add(key("default_f", "F", 0x46, 0.88f, 0.46f, 54f, false));
+        items.add(key("default_r", "R", 0x52, 0.67f, 0.60f, 52f, false));
+        items.add(key("default_q", "Q", 0x51, 0.68f, 0.42f, 52f, false));
+        return items;
+    }
+
+    private static VirtualKeyItem key(String id, String label, int vk, float x, float y, float sizeDp, boolean toggle) {
+        return new VirtualKeyItem(id, VirtualKeyItem.TYPE_KEY, label, vk, (byte) 0, (byte) 0, x, y, sizeDp, toggle);
+    }
+
+    private static VirtualKeyItem mouse(String id, String label, byte button, float x, float y, float sizeDp) {
+        return new VirtualKeyItem(id, VirtualKeyItem.TYPE_MOUSE_BUTTON, label, 0, button, (byte) 0, x, y, sizeDp, false);
+    }
+
+    public static String serialize(List<VirtualKeyItem> items) {
+        JSONArray array = new JSONArray();
+        if (items != null) {
+            for (VirtualKeyItem item : items) {
+                if (item == null) continue;
+                try {
+                    array.put(item.toJson());
+                } catch (JSONException ignored) {
+                }
+            }
+        }
+        return array.toString();
+    }
+
+    public static List<VirtualKeyItem> deserialize(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return defaultGamingLayout();
+        }
+        try {
+            JSONArray array = new JSONArray(raw);
+            List<VirtualKeyItem> result = new ArrayList<>();
+            for (int i = 0; i < array.length(); i++) {
+                VirtualKeyItem item = VirtualKeyItem.fromJson(array.optJSONObject(i));
+                if (item != null) {
+                    result.add(item);
+                }
+            }
+            return result.isEmpty() ? defaultGamingLayout() : result;
+        } catch (JSONException e) {
+            return defaultGamingLayout();
+        }
+    }
+
+    public static List<PresetCategory> catalogCategories() {
+        List<PresetCategory> categories = new ArrayList<>();
+
+        List<PresetEntry> wheels = new ArrayList<>();
+        wheels.add(new PresetEntry("WASD 轮盘 (8向移动)", VirtualKeyItem.TYPE_WASD_WHEEL, "WASD", 0, (byte) 0, (byte) 0, 156f, false));
+        wheels.add(new PresetEntry("方向键轮盘 (↑↓←→)", VirtualKeyItem.TYPE_ARROW_WHEEL, "方向", 0, (byte) 0, (byte) 0, 156f, false));
+        categories.add(new PresetCategory("方向轮盘", wheels));
+
+        List<PresetEntry> mouse = new ArrayList<>();
+        mouse.add(new PresetEntry("鼠标左键", VirtualKeyItem.TYPE_MOUSE_BUTTON, "左键", 0, MouseButtonPacket.BUTTON_LEFT, (byte) 0, 68f, false));
+        mouse.add(new PresetEntry("鼠标右键", VirtualKeyItem.TYPE_MOUSE_BUTTON, "右键", 0, MouseButtonPacket.BUTTON_RIGHT, (byte) 0, 60f, false));
+        mouse.add(new PresetEntry("鼠标中键", VirtualKeyItem.TYPE_MOUSE_BUTTON, "中键", 0, MouseButtonPacket.BUTTON_MIDDLE, (byte) 0, 54f, false));
+        mouse.add(new PresetEntry("滚轮向上", VirtualKeyItem.TYPE_MOUSE_SCROLL, "滚轮↑", 0, (byte) 0, (byte) 1, 52f, false));
+        mouse.add(new PresetEntry("滚轮向下", VirtualKeyItem.TYPE_MOUSE_SCROLL, "滚轮↓", 0, (byte) 0, (byte) -1, 52f, false));
+        categories.add(new PresetCategory("鼠标按键", mouse));
+
+        List<PresetEntry> common = new ArrayList<>();
+        common.add(keyPreset("Space (空格)", "Space", 0x20, 64f, false));
+        common.add(keyPreset("Shift", "Shift", 0xA0, 54f, false));
+        common.add(keyPreset("Shift (切换锁定)", "Shift", 0xA0, 54f, true));
+        common.add(keyPreset("Ctrl", "Ctrl", 0xA2, 54f, false));
+        common.add(keyPreset("Alt", "Alt", 0xA4, 52f, false));
+        common.add(keyPreset("Tab", "Tab", 0x09, 52f, false));
+        common.add(keyPreset("Esc", "Esc", 0x1B, 50f, false));
+        common.add(keyPreset("Enter (回车)", "Enter", 0x0D, 56f, false));
+        common.add(keyPreset("Backspace (退格)", "Back", 0x08, 54f, false));
+        common.add(keyPreset("Delete", "Del", 0x2E, 52f, false));
+        common.add(keyPreset("↑ (上)", "↑", 0x26, 52f, false));
+        common.add(keyPreset("↓ (下)", "↓", 0x28, 52f, false));
+        common.add(keyPreset("← (左)", "←", 0x25, 52f, false));
+        common.add(keyPreset("→ (右)", "→", 0x27, 52f, false));
+        categories.add(new PresetCategory("常用功能键", common));
+
+        List<PresetEntry> letters = new ArrayList<>();
+        for (char c = 'A'; c <= 'Z'; c++) {
+            String s = String.valueOf(c);
+            letters.add(keyPreset(s, s, c, 52f, false));
+        }
+        categories.add(new PresetCategory("字母 A - Z", letters));
+
+        List<PresetEntry> numbers = new ArrayList<>();
+        for (int n = 0; n <= 9; n++) {
+            String s = String.valueOf(n);
+            numbers.add(keyPreset(s, s, 0x30 + n, 52f, false));
+        }
+        categories.add(new PresetCategory("数字 0 - 9", numbers));
+
+        List<PresetEntry> fnKeys = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            String s = "F" + i;
+            fnKeys.add(keyPreset(s, s, 0x70 + (i - 1), 52f, false));
+        }
+        categories.add(new PresetCategory("功能键 F1 - F12", fnKeys));
+
+        return categories;
+    }
+
+    private static PresetEntry keyPreset(String title, String label, int vk, float sizeDp, boolean toggle) {
+        return new PresetEntry(title, VirtualKeyItem.TYPE_KEY, label, vk, (byte) 0, (byte) 0, sizeDp, toggle);
+    }
+}

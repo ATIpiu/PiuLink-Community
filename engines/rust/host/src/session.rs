@@ -208,6 +208,8 @@ impl Launch {
 struct Registry {
     stopping: bool,
     launching: bool,
+    launching_owner: Option<Vec<u8>>,
+    launching_revoked: bool,
     rtsp: Option<TcpListener>,
     active: Vec<Active>,
     application: Option<Arc<ApplicationSession>>,
@@ -223,7 +225,10 @@ struct LaunchReservation<'a> {
 impl Drop for LaunchReservation<'_> {
     fn drop(&mut self) {
         if self.active {
-            self.registry.lock().unwrap().launching = false;
+            let mut registry = self.registry.lock().unwrap();
+            registry.launching = false;
+            registry.launching_owner = None;
+            registry.launching_revoked = false;
         }
     }
 }
@@ -437,8 +442,40 @@ impl Sessions {
         );
         ensure!(matches!(capture, None | Some("wgc" | "ddx")), "unsupported Windows capture method");
         media::encoder_path()?;
+        self.launch_after_encoder_check(
+            owner,
+            launch,
+            q,
+            peer,
+            local,
+            output,
+            video,
+            prepared_display,
+            key_id,
+            capture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_after_encoder_check(
+        &self,
+        owner: &[u8],
+        launch: Option<&Application>,
+        q: &Query,
+        peer: HostAddress,
+        local: HostAddress,
+        output: Option<String>,
+        video: &crate::engine_config::VideoSettings,
+        prepared_display: bool,
+        key_id: i64,
+        capture: Option<&str>,
+    ) -> Result<Option<Launch>> {
         let mut key = Zeroizing::new([0; 16]);
         hex::decode_to_slice(q.get("rikey").context("missing session key")?, &mut key[..])?;
+        let mut reservation = LaunchReservation {
+            registry: &self.registry,
+            active: false,
+        };
         let mut registry = self.registry.lock().unwrap();
         let retired = registry.prune_finished_active();
         if !retired.is_empty() {
@@ -454,10 +491,9 @@ impl Sessions {
             return Ok(None);
         }
         registry.launching = true;
-        let mut reservation = LaunchReservation {
-            registry: &self.registry,
-            active: true,
-        };
+        registry.launching_owner = Some(owner.to_vec());
+        registry.launching_revoked = false;
+        reservation.active = true;
         let mut retained = registry
             .application
             .as_ref()
@@ -668,10 +704,16 @@ impl Sessions {
         let worker_stop = stop.clone();
         let worker_done = done.clone();
         let mut registry = self.registry.lock().unwrap();
+        let revoked_during_launch = registry.launching_revoked;
         registry.launching = false;
+        registry.launching_owner = None;
+        registry.launching_revoked = false;
         reservation.active = false;
-        if registry.stopping {
-            eprintln!("Session launch rejected (503): registry entered stopping state during setup");
+        if registry.stopping || revoked_during_launch {
+            eprintln!(
+                "Session launch rejected (503): stopping={} revoked_during_launch={}",
+                registry.stopping, revoked_during_launch
+            );
             return Ok(None);
         }
         ensure!(
@@ -705,6 +747,23 @@ impl Sessions {
         let worker = thread::Builder::new()
             .name("piulink-session".into())
             .spawn(move || {
+                struct WorkerCleanup {
+                    registry: std::sync::Weak<Mutex<Registry>>,
+                    done: Arc<AtomicBool>,
+                    stop: Arc<SessionStop>,
+                }
+                impl Drop for WorkerCleanup {
+                    fn drop(&mut self) {
+                        finish_active_session(&self.registry, &self.done);
+                        self.stop.finish();
+                    }
+                }
+                let _cleanup = WorkerCleanup {
+                    registry: worker_registry,
+                    done: worker_done,
+                    stop: worker_stop.clone(),
+                };
+                let (listener, transport) = (listener, transport);
                 let started = (|| -> Result<()> {
                     if let Some(ready) = ready {
                         ready.recv().context("application launch interrupted")??;
@@ -717,8 +776,6 @@ impl Sessions {
                     diagnostics.record(Event::SessionFailed);
                     drop(listener);
                     drop(transport);
-                    finish_active_session(&worker_registry, &worker_done);
-                    worker_stop.finish();
                     let _ = confirm.send(Err(e));
                     return;
                 }
@@ -741,8 +798,6 @@ impl Sessions {
                 } else {
                     diagnostics.record(Event::NegotiationEnded);
                 }
-                finish_active_session(&worker_registry, &worker_done);
-                worker_stop.finish();
             });
         if let Err(e) = worker {
             self.diagnostics.record(Event::SessionFailed);
@@ -830,7 +885,10 @@ impl Sessions {
         CancelOutcome::Finished
     }
     pub fn stop_clients(&self, revoked: impl Fn(&[u8]) -> bool) {
-        let registry = self.registry.lock().unwrap();
+        let mut registry = self.registry.lock().unwrap();
+        if registry.launching_owner.as_deref().is_some_and(&revoked) {
+            registry.launching_revoked = true;
+        }
         if let Some(app) = registry.application.as_ref().filter(|app| revoked(&app.owner)) {
             app.stop.store(true, Ordering::Release);
         }
@@ -900,7 +958,10 @@ impl Sessions {
         use sha2::{Digest, Sha256};
         let state = self.registry.lock().unwrap();
         state.stopping
-            || state.active().next().is_some()
+            || state.active().any(|active| {
+                active.playing.load(Ordering::Acquire)
+                    || &<[u8; 32]>::from(Sha256::digest(&active.owner)) != owner
+            })
             || state.application.as_ref().is_some_and(|a| {
                 !a.done.load(Ordering::Acquire)
                     && (a.stop.load(Ordering::Acquire)
@@ -1587,6 +1648,24 @@ mod tests {
         assert!(sessions.display_busy(&[0; 32]));
         sessions.stop_clients(|owner| owner == [2]);
         assert!(second_stop.flag().load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn revoking_client_during_launch_marks_in_flight_launch_revoked() {
+        let done = Arc::new(AtomicBool::new(true));
+        let sessions = test_sessions(active_session(vec![9], done));
+        {
+            let mut reg = sessions.registry.lock().unwrap();
+            reg.launching = true;
+            reg.launching_owner = Some(vec![7, 8]);
+            reg.launching_revoked = false;
+        }
+        // Revoking an unrelated client must not affect the launching owner.
+        sessions.stop_clients(|owner| owner == [1, 2]);
+        assert!(!sessions.registry.lock().unwrap().launching_revoked);
+        // Revoking the launching owner marks launching_revoked so launch rejects before active.push.
+        sessions.stop_clients(|owner| owner == [7, 8]);
+        assert!(sessions.registry.lock().unwrap().launching_revoked);
     }
 
     #[test]
@@ -2364,5 +2443,108 @@ mod tests {
             worker.join().unwrap().unwrap();
             assert!(playing.load(Ordering::Acquire));
         });
+    }
+
+    #[test]
+    fn launch_early_returns_do_not_deadlock_and_clear_reservation() {
+        let rtsp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sessions = Sessions {
+            registry: Arc::new(Mutex::new(Registry {
+                rtsp: Some(rtsp),
+                ..Registry::default()
+            })),
+            diagnostics: Arc::new(Diagnostics::default()),
+            media_udp: crate::media_udp::MediaUdp::default(),
+            control_host: crate::control_transport::ControlHost::default(),
+            base: 47989,
+            audio_sinks: None,
+            audio_route: Arc::default(),
+            display_modes: DisplayModes::default(),
+            fec_percentage: 20,
+            ping_timeout: Duration::from_secs(10),
+            input: crate::input::Settings::read(""),
+            windows: Arc::default(),
+            teardown_watchdog: None,
+        };
+
+        // Insert an active session owned by Client A.
+        let (live, _live_rx) = media::LiveCapture::channel();
+        {
+            let mut reg = sessions.registry.lock().unwrap();
+            reg.active.push(Active {
+                lease: None,
+                encoder: Selection {
+                    backend: crate::encoder_policy::Backend::Nvenc,
+                    support: crate::codec_support::CodecSupport::AVC_ONLY,
+                },
+                live,
+                app_id: 1,
+                playing: Arc::new(AtomicBool::new(true)),
+                owner: b"client-a".to_vec(),
+                stop: Arc::new(SessionStop::new(None)),
+                done: Arc::new(AtomicBool::new(false)),
+                desktop: None,
+            });
+        }
+
+        let mut q = Query::default();
+        q.insert("corever".to_string(), "1".to_string());
+        q.insert("rikeyid".to_string(), "1".to_string());
+        q.insert("rikey".to_string(), "00112233445566778899aabbccddeeff".to_string());
+        let video = crate::engine_config::VideoSettings::default();
+        let peer = loopback();
+
+        // 1) Second-client /launch while Client A is active must return Ok(None) without deadlocking
+        //    and must clear launching / launching_owner.
+        let res = sessions
+            .launch_after_encoder_check(
+                b"client-b",
+                None,
+                &q,
+                peer,
+                peer,
+                None,
+                &video,
+                false,
+                1,
+                None,
+            )
+            .unwrap();
+        assert!(res.is_none());
+        {
+            let reg = sessions.registry.lock().unwrap();
+            assert!(!reg.launching);
+            assert!(reg.launching_owner.is_none());
+            assert!(!reg.launching_revoked);
+        }
+
+        // 2) Early `?` failure after reservation (invalid continuousaudio) while resuming a retained
+        //    app must return Err without deadlocking and must clear launching / launching_owner.
+        {
+            let mut reg = sessions.registry.lock().unwrap();
+            reg.active.clear();
+            let stop = Arc::new(SessionStop::new(None));
+            reg.application = Some(ApplicationSession::new(1, b"client-b", &stop));
+        }
+        q.insert("continuousaudio".to_string(), "invalid".to_string());
+        let err = sessions.launch_after_encoder_check(
+            b"client-b",
+            None,
+            &q,
+            peer,
+            peer,
+            None,
+            &video,
+            false,
+            1,
+            None,
+        );
+        assert!(err.is_err());
+        {
+            let reg = sessions.registry.lock().unwrap();
+            assert!(!reg.launching);
+            assert!(reg.launching_owner.is_none());
+            assert!(!reg.launching_revoked);
+        }
     }
 }

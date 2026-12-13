@@ -35,7 +35,19 @@ pub(crate) const COMPANION_PORT: u16 = 48011;
 pub(crate) fn probe_port(address: &str, timeout: Duration) -> Result<Duration, String> {
     let endpoint = Endpoint::parse(address)?;
     let start = Instant::now();
-    let _connection = endpoint.connect(start + timeout)?;
+    let mut stream = endpoint.connect(start + timeout)?;
+    let response = wire::request(
+        &mut stream,
+        &endpoint.authority(endpoint.port),
+        "GET",
+        "/serverinfo",
+        &[],
+        &[],
+        XML_LIMIT,
+    )?;
+    require_success(&response)?;
+    let xml = parse_xml(&response.body)?;
+    let _ = success_root(&xml)?;
     Ok(start.elapsed())
 }
 
@@ -75,9 +87,39 @@ pub(crate) fn stream_advertisement_cancellable(
     })
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NativeDisplay {
     pub id: String,
     pub name: String,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+    pub supports_exclusive_capture: Option<bool>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub modes: Vec<crate::commands::DisplayMode>,
+    pub scale_percent: Option<u16>,
+    pub scale_options: Vec<u16>,
+    pub supports_window_gathering: Option<bool>,
+    pub supports_display_scaling: Option<bool>,
+}
+
+impl From<NativeDisplay> for crate::commands::Display {
+    fn from(display: NativeDisplay) -> Self {
+        Self {
+            device_id: display.id,
+            name: display.name,
+            is_primary: display.is_primary,
+            is_virtual: display.is_virtual,
+            supports_exclusive_capture: display.supports_exclusive_capture,
+            width: display.width,
+            height: display.height,
+            modes: display.modes,
+            scale_percent: display.scale_percent,
+            scale_options: display.scale_options,
+            supports_window_gathering: display.supports_window_gathering,
+            supports_display_scaling: display.supports_display_scaling,
+        }
+    }
 }
 
 pub(crate) struct PairedHost {
@@ -303,7 +345,12 @@ impl PairedHost {
         Some(pairs.join(":"))
     }
 
-    pub(crate) fn trigger_auto_unlock(&self, credential: &str, cancel: Option<&AtomicBool>) {
+    pub(crate) fn trigger_auto_unlock(
+        &self,
+        credential: &str,
+        companion_port: u16,
+        cancel: Option<&AtomicBool>,
+    ) {
         if credential.is_empty() {
             return;
         }
@@ -326,9 +373,9 @@ impl PairedHost {
             cancel,
         );
         match response {
-            Ok(resp) if resp.status == 404 && port != 48011 => {
+            Ok(resp) if resp.status == 404 && companion_port != 0 && port != companion_port => {
                 if let Err(err) = self.request_cancellable(
-                    48011,
+                    companion_port,
                     "POST",
                     "/piulink/auto-unlock",
                     &[("Content-Type", "application/json")],
@@ -339,7 +386,7 @@ impl PairedHost {
                 ) {
                     crate::settings::record_event_detail(
                         "connect.auth",
-                        format!("auto-unlock fallback on :48011 failed: {err}"),
+                        format!("auto-unlock fallback on :{companion_port} failed: {err}"),
                     );
                 }
             }
@@ -471,15 +518,31 @@ pub(crate) fn parse_app_list(
         .collect()
 }
 
-pub(crate) fn displays(address: &str, forwarded_port: Option<u16>) -> Result<Vec<NativeDisplay>, String> {
-    let host = PairedHost::discover(address)?;
-    let response = host.request(forwarded_port.unwrap_or(host.companion_port()), "GET", "/v1/displays", &[], &[], 128 * 1024)?;
+pub(crate) fn displays_from_peer(
+    host: &PairedHost,
+    forwarded_port: Option<u16>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<NativeDisplay>, String> {
+    let response = host.request_cancellable(
+        forwarded_port.unwrap_or(host.companion_port()),
+        "GET",
+        "/v1/displays",
+        &[],
+        &[],
+        128 * 1024,
+        Instant::now() + HTTP_TIMEOUT,
+        cancel,
+    )?;
     require_success(&response)?;
     parse_displays(&response.body)
 }
 
 pub(crate) fn quit(address: &str, cancel: &AtomicBool) -> Result<(), String> {
     let host = PairedHost::discover_cancellable(address, Some(cancel))?;
+    quit_peer(&host, cancel)
+}
+
+pub(crate) fn quit_peer(host: &PairedHost, cancel: &AtomicBool) -> Result<(), String> {
     let deadline = Instant::now() + QUIT_TIMEOUT;
     // A lost response still allows the Host to have received the request.
     let response = host.game_request_cancellable("cancel", deadline, Some(cancel))?;
@@ -669,8 +732,30 @@ fn idle(root: Node<'_, '_>, host_id: &str) -> Result<bool, String> {
 
 fn parse_displays(bytes: &[u8]) -> Result<Vec<NativeDisplay>, String> {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Size {
+        width: u32,
+        height: u32,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Mode {
+        width: u32,
+        height: u32,
+        fps: u16,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Inventory {
         displays: Vec<Display>,
+        #[serde(default)]
+        virtual_resolutions: Vec<Size>,
+        #[serde(default)]
+        virtual_refresh_rates: Vec<u16>,
+        #[serde(default)]
+        supports_display_scaling: Option<bool>,
+        #[serde(default)]
+        supports_window_gathering: Option<bool>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -679,12 +764,51 @@ fn parse_displays(bytes: &[u8]) -> Result<Vec<NativeDisplay>, String> {
         device_id: String,
         #[serde(default)]
         name: Option<String>,
+        #[serde(default)]
+        is_primary: bool,
+        #[serde(default)]
+        is_virtual: bool,
+        #[serde(default)]
+        supports_exclusive_capture: Option<bool>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        modes: Option<Vec<Mode>>,
+        #[serde(default)]
+        scale_percent: Option<u16>,
+        #[serde(default)]
+        scale_options: Option<Vec<u16>>,
     }
     let inventory: Inventory =
         serde_json::from_slice(bytes).map_err(|_| "Host 返回的屏幕数据无效。")?;
     if inventory.displays.is_empty() {
         return Err("Host 没有返回可用的屏幕。".into());
     }
+    let fallback_virtual_modes: Vec<crate::commands::DisplayMode> = {
+        let mut out = Vec::new();
+        for size in &inventory.virtual_resolutions {
+            if !(100..=99999).contains(&size.width) || !(100..=99999).contains(&size.height) {
+                continue;
+            }
+            for &fps in &inventory.virtual_refresh_rates {
+                if !(10..=480).contains(&fps) {
+                    continue;
+                }
+                out.push(crate::commands::DisplayMode {
+                    width: size.width,
+                    height: size.height,
+                    fps,
+                });
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    };
+    let supports_window_gathering = inventory.supports_window_gathering;
+    let supports_display_scaling = inventory.supports_display_scaling;
     let mut ids = HashSet::new();
     inventory
         .displays
@@ -698,9 +822,52 @@ fn parse_displays(bytes: &[u8]) -> Result<Vec<NativeDisplay>, String> {
                 .name
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| format!("Display {}", u64::from(display.capture_index) + 1));
+            let mut modes: Vec<crate::commands::DisplayMode> = display
+                .modes
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| {
+                    (100..=99999).contains(&m.width)
+                        && (100..=99999).contains(&m.height)
+                        && (10..=480).contains(&m.fps)
+                })
+                .map(|m| crate::commands::DisplayMode {
+                    width: m.width,
+                    height: m.height,
+                    fps: m.fps,
+                })
+                .collect();
+            modes.sort();
+            modes.dedup();
+            if modes.is_empty() && display.is_virtual {
+                modes = fallback_virtual_modes.clone();
+            }
+            let mut scale_options: Vec<u16> = display
+                .scale_options
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|v| (100..=500).contains(v))
+                .collect();
+            scale_options.sort();
+            scale_options.dedup();
+            let scale_percent = display.scale_percent.filter(|v| (100..=500).contains(v));
+            let (width, height) = match (display.width, display.height) {
+                (Some(w @ 100..=99999), Some(h @ 100..=99999)) => (Some(w), Some(h)),
+                _ => (None, None),
+            };
             Ok(NativeDisplay {
                 id: display.device_id,
                 name,
+                is_primary: display.is_primary,
+                is_virtual: display.is_virtual,
+                supports_exclusive_capture: display.supports_exclusive_capture,
+                width,
+                height,
+                modes,
+                scale_percent,
+                scale_options,
+                supports_window_gathering,
+                supports_display_scaling,
             })
         })
         .collect()
@@ -766,5 +933,109 @@ mod tests {
         assert_eq!(displays[0].name, "Display 3");
         let duplicate = br#"{"displays":[{"captureIndex":0,"deviceId":"A"},{"captureIndex":1,"deviceId":"a","name":"Screen"}]}"#;
         assert!(parse_displays(duplicate).is_err());
+    }
+
+    #[test]
+    fn preserves_rich_display_capabilities_and_virtual_fallback_modes() {
+        let payload = br#"{
+            "supportsWindowGathering": true,
+            "supportsDisplayScaling": false,
+            "virtualResolutions": [{"width": 2560, "height": 1440}],
+            "virtualRefreshRates": [60, 120],
+            "displays": [
+                {
+                    "captureIndex": 0,
+                    "deviceId": "phys-0",
+                    "name": "Primary Monitor",
+                    "isPrimary": true,
+                    "isVirtual": false,
+                    "width": 3840,
+                    "height": 2160,
+                    "scalePercent": 150,
+                    "scaleOptions": [150, 100, 200, 150],
+                    "modes": [
+                        {"width": 3840, "height": 2160, "fps": 120},
+                        {"width": 1920, "height": 1080, "fps": 60}
+                    ]
+                },
+                {
+                    "captureIndex": 1,
+                    "deviceId": "vdd-0",
+                    "name": "Virtual Screen",
+                    "isPrimary": false,
+                    "isVirtual": true,
+                    "supportsExclusiveCapture": true
+                }
+            ]
+        }"#;
+        let parsed = parse_displays(payload).unwrap();
+        assert_eq!(parsed.len(), 2);
+        let phys = &parsed[0];
+        assert!(phys.is_primary);
+        assert!(!phys.is_virtual);
+        assert_eq!(phys.width, Some(3840));
+        assert_eq!(phys.height, Some(2160));
+        assert_eq!(phys.scale_percent, Some(150));
+        assert_eq!(phys.scale_options, vec![100, 150, 200]);
+        assert_eq!(phys.modes.len(), 2);
+        assert_eq!(phys.supports_window_gathering, Some(true));
+        assert_eq!(phys.supports_display_scaling, Some(false));
+
+        let virt = &parsed[1];
+        assert!(virt.is_virtual);
+        assert_eq!(virt.supports_exclusive_capture, Some(true));
+        assert_eq!(virt.modes.len(), 2);
+        assert_eq!(virt.modes[0].width, 2560);
+        assert_eq!(virt.modes[0].fps, 60);
+        assert_eq!(virt.modes[1].fps, 120);
+    }
+
+    #[test]
+    fn auto_unlock_falls_back_to_resolved_companion_port_on_404() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let https_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let https_addr = https_listener.local_addr().unwrap();
+        let companion_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let companion_port = companion_listener.local_addr().unwrap().port();
+        assert_ne!(companion_port, 48011);
+
+        let (mut host, server_cfg) = paired_fixture(https_addr, "host-unlock");
+        host.status.https_port = Some(https_addr.port());
+
+        let cfg1 = Arc::clone(&server_cfg);
+        let https_thread = std::thread::spawn(move || {
+            let (stream, _) = https_listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(cfg1).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            let mut buf = [0u8; 2048];
+            let _ = tls.read(&mut buf);
+            let _ = tls.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = tls.flush();
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let cfg2 = Arc::clone(&server_cfg);
+        let companion_thread = std::thread::spawn(move || {
+            let (stream, _) = companion_listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(cfg2).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            let mut buf = [0u8; 2048];
+            let n = tls.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = tx.send(req);
+            let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = tls.flush();
+        });
+
+        host.trigger_auto_unlock("secret-pin", companion_port, None);
+        https_thread.join().unwrap();
+        companion_thread.join().unwrap();
+
+        let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(received.starts_with("POST /piulink/auto-unlock HTTP/1.1"));
+        assert!(received.contains("secret-pin"));
     }
 }

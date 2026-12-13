@@ -124,17 +124,17 @@ impl ReconfigureControl {
         self.displays.lock().ok()?.take()
     }
 
-    fn publish_displays(&self, displays: Vec<Display>) {
+    pub(crate) fn publish_displays(&self, displays: Vec<Display>) {
         if let Ok(mut slot) = self.displays.lock() {
             *slot = Some(displays);
         }
     }
 
-    fn is_requested(&self) -> bool {
+    pub(crate) fn is_requested(&self) -> bool {
         self.state.load(Ordering::Acquire) == Self::REQUESTED
     }
 
-    fn set_ready(&self, ready: bool) {
+    pub(crate) fn set_ready(&self, ready: bool) {
         self.state.store(
             if ready { Self::READY } else { Self::IDLE },
             Ordering::Release,
@@ -366,7 +366,7 @@ fn run_stream(
     // can receive a saved login credential. Re-pairing can proceed without it.
     if let (Some(profile), Some(verified), Some(peer_id)) = (request.unlock_profile, request.paired_route, request.expected_host) {
         if let Ok(Some(credential)) = crate::devices::unlock_store::load(profile, peer_id, verified.pinned_host_fingerprint()) {
-            verified.trigger_auto_unlock(&credential, Some(cancel));
+            verified.trigger_auto_unlock(&credential, port, Some(cancel));
         }
     }
     (request.on_progress)("正在准备主机显示器…");
@@ -401,16 +401,7 @@ fn run_stream(
         .map_err(PrepareError::message)
         .inspect_err(|err| log_failure(cancel, "connect.control", format!("lease_prepare: {err}")))?;
     if let Some(control) = request.reconfigure {
-        control.publish_displays(
-            inventory
-                .displays
-                .iter()
-                .map(|display| Display {
-                    device_id: display.device_id.clone(),
-                    name: display.name.clone(),
-                })
-                .collect(),
-        );
+        control.publish_displays(inventory.to_command_displays());
     }
     let outcome = playback(
         &player,
@@ -489,6 +480,7 @@ fn playback(
     if let Some(control) = reconfigure {
         control.set_ready(true);
     }
+    (request.on_progress)("串流已连接。");
 
     let stopped = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -501,6 +493,7 @@ fn playback(
         }
         let result = loop {
             if cancel.load(Ordering::Acquire) {
+                stopped.store(true, Ordering::Release);
                 let _ = session.stop();
                 break Err(CANCELLED.into());
             }
@@ -515,6 +508,7 @@ fn playback(
                 }
                 Ok(None) => {
                     if reconfigure.is_some_and(ReconfigureControl::is_requested) {
+                        stopped.store(true, Ordering::Release);
                         break session.stop().map(|()| PlaybackEnd::Reconfigure(recovery()));
                     }
                     thread::sleep(Duration::from_millis(50));
@@ -526,7 +520,16 @@ fn playback(
             control.set_ready(false);
         }
         stopped.store(true, Ordering::Release);
-        let _ = control_thread.join();
+        match control_thread.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) if err == CANCELLED => {}
+            Ok(Err(err)) => {
+                log_failure(cancel, "connect.control", format!("control_thread: {err}"));
+            }
+            Err(_) => {
+                log_failure(cancel, "connect.control", "control_thread panicked");
+            }
+        }
         if let Some(clipboard_thread) = clipboard_thread {
             let _ = clipboard_thread.join();
         }
@@ -590,6 +593,7 @@ fn control(
             (stop, automatic)
         };
         let mut active: Option<(Arc<AtomicBool>, bool)> = None;
+        let mut pending_enable: Option<Option<u16>> = None;
         let mut demand = microphone::demand::Demand::default();
         let result = (|| loop {
             cancelled(cancel)?;
@@ -606,6 +610,25 @@ fn control(
                 }
                 if matches!(state, "off" | "failed") {
                     active = None;
+                    if let Some(port) = pending_enable.take() {
+                        if state == "failed" {
+                            send_microphone_status(&mut pipe, state, &detail, cancel)?;
+                        }
+                        if !lease.id.is_empty()
+                            || (foundation.is_some() && port.is_some_and(|port| port != 0))
+                        {
+                            send_microphone_status(&mut pipe, "starting", "正在开启麦克风", cancel)?;
+                            active = Some(start_microphone(false, port));
+                        } else {
+                            send_microphone_status(
+                                &mut pipe,
+                                "failed",
+                                "当前主机会话不支持麦克风回传。",
+                                cancel,
+                            )?;
+                        }
+                        continue;
+                    }
                 }
                 send_microphone_status(&mut pipe, state, &detail, cancel)?;
             }
@@ -637,17 +660,31 @@ fn control(
                         return Err("播放器的串流控制协议版本不受支持。".into());
                     }
                     match message.microphone_requested {
-                        Some(true) if active.is_some() => {}
+                        Some(true)
+                            if active
+                                .as_ref()
+                                .is_some_and(|(stop, _)| stop.load(Ordering::Acquire)) =>
+                        {
+                            pending_enable = Some(message.microphone_port);
+                        }
+                        Some(true) if active.is_some() => {
+                            pending_enable = None;
+                        }
                         Some(true) if !lease.id.is_empty() || (foundation.is_some() && message.microphone_port.is_some_and(|port| port != 0)) => {
+                            pending_enable = None;
                             active = Some(start_microphone(false, message.microphone_port));
                         }
-                        Some(true) if lease.id.is_empty() => send_microphone_status(
-                            &mut pipe,
-                            "failed",
-                            "当前主机会话不支持麦克风回传。",
-                            cancel,
-                        )?,
+                        Some(true) if lease.id.is_empty() => {
+                            pending_enable = None;
+                            send_microphone_status(
+                                &mut pipe,
+                                "failed",
+                                "当前主机会话不支持麦克风回传。",
+                                cancel,
+                            )?;
+                        }
                         Some(false) => {
+                            pending_enable = None;
                             demand.suppress();
                             if let Some((stop, _)) = &active {
                                 stop.store(true, Ordering::Release);

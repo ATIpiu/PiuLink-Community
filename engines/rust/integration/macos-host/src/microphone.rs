@@ -17,8 +17,9 @@ const FRAME_TIME: Duration = Duration::from_millis(20);
 const MAX_BURST: Duration = Duration::from_millis(160);
 const MAX_EXCESS_FRAMES: usize = 32;
 const IDLE: Duration = Duration::from_secs(5);
-const HELPER_STARTUP: Duration = Duration::from_secs(2);
+const HELPER_STARTUP: Duration = Duration::from_secs(5);
 const HELPER_POLL: Duration = Duration::from_millis(5);
+const PARTIAL_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(150);
 const ROUTED_SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
 const READY: &[u8] = b"READY\n";
@@ -180,50 +181,47 @@ impl Output {
 impl FrameSink for Output {
     fn write_frame(&mut self, frame: &[u8; FRAME_BYTES]) -> io::Result<()> {
         let input = self.input.as_mut().ok_or_else(missing_pipe)?;
-        // First drain any remainder from an earlier partial non-blocking write
-        // (macOS PIPE_BUF is 512 bytes < FRAME_BYTES = 640, so writes near pipe-full
-        // legitimately return partial counts such as 256 bytes).
-        while !self.pending.is_empty() {
-            match input.write(&self.pending) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        ErrorKind::WriteZero,
-                        "microphone renderer closed pipe",
-                    ));
-                }
-                Ok(written) => {
-                    self.pending.drain(..written);
-                }
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
-                Err(error) => return Err(error),
+        write_nonblocking_frame(input, frame)
+    }
+}
+
+fn write_nonblocking_frame(input: &mut impl Write, frame: &[u8; FRAME_BYTES]) -> io::Result<()> {
+    let mut offset = 0;
+    let mut deadline = None;
+    while offset < frame.len() {
+        match input.write(&frame[offset..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "microphone renderer closed pipe mid-frame",
+                ));
             }
-        }
-        let mut offset = 0;
-        while offset < frame.len() {
-            match input.write(&frame[offset..]) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        ErrorKind::WriteZero,
-                        "microphone renderer closed pipe",
-                    ));
+            Ok(written) => {
+                offset += written;
+                if offset < frame.len() && deadline.is_none() {
+                    deadline = Some(Instant::now() + PARTIAL_WRITE_TIMEOUT);
                 }
-                Ok(written) => {
-                    offset += written;
-                }
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    if offset > 0 {
-                        // Preserve the unwritten tail of an already-started frame to keep PCM alignment.
-                        self.pending.extend_from_slice(&frame[offset..]);
-                    }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                if offset == 0 {
+                    // A backed-up renderer drops the latest frame instead of blocking
+                    // the TLS worker or adding another queue of delayed speech.
                     return Ok(());
                 }
-                Err(error) => return Err(error),
+                let limit = *deadline.get_or_insert_with(|| Instant::now() + PARTIAL_WRITE_TIMEOUT);
+                if Instant::now() >= limit {
+                    return Err(io::Error::new(
+                        ErrorKind::TimedOut,
+                        "microphone renderer stalled mid-frame",
+                    ));
+                }
+                thread::sleep(HELPER_POLL);
             }
+            Err(error) => return Err(error),
         }
-        Ok(())
     }
+    Ok(())
 }
 
 impl Drop for Output {
@@ -553,5 +551,66 @@ esac
             ErrorKind::TimedOut
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn nonblocking_frame_write_completes_partial_writes_and_drops_only_at_frame_boundary() {
+        struct ScriptedWriter {
+            steps: std::collections::VecDeque<io::Result<usize>>,
+            written: Vec<u8>,
+        }
+        impl Write for ScriptedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                match self.steps.pop_front().unwrap() {
+                    Ok(n) => {
+                        let take = n.min(buf.len());
+                        self.written.extend_from_slice(&buf[..take]);
+                        Ok(take)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut frame = [0u8; FRAME_BYTES];
+        for (i, b) in frame.iter_mut().enumerate() {
+            *b = (i & 0xff) as u8;
+        }
+
+        // WouldBlock before any byte is written drops the frame cleanly.
+        let mut drop_writer = ScriptedWriter {
+            steps: [Err(io::Error::from(ErrorKind::WouldBlock))].into(),
+            written: Vec::new(),
+        };
+        write_nonblocking_frame(&mut drop_writer, &frame).unwrap();
+        assert!(drop_writer.written.is_empty());
+
+        // Partial write (512B Darwin PIPE_BUF) followed by WouldBlock then remaining 128B completes.
+        let mut partial_writer = ScriptedWriter {
+            steps: [
+                Ok(512),
+                Err(io::Error::from(ErrorKind::WouldBlock)),
+                Ok(FRAME_BYTES - 512),
+            ]
+            .into(),
+            written: Vec::new(),
+        };
+        write_nonblocking_frame(&mut partial_writer, &frame).unwrap();
+        assert_eq!(partial_writer.written, frame);
+
+        // Zero write mid-frame returns WriteZero.
+        let mut eof_writer = ScriptedWriter {
+            steps: [Ok(100), Ok(0)].into(),
+            written: Vec::new(),
+        };
+        assert_eq!(
+            write_nonblocking_frame(&mut eof_writer, &frame)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WriteZero
+        );
     }
 }

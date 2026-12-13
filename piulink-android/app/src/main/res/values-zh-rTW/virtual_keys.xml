@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="menu_virtual_keys">虛擬按鍵 (WASD)</string>
+    <string name="menu_edit_virtual_keys">編輯虛擬按鍵</string>
+    <string name="vk_toolbar_add">+ 新增</string>
+    <string name="vk_toolbar_bigger">放大</string>
+    <string name="vk_toolbar_smaller">縮小</string>
+    <string name="vk_toolbar_opacity">透明 %d%%</string>
+    <string name="vk_toolbar_delete">刪除</string>
+    <string name="vk_toolbar_reset">重設</string>
+    <string name="vk_toolbar_done">完成</string>
+    <string name="vk_edit_hint">拖曳可移動位置 · 點擊按鍵可調整大小或刪除</string>
+    <string name="vk_add_category_title">新增虛擬按鍵</string>
+    <string name="vk_reset_confirm_title">重設虛擬按鍵？</string>
+    <string name="vk_reset_confirm_message">確定恢復預設的 WASD 輪盤與常用鍵位配置嗎？</string>
+    <string name="vk_reset_confirm_positive">重設</string>
+    <string name="vk_select_key_first">請先點擊選取一個虛擬按鍵</string>
+</resources>

@@ -310,6 +310,8 @@ public sealed class SunshineApiClient : IDisposable
         using var request = CreateRequest(HttpMethod.Post, "api/piulink/prepared", username, password);
         request.Content = JsonContent.Create(new { requestId, owner, ready, mode, action, output = output ?? "" });
         using var response = await _httpClient.SendAsync(request, token);
+        if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
+            throw new HttpRequestException("The streaming engine reported an active stream or display lease conflict (stream_active).", null, response.StatusCode);
         response.EnsureSuccessStatusCode();
         if (output != null) {
             using var ack = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));

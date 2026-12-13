@@ -41,7 +41,6 @@ impl Drop for Apartment {
 pub(super) struct Source {
     client: IAudioClient,
     capture: IAudioCaptureClient,
-    volume: Option<IAudioEndpointVolume>,
     capacity: u32,
 }
 
@@ -87,14 +86,9 @@ impl Source {
             Ok(Self {
                 client,
                 capture,
-                volume,
                 capacity,
             })
         }
-    }
-
-    pub(super) fn require_unmuted(&self) -> Result<(), Failure> {
-        require_unmuted(self.volume.as_ref())
     }
 
     pub(super) fn read(
@@ -121,10 +115,14 @@ impl Source {
                     None,
                     None,
                 ))?;
+                if sample_count == 0 {
+                    local(self.capture.ReleaseBuffer(0))?;
+                    break;
+                }
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
                 let discontinuity = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
                 let length = sample_count as usize * SAMPLE_BYTES;
-                let consumed = if sample_count == 0 || sample_count > self.capacity {
+                let consumed = if sample_count > self.capacity {
                     Err(Failure::LocalCapture)
                 } else if silent {
                     consume(&[], length, discontinuity)

@@ -1,5 +1,5 @@
 use super::{check_deadline, invalid, Response, MAX_MESSAGE};
-use crate::control::wildcard;
+use crate::control::{is_transient_udp_error, wildcard};
 use rusty_enet::{Event, EventNoRef, Host, HostSettings, Packet, PeerID};
 use std::{
     io,
@@ -39,7 +39,15 @@ impl Enet {
         let mut link = Self { host, peer };
         loop {
             check_deadline(stopped, deadline)?;
-            match link.host.service()?.map(Event::no_ref) {
+            let event = match link.host.service() {
+                Ok(event) => event.map(Event::no_ref),
+                Err(error) if is_transient_udp_error(&error) => {
+                    thread::sleep(SERVICE_INTERVAL);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match event {
                 Some(EventNoRef::Connect { peer: id, .. }) if id == peer => {
                     link.host.flush();
                     return Ok(link);
@@ -104,7 +112,15 @@ impl Enet {
         let deadline = Instant::now() + RESPONSE_TIMEOUT;
         loop {
             check_deadline(stopped, deadline)?;
-            match self.host.service()?.map(Event::no_ref) {
+            let event = match self.host.service() {
+                Ok(event) => event.map(Event::no_ref),
+                Err(error) if is_transient_udp_error(&error) => {
+                    thread::sleep(SERVICE_INTERVAL);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match event {
                 Some(EventNoRef::Receive {
                     peer,
                     channel_id: 0,

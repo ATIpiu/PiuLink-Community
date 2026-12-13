@@ -30,7 +30,11 @@ inline bool CurrentProcessHasAdminMembership() {
                 TOKEN_LINKED_TOKEN linked{};
                 size = sizeof(linked);
                 if (GetTokenInformation(token, TokenLinkedToken, &linked, size, &size) && linked.LinkedToken) {
-                    checked = CheckTokenMembership(linked.LinkedToken, adminGroup, &isAdmin) && isAdmin;
+                    HANDLE impersonation = nullptr;
+                    if (DuplicateToken(linked.LinkedToken, SecurityIdentification, &impersonation)) {
+                        checked = CheckTokenMembership(impersonation, adminGroup, &isAdmin) && isAdmin;
+                        CloseHandle(impersonation);
+                    }
                     CloseHandle(linked.LinkedToken);
                 }
             }

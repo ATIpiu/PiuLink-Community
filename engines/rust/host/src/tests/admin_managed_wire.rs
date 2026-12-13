@@ -35,6 +35,7 @@ fn host(directory: &Path, admin_port: u16) -> Host {
         name: "Managed credential test".into(),
         port: admin_port - 1,
         connections: AtomicUsize::new(0),
+        peers: crate::peer_limit::PeerLimiter::new(8),
         gate: Some(Gate::default()),
         upnp: Vec::new(),
         discovery: Mutex::new(None),

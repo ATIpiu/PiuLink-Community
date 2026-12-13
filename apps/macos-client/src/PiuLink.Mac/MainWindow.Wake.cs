@@ -47,14 +47,20 @@ public sealed partial class MainWindow
         var wakeTarget = ActiveRoute(host) is { } preferredRoute &&
             PiuLink.Rendezvous.HostInvite.Parse(preferredRoute.Address) is null
             ? preferredRoute.Address : host.Address;
-        var endpoint = HostEndpoint.Parse(wakeTarget);
-        if (IsTunnelEndpoint(endpoint.Host))
+        var initialEndpoint = HostEndpoint.Parse(wakeTarget, EffectiveDefaultPort);
+        if (IsTunnelEndpoint(initialEndpoint.Host))
         {
-            wakeStatus!.Text = "请在同一局域网用主机的直连地址读取，或手动填写网卡的 MAC 地址。";
+            if (wakeStatus != null) wakeStatus.Text = "请在同一局域网用主机的直连地址读取，或手动填写网卡的 MAC 地址。";
             return;
         }
         try
         {
+            var endpoint = await ResolveHostAsync(host, lifetime.Token);
+            if (IsTunnelEndpoint(endpoint.Host))
+            {
+                wakeStatus!.Text = "请在同一局域网用主机的直连地址读取，或手动填写网卡的 MAC 地址。";
+                return;
+            }
             using var control = await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token);
             string? mac = MacNetworkWake.NormalizeAddress(await control.ReadWakeAddressAsync(lifetime.Token));
             if (closed) return;
@@ -66,7 +72,7 @@ public sealed partial class MainWindow
             wakeAddress!.Text = mac;
             await SaveClientWakeAddressAsync();
         }
-        catch (Exception error) when (error is IOException or HttpRequestException or TimeoutException)
+        catch (Exception error) when (error is IOException or HttpRequestException or TimeoutException or FormatException or InvalidOperationException)
         {
             if (!closed) wakeStatus!.Text = $"无法读取 MAC 地址。{error.Message}";
         }
@@ -95,24 +101,26 @@ public sealed partial class MainWindow
         var wakeTarget = ActiveRoute(host) is { } preferredRoute &&
             PiuLink.Rendezvous.HostInvite.Parse(preferredRoute.Address) is null
             ? preferredRoute.Address : host.Address;
-        var endpoint = HostEndpoint.Parse(wakeTarget);
+        var endpoint = HostEndpoint.Parse(wakeTarget, EffectiveDefaultPort);
         if (MacNetworkWake.NormalizeAddress(host.MacAddress) is not { } mac)
         {
-            wakeStatus!.Text = "请先保存主机网卡的 MAC 地址。";
-            status.Text = "未完成：请先保存主机网卡的 MAC 地址。";
+            const string missing = "请先保存主机网卡的 MAC 地址。";
+            if (wakeStatus != null) wakeStatus.Text = missing;
+            status.Text = "未完成：" + missing;
             return;
         }
         try
         {
             await new WakeOnLanService().SendAsync(endpoint, mac, lifetime.Token);
-            var okMessage = $"已向「{host.Name}」发送唤醒包。等待电脑恢复后可刷新应用。";
-            wakeStatus!.Text = okMessage;
-            status.Text = okMessage;
+            var sent = $"已向「{host.Name}」发送唤醒包。等待电脑恢复后可刷新应用。";
+            if (wakeStatus != null) wakeStatus.Text = sent;
+            status.Text = sent;
         }
         catch (IOException error)
         {
-            wakeStatus!.Text = $"发送唤醒包失败。{error.Message}";
-            status.Text = $"未完成：发送唤醒包失败。{error.Message}";
+            var failed = $"发送唤醒包失败。{error.Message}";
+            if (wakeStatus != null) wakeStatus.Text = failed;
+            status.Text = "未完成：" + failed;
         }
     }
 

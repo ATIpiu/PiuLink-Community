@@ -143,7 +143,7 @@ struct SharedTelemetry {
     modern_gen5: bool,
     feature_flags: u32,
     pen_buttons: Mutex<u8>,
-    pad_states: Mutex<[(i16, i32); 16]>,
+    pad_state: Mutex<[(u16, u32, bool); 16]>,
     absolute_pointer: Mutex<AbsolutePointer>,
 }
 
@@ -737,7 +737,7 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
         modern_gen5: version[0] >= 5,
         feature_flags: setup.sunshine_feature_flags,
         pen_buttons: Mutex::new(0),
-        pad_states: Mutex::new([(0, 0); 16]),
+        pad_state: Mutex::new([(0, 0, false); 16]),
         absolute_pointer: Mutex::new(AbsolutePointer::default()),
     });
     let terminated_latch = Arc::new(AtomicBool::new(false));
@@ -1062,89 +1062,46 @@ fn run_video_loop(
             Ok(n) if n > 0 => {
                 any_traffic = true;
                 let recv_ms = monotonic_millis();
-                if telemetry.decode_needs_idr.swap(false, Ordering::AcqRel) {
-                    needs_idr = true;
-                    receiver.require_keyframe();
-                    last_idr_req = Instant::now();
-                }
-                let ev = receiver.push(&mut dgram[..n]);
-                if !matches!(ev, ReceiveEvent::Discarded) {
-                    window_bytes += n as u64;
-                    if let Some(seen) = receiver.latest_seen_frame() {
-                        if progress.update(seen, receiver.last_assembled()) {
-                            telemetry.video_frames_seen.store(seen, Ordering::Relaxed);
-                            if let Ok(mut slot) = telemetry.video_progress.lock() {
-                                *slot = Some((progress.observed, progress.assembled));
-                            }
-                        }
-                    }
-                }
-                match receiver.pending_frame_number() {
-                    Some(num) => {
-                        if partial_frame_since.is_none_or(|(prev, _)| prev != num) {
-                            partial_frame_since = Some((num, Instant::now()));
-                        }
-                    }
-                    None => partial_frame_since = None,
-                }
-                match ev {
-                    ReceiveEvent::Frame(unit) => {
-                        let is_keyframe = unit.keyframe;
-                        if is_keyframe {
-                            needs_idr = false;
-                        }
-                        if needs_idr {
-                            continue;
-                        }
-                        let mut job = DecodeJob { unit, recv_ms };
-                        let mut queued = false;
-                        let mut disconnected = false;
-                        let retry_limit = if is_keyframe { 20 } else { 0 };
-                        for attempt in 0..=retry_limit {
-                            match decode_tx.try_send(job) {
-                                Ok(()) => {
-                                    queued = true;
-                                    break;
-                                }
-                                Err(mpsc::TrySendError::Full(returned)) => {
-                                    job = returned;
-                                    if attempt == retry_limit || stopped.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                    thread::sleep(Duration::from_millis(1));
-                                }
-                                Err(mpsc::TrySendError::Disconnected(_)) => {
-                                    disconnected = true;
-                                    break;
+                let mut next_ev = Some(receiver.push(&mut dgram[..n]));
+                let mut disconnected = false;
+                while let Some(ev) = next_ev.take() {
+                    if !matches!(ev, ReceiveEvent::Discarded) {
+                        window_bytes += n as u64;
+                        if let Some(seen) = receiver.latest_seen_frame() {
+                            if progress.update(seen, receiver.last_assembled()) {
+                                telemetry.video_frames_seen.store(seen, Ordering::Relaxed);
+                                if let Ok(mut slot) = telemetry.video_progress.lock() {
+                                    *slot = Some((progress.observed, progress.assembled));
                                 }
                             }
                         }
-                        if disconnected {
-                            if wait_until_started(&start_gate)
-                                && !stopped.load(Ordering::Acquire)
-                                && !terminated.swap(true, Ordering::AcqRel)
-                            {
-                                platform::cl_connection_terminated_async(-101);
-                            }
-                            break;
-                        }
-                        if !queued {
-                            needs_idr = true;
-                            receiver.require_keyframe();
-                            if last_idr_req.elapsed() >= Duration::from_millis(120) {
-                                let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
-                                last_idr_req = Instant::now();
-                            }
-                        }
                     }
-                    ReceiveEvent::NeedKeyframe => {
+                    if telemetry.decode_needs_idr.swap(false, Ordering::AcqRel) {
                         needs_idr = true;
+                        receiver.require_keyframe();
                         if last_idr_req.elapsed() >= Duration::from_millis(120) {
                             let _ = cmd_tx.enqueue(SessionCommand::RequestIdr, true);
                             last_idr_req = Instant::now();
                         }
                     }
-                    ReceiveEvent::Pending | ReceiveEvent::Discarded => {}
+                    next_ev = handle_receive_event(
+                        ev,
+                        receiver,
+                        &mut needs_idr,
+                        &mut window_bytes,
+                        recv_ms,
+                        &decode_tx,
+                        &cmd_tx,
+                        &mut last_idr_req,
+                        &stopped,
+                        &mut disconnected,
+                    );
+                    if disconnected {
+                        break;
+                    }
+                }
+                if disconnected {
+                    break;
                 }
             }
             Err(ref err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
@@ -1156,6 +1113,81 @@ fn run_video_loop(
 
     drop(decode_tx);
     let _ = decode_thread.join();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_receive_event(
+    ev: ReceiveEvent,
+    receiver: &mut VideoReceiver,
+    needs_idr: &mut bool,
+    window_bytes: &mut u64,
+    recv_ms: i64,
+    decode_tx: &mpsc::SyncSender<DecodeJob>,
+    cmd_tx: &CommandSender,
+    last_idr_req: &mut Instant,
+    stopped: &AtomicBool,
+    disconnected: &mut bool,
+) -> Option<ReceiveEvent> {
+    match ev {
+        ReceiveEvent::Frame(unit) => {
+            *window_bytes += unit.bytes.len() as u64;
+            let is_keyframe = unit.keyframe;
+            if is_keyframe {
+                *needs_idr = false;
+            }
+            if *needs_idr {
+                return receiver.pop_ready();
+            }
+            let mut job = DecodeJob { unit, recv_ms };
+            let mut queued = false;
+            let retry_limit = if is_keyframe { 20 } else { 0 };
+            for attempt in 0..=retry_limit {
+                match decode_tx.try_send(job) {
+                    Ok(()) => {
+                        queued = true;
+                        break;
+                    }
+                    Err(mpsc::TrySendError::Full(returned)) => {
+                        job = returned;
+                        if attempt == retry_limit || stopped.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        *disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if *disconnected {
+                return None;
+            }
+            if !queued {
+                *needs_idr = true;
+                receiver.require_keyframe();
+                let next_ev = receiver.pop_ready();
+                let next_is_idr = matches!(&next_ev, Some(ReceiveEvent::Frame(u)) if u.keyframe);
+                if !next_is_idr && last_idr_req.elapsed() >= Duration::from_millis(120) {
+                    let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+                    *last_idr_req = Instant::now();
+                }
+                return next_ev;
+            }
+            receiver.pop_ready()
+        }
+        ReceiveEvent::NeedKeyframe => {
+            *needs_idr = true;
+            let next_ev = receiver.pop_ready();
+            let next_is_idr = matches!(&next_ev, Some(ReceiveEvent::Frame(u)) if u.keyframe);
+            if !next_is_idr && last_idr_req.elapsed() >= Duration::from_millis(120) {
+                let _ = cmd_tx.try_send(SessionCommand::RequestIdr);
+                *last_idr_req = Instant::now();
+            }
+            next_ev
+        }
+        ReceiveEvent::Pending | ReceiveEvent::Discarded => None,
+    }
 }
 
 fn run_audio_loop(
@@ -1588,6 +1620,24 @@ pub fn send_utf8_text(bytes: &[u8]) {
     }
 }
 
+fn pad_state_transition(
+    pad_state: &Mutex<[(u16, u32, bool); 16]>,
+    slot: usize,
+    pad: &gamepad::Pad,
+) -> bool {
+    let any_analog = pad.lt != 0 || pad.rt != 0 || pad.axes != [0, 0, 0, 0];
+    if let Ok(mut prev) = pad_state.lock() {
+        let idx = slot % prev.len();
+        let (prev_mask, prev_buttons, prev_analog) = prev[idx];
+        let transition =
+            prev_mask != pad.mask || prev_buttons != pad.buttons || (prev_analog && !any_analog);
+        prev[idx] = (pad.mask, pad.buttons, any_analog);
+        transition
+    } else {
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn send_multi_controller(
     controller_number: i16,
@@ -1615,28 +1665,16 @@ pub fn send_multi_controller(
             gamepad::pl_pad_write(pkt.as_mut_ptr(), pkt.len(), gen, tel.sunshine, &pad)
         };
         if slot >= 0 {
-            let slot_idx = (slot as usize) % 16;
-            let state_changed = tel
-                .pad_states
-                .lock()
-                .map(|states| states[slot_idx] != (active_mask, button_flags))
-                .unwrap_or(true);
-            let len = if gen == 3 { 28 } else { 34 };
-            if tx
-                .enqueue(
-                    SessionCommand::Input {
-                        bytes: pkt[..len].to_vec(),
-                        channel: 0x10 + slot as u8,
-                        reliable: true,
-                    },
-                    state_changed,
-                )
-                .is_ok()
-            {
-                if let Ok(mut states) = tel.pad_states.lock() {
-                    states[slot_idx] = (active_mask, button_flags);
-                }
-            }
+            let len = if gen >= 5 { 34 } else { 28 };
+            let transition = pad_state_transition(&tel.pad_state, slot as usize, &pad);
+            let _ = tx.enqueue(
+                SessionCommand::Input {
+                    bytes: pkt[..len].to_vec(),
+                    channel: 0x10 + slot as u8,
+                    reliable: true,
+                },
+                transition,
+            );
         }
     });
 }
@@ -1673,7 +1711,7 @@ pub fn send_touch_event(
             .enqueue(
                 SessionCommand::Input {
                     bytes: pkt.to_vec(),
-                    channel: 5, // CTRL_CHANNEL_TOUCH
+                    channel: 4, // CTRL_CHANNEL_TOUCH
                     reliable,
                 },
                 reliable,
@@ -1729,7 +1767,7 @@ pub fn send_pen_event(
             .enqueue(
                 SessionCommand::Input {
                     bytes: pkt.to_vec(),
-                    channel: 4, // CTRL_CHANNEL_PEN
+                    channel: 5, // CTRL_CHANNEL_PEN
                     reliable,
                 },
                 reliable,
@@ -1991,5 +2029,239 @@ mod tests {
         assert_eq!(absolute_words(clamped), [200, 0, 0, 200, 100]);
         let inward = pointer.packet(Delta([-1, 1]), [201, 101]).unwrap();
         assert_eq!(absolute_words(inward), [199, 1, 0, 200, 100]);
+    }
+
+    #[test]
+    fn gamepad_button_and_neutral_transitions_bypass_motion_cap() {
+        use super::{pad_state_transition, CommandSender, SessionCommand};
+        use super::gamepad::Pad;
+        use std::sync::Mutex;
+
+        let state = Mutex::new([(0u16, 0u32, false); 16]);
+        let (tx, _rx) = CommandSender::channel();
+        for _ in 0..512 {
+            tx.try_send(SessionCommand::RequestIdr).unwrap();
+        }
+        // First arrival / mask change is a transition.
+        let p_mask = Pad { slot: 0, mask: 1, buttons: 0, lt: 0, rt: 0, axes: [0; 4] };
+        assert!(pad_state_transition(&state, 0, &p_mask));
+        // Continuous analog motion is NOT a transition (sheddable under backlog).
+        let p_move1 = Pad { slot: 0, mask: 1, buttons: 0, lt: 10, rt: 0, axes: [500, 0, 0, 0] };
+        assert!(!pad_state_transition(&state, 0, &p_move1));
+        assert!(tx.enqueue(SessionCommand::Input { bytes: vec![1], channel: 0x10, reliable: true }, false).is_err());
+        // Button press & release ARE transitions (delivered under backlog).
+        let p_btn = Pad { slot: 0, mask: 1, buttons: 0x1000, lt: 10, rt: 0, axes: [500, 0, 0, 0] };
+        assert!(pad_state_transition(&state, 0, &p_btn));
+        assert!(tx.enqueue(SessionCommand::Input { bytes: vec![2], channel: 0x10, reliable: true }, true).is_ok());
+        let p_rel = Pad { slot: 0, mask: 1, buttons: 0, lt: 10, rt: 0, axes: [500, 0, 0, 0] };
+        assert!(pad_state_transition(&state, 0, &p_rel));
+        // Returning analog sticks/triggers to neutral IS a transition.
+        let p_zero = Pad { slot: 0, mask: 1, buttons: 0, lt: 0, rt: 0, axes: [0; 4] };
+        assert!(pad_state_transition(&state, 0, &p_zero));
+        // Repeated idle zero is NOT a transition.
+        assert!(!pad_state_transition(&state, 0, &p_zero));
+    }
+
+    fn make_modern_video_shard(
+        frame_number: u32,
+        frame_type: u8,
+        shard_index: u8,
+        total_shards: u8,
+        packet_size: usize,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let shard_size = packet_size + 12 + 4;
+        let mut buf = vec![0u8; shard_size];
+        buf[0] = 0x90;
+        let seq = (frame_number as u16)
+            .wrapping_mul(16)
+            .wrapping_add(shard_index as u16);
+        buf[2..4].copy_from_slice(&seq.to_be_bytes());
+        buf[4..8].copy_from_slice(&(frame_number * 3000).to_be_bytes());
+        let mut flags = 0u8;
+        if shard_index == 0 {
+            flags |= 0x04;
+        }
+        if shard_index + 1 == total_shards {
+            flags |= 0x02;
+        }
+        let fec_info: u32 = ((shard_index as u32) << 12) | ((total_shards as u32) << 22);
+        buf[20..24].copy_from_slice(&frame_number.to_le_bytes());
+        buf[24] = flags;
+        buf[26] = 0x10;
+        buf[28..32].copy_from_slice(&fec_info.to_le_bytes());
+        let mut cursor = 32;
+        if shard_index == 0 {
+            buf[cursor] = 0x01;
+            buf[cursor + 3] = frame_type;
+            cursor += 8;
+        }
+        let copy_len = payload.len().min(buf.len() - cursor);
+        buf[cursor..cursor + copy_len].copy_from_slice(&payload[..copy_len]);
+        buf
+    }
+
+    #[test]
+    fn full_decode_queue_on_pframe_defers_pop_ready_so_promoted_idr_clears_receiver_needs_keyframe()
+    {
+        use super::{handle_receive_event, CommandSender, DecodeJob};
+        use crate::receive::{AccessUnit, ReceiveEvent, VideoReceiver};
+        use crate::Codec;
+        use std::sync::{atomic::AtomicBool, mpsc};
+        use std::time::{Duration, Instant};
+
+        let packet_size = 64u32;
+        let mut receiver =
+            VideoReceiver::for_codec(None, packet_size, [7, 1, 450, -1], Codec::H264).unwrap();
+        let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(1);
+        let (cmd_tx, cmd_rx) = CommandSender::channel();
+        let stopped = AtomicBool::new(false);
+        let mut needs_idr = false;
+        let mut window_bytes = 0u64;
+        let mut last_idr_req = Instant::now() - Duration::from_secs(1);
+        let mut disconnected = false;
+
+        // Frame 1: initial IDR establishes receiver baseline (needs_keyframe = false).
+        let mut f1 = make_modern_video_shard(1, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65]);
+        assert!(matches!(receiver.push(&mut f1), ReceiveEvent::Frame(u) if u.keyframe));
+
+        // Frame 2 (2-shard P-frame) shard 0 arrives; then Frame 3 (1-shard IDR) arrives in next_frame.
+        let mut f2_s0 =
+            make_modern_video_shard(2, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41]);
+        assert!(matches!(receiver.push(&mut f2_s0), ReceiveEvent::Pending));
+        let mut f3_idr =
+            make_modern_video_shard(3, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65]);
+        assert!(matches!(receiver.push(&mut f3_idr), ReceiveEvent::Pending));
+
+        // Fill decode_tx so P-frame 2 hits TrySendError::Full.
+        decode_tx
+            .try_send(DecodeJob {
+                unit: AccessUnit {
+                    number: 0,
+                    timestamp_90khz: 0,
+                    host_latency_100us: 0,
+                    keyframe: false,
+                    bytes: vec![],
+                },
+                recv_ms: 0,
+            })
+            .unwrap();
+
+        // Frame 2 shard 1 completes P-frame 2 and promotes ready IDR 3 to receiver.frame.
+        let mut f2_s1 = make_modern_video_shard(2, 1, 1, 2, packet_size as usize, &[0xaa]);
+        let ev2 = receiver.push(&mut f2_s1);
+        assert!(matches!(&ev2, ReceiveEvent::Frame(u) if u.number == 2 && !u.keyframe));
+
+        let next = handle_receive_event(
+            ev2,
+            &mut receiver,
+            &mut needs_idr,
+            &mut window_bytes,
+            10,
+            &decode_tx,
+            &cmd_tx,
+            &mut last_idr_req,
+            &stopped,
+            &mut disconnected,
+        );
+        // Deferred pop_ready() yields promoted IDR 3 AFTER require_keyframe(), clearing receiver.needs_keyframe.
+        assert!(matches!(&next, Some(ReceiveEvent::Frame(u)) if u.number == 3 && u.keyframe));
+        assert!(
+            cmd_rx.receiver.try_recv().is_err(),
+            "no spurious RequestIdr when IDR 3 is already ready"
+        );
+
+        // Free decode_tx slot and process promoted IDR 3.
+        let _ = decode_rx.recv().unwrap();
+        let after_idr = handle_receive_event(
+            next.unwrap(),
+            &mut receiver,
+            &mut needs_idr,
+            &mut window_bytes,
+            11,
+            &decode_tx,
+            &cmd_tx,
+            &mut last_idr_req,
+            &stopped,
+            &mut disconnected,
+        );
+        assert!(after_idr.is_none());
+        assert!(!needs_idr);
+        let decoded_idr = decode_rx.recv().unwrap();
+        assert_eq!(decoded_idr.unit.number, 3);
+        assert!(decoded_idr.unit.keyframe);
+
+        // Subsequent P-frame 4 must NOT be dropped as NeedKeyframe!
+        let mut f4 = make_modern_video_shard(4, 1, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x41]);
+        assert!(matches!(receiver.push(&mut f4), ReceiveEvent::Frame(u) if u.number == 4));
+    }
+
+    #[test]
+    fn need_keyframe_drains_ready_promoted_idr_without_spurious_request_idr() {
+        use super::{handle_receive_event, CommandSender, DecodeJob};
+        use crate::receive::{ReceiveEvent, VideoReceiver};
+        use crate::Codec;
+        use std::sync::{atomic::AtomicBool, mpsc};
+        use std::time::{Duration, Instant};
+
+        let packet_size = 64u32;
+        let mut receiver =
+            VideoReceiver::for_codec(None, packet_size, [7, 1, 450, -1], Codec::H264).unwrap();
+        let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(4);
+        let (cmd_tx, cmd_rx) = CommandSender::channel();
+        let stopped = AtomicBool::new(false);
+        let mut needs_idr = true;
+        let mut window_bytes = 0u64;
+        let mut last_idr_req = Instant::now() - Duration::from_secs(1);
+        let mut disconnected = false;
+
+        // Receiver starts needing a keyframe. P-frame 1 shard 0 arrives, then complete IDR 2 arrives in next_frame.
+        let mut f1_s0 =
+            make_modern_video_shard(1, 1, 0, 2, packet_size as usize, &[0, 0, 0, 1, 0x41]);
+        assert!(matches!(receiver.push(&mut f1_s0), ReceiveEvent::Pending));
+        let mut f2_idr =
+            make_modern_video_shard(2, 2, 0, 1, packet_size as usize, &[0, 0, 0, 1, 0x65]);
+        assert!(matches!(receiver.push(&mut f2_idr), ReceiveEvent::Pending));
+
+        // P-frame 1 shard 1 completes P-frame 1 -> emits NeedKeyframe and promotes ready IDR 2 to receiver.frame.
+        let mut f1_s1 = make_modern_video_shard(1, 1, 1, 2, packet_size as usize, &[0xbb]);
+        let ev1 = receiver.push(&mut f1_s1);
+        assert!(matches!(ev1, ReceiveEvent::NeedKeyframe));
+
+        let next = handle_receive_event(
+            ev1,
+            &mut receiver,
+            &mut needs_idr,
+            &mut window_bytes,
+            20,
+            &decode_tx,
+            &cmd_tx,
+            &mut last_idr_req,
+            &stopped,
+            &mut disconnected,
+        );
+        assert!(matches!(&next, Some(ReceiveEvent::Frame(u)) if u.number == 2 && u.keyframe));
+        assert!(
+            cmd_rx.receiver.try_recv().is_err(),
+            "must not emit spurious RequestIdr when pop_ready() yields an IDR"
+        );
+
+        let after_idr = handle_receive_event(
+            next.unwrap(),
+            &mut receiver,
+            &mut needs_idr,
+            &mut window_bytes,
+            21,
+            &decode_tx,
+            &cmd_tx,
+            &mut last_idr_req,
+            &stopped,
+            &mut disconnected,
+        );
+        assert!(after_idr.is_none());
+        assert!(!needs_idr);
+        let queued = decode_rx.recv().unwrap();
+        assert_eq!(queued.unit.number, 2);
+        assert!(queued.unit.keyframe);
     }
 }

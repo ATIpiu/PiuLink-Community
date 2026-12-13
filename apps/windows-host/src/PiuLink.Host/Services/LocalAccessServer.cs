@@ -46,8 +46,11 @@ internal sealed class LocalAccessServer : IDisposable
     private readonly MainWindow _window;
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _listener;
-    private readonly string _controller = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
-        "..", "PiuLink Client", "PiuLink.Client.Rust.exe"));
+    private readonly string[] _controllers =
+    [
+        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "PiuLink Client", "PiuLink.Client.Rust.exe")),
+        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "PiuLink Client", "piulink.exe")),
+    ];
     private readonly int _session;
 
     internal LocalAccessServer(MainWindow window)
@@ -65,7 +68,8 @@ internal sealed class LocalAccessServer : IDisposable
             try
             {
                 using var pipe = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1,
-                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly | PipeOptions.FirstPipeInstance);
                 await pipe.WaitForConnectionAsync(stop).ConfigureAwait(false);
                 if (!IsController(pipe.SafePipeHandle))
                     continue;
@@ -164,7 +168,8 @@ internal sealed class LocalAccessServer : IDisposable
         var actual = new string(buffer, 0, (int)length);
         if (actual.StartsWith(@"\\?\", StringComparison.Ordinal))
             actual = actual[4..];
-        return string.Equals(actual, _controller, StringComparison.OrdinalIgnoreCase);
+        return Array.Exists(_controllers,
+            controller => string.Equals(actual, controller, StringComparison.OrdinalIgnoreCase));
     }
 
     private async Task<Reply> DispatchAsync(Request request, CancellationToken stop)
@@ -185,7 +190,7 @@ internal sealed class LocalAccessServer : IDisposable
                 if (request.Command == "setLanguage")
                 {
                     var selected = localization.SupportedLanguages.FirstOrDefault(option =>
-                        string.Equals(option.Code, request.LanguageCode, StringComparison.Ordinal));
+                        string.Equals(option.Code, request.LanguageCode, StringComparison.OrdinalIgnoreCase));
                     if (selected == null) return new(1, null, "请选择本机服务支持的语言。");
                     HostPreferences.Language = selected.Code;
                     if (!string.Equals(HostPreferences.Language, selected.Code, StringComparison.Ordinal))

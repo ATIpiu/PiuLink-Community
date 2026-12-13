@@ -105,57 +105,60 @@ unsafe extern "system" fn dialog_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
-    match message {
-        WM_INITDIALOG => {
-            SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam);
-            update_style(dialog);
-            style::controls::install_modern_controls(dialog);
-            style::popovers::animate_modal_entrance(dialog);
-            let field = GetDlgItem(dialog, i32::from(PASSWORD_EDIT));
-            if field.is_null() {
-                SendMessageW(dialog, DM_SETDEFID, IDCANCEL as usize, 0);
-                SetFocus(GetDlgItem(dialog, IDCANCEL));
-            } else {
-                SendMessageW(field, EM_SETLIMITTEXT, MAX_PASSWORD_UNITS, 0);
-                SendMessageW(dialog, DM_SETDEFID, IDOK as usize, 0);
-                EnableWindow(GetDlgItem(dialog, IDOK), 0);
-                SetFocus(field);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match message {
+            WM_INITDIALOG => {
+                SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam);
+                update_style(dialog);
+                style::controls::install_modern_controls(dialog);
+                style::popovers::animate_modal_entrance(dialog);
+                let field = GetDlgItem(dialog, i32::from(PASSWORD_EDIT));
+                if field.is_null() {
+                    SendMessageW(dialog, DM_SETDEFID, IDCANCEL as usize, 0);
+                    SetFocus(GetDlgItem(dialog, IDCANCEL));
+                } else {
+                    SendMessageW(field, EM_SETLIMITTEXT, MAX_PASSWORD_UNITS, 0);
+                    SendMessageW(dialog, DM_SETDEFID, IDOK as usize, 0);
+                    EnableWindow(GetDlgItem(dialog, IDOK), 0);
+                    SetFocus(field);
+                }
+                0
             }
-            0
-        }
-        WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DPICHANGED => {
-            update_style(dialog);
-            0
-        }
-        WM_NCACTIVATE => {
-            if let Some(state) = state(dialog) {
-                if let Ok(style) = state.style.try_borrow() {
-                    if let Some(style) = style.as_ref() {
-                        crate::window_style::apply_caption_border(
-                            dialog,
-                            style.brushes.colors,
-                            wparam != 0,
-                        );
+            WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DPICHANGED => {
+                update_style(dialog);
+                0
+            }
+            WM_NCACTIVATE => {
+                if let Some(state) = state(dialog) {
+                    if let Ok(style) = state.style.try_borrow() {
+                        if let Some(style) = style.as_ref() {
+                            crate::window_style::apply_caption_border(
+                                dialog,
+                                style.brushes.colors,
+                                wparam != 0,
+                            );
+                        }
                     }
                 }
+                0
             }
-            0
-        }
-        WM_PAINT | WM_PRINTCLIENT => {
-            if let Some(state) = state(dialog) {
-                if let Some(dialog_style) = state.style.borrow().as_ref() {
-                    if message == WM_PRINTCLIENT {
-                        paint_dialog(dialog, wparam as HDC, dialog_style);
-                    } else {
-                        style::paint_buffered(dialog, |dc, _| {
-                            paint_dialog(dialog, dc, dialog_style);
-                        });
+            WM_PAINT | WM_PRINTCLIENT => {
+                if let Some(state) = state(dialog) {
+                    if let Ok(style_ref) = state.style.try_borrow() {
+                        if let Some(dialog_style) = style_ref.as_ref() {
+                            if message == WM_PRINTCLIENT {
+                                paint_dialog(dialog, wparam as HDC, dialog_style);
+                            } else {
+                                style::paint_buffered(dialog, |dc, _| {
+                                    paint_dialog(dialog, dc, dialog_style);
+                                });
+                            }
+                            return 1;
+                        }
                     }
-                    return 1;
                 }
+                0
             }
-            0
-        }
         WM_ERASEBKGND => 1,
         WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let Some(state) = state(dialog) else {
@@ -252,6 +255,8 @@ unsafe extern "system" fn dialog_proc(
         }
         _ => 0,
     }
+    }))
+    .unwrap_or(0)
 }
 
 unsafe fn submit_password(dialog: HWND) {
@@ -302,7 +307,9 @@ unsafe fn update_style(dialog: HWND) {
     let dpi = GetDpiForWindow(dialog).max(96) as i32;
     let dark = Appearance::load().dark();
     let colors = Colors::load(dark);
-    let mut slot = state.style.borrow_mut();
+    let Ok(mut slot) = state.style.try_borrow_mut() else {
+        return;
+    };
     if slot
         .as_ref()
         .is_some_and(|style| style.fonts.dpi == dpi && style.brushes.colors == colors)
@@ -316,18 +323,22 @@ unsafe fn update_style(dialog: HWND) {
     let old_style = slot.replace(appearance);
     drop(slot);
     style::apply_caption(dialog, colors, dark);
-    let style = state.style.borrow();
-    let fonts = &style.as_ref().unwrap().fonts;
-    for (control, font) in [
-        (TITLE, fonts.title),
-        (HOST, fonts.emphasis),
-        (FINGERPRINT, fonts.small),
-        (STATUS, fonts.body),
-        (PASSWORD_EDIT, fonts.body),
-    ] {
-        let child = GetDlgItem(dialog, i32::from(control));
-        if !child.is_null() {
-            SendMessageW(child, WM_SETFONT, font as usize, 0);
+    let control_fonts = state.style.try_borrow().ok().and_then(|style| {
+        let fonts = &style.as_ref()?.fonts;
+        Some([
+            (TITLE, fonts.title),
+            (HOST, fonts.emphasis),
+            (FINGERPRINT, fonts.small),
+            (STATUS, fonts.body),
+            (PASSWORD_EDIT, fonts.body),
+        ])
+    });
+    if let Some(control_fonts) = control_fonts {
+        for (control, font) in control_fonts {
+            let child = GetDlgItem(dialog, i32::from(control));
+            if !child.is_null() {
+                SendMessageW(child, WM_SETFONT, font as usize, 0);
+            }
         }
     }
     drop(old_style);

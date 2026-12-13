@@ -1932,7 +1932,7 @@ index 7bd0bb6..716d752 100644
      }
  }
 diff --git a/Limelight/Network/DiscoveryWorker.m b/Limelight/Network/DiscoveryWorker.m
-index 7cfc0a1..d0412a3 100644
+index b70bd00..d0412a3 100644
 --- a/Limelight/Network/DiscoveryWorker.m
 +++ b/Limelight/Network/DiscoveryWorker.m
 @@ -13,6 +13,9 @@
@@ -1978,7 +1978,7 @@ index 7cfc0a1..d0412a3 100644
                  if ([_host.bonjourAddresses containsObject:address]) _host.localAddress = address;
  
                  // The discovery manager must check for an existing pinned identity before saving a new observation.
-@@ -201,24 +216,50 @@ - (void) discoverHost {
+@@ -201,25 +216,50 @@ - (void) discoverHost {
      }
  
      if (!receivedResponse && !self.cancelled && reconnectInvite) {
@@ -2023,6 +2023,7 @@ index 7cfc0a1..d0412a3 100644
 +            }
 +            break;
          }
+-        if (address && !receivedResponse) [PiuLinkInvite closeForHost:_host.uuid];
      }
      _host.state = receivedResponse ? StateOnline : StateOffline;
  #if !TARGET_OS_TV
@@ -2627,7 +2628,7 @@ index 7cf6e8e..93188cd 100644
          _streamConfig.streamingRemotely = STREAM_CFG_REMOTE;
          _streamConfig.packetSize = 1024;
 diff --git a/Limelight/Stream/StreamManager.m b/Limelight/Stream/StreamManager.m
-index 286b73b..0405598 100644
+index 41484d1..c530e67 100644
 --- a/Limelight/Stream/StreamManager.m
 +++ b/Limelight/Stream/StreamManager.m
 @@ -39,9 +39,10 @@ @interface StreamManager ()
@@ -3226,7 +3227,7 @@ index ffa81d7..c572d44 100644
          // IPv6 addresses require escaping
          return [NSString stringWithFormat:@"[%@]:%u", address, port];
 diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/ViewControllers/MainFrameViewController.m
-index d6ebcfd..aac25b8 100644
+index b44795c..ad904c8 100644
 --- a/Limelight/ViewControllers/MainFrameViewController.m
 +++ b/Limelight/ViewControllers/MainFrameViewController.m
 @@ -343,7 +343,25 @@ - (void)alreadyPaired {
@@ -3475,7 +3476,7 @@ index d6ebcfd..aac25b8 100644
                  target = app;
                  break;
              }
-@@ -2448,11 +2533,44 @@ - (void)plConnectHost:(TemporaryHost *)host usingRoute:(NSString *)route p2pOnly
+@@ -2449,11 +2534,44 @@ - (void)plConnectHost:(TemporaryHost *)host usingRoute:(NSString *)route p2pOnly
          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
              NSString *failure = nil;
              NSArray<NSString *> *candidates = @[];
@@ -3521,7 +3522,7 @@ index d6ebcfd..aac25b8 100644
                  }
              } else if ([self plIsDirectRoute:route]) {
                  candidates = [Utils gameStreamRoutesForAddress:route preferLegacy:NO];
-@@ -2462,15 +2580,14 @@ - (void)plConnectHost:(TemporaryHost *)host usingRoute:(NSString *)route p2pOnly
+@@ -2463,15 +2581,14 @@ - (void)plConnectHost:(TemporaryHost *)host usingRoute:(NSString *)route p2pOnly
                          ^BOOL(NSString *candidate, __unused NSDictionary *bindings) { return [allowed containsObject:candidate]; }]];
                  }
              }
@@ -3539,7 +3540,7 @@ index d6ebcfd..aac25b8 100644
                  NSString *returnedID = [[response getStringTag:TAG_UNIQUE_ID] trim];
                  if ([response isStatusOk] && returnedID.length && [host.uuid caseInsensitiveCompare:returnedID] == NSOrderedSame) {
                      matched = candidate;
-@@ -2478,10 +2595,6 @@ - (void)plConnectHost:(TemporaryHost *)host usingRoute:(NSString *)route p2pOnly
+@@ -2479,10 +2596,6 @@ - (void)plConnectHost:(TemporaryHost *)host usingRoute:(NSString *)route p2pOnly
                      break;
                  }
              }
@@ -3548,9 +3549,9 @@ index d6ebcfd..aac25b8 100644
 -                else [PiuLinkInvite closeForHost:host.uuid];
 -            }
              dispatch_async(dispatch_get_main_queue(), ^{
-                 if (routeAttempt.cancelled || routeGeneration != self->_plWebRouteGeneration) return;
+                 if (routeAttempt.cancelled || routeGeneration != self->_plWebRouteGeneration) { if (routeGeneration == self->_plWebRouteGeneration) self->_plResolvingRoute = NO; return; }
                  [self hideLoadingFrame:^{
-@@ -2530,7 +2643,12 @@ - (void)plShowRoutesForHost:(TemporaryHost *)host {
+@@ -2531,7 +2644,12 @@ - (void)plShowRoutesForHost:(TemporaryHost *)host {
      UIButton *automatic = PLHomeButton(PLClientText(@"Automatic route", @"自动选择路线"), @"point.topleft.down.to.point.bottomright.curvepath", YES, NO);
      automatic.accessibilityIdentifier = @"piulink.routes.automatic";
      [routeButtons addObject:automatic];
@@ -3564,7 +3565,7 @@ index d6ebcfd..aac25b8 100644
      if (invite.length && !lanOnly) {
          UIButton *p2p = PLHomeButton(PLClientText(@"Reconnect over P2P only", @"仅用 P2P 邀请重连"), @"antenna.radiowaves.left.and.right", NO, NO);
          p2p.accessibilityIdentifier = @"piulink.routes.p2p";
-@@ -2830,8 +2948,10 @@ - (void)plUpdateLibraryMenu {
+@@ -2831,8 +2949,10 @@ - (void)plUpdateLibraryMenu {
      }
      [items addObject:[UIAction actionWithTitle:PLClientText(@"Diagnostics", @"日志") image:[UIImage systemImageNamed:@"doc.text"]
          identifier:nil handler:^(UIAction *action) { [weakSelf uploadDiagnosticReport]; }]];
@@ -3575,7 +3576,7 @@ index d6ebcfd..aac25b8 100644
      _plMore.menu = [UIMenu menuWithTitle:@"" children:items];
  }
  
-@@ -2950,6 +3070,8 @@ - (void)viewDidLoad
+@@ -2951,6 +3071,8 @@ - (void)viewDidLoad
      }
      
      _boxArtCache = [[NSCache alloc] init];
@@ -3584,7 +3585,7 @@ index d6ebcfd..aac25b8 100644
          
  #if TARGET_OS_TV
      hostScrollView = [[ComputerScrollView alloc] init];
-@@ -2982,9 +3104,32 @@ - (void)viewDidLoad
+@@ -2983,9 +3105,32 @@ - (void)viewDidLoad
      }
  #else
      [self updateHosts];
@@ -3617,7 +3618,7 @@ index d6ebcfd..aac25b8 100644
  #if TARGET_OS_TV
  -(void)handleCollectionViewLongPress:(UILongPressGestureRecognizer *)gestureRecognizer
  {
-@@ -3009,7 +3154,7 @@ - (void)openTvSettings:(id)sender
+@@ -3010,7 +3155,7 @@ - (void)openTvSettings:(id)sender
  
  -(void)beginForegroundRefresh
  {
@@ -3626,7 +3627,7 @@ index d6ebcfd..aac25b8 100644
          // This will kick off box art caching
          [self updateHosts];
          
-@@ -3017,10 +3162,25 @@ -(void)beginForegroundRefresh
+@@ -3018,10 +3163,25 @@ -(void)beginForegroundRefresh
          [_discMan resetDiscoveryState];
          [_discMan startDiscovery];
          
@@ -3652,7 +3653,7 @@ index d6ebcfd..aac25b8 100644
      }
  }
  
-@@ -3029,6 +3189,14 @@ -(void)handlePendingShortcutAction:(NSNotification *)notification
+@@ -3030,6 +3190,14 @@ -(void)handlePendingShortcutAction:(NSNotification *)notification
      // Check if we have a pending shortcut action
      AppDelegate* delegate = (AppDelegate*)[UIApplication sharedApplication].delegate;
      if (delegate.pcUuidToLoad != nil) {
@@ -3667,7 +3668,7 @@ index d6ebcfd..aac25b8 100644
          // Find the host it corresponds to
          TemporaryHost* matchingHost = nil;
          for (TemporaryHost* host in hostList) {
-@@ -3080,10 +3248,11 @@ - (void)viewDidAppear:(BOOL)animated
+@@ -3081,10 +3249,11 @@ - (void)viewDidAppear:(BOOL)animated
      
  #if !TARGET_OS_TV
      [[self revealViewController] setPrimaryViewController:self];
@@ -3680,7 +3681,7 @@ index d6ebcfd..aac25b8 100644
      if (_selectedHost) {
          [self.navigationController.view layoutIfNeeded];
          UIEdgeInsets insets = self.collectionView.adjustedContentInset;
-@@ -3104,10 +3273,6 @@ - (void)viewDidAppear:(BOOL)animated
+@@ -3105,10 +3274,6 @@ - (void)viewDidAppear:(BOOL)animated
                                             selector:@selector(plHostDiscoveryChanged:)
                                                 name:@"PLHostDiscoveryChanged"
                                               object:nil];
@@ -3691,7 +3692,7 @@ index d6ebcfd..aac25b8 100644
      if (_plRestartStream) {
          void (^restart)(void) = _plRestartStream;
          _plRestartStream = nil;
-@@ -3155,9 +3320,15 @@ - (void)viewDidDisappear:(BOOL)animated
+@@ -3156,9 +3321,15 @@ - (void)viewDidDisappear:(BOOL)animated
      // Purge the box art cache
      [_boxArtCache removeAllObjects];
      
@@ -3709,7 +3710,7 @@ index d6ebcfd..aac25b8 100644
  }
  
  - (void) retrieveSavedHosts {
-@@ -3209,10 +3380,11 @@ - (void)updateHostShortcuts {
+@@ -3210,10 +3381,11 @@ - (void)updateHostShortcuts {
          for (TemporaryHost* host in hostList) {
              // Pair state may be unknown if we haven't polled it yet, but the app list
              // count will persist from paired PCs
@@ -3723,7 +3724,7 @@ index d6ebcfd..aac25b8 100644
                                                         localizedSubtitle:nil
                                                         icon:[UIApplicationShortcutIcon iconWithType:UIApplicationShortcutIconTypePlay]
                                                         userInfo:[NSDictionary dictionaryWithObject:host.uuid forKey:@"UUID"]];
-@@ -3287,37 +3459,29 @@ - (float) getCompViewX:(UIComputerView*)comp addComp:(UIComputerView*)addComp pr
+@@ -3288,37 +3460,29 @@ - (float) getCompViewX:(UIComputerView*)comp addComp:(UIComputerView*)addComp pr
  // This function forces immediate decoding of the UIImage, rather
  // than the default lazy decoding that results in janky scrolling.
  + (UIImage*) loadBoxArtForCaching:(TemporaryApp*)app {
@@ -3777,7 +3778,7 @@ index d6ebcfd..aac25b8 100644
      return boxArt;
  }
  
-@@ -3325,8 +3489,8 @@ - (void) updateBoxArtCacheForApp:(TemporaryApp*)app {
+@@ -3326,8 +3490,8 @@ - (void) updateBoxArtCacheForApp:(TemporaryApp*)app {
      if ([_boxArtCache objectForKey:app] == nil) {
          UIImage* image = [MainFrameViewController loadBoxArtForCaching:app];
          if (image != nil) {
@@ -4008,7 +4009,7 @@ index 635c8e3..143ef5a 100644
  }
  
 diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/ViewControllers/StreamFrameViewController.m
-index 9f54cd4..80257bf 100644
+index 8424e65..c582a0d 100644
 --- a/Limelight/ViewControllers/StreamFrameViewController.m
 +++ b/Limelight/ViewControllers/StreamFrameViewController.m
 @@ -62,6 +62,7 @@ @implementation StreamFrameViewController {
@@ -4080,7 +4081,8 @@ index 9f54cd4..80257bf 100644
              if (!owner) return;
              owner->_liveMacSwitchPending = NO;
              if (!owner->_streamMenuReady || session != owner->_streamMan.liveMacDisplays) return;
-             owner->_liveMacOutputs = outputs;
+-            if (outputs) { owner->_liveMacOutputs = outputs; PLRequestIdrFrame(); }
++            if (outputs) owner->_liveMacOutputs = outputs;
 +            if (windows) {
 +                owner->_windowsSuperScreen = windows;
 +                if (windows.width > 0 && windows.height > 0) {
@@ -4538,3 +4540,9 @@ index 9f54cd4..80257bf 100644
  }
  #endif
  
+diff --git a/moonlight-common/moonlight-common-c b/moonlight-common/moonlight-common-c
+--- a/moonlight-common/moonlight-common-c
++++ b/moonlight-common/moonlight-common-c
+@@ -1 +1 @@
+-Subproject commit f900dd4767759c7b9d0e93bcea666b55c69ea62f
++Subproject commit f900dd4767759c7b9d0e93bcea666b55c69ea62f-dirty

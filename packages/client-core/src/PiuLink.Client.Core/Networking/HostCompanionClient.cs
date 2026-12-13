@@ -176,7 +176,8 @@ public sealed partial class HostCompanionClient : IDisposable
                 try {
                     using var failure = JsonDocument.Parse(body);
                     if (failure.RootElement.TryGetProperty("error", out var value)) reason = value.GetString();
-                    if (failure.RootElement.TryGetProperty("retrySamePermit", out var flag) && flag.ValueKind == JsonValueKind.True)
+                    if (failure.RootElement.TryGetProperty("retrySamePermit", out var retryProp) &&
+                        retryProp.ValueKind == JsonValueKind.True)
                         retrySamePermit = true;
                 } catch (JsonException) { }
                 if (reason == "display_recovery_failed") throw new IOException("请在 Host 的显示设置中点击“修复桌面布局”，再重新连接。");
@@ -188,7 +189,23 @@ public sealed partial class HostCompanionClient : IDisposable
                     throw new IOException($"Host 无法准备屏幕（{reason}）。");
                 if (accessPermit != null && !retrySamePermit) throw new IOException("主机正在使用或恢复桌面。请稍后重新连接。");
                 if (attempt < 39) { await Task.Delay(500, token); continue; }
-                throw new IOException(reason == "display_recovering" ? "Host 仍在恢复屏幕，请稍后重试。" : "Host 仍有串流连接，请稍后重试。");
+                throw new IOException(reason switch {
+                    "display_recovering" => "Host 仍在恢复屏幕，请稍后重试。",
+                    "display_preparing" => "Host 仍在准备屏幕，请稍后重试。",
+                    _ => "Host 仍有串流连接，请稍后重试。"
+                });
+            }
+            if (response.StatusCode == HttpStatusCode.ServiceUnavailable) {
+                var body = await ReadBounded(response, 4096, token);
+                string? reason = null;
+                try {
+                    using var failure = JsonDocument.Parse(body);
+                    if (failure.RootElement.TryGetProperty("error", out var value)) reason = value.GetString();
+                } catch (JsonException) { }
+                if (reason == "display_prepare_failed")
+                    throw new HttpRequestException("Host 准备屏幕失败，请检查电脑显示设置后重试。", null, response.StatusCode);
+                if (reason == "display_inventory_unavailable")
+                    throw new HttpRequestException("Host 暂未获取到屏幕列表，请检查电脑显示状态后重试。", null, response.StatusCode);
             }
             CheckResponse(response);
             using var json = JsonDocument.Parse(await ReadBounded(response, 4096, token));

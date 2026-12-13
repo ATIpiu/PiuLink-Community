@@ -130,22 +130,63 @@ pub(super) fn on_link_ipv4(endpoint: &Endpoint) -> bool {
 }
 
 pub(crate) fn is_local_approval_route(source: IpAddr, target: IpAddr) -> bool {
-    let (IpAddr::V4(source), IpAddr::V4(target)) = (source.to_canonical(), target.to_canonical())
-    else {
-        return false;
-    };
-    if source.octets()[..2] != [192, 168] || target.octets()[..2] != [192, 168] {
-        return false;
+    match (source.to_canonical(), target.to_canonical()) {
+        (IpAddr::V4(source), IpAddr::V4(target)) => ipv4_interfaces().is_ok_and(|interfaces| {
+            is_local_approval_route_with_interfaces(
+                IpAddr::V4(source),
+                IpAddr::V4(target),
+                &interfaces,
+            )
+        }),
+        (source, target) => is_local_approval_route_with_interfaces(source, target, &[]),
     }
-    ipv4_interfaces().is_ok_and(|interfaces| {
-        interfaces.iter().any(|interface| {
-            if !interface.active || interface.address != source || interface.prefix == 0 {
+}
+
+fn is_local_ipv6_link_local(ip: std::net::Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn is_local_ipv6_ula(ip: std::net::Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn is_local_approval_route_with_interfaces(
+    source: IpAddr,
+    target: IpAddr,
+    interfaces: &[Interface],
+) -> bool {
+    match (source.to_canonical(), target.to_canonical()) {
+        (IpAddr::V4(source), IpAddr::V4(target)) => {
+            if !source.is_private() || !target.is_private() {
                 return false;
             }
-            let mask = subnet_mask(interface.prefix);
-            u32::from(source) & mask == u32::from(target) & mask
-        })
-    })
+            interfaces.iter().any(|interface| {
+                if !interface.active || interface.address != source || interface.prefix == 0 {
+                    return false;
+                }
+                let mask = subnet_mask(interface.prefix);
+                u32::from(source) & mask == u32::from(target) & mask
+            })
+        }
+        (IpAddr::V6(source), IpAddr::V6(target)) => {
+            if source.is_loopback()
+                || target.is_loopback()
+                || source.is_unspecified()
+                || target.is_unspecified()
+                || source.is_multicast()
+                || target.is_multicast()
+            {
+                return false;
+            }
+            if is_local_ipv6_link_local(source) && is_local_ipv6_link_local(target) {
+                return true;
+            }
+            is_local_ipv6_ula(source)
+                && is_local_ipv6_ula(target)
+                && source.segments()[..4] == target.segments()[..4]
+        }
+        _ => false,
+    }
 }
 
 fn direct_http(timeout: Duration) -> Agent {
@@ -883,5 +924,81 @@ mod tests {
         ] {
             assert!(Invite::parse(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn local_approval_route_supports_all_rfc1918_and_local_ipv6_and_rejects_public() {
+        let interfaces = vec![
+            Interface {
+                address: Ipv4Addr::new(10, 0, 1, 5),
+                prefix: 24,
+                active: true,
+            },
+            Interface {
+                address: Ipv4Addr::new(172, 16, 4, 10),
+                prefix: 20,
+                active: true,
+            },
+            Interface {
+                address: Ipv4Addr::new(192, 168, 1, 20),
+                prefix: 24,
+                active: true,
+            },
+            Interface {
+                address: Ipv4Addr::new(8, 8, 8, 1),
+                prefix: 24,
+                active: true,
+            },
+        ];
+        // RFC1918 same-subnet LANs pass
+        assert!(is_local_approval_route_with_interfaces(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 1, 42)),
+            &interfaces,
+        ));
+        assert!(is_local_approval_route_with_interfaces(
+            IpAddr::V4(Ipv4Addr::new(172, 16, 4, 10)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 15, 99)),
+            &interfaces,
+        ));
+        assert!(is_local_approval_route_with_interfaces(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88)),
+            &interfaces,
+        ));
+        // Cross-subnet RFC1918 rejected
+        assert!(!is_local_approval_route_with_interfaces(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 2, 42)),
+            &interfaces,
+        ));
+        // Public IPv4 rejected even if on interface
+        assert!(!is_local_approval_route_with_interfaces(
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 1)),
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            &interfaces,
+        ));
+        // IPv6 link-local and same-/64 ULA pass
+        assert!(is_local_approval_route_with_interfaces(
+            "fe80::1".parse().unwrap(),
+            "fe80::2".parse().unwrap(),
+            &interfaces,
+        ));
+        assert!(is_local_approval_route_with_interfaces(
+            "fd12:3456:789a:1::10".parse().unwrap(),
+            "fd12:3456:789a:1::20".parse().unwrap(),
+            &interfaces,
+        ));
+        // Public IPv6 and different-/64 ULA rejected
+        assert!(!is_local_approval_route_with_interfaces(
+            "2001:db8::1".parse().unwrap(),
+            "2001:db8::2".parse().unwrap(),
+            &interfaces,
+        ));
+        assert!(!is_local_approval_route_with_interfaces(
+            "fd12:3456:789a:1::10".parse().unwrap(),
+            "fd12:3456:789a:2::20".parse().unwrap(),
+            &interfaces,
+        ));
     }
 }

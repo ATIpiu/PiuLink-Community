@@ -700,6 +700,7 @@ public class AppView extends ThemedActivity implements AdapterFragmentCallbacks 
                 .putExtra(TransferActivity.EXTRA_LIBRARY_HOST, uuidString);
         transfer.setClipData(files);
         startActivityForResult(transfer, SEND_FILES);
+        com.limelight.piulink.PiuLinkTransitions.applyModalEnter(this);
     }
 
     private void checkFileAccess() {

@@ -161,6 +161,9 @@ internal static class Program
             await portRuntime.SaveHttpPortAsync(null, token);
             Check(portRuntime.HttpPort == 48989 && !File.ReadLines(config).Any(line => line.StartsWith("port", StringComparison.Ordinal)),
                 "resetting the Mac port removes the override");
+            await File.WriteAllTextAsync(config, "port = 49100\nport = 49989\n", token);
+            Check(MacHostPortConfig.Read(portProfile) == 49989,
+                "MacHostPortConfig.Read uses last-wins for duplicate port entries");
         }
         string firstRunProfile = Path.Combine(directory, "fresh-port-profile");
         MacHostPortConfig.Write(firstRunProfile, 45692);
@@ -742,6 +745,177 @@ internal static class Program
             }
         }
         finally { window.Close(); }
+
+        var engineRepoDir = Path.Combine(directory, "engine-path-persist");
+        Directory.CreateDirectory(engineRepoDir);
+        var fakeEngine = Path.Combine(engineRepoDir, "custom-receiver");
+        File.WriteAllText(fakeEngine, "stub");
+        var engineRepo = new JsonHostRepository(Path.Combine(engineRepoDir, "hosts.json"));
+        var writerWindow = new MainWindow(engineRepo);
+        try
+        {
+            writerWindow.SetCustomEnginePathForTests(fakeEngine);
+            Check(writerWindow.CurrentEnginePathForTests == fakeEngine, "custom engine path updates in memory");
+        }
+        finally { writerWindow.Close(); }
+        var restoredWindow = new MainWindow(engineRepo);
+        try
+        {
+            Check(restoredWindow.CurrentEnginePathForTests == fakeEngine, "custom engine path persists across restarts");
+        }
+        finally { restoredWindow.Close(); }
+        File.Delete(fakeEngine);
+        var fallbackWindow = new MainWindow(engineRepo);
+        try
+        {
+            Check(fallbackWindow.CurrentEnginePathForTests == DesktopPlatform.FindEngine(),
+                "missing custom engine path falls back to the default bundled engine");
+        }
+        finally { fallbackWindow.Close(); }
+
+        Check(MacStreamClipboard.ShouldBlockSensitiveClipboard("-----BEGIN OPENSSH PRIVATE KEY-----\nabc") &&
+              MacStreamClipboard.ShouldBlockSensitiveClipboard("piulink://invite/abc123") &&
+              MacStreamClipboard.ShouldBlockSensitiveClipboard("token: ghp_1234567890abcdefghij123456") &&
+              MacStreamClipboard.ShouldBlockSensitiveClipboard("AKIAIOSFODNN7EXAMPLE") &&
+              !MacStreamClipboard.ShouldBlockSensitiveClipboard("Hello from PiuLink remote desktop"),
+            "Mac clipboard privacy filter blocks sensitive secrets while allowing normal text");
+
+        await CheckLiveModeIpcAndSerializationAsync(engineRepo, token);
+    }
+
+    private static async Task CheckLiveModeIpcAndSerializationAsync(JsonHostRepository repository, CancellationToken token)
+    {
+        int inFlight = 0, maxInFlight = 0, requestCount = 0;
+        bool failNext = false;
+        var hostWindow = new MainWindow(repository);
+        try
+        {
+            using var source = new StreamReader(new MemoryStream());
+            using var companion = new HostCompanionClient();
+            using var http = new HttpClient(new DelegateHttpHandler(async (req, ct) =>
+            {
+                int current = Interlocked.Increment(ref inFlight);
+                if (current > maxInFlight) maxInFlight = current;
+                try
+                {
+                    Interlocked.Increment(ref requestCount);
+                    await Task.Delay(60, ct);
+                    if (failNext)
+                        return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                    string outputId = new('a', 64);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent($$$"""
+                            {"outputs":[{"key":"{{{outputId}}}","active":true,"virtual":false,"capture":true}],
+                             "encodedVideo":{"width":1920,"height":1080,"fps":60}}
+                            """)
+                    };
+                }
+                finally { Interlocked.Decrement(ref inFlight); }
+            }));
+            using var control = (GameStreamSessionControl)Activator.CreateInstance(typeof(GameStreamSessionControl),
+                BindingFlags.Instance | BindingFlags.NonPublic, null,
+                [HostEndpoint.Parse("127.0.0.1:48989"), "test-host", null, http, 48011, null], null)!;
+            var liveType = typeof(MainWindow).GetNestedType("LiveModeSession", BindingFlags.NonPublic)!;
+            var firstFrame = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var live = (IDisposable)Activator.CreateInstance(liveType,
+                [hostWindow, Guid.NewGuid(), companion, control, Guid.NewGuid().ToString("D"), "auto", 0, source, firstFrame, null])!;
+
+            // Attach a synthetic IPC pipe to capture outbound lines.
+            var pipeType = liveType.GetNestedType("IpcClientPipe", BindingFlags.NonPublic)!;
+            using var pipeMemory = new MemoryStream();
+            using var pipeWriter = new StreamWriter(pipeMemory, Encoding.UTF8, leaveOpen: true) { AutoFlush = true };
+            var pipe = Activator.CreateInstance(pipeType, [pipeWriter, new SemaphoreSlim(1, 1)])!;
+            var ipcClients = (System.Collections.IList)liveType.GetField("ipcClients", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(live)!;
+            var ipcLock = liveType.GetField("ipcLock", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(live)!;
+            lock (ipcLock) ipcClients.Add(pipe);
+            string ReadPipe() => Encoding.UTF8.GetString(pipeMemory.ToArray());
+
+            var exec = liveType.GetMethod("ExecuteCommandAsync", BindingFlags.Public | BindingFlags.Instance)!;
+            Task Exec(string cmd, string? value = null, bool fromReceiver = false) =>
+                (Task)exec.Invoke(live, [cmd, value, null, null, null, fromReceiver])!;
+
+            await Exec("toggle-fullscreen", "true", fromReceiver: true);
+            await Exec("fullscreen-state", "false", fromReceiver: true);
+            await Exec("toggle-compact", "true", fromReceiver: true);
+            await Exec("toggle-mute", "true", fromReceiver: true);
+            await Task.Delay(50, token);
+            string receiverOriginLines = ReadPipe();
+            Check(!receiverOriginLines.Contains("\"set-fullscreen\"", StringComparison.Ordinal) &&
+                  !receiverOriginLines.Contains("\"set-compact\"", StringComparison.Ordinal) &&
+                  !receiverOriginLines.Contains("\"set-mute\"", StringComparison.Ordinal),
+                "receiver-initiated toggle/fullscreen-state actions do not echo set-* commands back");
+
+            await Exec("toggle-fullscreen", null, fromReceiver: false);
+            await Task.Delay(50, token);
+            Check(ReadPipe().Contains("\"set-fullscreen\"", StringComparison.Ordinal),
+                "UI-initiated toggle-fullscreen sends set-fullscreen command to receiver");
+
+            // Serialize overlapping refresh commands.
+            await Task.WhenAll(Exec("refresh"), Exec("refresh"));
+            Check(maxInFlight == 1 && requestCount >= 2, "concurrent LiveMode display commands are serialized");
+
+            // Surface Companion 503 error in snapshot instead of swallowing silently.
+            failNext = true;
+            await Exec("refresh");
+            var snapshot = liveType.GetMethod("ToWebSnapshot", BindingFlags.Public | BindingFlags.Instance)!
+                .Invoke(live, [true, true, false])!;
+            string displayDetail = (string)snapshot.GetType().GetProperty("DisplayDetail")!.GetValue(snapshot)!;
+            Check(displayDetail.Contains("主机屏幕服务暂不可用", StringComparison.Ordinal),
+                "LiveMode surfaces Companion 503 errors in DisplayDetail");
+
+            // Wave 139: ReleaseDownload failure parser handles JSON, non-JSON stderr, and empty output without throwing.
+            Check(PiuLink.Updates.ReleaseDownload.ParseFailureMessage("""{"message":"校验失败"}""", "", 1) == "校验失败" &&
+                  PiuLink.Updates.ReleaseDownload.ParseFailureMessage("not json", "network unreachable\ntrace", 1) == "network unreachable" &&
+                  PiuLink.Updates.ReleaseDownload.ParseFailureMessage("", "", 2).Contains("2", StringComparison.Ordinal),
+                "ReleaseDownload.ParseFailureMessage guards non-JSON/empty updater output");
+
+            // Wave 139: WebMatte Updates exposes HasPreparedUpdate.
+            var preparedField = typeof(MainWindow).GetField("preparedUpdatePath", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var hasPreparedProp = typeof(MainWindow).GetProperty("HasPreparedUpdate", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            Check(!(bool)hasPreparedProp.GetValue(hostWindow)!,
+                "WebMatte Updates reports HasPreparedUpdate=false before download");
+            string dummyPkg = Path.Combine(Path.GetDirectoryName(repository.FilePath)!, "PiuLink-test.zip");
+            File.WriteAllText(dummyPkg, "zip");
+            preparedField.SetValue(hostWindow, dummyPkg);
+            Check((bool)hasPreparedProp.GetValue(hostWindow)!,
+                "WebMatte Updates reports HasPreparedUpdate=true when installer is ready");
+
+            // Wave 139: OpenMacSshAsync target parsing honors ConfiguredCustomPort for bare IPs.
+            var savePort = typeof(MainWindow).GetMethod("SaveConfiguredCustomPort", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            savePort.Invoke(hostWindow, [51000]);
+            var bareIpHost = new HostProfile(Guid.NewGuid(), "SSH Bare IP", "192.0.2.88", DateTimeOffset.UtcNow);
+            var sshTarget = hostWindow.ParseSshInitialTarget(bareIpHost, out bool isInvite);
+            Check(!isInvite && sshTarget == new HostEndpoint("192.0.2.88", 51000),
+                "OpenMacSshAsync parses bare-IP hosts using the configured custom base port");
+            savePort.Invoke(hostWindow, [null]);
+
+            // Wave 140: macOS red-X close hides window without triggering stream teardown when menu bar is active.
+            hostWindow.Show();
+            typeof(MainWindow).GetField("macMenuBarReady", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(hostWindow, true);
+            typeof(MainWindow).GetField("activeStreamEndpoint", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .SetValue(hostWindow, HostEndpoint.Parse("127.0.0.1:48989"));
+            var closeFromNative = typeof(Window).GetMethod("HandleClosing",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+            bool closeCancelled = Equals(closeFromNative.Invoke(hostWindow, [WindowCloseReason.WindowClosing]), true);
+            bool closingInProgress = (bool)typeof(MainWindow).GetField("closingInProgress", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(hostWindow)!;
+            bool closingCleanupDone = (bool)typeof(MainWindow).GetField("closingCleanupDone", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(hostWindow)!;
+            Check(closeCancelled && !hostWindow.IsVisible && !closingInProgress && !closingCleanupDone,
+                "macOS red-X close hides window to menu bar without killing active stream");
+            typeof(MainWindow).GetField("activeStreamEndpoint", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(hostWindow, null);
+            typeof(MainWindow).GetField("macMenuBarReady", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(hostWindow, false);
+
+            // Wave 140: DirectInviteClient.DisconnectAllAsync is safe when no P2P sidecars are active.
+            await DirectInviteClient.DisconnectAllAsync();
+            Check(!DirectInviteClient.HasActiveSessions, "DirectInviteClient.DisconnectAllAsync leaves no active sessions");
+        }
+        finally { hostWindow.Close(); }
+    }
+
+    private sealed class DelegateHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            handler(request, cancellationToken);
     }
 
     private sealed class UnidentifiedCaptureResponse : HttpMessageHandler

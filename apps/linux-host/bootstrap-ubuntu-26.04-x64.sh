@@ -6,10 +6,13 @@ if [[ $(id -u) == 0 || $(uname -m) != x86_64 ]]; then
     exit 1
 fi
 . /etc/os-release
-if [[ "$ID" != ubuntu || "$VERSION_ID" != 26.04 ]]; then
-    echo 'Use the distro dependencies listed in README.md on this system.' >&2
-    exit 1
-fi
+case "$ID:$VERSION_ID" in
+    ubuntu:26.04|ubuntu:26.10) ;;
+    *)
+        echo 'Use the distro dependencies listed in README.md on this system.' >&2
+        exit 1
+        ;;
+esac
 
 source_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 base=${XDG_DATA_HOME:-$HOME/.local/share}/piulink-linux

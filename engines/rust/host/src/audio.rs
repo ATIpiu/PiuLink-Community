@@ -140,7 +140,10 @@ impl AudioPacer {
 
     fn advance(&mut self, now: Instant) {
         let next = self.next + self.period;
-        self.next = if next < now {
+        // Preserve phase across small OS scheduler jitter so the sender clock does
+        // not drift behind WASAPI's 48 kHz rate; rebase only after large stalls.
+        let stall_threshold = (self.period * 2).max(Duration::from_millis(20));
+        self.next = if now.saturating_duration_since(self.next) >= stall_threshold {
             now + self.period
         } else {
             next
@@ -188,6 +191,19 @@ mod timeout_tests {
         assert_eq!(pacer.delay(start), period);
         pacer.advance(start + Duration::from_millis(35));
         assert_eq!(pacer.delay(start + Duration::from_millis(35)), period);
+    }
+
+    #[test]
+    fn small_scheduler_jitter_preserves_phase_without_clock_drift() {
+        let start = Instant::now();
+        let period = Duration::from_millis(5);
+        let mut pacer = AudioPacer::new(start, period);
+        pacer.advance(start);
+        assert_eq!(pacer.delay(start), Duration::from_millis(5));
+        // Waking 6ms late (< 20ms stall threshold) preserves the 5ms grid instead of rebasing.
+        let jittered = start + Duration::from_millis(11);
+        pacer.advance(jittered);
+        assert_eq!(pacer.delay(start + Duration::from_millis(9)), Duration::from_millis(1));
     }
 
     #[test]

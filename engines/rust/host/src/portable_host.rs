@@ -9,7 +9,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{ensure, Context, Result};
@@ -20,9 +20,10 @@ use crate::{
     codec_support::CodecSupport,
     identity::Identity,
     media_udp::MediaUdp,
+    peer_limit::PeerLimiter,
     platform::{self, HostPlatformBackend},
     portable_stream::PortableStream,
-    rtsp_record, Query,
+    rtsp_record, ConnectionGuard, DeadlineStream, Query,
 };
 
 const UDP_VIDEO_BATCH_SIZE: usize = 24;
@@ -101,15 +102,30 @@ struct PortableSession {
     stream: PortableStream,
 }
 
+const PORTABLE_MAX_CONNECTIONS: usize = 32;
+const PORTABLE_MAX_CONNECTIONS_PER_PEER: usize = 8;
+
 struct PortableHost {
     identity: Identity,
     platform: Box<dyn HostPlatformBackend>,
     name: String,
     port: u16,
-    connections: AtomicUsize,
+    connections: Arc<AtomicUsize>,
+    peers: PeerLimiter,
     network: MediaUdp,
     used_keys: Mutex<HashSet<[u8; 32]>>,
     pending_session: Mutex<Option<PortableSession>>,
+}
+
+fn canonical_local_ip(local: SocketAddr) -> IpAddr {
+    crate::listener::HostAddress::from(local).ip()
+}
+
+fn format_rtsp_authority(local: SocketAddr, rtsp_port: u16) -> String {
+    match canonical_local_ip(local) {
+        IpAddr::V4(v4) => format!("{v4}:{rtsp_port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{rtsp_port}"),
+    }
 }
 
 fn escape_xml(s: &str) -> String {
@@ -251,16 +267,36 @@ impl PortableHost {
 
         let mut headers = [httparse::EMPTY_HEADER; 32];
         let mut req = httparse::Request::new(&mut headers);
-        req.parse(&buf[..header_end])?;
+        let httparse::Status::Complete(_) = req.parse(&buf[..header_end])? else {
+            buf.fill(0);
+            let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"400\"/>";
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                xml.len(),
+                xml
+            );
+            stream.write_all(response.as_bytes())?;
+            stream.flush()?;
+            return Ok(());
+        };
         let method = req.method.unwrap_or("GET");
         let uri = req.path.unwrap_or("/");
         let (path, q) = parse_query(uri);
-        let content_length = req
-            .headers
-            .iter()
-            .find(|h| h.name.eq_ignore_ascii_case("content-length"))
-            .and_then(|h| std::str::from_utf8(h.value).ok())
-            .and_then(|s| s.trim().parse::<usize>().ok());
+        let content_length = match crate::parse_http_content_length(req.headers) {
+            Ok(len) => len,
+            Err(_) => {
+                buf.fill(0);
+                let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"400\"/>";
+                let response = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    xml.len(),
+                    xml
+                );
+                stream.write_all(response.as_bytes())?;
+                stream.flush()?;
+                return Ok(());
+            }
+        };
         let authenticated = match owner_der {
             Some(der) => self.identity.authorized(der).unwrap_or(false),
             None => false,
@@ -326,7 +362,7 @@ impl PortableHost {
                     }
                 }
             }
-            "/serverinfo" => (200, self.server_info(local.ip(), authenticated)),
+            "/serverinfo" => (200, self.server_info(canonical_local_ip(local), authenticated)),
             "/pair" if authenticated && q.get("phrase").map(String::as_str) == Some("pairchallenge") => {
                 (200, "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><paired>1</paired></root>".into())
             }
@@ -366,10 +402,7 @@ impl PortableHost {
                 *pending = Some(PortableSession { owner: owner.to_vec(), stream });
                 let rtsp_port = self.port + 21;
                 let field = if path == "/resume" { "resume" } else { "gamesession" };
-                let host_fmt = match local.ip() {
-                    IpAddr::V4(v4) => format!("{v4}:{rtsp_port}"),
-                    IpAddr::V6(v6) => format!("[{v6}]:{rtsp_port}"),
-                };
+                let host_fmt = format_rtsp_authority(local, rtsp_port);
                 (
                     200,
                     format!(
@@ -411,66 +444,77 @@ impl PortableHost {
 
     fn serve_socket(self: &Arc<Self>, socket: TcpStream, secure: bool) -> Result<()> {
         let _ = socket.set_nodelay(true);
-        socket.set_read_timeout(Some(Duration::from_secs(10)))?;
         socket.set_write_timeout(Some(Duration::from_secs(10)))?;
         let peer = socket.peer_addr()?;
         let local = socket.local_addr()?;
+        let mut deadline_sock = DeadlineStream::new(
+            socket,
+            Instant::now() + Duration::from_secs(10),
+            Some(Duration::from_secs(2)),
+        );
         if !secure {
-            let mut s = socket;
-            let res = self.serve_http_request(&mut s, peer, local, None);
-            let _ = s.shutdown(std::net::Shutdown::Write);
-            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = s.read(&mut [0u8; 64]);
+            let res = self.serve_http_request(&mut deadline_sock, peer, local, None);
+            let _ = deadline_sock.get_ref().shutdown(std::net::Shutdown::Write);
+            let _ = deadline_sock
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = deadline_sock.get_mut().read(&mut [0u8; 64]);
             return res;
         }
-        let (tls_cfg, _) = self.identity.tls()?;
-        let conn = ServerConnection::new(tls_cfg)?;
-        let mut tls_stream = StreamOwned::new(conn, socket);
-        let hs_deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while tls_stream.conn.is_handshaking() {
-            ensure!(
-                std::time::Instant::now() < hs_deadline,
-                "TLS handshake timed out"
-            );
-            let (rd, wr) = tls_stream.conn.complete_io(&mut tls_stream.sock)?;
-            if rd == 0 && wr == 0 && tls_stream.conn.is_handshaking() {
+        let (tls_cfg, paired) = self.identity.tls()?;
+        let mut conn = ServerConnection::new(tls_cfg)?;
+        while conn.is_handshaking() {
+            let (rd, wr) = conn.complete_io(&mut deadline_sock)?;
+            if rd == 0 && wr == 0 && conn.is_handshaking() {
                 anyhow::bail!("TLS handshake EOF");
             }
         }
-        let peer_cert = tls_stream
-            .conn
+        let certificate = conn
             .peer_certificates()
             .and_then(|c| c.first())
-            .map(|c| c.as_ref().to_vec());
-        self.serve_http_request(&mut tls_stream, peer, local, peer_cert.as_deref())?;
+            .context("missing client certificate")?;
+        ensure!(paired.contains(certificate), "client certificate is not paired");
+        let peer_cert = certificate.as_ref().to_vec();
+        deadline_sock.set_deadline(Instant::now() + Duration::from_secs(10));
+        let mut tls_stream = StreamOwned::new(conn, deadline_sock);
+        self.serve_http_request(&mut tls_stream, peer, local, Some(&peer_cert))?;
         tls_stream.conn.send_close_notify();
         tls_stream.flush()?;
-        let _ = tls_stream.sock.shutdown(std::net::Shutdown::Write);
+        let _ = tls_stream.sock.get_ref().shutdown(std::net::Shutdown::Write);
         let _ = tls_stream
             .sock
+            .get_ref()
             .set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = tls_stream.sock.read(&mut [0u8; 64]);
+        let _ = tls_stream.sock.get_mut().read(&mut [0u8; 64]);
         Ok(())
     }
 
     fn serve_rtsp_loop(self: Arc<Self>, listener: TcpListener) {
         for incoming in listener.incoming().flatten() {
-            if self.connections.fetch_add(1, Ordering::Relaxed) >= 32 {
-                self.connections.fetch_sub(1, Ordering::Relaxed);
+            let Ok(peer) = incoming.peer_addr() else {
                 continue;
-            }
+            };
+            let Some(peer_slot) = self.peers.try_acquire(peer.ip()) else {
+                continue;
+            };
+            let Some(conn_guard) =
+                ConnectionGuard::try_acquire(&self.connections, PORTABLE_MAX_CONNECTIONS)
+            else {
+                continue;
+            };
             let host = Arc::clone(&self);
             thread::spawn(move || {
+                let _peer_slot = peer_slot;
+                let _conn_guard = conn_guard;
                 let _ = host.handle_rtsp_client(incoming);
-                host.connections.fetch_sub(1, Ordering::Relaxed);
             });
         }
     }
 
-    fn handle_rtsp_client(&self, mut stream: TcpStream) -> Result<()> {
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    fn handle_rtsp_client(&self, stream: TcpStream) -> Result<()> {
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
         let peer = stream.peer_addr()?;
+        let mut stream = DeadlineStream::new(stream, Instant::now() + Duration::from_secs(15), None);
         let key = self
             .pending_session
             .lock()
@@ -480,15 +524,28 @@ impl PortableHost {
             .context("no pending RTSP session")?
             .stream
             .key;
-        {
+        loop {
             let mut hdr = [0; rtsp_record::HEADER];
-            if stream.read_exact(&mut hdr).is_err() {
-                return Ok(());
+            match stream.read_exact(&mut hdr) {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
             }
             let (seq, request) = crate::rtsp_request::decode(hdr, &key, |dst| {
                 stream.read_exact(dst)?;
                 Ok(())
             })?;
+            let is_play = request.split_whitespace().next() == Some("PLAY");
+            let client_close = request
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("Connection: close"));
             let (outgoing, reply) = {
                 let mut sessions = self.pending_session.lock().unwrap();
                 let session = sessions
@@ -507,9 +564,12 @@ impl PortableHost {
             );
             stream.write_all(&record)?;
             stream.flush()?;
-            stream.shutdown(std::net::Shutdown::Write)?;
-            Ok(())
+            if is_play || client_close || reply.starts_with("RTSP/1.0 500 ") {
+                break;
+            }
         }
+        let _ = stream.get_ref().shutdown(std::net::Shutdown::Write);
+        Ok(())
     }
 }
 
@@ -549,7 +609,8 @@ pub fn run() -> Result<()> {
         platform,
         name,
         port,
-        connections: AtomicUsize::new(0),
+        connections: Arc::new(AtomicUsize::new(0)),
+        peers: PeerLimiter::new(PORTABLE_MAX_CONNECTIONS_PER_PEER),
         network: MediaUdp::default(),
         used_keys: Mutex::default(),
         pending_session: Mutex::new(None),
@@ -561,28 +622,44 @@ pub fn run() -> Result<()> {
     let https_host = Arc::clone(&host);
     thread::spawn(move || {
         for sock in https.incoming().flatten() {
-            if https_host.connections.fetch_add(1, Ordering::Relaxed) >= 32 {
-                https_host.connections.fetch_sub(1, Ordering::Relaxed);
+            let Ok(peer) = sock.peer_addr() else {
                 continue;
-            }
+            };
+            let Some(peer_slot) = https_host.peers.try_acquire(peer.ip()) else {
+                continue;
+            };
+            let Some(conn_guard) =
+                ConnectionGuard::try_acquire(&https_host.connections, PORTABLE_MAX_CONNECTIONS)
+            else {
+                continue;
+            };
             let h = Arc::clone(&https_host);
             thread::spawn(move || {
+                let _peer_slot = peer_slot;
+                let _conn_guard = conn_guard;
                 let _ = h.serve_socket(sock, true);
-                h.connections.fetch_sub(1, Ordering::Relaxed);
             });
         }
     });
 
     println!("PiuLink Rust Host listening on {bind_ip} port {port}");
     for sock in http.incoming().flatten() {
-        if host.connections.fetch_add(1, Ordering::Relaxed) >= 32 {
-            host.connections.fetch_sub(1, Ordering::Relaxed);
+        let Ok(peer) = sock.peer_addr() else {
             continue;
-        }
+        };
+        let Some(peer_slot) = host.peers.try_acquire(peer.ip()) else {
+            continue;
+        };
+        let Some(conn_guard) =
+            ConnectionGuard::try_acquire(&host.connections, PORTABLE_MAX_CONNECTIONS)
+        else {
+            continue;
+        };
         let h = Arc::clone(&host);
         thread::spawn(move || {
+            let _peer_slot = peer_slot;
+            let _conn_guard = conn_guard;
             let _ = h.serve_socket(sock, false);
-            h.connections.fetch_sub(1, Ordering::Relaxed);
         });
     }
     Ok(())
@@ -767,5 +844,72 @@ mod tests {
             .unwrap_err();
         assert_eq!(fatal.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn portable_rtsp_keeps_connection_alive_for_multiple_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = Identity::open_or_create(dir.path()).unwrap();
+        let host = PortableHost {
+            identity,
+            platform: platform::active_backend(),
+            name: "PortableTest".into(),
+            port: 48989,
+            connections: Arc::new(AtomicUsize::new(0)),
+            peers: PeerLimiter::new(PORTABLE_MAX_CONNECTIONS_PER_PEER),
+            network: MediaUdp::default(),
+            used_keys: Mutex::default(),
+            pending_session: Mutex::new(None),
+        };
+        let key = [0x42u8; 16];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let local = addr;
+        let stream =
+            PortableStream::new(&host.network, local, local, host.port, key, 1).unwrap();
+        *host.pending_session.lock().unwrap() = Some(PortableSession {
+            owner: b"owner".to_vec(),
+            stream,
+        });
+
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut send_req = |seq: u32, raw: &str| -> String {
+                let mut rec = vec![0u8; rtsp_record::HEADER];
+                rec.extend_from_slice(raw.as_bytes());
+                assert!(rtsp_record::seal(&key, false, seq, &mut rec));
+                s.write_all(&rec).unwrap();
+                let mut hdr = [0u8; rtsp_record::HEADER];
+                s.read_exact(&mut hdr).unwrap();
+                let payload_len =
+                    rtsp_record::encrypted_payload_length(hdr[..4].try_into().unwrap()).unwrap()
+                        as usize;
+                let mut rec = vec![0u8; rtsp_record::HEADER + payload_len];
+                rec[..rtsp_record::HEADER].copy_from_slice(&hdr);
+                s.read_exact(&mut rec[rtsp_record::HEADER..]).unwrap();
+                assert!(rtsp_record::open(&key, true, &mut rec));
+                String::from_utf8(rec.split_off(rtsp_record::HEADER)).unwrap()
+            };
+            let r1 = send_req(1, "OPTIONS rtsp://127.0.0.1:49010 RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+            assert!(r1.starts_with("RTSP/1.0 200 OK\r\n"), "r1={r1}");
+            let r2 = send_req(2, "DESCRIBE rtsp://127.0.0.1:49010 RTSP/1.0\r\nCSeq: 2\r\n\r\n");
+            assert!(r2.starts_with("RTSP/1.0 200 OK\r\n"), "r2={r2}");
+        });
+
+        let (server_sock, _) = listener.accept().unwrap();
+        host.handle_rtsp_client(server_sock).unwrap();
+        client.join().unwrap();
+    }
+
+    #[test]
+    fn canonicalizes_ipv4_mapped_ipv6_for_local_ip_and_session_url() {
+        let mapped: SocketAddr = "[::ffff:192.168.1.5]:48989".parse().unwrap();
+        assert_eq!(canonical_local_ip(mapped), IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)));
+        assert_eq!(format_rtsp_authority(mapped, 49010), "192.168.1.5:49010");
+
+        let native_v6: SocketAddr = "[2001:db8::1]:48989".parse().unwrap();
+        assert_eq!(canonical_local_ip(native_v6), "2001:db8::1".parse::<IpAddr>().unwrap());
+        assert_eq!(format_rtsp_authority(native_v6, 49010), "[2001:db8::1]:49010");
     }
 }

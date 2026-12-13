@@ -111,9 +111,18 @@ internal static class LinuxAutoUnlock
                 psi.ArgumentList.Add($"{dest}.GetActive");
                 using var proc = Process.Start(psi);
                 if (proc is null) continue;
-                var stdout = proc.StandardOutput.ReadToEnd();
-                if (proc.WaitForExit(1000) && proc.ExitCode == 0 && stdout.Contains("true", StringComparison.Ordinal))
-                    return true;
+                try
+                {
+                    var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+                    if (proc.WaitForExit(1000) && proc.ExitCode == 0 &&
+                        stdoutTask.Wait(200) && stdoutTask.Result.Contains("true", StringComparison.Ordinal))
+                        return true;
+                }
+                finally
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); }
+                    catch (InvalidOperationException) { }
+                }
             }
             catch (Exception error)
             {
@@ -263,11 +272,14 @@ internal static class LinuxAutoUnlock
 
         private static string? CurrentSessionId(Api api)
         {
-            var id = api.sd_pid_get_session(0, out var raw) >= 0 && raw != IntPtr.Zero
+            if (api.sd_uid_get_display(api.getuid(), out var raw) >= 0 && raw != IntPtr.Zero)
+            {
+                var displayId = TakeOwnedString(api, raw);
+                if (!string.IsNullOrEmpty(displayId)) return displayId;
+            }
+            var id = api.sd_pid_get_session(0, out raw) >= 0 && raw != IntPtr.Zero
                 ? TakeOwnedString(api, raw)
-                : api.sd_uid_get_display(api.getuid(), out raw) >= 0 && raw != IntPtr.Zero
-                    ? TakeOwnedString(api, raw)
-                    : null;
+                : null;
             if (string.IsNullOrEmpty(id)) return null;
             var inherited = Environment.GetEnvironmentVariable("XDG_SESSION_ID");
             if (!string.IsNullOrEmpty(inherited) && inherited != id) return null;
@@ -376,9 +388,19 @@ internal static class LinuxAutoUnlock
                 psi.ArgumentList.Add("org.gnome.login-screen");
                 psi.ArgumentList.Add("enable-password-authentication");
                 using var proc = Process.Start(psi);
-                if (proc is null || !proc.WaitForExit(1000) || proc.ExitCode != 0 ||
-                    proc.StandardOutput.ReadToEnd().Trim() != "true")
-                    return GdmOutcome.Unavailable;
+                if (proc is null) return GdmOutcome.Unavailable;
+                try
+                {
+                    var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+                    if (!proc.WaitForExit(1000) || proc.ExitCode != 0 ||
+                        !stdoutTask.Wait(200) || stdoutTask.Result.Trim() != "true")
+                        return GdmOutcome.Unavailable;
+                }
+                finally
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); }
+                    catch (InvalidOperationException) { }
+                }
             }
             catch (Exception error)
             {

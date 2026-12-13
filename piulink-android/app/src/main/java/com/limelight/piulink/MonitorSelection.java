@@ -1196,7 +1196,7 @@ public final class MonitorSelection {
                 else saveAndAccept(activity, hostId, selected, display, true, 0, 0, 0, 0);
             } else {
                 com.limelight.utils.Dialog.displayTip(activity, R.string.reminder_screen,
-                        R.string.monitor_resolution_title, R.string.monitor_resolution_unavailable, () -> {});
+                        R.string.monitor_resolution_title, R.string.monitor_resolution_unavailable, () -> cancelReconnect(activity));
             }
             return;
         }
@@ -1428,9 +1428,11 @@ public final class MonitorSelection {
                         // display accepts a Host-side desktop mode; physical displays keep
                         // their Windows mode even when they are the only active display.
                         if (permit == null) {
-                            permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
-                                    hostAddress, accessPassword, askOwner);
-                            permitIssued = android.os.SystemClock.elapsedRealtime();
+                            com.limelight.piulink.access.DeviceAccessFlow.PermitLease permitLease =
+                                    com.limelight.piulink.access.DeviceAccessFlow.launchPermitLease(activity, uuid,
+                                            hostAddress, accessPassword, askOwner);
+                            permit = permitLease == null ? null : permitLease.value;
+                            permitIssued = permitLease == null ? 0 : permitLease.issuedAtElapsedMs;
                         }
                         if (guarded.confirmedRunningAppId > 0 && guarded.takeover != null) {
                             int expectedApp = guarded.confirmedRunningAppId;
@@ -1450,16 +1452,20 @@ public final class MonitorSelection {
                         }
                         break;
                     } catch (DisplayInventoryClient.StreamActiveException busy) {
-                        if (!busy.retrySamePermit) permit = null;
+                        if (!busy.retrySamePermit || (permit != null && android.os.SystemClock.elapsedRealtime() - permitIssued >= 25_000)) {
+                            permit = null;
+                        }
                         if (!busy.recovering && guarded.takeover != null && !guarded.takeoverOffered) {
                             guarded.takeoverOffered = true;
                             com.limelight.nvstream.http.NvHTTP http = guarded.takeover.call();
                             int running = http.getPairedCurrentGame();
                             if (running > 0 && confirmTakeover(activity, selected)) {
-                                if (!busy.retrySamePermit || android.os.SystemClock.elapsedRealtime() - permitIssued >= 30_000) {
-                                    permit = com.limelight.piulink.access.DeviceAccessFlow.launchPermit(activity, uuid,
-                                            hostAddress, accessPassword, askOwner);
-                                    permitIssued = android.os.SystemClock.elapsedRealtime();
+                                if (!busy.retrySamePermit || android.os.SystemClock.elapsedRealtime() - permitIssued >= 25_000) {
+                                    com.limelight.piulink.access.DeviceAccessFlow.PermitLease refreshed =
+                                            com.limelight.piulink.access.DeviceAccessFlow.launchPermitLease(activity, uuid,
+                                                    hostAddress, accessPassword, askOwner);
+                                    permit = refreshed == null ? null : refreshed.value;
+                                    permitIssued = refreshed == null ? 0 : refreshed.issuedAtElapsedMs;
                                 }
                                 endExistingStream(activity, selected, preparing, http, running);
                                 busySince = 0;
@@ -1522,7 +1528,10 @@ public final class MonitorSelection {
                             case "InviteRequired": message = R.string.device_access_invite_first; break;
                             default: message = R.string.device_access_unavailable;
                         }
-                        new TouchDialog(activity).setMessage(message).setPositiveButton(android.R.string.ok, null).show();
+                        new TouchDialog(activity).setMessage(message)
+                                .setPositiveButton(android.R.string.ok, (d, which) -> cancelReconnect(activity))
+                                .setOnCancelListener(d -> cancelReconnect(activity))
+                                .show();
                     }
                 } else {
                     LimeLog.warning("Unable to prepare display: " + result.getMessage());
@@ -1545,6 +1554,7 @@ public final class MonitorSelection {
 
     private static boolean confirmTakeover(Activity activity, Selected selected) throws Exception {
         java.util.concurrent.CompletableFuture<Boolean> choice = new java.util.concurrent.CompletableFuture<>();
+        final AlertDialog[] dialogRef = new AlertDialog[1];
         activity.runOnUiThread(() -> {
             if (!isCurrent(activity, selected) || activity.isFinishing() || activity.isDestroyed()) {
                 choice.completeExceptionally(new java.util.concurrent.CancellationException());
@@ -1554,7 +1564,7 @@ public final class MonitorSelection {
                 cancelReconnect(activity);
                 choice.completeExceptionally(new java.util.concurrent.CancellationException());
             };
-            new TouchDialog(activity).setTitle(R.string.stream_takeover_title)
+            dialogRef[0] = new TouchDialog(activity).setTitle(R.string.stream_takeover_title)
                     .setMessage(R.string.stream_takeover_message)
                     .setPositiveButton(R.string.stream_takeover_end, (dialog, button) -> choice.complete(true))
                     .setNeutralButton(R.string.stream_takeover_wait, (dialog, button) -> choice.complete(false))
@@ -1565,6 +1575,11 @@ public final class MonitorSelection {
             try { return choice.get(250, java.util.concurrent.TimeUnit.MILLISECONDS); }
             catch (java.util.concurrent.TimeoutException waiting) { }
         }
+        activity.runOnUiThread(() -> {
+            if (dialogRef[0] != null && dialogRef[0].isShowing()) {
+                dialogRef[0].dismiss();
+            }
+        });
         throw new java.util.concurrent.CancellationException();
     }
 
@@ -1600,11 +1615,17 @@ public final class MonitorSelection {
         }
         return dialog.setNeutralButton(R.string.device_request_owner, (d, which) -> askOwner.run())
                 .setNegativeButton(android.R.string.cancel, (d, which) -> cancelReconnect(activity))
+                .setOnCancelListener(d -> cancelReconnect(activity))
                 .setPositiveButton(android.R.string.ok, (d, which) -> {
                     String password = input.getText().toString();
                     input.setText("");
                     if (!password.isEmpty()) submit.accept(password);
+                    else cancelReconnect(activity);
                 }).show();
+    }
+
+    public static void invalidateDisplayCache(String host) {
+        DisplayInventoryClient.invalidate(host);
     }
 
     private static String format(Activity activity, DisplayInventoryClient.Display display) {
@@ -1628,9 +1649,16 @@ public final class MonitorSelection {
             return "准备屏幕超时。请确认电脑在线、网络可达，然后重试。未开始串流的屏幕改动会由 Host 恢复。";
         if (error instanceof java.net.ConnectException || error instanceof java.net.UnknownHostException)
             return "无法连接电脑的屏幕服务。请打开 PiuLink Host，并检查网络或 Tailscale 连接。";
-        if (error.getMessage() != null && error.getMessage().contains("请更新 Host")) return error.getMessage();
+        String detail = error.getMessage();
+        if (detail != null && (detail.contains("请更新 Host")
+                || detail.contains("Host 串流服务暂不可用")
+                || detail.contains("Host 拒绝了设备身份")
+                || detail.contains("修复桌面布局")
+                || detail.contains("电脑仍保留原应用"))) {
+            return detail;
+        }
         return activity.getString(R.string.monitor_prepare_failed) + "\n\n" +
-                (error.getMessage() == null ? "电脑未确认屏幕就绪，请检查 Host 的显示器状态。" : error.getMessage());
+                (detail == null ? "电脑未确认屏幕就绪，请检查 Host 的显示器状态。" : detail);
     }
 
     private static String formatMerge(Activity activity, DisplayInventoryClient.Display display) {

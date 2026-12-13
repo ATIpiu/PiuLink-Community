@@ -282,11 +282,14 @@ public sealed partial class MainWindow
         var wakeTarget = ActiveRoute(selected) is { } preferredRoute &&
             HostInvite.Parse(preferredRoute.Address) is null
             ? preferredRoute.Address : selected.Address;
-        var endpoint = HostEndpoint.Parse(wakeTarget);
-        if (IsTunnelEndpoint(endpoint.Host))
+        var initialEndpoint = HostEndpoint.Parse(wakeTarget, EffectiveDefaultPort);
+        if (IsTunnelEndpoint(initialEndpoint.Host))
             throw new InvalidOperationException("请在同一局域网用主机的直连地址读取，或手动填写网卡的 MAC 地址。");
         try
         {
+            var endpoint = await ResolveHostAsync(selected, lifetime.Token);
+            if (IsTunnelEndpoint(endpoint.Host))
+                throw new InvalidOperationException("请在同一局域网用主机的直连地址读取，或手动填写网卡的 MAC 地址。");
             using var control = await GameStreamSessionControl.ConnectAsync(endpoint, lifetime.Token);
             string? mac = MacNetworkWake.NormalizeAddress(await control.ReadWakeAddressAsync(lifetime.Token));
             if (closed) return;
@@ -302,14 +305,23 @@ public sealed partial class MainWindow
 
     private static string DescribeRoute(string address) => HostInvite.Parse(address) is null ? address : "PiuLink 主机邀请";
 
+    internal HostEndpoint ParseSshInitialTarget(HostProfile host, out bool inviteRoute)
+    {
+        var selectedRoute = host.ConnectionRoutes?.FirstOrDefault(route => route.Id == host.PreferredRouteId);
+        var defaultPort = EffectiveDefaultPort;
+        var target = selectedRoute is { } route && HostInvite.Parse(route.Address) is null
+            ? HostEndpoint.Parse(route.Address, defaultPort)
+            : HostEndpoint.Parse(host.Address, defaultPort);
+        inviteRoute = selectedRoute is { } preferredRoute
+            ? HostInvite.Parse(preferredRoute.Address) is not null
+            : host.InviteLink is not null;
+        return target;
+    }
+
     private async Task OpenMacSshAsync()
     {
         var host = SelectedHost();
-        var selectedRoute = host.ConnectionRoutes?.FirstOrDefault(route => route.Id == host.PreferredRouteId);
-        var target = selectedRoute is { } route && HostInvite.Parse(route.Address) is null
-            ? HostEndpoint.Parse(route.Address) : HostEndpoint.Parse(host.Address);
-        bool inviteRoute = selectedRoute is { } preferredRoute
-            ? HostInvite.Parse(preferredRoute.Address) is not null : host.InviteLink is not null;
+        var target = ParseSshInitialTarget(host, out bool inviteRoute);
 
         var dialog = CreateRouteDialog($"{host.DisplayName} · SSH 终端");
         var hostField = new TextBox { Text = IsTunnelEndpoint(target.Host) && inviteRoute ? null : target.Host, MaxLength = 253 };
@@ -321,11 +333,13 @@ public sealed partial class MainWindow
             status.Text = "正在读取主机的 SSH 配置…";
             try
             {
-                var profile = await new HostSshInfoClient().GetAsync(target, lifetime.Token);
+                var resolved = await ResolveHostAsync(host, lifetime.Token);
+                if (!IsTunnelEndpoint(resolved.Host)) hostField.Text = resolved.Host;
+                var profile = await new HostSshInfoClient().GetAsync(resolved, lifetime.Token);
                 user.Text = profile.Username;
                 port.Text = profile.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
             }
-            catch (Exception error) when (error is IOException or HttpRequestException or TimeoutException or OperationCanceledException)
+            catch (Exception error) when (error is IOException or HttpRequestException or TimeoutException or OperationCanceledException or FormatException)
             {
                 if (lifetime.IsCancellationRequested) return;
                 feedback.Text = "无法自动获取 SSH 配置，可输入主机的 SSH 用户名和端口。";

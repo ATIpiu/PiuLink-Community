@@ -172,9 +172,19 @@ internal sealed class HostState(string directory, string sunshineDirectory)
         };
     }
 
-    internal Peer[] ReadPeers() => File.Exists(PeerPath)
-        ? JsonSerializer.Deserialize<Peer[]>(File.ReadAllBytes(PeerPath), Json) ?? []
-        : [];
+    internal Peer[] ReadPeers()
+    {
+        if (!File.Exists(PeerPath)) return [];
+        try
+        {
+            return JsonSerializer.Deserialize<Peer[]>(File.ReadAllBytes(PeerPath), Json) ?? [];
+        }
+        catch (Exception error) when (error is JsonException or IOException)
+        {
+            Console.Error.WriteLine($"Failed to read transfer peers from transfer-peers.json: {error.GetType().Name}: {error.Message}");
+            return [];
+        }
+    }
 
     internal bool ValidateTransfer(string deviceId, string token, string fingerprint) =>
         ReadPeers().Any(peer => peer.Fingerprint == fingerprint && peer.DeviceId == deviceId && EqualToken(peer.Token, token));

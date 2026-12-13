@@ -397,7 +397,7 @@ public partial class MainWindow
             {
                 if (!int.TryParse(customPortInput.Text.Trim(), out var parsed) || !RustHostPortConfig.IsValidBasePort(parsed))
                 {
-                    portStatus.Text = $"请输入 {RustHostPortConfig.MinPort} 到 {RustHostPortConfig.MaxPort} 之间的端口。";
+                    portStatus.Text = $"请输入 {RustHostPortConfig.MinPort} 到 {RustHostPortConfig.MaxPort} 之间的端口，且派生端口不能与保留端口 {RustHostPortConfig.CompanionPort}-{RustHostPortConfig.PrivateCompanionPort} 冲突。";
                     return;
                 }
                 nextPort = parsed;
@@ -798,7 +798,7 @@ public partial class MainWindow
         var access = GetDeviceAccess();
         await VerifyControllerPasswordIfRequiredAsync(access, password, "修改被控端口", token);
         if (port is int value && !RustHostPortConfig.IsValidBasePort(value))
-            throw new InvalidOperationException($"端口必须在 {RustHostPortConfig.MinPort} 到 {RustHostPortConfig.MaxPort} 之间。");
+            throw new InvalidOperationException($"端口必须在 {RustHostPortConfig.MinPort} 到 {RustHostPortConfig.MaxPort} 之间，且派生端口不能与保留端口 {RustHostPortConfig.CompanionPort}-{RustHostPortConfig.PrivateCompanionPort} 冲突。");
 
         var previousAdminPort = RustHostPortConfig.AdminPort;
         RustHostPortConfig.SetConfiguredHttpPort(port);

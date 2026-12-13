@@ -46,18 +46,33 @@ impl Endpoint {
         if let Some(addr) = ipv6_address(&self.host, self.port) {
             return DeadlineSocket::connect(addr, deadline);
         }
-        let mut last_error = "找不到此主机的网络地址。".to_owned();
-        for address in (self.host.as_str(), self.port)
+        let addresses: Vec<SocketAddr> = (self.host.as_str(), self.port)
             .to_socket_addrs()
             .map_err(io_error)?
-        {
-            match DeadlineSocket::connect(address, deadline) {
+            .collect();
+        let mut last_error = "找不到此主机的网络地址。".to_owned();
+        let total = addresses.len();
+        for (index, address) in addresses.into_iter().enumerate() {
+            let connect_deadline = attempt_deadline(Instant::now(), deadline, total - index);
+            match DeadlineSocket::connect_with_timeout(address, connect_deadline, deadline) {
                 Ok(stream) => return Ok(stream),
                 Err(error) => last_error = error,
             }
         }
         Err(last_error)
     }
+}
+
+fn attempt_deadline(now: Instant, overall_deadline: Instant, remaining_attempts: usize) -> Instant {
+    let remaining_budget = overall_deadline.saturating_duration_since(now);
+    if remaining_attempts <= 1 {
+        return overall_deadline;
+    }
+    let per_attempt = (remaining_budget / remaining_attempts as u32)
+        .max(Duration::from_millis(250))
+        .min(Duration::from_secs(2))
+        .min(remaining_budget);
+    now + per_attempt
 }
 
 pub(crate) struct DeadlineSocket<'a> {
@@ -68,11 +83,20 @@ pub(crate) struct DeadlineSocket<'a> {
 
 impl<'a> DeadlineSocket<'a> {
     pub fn connect(addr: SocketAddr, deadline: Instant) -> Result<Self, String> {
-        let socket = TcpStream::connect_timeout(&addr, remaining(deadline).map_err(io_error)?)
-            .map_err(io_error)?;
+        Self::connect_with_timeout(addr, deadline, deadline)
+    }
+
+    fn connect_with_timeout(
+        addr: SocketAddr,
+        connect_deadline: Instant,
+        io_deadline: Instant,
+    ) -> Result<Self, String> {
+        let socket =
+            TcpStream::connect_timeout(&addr, remaining(connect_deadline).map_err(io_error)?)
+                .map_err(io_error)?;
         Ok(Self {
             socket,
-            deadline,
+            deadline: io_deadline,
             cancel: None,
         })
     }
@@ -435,5 +459,20 @@ mod tests {
         assert!(response(&mut &contrast[..], 10).is_err());
         let shortened = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
         assert!(response(&mut &shortened[..], 4).is_err());
+    }
+
+    #[test]
+    fn dual_stack_attempt_deadline_caps_first_address_and_preserves_budget_for_fallback() {
+        let now = Instant::now();
+        let overall = now + Duration::from_secs(5);
+        // First of 2 addresses (e.g. blackholed IPv6) is capped at 2s so IPv4 still gets ~3s.
+        let first = attempt_deadline(now, overall, 2);
+        assert_eq!(first.duration_since(now), Duration::from_secs(2));
+        // Last remaining address gets the full remaining overall deadline.
+        let second = attempt_deadline(now + Duration::from_secs(2), overall, 1);
+        assert_eq!(second, overall);
+        // Four addresses split the 5s budget without starving later addresses.
+        let four_first = attempt_deadline(now, overall, 4);
+        assert_eq!(four_first.duration_since(now), Duration::from_millis(1250));
     }
 }

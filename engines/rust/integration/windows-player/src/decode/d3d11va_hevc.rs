@@ -115,6 +115,7 @@ impl D3d11vaHevcDecoder {
                             return Ok(recovered);
                         }
                     }
+                    return Err(Error::from(hr));
                 }
                 Err(err)
             }

@@ -53,46 +53,90 @@ internal sealed record SessionMicrophoneRoute(string Endpoint, Dictionary<Role,s
         foreach (var role in Roles) {
             try {
                 using var endpoint = devices.GetDefaultAudioEndpoint(DataFlow.Capture, role);
+                if (endpoint.ID == pair.Capture || VirtualMicrophoneDevice.OwnsEndpoint(endpoint.ID)) continue;
                 original.Add(role, endpoint.ID);
             } catch (COMException e) when (e.HResult == unchecked((int)0x80070490)) { /* No default yet. */ }
         }
         return new(pair.Capture, original);
     }
 
+    internal static string? ResolveRestoreEndpoint(
+        string virtualEndpoint,
+        string? originalId,
+        bool originalActive,
+        string? firstActivePhysicalId) =>
+        SpeakerRestorePolicy.ResolveMicrophoneRestoreEndpoint(virtualEndpoint, originalId, originalActive, firstActivePhysicalId);
+
     internal bool Switch(bool restore)
     {
         using var devices = new MMDeviceEnumerator();
         var policy = CreatePolicy();
         try {
-            // Snapshot the roles before writing. Windows may couple Console and Multimedia.
-            var eligible = new List<Role>();
-            foreach (var (role, old) in Original) {
-                if (old == Endpoint) continue;
+            if (!restore) {
+                // Snapshot the roles before writing. Windows may couple Console and Multimedia.
+                var eligible = new List<Role>();
+                foreach (var (role, old) in Original) {
+                    if (old == Endpoint) continue;
+                    try {
+                        using var current = devices.GetDefaultAudioEndpoint(DataFlow.Capture, role);
+                        if (current.ID == old) eligible.Add(role);
+                    } catch (COMException e) when (e.HResult == unchecked((int)0x80070490)) { }
+                }
+                foreach (var role in eligible) {
+                    Marshal.ThrowExceptionForHR(policy.SetDefaultEndpoint(Endpoint, role));
+                }
+                return true;
+            }
+
+            var restoreRoles = new List<Role>();
+            foreach (var role in Roles) {
                 try {
                     using var current = devices.GetDefaultAudioEndpoint(DataFlow.Capture, role);
-                    if (current.ID == (restore ? Endpoint : old)) eligible.Add(role);
+                    if (current.ID == Endpoint) restoreRoles.Add(role);
                 } catch (COMException e) when (e.HResult == unchecked((int)0x80070490)) {
                     // If the virtual mic disappeared before restore, still attempt to restore the original role.
-                    if (restore) eligible.Add(role);
+                    if (Original.ContainsKey(role)) restoreRoles.Add(role);
                 }
             }
+
+            string? fallbackPhysicalId = null;
+            var fallbackResolved = false;
             Exception? failure = null;
-            foreach (var role in eligible) {
-                string target = restore ? Original[role] : Endpoint;
-                if (restore) {
+            foreach (var role in restoreRoles) {
+                Original.TryGetValue(role, out var old);
+                var originalActive = false;
+                if (!string.IsNullOrWhiteSpace(old) && old != Endpoint) {
                     try {
-                        using var previous = devices.GetDevice(target);
-                        if (previous.State != DeviceState.Active) continue;
-                    } catch (COMException error) when (error.HResult == unchecked((int)0x80070490)) { continue; }
-                    try { Marshal.ThrowExceptionForHR(policy.SetDefaultEndpoint(target, role)); }
-                    catch (COMException error) { failure ??= error; }
-                } else {
-                    Marshal.ThrowExceptionForHR(policy.SetDefaultEndpoint(target, role));
+                        using var previous = devices.GetDevice(old);
+                        originalActive = previous.State == DeviceState.Active;
+                    } catch (COMException error) when (error.HResult == unchecked((int)0x80070490)) { }
                 }
+                if (!originalActive && !fallbackResolved) {
+                    fallbackPhysicalId = FindFirstActivePhysicalCaptureId(devices, Endpoint);
+                    fallbackResolved = true;
+                }
+                var target = ResolveRestoreEndpoint(Endpoint, old, originalActive, fallbackPhysicalId);
+                if (target is null) continue;
+                try { Marshal.ThrowExceptionForHR(policy.SetDefaultEndpoint(target, role)); }
+                catch (COMException error) { failure ??= error; }
             }
-            if (!restore && failure != null) throw new System.IO.IOException("Windows could not switch a microphone role.", failure);
             return failure == null;
         } finally { Marshal.ReleaseComObject(policy); }
+    }
+
+    private static string? FindFirstActivePhysicalCaptureId(MMDeviceEnumerator devices, string virtualEndpoint)
+    {
+        try {
+            foreach (var candidate in devices.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active)) {
+                using (candidate) {
+                    if (!string.IsNullOrWhiteSpace(candidate.ID) &&
+                        candidate.ID != virtualEndpoint &&
+                        !VirtualMicrophoneDevice.OwnsEndpoint(candidate.ID))
+                        return candidate.ID;
+                }
+            }
+        } catch (COMException) { }
+        return null;
     }
 
     // Same PolicyConfig interface used by the bundled Sunshine Windows audio backend.

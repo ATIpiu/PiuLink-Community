@@ -36,11 +36,13 @@ internal static class MacHostPortConfig
     {
         try
         {
+            int? lastValid = null;
             foreach (var line in File.ReadLines(Path.Combine(profile, "sunshine.conf"), Encoding.UTF8))
             {
                 if (PortValue(line) is { } value && TryParse(value, out int port))
-                    return port;
+                    lastValid = port;
             }
+            if (lastValid.HasValue) return lastValid.Value;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         return DefaultHttpPort;

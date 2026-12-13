@@ -626,11 +626,36 @@ pub mod test_support {
             let mut received = Vec::new();
             for status in ["503 Service Unavailable", "404 Not Found"] {
                 let (mut socket, _) = listener.accept().unwrap();
-                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                let mut request = [0; 1024];
-                assert!(socket.read(&mut request).unwrap() > 0);
+                socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                let mut expected_len = None;
+                loop {
+                    let n = socket.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    req.extend_from_slice(&buf[..n]);
+                    if expected_len.is_none() {
+                        if let Some(hdr_end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&req[..hdr_end]);
+                            let content_len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            expected_len = Some(hdr_end + 4 + content_len);
+                        }
+                    }
+                    if expected_len.is_some_and(|len| req.len() >= len) {
+                        break;
+                    }
+                }
                 received.push(Instant::now());
                 write!(socket, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                let _ = socket.flush();
             }
             received[1].duration_since(received[0])
         });
@@ -641,7 +666,7 @@ pub mod test_support {
         );
         let (tx, mut rx) = mpsc::unbounded_channel();
         let task = client.spawn_poll_loop(tx);
-        let event = tokio::time::timeout(Duration::from_secs(8), rx.recv()).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.unwrap();
         assert!(matches!(event, Some(PeerSignalEvent::V3Unsupported)));
         task.await.unwrap();
         assert!(gateway.join().unwrap() >= Duration::from_millis(150));

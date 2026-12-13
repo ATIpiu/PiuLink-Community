@@ -4,7 +4,11 @@ use windows::{
     core::{Error, Interface, Result},
     Win32::{
         Foundation::{E_UNEXPECTED, HMODULE},
-        Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*},
+        Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
+            Direct3D11::*,
+            Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE},
+        },
         Media::MediaFoundation::{
             IMFDXGIBuffer, IMFDXGIDeviceManager, IMFTransform, MFCreateDXGIDeviceManager,
             D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10_444, D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN_444,
@@ -27,14 +31,16 @@ struct Readback {
     height: u32,
 }
 
-pub(crate) unsafe fn hardware_device(
+unsafe fn create_d3d11_device(
+    adapter: Option<&IDXGIAdapter>,
+    driver_type: D3D_DRIVER_TYPE,
     flags: D3D11_CREATE_DEVICE_FLAG,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mut device = None;
     let mut context = None;
     D3D11CreateDevice(
-        None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
-        D3D_DRIVER_TYPE_HARDWARE,
+        adapter,
+        driver_type,
         HMODULE::default(),
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT | flags,
         None,
@@ -49,6 +55,48 @@ pub(crate) unsafe fn hardware_device(
         .cast::<ID3D11Multithread>()?
         .SetMultithreadProtected(true);
     Ok((device, context))
+}
+
+unsafe fn hardware_devices(
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Result<Vec<(ID3D11Device, ID3D11DeviceContext)>> {
+    let mut devices = Vec::new();
+    let mut last_err = None;
+    if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+        let mut index = 0;
+        while let Ok(adapter1) = factory.EnumAdapters1(index) {
+            index += 1;
+            let Ok(desc) = adapter1.GetDesc1() else {
+                continue;
+            };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let Ok(adapter) = adapter1.cast::<IDXGIAdapter>() else {
+                continue;
+            };
+            match create_d3d11_device(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN, flags) {
+                Ok(pair) => devices.push(pair),
+                Err(err) => last_err = Some(err),
+            }
+        }
+    }
+    if devices.is_empty() {
+        match create_d3d11_device(None, D3D_DRIVER_TYPE_HARDWARE, flags) {
+            Ok(pair) => devices.push(pair),
+            Err(err) => return Err(last_err.unwrap_or(err)),
+        }
+    }
+    Ok(devices)
+}
+
+pub(crate) unsafe fn hardware_device(
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    hardware_devices(flags)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::from(E_UNEXPECTED))
 }
 
 impl D3dVideo {
@@ -67,8 +115,6 @@ impl D3dVideo {
             ));
         }
 
-        let (device, context) = hardware_device(D3D11_CREATE_DEVICE_FLAG(0))?;
-        let video = device.cast::<ID3D11VideoDevice>()?;
         let supported_profiles = match (codec, pixel) {
             (Codec::H264, PixelFormat::Nv12) => &[
                 D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
@@ -87,29 +133,36 @@ impl D3dVideo {
             (Codec::H264, _) => &[],
         };
         let format = pixel.dxgi();
-        let supported = (0..video.GetVideoDecoderProfileCount()).any(|index| {
-            let Ok(profile) = video.GetVideoDecoderProfile(index) else {
-                return false;
-            };
-            supported_profiles.contains(&profile)
-                && video
-                    .CheckVideoDecoderFormat(&profile, format)
-                    .is_ok_and(|supported| supported.as_bool())
-                && video
-                    .GetVideoDecoderConfigCount(&D3D11_VIDEO_DECODER_DESC {
-                        Guid: profile,
-                        SampleWidth: width,
-                        SampleHeight: height,
-                        OutputFormat: format,
-                    })
-                    .is_ok_and(|count| count > 0)
-        });
-        if !supported {
+        let selected = hardware_devices(D3D11_CREATE_DEVICE_FLAG(0))?
+            .into_iter()
+            .find(|(device, _)| {
+                let Ok(video) = device.cast::<ID3D11VideoDevice>() else {
+                    return false;
+                };
+                (0..video.GetVideoDecoderProfileCount()).any(|index| {
+                    let Ok(profile) = video.GetVideoDecoderProfile(index) else {
+                        return false;
+                    };
+                    supported_profiles.contains(&profile)
+                        && video
+                            .CheckVideoDecoderFormat(&profile, format)
+                            .is_ok_and(|supported| supported.as_bool())
+                        && video
+                            .GetVideoDecoderConfigCount(&D3D11_VIDEO_DECODER_DESC {
+                                Guid: profile,
+                                SampleWidth: width,
+                                SampleHeight: height,
+                                OutputFormat: format,
+                            })
+                            .is_ok_and(|count| count > 0)
+                })
+            });
+        let Some((device, context)) = selected else {
             return Err(Error::new(
                 MF_E_UNSUPPORTED_D3D_TYPE,
                 "Active graphics adapter has no compatible D3D11 decoder profile",
             ));
-        }
+        };
 
         let mut token = 0;
         let mut manager = None;

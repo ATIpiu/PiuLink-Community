@@ -280,7 +280,10 @@ fn plan_with(
     let mut addresses = HashSet::new();
     if let Ok(active) = history.row(&history.active) {
         if let Destination::Direct { address } = &active.destination {
-            addresses.insert(address.to_ascii_lowercase());
+            let key = Endpoint::parse_persisted(address)
+                .map(|endpoint| endpoint.moonlight_target())
+                .unwrap_or_else(|_| address.clone());
+            addresses.insert(key.to_ascii_lowercase());
         }
     }
     let mut direct = Vec::new();
@@ -293,7 +296,7 @@ fn plan_with(
         let used = latest(row);
         match &row.destination {
             Destination::Direct { address } => {
-                let Ok(endpoint) = Endpoint::parse(address) else {
+                let Ok(endpoint) = Endpoint::parse_persisted(address) else {
                     continue;
                 };
                 if endpoint
@@ -788,6 +791,50 @@ mod tests {
         assert_eq!(
             validate_selection(&snapshot, &latest, alternate, host).unwrap_err(),
             CHANGED
+        );
+    }
+
+    #[test]
+    fn persisted_bare_ip_alternate_keeps_default_48989_even_with_custom_default_port() {
+        const CHILD: &str = "PIULINK_TEST_AUTO_ROUTE_CUSTOM_PORT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = std::thread::current();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.name().unwrap()])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+        crate::devices::set_custom_port_for_test(49100);
+        let persisted = |address: &str| Destination::Direct {
+            address: address.to_owned(),
+        };
+        let history = History {
+            active: Uuid::from_u128(1).to_string(),
+            host_id: Some(Uuid::from_u128(42).to_string()),
+            fixed: Some(false),
+            routes: vec![
+                stored(1, persisted("192.168.1.10"), Some(OLD)),
+                // Duplicate bare-IP route must deduplicate against active even when custom default port is 49100.
+                stored(2, persisted("192.168.1.10"), Some(NEW)),
+                stored(3, persisted("192.168.1.20"), Some(NEW)),
+            ],
+        };
+        let planned = plan_with(&history, Uuid::from_u128(42), |_| false);
+        assert_eq!(planned.direct.len(), 1);
+        assert_eq!(planned.direct[0].id, Uuid::from_u128(3));
+        assert_eq!(planned.direct[0].metadata.raw_address, "192.168.1.20");
+        assert_eq!(
+            Endpoint::parse_persisted(&planned.direct[0].metadata.raw_address)
+                .unwrap()
+                .port,
+            crate::devices::DEFAULT_PORT
         );
     }
 }

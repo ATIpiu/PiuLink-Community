@@ -256,6 +256,7 @@ public final class FileTransferClient implements AutoCloseable {
         ensureOpen(); TransferIo.validateSize(size);
         LimeLog.infoEvent("transfer.android.send_started", "file-transfer", "outgoing file transfer started", operationId, LimeLog.fields("size_bytes", size, "name_length", name == null ? 0 : name.length()));
         if (pairedComputer == null || token == null || port < 1 || port > 65535) throw new IOException("请先完成文件传输配对");
+        if (name == null) throw new IOException("文件名或传输授权无效");
         byte[] device = deviceId.getBytes(StandardCharsets.UTF_8), secret = token.getBytes(StandardCharsets.UTF_8), filename = name.getBytes(StandardCharsets.UTF_8);
         if (filename.length < 1 || filename.length > 512 || device.length < 8 || device.length > 128 || secret.length < 32 || secret.length > 128)
             throw new IOException("文件名或传输授权无效");

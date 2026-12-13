@@ -128,7 +128,7 @@ async fn terminal(
             }
         }
     }
-    let _ = terminal.close(&AtomicBool::new(false)).await;
+    let _ = terminal.close(stop).await;
     Ok(())
 }
 
@@ -138,35 +138,98 @@ async fn files(
     events: &mpsc::Sender<Notice>,
     stop: &AtomicBool,
 ) -> Result<(), Error> {
-    let files = session.open_sftp(stop).await?;
+    let mut files = session.open_sftp(stop).await?;
     if !emit(events, Notice::FilesOpened, stop).await {
+        let _ = files.close(stop).await;
         return Err(Error::Cancelled);
     }
-    let initial = session.list_directory(".", stop).await;
+    let initial = match session.list_directory(".", stop).await {
+        Err(err) if is_session_fatal(&err) => {
+            let _ = files.close(stop).await;
+            return Err(err);
+        }
+        other => other,
+    };
     if !emit(events, listing(initial), stop).await {
+        let _ = files.close(stop).await;
         return Err(Error::Cancelled);
     }
     while let Some(action) = incoming.recv().await {
         let notice = match action {
-            Command::Browse(path) => listing(session.list_directory(&path, stop).await),
-            Command::Upload { source, remote } => transferred(
-                files
+            Command::Browse(path) => {
+                let result = match session.list_directory(&path, stop).await {
+                    Err(err) if is_session_fatal(&err) => {
+                        let _ = files.close(stop).await;
+                        return Err(err);
+                    }
+                    other => other,
+                };
+                listing(result)
+            }
+            Command::Upload { source, remote } => {
+                let result = files
                     .upload_new(&source, &remote, stop, progress(events))
-                    .await,
-            ),
-            Command::Download { remote, target } => transferred(
-                files
+                    .await;
+                if let Err(err) = &result {
+                    if is_session_fatal(err) {
+                        let _ = files.close(stop).await;
+                        return Err(result.unwrap_err());
+                    }
+                    if matches!(err, Error::Sftp) {
+                        match session.open_sftp(stop).await {
+                            Ok(reopened) => {
+                                let _ = files.close(stop).await;
+                                files = reopened;
+                            }
+                            Err(session_err) => {
+                                let _ = files.close(stop).await;
+                                return Err(session_err);
+                            }
+                        }
+                    }
+                }
+                transferred(result)
+            }
+            Command::Download { remote, target } => {
+                let result = files
                     .download_new(&remote, &target, stop, progress(events))
-                    .await,
-            ),
+                    .await;
+                if let Err(err) = &result {
+                    if is_session_fatal(err) {
+                        let _ = files.close(stop).await;
+                        return Err(result.unwrap_err());
+                    }
+                    if matches!(err, Error::Sftp) {
+                        match session.open_sftp(stop).await {
+                            Ok(reopened) => {
+                                let _ = files.close(stop).await;
+                                files = reopened;
+                            }
+                            Err(session_err) => {
+                                let _ = files.close(stop).await;
+                                return Err(session_err);
+                            }
+                        }
+                    }
+                }
+                transferred(result)
+            }
             Command::Input(_) => continue,
         };
         if !emit(events, notice, stop).await {
+            let _ = files.close(stop).await;
             return Err(Error::Cancelled);
         }
     }
-    let _ = files.close(&AtomicBool::new(false)).await;
+    let _ = files.close(stop).await;
     Ok(())
+}
+
+fn is_session_fatal(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Cancelled | Error::Connection | Error::ChannelRejected | Error::TimedOut
+    )
 }
 
 fn listing(result: Result<Directory, Error>) -> Notice {
@@ -202,5 +265,22 @@ async fn emit(events: &mpsc::Sender<Notice>, event: Notice, stop: &AtomicBool) -
             }
         } => false,
         result = events.send(event) => result.is_ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fatal_transport_errors_exit_files_loop_while_path_errors_stay_recoverable() {
+        assert!(is_session_fatal(&Error::Connection));
+        assert!(is_session_fatal(&Error::ChannelRejected));
+        assert!(is_session_fatal(&Error::TimedOut));
+        assert!(is_session_fatal(&Error::Cancelled));
+        assert!(!is_session_fatal(&Error::InvalidPath));
+        assert!(!is_session_fatal(&Error::DirectoryLimit));
+        assert!(!is_session_fatal(&Error::Storage));
+        assert!(!is_session_fatal(&Error::Sftp));
     }
 }

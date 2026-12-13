@@ -67,5 +67,15 @@ func testDefaultInputRoute() throws {
     let reopened = DefaultInputRoute(journal: journal, current: route.current, canSelect: route.canSelect,
         select: route.select, now: route.now)
     try expect(try reopened.recover() && current == "original", "a new process can restore after an unacknowledged write")
+
+    connected.insert("BuiltInMicrophoneDevice")
+    current = "original"
+    let fallbackRoute = DefaultInputRoute(journal: journal, current: { current }, canSelect: { connected.contains($0) },
+        select: route.select, now: { date }, fallbackPhysical: { "BuiltInMicrophoneDevice" })
+    try expect(try fallbackRoute.acquire() && current == target, "acquire before original mic unplug")
+    connected.remove("original")
+    try expect(try fallbackRoute.recover() && current == "BuiltInMicrophoneDevice" &&
+        !FileManager.default.fileExists(atPath: journal.path),
+        "unplugged previous input falls back to active physical microphone and clears journal")
     print("Mac microphone default-input policy checks passed.")
 }

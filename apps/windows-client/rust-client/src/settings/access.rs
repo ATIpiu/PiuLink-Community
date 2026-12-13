@@ -6,6 +6,7 @@ use std::{
     io::{Read, Write},
     os::windows::{
         ffi::OsStringExt,
+        fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
@@ -17,6 +18,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{GetLastError, ERROR_ACCESS_DENIED, HANDLE},
     Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER},
+    Storage::FileSystem::{SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT},
     System::{
         Pipes::{GetNamedPipeServerProcessId, PeekNamedPipe, WaitNamedPipeW},
         RemoteDesktop::ProcessIdToSessionId,
@@ -130,7 +132,12 @@ impl Target {
         if !self.0.is_file() {
             return ConnectFailure::NotRunning;
         }
-        match OpenOptions::new().read(true).write(true).open(PIPE) {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
+            .open(PIPE)
+        {
             Ok(_) => ConnectFailure::Other,
             Err(error) if error.raw_os_error() == Some(231) => ConnectFailure::BusyOrTimeout,
             Err(error) if error.raw_os_error() == Some(2) => ConnectFailure::NotRunning,
@@ -558,7 +565,12 @@ fn connect(deadline: Instant, stop: &AtomicBool) -> Result<File, String> {
     let name = wide(PIPE);
     loop {
         ensure_active(deadline, stop)?;
-        match OpenOptions::new().read(true).write(true).open(PIPE) {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
+            .open(PIPE)
+        {
             Ok(file) => return Ok(file),
             Err(error) if matches!(error.raw_os_error(), Some(2 | 231)) => {
                 unsafe { WaitNamedPipeW(name.as_ptr(), 100) };
@@ -852,5 +864,180 @@ mod tests {
         let verbatim = PathBuf::from(format!(r"\\?\{}", expected.display()));
         assert!(same_path(&verbatim, &expected));
         assert!(same_path(&expected, &verbatim));
+    }
+
+    #[test]
+    fn host_settings_every_tab_button_serializes_valid_local_access_request() {
+        let pwd = Some(Zeroizing::new("StrongPass!2026".to_string()));
+        let fp = "A1".repeat(32);
+
+        // HomeHostCard buttons
+        for (cmd, expected) in [
+            (Command::Status, "status"),
+            (Command::Enable, "enableInvite"),
+            (Command::Rotate, "rotateInvite"),
+            (Command::Disable, "disableInvite"),
+            (Command::RevealPassword, "revealPassword"),
+            (Command::Language, "language"),
+            (Command::Devices, "devices"),
+        ] {
+            let v: serde_json::Value = serde_json::from_slice(&encode(&cmd).unwrap()).unwrap();
+            assert_eq!(v["version"], 1);
+            assert_eq!(v["command"], expected);
+        }
+
+        // Approve pending host connection
+        let approval_id = uuid::Uuid::new_v4();
+        let approve_json: serde_json::Value =
+            serde_json::from_slice(&encode(&Command::Approve(approval_id)).unwrap()).unwrap();
+        assert_eq!(approve_json["command"], "approve");
+        assert_eq!(approve_json["approval"], approval_id.to_string());
+
+        // HostSettingsTab::Security — password & authorized devices
+        let set_pwd: serde_json::Value = serde_json::from_slice(
+            &encode(&Command::SetPassword {
+                current_password: None,
+                new_password: Zeroizing::new("NewHostPwd!99".into()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(set_pwd["command"], "setPassword");
+        assert_eq!(set_pwd["newPassword"], "NewHostPwd!99");
+        assert!(encode(&Command::SetPassword {
+            current_password: None,
+            new_password: Zeroizing::new("short".into()),
+        })
+        .is_err());
+        assert!(encode(&Command::SetPassword {
+            current_password: None,
+            new_password: Zeroizing::new("        ".into()),
+        })
+        .is_err());
+        assert!(encode(&Command::SetPassword {
+            current_password: None,
+            new_password: Zeroizing::new("bad\npassword".into()),
+        })
+        .is_err());
+
+        for (action, expected_cmd) in [
+            (DeviceAction::Trust, "trustDevice"),
+            (DeviceAction::RevokeTrust, "revokeDeviceTrust"),
+            (DeviceAction::Remove, "removeDevice"),
+        ] {
+            let v: serde_json::Value = serde_json::from_slice(
+                &encode(&Command::ChangeDevice {
+                    fingerprint: fp.clone(),
+                    action,
+                    password: pwd.clone(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v["command"], expected_cmd);
+            assert_eq!(v["deviceFingerprint"], fp);
+            assert_eq!(v["password"], "StrongPass!2026");
+        }
+
+        // HostSettingsTab::DisplayRuntime — every toggle pref
+        for pref in [
+            "autoStart",
+            "silentStart",
+            "recoverWindows",
+            "sessionGuardian",
+            "exclusiveDisplay",
+            "smartDisplay",
+        ] {
+            for val in [false, true] {
+                let v: serde_json::Value = serde_json::from_slice(
+                    &encode(&Command::SetHostPref {
+                        name: pref.to_string(),
+                        value: val,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(v["command"], "setHostPref");
+                assert_eq!(v["prefName"], pref);
+                assert_eq!(v["prefValue"], val);
+            }
+        }
+
+        // HostSettingsTab::Network — public toggle & custom/default port
+        let pub_on: serde_json::Value = serde_json::from_slice(
+            &encode(&Command::SetPublic {
+                enabled: true,
+                password: pwd.clone(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pub_on["command"], "setPublic");
+        assert_eq!(pub_on["publicEnabled"], true);
+
+        let port_custom: serde_json::Value = serde_json::from_slice(
+            &encode(&Command::SetHostPort {
+                port: Some(48999),
+                password: pwd.clone(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(port_custom["command"], "setHostPort");
+        assert_eq!(port_custom["hostPort"], 48999);
+
+        let port_default: serde_json::Value = serde_json::from_slice(
+            &encode(&Command::SetHostPort {
+                port: None,
+                password: pwd.clone(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(port_default["command"], "setHostPort");
+        assert_eq!(port_default["hostPort"], 0);
+
+        // HostSettingsTab::Security / DisplayRuntime / Network / FilesService — every hostAction button
+        for action in [
+            "refreshStatus",
+            "openHostConsole",
+            "createVdd",
+            "disableVdd",
+            "wingetVdd",
+            "openVddReleases",
+            "recoverWindows",
+            "repairDesktop",
+            "disconnectStream",
+            "installMic",
+            "openSoundSettings",
+            "enableSsh",
+            "disableSsh",
+            "openWebAccess",
+            "openSendFiles",
+            "openInbox",
+            "openHostLogs",
+        ] {
+            let v: serde_json::Value = serde_json::from_slice(
+                &encode(&Command::HostAction {
+                    action: action.to_string(),
+                    password: pwd.clone(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v["command"], "hostAction");
+            assert_eq!(v["actionName"], action);
+            assert_eq!(v["password"], "StrongPass!2026");
+        }
+
+        // HostSettingsTab::FilesService — setLanguage for every supported matte-ui locale
+        for spec in piulink_matte_ui::i18n::supported_languages() {
+            let v: serde_json::Value = serde_json::from_slice(
+                &encode(&Command::SetLanguage(spec.code.clone())).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v["command"], "setLanguage");
+            assert_eq!(v["languageCode"], spec.code);
+        }
     }
 }

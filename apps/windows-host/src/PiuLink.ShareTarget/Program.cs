@@ -46,11 +46,22 @@ internal static class Program
                         paths.Add(file.Path);
                     }
                 }
-                else if (operation.Data.Contains(StandardDataFormats.Text) || operation.Data.Contains(StandardDataFormats.WebLink))
+                else if (operation.Data.Contains(StandardDataFormats.WebLink) || operation.Data.Contains(StandardDataFormats.Text))
                 {
-                    var text = operation.Data.Contains(StandardDataFormats.Text)
-                        ? await operation.Data.GetTextAsync() : (await operation.Data.GetWebLinkAsync()).AbsoluteUri;
-                    stagedText = await SharedTextFile.CreateAsync(text);
+                    string? text = null;
+                    if (operation.Data.Contains(StandardDataFormats.WebLink))
+                    {
+                        var uri = await operation.Data.GetWebLinkAsync();
+                        text = uri?.AbsoluteUri;
+                    }
+                    if (string.IsNullOrWhiteSpace(text) && operation.Data.Contains(StandardDataFormats.Text))
+                    {
+                        text = await operation.Data.GetTextAsync();
+                    }
+                    if (!string.IsNullOrWhiteSpace(text))
+                    {
+                        stagedText = await SharedTextFile.CreateAsync(text);
+                    }
                 }
                 if (paths.Count == 0 && stagedText is null) throw new IOException("分享内容中没有可发送的文件或文本。");
                 var host = Path.Combine(AppContext.BaseDirectory, "PiuLink.Host.exe");

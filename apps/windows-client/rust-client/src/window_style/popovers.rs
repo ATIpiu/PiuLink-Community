@@ -76,36 +76,41 @@ pub unsafe fn animate_modal_entrance(hwnd: HWND) {
 unsafe fn finish_modal_entrance(hwnd: HWND, cell: *const RefCell<ModalEntrance>) {
     KillTimer(hwnd, MODAL_TIMER);
     let mut orig_proc = None;
+    let mut started = false;
+    let mut target_y = 0;
     if let Ok(state) = (*cell).try_borrow() {
         orig_proc = state.orig_proc;
-        if state.started {
-            let mut wr = RECT::default();
-            if GetWindowRect(hwnd, &mut wr) != 0 {
-                SetWindowPos(
-                    hwnd,
-                    null_mut(),
-                    wr.left,
-                    state.target_y,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
-            RedrawWindow(
-                hwnd,
-                null(),
-                null_mut(),
-                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
-            );
-        }
+        started = state.started;
+        target_y = state.target_y;
     }
     if let Some(orig) = orig_proc {
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig as usize as isize);
     }
-    RemovePropW(hwnd, modal_prop_name().as_ptr());
-    drop(Box::from_raw(cell.cast_mut()));
+    if !RemovePropW(hwnd, modal_prop_name().as_ptr()).is_null() {
+        drop(Box::from_raw(cell.cast_mut()));
+    }
+    if started && IsWindow(hwnd) != 0 {
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr) != 0 {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                wr.left,
+                target_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+        RedrawWindow(
+            hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+        );
+    }
 }
 
 unsafe extern "system" fn modal_entrance_proc(
@@ -114,90 +119,96 @@ unsafe extern "system" fn modal_entrance_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let cell = GetPropW(hwnd, modal_prop_name().as_ptr()) as *const RefCell<ModalEntrance>;
-    if cell.is_null() {
-        return DefWindowProcW(hwnd, message, wparam, lparam);
-    }
-    let orig_proc = (*cell).try_borrow().ok().and_then(|s| s.orig_proc);
-    match message {
-        WM_SHOWWINDOW if wparam != 0 => {
-            let mut activate = false;
-            if let Ok(mut state) = (*cell).try_borrow_mut() {
-                if !state.started {
-                    let mut wr = RECT::default();
-                    if GetWindowRect(hwnd, &mut wr) != 0 {
-                        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-                        state.target_y = wr.top;
-                        state.offset_px = 10 * dpi / 96;
-                        state.progress.snap(0.0);
-                        state.progress.set_target(1.0);
-                        state.clock.reset();
-                        state.started = true;
-                        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
-                        SetLayeredWindowAttributes(hwnd, 0, 12, LWA_ALPHA);
-                        SetWindowPos(
-                            hwnd,
-                            null_mut(),
-                            wr.left,
-                            state.target_y + state.offset_px,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                        activate = true;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cell = GetPropW(hwnd, modal_prop_name().as_ptr()) as *const RefCell<ModalEntrance>;
+        if cell.is_null() {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+        let orig_proc = (*cell).try_borrow().ok().and_then(|s| s.orig_proc);
+        match message {
+            WM_SHOWWINDOW if wparam != 0 => {
+                let mut start_y = None;
+                if let Ok(mut state) = (*cell).try_borrow_mut() {
+                    if !state.started {
+                        let mut wr = RECT::default();
+                        if GetWindowRect(hwnd, &mut wr) != 0 {
+                            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+                            state.target_y = wr.top;
+                            state.offset_px = 10 * dpi / 96;
+                            state.progress.snap(0.0);
+                            state.progress.set_target(1.0);
+                            state.clock.reset();
+                            state.started = true;
+                            start_y = Some((wr.left, state.target_y + state.offset_px));
+                        }
                     }
                 }
-            }
-            let res = CallWindowProcW(orig_proc, hwnd, message, wparam, lparam);
-            if activate {
-                SetTimer(hwnd, MODAL_TIMER, 8, None);
-            }
-            return res;
-        }
-        WM_TIMER if wparam == MODAL_TIMER => {
-            let mut done = true;
-            let mut alpha = 255u8;
-            let mut next_y = 0;
-            if let Ok(mut state) = (*cell).try_borrow_mut() {
-                let dt = state.clock.dt();
-                let moving = state.progress.step(dt, 440.0, 32.0);
-                let p = state.progress.pos.clamp(0.0, 1.0);
-                alpha = (p * 255.0 + 0.5).clamp(16.0, 255.0) as u8;
-                next_y = state.target_y + ((1.0 - p) * state.offset_px as f32).round() as i32;
-                done = !moving || p >= 0.992;
-            }
-            if done {
-                finish_modal_entrance(hwnd, cell);
-            } else {
-                let mut wr = RECT::default();
-                if GetWindowRect(hwnd, &mut wr) != 0 {
-                    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                if let Some((x, y)) = start_y {
+                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
+                    SetLayeredWindowAttributes(hwnd, 0, 12, LWA_ALPHA);
                     SetWindowPos(
                         hwnd,
                         null_mut(),
-                        wr.left,
-                        next_y,
+                        x,
+                        y,
                         0,
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
+                let res = CallWindowProcW(orig_proc, hwnd, message, wparam, lparam);
+                if start_y.is_some() {
+                    SetTimer(hwnd, MODAL_TIMER, 8, None);
+                }
+                return res;
             }
-            return 0;
-        }
-        WM_NCDESTROY => {
-            KillTimer(hwnd, MODAL_TIMER);
-            if let Some(orig) = orig_proc {
-                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig as usize as isize);
+            WM_TIMER if wparam == MODAL_TIMER => {
+                let mut done = true;
+                let mut alpha = 255u8;
+                let mut next_y = 0;
+                if let Ok(mut state) = (*cell).try_borrow_mut() {
+                    let dt = state.clock.dt();
+                    let moving = state.progress.step(dt, 440.0, 32.0);
+                    let p = state.progress.pos.clamp(0.0, 1.0);
+                    alpha = (p * 255.0 + 0.5).clamp(16.0, 255.0) as u8;
+                    next_y = state.target_y + ((1.0 - p) * state.offset_px as f32).round() as i32;
+                    done = !moving || p >= 0.992;
+                }
+                if done {
+                    finish_modal_entrance(hwnd, cell);
+                } else {
+                    let mut wr = RECT::default();
+                    if GetWindowRect(hwnd, &mut wr) != 0 {
+                        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                        SetWindowPos(
+                            hwnd,
+                            null_mut(),
+                            wr.left,
+                            next_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                return 0;
             }
-            RemovePropW(hwnd, modal_prop_name().as_ptr());
-            drop(Box::from_raw(cell.cast_mut()));
-            return CallWindowProcW(orig_proc, hwnd, message, wparam, lparam);
+            WM_NCDESTROY => {
+                KillTimer(hwnd, MODAL_TIMER);
+                if let Some(orig) = orig_proc {
+                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig as usize as isize);
+                }
+                if !RemovePropW(hwnd, modal_prop_name().as_ptr()).is_null() {
+                    drop(Box::from_raw(cell.cast_mut()));
+                }
+                return CallWindowProcW(orig_proc, hwnd, message, wparam, lparam);
+            }
+            _ => {}
         }
-        _ => {}
-    }
-    CallWindowProcW(orig_proc, hwnd, message, wparam, lparam)
+        CallWindowProcW(orig_proc, hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
 }
 
 // ============================================================================
@@ -900,114 +911,117 @@ unsafe extern "system" fn popover_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopoverMenu>;
-    let Some(cell) = ptr.as_ref() else {
-        return DefWindowProcW(hwnd, message, wparam, lparam);
-    };
-    match message {
-        WM_ACTIVATE if (wparam & 0xffff) == WA_INACTIVE as usize => {
-            if let Ok(mut menu) = cell.try_borrow_mut() {
-                menu.closed = true;
-            }
-            return 0;
-        }
-        WM_MOUSEMOVE => {
-            let x = (lparam as i16) as i32;
-            let y = ((lparam >> 16) as i16) as i32;
-            if let Ok(mut menu) = cell.try_borrow_mut() {
-                let row = menu.row_at(x, y);
-                if row != menu.hovered {
-                    menu.set_hover(row);
-                    menu.clock.reset();
-                    SetTimer(hwnd, POPOVER_TIMER, 8, None);
-                }
-            }
-            return 0;
-        }
-        WM_MOUSEWHEEL => {
-            let delta = ((wparam >> 16) as i16) as i32;
-            if let Ok(mut menu) = cell.try_borrow_mut() {
-                if menu.items.len() > menu.visible_rows {
-                    let max_scroll = menu.items.len() - menu.visible_rows;
-                    if delta < 0 {
-                        menu.scroll = (menu.scroll + 1).min(max_scroll);
-                    } else if delta > 0 {
-                        menu.scroll = menu.scroll.saturating_sub(1);
-                    }
-                    menu.render(hwnd);
-                }
-            }
-            return 0;
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONUP => {
-            let x = (lparam as i16) as i32;
-            let y = ((lparam >> 16) as i16) as i32;
-            if let Ok(mut menu) = cell.try_borrow_mut() {
-                if let Some(idx) = menu.row_at(x, y) {
-                    if message == WM_LBUTTONDOWN || menu.entrance.pos > 0.6 {
-                        menu.chosen = Some(idx);
-                        menu.closed = true;
-                    }
-                } else if message == WM_LBUTTONDOWN {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopoverMenu>;
+        let Some(cell) = ptr.as_ref() else {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        };
+        match message {
+            WM_ACTIVATE if (wparam & 0xffff) == WA_INACTIVE as usize => {
+                if let Ok(mut menu) = cell.try_borrow_mut() {
                     menu.closed = true;
                 }
+                return 0;
             }
-            return 0;
-        }
-        WM_KEYDOWN => {
-            if let Ok(mut menu) = cell.try_borrow_mut() {
-                match wparam as u16 {
-                    VK_ESCAPE => menu.closed = true,
-                    VK_RETURN | VK_SPACE => {
-                        menu.chosen = menu.hovered.or(menu.active);
+            WM_MOUSEMOVE => {
+                let x = (lparam as i16) as i32;
+                let y = ((lparam >> 16) as i16) as i32;
+                if let Ok(mut menu) = cell.try_borrow_mut() {
+                    let row = menu.row_at(x, y);
+                    if row != menu.hovered {
+                        menu.set_hover(row);
+                        menu.clock.reset();
+                        SetTimer(hwnd, POPOVER_TIMER, 8, None);
+                    }
+                }
+                return 0;
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) as i16) as i32;
+                if let Ok(mut menu) = cell.try_borrow_mut() {
+                    if menu.items.len() > menu.visible_rows {
+                        let max_scroll = menu.items.len() - menu.visible_rows;
+                        if delta < 0 {
+                            menu.scroll = (menu.scroll + 1).min(max_scroll);
+                        } else if delta > 0 {
+                            menu.scroll = menu.scroll.saturating_sub(1);
+                        }
+                        menu.render(hwnd);
+                    }
+                }
+                return 0;
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                let x = (lparam as i16) as i32;
+                let y = ((lparam >> 16) as i16) as i32;
+                if let Ok(mut menu) = cell.try_borrow_mut() {
+                    if let Some(idx) = menu.row_at(x, y) {
+                        if message == WM_LBUTTONDOWN || menu.entrance.pos > 0.6 {
+                            menu.chosen = Some(idx);
+                            menu.closed = true;
+                        }
+                    } else if message == WM_LBUTTONDOWN {
                         menu.closed = true;
                     }
-                    VK_UP => {
-                        let next = menu
-                            .hovered
-                            .or(menu.active)
-                            .unwrap_or(0)
-                            .saturating_sub(1);
-                        if next < menu.scroll {
-                            menu.scroll = next;
-                        }
-                        menu.set_hover(Some(next));
-                        menu.clock.reset();
-                        SetTimer(hwnd, POPOVER_TIMER, 8, None);
-                    }
-                    VK_DOWN => {
-                        let max_idx = menu.items.len().saturating_sub(1);
-                        let next = (menu.hovered.or(menu.active).unwrap_or(0) + 1).min(max_idx);
-                        if next >= menu.scroll + menu.visible_rows {
-                            menu.scroll = next + 1 - menu.visible_rows;
-                        }
-                        menu.set_hover(Some(next));
-                        menu.clock.reset();
-                        SetTimer(hwnd, POPOVER_TIMER, 8, None);
-                    }
-                    _ => {}
                 }
+                return 0;
             }
-            return 0;
+            WM_KEYDOWN => {
+                if let Ok(mut menu) = cell.try_borrow_mut() {
+                    match wparam as u16 {
+                        VK_ESCAPE => menu.closed = true,
+                        VK_RETURN | VK_SPACE => {
+                            menu.chosen = menu.hovered.or(menu.active);
+                            menu.closed = true;
+                        }
+                        VK_UP => {
+                            let next = menu
+                                .hovered
+                                .or(menu.active)
+                                .unwrap_or(0)
+                                .saturating_sub(1);
+                            if next < menu.scroll {
+                                menu.scroll = next;
+                            }
+                            menu.set_hover(Some(next));
+                            menu.clock.reset();
+                            SetTimer(hwnd, POPOVER_TIMER, 8, None);
+                        }
+                        VK_DOWN => {
+                            let max_idx = menu.items.len().saturating_sub(1);
+                            let next = (menu.hovered.or(menu.active).unwrap_or(0) + 1).min(max_idx);
+                            if next >= menu.scroll + menu.visible_rows {
+                                menu.scroll = next + 1 - menu.visible_rows;
+                            }
+                            menu.set_hover(Some(next));
+                            menu.clock.reset();
+                            SetTimer(hwnd, POPOVER_TIMER, 8, None);
+                        }
+                        _ => {}
+                    }
+                }
+                return 0;
+            }
+            WM_TIMER if wparam == POPOVER_TIMER => {
+                let mut keep = false;
+                if let Ok(mut menu) = cell.try_borrow_mut() {
+                    let dt = menu.clock.dt();
+                    let e_mov = menu.entrance.step(dt, 460.0, 30.0);
+                    let y_mov = menu.hover_y.step(dt, 520.0, 34.0);
+                    let a_mov = menu.hover_alpha.step(dt, 460.0, 30.0);
+                    keep = e_mov || y_mov || a_mov;
+                    menu.render(hwnd);
+                }
+                if !keep {
+                    KillTimer(hwnd, POPOVER_TIMER);
+                }
+                return 0;
+            }
+            _ => {}
         }
-        WM_TIMER if wparam == POPOVER_TIMER => {
-            let mut keep = false;
-            if let Ok(mut menu) = cell.try_borrow_mut() {
-                let dt = menu.clock.dt();
-                let e_mov = menu.entrance.step(dt, 460.0, 30.0);
-                let y_mov = menu.hover_y.step(dt, 520.0, 34.0);
-                let a_mov = menu.hover_alpha.step(dt, 460.0, 30.0);
-                keep = e_mov || y_mov || a_mov;
-                menu.render(hwnd);
-            }
-            if !keep {
-                KillTimer(hwnd, POPOVER_TIMER);
-            }
-            return 0;
-        }
-        _ => {}
-    }
-    DefWindowProcW(hwnd, message, wparam, lparam)
+        DefWindowProcW(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
 }
 
 // ============================================================================
@@ -1445,14 +1459,17 @@ unsafe extern "system" fn scrim_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
-        let sheet = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
-        if !sheet.is_null() && IsWindow(sheet) != 0 {
-            PostMessageW(sheet, WM_CLOSE, 0, 0);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+            let sheet = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+            if !sheet.is_null() && IsWindow(sheet) != 0 {
+                PostMessageW(sheet, WM_CLOSE, 0, 0);
+            }
+            return 0;
         }
-        return 0;
-    }
-    DefWindowProcW(hwnd, message, wparam, lparam)
+        DefWindowProcW(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
 }
 
 unsafe extern "system" fn qr_sheet_proc(
@@ -1461,80 +1478,83 @@ unsafe extern "system" fn qr_sheet_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<QrSheet>;
-    let Some(cell) = ptr.as_ref() else {
-        return DefWindowProcW(hwnd, message, wparam, lparam);
-    };
-    let in_rect = |r: RECT, x: i32, y: i32| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-    match message {
-        WM_MOUSEMOVE => {
-            let x = (lparam as i16) as i32;
-            let y = ((lparam >> 16) as i16) as i32;
-            if let Ok(mut sheet) = cell.try_borrow_mut() {
-                let (copy_r, close_r) = sheet.button_rects();
-                let h = if in_rect(copy_r, x, y) {
-                    1
-                } else if in_rect(close_r, x, y) {
-                    2
-                } else {
-                    0
-                };
-                if h != sheet.hovered_btn {
-                    sheet.hovered_btn = h;
-                    sheet.render(hwnd);
-                }
-            }
-            return 0;
-        }
-        WM_LBUTTONDOWN => {
-            let x = (lparam as i16) as i32;
-            let y = ((lparam >> 16) as i16) as i32;
-            if let Ok(mut sheet) = cell.try_borrow_mut() {
-                let (copy_r, close_r) = sheet.button_rects();
-                if in_rect(copy_r, x, y) {
-                    let seq = GetClipboardSequenceNumber();
-                    if crate::clipboard::exchange(hwnd, Some(seq), Some(&sheet.link))
-                        .is_some_and(|s| s.applied)
-                    {
-                        sheet.copied = true;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<QrSheet>;
+        let Some(cell) = ptr.as_ref() else {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        };
+        let in_rect = |r: RECT, x: i32, y: i32| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        match message {
+            WM_MOUSEMOVE => {
+                let x = (lparam as i16) as i32;
+                let y = ((lparam >> 16) as i16) as i32;
+                if let Ok(mut sheet) = cell.try_borrow_mut() {
+                    let (copy_r, close_r) = sheet.button_rects();
+                    let h = if in_rect(copy_r, x, y) {
+                        1
+                    } else if in_rect(close_r, x, y) {
+                        2
+                    } else {
+                        0
+                    };
+                    if h != sheet.hovered_btn {
+                        sheet.hovered_btn = h;
                         sheet.render(hwnd);
                     }
-                } else if in_rect(close_r, x, y)
-                    || x < sheet.shadow
-                    || x >= sheet.win_w - sheet.shadow
-                    || y < sheet.shadow
-                    || y >= sheet.win_h - sheet.shadow
-                {
+                }
+                return 0;
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam as i16) as i32;
+                let y = ((lparam >> 16) as i16) as i32;
+                if let Ok(mut sheet) = cell.try_borrow_mut() {
+                    let (copy_r, close_r) = sheet.button_rects();
+                    if in_rect(copy_r, x, y) {
+                        let seq = GetClipboardSequenceNumber();
+                        if crate::clipboard::exchange(hwnd, Some(seq), Some(&sheet.link))
+                            .is_some_and(|s| s.applied)
+                        {
+                            sheet.copied = true;
+                            sheet.render(hwnd);
+                        }
+                    } else if in_rect(close_r, x, y)
+                        || x < sheet.shadow
+                        || x >= sheet.win_w - sheet.shadow
+                        || y < sheet.shadow
+                        || y >= sheet.win_h - sheet.shadow
+                    {
+                        sheet.closed = true;
+                    }
+                }
+                return 0;
+            }
+            WM_KEYDOWN if wparam as u16 == VK_ESCAPE => {
+                if let Ok(mut sheet) = cell.try_borrow_mut() {
                     sheet.closed = true;
                 }
+                return 0;
             }
-            return 0;
+            WM_CLOSE => {
+                if let Ok(mut sheet) = cell.try_borrow_mut() {
+                    sheet.closed = true;
+                }
+                return 0;
+            }
+            WM_TIMER if wparam == POPOVER_TIMER => {
+                let mut keep = false;
+                if let Ok(mut sheet) = cell.try_borrow_mut() {
+                    let dt = sheet.clock.dt();
+                    keep = sheet.entrance.step(dt, 440.0, 30.0);
+                    sheet.render(hwnd);
+                }
+                if !keep {
+                    KillTimer(hwnd, POPOVER_TIMER);
+                }
+                return 0;
+            }
+            _ => {}
         }
-        WM_KEYDOWN if wparam as u16 == VK_ESCAPE => {
-            if let Ok(mut sheet) = cell.try_borrow_mut() {
-                sheet.closed = true;
-            }
-            return 0;
-        }
-        WM_CLOSE => {
-            if let Ok(mut sheet) = cell.try_borrow_mut() {
-                sheet.closed = true;
-            }
-            return 0;
-        }
-        WM_TIMER if wparam == POPOVER_TIMER => {
-            let mut keep = false;
-            if let Ok(mut sheet) = cell.try_borrow_mut() {
-                let dt = sheet.clock.dt();
-                keep = sheet.entrance.step(dt, 440.0, 30.0);
-                sheet.render(hwnd);
-            }
-            if !keep {
-                KillTimer(hwnd, POPOVER_TIMER);
-            }
-            return 0;
-        }
-        _ => {}
-    }
-    DefWindowProcW(hwnd, message, wparam, lparam)
+        DefWindowProcW(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
 }

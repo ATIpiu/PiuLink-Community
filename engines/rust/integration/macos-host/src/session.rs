@@ -67,6 +67,7 @@ struct Registry {
     guardian_observation: Option<(Uuid, Instant)>,
     used_keys: HashSet<[u8; 32]>,
     stopping: bool,
+    canceling: bool,
 }
 
 struct RetainedLaunch {
@@ -505,8 +506,24 @@ impl Sessions {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn busy(&self) -> bool {
         self.current_application().is_some()
+    }
+
+    pub(crate) fn can_prepare_for(&self, owner: &[u8]) -> bool {
+        let mut registry = self.registry.lock().unwrap();
+        registry.reap();
+        if registry.stopping || registry.canceling {
+            return false;
+        }
+        let Some(active) = registry.active.as_ref() else {
+            return true;
+        };
+        active.owner == owner
+            && registry.last_launch.as_ref().is_some_and(|launch| {
+                launch.owner == owner && launch.resumable.load(Ordering::Acquire)
+            })
     }
 
     pub(crate) fn current_application(&self) -> Option<i32> {
@@ -772,8 +789,30 @@ impl Sessions {
         self.drain_stopping();
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
+        if let LaunchApplication::Resume(id) = &application {
+            ensure!(
+                registry.last_launch.as_ref().is_some_and(|launch| {
+                    launch.owner == owner
+                        && launch.application == *id
+                        && launch.resumable.load(Ordering::Acquire)
+                }),
+                "no session to resume"
+            );
+            if !registry.stopping
+                && registry
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.owner == owner)
+            {
+                let stale = registry.active.take().unwrap();
+                drop(registry);
+                stale.stop();
+                registry = self.registry.lock().unwrap();
+                registry.reap();
+            }
+        }
         ensure!(
-            !registry.stopping && registry.active.is_none(),
+            !registry.stopping && !registry.canceling && registry.active.is_none(),
             "Host is already streaming"
         );
         let (application_id, application) = match application {
@@ -925,6 +964,9 @@ impl Sessions {
     pub(crate) fn detach_cancel(&self, owner: &[u8]) -> Option<Option<StoppingSession>> {
         let mut registry = self.registry.lock().unwrap();
         registry.reap();
+        if registry.stopping {
+            return None;
+        }
         if let Some(active) = &registry.active {
             if active.owner != owner {
                 return None;
@@ -2142,7 +2184,7 @@ pub(crate) mod tests {
         let receive_frame = |worker: &CaptureWorker| {
             worker
                 .frames
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(Duration::from_secs(5))
                 .unwrap()
                 .unwrap()
         };
@@ -2733,6 +2775,30 @@ pub(crate) mod tests {
         sessions.stop_clients(|certificate| certificate == owner);
         assert_eq!(drained.try_recv(), Ok(()));
         assert!(!sessions.busy());
+        assert!(sessions.registry.lock().unwrap().last_launch.is_none());
+    }
+
+    #[test]
+    fn cancel_waits_for_worker_teardown_before_returning() {
+        let sessions = Sessions::new(PathBuf::new(), 47989, CodecSupport::AVC_ONLY, None);
+        let owner = b"device certificate".to_vec();
+        let other = b"another certificate".to_vec();
+        let (active, drained) = test_active(Uuid::new_v4(), &owner);
+        {
+            let mut registry = sessions.registry.lock().unwrap();
+            registry.last_launch = Some(test_launch(active.id, &owner));
+            registry.active = Some(active);
+        }
+
+        assert!(!sessions.can_prepare_for(&other));
+        assert!(!sessions.cancel(&other));
+        assert!(sessions.busy());
+
+        assert!(sessions.cancel(&owner));
+        assert_eq!(drained.try_recv(), Ok(()));
+        assert!(!sessions.busy());
+        assert!(sessions.can_prepare_for(&owner));
+        assert!(sessions.can_prepare_for(&other));
         assert!(sessions.registry.lock().unwrap().last_launch.is_none());
     }
 

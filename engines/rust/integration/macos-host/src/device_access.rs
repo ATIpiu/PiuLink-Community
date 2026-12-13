@@ -53,9 +53,9 @@ pub(crate) struct Proof {
     name: Option<String>,
     password: Option<String>,
     invitation: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::displays::deserialize_null_default")]
     request_approval: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::displays::deserialize_null_default")]
     direct_address: bool,
 }
 

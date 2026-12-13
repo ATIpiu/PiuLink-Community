@@ -143,9 +143,13 @@ public class JmDNSDiscoveryAgent extends MdnsDiscoveryAgent implements ServiceLi
         super(listener);
 
         // Create the multicast lock required to receive mDNS traffic
-        WifiManager wifiMgr = (WifiManager) context.getSystemService(Context.WIFI_SERVICE);
-        multicastLock = wifiMgr.createMulticastLock("Limelight mDNS");
-        multicastLock.setReferenceCounted(false);
+        WifiManager wifiMgr = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        if (wifiMgr != null) {
+            multicastLock = wifiMgr.createMulticastLock("Limelight mDNS");
+            multicastLock.setReferenceCounted(false);
+        } else {
+            multicastLock = null;
+        }
     }
 
     private void handleResolvedServiceInfo(ServiceInfo info) {
@@ -171,7 +175,9 @@ public class JmDNSDiscoveryAgent extends MdnsDiscoveryAgent implements ServiceLi
         stopDiscovery();
 
         // Acquire the multicast lock to start receiving mDNS traffic
-        multicastLock.acquire();
+        if (multicastLock != null) {
+            multicastLock.acquire();
+        }
         
         // Add our listener to the set
         synchronized (listeners) {
@@ -226,7 +232,9 @@ public class JmDNSDiscoveryAgent extends MdnsDiscoveryAgent implements ServiceLi
     
     public void stopDiscovery() {
         // Release the multicast lock to stop receiving mDNS traffic
-        multicastLock.release();
+        if (multicastLock != null) {
+            multicastLock.release();
+        }
 
         // Remove our listener from the set
         synchronized (listeners) {

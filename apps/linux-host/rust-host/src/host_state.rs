@@ -1,0 +1,743 @@
+//! XDG-compliant host state, atomic JSON persistence, 64-hex host fingerprint,
+//! port validation, and paired device/transfer peer state.
+
+use anyhow::{bail, Context, Result};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+pub const DEFAULT_HTTP_PORT: u16 = 48989;
+pub const MIN_CUSTOM_PORT: u16 = 1024;
+pub const MAX_CUSTOM_PORT: u16 = 65514;
+pub const COMPANION_PORT: u16 = 48011;
+pub const FILE_TRANSFER_PORT: u16 = 48012;
+pub const DEFAULT_SSH_PORT: u16 = 22;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DerivedPorts {
+    pub http: u16,
+    pub https: u16,
+    pub admin: u16,
+    pub rtsp: u16,
+    pub video: u16,
+    pub control: u16,
+    pub audio: u16,
+    pub companion: u16,
+    pub file_transfer: u16,
+}
+
+impl DerivedPorts {
+    pub fn from_http_port(http: u16) -> Self {
+        Self {
+            http,
+            https: http.saturating_sub(5),
+            admin: http.saturating_add(1),
+            rtsp: http.saturating_add(21),
+            video: http.saturating_add(9),
+            control: http.saturating_add(10),
+            audio: http.saturating_add(11),
+            companion: COMPANION_PORT,
+            file_transfer: FILE_TRANSFER_PORT,
+        }
+    }
+}
+
+/// Validates a custom HTTP port against the Linux Host port range (`1024..=65514`)
+/// and ensures none of the Sunshine/stream derived ports collide with Companion (48011)
+/// or File Transfer (48012).
+pub fn is_valid_custom_port(port: u16) -> bool {
+    if !(MIN_CUSTOM_PORT..=MAX_CUSTOM_PORT).contains(&port) {
+        return false;
+    }
+    let p = port as i32;
+    let derived = [p, p - 5, p + 1, p + 9, p + 10, p + 11, p + 21];
+    !derived
+        .iter()
+        .any(|&d| d == COMPANION_PORT as i32 || d == FILE_TRANSFER_PORT as i32)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XdgPaths {
+    pub data_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub sunshine_dir: PathBuf,
+    pub inbox_dir: PathBuf,
+}
+
+impl XdgPaths {
+    /// Resolves Linux XDG directories (respecting `PIULINK_DATA`, `PIULINK_ENGINE_CONFIG`,
+    /// `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, and `HOME`/`USERPROFILE`).
+    ///
+    /// Returns an error if `override_data_dir` is `None` and neither `HOME` nor `USERPROFILE`
+    /// is set (never falls back to a shared `/tmp` directory).
+    pub fn resolve(override_data_dir: Option<PathBuf>) -> Result<Self> {
+        if let Some(dir) = override_data_dir {
+            return Ok(Self::from_root(dir));
+        }
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "HOME environment variable is not set; refusing to fall back to /tmp. Pass --data-dir explicitly."
+                )
+            })?;
+
+        let data_dir = std::env::var_os("PIULINK_DATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let base = std::env::var_os("XDG_DATA_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".local").join("share"));
+                base.join("piulink-linux")
+            });
+
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map(|p| p.join("piulink-linux"))
+            .unwrap_or_else(|| data_dir.join("config"));
+
+        let state_dir = std::env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map(|p| p.join("piulink-linux"))
+            .unwrap_or_else(|| data_dir.join("state"));
+
+        let sunshine_dir = std::env::var_os("PIULINK_ENGINE_CONFIG")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("config").join("sunshine"));
+
+        let inbox_dir = home.join("Downloads").join("PiuLink");
+
+        Ok(Self {
+            data_dir,
+            config_dir,
+            state_dir,
+            sunshine_dir,
+            inbox_dir,
+        })
+    }
+
+    /// Creates an isolated XDG layout rooted under a single directory (useful for `--data-dir` and tests).
+    pub fn from_root(root: PathBuf) -> Self {
+        Self {
+            config_dir: root.join("config"),
+            state_dir: root.join("state"),
+            sunshine_dir: root.join("config").join("sunshine"),
+            inbox_dir: root.join("inbox"),
+            data_dir: root,
+        }
+    }
+
+    pub fn host_state_file(&self) -> PathBuf {
+        self.data_dir.join("host-state.json")
+    }
+
+    pub fn host_cert_file(&self) -> PathBuf {
+        self.data_dir.join("host-cert.pem")
+    }
+
+    pub fn host_key_file(&self) -> PathBuf {
+        self.data_dir.join("host-key.pem")
+    }
+
+    pub fn sunshine_conf_file(&self) -> PathBuf {
+        self.sunshine_dir.join("sunshine.conf")
+    }
+
+    pub fn display_journal_file(&self) -> PathBuf {
+        self.state_dir.join("display-recovery.json")
+    }
+
+    pub fn microphone_state_file(&self) -> PathBuf {
+        self.state_dir.join("microphone-state.json")
+    }
+
+    pub fn ssh_pending_file(&self) -> PathBuf {
+        self.state_dir.join("ssh-pending.json")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedDevice {
+    pub uuid: String,
+    pub name: String,
+    pub fingerprint: String,
+    pub trusted: bool,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    #[serde(default)]
+    pub transfer_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteState {
+    pub enabled: bool,
+    pub service_url: String,
+    #[serde(default)]
+    pub owner_token: Option<String>,
+    #[serde(default)]
+    pub last_link: Option<String>,
+    #[serde(default)]
+    pub warning_dismissed: bool,
+}
+
+impl Default for InviteState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            service_url: crate::invite::OFFICIAL_INVITE_SERVICE.to_string(),
+            owner_token: None,
+            last_link: None,
+            warning_dismissed: false,
+        }
+    }
+}
+
+fn generate_host_id() -> String {
+    Uuid::new_v4().hyphenated().to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStateData {
+    pub version: u32,
+    #[serde(default = "generate_host_id")]
+    pub host_id: String,
+    pub host_fingerprint: String,
+    pub custom_port: Option<u16>,
+    pub active_port: Option<u16>,
+    pub companion_port: u16,
+    pub ssh_port: u16,
+    pub allow_public_direct: bool,
+    pub invite: InviteState,
+    #[serde(default)]
+    pub devices: Vec<PairedDevice>,
+    pub updated_at_epoch_secs: u64,
+}
+
+impl HostStateData {
+    pub fn new_random() -> Self {
+        Self {
+            version: 1,
+            host_id: generate_host_id(),
+            host_fingerprint: generate_host_fingerprint(),
+            custom_port: None,
+            active_port: None,
+            companion_port: COMPANION_PORT,
+            ssh_port: env_ssh_port(),
+            allow_public_direct: true,
+            invite: InviteState::default(),
+            devices: Vec::new(),
+            updated_at_epoch_secs: now_epoch_secs(),
+        }
+    }
+
+    pub fn configured_http_port(&self) -> u16 {
+        self.custom_port
+            .filter(|&p| is_valid_custom_port(p))
+            .unwrap_or(DEFAULT_HTTP_PORT)
+    }
+
+    pub fn active_http_port(&self) -> u16 {
+        self.active_port
+            .filter(|&p| is_valid_custom_port(p))
+            .unwrap_or_else(|| self.configured_http_port())
+    }
+
+    pub fn derived_ports(&self) -> DerivedPorts {
+        DerivedPorts::from_http_port(self.configured_http_port())
+    }
+
+    pub fn restart_required(&self) -> bool {
+        self.active_http_port() != self.configured_http_port()
+    }
+}
+
+/// Persisted self-signed X.509 host certificate and private key (PEM, `0600`)
+/// together with its canonical uppercase 64-hex SPKI SHA-256 fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostTlsIdentity {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub cert_der: Vec<u8>,
+    pub fingerprint: String,
+}
+
+/// Computes the canonical 64-character uppercase hex SHA-256 of an X.509 certificate's
+/// DER-encoded SubjectPublicKeyInfo (SPKI).
+pub fn compute_spki_sha256_fingerprint(cert_der: &[u8]) -> Result<String> {
+    let (rem, cert) = x509_parser::parse_x509_certificate(cert_der)
+        .map_err(|e| anyhow::anyhow!("parse X.509 certificate DER: {e}"))?;
+    if !rem.is_empty() {
+        bail!("trailing bytes after X.509 certificate DER");
+    }
+    let digest = Sha256::digest(cert.public_key().raw);
+    Ok(encode_upper_hex(&digest))
+}
+
+/// Computes the 64-character uppercase hex SHA-256 of the full X.509 certificate DER.
+pub fn compute_cert_sha256_fingerprint(cert_der: &[u8]) -> String {
+    let digest = Sha256::digest(cert_der);
+    encode_upper_hex(&digest)
+}
+
+/// Generates a fresh self-signed X.509 host certificate + private key and computes
+/// its canonical SPKI SHA-256 fingerprint.
+pub fn generate_host_tls_identity() -> Result<HostTlsIdentity> {
+    let certified = rcgen::generate_simple_self_signed(vec![
+        "localhost".to_string(),
+        "piulink-linux-host".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .context("generate self-signed host X.509 certificate")?;
+    let cert_der = certified.cert.der().to_vec();
+    let cert_pem = certified.cert.pem();
+    let key_pem = certified.signing_key.serialize_pem();
+    let fingerprint = compute_spki_sha256_fingerprint(&cert_der)?;
+    Ok(HostTlsIdentity {
+        cert_pem,
+        key_pem,
+        cert_der,
+        fingerprint,
+    })
+}
+
+fn try_load_host_tls_identity(cert_path: &Path, key_path: &Path) -> Result<HostTlsIdentity> {
+    let cert_pem = fs::read_to_string(cert_path)
+        .with_context(|| format!("read host cert PEM from {}", cert_path.display()))?;
+    let key_pem = fs::read_to_string(key_path)
+        .with_context(|| format!("read host key PEM from {}", key_path.display()))?;
+
+    let mut cert_reader = std::io::Cursor::new(cert_pem.as_bytes());
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("parse host cert PEM")?;
+    let first_cert = certs
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no certificate found in {}", cert_path.display()))?;
+
+    let mut key_reader = std::io::Cursor::new(key_pem.as_bytes());
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .context("parse host private key PEM")?
+        .ok_or_else(|| anyhow::anyhow!("no private key found in {}", key_path.display()))?;
+
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("configure TLS protocol versions while validating host identity")?
+        .with_no_client_auth()
+        .with_single_cert(certs.clone(), key)
+        .context("validate host TLS certificate and private key match")?;
+
+    let cert_der = first_cert.as_ref().to_vec();
+    let fingerprint = compute_spki_sha256_fingerprint(&cert_der)?;
+    Ok(HostTlsIdentity {
+        cert_pem,
+        key_pem,
+        cert_der,
+        fingerprint,
+    })
+}
+
+/// Loads the persisted self-signed Host X.509 cert + private key from `paths`,
+/// or generates and atomically persists them (`0600` on Unix) if missing/corrupt.
+pub fn load_or_create_host_tls_identity(paths: &XdgPaths) -> Result<HostTlsIdentity> {
+    let cert_path = paths.host_cert_file();
+    let key_path = paths.host_key_file();
+    if cert_path.exists() && key_path.exists() {
+        if let Ok(identity) = try_load_host_tls_identity(&cert_path, &key_path) {
+            return Ok(identity);
+        }
+    }
+    let identity = generate_host_tls_identity()?;
+    write_atomic_private(&cert_path, identity.cert_pem.as_bytes())?;
+    write_atomic_private(&key_path, identity.key_pem.as_bytes())?;
+    Ok(identity)
+}
+
+/// Manages persistent Linux host state with atomic writes and private permissions.
+#[derive(Debug, Clone)]
+pub struct HostStateStore {
+    paths: XdgPaths,
+    data: HostStateData,
+    tls_identity: HostTlsIdentity,
+}
+
+impl HostStateStore {
+    pub fn open(paths: XdgPaths) -> Result<Self> {
+        let tls_identity = load_or_create_host_tls_identity(&paths)?;
+        let file_path = paths.host_state_file();
+        let mut needs_save = false;
+        let mut data = if file_path.exists() {
+            match fs::read_to_string(&file_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<HostStateData>(&raw).ok())
+            {
+                Some(mut parsed) => {
+                    if parsed
+                        .invite
+                        .service_url
+                        .trim()
+                        .eq_ignore_ascii_case("https://invite.piulink.app/")
+                    {
+                        parsed.invite.service_url =
+                            crate::invite::OFFICIAL_INVITE_SERVICE.to_string();
+                        needs_save = true;
+                    } else {
+                        match crate::invite::normalize_service_url(&parsed.invite.service_url) {
+                            Ok(norm) if norm != parsed.invite.service_url => {
+                                parsed.invite.service_url = norm;
+                                needs_save = true;
+                            }
+                            Err(_) => {
+                                parsed.invite.service_url =
+                                    crate::invite::OFFICIAL_INVITE_SERVICE.to_string();
+                                needs_save = true;
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                    parsed
+                }
+                None => {
+                    eprintln!(
+                        "Ignoring corrupted Linux host state JSON at {}; recovering defaults.",
+                        file_path.display()
+                    );
+                    needs_save = true;
+                    HostStateData::new_random()
+                }
+            }
+        } else {
+            needs_save = true;
+            HostStateData::new_random()
+        };
+
+        if Uuid::parse_str(&data.host_id).is_err() {
+            data.host_id = generate_host_id();
+            needs_save = true;
+        }
+        if data.host_fingerprint != tls_identity.fingerprint {
+            data.host_fingerprint = tls_identity.fingerprint.clone();
+            needs_save = true;
+        }
+
+        let store = Self {
+            paths,
+            data,
+            tls_identity,
+        };
+        if needs_save {
+            store.save()?;
+        }
+        Ok(store)
+    }
+
+    pub fn tls_identity(&self) -> &HostTlsIdentity {
+        &self.tls_identity
+    }
+
+    pub fn paired_fingerprints(&self) -> Vec<String> {
+        self.data
+            .devices
+            .iter()
+            .filter(|d| d.trusted && is_valid_fingerprint(&d.fingerprint))
+            .map(|d| d.fingerprint.to_ascii_uppercase())
+            .collect()
+    }
+
+    pub fn paths(&self) -> &XdgPaths {
+        &self.paths
+    }
+
+    pub fn data(&self) -> &HostStateData {
+        &self.data
+    }
+
+    pub fn data_mut(&mut self) -> &mut HostStateData {
+        &mut self.data
+    }
+
+    pub fn host_fingerprint(&self) -> &str {
+        &self.data.host_fingerprint
+    }
+
+    pub fn host_id(&self) -> &str {
+        &self.data.host_id
+    }
+
+    pub fn set_custom_port(&mut self, port: Option<u16>) -> Result<()> {
+        if let Some(p) = port {
+            if !is_valid_custom_port(p) {
+                bail!(
+                    "Port must be between {MIN_CUSTOM_PORT} and {MAX_CUSTOM_PORT} and must not overlap PiuLink service ports ({COMPANION_PORT}/{FILE_TRANSFER_PORT})."
+                );
+            }
+        }
+        self.data.custom_port = port;
+        self.save()
+    }
+
+    pub fn set_active_port(&mut self, port: Option<u16>) -> Result<()> {
+        if let Some(p) = port {
+            if !is_valid_custom_port(p) {
+                bail!("Invalid active port: {p}");
+            }
+        }
+        self.data.active_port = port;
+        self.save()
+    }
+
+    pub fn set_allow_public_direct(&mut self, enabled: bool) -> Result<()> {
+        self.data.allow_public_direct = enabled;
+        if !enabled {
+            self.data.invite.enabled = false;
+            self.data.invite.owner_token = None;
+            self.data.invite.last_link = None;
+        }
+        self.save()
+    }
+
+    pub fn upsert_device(&mut self, mut device: PairedDevice) -> Result<()> {
+        device.fingerprint = device.fingerprint.trim().to_ascii_uppercase();
+        if !is_valid_fingerprint(&device.fingerprint) {
+            bail!("Invalid 64-hex device fingerprint");
+        }
+        if let Some(existing) = self
+            .data
+            .devices
+            .iter_mut()
+            .find(|d| d.fingerprint == device.fingerprint)
+        {
+            *existing = device;
+        } else {
+            self.data.devices.push(device);
+        }
+        self.save()
+    }
+
+    pub fn remove_device(&mut self, fingerprint: &str) -> Result<bool> {
+        let needle = fingerprint.trim().to_ascii_uppercase();
+        let before = self.data.devices.len();
+        self.data.devices.retain(|d| d.fingerprint != needle);
+        let removed = self.data.devices.len() != before;
+        if removed {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let mut snapshot = self.data.clone();
+        snapshot.updated_at_epoch_secs = now_epoch_secs();
+        let json = serde_json::to_vec_pretty(&snapshot).context("serialize host state")?;
+        write_atomic_private(&self.paths.host_state_file(), &json)
+    }
+}
+
+/// Generates a 64-character uppercase hexadecimal SHA-256 fingerprint.
+pub fn generate_host_fingerprint() -> String {
+    let mut seed = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut seed);
+    let digest = Sha256::digest(seed);
+    encode_upper_hex(&digest)
+}
+
+pub fn is_valid_fingerprint(fp: &str) -> bool {
+    fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn encode_upper_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02X}");
+    }
+    out
+}
+
+pub fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn env_ssh_port() -> u16 {
+    std::env::var("PIULINK_SSH_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_SSH_PORT)
+}
+
+/// Writes `data` to `path` atomically (temp file in the same directory + rename)
+/// with mode `0600` on Unix systems.
+pub fn write_atomic_private(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(meta) = fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to write into symlinked parent directory {}",
+                        parent.display()
+                    );
+                }
+            }
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create parent dir {}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = fs::symlink_metadata(parent)
+                    .with_context(|| format!("stat parent dir {}", parent.display()))?;
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to set permissions on symlinked parent directory {}",
+                        parent.display()
+                    );
+                }
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                    .with_context(|| format!("chmod 0700 parent dir {}", parent.display()))?;
+            }
+        }
+    }
+
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("piulink"),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let write_res = (|| -> Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("create temp file {}", tmp_path.display()))?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    // On Windows `fs::rename` fails if destination exists, so remove if present.
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()));
+    }
+    Ok(())
+}
+
+/// Read-only reload of trusted paired fingerprints from `host-state.json`
+/// without mutating or regenerating files on disk.
+pub fn load_paired_fingerprints_from_file(path: &Path) -> Result<Vec<String>> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("read Linux host state from {}", path.display()))?;
+    let data: HostStateData = serde_json::from_str(&raw)
+        .with_context(|| format!("parse Linux host state JSON from {}", path.display()))?;
+    Ok(data
+        .devices
+        .iter()
+        .filter(|d| d.trusted && is_valid_fingerprint(&d.fingerprint))
+        .map(|d| d.fingerprint.to_ascii_uppercase())
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_or_create_regenerates_mismatched_and_corrupt_cert_key_pairs() {
+        let dir = std::env::temp_dir().join(format!("piulink-tls-regen-{}", Uuid::new_v4()));
+        let paths = XdgPaths::from_root(dir.clone());
+        let id1 = generate_host_tls_identity().unwrap();
+        let id2 = generate_host_tls_identity().unwrap();
+
+        // Write mismatched cert (from id1) + key (from id2).
+        write_atomic_private(&paths.host_cert_file(), id1.cert_pem.as_bytes()).unwrap();
+        write_atomic_private(&paths.host_key_file(), id2.key_pem.as_bytes()).unwrap();
+
+        let recovered = load_or_create_host_tls_identity(&paths).unwrap();
+        assert_ne!(recovered.fingerprint, id1.fingerprint);
+        assert_ne!(recovered.fingerprint, id2.fingerprint);
+        // Reloading the regenerated pair must succeed and stay stable.
+        let reloaded = load_or_create_host_tls_identity(&paths).unwrap();
+        assert_eq!(reloaded.fingerprint, recovered.fingerprint);
+
+        // Now corrupt the key DER inside valid PEM armor.
+        let corrupt_key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        write_atomic_private(&paths.host_key_file(), corrupt_key.as_bytes()).unwrap();
+        let recovered2 = load_or_create_host_tls_identity(&paths).unwrap();
+        assert_ne!(recovered2.fingerprint, recovered.fingerprint);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_paired_fingerprints_from_file_tracks_trust_changes() {
+        let dir = std::env::temp_dir().join(format!("piulink-fp-reload-{}", Uuid::new_v4()));
+        let paths = XdgPaths::from_root(dir.clone());
+        let mut store = HostStateStore::open(paths.clone()).unwrap();
+        let fp = "A".repeat(64);
+        store.data_mut().devices.push(PairedDevice {
+            uuid: "dev-1".to_string(),
+            name: "Laptop".to_string(),
+            fingerprint: fp.clone(),
+            trusted: true,
+            addresses: Vec::new(),
+            transfer_token: None,
+        });
+        store.save().unwrap();
+        assert_eq!(
+            load_paired_fingerprints_from_file(&paths.host_state_file()).unwrap(),
+            vec![fp.clone()]
+        );
+
+        // Revoking trust must be reflected on read-only reload.
+        store.data_mut().devices[0].trusted = false;
+        store.save().unwrap();
+        assert!(
+            load_paired_fingerprints_from_file(&paths.host_state_file())
+                .unwrap()
+                .is_empty()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

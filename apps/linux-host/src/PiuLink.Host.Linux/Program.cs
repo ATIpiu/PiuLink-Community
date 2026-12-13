@@ -13,6 +13,19 @@ if (!OperatingSystem.IsLinux())
     return 1;
 }
 
+if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CLR_OPENSSL_VERSION_OVERRIDE")))
+{
+    var multiarch = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
+        ? "/usr/lib/aarch64-linux-gnu"
+        : "/usr/lib/x86_64-linux-gnu";
+    if (!File.Exists(Path.Combine(multiarch, "libssl.so.3")) &&
+        File.Exists(Path.Combine(multiarch, "libssl.so.4")))
+    {
+        NativeEnv.setenv("CLR_OPENSSL_VERSION_OVERRIDE", "4", 1);
+        Environment.SetEnvironmentVariable("CLR_OPENSSL_VERSION_OVERRIDE", "4");
+    }
+}
+
 if (args.Length > 0 && args[0] == "update")
 {
     try {
@@ -258,4 +271,10 @@ sealed class SendProgress : IProgress<(long Sent, long Total)>
             clock.Restart();
         }
     }
+}
+
+internal static partial class NativeEnv
+{
+    [DllImport("libc", SetLastError = true)]
+    internal static extern int setenv(string name, string value, int overwrite);
 }

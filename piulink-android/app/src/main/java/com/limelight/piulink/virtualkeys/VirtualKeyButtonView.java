@@ -1,0 +1,283 @@
+package com.limelight.piulink.virtualkeys;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.DashPathEffect;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
+import android.view.View;
+
+/**
+ * Single virtual key / mouse button / mouse scroll view with multi-touch pointer isolation,
+ * optional toggle latch, and edit-mode dragging.
+ */
+public final class VirtualKeyButtonView extends View {
+    public interface EditListener {
+        void onSelected(VirtualKeyItem item);
+        void onDragged(VirtualKeyItem item, float newXPercent, float newYPercent);
+    }
+
+    private final VirtualKeyItem item;
+    private final VirtualKeyInputDispatcher dispatcher;
+
+    private boolean editMode;
+    private boolean selected;
+    private EditListener editListener;
+
+    private int activePointerId = MotionEvent.INVALID_POINTER_ID;
+    private boolean pressed;
+    private boolean latched;
+
+    private int dragPointerId = MotionEvent.INVALID_POINTER_ID;
+    private float dragStartRawX;
+    private float dragStartRawY;
+    private float dragStartXPercent;
+    private float dragStartYPercent;
+
+    private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint editBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF bounds = new RectF();
+
+    public VirtualKeyButtonView(Context context, VirtualKeyItem item, VirtualKeyInputDispatcher dispatcher) {
+        super(context);
+        this.item = item;
+        this.dispatcher = dispatcher;
+        setFocusable(false);
+        setClickable(false);
+
+        fillPaint.setStyle(Paint.Style.FILL);
+        borderPaint.setStyle(Paint.Style.STROKE);
+        borderPaint.setStrokeWidth(dp(1.5f));
+
+        editBorderPaint.setStyle(Paint.Style.STROKE);
+        editBorderPaint.setStrokeWidth(dp(2f));
+        editBorderPaint.setPathEffect(new DashPathEffect(new float[]{dp(5), dp(3)}, 0));
+
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        textPaint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+
+        dotPaint.setStyle(Paint.Style.FILL);
+        dotPaint.setColor(0xFF9EE4A8);
+    }
+
+    public VirtualKeyItem getItem() {
+        return item;
+    }
+
+    public void setEditMode(boolean editMode) {
+        if (this.editMode != editMode) {
+            this.editMode = editMode;
+            releaseActiveInput();
+            dragPointerId = MotionEvent.INVALID_POINTER_ID;
+            invalidate();
+        }
+    }
+
+    public void setSelectedInEdit(boolean selected) {
+        if (this.selected != selected) {
+            this.selected = selected;
+            invalidate();
+        }
+    }
+
+    public void setEditListener(EditListener listener) {
+        this.editListener = listener;
+    }
+
+    public void releaseActiveInput() {
+        if (pressed || latched) {
+            if (!item.toggle && pressed) {
+                sendAction(false);
+            } else if (item.toggle && latched) {
+                sendAction(false);
+            }
+        }
+        pressed = false;
+        latched = false;
+        activePointerId = MotionEvent.INVALID_POINTER_ID;
+        invalidate();
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        float w = getWidth();
+        float h = getHeight();
+        if (w <= 0 || h <= 0) return;
+
+        float inset = dp(2.5f);
+        bounds.set(inset, inset, w - inset, h - inset);
+        float corner = Math.min(bounds.width(), bounds.height()) * 0.5f;
+
+        boolean active = pressed || latched;
+        fillPaint.setColor(active ? 0x9965B5F6 : 0x6E171B24);
+        canvas.drawRoundRect(bounds, corner, corner, fillPaint);
+
+        if (editMode) {
+            editBorderPaint.setColor(selected ? 0xFFF4C77B : 0xAA7CC4FF);
+            canvas.drawRoundRect(bounds, corner, corner, editBorderPaint);
+        } else {
+            borderPaint.setColor(active ? 0xFFEAF4FF : 0x85D7E1EE);
+            canvas.drawRoundRect(bounds, corner, corner, borderPaint);
+        }
+
+        if (item.toggle) {
+            dotPaint.setColor(latched ? 0xFF9EE4A8 : 0x55FFFFFF);
+            canvas.drawCircle(w * 0.5f, h - dp(8f), dp(2.2f), dotPaint);
+        }
+
+        String text = item.label;
+        float baseSize = text.length() <= 2 ? Math.min(w, h) * 0.34f
+                : text.length() <= 4 ? Math.min(w, h) * 0.24f
+                : Math.min(w, h) * 0.19f;
+        textPaint.setTextSize(Math.max(dp(10f), Math.min(dp(18f), baseSize)));
+        textPaint.setColor(active ? Color.WHITE : 0xEEF0F4FA);
+        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        float baseline = h * 0.5f - (fm.ascent + fm.descent) * 0.5f;
+        canvas.drawText(text, w * 0.5f, baseline, textPaint);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        if (editMode) {
+            return handleEditTouch(event);
+        }
+        return handlePlayTouch(event);
+    }
+
+    private float pointerCoordX(MotionEvent event, int pointerIndex) {
+        return android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q
+                ? event.getRawX(pointerIndex)
+                : getX() + event.getX(pointerIndex);
+    }
+
+    private float pointerCoordY(MotionEvent event, int pointerIndex) {
+        return android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q
+                ? event.getRawY(pointerIndex)
+                : getY() + event.getY(pointerIndex);
+    }
+
+    private boolean handleEditTouch(MotionEvent event) {
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                dragPointerId = event.getPointerId(0);
+                dragStartRawX = pointerCoordX(event, 0);
+                dragStartRawY = pointerCoordY(event, 0);
+                dragStartXPercent = item.xPercent;
+                dragStartYPercent = item.yPercent;
+                if (editListener != null) {
+                    editListener.onSelected(item);
+                }
+                return true;
+
+            case MotionEvent.ACTION_MOVE: {
+                int idx = event.findPointerIndex(dragPointerId);
+                if (idx < 0) return false;
+                View parent = (View) getParent();
+                int parentW = parent != null ? parent.getWidth() : 0;
+                int parentH = parent != null ? parent.getHeight() : 0;
+                if (parentW <= 0 || parentH <= 0) return true;
+                float nextX = dragStartXPercent + (pointerCoordX(event, idx) - dragStartRawX) / parentW;
+                float nextY = dragStartYPercent + (pointerCoordY(event, idx) - dragStartRawY) / parentH;
+                if (editListener != null) {
+                    editListener.onDragged(item, nextX, nextY);
+                }
+                return true;
+            }
+
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                dragPointerId = MotionEvent.INVALID_POINTER_ID;
+                return true;
+
+            case MotionEvent.ACTION_POINTER_UP:
+                if (event.getPointerId(event.getActionIndex()) == dragPointerId) {
+                    dragPointerId = MotionEvent.INVALID_POINTER_ID;
+                }
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    private boolean handlePlayTouch(MotionEvent event) {
+        int action = event.getActionMasked();
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    return false;
+                }
+                int index = event.getActionIndex();
+                activePointerId = event.getPointerId(index);
+                performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                if (VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
+                    pressed = true;
+                    dispatcher.sendMouseScroll(item.scrollDelta);
+                } else if (item.toggle) {
+                    latched = !latched;
+                    pressed = true;
+                    sendAction(latched);
+                } else {
+                    pressed = true;
+                    sendAction(true);
+                }
+                invalidate();
+                return true;
+            }
+
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_POINTER_UP: {
+                int index = event.getActionIndex();
+                if (event.getPointerId(index) != activePointerId) {
+                    return false;
+                }
+                activePointerId = MotionEvent.INVALID_POINTER_ID;
+                if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
+                    sendAction(false);
+                }
+                pressed = false;
+                invalidate();
+                return true;
+            }
+
+            case MotionEvent.ACTION_CANCEL:
+                if (activePointerId == MotionEvent.INVALID_POINTER_ID) {
+                    return false;
+                }
+                activePointerId = MotionEvent.INVALID_POINTER_ID;
+                if (!item.toggle && pressed && !VirtualKeyItem.TYPE_MOUSE_SCROLL.equals(item.type)) {
+                    sendAction(false);
+                }
+                pressed = false;
+                invalidate();
+                return true;
+
+            case MotionEvent.ACTION_MOVE:
+                return activePointerId != MotionEvent.INVALID_POINTER_ID;
+
+            default:
+                return false;
+        }
+    }
+
+    private void sendAction(boolean down) {
+        if (VirtualKeyItem.TYPE_KEY.equals(item.type)) {
+            dispatcher.setKeyPressed(item.vk, down);
+        } else if (VirtualKeyItem.TYPE_MOUSE_BUTTON.equals(item.type)) {
+            dispatcher.setMouseButtonPressed(item.mouseButton, down);
+        }
+    }
+
+    private float dp(float value) {
+        return value * getResources().getDisplayMetrics().density;
+    }
+}

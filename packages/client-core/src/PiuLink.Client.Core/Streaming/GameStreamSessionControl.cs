@@ -193,7 +193,7 @@ public sealed class GameStreamSessionControl : IDisposable
             using var request = new HttpRequestMessage(HttpMethod.Post, uri) { Content = content };
             request.Headers.ConnectionClose = true;
             using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
-            if (response.StatusCode == System.Net.HttpStatusCode.NotFound && port.Value != CompanionPort)
+            if (response.StatusCode == HttpStatusCode.NotFound && port.Value != CompanionPort)
             {
                 using var fallbackDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                 fallbackDeadline.CancelAfter(TimeSpan.FromMilliseconds(1500));

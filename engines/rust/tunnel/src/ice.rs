@@ -503,7 +503,13 @@ async fn rendezvous_with_stun(
                             .unwrap_or_else(|| host.clone())
                     }
                 };
-                vec![Url::parse_url(&format!("stun:{resolved_host}:3478"))
+                let stun_authority =
+                    if resolved_host.contains(':') && !resolved_host.starts_with('[') {
+                        format!("[{resolved_host}]")
+                    } else {
+                        resolved_host
+                    };
+                vec![Url::parse_url(&format!("stun:{stun_authority}:3478"))
                     .map_err(|e| format!("invalid STUN URI: {e}"))?]
             } else {
                 Vec::new()

@@ -399,6 +399,7 @@ impl PortableStream {
             capture,
             self.video.take().unwrap(),
             self.stopped.clone(),
+            true,
             move |pipe| {
                 let mut units = AccessUnits::new(pipe, codec);
                 move || units.next()
@@ -430,11 +431,13 @@ impl PortableStream {
             },
         )?);
         let opus_bytes = audio.opus_bytes;
+        let audio_stop = self.stopped.clone();
         self.workers.push(start_worker(
             "piulink-linux-audio",
             capture_audio,
             self.audio.take().unwrap(),
             self.stopped.clone(),
+            false,
             move |mut pipe| {
                 move || {
                     let mut packet = vec![0; opus_bytes];
@@ -444,7 +447,9 @@ impl PortableStream {
             },
             move |endpoint, peer, bytes| {
                 for packet in audio.packetize(bytes)? {
-                    endpoint.socket().send_to(&packet, peer)?;
+                    send_audio_packet_with_retry(&audio_stop, || {
+                        endpoint.socket().send_to(&packet, peer)
+                    })?;
                 }
                 Ok(())
             },
@@ -465,11 +470,37 @@ impl Drop for ChildGuard {
     }
 }
 
+fn send_audio_packet_with_retry(
+    stop: &AtomicBool,
+    mut send: impl FnMut() -> io::Result<usize>,
+) -> io::Result<()> {
+    const MAX_WOULD_BLOCK_RETRIES: usize = 32;
+    let mut would_block = 0usize;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match send() {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                would_block += 1;
+                if would_block >= MAX_WOULD_BLOCK_RETRIES {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_micros(150));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn start_worker<F, R, S>(
     name: &str,
     mut child: ChildGuard,
     endpoint: Endpoint,
     stop: Arc<AtomicBool>,
+    stop_session_on_exit: bool,
     reader: F,
     mut send: S,
 ) -> Result<thread::JoinHandle<()>>
@@ -522,9 +553,32 @@ where
         if let Err(error) = result {
             eprintln!("PiuLink media stopped: {error:#}");
         }
-        stop.store(true, Ordering::Release);
+        if stop_session_on_exit {
+            stop.store(true, Ordering::Release);
+        }
     })?;
     Ok(worker)
+}
+
+#[cfg(test)]
+mod audio_send_tests {
+    use super::*;
+
+    #[test]
+    fn audio_send_retries_interrupted_and_would_block() {
+        let stop = AtomicBool::new(false);
+        let mut attempts = 0usize;
+        send_audio_packet_with_retry(&stop, || {
+            attempts += 1;
+            match attempts {
+                1 => Err(io::Error::from(io::ErrorKind::Interrupted)),
+                2 => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                _ => Ok(120),
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 3);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

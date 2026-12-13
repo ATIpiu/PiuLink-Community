@@ -47,28 +47,43 @@ final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         guard status == kCMBlockBufferNoErr else { exit(5) }
         pending.append(chunk)
         while pending.count >= frameBytes {
-            // macOS PIPE_BUF (512) is smaller than frameBytes (640), so a legal partial
-            // write can occur under backpressure; finish its tail before starting a new
-            // frame so downstream 640-byte PCM alignment is never broken.
-            if !drainPartialTail() {
-                // Drop whole unstarted frames while the pipe is full so speech stays live.
-                pending.removeFirst(frameBytes)
-                continue
-            }
-            let count = pending.withUnsafeBytes { Darwin.write(STDOUT_FILENO, $0.baseAddress!, frameBytes) }
-            if count < 0 {
-                if errno == EINTR { continue }
-                if errno == EAGAIN || errno == EWOULDBLOCK {
-                    pending.removeFirst(frameBytes)
+            writeFrame(pending.prefix(frameBytes))
+            pending.removeFirst(frameBytes)
+        }
+    }
+
+    private func writeFrame(_ frame: Data) {
+        let partialWriteDeadlineNs: UInt64 = 200_000_000
+        frame.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            var deadline: UInt64 = 0
+            while offset < frameBytes {
+                let count = Darwin.write(STDOUT_FILENO, base.advanced(by: offset), frameBytes - offset)
+                if count > 0 {
+                    offset += count
+                    if offset < frameBytes && deadline == 0 {
+                        deadline = DispatchTime.now().uptimeNanoseconds + partialWriteDeadlineNs
+                    }
+                    continue
+                }
+                if count < 0 && errno == EINTR { continue }
+                if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    // A slow network must not block the capture queue or build up old speech.
+                    if offset == 0 { return }
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    if now >= deadline { exit(6) }
+                    let remainingMs = max(1, Int32((deadline - now) / 1_000_000))
+                    var pfd = pollfd(fd: STDOUT_FILENO, events: Int16(POLLOUT), revents: 0)
+                    let polled = Darwin.poll(&pfd, 1, remainingMs)
+                    if (polled < 0 && errno != EINTR) || polled == 0 ||
+                        (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        exit(6)
+                    }
                     continue
                 }
                 exit(6)
             }
-            if count == 0 { exit(6) }
-            if count < frameBytes {
-                partialTail = Data(pending.prefix(frameBytes).dropFirst(count))
-            }
-            pending.removeFirst(frameBytes)
         }
     }
 }

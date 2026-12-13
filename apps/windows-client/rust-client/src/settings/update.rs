@@ -61,7 +61,8 @@ pub(super) fn check(
     cancelled: &AtomicBool,
 ) -> Result<Option<Release>, String> {
     let installed = version(&installation.version).ok_or("整合版版本记录无效，请检查安装。")?;
-    fallback(OFFICIAL, RAW, |origin| {
+    let cdn_raw = format!("{CDN}{RAW}");
+    fallback_chain(&[OFFICIAL, &cdn_raw, RAW], |origin| {
         let data = metadata(&format!("{origin}channels.json"), 256 << 10, cancelled)?;
         parse_catalog(&data, installed)
     })
@@ -90,7 +91,8 @@ pub(super) fn prepare(
             release,
         });
     }
-    let blocks = fallback(&format!("{CDN}{RAW}"), RAW, |origin| {
+    let cdn_raw = format!("{CDN}{RAW}");
+    let blocks = fallback_chain(&[OFFICIAL, &cdn_raw, RAW], |origin| {
         let data = metadata(
             &format!("{origin}maps/{}.gz", release.map_sha256),
             2 << 20,
@@ -99,16 +101,18 @@ pub(super) fn prepare(
         parse_blocks(&data, &release)
     })?;
     let seed = seed_installer(&directory, installation, &release);
-    let mut source = seed
-        .as_deref()
-        .map(File::open)
-        .transpose()
-        .map_err(io_error)?;
+    let mut source = open_seed_source(seed.as_deref());
     let local = source
         .as_mut()
-        .map(|file| scan(file, cancelled))
-        .transpose()?
+        .and_then(|file| match scan(file, cancelled) {
+            Ok(local) => Some(local),
+            Err(_) if !cancelled.load(Ordering::Acquire) => None,
+            Err(_) => None,
+        })
         .unwrap_or_default();
+    if cancelled.load(Ordering::Acquire) {
+        return Err("操作已取消。".into());
+    }
     fallback(&release.cdn_url(), &release.address(), |address| {
         assemble(
             &target,
@@ -563,6 +567,25 @@ fn request(
     Err("更新服务器重定向次数超出限制。".into())
 }
 
+fn open_seed_source(seed: Option<&Path>) -> Option<File> {
+    seed.and_then(|path| File::open(path).ok())
+}
+
+fn fallback_chain<T>(
+    origins: &[&str],
+    mut work: impl FnMut(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut last_error = Err("无法连接更新服务器。".into());
+    for &origin in origins {
+        match work(origin) {
+            Ok(value) => return Ok(value),
+            Err(err) if err == "操作已取消。" => return Err(err),
+            Err(err) => last_error = Err(err),
+        }
+    }
+    last_error
+}
+
 fn fallback<T>(
     primary: &str,
     backup: &str,
@@ -781,5 +804,52 @@ mod tests {
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
         fs::remove_file(&target).unwrap();
         assert!(prepared.verified_handle(&cancelled).is_err());
+    }
+
+    #[test]
+    fn delta_map_fallback_tries_official_before_cdn_and_raw_and_stops_on_cancel() {
+        let cdn_raw = format!("{CDN}{RAW}");
+        let origins = [OFFICIAL, cdn_raw.as_str(), RAW];
+        let mut tried = Vec::new();
+        let value = fallback_chain(&origins, |origin| {
+            tried.push(origin.to_owned());
+            if origin == OFFICIAL {
+                Ok("from-official")
+            } else {
+                Err("unexpected".into())
+            }
+        })
+        .unwrap();
+        assert_eq!(value, "from-official");
+        assert_eq!(tried, vec![OFFICIAL.to_owned()]);
+
+        tried.clear();
+        let value = fallback_chain(&origins, |origin| {
+            tried.push(origin.to_owned());
+            if origin == RAW {
+                Ok("from-raw")
+            } else {
+                Err("mirror down".into())
+            }
+        })
+        .unwrap();
+        assert_eq!(value, "from-raw");
+        assert_eq!(tried, vec![OFFICIAL.to_owned(), cdn_raw.clone(), RAW.to_owned()]);
+
+        tried.clear();
+        let err = fallback_chain(&origins, |origin| {
+            tried.push(origin.to_owned());
+            Err::<(), _>("操作已取消。".into())
+        })
+        .unwrap_err();
+        assert_eq!(err, "操作已取消。");
+        assert_eq!(tried, vec![OFFICIAL.to_owned()]);
+    }
+
+    #[test]
+    fn missing_or_unreadable_seed_falls_back_to_full_download() {
+        let missing = PathBuf::from(r"C:\nonexistent\piulink-missing-seed-installer.exe");
+        assert!(open_seed_source(Some(&missing)).is_none());
+        assert!(open_seed_source(None).is_none());
     }
 }

@@ -122,33 +122,51 @@ fn poll(
     }
     let body = Zeroizing::new(response.body);
     let received: Snapshot = display::parse(&body).map_err(|_| ())?;
-    if received.text.as_ref().is_some_and(|text| !valid(text))
-        || (received.applied && (pending.is_none() || received.text.is_some()))
-    {
-        return Err(());
-    }
-    if let Some((sequence, _)) = pending {
-        if received.applied {
-            cursor.local = Some(sequence);
-        }
-    } else if !non_text && cursor.remote.is_some_and(|last| last != received.sequence) {
-        if let Some(text) = &received.text {
+    apply_snapshot(
+        cursor,
+        pending.as_ref().map(|(sequence, _)| *sequence),
+        non_text,
+        &received,
+        |text, local| {
             let result = prompts
                 .ask(
                     "clipboard",
                     "",
                     "",
                     "",
-                    cursor.local,
+                    local,
                     Some(text),
                     cancel,
                     Some(Instant::now() + REQUEST_TIME),
                 )
                 .map_err(|_| ())?;
-            let Some(sequence) = result.sequence else {
+            Ok((result.sequence, result.applied))
+        },
+    )
+}
+
+fn apply_snapshot(
+    cursor: &mut Cursor,
+    pending_sequence: Option<u32>,
+    non_text: bool,
+    received: &Snapshot,
+    mut apply_remote: impl FnMut(&str, Option<u32>) -> Result<(Option<u32>, bool), ()>,
+) -> Result<bool, ()> {
+    if received.text.as_ref().is_some_and(|text| !valid(text))
+        || (received.applied && (pending_sequence.is_none() || received.text.is_some()))
+    {
+        return Err(());
+    }
+    if let Some(sequence) = pending_sequence {
+        if received.applied {
+            cursor.local = Some(sequence);
+        }
+    } else if !non_text && cursor.remote.is_some_and(|last| last != received.sequence) {
+        if let Some(text) = &received.text {
+            let (Some(sequence), applied) = apply_remote(text, cursor.local)? else {
                 return Ok(true);
             };
-            if result.applied {
+            if applied {
                 cursor.local = Some(sequence);
             }
         }
@@ -159,4 +177,112 @@ fn poll(
 
 fn valid(text: &str) -> bool {
     !text.contains('\0') && text.encode_utf16().take(MAXIMUM_TEXT + 1).count() <= MAXIMUM_TEXT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simultaneous_copy_advances_remote_cursor_without_deadlocking() {
+        let mut cursor = Cursor {
+            local: Some(10),
+            remote: Some(5),
+        };
+        let rejected = Snapshot {
+            sequence: 6,
+            text: Some("host-text".into()),
+            applied: false,
+        };
+        let mut remote_applied = false;
+        assert_eq!(
+            apply_snapshot(&mut cursor, Some(11), false, &rejected, |_, _| {
+                remote_applied = true;
+                Ok((Some(12), true))
+            }),
+            Ok(true)
+        );
+        assert!(!remote_applied);
+        assert_eq!(cursor.local, Some(10));
+        assert_eq!(cursor.remote, Some(6));
+
+        // Next poll retries local sequence 11 with updated remote sequence 6 and succeeds.
+        let accepted = Snapshot {
+            sequence: 7,
+            text: None,
+            applied: true,
+        };
+        assert_eq!(
+            apply_snapshot(&mut cursor, Some(11), false, &accepted, |_, _| {
+                remote_applied = true;
+                Ok((Some(12), true))
+            }),
+            Ok(true)
+        );
+        assert_eq!(cursor.local, Some(11));
+        assert_eq!(cursor.remote, Some(7));
+    }
+
+    #[test]
+    fn client_to_host_copy_advances_remote_cursor_and_does_not_echo_overwrite() {
+        let mut cursor = Cursor {
+            local: Some(10),
+            remote: Some(5),
+        };
+        let accepted = Snapshot {
+            sequence: 6,
+            text: None,
+            applied: true,
+        };
+        assert_eq!(
+            apply_snapshot(&mut cursor, Some(11), false, &accepted, |_, _| {
+                panic!("must not apply remote when local upload succeeded");
+            }),
+            Ok(true)
+        );
+        assert_eq!(cursor.local, Some(11));
+        assert_eq!(cursor.remote, Some(6));
+
+        // Subsequent poll sees the same remote sequence 6 and must NOT echo-overwrite local clipboard.
+        let echo = Snapshot {
+            sequence: 6,
+            text: Some("client-text".into()),
+            applied: false,
+        };
+        let mut echoed = false;
+        assert_eq!(
+            apply_snapshot(&mut cursor, None, false, &echo, |_, _| {
+                echoed = true;
+                Ok((Some(12), true))
+            }),
+            Ok(true)
+        );
+        assert!(!echoed);
+        assert_eq!(cursor.local, Some(11));
+        assert_eq!(cursor.remote, Some(6));
+    }
+
+    #[test]
+    fn remote_to_client_copy_applies_and_updates_both_cursors() {
+        let mut cursor = Cursor {
+            local: Some(10),
+            remote: Some(5),
+        };
+        let remote = Snapshot {
+            sequence: 6,
+            text: Some("from-host".into()),
+            applied: false,
+        };
+        let mut seen = None;
+        assert_eq!(
+            apply_snapshot(&mut cursor, None, false, &remote, |text, local| {
+                seen = Some((text.to_owned(), local));
+                Ok((Some(11), true))
+            }),
+            Ok(true)
+        );
+        assert_eq!(seen, Some(("from-host".into(), Some(10))));
+        assert_eq!(cursor.local, Some(11));
+        assert_eq!(cursor.remote, Some(6));
+    }
 }

@@ -54,6 +54,7 @@ pub(crate) fn validate_request(req: &CaptureSpawnRequest) -> bool {
     }
     let first = req.args[0].as_str();
     let allowed_head = first == "--nvenc"
+        || first == "--amf"
         || first == "--gdi"
         || (!first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()));
     if !allowed_head {

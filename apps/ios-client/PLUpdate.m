@@ -63,6 +63,7 @@ static char PLReleaseUpdateAssociationKey;
         id parsed = json ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error] : nil;
         NSDictionary *result = [parsed isKindOfClass:NSDictionary.class] ? parsed : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.inFlight = NO;
             NSString *path = [result[@"path"] isKindOfClass:NSString.class] ? result[@"path"] : nil;
             if (!path.length) { [self message:error.localizedDescription ?: @"无法准备 IPA。"]; return; }
             [self releaseOwnerBinding];
@@ -100,11 +101,12 @@ static char PLReleaseUpdateAssociationKey;
             ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error] : nil;
         NSDictionary *release = [parsed isKindOfClass:NSDictionary.class] ? parsed : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!release) { [self message:error.localizedDescription ?: @"当前已是最新版本。"]; return; }
+            if (!release) { self.inFlight = NO; [self message:error.localizedDescription ?: @"当前已是最新版本。"]; return; }
             self.confirmedVersion = release[@"version"];
             self.confirmedSha256 = release[@"sha256"];
             if (![self.confirmedVersion isKindOfClass:NSString.class] || !self.confirmedVersion.length ||
                 ![self.confirmedSha256 isKindOfClass:NSString.class] || self.confirmedSha256.length != 64) {
+                self.inFlight = NO;
                 [self message:@"更新清单缺少版本或文件校验值。"];
                 return;
             }
@@ -138,6 +140,7 @@ void PLCheckUpdate(UIViewController *owner) {
     PLReleaseUpdate *update = [[PLReleaseUpdate alloc] init];
     update.owner = owner;
     update.version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    update.inFlight = YES;
     objc_setAssociatedObject(owner, &PLReleaseUpdateAssociationKey, update, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [update check];
 }

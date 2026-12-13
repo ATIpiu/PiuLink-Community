@@ -8,6 +8,7 @@ import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.media.audiofx.AudioEffect;
 import android.os.Build;
+import android.os.SystemClock;
 
 import com.limelight.LimeLog;
 import com.limelight.nvstream.av.audio.AudioRenderer;
@@ -15,11 +16,21 @@ import com.limelight.nvstream.jni.MoonBridge;
 
 public class AndroidAudioRenderer implements AudioRenderer {
 
+    private static final long RECOVER_BACKOFF_MIN_MS = 250L;
+    private static final long RECOVER_BACKOFF_MAX_MS = 2_000L;
+
     private final Context context;
     private final boolean enableAudioFx;
 
     private AudioTrack track;
     private java.nio.ByteBuffer legacyWriteBuffer;
+    private int configuredChannelConfig;
+    private int configuredSampleRate;
+    private int configuredBytesPerFrame;
+    private boolean started;
+    private boolean cleanedUp;
+    private long nextRecoverAtMs;
+    private long recoverBackoffMs = RECOVER_BACKOFF_MIN_MS;
 
     public AndroidAudioRenderer(Context context, boolean enableAudioFx) {
         this.context = context;
@@ -95,6 +106,28 @@ public class AndroidAudioRenderer implements AudioRenderer {
         LimeLog.info("Audio channel config: "+String.format("0x%X", channelConfig));
 
         bytesPerFrame = audioConfiguration.channelCount * samplesPerFrame * 2;
+        configuredChannelConfig = channelConfig;
+        configuredSampleRate = sampleRate;
+        configuredBytesPerFrame = bytesPerFrame;
+        cleanedUp = false;
+        nextRecoverAtMs = 0L;
+        recoverBackoffMs = RECOVER_BACKOFF_MIN_MS;
+
+        if (!openAudioTrack()) {
+            // Couldn't create any audio track for playback
+            return -2;
+        }
+
+        return 0;
+    }
+
+    private boolean openAudioTrack() {
+        int channelConfig = configuredChannelConfig;
+        int sampleRate = configuredSampleRate;
+        int bytesPerFrame = configuredBytesPerFrame;
+        if (channelConfig == 0 || sampleRate <= 0 || bytesPerFrame <= 0) {
+            return false;
+        }
 
         // We're not supposed to request less than the minimum
         // buffer size for our buffer, but it appears that we can
@@ -165,73 +198,142 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
                 // Successfully created working AudioTrack. We're done here.
                 LimeLog.info("Audio track configuration: "+bufferSize+" "+lowLatency);
-                break;
+                return true;
             } catch (Exception e) {
                 // Try to release the AudioTrack if we got far enough
                 e.printStackTrace();
-                try {
-                    if (track != null) {
-                        track.release();
-                        track = null;
-                    }
-                } catch (Exception ignored) {}
+                releaseTrackQuietly();
             }
         }
 
-        if (track == null) {
-            // Couldn't create any audio track for playback
-            return -2;
-        }
+        return false;
+    }
 
-        return 0;
+    static boolean isRecoverableWriteError(int writeResult) {
+        return writeResult == AudioTrack.ERROR_DEAD_OBJECT
+                || writeResult == AudioTrack.ERROR_INVALID_OPERATION;
+    }
+
+    static long nextBackoffMs(long currentBackoffMs) {
+        return Math.min(RECOVER_BACKOFF_MAX_MS, Math.max(RECOVER_BACKOFF_MIN_MS, currentBackoffMs * 2));
+    }
+
+    private int writeAudio(AudioTrack activeTrack, short[] audioData) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            return activeTrack.write(audioData, 0, audioData.length, AudioTrack.WRITE_NON_BLOCKING);
+        }
+        int bytes = audioData.length * 2;
+        if (legacyWriteBuffer == null || legacyWriteBuffer.capacity() < bytes) {
+            legacyWriteBuffer = java.nio.ByteBuffer.allocateDirect(bytes).order(java.nio.ByteOrder.nativeOrder());
+        }
+        legacyWriteBuffer.clear();
+        legacyWriteBuffer.asShortBuffer().put(audioData);
+        return activeTrack.write(legacyWriteBuffer, bytes, AudioTrack.WRITE_NON_BLOCKING);
+    }
+
+    private void releaseTrackQuietly() {
+        AudioTrack existing = track;
+        track = null;
+        if (existing == null) {
+            return;
+        }
+        try {
+            existing.pause();
+            existing.flush();
+        } catch (Exception ignored) {
+        }
+        try {
+            existing.release();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void tryRecoverTrack() {
+        if (cleanedUp) {
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (now < nextRecoverAtMs) {
+            return;
+        }
+        if (openAudioTrack()) {
+            nextRecoverAtMs = 0L;
+            recoverBackoffMs = RECOVER_BACKOFF_MIN_MS;
+            if (started && enableAudioFx && track != null) {
+                sendAudioEffectSessionBroadcast(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION, track.getAudioSessionId());
+            }
+            LimeLog.info("Recovered AudioTrack after output route change");
+        } else {
+            nextRecoverAtMs = now + recoverBackoffMs;
+            recoverBackoffMs = nextBackoffMs(recoverBackoffMs);
+        }
+    }
+
+    private void sendAudioEffectSessionBroadcast(String action, int audioSessionId) {
+        Intent i = new Intent(action);
+        i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, audioSessionId);
+        i.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.getPackageName());
+        i.putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_GAME);
+        context.sendBroadcast(i);
     }
 
     @Override
     public void playDecodedAudio(short[] audioData) {
+        if (cleanedUp) {
+            return;
+        }
+        if (track == null) {
+            tryRecoverTrack();
+            if (track == null) {
+                return;
+            }
+        }
         // This callback runs on the native UDP receive worker. Leave excess audio behind
         // when the device buffer is full so subsequent network packets remain current.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            track.write(audioData, 0, audioData.length, AudioTrack.WRITE_NON_BLOCKING);
-        } else {
-            int bytes = audioData.length * 2;
-            if (legacyWriteBuffer == null || legacyWriteBuffer.capacity() < bytes) {
-                legacyWriteBuffer = java.nio.ByteBuffer.allocateDirect(bytes).order(java.nio.ByteOrder.nativeOrder());
+        int result = writeAudio(track, audioData);
+        if (result >= 0) {
+            recoverBackoffMs = RECOVER_BACKOFF_MIN_MS;
+            return;
+        }
+        if (isRecoverableWriteError(result)) {
+            LimeLog.warning("AudioTrack write failed (" + result + "); recreating AudioTrack");
+            int oldSessionId = -1;
+            if (started && enableAudioFx) {
+                try { oldSessionId = track.getAudioSessionId(); } catch (Exception ignored) {}
             }
-            legacyWriteBuffer.clear();
-            legacyWriteBuffer.asShortBuffer().put(audioData);
-            track.write(legacyWriteBuffer, bytes, AudioTrack.WRITE_NON_BLOCKING);
+            releaseTrackQuietly();
+            if (oldSessionId != -1) {
+                sendAudioEffectSessionBroadcast(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION, oldSessionId);
+            }
+            tryRecoverTrack();
+            if (track != null) {
+                writeAudio(track, audioData);
+            }
         }
     }
 
     @Override
     public void start() {
-        if (enableAudioFx) {
+        started = true;
+        if (enableAudioFx && track != null) {
             // Open an audio effect control session to allow equalizers to apply audio effects
-            Intent i = new Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION);
-            i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, track.getAudioSessionId());
-            i.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.getPackageName());
-            i.putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_GAME);
-            context.sendBroadcast(i);
+            sendAudioEffectSessionBroadcast(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION, track.getAudioSessionId());
         }
     }
 
     @Override
     public void stop() {
-        if (enableAudioFx) {
+        started = false;
+        if (enableAudioFx && track != null) {
             // Close our audio effect control session when we're stopping
-            Intent i = new Intent(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION);
-            i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, track.getAudioSessionId());
-            i.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.getPackageName());
-            context.sendBroadcast(i);
+            sendAudioEffectSessionBroadcast(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION, track.getAudioSessionId());
         }
     }
 
     @Override
     public void cleanup() {
         // Immediately drop all pending data
-        track.pause();
-        track.flush();
-
-        track.release();
+        cleanedUp = true;
+        releaseTrackQuietly();
     }
 }

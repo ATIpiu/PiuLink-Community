@@ -7,6 +7,9 @@
     <Compile Include="../../src/PiuLink.Host/Services/RemoteMicrophoneOutput.cs" Link="RemoteMicrophoneOutput.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/VirtualMicrophoneDevice.cs" Link="VirtualMicrophoneDevice.cs" />
     <Compile Include="../../src/PiuLink.Host/Services/SessionMicrophoneRoute.cs" Link="SessionMicrophoneRoute.cs" />
+    <Compile Include="../../src/PiuLink.Host/Services/SessionSpeakerRoute.cs" Link="SessionSpeakerRoute.cs" />
+    <Compile Include="../../src/PiuLink.Host/Services/VirtualDisplayControlService.cs" Link="VirtualDisplayControlService.cs" />
+    <Compile Include="../../src/PiuLink.Host/Services/VirtualDisplaySetup.cs" Link="VirtualDisplaySetup.cs" />
     <ProjectReference Include="../../src/PiuLink.Host.Core/PiuLink.Host.Core.csproj" />
     <Compile Include="../../src/PiuLink.Host/Services/DisplayCompanionServer.cs" Link="DisplayCompanionServer.cs" />
     <Compile Include="../../../../packages/windows-ui/DesktopClipboard.cs" Link="DesktopClipboard.cs" />

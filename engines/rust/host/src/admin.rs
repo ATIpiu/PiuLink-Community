@@ -36,9 +36,16 @@ struct DisplayLease {
 struct Grants {
     permit: Option<Permit>,
     display: Option<DisplayLease>,
+    revocation_epoch: u64,
 }
 #[derive(Default)]
 pub struct Gate(Mutex<Grants>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrepareOutcome {
+    Ready,
+    Conflict(&'static str),
+}
 
 impl Gate {
     fn arm(&self, id: &str, owner: [u8; 32], address: HostAddress) -> Result<()> {
@@ -64,7 +71,7 @@ impl Gate {
             grants.permit = None;
         }
     }
-    fn prepare(&self, obj: &Value, busy: impl FnOnce() -> bool) -> Result<()> {
+    fn prepare(&self, obj: &Value, busy: impl FnOnce() -> bool) -> Result<PrepareOutcome> {
         let id = obj["requestId"]
             .as_str()
             .context("missing display request ID")?;
@@ -74,29 +81,36 @@ impl Gate {
             "invalid display request ID"
         );
         let mut grants = self.0.lock().unwrap();
-        ensure!(!busy(), "stream active");
         let now = Instant::now();
         if grants.display.as_ref().is_some_and(|l| l.expires <= now) {
             grants.display = None;
         }
-        let same = grants
+        let same_id = grants
             .display
             .as_ref()
             .is_some_and(|l| l.id.eq_ignore_ascii_case(id) && l.owner == owner);
+        let same_owner = grants
+            .display
+            .as_ref()
+            .is_some_and(|l| l.owner == owner);
         match obj["action"].as_str().unwrap_or("") {
             "abort" => {
-                if same {
+                if same_id {
                     grants.display = None;
                 }
-                return Ok(());
+                return Ok(PrepareOutcome::Ready);
             }
             "" => {}
             _ => anyhow::bail!("unsupported display action"),
         }
-        ensure!(
-            grants.display.is_none() || same,
-            "another display session owns the desktop"
-        );
+        if busy() {
+            return Ok(PrepareOutcome::Conflict("stream active"));
+        }
+        if grants.display.is_some() && !same_owner {
+            return Ok(PrepareOutcome::Conflict(
+                "another display session owns the desktop",
+            ));
+        }
         let output = obj["output"].as_str().filter(|s| !s.is_empty());
         if let Some(id) = output {
             ensure!(
@@ -113,7 +127,7 @@ impl Gate {
         let expires = grants
             .display
             .as_ref()
-            .filter(|_| ready && same)
+            .filter(|_| ready && same_id)
             .map_or(now + Duration::from_secs(45), |l| l.expires);
         grants.display = Some(DisplayLease {
             output: output.map(str::to_owned),
@@ -123,7 +137,7 @@ impl Gate {
             ready,
             expires,
         });
-        Ok(())
+        Ok(PrepareOutcome::Ready)
     }
     pub fn launch<T>(
         &self,
@@ -133,31 +147,64 @@ impl Gate {
         mode: Option<&String>,
         start: impl FnOnce(Option<String>) -> T,
     ) -> Option<T> {
-        let mut grants = self.0.lock().unwrap();
-        let owner = <[u8; 32]>::from(Sha256::digest(cert));
-        let now = Instant::now();
-        let permitted = grants.permit.as_ref().is_some_and(|p| {
-            id.is_some_and(|requested| p.id.eq_ignore_ascii_case(requested))
-                && p.address == address
-                && p.expires > now
-                && p.owner == owner
-        });
-        let prepared = grants.display.as_ref().is_some_and(|l| {
-            id.is_some_and(|requested| l.id.eq_ignore_ascii_case(requested))
-                && l.owner == owner
-                && l.ready
-                && l.expires > now
-                && (l.mode.is_empty() || Some(&l.mode) == mode)
-        });
-        if !permitted || !prepared {
-            eprintln!(
-                "Host launch gate rejected (403): permitted={permitted}, prepared={prepared}, request_id={id:?}, mode={mode:?}"
-            );
-            return None;
+        self.launch_checked(id, cert, address, mode, |output| {
+            Ok::<_, std::convert::Infallible>(Some(start(output)))
+        })
+        .map(|res| res.unwrap().unwrap())
+    }
+
+    pub fn launch_checked<T, E>(
+        &self,
+        id: Option<&String>,
+        cert: &[u8],
+        address: HostAddress,
+        mode: Option<&String>,
+        start: impl FnOnce(Option<String>) -> std::result::Result<Option<T>, E>,
+    ) -> Option<std::result::Result<Option<T>, E>> {
+        let (permit, display, output, epoch) = {
+            let mut grants = self.0.lock().unwrap();
+            let owner = <[u8; 32]>::from(Sha256::digest(cert));
+            let now = Instant::now();
+            let permitted = grants.permit.as_ref().is_some_and(|p| {
+                let address_matches = p.address == address
+                    || (p.address.ip().is_ipv4() != address.ip().is_ipv4());
+                id.is_some_and(|requested| p.id.eq_ignore_ascii_case(requested))
+                    && address_matches
+                    && p.expires > now
+                    && p.owner == owner
+            });
+            let prepared = grants.display.as_ref().is_some_and(|l| {
+                id.is_some_and(|requested| l.id.eq_ignore_ascii_case(requested))
+                    && l.owner == owner
+                    && l.ready
+                    && l.expires > now
+                    && (l.mode.is_empty() || Some(&l.mode) == mode)
+            });
+            if !permitted || !prepared {
+                eprintln!(
+                    "Host launch gate rejected (403): permitted={permitted}, prepared={prepared}, request_id={id:?}, mode={mode:?}"
+                );
+                return None;
+            }
+            let permit = grants.permit.take()?;
+            let display = grants.display.take()?;
+            let output = display.output.clone();
+            let epoch = grants.revocation_epoch;
+            (permit, display, output, epoch)
+        };
+        let outcome = start(output);
+        if !matches!(outcome, Ok(Some(_))) {
+            let mut grants = self.0.lock().unwrap();
+            if grants.revocation_epoch == epoch {
+                if grants.permit.is_none() {
+                    grants.permit = Some(permit);
+                }
+                if grants.display.is_none() {
+                    grants.display = Some(display);
+                }
+            }
         }
-        grants.permit = None;
-        let output = grants.display.take()?.output;
-        Some(start(output))
+        Some(outcome)
     }
 }
 
@@ -329,6 +376,7 @@ fn change_clients(host: &Host, change: paired_clients::Change<'_>) -> Result<Val
     let clear = matches!(change, paired_clients::Change::Clear);
     let result = host.identity.change_clients(change)?;
     if clear || !result.revoked.is_empty() {
+        grants.revocation_epoch = grants.revocation_epoch.wrapping_add(1);
         let digests: Vec<[u8; 32]> = result.revoked.iter()
             .map(|cert| Sha256::digest(cert.as_ref()).into())
             .collect();
@@ -768,8 +816,11 @@ fn handle<R: BufRead>(
                 }),
             )
                 .into());
-        } else {
-            gate.prepare(&obj, || host.sessions.display_busy(&owner))?;
+        } else if let PrepareOutcome::Conflict(reason) =
+            gate.prepare(&obj, || host.sessions.display_busy(&owner))?
+        {
+            eprintln!("Host admin /api/piulink/prepared returned 409: {reason}");
+            return Ok((409, json!({"status":false,"error":"stream_active","detail":reason})).into());
         }
         return Ok((
             200,
@@ -816,16 +867,25 @@ fn serve_connection(
     credentials: &CredentialMode,
     restart: &mut bool,
 ) -> Result<()> {
-    socket.set_read_timeout(Some(Duration::from_secs(4)))?;
     socket.set_write_timeout(Some(Duration::from_secs(4)))?;
+    let deadline_sock = crate::DeadlineStream::new(
+        socket,
+        Instant::now() + Duration::from_secs(30),
+        Some(Duration::from_secs(4)),
+    );
     let connection = ServerConnection::new(tls)?;
-    let mut stream = StreamOwned::new(connection, socket);
+    let mut stream = StreamOwned::new(connection, deadline_sock);
     let Response(code, response) = if host.sessions.is_stopping() {
         eprintln!("Host admin connection returned 503: sessions stopping/restarting");
         (503, json!({"status": false, "error": "restarting"})).into()
     } else {
-        handle(host, tokens, &mut BufReader::new(&mut stream), restart, credentials)
-            .unwrap_or_else(|_| (400, json!({"status": false})).into())
+        match handle(host, tokens, &mut BufReader::new(&mut stream), restart, credentials) {
+            Ok(resp) => resp,
+            Err(err) => {
+                eprintln!("Host admin request rejected (400): {err:#}");
+                (400, json!({"status": false})).into()
+            }
+        }
     };
     let reason = match code {
         200 => "OK",
@@ -867,21 +927,23 @@ pub fn start(host: Arc<Host>, listener: TcpListener, credentials: CredentialMode
             if host.sessions.is_stopping() {
                 break;
             }
-            if workers.fetch_add(1, Ordering::Relaxed) >= 16 {
-                workers.fetch_sub(1, Ordering::Relaxed);
+            let Some(worker_guard) = crate::ConnectionGuard::try_acquire(&workers, 16) else {
                 continue;
-            }
+            };
             let host = host.clone();
             let tls = tls.clone();
-            let workers = workers.clone();
             let tokens = tokens.clone();
             let credentials = credentials.clone();
             thread::spawn(move || {
-            let mut restart = false;
-            let result = serve_connection(&host, socket, tls, &tokens, &credentials, &mut restart);
-            if result.is_err() {eprintln!("Local management connection closed");}
-            workers.fetch_sub(1, Ordering::Relaxed);
-            if restart { host.shutdown(0); }
+                let _worker_guard = worker_guard;
+                let mut restart = false;
+                let result = serve_connection(&host, socket, tls, &tokens, &credentials, &mut restart);
+                if result.is_err() {
+                    eprintln!("Local management connection closed");
+                }
+                if restart {
+                    host.shutdown(0);
+                }
             });
         }
     })?;
@@ -975,5 +1037,105 @@ mod tests {
         assert!(!prelogin_token_authenticated(&wrong));
         std::env::remove_var("PIULINK_PRELOGIN_ADMIN_TOKEN");
         std::env::remove_var("PIULINK_PROFILE_LOCALAPPDATA");
+    }
+    #[test]
+    fn same_owner_prepare_supersedes_stale_lease_after_failed_launch() {
+        let gate = Gate::default();
+        let owner_a = hex::encode(Sha256::digest(b"device-a"));
+        let owner_b = hex::encode(Sha256::digest(b"device-b"));
+        let id1 = uuid::Uuid::new_v4().to_string();
+        let id2 = uuid::Uuid::new_v4().to_string();
+        let id3 = uuid::Uuid::new_v4().to_string();
+        let peer = "192.0.2.3".parse().unwrap();
+        let mode = String::from("1920x1080x60");
+        gate.arm(&id1, Sha256::digest(b"device-a").into(), peer).unwrap();
+        assert_eq!(
+            gate.prepare(&json!({"requestId": id1, "owner": owner_a, "mode": mode, "ready": true}), || false).unwrap(),
+            PrepareOutcome::Ready
+        );
+        // Simulate a failed /launch that restores the previous DisplayLease (0.2.297 launch_checked).
+        let failed: Option<Result<Option<()>, &'static str>> =
+            gate.launch_checked(Some(&id1), b"device-a", peer, Some(&mode), |_| Err("transient"));
+        assert!(matches!(failed, Some(Err("transient"))));
+        // Same owner retrying with a new requestId must supersede its own stale lease when idle.
+        assert_eq!(
+            gate.prepare(&json!({"requestId": id2, "owner": owner_a, "mode": mode, "ready": true}), || false).unwrap(),
+            PrepareOutcome::Ready
+        );
+        // A different owner must receive Conflict (409) instead of generic 400.
+        assert_eq!(
+            gate.prepare(&json!({"requestId": id3, "owner": owner_b, "mode": mode, "ready": true}), || false).unwrap(),
+            PrepareOutcome::Conflict("another display session owns the desktop")
+        );
+        // Busy engine must also return Conflict (409) instead of generic 400.
+        assert_eq!(
+            gate.prepare(&json!({"requestId": id2, "owner": owner_a, "mode": mode, "ready": true}), || true).unwrap(),
+            PrepareOutcome::Conflict("stream active")
+        );
+        // Aborting a stale display lease must succeed even while busy.
+        assert_eq!(
+            gate.prepare(&json!({"requestId": id2, "owner": owner_a, "action": "abort"}), || true).unwrap(),
+            PrepareOutcome::Ready
+        );
+    }
+
+    #[test]
+    fn admin_worker_guard_and_deadline_stream_bound_slowloris() {
+        // 1) Verify ConnectionGuard enforces the 16-worker cap and releases on unwind.
+        let workers = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..16 {
+            guards.push(crate::ConnectionGuard::try_acquire(&workers, 16).unwrap());
+        }
+        assert!(crate::ConnectionGuard::try_acquire(&workers, 16).is_none());
+        guards.pop();
+        let workers_panic = workers.clone();
+        assert!(std::panic::catch_unwind(move || {
+            let _g = crate::ConnectionGuard::try_acquire(&workers_panic, 16).unwrap();
+            panic!("simulated admin handler panic");
+        })
+        .is_err());
+        assert_eq!(workers.load(Ordering::Acquire), 15);
+        drop(guards);
+        assert_eq!(workers.load(Ordering::Acquire), 0);
+
+        // 2) Verify DeadlineStream wrapping StreamOwned evicts a 1-byte TLS dripper.
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_pem, key_pem) = crate::bootstrap::windows::new_identity().unwrap();
+        std::fs::write(dir.path().join("host.pem"), &cert_pem).unwrap();
+        std::fs::write(dir.path().join("host-key.pem"), key_pem.as_bytes()).unwrap();
+        let id = crate::identity::Identity::open(dir.path()).unwrap();
+        let tls = id.admin_tls().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(&[0x16, 0x03, 0x01, 0x40, 0x00]);
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(80));
+                if s.write_all(&[0x00]).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (sock, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let deadline_sock = crate::DeadlineStream::new(
+            sock,
+            started + Duration::from_millis(350),
+            Some(Duration::from_secs(4)),
+        );
+        let connection = ServerConnection::new(tls).unwrap();
+        let mut stream = StreamOwned::new(connection, deadline_sock);
+        let mut byte = [0u8; 1];
+        let err = stream.read(&mut byte).unwrap_err();
+        assert!(
+            matches!(err.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock),
+            "expected timeout, got {err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(1200));
+        let _ = client.join();
     }
 }

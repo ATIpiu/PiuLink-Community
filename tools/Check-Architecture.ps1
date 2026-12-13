@@ -201,6 +201,10 @@ $expectedManifests = [ordered]@{
     'piulink-stream-core'    = 'engines/rust/integration/portable/Cargo.toml'
     'piulink-web-host'       = 'engines/rust/web-session/Cargo.toml'
     'piulink-file-transfer'  = 'apps/windows-client/file-transfer/Cargo.toml'
+    'piulink-matte-ui'       = 'crates/piulink-matte-ui/Cargo.toml'
+    'piulink-client-app'     = 'crates/piulink-client-app/Cargo.toml'
+    'piulink-linux-host'     = 'apps/linux-host/rust-host/Cargo.toml'
+    'piulink-restore-bundle' = 'apps/windows-host/restore-bundle/Cargo.toml'
 }
 
 # Each rule entry defines:
@@ -323,6 +327,49 @@ $layerRules = @{
             'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
             'piulink-stream-core', 'piulink-windows-client', 'piulink-linux-sender',
             'tokio', 'windows'
+        )
+    }
+
+    # Shared Matte Glass UI tokens / SVG / i18n / motion leaf crate
+    'piulink-matte-ui' = @{
+        Forbidden = @(
+            'piulink-stream-host', 'piulink-client-engine', 'piulink-tunnel',
+            'piulink-wire', 'piulink-client-core', 'piulink-windows-player',
+            'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
+            'piulink-stream-core', 'piulink-file-transfer', 'piulink-client-app',
+            'piulink-windows-client', 'piulink-linux-host', 'piulink-restore-bundle',
+            'tokio', 'windows', 'windows-sys'
+        )
+    }
+
+    # Shared client application contracts & persistence leaf crate
+    'piulink-client-app' = @{
+        Forbidden = @(
+            'piulink-stream-host', 'piulink-windows-player', 'piulink-macos-capture',
+            'piulink-web-host', 'moonlight-core', 'piulink-stream-core',
+            'piulink-windows-client', 'piulink-linux-host', 'piulink-restore-bundle',
+            'tokio', 'windows', 'windows-sys'
+        )
+    }
+
+    # Pure-Rust Linux host companion & system daemon
+    'piulink-linux-host' = @{
+        Forbidden = @(
+            'piulink-client-engine', 'piulink-windows-player', 'piulink-macos-capture',
+            'moonlight-core', 'piulink-stream-core', 'piulink-windows-client',
+            'piulink-restore-bundle', 'windows', 'windows-sys'
+        )
+    }
+
+    # Standalone pure-Rust WiX CAB restore utility
+    'piulink-restore-bundle' = @{
+        Forbidden = @(
+            'piulink-stream-host', 'piulink-client-engine', 'piulink-tunnel',
+            'piulink-wire', 'piulink-client-core', 'piulink-windows-player',
+            'piulink-macos-capture', 'piulink-web-host', 'moonlight-core',
+            'piulink-stream-core', 'piulink-file-transfer', 'piulink-matte-ui',
+            'piulink-client-app', 'piulink-windows-client', 'piulink-linux-host',
+            'tokio'
         )
     }
 }

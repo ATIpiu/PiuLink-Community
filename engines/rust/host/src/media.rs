@@ -742,6 +742,9 @@ impl Capture {
         if let Some(candidate_origin) = now.checked_sub(delta) {
             if candidate_origin < *origin {
                 *origin = candidate_origin;
+            } else if now.saturating_duration_since(*origin + delta) > Duration::from_millis(150) {
+                // Re-anchor when the upstream source produces fewer frames per second than requested.
+                *origin = candidate_origin;
             }
         }
         Some(origin.checked_add(delta)?.min(now))
@@ -766,7 +769,7 @@ impl Capture {
         deadline: Option<Instant>,
         wake_idle_desktop: bool,
         feeds: Option<&Arc<crate::shared_capture::CaptureFeeds>>,
-        notify_hdr: impl FnOnce(Option<hdr::Metadata>) -> Result<()>,
+        mut notify_hdr: impl FnMut(Option<hdr::Metadata>) -> Result<()>,
     ) -> Result<(Self, crate::input::PointerTarget)> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Dxgi::{
@@ -849,22 +852,15 @@ impl Capture {
             index,
             monitor: desc.Monitor.0 as usize,
         };
-        let mut ordered = Vec::new();
-        for source in sources {
-            if m.encoder == Backend::Nvenc {
-                match source {
-                    DesktopSource::GraphicsCapture { .. } => ordered.push(&native_wgc),
-                    DesktopSource::Duplication { .. } => ordered.push(&native_duplication),
-                    _ => {}
-                }
-            }
-            if !(m.main10 || m.chroma444)
-                || (m.encoder != Backend::Nvenc && !matches!(source, DesktopSource::Gdi { .. }))
-                || (secure_desktop && matches!(source, DesktopSource::Gdi { .. }))
-            {
-                ordered.push(*source);
-            }
-        }
+        let ordered = order_capture_sources(
+            sources,
+            m.encoder,
+            m.main10,
+            m.chroma444,
+            secure_desktop,
+            &native_wgc,
+            &native_duplication,
+        );
         let metadata = hdr.filter(|_| m.main10).map(|desc| {
             hdr::Metadata::from_luminance(
                 desc.MaxLuminance,
@@ -881,8 +877,16 @@ impl Capture {
             m, &encoder_path()?, &ordered, deadline, wake_idle_desktop, secure_desktop, feeds,
         )?;
         eprintln!("Video capture output: {index}");
+        let effective_hdr = if matches!(capture.source, DesktopSource::Gdi { .. }) {
+            if m.control_v13 && metadata.is_some() {
+                let _ = notify_hdr(None);
+            }
+            None
+        } else {
+            metadata
+        };
         capture.output_id = output_id;
-        capture.hdr = metadata;
+        capture.hdr = effective_hdr;
         capture.secure_desktop = secure_desktop;
         Ok((
             capture,
@@ -1024,7 +1028,10 @@ impl Capture {
             monitor,
         } = source
         {
-            ensure!(m.encoder == Backend::Nvenc, "native capture requires NVENC");
+            ensure!(
+                matches!(m.encoder, Backend::Nvenc | Backend::AmdVce),
+                "native capture requires NVENC or AMF"
+            );
             let helper = executable.with_file_name("piulink-dxgi-sdr.exe");
             let shared = if let EncoderInput::Shared(registry) = input {
                 let output = crate::shared_capture::Output { method, index: *index, monitor: *monitor };
@@ -1042,7 +1049,11 @@ impl Capture {
                 Codec::Av1 => "2",
             };
             let mut args = vec![
-                "--nvenc".to_owned(),
+                if m.encoder == Backend::AmdVce {
+                    "--amf".to_owned()
+                } else {
+                    "--nvenc".to_owned()
+                },
                 (*method).to_owned(),
                 index.to_string(),
                 monitor.to_string(),
@@ -1077,7 +1088,7 @@ impl Capture {
                 &env,
                 secure_desktop,
                 shared.as_ref().map(|s| s.publisher.token()),
-                Some(m.encoder_options.nvenc),
+                (m.encoder == Backend::Nvenc).then_some(m.encoder_options.nvenc),
             )?;
             let mut capture = Self::launch_child(child, m, source, None, cursor_visible, secure_desktop)?;
             capture.shared = shared;
@@ -1198,7 +1209,8 @@ impl Capture {
                 .take_stderr()
                 .context("capture metadata unavailable")?,
         );
-        let (tx, frames) = crate::capture_queue::channel(3);
+        let queue_capacity = (m.fps as usize).div_ceil(8).clamp(6, 24);
+        let (tx, frames) = crate::capture_queue::channel(queue_capacity);
         thread::spawn(move || {
             let max = 4092 * (m.packet - 16) - 8;
             loop {
@@ -1452,6 +1464,7 @@ impl Sender {
             }
             for i in 0..count as usize {
                 let packet = &mut self.slab[i * stride..(i + 1) * stride];
+                packet[32..64].fill(0);
                 pl_video_source(
                     (&mut packet[32..64]).try_into()?,
                     self.seq,
@@ -1737,6 +1750,7 @@ pub fn stream(
     let mut capture = None;
     let mut capture_generation = 0;
     let mut first_sent = false;
+    let mut stall_idr_requested = false;
     let mut audio_socket = Some(audio);
     let mut sound = None;
     let mut connected = false;
@@ -2037,7 +2051,7 @@ pub fn stream(
                 }
             }
             if capture_generation != display_generation {
-                capture_recovery.schedule(&live, received_frame + Duration::from_secs(8), true)?;
+                capture_recovery.schedule(&live, Instant::now() + Duration::from_secs(8), true)?;
                 drop(generation_guard);
                 loop_timer.wait_until(Instant::now() + Duration::from_millis(1))?;
                 continue;
@@ -2097,6 +2111,7 @@ pub fn stream(
                     if refresh.pending.is_some() && is_key {
                         refresh.pending.take();
                     }
+                    stall_idr_requested = false;
                     received_frame = Instant::now();
                     continue;
                 }
@@ -2116,7 +2131,18 @@ pub fn stream(
                     if capture.rate_request.is_none()
                         && received_frame.elapsed() >= Duration::from_secs(3)
                     {
-                        refresh.request(mode, capture);
+                        if capture.native_rate() && !stall_idr_requested {
+                            if let Some(pipe) = capture.child.stdin_mut() {
+                                refresh.request_native_idr(pipe);
+                                stall_idr_requested = true;
+                            } else {
+                                refresh.request(mode, capture);
+                            }
+                        } else if !stall_idr_requested
+                            || received_frame.elapsed() >= Duration::from_secs(5)
+                        {
+                            refresh.request(mode, capture);
+                        }
                     }
                     let timeout = Duration::from_secs(if secure_desktop_active() { 15 } else { 10 });
                     ensure!(
@@ -2764,4 +2790,152 @@ mod tests {
             assert!(Mode::negotiate(SDP, None, None, encoder(), invalid).is_err());
         }
     }
+
+    #[test]
+    fn nvenc_main10_and_444_keep_ffmpeg_fallbacks_after_native_sources() {
+        let wgc = DesktopSource::GraphicsCapture {
+            index: 0,
+            color: crate::colorspace::WgcMode::Sdr,
+            monitor: 1,
+        };
+        let ddx = DesktopSource::Duplication {
+            index: 0,
+            scrgb: true,
+            pq: true,
+            monitor: 1,
+        };
+        let gdi = DesktopSource::Gdi {
+            monitor: 1,
+            name: [0u16; 32],
+        };
+        let native_wgc = DesktopSource::Native {
+            method: "wgc-hdr",
+            index: 0,
+            monitor: 1,
+        };
+        let native_ddx = DesktopSource::Native {
+            method: "scrgb-pq",
+            index: 0,
+            monitor: 1,
+        };
+        let ordered = order_capture_sources(
+            &[&wgc, &ddx, &gdi],
+            Backend::Nvenc,
+            true,
+            false,
+            false,
+            &native_wgc,
+            &native_ddx,
+        );
+        assert_eq!(ordered.len(), 4);
+        assert!(matches!(ordered[0], DesktopSource::Native { method: "wgc-hdr", .. }));
+        assert!(matches!(ordered[1], DesktopSource::GraphicsCapture { .. }));
+        assert!(matches!(ordered[2], DesktopSource::Native { method: "scrgb-pq", .. }));
+        assert!(matches!(ordered[3], DesktopSource::Duplication { .. }));
+    }
+
+    #[test]
+    fn encrypted_video_sender_zeroes_reused_slab_headers_across_frames() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let dest = server.local_addr().unwrap();
+        let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let key = [0x5Au8; 16];
+        let now = Instant::now();
+        let mut sender = Sender {
+            source: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            timer: crate::network_send::Timer::open().unwrap(),
+            next_frame_start: now,
+            epoch: now,
+            last_presentation: now,
+            seq: 1,
+            frame: 1,
+            cipher: VideoCipher::new(&key).unwrap(),
+            slab: Vec::new(),
+            uso_supported: Some(false),
+        };
+        let selection = Selection {
+            backend: Backend::Nvenc,
+            support: crate::codec_support::CodecSupport::AVC_ONLY,
+        };
+        let mut mode = Mode::negotiate(
+            SDP,
+            None,
+            None,
+            selection,
+            20,
+        )
+        .unwrap();
+        mode.min_fec = 2;
+        let frame1 = EncodedFrame {
+            data: vec![0x33u8; 2048],
+            pts: Some(Duration::ZERO),
+            key: true,
+            recovered: false,
+            skipped_before: 0,
+            native_index: None,
+            rate_ack: None,
+            target_update: None,
+        };
+        let frame2 = EncodedFrame {
+            data: vec![0x44u8; 2048],
+            pts: Some(Duration::from_millis(16)),
+            key: false,
+            recovered: false,
+            skipped_before: 0,
+            native_index: None,
+            rate_ack: None,
+            target_update: None,
+        };
+        sender.send(&client_sock, dest, &frame1, Some(now), mode).unwrap();
+        sender.send(&client_sock, dest, &frame2, Some(now + Duration::from_millis(16)), mode).unwrap();
+
+        let verifier = VideoCipher::new(&key).unwrap();
+        let mut frame2_packets = 0usize;
+        let mut buf = [0u8; 2048];
+        while let Ok(n) = server.recv(&mut buf) {
+            assert!(verifier.open(&mut buf[..n]), "AES-GCM decryption failed");
+            let plain = &buf[32..n];
+            let frame_idx = u32::from_le_bytes(plain[20..24].try_into().unwrap());
+            if frame_idx == 2 {
+                frame2_packets += 1;
+                assert_eq!(plain[0], 0x90);
+                assert_eq!(plain[1], 0, "RTP PT/Marker byte leaked stale ciphertext");
+                assert_eq!(&plain[8..16], &[0u8; 8], "RTP SSRC/extension leaked stale ciphertext");
+                assert_eq!(plain[25], 0, "NV_VIDEO_PACKET.reserved leaked stale ciphertext");
+            }
+            if frame2_packets >= 4 {
+                break;
+            }
+        }
+        assert!(frame2_packets >= 4);
+    }
+}
+
+fn order_capture_sources<'a>(
+    sources: &[&'a DesktopSource],
+    encoder: Backend,
+    main10: bool,
+    chroma444: bool,
+    secure_desktop: bool,
+    native_wgc: &'a DesktopSource,
+    native_duplication: &'a DesktopSource,
+) -> Vec<&'a DesktopSource> {
+    let mut ordered = Vec::new();
+    for source in sources {
+        if encoder == Backend::Nvenc || (encoder == Backend::AmdVce && !chroma444) {
+            match source {
+                DesktopSource::GraphicsCapture { .. } => ordered.push(native_wgc),
+                DesktopSource::Duplication { .. } => ordered.push(native_duplication),
+                _ => {}
+            }
+        }
+        if !(main10 || chroma444)
+            || !matches!(source, DesktopSource::Gdi { .. })
+            || (secure_desktop && matches!(source, DesktopSource::Gdi { .. }))
+        {
+            ordered.push(*source);
+        }
+    }
+    ordered
 }

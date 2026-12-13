@@ -14,6 +14,7 @@ use crate::{
     input::Input,
     listener::HostAddress,
     microphone, network, paired_clients,
+    peer_limit::PeerLimiter,
     session::{DisplaySwitchError, LaunchApplication, Preparation, SessionDisplay, Sessions},
     transfer::{self, Receiver, SendEndpoint, SendTarget, TransferIdentity},
     virtual_displays::VirtualDisplays,
@@ -55,6 +56,8 @@ const HELP: &str =
 const GUARDIAN_POLL: Duration = Duration::from_millis(250);
 const DESKTOP_ART: &[u8] = include_bytes!("../../../host/assets/desktop.png");
 const MAX_CLIENTS: usize = 48;
+// One peer may not hold more than a sixth of the shared connection slots.
+const MAX_CLIENTS_PER_PEER: usize = 8;
 const MAX_ACCESS_CLIENTS: usize = 8;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(25);
 const REQUEST_LIMIT: usize = 24 * 1024;
@@ -115,6 +118,8 @@ impl std::fmt::Display for RequiredListener {
         })
     }
 }
+
+impl std::error::Error for RequiredListener {}
 
 struct Options {
     profile: PathBuf,
@@ -291,6 +296,7 @@ fn parse_configured_port(config: &str) -> Option<u16> {
     config
         .trim_start_matches('\u{feff}')
         .lines()
+        .rev()
         .find_map(|line| {
             let (key, value) = line.split_once('=')?;
             key.trim()
@@ -514,6 +520,7 @@ pub(crate) fn run() -> Result<()> {
         port: options.port,
         companion_port: options.companion_port,
         connections: AtomicUsize::new(0),
+        peers: PeerLimiter::new(MAX_CLIENTS_PER_PEER),
         access_connections: AtomicUsize::new(0),
         local_display_switch: AtomicBool::new(false),
         revocation_pending: AtomicBool::new(false),
@@ -858,6 +865,7 @@ struct Host {
     port: u16,
     companion_port: u16,
     connections: AtomicUsize,
+    peers: PeerLimiter,
     access_connections: AtomicUsize,
     local_display_switch: AtomicBool,
     revocation_pending: AtomicBool,
@@ -975,7 +983,7 @@ impl FileTransfers {
 struct FileSendRequest {
     peer_id: String,
     path: PathBuf,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::displays::deserialize_null_default")]
     directory: bool,
 }
 
@@ -1104,12 +1112,18 @@ impl AccessState {
     fn can_prepare(&mut self, request: Uuid, channel: Channel, display: u32) -> bool {
         self.expire();
         self.pending_display.as_ref().is_none_or(|lease| {
-            lease.request == request && lease.display == display && lease.matches_channel(channel)
+            lease.owner == channel.owner
+                || (lease.request == request
+                    && lease.display == display
+                    && lease.matches_channel(channel))
         })
     }
 
     fn prepare(&mut self, request: Uuid, channel: Channel, display: u32) {
-        if self.pending_display.is_some() {
+        self.expire();
+        if self.pending_display.as_ref().is_some_and(|lease| {
+            lease.request == request && lease.display == display && lease.matches_channel(channel)
+        }) {
             return;
         }
         self.pending_display = Some(DisplayLease {
@@ -2440,6 +2454,19 @@ impl Host {
     }
 
     fn accept(self: &Arc<Self>, stream: TcpStream, protocol: Protocol) {
+        // Relayed companion connections all arrive from the local tunnel endpoint.
+        let peer_slot = if protocol == Protocol::TunnelCompanion {
+            None
+        } else {
+            let Some(slot) = stream
+                .peer_addr()
+                .ok()
+                .and_then(|peer| self.peers.try_acquire(peer.ip()))
+            else {
+                return;
+            };
+            Some(slot)
+        };
         if self.connections.fetch_add(1, Ordering::Acquire) >= MAX_CLIENTS {
             self.connections.fetch_sub(1, Ordering::Release);
             return;
@@ -2448,6 +2475,7 @@ impl Host {
         let _ = thread::Builder::new()
             .name("piulink-host-http".into())
             .spawn(move || {
+                let _peer_slot = peer_slot;
                 if let Err(error) = connection.0.serve(stream, protocol) {
                     eprintln!("PiuLink {protocol:?} connection closed: {error}");
                 }
@@ -2826,7 +2854,7 @@ impl Host {
             ("POST", "/v1/displays/select") => {
                 drop(access);
                 self.sessions.drain_stopping();
-                if self.sessions.busy() {
+                if !self.sessions.can_prepare_for(certificate) {
                     return Ok((409, json!({"error": "stream_active", "retrySamePermit": protected})));
                 }
                 let inventory = match self.capture_inventory() {
@@ -2844,7 +2872,7 @@ impl Host {
                 if !self.admitted(certificate)? {
                     return Ok((403, json!({"error": "device_authorization_required"})));
                 }
-                if self.sessions.busy() {
+                if !self.sessions.can_prepare_for(certificate) {
                     return Ok((409, json!({"error": "stream_active", "retrySamePermit": protected})));
                 }
                 if !access.can_prepare(prepared.request, channel, prepared.display) {
@@ -4562,7 +4590,7 @@ mod tests {
         assert_eq!(access.launch_display(None, other_remote, false), Some(None));
         assert_eq!(access.launch_display(None, other_owner, true), None);
         assert_eq!(access.launch_display(None, other_local, false), None);
-        assert!(!access.can_prepare(request, channel, 13));
+        assert!(access.can_prepare(request, channel, 13));
         assert!(!access.can_prepare(unrelated_request, other_owner, 13));
         assert!(!access.abort(request, other_owner));
         assert_eq!(access.consume(request, other_remote), None);
@@ -4587,6 +4615,40 @@ mod tests {
         access.prepare(unrelated_request, other_owner, 13);
         assert!(access.abort(unrelated_request, other_owner));
         assert!(access.pending_display.is_none());
+    }
+
+    #[test]
+    fn same_owner_can_supersede_stale_pending_display_lease_while_other_owner_is_blocked() {
+        let address = network::loopback_v4();
+        let owner_a = observed_channel(b"owner-a", address, address, Protocol::Companion);
+        let owner_b = observed_channel(b"owner-b", address, address, Protocol::Companion);
+        let first_request = Uuid::new_v4();
+        let retry_request = Uuid::new_v4();
+        let other_request = Uuid::new_v4();
+        let mut access = AccessState::default();
+
+        assert!(access.can_prepare(first_request, owner_a, 12));
+        access.prepare(first_request, owner_a, 12);
+
+        // A different owner must still be blocked with 409 display_preparing.
+        assert!(!access.can_prepare(other_request, owner_b, 12));
+
+        // The same owner can supersede its own stale pending lease with a new requestId/display.
+        assert!(access.can_prepare(retry_request, owner_a, 13));
+        access.prepare(retry_request, owner_a, 13);
+
+        // The old lease is replaced and cannot be consumed; the new lease succeeds.
+        assert_eq!(access.consume(first_request, owner_a), None);
+        assert!(!access.can_prepare(other_request, owner_b, 13));
+        assert_eq!(
+            access.consume(retry_request, owner_a),
+            Some(Preparation {
+                request: retry_request,
+                channel: owner_a,
+                display: 13,
+            })
+        );
+        assert!(access.can_prepare(other_request, owner_b, 13));
     }
 
     #[test]
@@ -4786,6 +4848,7 @@ mod tests {
             port: LEGACY_GAMESTREAM_PORT,
             companion_port: COMPANION_PORT,
             connections: AtomicUsize::new(0),
+            peers: PeerLimiter::new(MAX_CLIENTS_PER_PEER),
             access_connections: AtomicUsize::new(0),
             local_display_switch: AtomicBool::new(false),
             revocation_pending: AtomicBool::new(false),
@@ -5730,7 +5793,20 @@ mod tests {
             .unwrap();
         drop(identity);
 
-        let identity = prepare_profile(&host_profile).unwrap();
+        let mut identity = None;
+        for _ in 0..20 {
+            match prepare_profile(&host_profile) {
+                Ok(reopened) => {
+                    identity = Some(reopened);
+                    break;
+                }
+                Err(err) if err.to_string().contains("os error 35") => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(err) => panic!("prepare_profile failed: {err:#}"),
+            }
+        }
+        let identity = identity.expect("reopen host profile after dropping identity");
         assert_eq!(
             identity.tls_for_mode(false).unwrap().1,
             [legacy_cert.clone()]
@@ -5951,5 +6027,13 @@ mod tests {
         );
         assert_eq!(fs::read(profile.join("host.pem")).unwrap(), b"partial");
         assert!(!profile.join("host-key.pem").try_exists().unwrap());
+    }
+
+    #[test]
+    fn parse_configured_port_uses_last_valid_entry() {
+        assert_eq!(
+            parse_configured_port("port = 49100\nport = 49989\n"),
+            Some(49989)
+        );
     }
 }

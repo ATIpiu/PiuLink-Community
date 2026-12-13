@@ -75,7 +75,8 @@ impl VirtualFileCancelSignal {
         }
         if let Ok(slot) = self.wake_target.lock() {
             if let Some(shared) = slot.as_ref() {
-                let _guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                let mut st = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                st.closed = true;
                 shared.1.notify_all();
             }
         }
@@ -368,7 +369,9 @@ impl VirtualFileStream {
                 continue;
             }
 
-            if self.cancel_signal.is_cancelled() || st.closed {
+            // Recheck cancellation/closed under the mutex immediately before waiting so
+            // `VirtualFileCancelSignal::trigger()` can never lose a wakeup.
+            if st.closed || self.cancel_signal.is_cancelled() {
                 return Err(VirtualFileError::Cancelled {
                     file_index: self.file_index,
                 });
@@ -524,11 +527,16 @@ fn prefetch_loop(
                 }
             }
             Err(err) => {
-                if matches!(err, VirtualFileError::Cancelled { .. }) {
-                    cancel_signal.trigger();
+                let is_cancelled = matches!(err, VirtualFileError::Cancelled { .. });
+                if is_cancelled {
+                    st.closed = true;
                 }
                 st.terminal_error = Some(err);
                 cvar.notify_all();
+                drop(st);
+                if is_cancelled {
+                    cancel_signal.trigger();
+                }
                 return;
             }
         }
@@ -562,4 +570,77 @@ fn ingest_chunk(
         st.upstream_eof = true;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    };
+    use std::time::{Duration, Instant};
+
+    struct BlockingReader {
+        entered: Arc<Barrier>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl RangeReader for BlockingReader {
+        fn read_range(
+            &self,
+            file_index: usize,
+            _offset: u64,
+            _length: usize,
+        ) -> Result<Vec<u8>, VirtualFileError> {
+            self.entered.wait();
+            while !self.cancelled.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(VirtualFileError::Cancelled { file_index })
+        }
+
+        fn cancel(&self, _file_index: usize) {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn concurrent_cancel_trigger_never_loses_condvar_wakeup_or_deadlocks() {
+        for _ in 0..64 {
+            let entered = Arc::new(Barrier::new(2));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let reader: Arc<dyn RangeReader> = Arc::new(BlockingReader {
+                entered: Arc::clone(&entered),
+                cancelled: Arc::clone(&cancelled),
+            });
+            let descriptor = VirtualFileDescriptor {
+                name: "sample.bin".to_string(),
+                size: 1024 * 1024,
+                mime_type: None,
+                modified_unix_secs: None,
+            };
+            let stream = VirtualFileStream::new(0, descriptor, reader);
+            let cancel_signal = stream.cancel_signal();
+
+            let cancel_thread = std::thread::spawn(move || {
+                // Synchronize with prefetcher entering read_range, then race trigger() against read_into() waiting.
+                entered.wait();
+                cancel_signal.trigger();
+            });
+
+            let started = Instant::now();
+            let mut buf = [0u8; 4096];
+            let err = stream.read_into(&mut buf).unwrap_err();
+            assert!(
+                matches!(err, VirtualFileError::Cancelled { file_index: 0 }),
+                "expected Cancelled, got {err:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "read_into took too long after cancel (possible lost wakeup)"
+            );
+            cancel_thread.join().unwrap();
+        }
+    }
 }

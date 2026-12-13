@@ -278,6 +278,7 @@ public abstract class VirtualControllerElement extends View {
                 return true;
             }
             case MotionEvent.ACTION_CANCEL:
+            case MotionEvent.ACTION_POINTER_UP:
             case MotionEvent.ACTION_UP: {
                 actionCancel();
                 return true;

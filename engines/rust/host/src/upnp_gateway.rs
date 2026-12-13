@@ -163,6 +163,13 @@ pub fn description_url(packet: &[u8], responder: IpAddr) -> Result<Uri> {
     validated_uri(std::str::from_utf8(location.value)?.trim(), responder)
 }
 
+fn is_transient_ssdp_recv_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::Interrupted | ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
+    ) || error.raw_os_error() == Some(10040)
+}
+
 impl Gateway {
     pub fn discover(agent: &Agent, source: Ipv4Addr, target: SocketAddrV4) -> Result<Self> {
         let socket = UdpSocket::bind((source, 0))?;
@@ -182,7 +189,7 @@ impl Gateway {
             socket.set_read_timeout(Some(timeout))?;
             let (read, responder) = match socket.recv_from(&mut packet) {
                 Ok(response) => response,
-                Err(error) if matches!(error.kind(), ErrorKind::Interrupted) => continue,
+                Err(error) if is_transient_ssdp_recv_error(&error) => continue,
                 Err(error) => return Err(error).context("UPnP gateway discovery"),
             };
             let SocketAddr::V4(responder) = responder else {
@@ -368,5 +375,19 @@ mod tests {
         assert!(description_url(duplicate, responder).is_err());
         let different = b"HTTP/1.1 200 OK\r\nLocation: http://192.0.2.3/x\r\n\r\n";
         assert!(description_url(different, responder).is_err());
+    }
+
+    #[test]
+    fn ssdp_transient_recv_error_classifier_covers_icmp_and_msgsize() {
+        for kind in [
+            ErrorKind::Interrupted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionRefused,
+        ] {
+            assert!(is_transient_ssdp_recv_error(&std::io::Error::from(kind)));
+        }
+        assert!(is_transient_ssdp_recv_error(&std::io::Error::from_raw_os_error(10040)));
+        assert!(!is_transient_ssdp_recv_error(&std::io::Error::from(ErrorKind::TimedOut)));
+        assert!(!is_transient_ssdp_recv_error(&std::io::Error::from(ErrorKind::WouldBlock)));
     }
 }

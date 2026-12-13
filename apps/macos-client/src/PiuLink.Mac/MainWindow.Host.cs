@@ -332,6 +332,9 @@ public sealed partial class MainWindow
             if (!closed)
             {
                 pairedDevices.ItemsSource = devices;
+                await UpdateSessionAsync();
+                await refreshInvites();
+                await refreshFiles();
                 RefreshHostState();
             }
             return true;
@@ -343,6 +346,9 @@ public sealed partial class MainWindow
             if (!closed)
             {
                 pairedDevices.ItemsSource = devices;
+                await UpdateSessionAsync();
+                await refreshInvites();
+                await refreshFiles();
                 RefreshHostState();
             }
             return true;

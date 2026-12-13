@@ -80,7 +80,8 @@ public sealed partial class MainWindow
             h.Id, Name = h.DisplayName, h.Remark, h.Address, h.PreferredRouteId, Recent = h.LastConnectedAt.HasValue,
             AuthorizationRequired = h.AppAuthorizationRequired, Invite = h.InviteLink != null,
             CanDisconnectP2p = MacHostInvites(h).Any(IsP2pInvite),
-            MacAddress = h.MacAddress ?? ""
+            MacAddress = h.MacAddress ?? "",
+            HasUnlockCredential = OperatingSystem.IsMacOS() && PiuLink.Client.Core.Storage.UnlockCredentialStore.HasBoundMac(h.Id),
         };
         var currentStatus = status.Text ?? "";
         var profile = host?.StreamSettings ?? StreamProfile.Default;
@@ -153,6 +154,8 @@ public sealed partial class MainWindow
                 HasOffered = HasOfferedUpdate,
                 OfferedVersion = OfferedUpdateVersion,
                 PreviousInstaller = PreviousInstallerName,
+                HasPreparedUpdate,
+                PreparedUpdatePath = preparedUpdatePath ?? "",
             },
             LiveStream = GetLiveStreamSnapshot(),
             HostSummary = readWebHostSummary?.Invoke(),
@@ -533,6 +536,9 @@ public sealed partial class MainWindow
                     if (!IsAppStoreBuild && macWebUpdateButton is { IsEnabled: true } updBtn && !updateInProgress)
                         updBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     return;
+                case "open-update":
+                    if (!IsAppStoreBuild) OpenPreparedUpdate();
+                    return;
                 case "choose-update-base":
                     if (!IsAppStoreBuild) await ChooseUpdateBaseAsync();
                     return;
@@ -544,6 +550,7 @@ public sealed partial class MainWindow
                     return;
                 case "reset-engine":
                     engine.Text = DesktopPlatform.FindEngine();
+                    SaveCustomEnginePath(null);
                     status.Text = "已恢复默认接收器路径。";
                     return;
                 case "refresh-displays":
@@ -730,6 +737,7 @@ public sealed partial class MainWindow
                     await RunWebFormAsync(async () => { await ReadWebWakeMacAsync(SelectedHost()); });
                     break;
                 case "ssh": OpenWebModal(""); await Run(OpenMacSshAsync); break;
+                case "unlock": OpenWebModal(""); await Run(EditMacUnlockCredentialAsync); break;
                 case "transfer": OpenWebModal(""); await Run(() => OpenClientFileSender()); break;
                 case "transfer-folder": OpenWebModal(""); await Run(() => OpenClientFileSender(directory: true)); break;
                 case "disconnect-p2p": OpenWebModal(""); await Run(() => DisconnectMacHostTunnelsAsync(SelectedHost())); break;
@@ -949,7 +957,10 @@ public sealed partial class MainWindow
             SelectHostDisplay(displayIdProp.GetString());
         if (draft.TryGetProperty("enginePath", out var engineProp) && engineProp.ValueKind == JsonValueKind.String &&
             engineProp.GetString() is { Length: <= 1024 } engineText)
+        {
             engine.Text = engineText.Trim();
+            SaveCustomEnginePath(engine.Text);
+        }
         next.Validate();
         ApplyStreamSettings(next);
         var nextExtras = currentExtras with

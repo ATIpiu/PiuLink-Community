@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- PiuLink Matte Glass Dark Frosted Palette -->
+    <color name="piulink_background">#101B20</color>
+    <color name="piulink_rail">#142228</color>
+    <color name="piulink_surface">#1A2A32</color>
+    <color name="piulink_surface_secondary">#22343C</color>
+    <color name="piulink_surface_pressed">#2C434D</color>
+    <color name="piulink_text_primary">#EFF5F5</color>
+    <color name="piulink_text_secondary">#B2C0C4</color>
+    <color name="piulink_blue">#90C3CD</color>
+    <color name="piulink_blue_pressed">#A5D5DF</color>
+    <color name="piulink_blue_soft">#1F363E</color>
+    <color name="piulink_purple">#88B8C3</color>
+    <color name="piulink_success">#8AD1AE</color>
+    <color name="piulink_warning">#E6BE7A</color>
+    <color name="piulink_danger">#F2AAA2</color>
+    <color name="piulink_danger_fill">#3D2426</color>
+    <color name="piulink_danger_rim">#47F2AAA2</color>
+    <color name="piulink_divider">#1FFFFFFF</color>
+    <color name="piulink_focus">#A5D5DF</color>
+    <color name="piulink_on_accent">#102B32</color>
+    <color name="home_desktop_text">@color/piulink_on_accent</color>
+    <color name="piulink_overlay">#B80B1317</color>
+
+    <!-- Semantic Home & Matte Glass Dark Tokens -->
+    <color name="home_canvas">@color/piulink_background</color>
+    <color name="home_ink">@color/piulink_text_primary</color>
+    <color name="home_muted">@color/piulink_text_secondary</color>
+    <color name="home_line">@color/piulink_divider</color>
+    <color name="home_device_start">#22343C</color>
+    <color name="home_device_end">#1C2C34</color>
+    <color name="home_device_action">@color/piulink_blue</color>
+    <color name="home_device_online">@color/piulink_success</color>
+
+    <color name="airbuddy_glass_top">#22343C</color>
+    <color name="airbuddy_glass_bottom">#1A2A32</color>
+    <color name="airbuddy_glass_rim">#29FFFFFF</color>
+    <color name="airbuddy_glass_rim_strong">#3DFFFFFF</color>
+    <color name="airbuddy_glass_rim_subtle">#1AFFFFFF</color>
+    <color name="airbuddy_input_fill">#101B20</color>
+    <color name="airbuddy_input_rim">#29FFFFFF</color>
+    <color name="airbuddy_inner_divider">#1FFFFFFF</color>
+    <color name="airbuddy_switch_off">#2D434B</color>
+    <color name="airbuddy_switch_off_disabled">#802D434B</color>
+    <color name="airbuddy_switch_on_disabled">#668AD1AE</color>
+    <color name="airbuddy_mode_track">#1C2C34</color>
+    <color name="airbuddy_online_badge_bg">#298AD1AE</color>
+    <color name="airbuddy_online_badge_rim">#478AD1AE</color>
+    <color name="airbuddy_pair_badge_bg">#29E6BE7A</color>
+    <color name="airbuddy_pair_badge_rim">#47E6BE7A</color>
+    <color name="airbuddy_offline_badge_bg">#29F2AAA2</color>
+    <color name="airbuddy_offline_badge_rim">#47F2AAA2</color>
+    <color name="airbuddy_neutral_badge_bg">#1FFFFFFF</color>
+    <color name="airbuddy_neutral_badge_rim">#29FFFFFF</color>
+    <color name="airbuddy_stream_card">#EC101B20</color>
+    <color name="airbuddy_stream_card_deep">#F20B1317</color>
+</resources>

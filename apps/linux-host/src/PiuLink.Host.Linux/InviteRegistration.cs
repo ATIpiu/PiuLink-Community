@@ -18,9 +18,16 @@ internal sealed class InviteRegistration(string directory, HostState state)
 
     internal string GetService()
     {
-        try { return HostInvite.NormalizeService(File.ReadAllText(ServicePath).Trim()); }
-        catch (FileNotFoundException) { return HostInvite.Base; }
-        catch (DirectoryNotFoundException) { return HostInvite.Base; }
+        try
+        {
+            var text = File.ReadAllText(ServicePath).Trim();
+            return text.Length == 0 ? HostInvite.Base : HostInvite.NormalizeService(text);
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException or IOException
+            or ArgumentException or FormatException or InvalidOperationException)
+        {
+            return HostInvite.Base;
+        }
     }
 
     internal string SetService(string service)

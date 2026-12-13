@@ -19,6 +19,7 @@ fn display_reconfiguration_can_stop_only_a_ready_stream_and_only_once() {
     control.publish_displays(vec![Display {
         device_id: DISPLAY_ID.into(),
         name: "测试屏幕".into(),
+        ..Display::default()
     }]);
     assert!(control.take_displays().is_none());
     control.set_ready(true);

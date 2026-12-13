@@ -46,6 +46,23 @@ internal static class MacPairedRouteRecoveryTests
             throw new InvalidOperationException("Expected exactly one Bonjour recovery and verification of the new port.");
         Console.WriteLine("PASS Mac recovers a changed Bonjour port only after validating the same paired host");
 
+        var samePortNewIp = new HostEndpoint("192.0.2.77", old.Port);
+        var dhcpAttempted = new List<HostEndpoint>();
+        var dhcpRecovered = await MacPairedRouteRecovery.ResolveAsync(host with { PairedHostId = pairedId }, old, LegacyBinding,
+            _ => Task.FromResult<IReadOnlyList<HostEndpoint>>([old, samePortNewIp]),
+            (endpoint, expectedId, hostKey, _) =>
+            {
+                dhcpAttempted.Add(endpoint);
+                if (expectedId != pairedId || hostKey is not null) throw new InvalidOperationException("Expected paired identity for DHCP recovery.");
+                return endpoint == old
+                    ? Task.FromException<Guid>(new HttpRequestException(HttpRequestError.ConnectionError, "Fixture socket refused",
+                        new SocketException((int)SocketError.ConnectionRefused)))
+                    : Task.FromResult(pairedId);
+            }, token);
+        if (dhcpRecovered != (samePortNewIp, pairedId) || !dhcpAttempted.SequenceEqual([old, samePortNewIp]))
+            throw new InvalidOperationException("Expected Bonjour recovery to probe a LAN DHCP IP change on the same port.");
+        Console.WriteLine("PASS Mac recovers a same-port LAN DHCP IP change via Bonjour");
+
         var stalePair = await MacPairedRouteRecovery.ResolveAsync(host with { PairedHostId = pairedId }, old, LegacyBinding,
             Browse, (_, _, _, _) => Task.FromException<Guid>(new AuthenticationException("Changed existing certificate")), token);
         if (stalePair != (old, null) || scans != 1)

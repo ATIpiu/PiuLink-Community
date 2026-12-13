@@ -418,7 +418,68 @@ fn sample_shared_frame(
     Ok(false)
 }
 
+enum NativeEncoder {
+    Nvenc(Encoder),
+    Amf(super::amf::Encoder),
+}
+
+impl NativeEncoder {
+    fn open(texture: &ID3D11Texture2D, settings: &Settings, use_amf: bool) -> Result<Self> {
+        if use_amf {
+            Ok(Self::Amf(super::amf::Encoder::open(texture, settings)?))
+        } else {
+            Ok(Self::Nvenc(Encoder::open(texture, settings)?))
+        }
+    }
+
+    fn set_rate(&mut self, change: RateChange) -> bool {
+        match self {
+            Self::Nvenc(e) => e.set_rate(change),
+            Self::Amf(e) => e.set_rate(change),
+        }
+    }
+
+    fn target_kbps(&self) -> u32 {
+        match self {
+            Self::Nvenc(e) => e.target_kbps(),
+            Self::Amf(e) => e.target_kbps(),
+        }
+    }
+
+    fn can_force_idr(&self, frame: u64, minimum_gap: u64) -> bool {
+        match self {
+            Self::Nvenc(e) => e.can_force_idr(frame, minimum_gap),
+            Self::Amf(e) => e.can_force_idr(frame, minimum_gap),
+        }
+    }
+
+    fn invalidate(&mut self, first: u64, last: u64) -> Option<bool> {
+        match self {
+            Self::Nvenc(e) => e.invalidate(first, last),
+            Self::Amf(e) => e.invalidate(first, last),
+        }
+    }
+
+    fn observe(&mut self, bytes: usize, qp: u32, idr: bool) -> Option<u32> {
+        match self {
+            Self::Nvenc(e) => e.observe(bytes, qp, idr),
+            Self::Amf(e) => e.observe(bytes, qp, idr),
+        }
+    }
+
+    fn encode(&mut self, frame: u64, idr: bool) -> Result<(Vec<u8>, bool, u32)> {
+        match self {
+            Self::Nvenc(e) => e.encode(frame, idr),
+            Self::Amf(e) => e.encode(frame, idr),
+        }
+    }
+}
+
 pub fn stream(args: &[String]) -> Result<()> {
+    stream_with_backend(args, false)
+}
+
+pub fn stream_with_backend(args: &[String], use_amf: bool) -> Result<()> {
     let adaptive = args.last().is_some_and(|s| s == "--adaptive");
     let args = if adaptive {
         &args[..args.len() - 1]
@@ -469,11 +530,13 @@ pub fn stream(args: &[String]) -> Result<()> {
             && (0..=if main10 { 5 } else { 3 }).contains(&csc),
         "invalid native desktop parameters"
     );
-    let driver = mini_nvcodec::require_nvenc().context("loading NVIDIA driver")?;
-    ensure!(
-        mini_nvcodec::NvencApiVersion::V13_0.supported_by(driver.max_supported_version),
-        "driver needs compatibility encoder"
-    );
+    if !use_amf {
+        let driver = mini_nvcodec::require_nvenc().context("loading NVIDIA driver")?;
+        ensure!(
+            mini_nvcodec::NvencApiVersion::V13_0.supported_by(driver.max_supported_version),
+            "driver needs compatibility encoder"
+        );
+    }
     let mut output = crate::capture_topology::open_checked(index, monitor)?;
     let (white, rotation) = conversion_input(source, &output.desc)?;
     let initial_bounds = super::capture::monitor_rect(output.desc.Monitor)?;
@@ -529,7 +592,7 @@ pub fn stream(args: &[String]) -> Result<()> {
             reader.textures(), settings.width, settings.height, color, white, rotation, Some(&surface),
         )?,
     };
-    let mut encoder = Encoder::open(&surface, &settings)?;
+    let mut encoder = NativeEncoder::open(&surface, &settings, use_amf)?;
     if adaptive {
         ensure!(
             encoder.set_rate(RateChange::Enable),

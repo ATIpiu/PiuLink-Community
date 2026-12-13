@@ -12,7 +12,7 @@ use std::{
 };
 
 const CAPACITY: usize = 4;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TTL: Duration = Duration::from_secs(2);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(4);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
@@ -427,10 +427,13 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Mutex};
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn reports_locked_or_unavailable_preview_without_enabling_creation() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().unwrap();
         let helper = root.path().join("PiuLinkVirtualDisplay");
         for (json, expected) in [
@@ -467,6 +470,7 @@ pub(crate) mod tests {
 
     #[test]
     fn lifecycle_is_local_opt_in_bounded_and_releases_only_owned_displays() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().unwrap();
         let mut disabled = fixture(root.path(), false);
         assert!(!disabled.available());
@@ -513,6 +517,7 @@ pub(crate) mod tests {
 
     #[test]
     fn session_release_preserves_local_outputs_and_another_instances_ownership() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().unwrap();
         let mut displays = fixture(root.path(), true);
         let session = Arc::new(AtomicBool::new(false));
@@ -544,6 +549,7 @@ pub(crate) mod tests {
 
     #[test]
     fn verified_multi_mode_is_bound_to_its_session_with_single_mode_fallback() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().unwrap();
         let mut displays = fixture(root.path(), true);
         let helper = root.path().join("PiuLinkVirtualDisplay");
@@ -571,6 +577,7 @@ pub(crate) mod tests {
 
     #[test]
     fn duplicate_or_invalid_helper_output_cannot_register_a_display() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().unwrap();
         let mut displays = fixture(root.path(), true);
         displays.create(1280, 720, 60).unwrap();

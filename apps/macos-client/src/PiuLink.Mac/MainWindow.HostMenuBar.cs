@@ -80,10 +80,13 @@ public sealed partial class MainWindow
 
     protected override void OnClosing(WindowClosingEventArgs e)
     {
+        if (ShouldHideMacWindow(macMenuBarReady, e.CloseReason, e.IsProgrammatic))
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
         base.OnClosing(e);
-        if (e.Cancel || !ShouldHideMacWindow(macMenuBarReady, e.CloseReason, e.IsProgrammatic)) return;
-        e.Cancel = true;
-        Hide();
     }
 
     private sealed class HostMenuBar : IDisposable
@@ -246,7 +249,10 @@ public sealed partial class MainWindow
             if (state.SessionKnown && state.Session is null) return true;
             Guid? sessionId = state.Session?.Id;
             RevealHost();
-            bool approved = await owner.ConfirmHostActionAsync(action, "此操作会停止主机并断开当前串流。", action);
+            string message = state.Session is not null
+                ? "此操作会停止主机并断开当前串流。"
+                : "主机状态仍在同步，确认要停止主机吗？";
+            bool approved = await owner.ConfirmHostActionAsync(action, message, action);
             return approved && !disposed && state.Running && state.CanStop &&
                 (state.Session is null || state.Session.Id == sessionId);
         }

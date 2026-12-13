@@ -357,4 +357,10 @@ public final class LogActivity extends ThemedActivity {
     }
 
     private void clearLogs() { readPage(0, true); }
+
+    @Override
+    public void finish() {
+        super.finish();
+        com.limelight.piulink.PiuLinkTransitions.applyBack(this);
+    }
 }

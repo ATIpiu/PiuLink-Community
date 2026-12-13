@@ -3,9 +3,18 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"net"
 	"time"
 )
+
+func allowSTUNPeer(counts map[string]int, ipKey string) bool {
+	c, seen := counts[ipKey]
+	if !seen && len(counts) >= 2048 {
+		return false
+	}
+	return c < 60
+}
 
 // A Binding-only dual-stack STUN responder. No allocations, permissions or TURN channels.
 func serveSTUN(conn *net.UDPConn) {
@@ -16,7 +25,11 @@ func serveSTUN(conn *net.UDPConn) {
 	for {
 		n, peer, err := conn.ReadFromUDP(buf[:])
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+			continue
 		}
 		if n < 20 || n >= len(buf) || n%4 != 0 || binary.BigEndian.Uint16(buf[:2]) != 1 || int(binary.BigEndian.Uint16(buf[2:4])) != n-20 || !bytes.Equal(buf[4:8], cookie) {
 			continue
@@ -27,7 +40,7 @@ func serveSTUN(conn *net.UDPConn) {
 			next = now.Add(time.Second)
 		}
 		ipKey := peer.IP.String()
-		if len(counts) >= 2048 || counts[ipKey] >= 60 {
+		if !allowSTUNPeer(counts, ipKey) {
 			continue
 		}
 		var out [44]byte

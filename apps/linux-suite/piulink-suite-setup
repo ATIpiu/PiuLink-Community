@@ -6,10 +6,13 @@ if [[ ${1:-} == --terminal ]]; then
     trap 'status=$?; echo; read -r -p "按回车关闭窗口 " _ || true; exit "$status"' EXIT
 fi
 . /etc/os-release
-if [[ $ID != ubuntu || $VERSION_ID != 26.04 || $(uname -m) != x86_64 ]]; then
-    echo 'PiuLink Linux 整合版的组件安装需要 Ubuntu 26.04 x64。' >&2
-    exit 1
-fi
+case "$ID:$VERSION_ID:$(uname -m)" in
+    ubuntu:26.04:x86_64|ubuntu:26.10:x86_64) ;;
+    *)
+        echo 'PiuLink Linux 整合版的组件安装需要 Ubuntu 26.04 或 26.10 x64。' >&2
+        exit 1
+        ;;
+esac
 base=${XDG_DATA_HOME:-$HOME/.local/share}/piulink-linux
 mkdir -p "$base/runtime" "$base/downloads"
 exec 8>"$base/downloads/suite-setup.lock"

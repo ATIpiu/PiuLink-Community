@@ -45,6 +45,7 @@ try {
     }
     Write-Output "PASS documentation: $($documents.Count) entry/index documents and relative link targets."
     & (Join-Path $PSScriptRoot 'Check-Architecture.ps1') -RepoRoot $repo
+    if ($LASTEXITCODE) { throw "Check-Architecture.ps1 failed with exit code $LASTEXITCODE." }
     if ($Build) { Invoke-DotNet @('build', $solution, '-c', $Configuration) }
     if ($Tests) {
         $testProjects = @(

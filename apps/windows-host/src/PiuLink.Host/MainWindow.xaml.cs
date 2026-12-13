@@ -344,12 +344,21 @@ public partial class MainWindow : Window
             _exitRequested = true;
             return IntPtr.Zero;
         }
-        if (msg == WmEndSession && wParam != IntPtr.Zero)
+        if (msg == WmEndSession)
         {
-            RequestUpgradeExit();
+            if (wParam != IntPtr.Zero)
+            {
+                RequestUpgradeExit();
+            }
+            else if (!_exitInProgress)
+            {
+                _exitRequested = false;
+            }
         }
         return IntPtr.Zero;
     }
+
+    private int _sshApprovalInFlight;
 
     private async Task<bool> AuthorizeSshDeviceAsync(SshAuthorizationRequest request, CancellationToken cancellationToken)
     {
@@ -362,19 +371,32 @@ public partial class MainWindow : Window
             if (authorizedStatus.OpenSsh != "已启动") await SshTerminalSetup.SetOpenSshAsync(true);
             return true;
         }
-        var blob = Convert.FromBase64String(key.Split(' ')[1]);
-        var fingerprint = "SHA256:" + Convert.ToBase64String(SHA256.HashData(blob)).TrimEnd('=');
-        var approved = await ShowModelessApprovalDialogAsync(
-            "PiuLink 终端连接",
-            $"手机“{request.DeviceName}”正在请求 SSH 终端连接。\n\n来源：{request.RemoteAddress}\n设备指纹：{fingerprint}\n\n允许后，这部手机可连接当前 Windows 账户的终端。仅在这是你的设备时允许。",
-            cancellationToken);
-        if (!approved || cancellationToken.IsCancellationRequested) return false;
-        var sshStatus = await SshTerminalSetup.ProbeAsync();
-        if (sshStatus.OpenSsh != "已启动") await SshTerminalSetup.SetOpenSshAsync(true);
-        cancellationToken.ThrowIfCancellationRequested();
-        await SshKeyAuthorization.AuthorizeAsync(key, defaults.Username);
-        await _log.WriteAsync($"Authorized SSH device {request.DeviceName} from {request.RemoteAddress} ({fingerprint}). TrustedNetwork={IsTrustedPairingRequest(request.RemoteAddress)}");
-        return true;
+        if (Interlocked.CompareExchange(ref _sshApprovalInFlight, 1, 0) != 0)
+        {
+            return false;
+        }
+        try
+        {
+            var blob = Convert.FromBase64String(key.Split(' ')[1]);
+            var fingerprint = "SHA256:" + Convert.ToBase64String(SHA256.HashData(blob)).TrimEnd('=');
+            using var approvalTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            using var linkedApproval = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, approvalTimeout.Token);
+            var approved = await ShowModelessApprovalDialogAsync(
+                "PiuLink 终端连接",
+                $"手机“{request.DeviceName}”正在请求 SSH 终端连接。\n\n来源：{request.RemoteAddress}\n设备指纹：{fingerprint}\n\n允许后，这部手机可连接当前 Windows 账户的终端。仅在这是你的设备时允许。",
+                linkedApproval.Token);
+            if (!approved || linkedApproval.IsCancellationRequested) return false;
+            var sshStatus = await SshTerminalSetup.ProbeAsync();
+            if (sshStatus.OpenSsh != "已启动") await SshTerminalSetup.SetOpenSshAsync(true);
+            cancellationToken.ThrowIfCancellationRequested();
+            await SshKeyAuthorization.AuthorizeAsync(key, defaults.Username);
+            await _log.WriteAsync($"Authorized SSH device {request.DeviceName} from {request.RemoteAddress} ({fingerprint}). TrustedNetwork={IsTrustedPairingRequest(request.RemoteAddress)}");
+            return true;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _sshApprovalInFlight, 0);
+        }
     }
 
     private Task<FileTransferPairResponse?> PairFileTransferDeviceAsync(FileTransferPairRequest request, CancellationToken cancellationToken)
@@ -1062,20 +1084,7 @@ public partial class MainWindow : Window
         base.OnSourceInitialized(e);
         if (System.Windows.Application.Current is { } app)
         {
-            app.SessionEnding += (_, _) => _exitRequested = true;
-        }
-        if (System.Windows.Interop.HwndSource.FromHwnd(new System.Windows.Interop.WindowInteropHelper(this).Handle) is { } source)
-        {
-            source.AddHook((IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) =>
-            {
-                const int WmQueryEndSession = 0x0011;
-                const int WmEndSession = 0x0016;
-                if (msg == WmQueryEndSession || (msg == WmEndSession && wParam != IntPtr.Zero))
-                {
-                    _exitRequested = true;
-                }
-                return IntPtr.Zero;
-            });
+            app.SessionEnding += (_, _) => RequestUpgradeExit();
         }
     }
 
@@ -1230,31 +1239,35 @@ public partial class MainWindow : Window
         Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\PiuLinkRustStream", "ImagePath", null) as string,
         AppContext.BaseDirectory);
 
+    private static string RunScCommand(string arguments, int timeoutMs)
+    {
+        using var process = Process.Start(new ProcessStartInfo("sc.exe", arguments)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        });
+        if (process is null) return string.Empty;
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(timeoutMs))
+        {
+            try { process.Kill(entireProcessTree: true); } catch { }
+            return string.Empty;
+        }
+        try { Task.WhenAll(stdoutTask, stderrTask).Wait(500); } catch { }
+        return stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
+    }
+
     private static void EnsureRustStreamStartedIfStopped()
     {
         try
         {
             if (!OwnsRustService()) return;
-            using var query = Process.Start(new ProcessStartInfo("sc.exe", "query PiuLinkRustStream")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-            if (query is null) return;
-            var output = query.StandardOutput.ReadToEnd();
-            query.WaitForExit(2000);
+            var output = RunScCommand("query PiuLinkRustStream", 2000);
             if (!output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase)) return;
-
-            using var start = Process.Start(new ProcessStartInfo("sc.exe", "start PiuLinkRustStream")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-            start?.WaitForExit(3500);
+            _ = RunScCommand("start PiuLinkRustStream", 3500);
         }
         catch { }
     }
@@ -1264,49 +1277,18 @@ public partial class MainWindow : Window
         try
         {
             if (!OwnsRustService()) return;
-            using var query = Process.Start(new ProcessStartInfo("sc.exe", "query PiuLinkRustStream")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-            if (query is null) return;
-            var output = query.StandardOutput.ReadToEnd();
-            query.WaitForExit(2000);
+            var output = RunScCommand("query PiuLinkRustStream", 2000);
             if (output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase))
             {
-                using var stop = Process.Start(new ProcessStartInfo("sc.exe", "stop PiuLinkRustStream")
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                });
-                stop?.WaitForExit(5000);
+                _ = RunScCommand("stop PiuLinkRustStream", 5000);
                 for (var attempt = 0; attempt < 16; attempt++)
                 {
-                    using var poll = Process.Start(new ProcessStartInfo("sc.exe", "query PiuLinkRustStream")
-                    {
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                    });
-                    var pollOut = poll?.StandardOutput.ReadToEnd() ?? "";
-                    poll?.WaitForExit(1000);
+                    var pollOut = RunScCommand("query PiuLinkRustStream", 1000);
                     if (pollOut.Contains("STOPPED", StringComparison.OrdinalIgnoreCase)) break;
                     Thread.Sleep(250);
                 }
             }
-            using var start = Process.Start(new ProcessStartInfo("sc.exe", "start PiuLinkRustStream")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-            start?.WaitForExit(3500);
+            _ = RunScCommand("start PiuLinkRustStream", 3500);
         }
         catch { }
     }
@@ -3483,6 +3465,15 @@ public partial class MainWindow : Window
                 $"Elapsed={preparationTimer.ElapsedMilliseconds}ms");
             await RegisterPreparedDisplayLeaseAsync(credential, target, exclusive, cancellationToken);
             return true;
+        }
+        catch (HttpRequestException exception) when (exception.StatusCode == HttpStatusCode.Conflict &&
+            exception.Message.Contains("stream_active", StringComparison.OrdinalIgnoreCase))
+        {
+            var failed = transactionStarted ? DisplayRecoveryJournal.Read() : null;
+            preparationLock?.Dispose(); preparationLock = null;
+            if (failed is not null) await DisplayRecoveryJournal.RestoreAsync(observed: failed);
+            await _log.WriteAsync($"Remote display preparation deferred (409 stream_active): Device={deviceId ?? "automatic"}; Exclusive={exclusive}; {DescribeExceptionForLog(exception)}");
+            return false;
         }
         catch (Exception exception)
         {

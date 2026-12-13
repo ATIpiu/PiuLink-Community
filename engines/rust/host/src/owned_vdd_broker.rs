@@ -1,8 +1,11 @@
 use std::{
+    env,
     ffi::c_void,
+    fs,
     io,
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::Mutex,
     thread,
@@ -41,6 +44,32 @@ const HARDWARE_ID: &str = r"ROOT\MttVDD";
 const FRIENDLY_NAME: &str = "PiuLink Virtual Display";
 const IO_TIMEOUT_MS: u32 = 1_000;
 const REFUSED: [u8; 2] = [1, 0];
+
+fn lease_marker_path() -> PathBuf {
+    let base = env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("PiuLink").join("owned-vdd-lease.marker")
+}
+
+fn update_lease_marker(path: &Path, request: Command, before: DeviceState, after: DeviceState) {
+    match request {
+        Command::Enable if before == DeviceState::Disabled => {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(path, b"1");
+        }
+        Command::Disable => {
+            let _ = fs::remove_file(path);
+        }
+        _ => {}
+    }
+    if matches!(after, DeviceState::Absent | DeviceState::Disabled) {
+        let _ = fs::remove_file(path);
+    }
+}
 
 // An earlier worker may still be completing a system Configuration Manager
 // call when the supervisor switches desktops or restarts that worker.
@@ -435,8 +464,14 @@ impl Server {
             return REFUSED;
         }
         let (device, state) = inspect();
+        let marker = lease_marker_path();
         match request.change_from(state) {
-            Ok(None) => return [0, state as u8],
+            Ok(None) => {
+                if matches!(state, DeviceState::Absent | DeviceState::Disabled) {
+                    let _ = fs::remove_file(&marker);
+                }
+                return [0, state as u8];
+            }
             Ok(Some(enable)) => {
                 let Some(device) = device else { return REFUSED };
                 if !self.peer_is_worker() {
@@ -457,7 +492,9 @@ impl Server {
         }
         // Accept the PnP result and return current observed state. The worker
         // verifies the final settled state independently.
-        [0, inspect().1 as u8]
+        let after = inspect().1;
+        update_lease_marker(&marker, request, state, after);
+        [0, after as u8]
     }
 
     fn exchange(&self) {
@@ -583,5 +620,28 @@ mod tests {
         assert!(needs_startup_recovery(CM_PROB_FAILED_POST_START));
         assert!(!needs_startup_recovery(0));
         assert!(!needs_startup_recovery(CM_PROB_DISABLED));
+    }
+
+    #[test]
+    fn lease_marker_persists_on_enable_and_clears_on_disable_or_absent() {
+        let dir = env::temp_dir().join(format!("piulink-vdd-marker-{}", std::process::id()));
+        let marker = dir.join("owned-vdd-lease.marker");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Enable from Disabled -> Started writes durable lease marker.
+        update_lease_marker(&marker, Command::Enable, DeviceState::Disabled, DeviceState::Started);
+        assert!(marker.exists());
+
+        // Disable removes the marker.
+        update_lease_marker(&marker, Command::Disable, DeviceState::Started, DeviceState::Disabled);
+        assert!(!marker.exists());
+
+        // Re-enable writes marker, then Absent state clears it.
+        update_lease_marker(&marker, Command::Enable, DeviceState::Disabled, DeviceState::Started);
+        assert!(marker.exists());
+        update_lease_marker(&marker, Command::Status, DeviceState::Started, DeviceState::Absent);
+        assert!(!marker.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

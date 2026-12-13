@@ -138,11 +138,25 @@ fn probe_uses_a_plain_tcp_port_and_reports_refusals_as_exit_two() {
     let local = UserData::new();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let body = r#"<root status_code="200"><uniqueid>probe-test</uniqueid></root>"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+        }
+    });
     let connected = json_output(local.run(&["probe", &address, "--json"], None), 0);
     assert_eq!(connected["isReachable"], true);
     assert!(connected["latency"].as_str().unwrap().starts_with("00:00:"));
     assert!(connected["error"].is_null());
-    drop(listener);
+    server.join().unwrap();
 
     let refused = json_output(local.run(&["probe", &address, "--json"], None), 2);
     assert_eq!(refused["isReachable"], false);

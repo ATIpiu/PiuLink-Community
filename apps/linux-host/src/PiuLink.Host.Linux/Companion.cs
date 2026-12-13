@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -11,7 +12,12 @@ namespace PiuLink.Host.Linux;
 internal sealed class Companion(HostState state)
 {
     private const int Port = 48011;
-    private readonly SemaphoreSlim _connections = new(24, 24);
+    internal const int MaxConnections = 24;
+    internal const int MaxConnectionsPerPeer = 6;
+    // Bounds the first byte, TLS handshake and request header before any route runs.
+    private static readonly TimeSpan PreambleTimeout = TimeSpan.FromSeconds(3);
+    private readonly SemaphoreSlim _connections = new(MaxConnections, MaxConnections);
+    private readonly PeerConnectionLimiter _peers = new(MaxConnectionsPerPeer);
     private readonly LinuxMicrophone _microphone = new(state);
     private readonly SshApproval _ssh = new(state);
 
@@ -24,35 +30,66 @@ internal sealed class Companion(HostState state)
         {
             while (!shutdown.IsCancellationRequested)
             {
-                var client = await listener.AcceptTcpClientAsync(shutdown);
-                if (_connections.Wait(0)) _ = ServeAsync(client, shutdown);
-                else client.Dispose();
+                TcpClient client;
+                try
+                {
+                    client = await listener.AcceptTcpClientAsync(shutdown);
+                }
+                catch (SocketException error) when (!shutdown.IsCancellationRequested)
+                {
+                    if (error.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted)
+                        continue;
+                    try { await Task.Delay(250, shutdown); }
+                    catch (OperationCanceledException) { return; }
+                    continue;
+                }
+                if (client.Client.RemoteEndPoint is not IPEndPoint endpoint)
+                {
+                    client.Dispose();
+                    continue;
+                }
+                var peer = PeerConnectionLimiter.Normalize(endpoint.Address);
+                // One peer must not be able to hold every Companion slot with idle sockets.
+                if (!_peers.TryAcquire(peer))
+                {
+                    client.Dispose();
+                    continue;
+                }
+                if (!_connections.Wait(0))
+                {
+                    _peers.Release(peer);
+                    client.Dispose();
+                    continue;
+                }
+                _ = ServeAsync(client, peer, shutdown);
             }
         }
         catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
         finally { listener.Stop(); }
     }
 
-    private async Task ServeAsync(TcpClient client, CancellationToken shutdown)
+    private async Task ServeAsync(TcpClient client, IPAddress peerAddress, CancellationToken shutdown)
     {
         using (client)
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(shutdown))
+        using (var preamble = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))
         {
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            preamble.CancelAfter(PreambleTimeout);
             var token = timeout.Token;
             try
             {
                 var prefix = new byte[1];
-                if (await client.Client.ReceiveAsync(prefix, SocketFlags.Peek, token) == 0) return;
+                if (await client.Client.ReceiveAsync(prefix, SocketFlags.Peek, preamble.Token) == 0) return;
                 var network = client.GetStream();
                 using var certificate = prefix[0] == 22 ? state.LoadCertificate() : null;
                 using var tls = certificate is null ? null : FileTransferTls.Create(network, null, state.IsPaired);
-                if (tls is not null) await FileTransferTls.AcceptAsync(tls, certificate!, token);
+                if (tls is not null) await FileTransferTls.AcceptAsync(tls, certificate!, preamble.Token);
                 var stream = (Stream?)tls ?? network;
                 var address = ((IPEndPoint)client.Client.RemoteEndPoint!).Address;
                 var peer = tls?.RemoteCertificate;
                 var owner = peer is not null && state.IsPaired(peer) ? FileTransferTls.Fingerprint(peer) : null;
-                await RouteAsync(stream, address, owner, token, shutdown);
+                await RouteAsync(stream, address, owner, token, shutdown, preamble.Token);
             }
             catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
             catch (Exception error) when (error is IOException or SocketException or AuthenticationException or
@@ -60,22 +97,27 @@ internal sealed class Companion(HostState state)
             {
                 Console.Error.WriteLine($"Companion connection error: {error.GetType().Name}: {error.Message}");
             }
-            finally { _connections.Release(); }
+            finally
+            {
+                _connections.Release();
+                _peers.Release(peerAddress);
+            }
         }
     }
 
-    private async Task RouteAsync(Stream stream, IPAddress address, string? owner, CancellationToken token, CancellationToken shutdown)
+    private async Task RouteAsync(Stream stream, IPAddress address, string? owner, CancellationToken token,
+        CancellationToken shutdown, CancellationToken header)
     {
         try
         {
-            var request = await ReadLineAsync(stream, 2048, token);
+            var request = await ReadLineAsync(stream, 2048, header);
             var parts = request.Split(' ');
             if (parts.Length != 3 || parts[2] is not ("HTTP/1.1" or "HTTP/1.0")) return;
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var remaining = 8192;
             while (true)
             {
-                var line = await ReadLineAsync(stream, remaining, token);
+                var line = await ReadLineAsync(stream, remaining, header);
                 if (line.Length == 0) break;
                 remaining -= line.Length + 2;
                 var separator = line.IndexOf(':');
@@ -84,7 +126,8 @@ internal sealed class Companion(HostState state)
             }
             var bodyLength = 0;
             if (headers.ContainsKey("Transfer-Encoding") ||
-                (headers.TryGetValue("Content-Length", out var text) && (!int.TryParse(text, out bodyLength) || bodyLength is < 0 or > 8192)))
+                (headers.TryGetValue("Content-Length", out var text) &&
+                 (!int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out bodyLength) || bodyLength is < 0 or > 8192)))
                 throw new InvalidDataException();
 
             if (parts[0] == "GET" && parts[1] == "/v1/ssh" && (owner is not null || IsLocal(address)))
@@ -145,8 +188,8 @@ internal sealed class Companion(HostState state)
                     var requestId = ReadString(body, "requestId");
                     if (requestId is not null && !Guid.TryParseExact(requestId, "D", out _)) throw new InvalidDataException();
                     if (display is null) { await ReplyAsync(stream, 503, new { error = "display_unavailable" }, token); break; }
-                    var exclusive = ReadFlag(body, "exclusive");
-                    if ((id is not null && id != display.DeviceId) || ReadFlag(body, "gatherWindows") ||
+                    var exclusive = ReadFlag(body, "exclusive") == true;
+                    if ((id is not null && id != display.DeviceId) || ReadFlag(body, "gatherWindows") == true ||
                         (exclusive && !display.IsVirtual) ||
                         (ReadNumber(body, "width") is int width && width != display.Width) ||
                         (ReadNumber(body, "height") is int height && height != display.Height) ||
@@ -192,7 +235,8 @@ internal sealed class Companion(HostState state)
                 case "POST /piulink/auto-unlock":
                 {
                     const int maxUnlockBody = 1024;
-                    if (headers.TryGetValue("Content-Length", out var lenText) && int.TryParse(lenText, out var cl) && cl > maxUnlockBody)
+                    if (headers.TryGetValue("Content-Length", out var lenText) &&
+                        int.TryParse(lenText, NumberStyles.None, CultureInfo.InvariantCulture, out var cl) && cl > maxUnlockBody)
                     {
                         await ReplyAsync(stream, 400, new { status = "invalid" }, token);
                         break;
@@ -253,8 +297,8 @@ internal sealed class Companion(HostState state)
 
     private static string? ReadString(JsonElement data, string key) =>
         data.TryGetProperty(key, out var value) ? value.GetString() : null;
-    private static bool ReadFlag(JsonElement data, string key) =>
-        data.TryGetProperty(key, out var value) && value.GetBoolean();
+    private static bool? ReadFlag(JsonElement data, string key) =>
+        data.TryGetProperty(key, out var value) && value.ValueKind != JsonValueKind.Null ? value.GetBoolean() : null;
     private static int? ReadNumber(JsonElement data, string key) =>
         data.TryGetProperty(key, out var value) && value.ValueKind != JsonValueKind.Null ? value.GetInt32() : null;
 
@@ -272,7 +316,9 @@ internal sealed class Companion(HostState state)
 
     private static async Task<byte[]> ReadRawBodyAsync(Stream stream, Dictionary<string, string> headers, int maxLength, CancellationToken token)
     {
-        if (!headers.TryGetValue("Content-Length", out var text) || !int.TryParse(text, out var length) || length < 2 || length > maxLength)
+        if (!headers.TryGetValue("Content-Length", out var text) ||
+            !int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var length) ||
+            length < 2 || length > maxLength)
             throw new InvalidDataException();
         var bytes = new byte[length];
         await stream.ReadExactlyAsync(bytes, token);

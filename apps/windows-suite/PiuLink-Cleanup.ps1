@@ -105,16 +105,20 @@ $receiverFirewallRules = {
         else { $rule.Name }
     }
 }
+function Is-Elevated {
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
 function Remove-ReceiverFirewallRules {
     if (!@(& $receiverFirewallRules -Root $clientRoot).Count) { return }
-    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    if (Is-Elevated) {
         & $receiverFirewallRules -Remove
     } else {
         # Resolve the registered location before MSI removes the registration.
         $shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
         $command = '& {' + $receiverFirewallRules.ToString() + '} -Remove'
-        $process = Start-Process -FilePath $shell -ArgumentList '-NoProfile','-NonInteractive','-Command',('"'+$command+'"') -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $process = Start-Process -FilePath $shell -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand',$encoded -Verb RunAs -WindowStyle Hidden -Wait -PassThru
         if ($process.ExitCode) { throw 'Windows 未能清除 PiuLink 的防火墙放行记录。请重试卸载与清理。' }
     }
 }
@@ -137,7 +141,9 @@ function Remove-RegisteredRoles {
         if ($name -eq 'PiuLink Host') { Assert-HostServiceOwnership }
         $id = $item.ProductCode()
         $msi = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
-        $result = Start-Process -FilePath $msi -ArgumentList '/x',$id,'/quiet','/norestart','MSIDISABLERMRESTART=1' -Wait -PassThru -WindowStyle Hidden
+        $msiStart = @{ FilePath = $msi; ArgumentList = @('/x',$id,'/quiet','/norestart','MSIDISABLERMRESTART=1'); Wait = $true; PassThru = $true; WindowStyle = 'Hidden' }
+        if (!(Is-Elevated)) { $msiStart.Verb = 'RunAs' }
+        $result = Start-Process @msiStart
         if ($result.ExitCode -eq 3010) { throw 'Windows 要求重新启动。重启后请再次检查。' }
         if ($result.ExitCode -notin 0,1605) { throw "卸载 $name 失败（$($result.ExitCode)）。" }
     }
@@ -155,7 +161,9 @@ function Remove-Product {
         $expected = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) "Package Cache\$id\PiuLink-Windows-$version-win-x64.exe"
         Assert-PlainPath $expected
         if ($bundle.BundleCachePath -ne $expected -or !(Test-Path -LiteralPath $expected -PathType Leaf)) { throw '原卸载程序缺失。请用对应版本的 PiuLink 安装包修复，然后再卸载。' }
-        $exitCode = (Start-Process -FilePath $expected -ArgumentList '/uninstall','/quiet','/norestart' -PassThru -Wait -WindowStyle Hidden).ExitCode
+        $bundleStart = @{ FilePath = $expected; ArgumentList = @('/uninstall','/quiet','/norestart'); PassThru = $true; Wait = $true; WindowStyle = 'Hidden' }
+        if (!(Is-Elevated)) { $bundleStart.Verb = 'RunAs' }
+        $exitCode = (Start-Process @bundleStart).ExitCode
         if ($exitCode -notin 0,3010) { throw "Windows 卸载未完成（$exitCode）。" }
         if ($exitCode -eq 3010) { throw 'Windows 要求重新启动。重启后请再次检查。' }
     }

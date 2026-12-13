@@ -6,18 +6,22 @@ namespace PiuLink.Host.Core.Diagnostics;
 public sealed class FirewallProbe(IProcessRunner processRunner)
 {
     public Task<ComponentHealth> CheckAsync(CancellationToken cancellationToken = default) =>
-        InspectAsync(false, cancellationToken);
+        InspectAsync(false, null, cancellationToken);
 
     public Task<ComponentHealth> ApplyConfiguredPortsAsync(CancellationToken cancellationToken = default) =>
-        InspectAsync(true, cancellationToken);
+        InspectAsync(true, null, cancellationToken);
 
-    private async Task<ComponentHealth> InspectAsync(bool apply, CancellationToken cancellationToken)
+    public Task<ComponentHealth> ApplyConfiguredPortsAsync(int? basePortOverride, CancellationToken cancellationToken = default) =>
+        InspectAsync(true, basePortOverride, cancellationToken);
+
+    private async Task<ComponentHealth> InspectAsync(bool apply, int? basePortOverride, CancellationToken cancellationToken)
     {
         var rust = ExecutableLocator.FindBundledRustHost();
         var engine = ResolveActiveEngineBinary() ?? rust ?? ExecutableLocator.FindBundledSunshine();
         if (engine is null || (apply && rust is null))
             return new ComponentHealth("Windows Firewall", ComponentState.Unknown, "未找到已安装的串流引擎", "");
-        var script = BuildCommand(Path.GetFullPath(engine), RustHostPortConfig.HttpPort, apply);
+        var basePort = basePortOverride ?? RustHostPortConfig.HttpPort;
+        var script = BuildCommand(Path.GetFullPath(engine), basePort, apply);
         var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
         ProcessResult result;
         try
@@ -48,7 +52,7 @@ public sealed class FirewallProbe(IProcessRunner processRunner)
             : new ComponentHealth("Windows Firewall", ComponentState.NeedsAttention, "以下端口需要入站规则", string.Join(", ", missing));
     }
 
-    internal static string BuildCommand(string engine, int basePort, bool apply)
+    public static string BuildCommand(string engine, int basePort, bool apply)
     {
         if (!RustHostPortConfig.IsValidBasePort(basePort)) throw new ArgumentOutOfRangeException(nameof(basePort));
         var literal = engine.Replace("'", "''");

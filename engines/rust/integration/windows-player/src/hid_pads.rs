@@ -1,9 +1,6 @@
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     ffi::c_void,
-    fs::File,
-    io::Read,
-    os::windows::io::FromRawHandle,
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -13,16 +10,46 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
-    Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING,
+    Foundation::{
+        CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     },
+    Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    },
+    System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE},
     UI::Input::{
         GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RIDI_DEVICEINFO,
         RIDI_DEVICENAME, RID_DEVICE_INFO, RIM_TYPEHID,
     },
 };
+
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: HANDLE,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn ReadFile(
+        hfile: HANDLE,
+        lpbuffer: *mut u8,
+        nnumberofbytestoread: u32,
+        lpnumberofbytesread: *mut u32,
+        lpoverlapped: *mut Overlapped,
+    ) -> i32;
+    fn CancelIoEx(hfile: HANDLE, lpoverlapped: *const Overlapped) -> i32;
+    fn GetOverlappedResult(
+        hfile: HANDLE,
+        lpoverlapped: *const Overlapped,
+        lpnumberofbytestransferred: *mut u32,
+        bwait: i32,
+    ) -> i32;
+}
 
 const SONY_VID: u32 = 0x054C;
 const PID_DS4_V1: u32 = 0x05C4;
@@ -51,30 +78,38 @@ struct HidReader {
     state: Arc<Mutex<HidPadState>>,
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    handle: usize,
-    _thread: JoinHandle<()>,
+    stop_event: usize,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for HidReader {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if self.handle != 0 {
+        if self.stop_event != 0 {
             unsafe {
-                CloseHandle(self.handle as HANDLE);
+                SetEvent(self.stop_event as HANDLE);
+            }
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if self.stop_event != 0 {
+            unsafe {
+                CloseHandle(self.stop_event as HANDLE);
             }
         }
     }
 }
 
 pub(crate) struct HidPads {
-    readers: HashMap<String, HidReader>,
+    readers: BTreeMap<String, HidReader>,
     last_scan: Option<Instant>,
 }
 
 impl Default for HidPads {
     fn default() -> Self {
         Self {
-            readers: HashMap::new(),
+            readers: BTreeMap::new(),
             last_scan: None,
         }
     }
@@ -222,51 +257,109 @@ fn spawn_reader(path: &str, kind: SonyKind) -> Option<HidReader> {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             null(),
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
             null_mut(),
         )
     };
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         return None;
     }
+    let stop_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if stop_event.is_null() {
+        unsafe { CloseHandle(handle) };
+        return None;
+    }
+    let io_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if io_event.is_null() {
+        unsafe {
+            CloseHandle(stop_event);
+            CloseHandle(handle);
+        }
+        return None;
+    }
+
     let state = Arc::new(Mutex::new(HidPadState::default()));
     let alive = Arc::new(AtomicBool::new(true));
     let stop = Arc::new(AtomicBool::new(false));
     let raw_handle = handle as usize;
+    let raw_stop_event = stop_event as usize;
+    let raw_io_event = io_event as usize;
 
     let t_state = state.clone();
     let t_alive = alive.clone();
     let t_stop = stop.clone();
-    let thread = thread::Builder::new()
+    let thread = match thread::Builder::new()
         .name("piulink-hid-pad".into())
         .spawn(move || {
-            let mut file = unsafe { File::from_raw_handle(raw_handle as *mut c_void) };
+            let handle = raw_handle as HANDLE;
+            let stop_event = raw_stop_event as HANDLE;
+            let io_event = raw_io_event as HANDLE;
             let mut buf = [0u8; 128];
             while !t_stop.load(Ordering::Acquire) {
-                let Ok(read) = file.read(&mut buf) else {
-                    break;
+                unsafe { ResetEvent(io_event) };
+                let mut overlapped: Overlapped = unsafe { std::mem::zeroed() };
+                overlapped.h_event = io_event;
+                let mut read: u32 = 0;
+                let ok = unsafe {
+                    ReadFile(
+                        handle,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        &mut read,
+                        &mut overlapped,
+                    )
                 };
+                if ok == 0 {
+                    if unsafe { GetLastError() } != ERROR_IO_PENDING {
+                        break;
+                    }
+                    let wait_handles = [stop_event, io_event];
+                    let wait =
+                        unsafe { WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, INFINITE) };
+                    if wait != WAIT_OBJECT_0 + 1 {
+                        unsafe {
+                            CancelIoEx(handle, &overlapped);
+                            let mut ignored = 0;
+                            let _ = GetOverlappedResult(handle, &overlapped, &mut ignored, 1);
+                        }
+                        break;
+                    }
+                    if unsafe { GetOverlappedResult(handle, &overlapped, &mut read, 0) } == 0 {
+                        break;
+                    }
+                }
                 if read == 0 {
                     break;
                 }
-                if let Some(parsed) = parse_sony_report(kind, &buf[..read]) {
+                if let Some(parsed) = parse_sony_report(kind, &buf[..read as usize]) {
                     if let Ok(mut guard) = t_state.lock() {
                         *guard = parsed;
                     }
                 }
             }
-            // Release ownership without double-closing if Drop already closed `handle`.
-            let _ = std::mem::ManuallyDrop::new(file);
+            unsafe {
+                CloseHandle(io_event);
+                CloseHandle(handle);
+            }
             t_alive.store(false, Ordering::Release);
-        })
-        .ok()?;
+        }) {
+        Ok(thread) => thread,
+        Err(_) => {
+            unsafe {
+                CloseHandle(io_event);
+                CloseHandle(stop_event);
+                CloseHandle(handle);
+            }
+            return None;
+        }
+    };
 
     Some(HidReader {
         state,
         alive,
         stop,
-        handle: raw_handle,
-        _thread: thread,
+        stop_event: raw_stop_event,
+        thread: Some(thread),
     })
 }
 

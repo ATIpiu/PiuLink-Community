@@ -1,6 +1,6 @@
 [Unit]
 Description=PiuLink Host for Linux
-After=pipewire-pulse.service
+After=graphical-session.target pipewire-pulse.service
 
 [Service]
 Type=simple

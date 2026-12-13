@@ -17,7 +17,7 @@ if ($credentialStore -notmatch 'CredentialPersistLocalMachine\s*=\s*2') {
 if ($managedIdentity -match 'forceNewCredential|TryRead\(\)\s*\?\?\s*CreateCredential\(\)\s*:') {
     throw 'Sunshine repair can rotate an existing Windows credential.'
 }
-if ($managedIdentity -notmatch 'var credential = TryRead\(\) \?\? CreateCredential\(\);') {
+if ($managedIdentity -notmatch 'var existingCredential = TryRead\(\);\s*var credential = existingCredential \?\? CreateCredential\(\);') {
     throw 'Sunshine repair does not reuse the durable Windows credential.'
 }
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('PiuLink-publish-' + [Guid]::NewGuid().ToString('N'))

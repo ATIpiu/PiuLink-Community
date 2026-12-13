@@ -144,31 +144,64 @@ internal static class ReleaseDownload
             ?? throw new IOException("更新包未就绪。");
     }
 
+    internal static string ParseFailureMessage(string stdout, string stderr, int exitCode)
+    {
+        if (!string.IsNullOrWhiteSpace(stdout))
+        {
+            try
+            {
+                using var failure = JsonDocument.Parse(stdout);
+                if (failure.RootElement.ValueKind == JsonValueKind.Object &&
+                    failure.RootElement.TryGetProperty("message", out var value) &&
+                    value.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(value.GetString()))
+                {
+                    return value.GetString()!;
+                }
+            }
+            catch (JsonException) { }
+        }
+        string err = stderr.Trim();
+        if (!string.IsNullOrEmpty(err))
+        {
+            int newline = err.IndexOfAny(['\r', '\n']);
+            return newline >= 0 ? err[..newline].Trim() : err;
+        }
+        return $"更新组件执行失败（退出码 {exitCode}）。";
+    }
+
     private static async Task<string> RunAsync(CancellationToken cancellationToken, params string[] args)
     {
         string binary = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "piulink-direct.exe" : "piulink-direct");
-        var start = new ProcessStartInfo(binary) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+        var start = new ProcessStartInfo(binary)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
         start.ArgumentList.Add("update");
         foreach (string arg in args) start.ArgumentList.Add(arg);
         using var p = Process.Start(start) ?? throw new IOException("无法启动更新组件。");
+        TimeSpan timeout = args is ["check", ..] ? TimeSpan.FromSeconds(45) : TimeSpan.FromMinutes(5);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(timeout);
+        var stdoutTask = p.StandardOutput.ReadToEndAsync(cts.Token);
+        var stderrTask = p.StandardError.ReadToEndAsync(cts.Token);
         try
         {
-            string result = await p.StandardOutput.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
-            await p.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-            if (p.ExitCode != 0)
+            try
             {
-                string? msg = null;
-                try
-                {
-                    using var failure = JsonDocument.Parse(result);
-                    if (failure.RootElement.ValueKind == JsonValueKind.Object &&
-                        failure.RootElement.TryGetProperty("message", out var mp) &&
-                        mp.ValueKind == JsonValueKind.String)
-                        msg = mp.GetString();
-                }
-                catch (JsonException) { }
-                throw new IOException(string.IsNullOrWhiteSpace(msg) ? $"更新组件退出（退出码 {p.ExitCode}）。" : msg);
+                await p.WaitForExitAsync(cts.Token).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException("更新组件响应超时，请稍后重试。");
+            }
+            string result = await stdoutTask.ConfigureAwait(false);
+            string errorOutput = await stderrTask.ConfigureAwait(false);
+            if (p.ExitCode != 0)
+                throw new IOException(ParseFailureMessage(result, errorOutput, p.ExitCode));
             return result;
         }
         finally

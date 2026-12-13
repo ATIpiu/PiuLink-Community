@@ -144,16 +144,30 @@ pub fn play(
     let mut decode_count = 0;
     let mut needs_idr = true;
     let mut host_hdr = None;
+    let mut pending_hdr: Option<DecodedFrames> = None;
     let mut clock = Timeline::default();
     let mut video_data = [0; 4096];
     let mut audio_data = [0; 4096];
     let mut text = None::<TextTransfer>;
+    struct HdrMetadataGuard;
+    impl Drop for HdrMetadataGuard {
+        fn drop(&mut self) {
+            crate::presentation::set_active_hdr10_metadata(None);
+        }
+    }
+    let _hdr_metadata_guard = HdrMetadataGuard;
     while !stopped.load(Ordering::Acquire) {
         hooks.service_presentation()?;
         if !control.service(|kind, payload| {
             if hdr && kind == HDR_STATUS {
                 if let Some(enabled) = payload.first() {
-                    host_hdr = Some(*enabled != 0);
+                    let active = *enabled != 0;
+                    host_hdr = Some(active);
+                    crate::presentation::set_active_hdr10_metadata(
+                        active
+                            .then(|| crate::presentation::Hdr10Metadata::from_hdr_status_payload(payload))
+                            .flatten(),
+                    );
                 }
             }
             hooks.control(kind, payload);
@@ -165,6 +179,14 @@ pub fn play(
                 io::ErrorKind::Unsupported,
                 "The host capture display is not in HDR mode",
             ));
+        }
+        if host_hdr == Some(true) {
+            if let Some(pending) = pending_hdr.take() {
+                if pending.present(hooks, true)? {
+                    control.mark_video_decoded();
+                    last_frame = Some(Instant::now());
+                }
+            }
         }
         let now = Instant::now();
         let elapsed = now.duration_since(rate_sample);
@@ -280,11 +302,30 @@ pub fn play(
                                 burst_err = Some(io::Error::new(io::ErrorKind::Unsupported, error));
                                 break;
                             }
-                            Err(_) if decoder.uses_d3d11() => {
-                                // A stream profile or device state can fail after MFT setup.
-                                match SessionDecoder::open(profile, request, false) {
-                                    Ok(sw) => {
-                                        decoder = sw;
+                            Err(error)
+                                if decoder.is_native_d3d11va()
+                                    && is_dxgi_device_lost_hresult(error.code()) =>
+                            {
+                                // Native D3D11VA already rebuilt its device and cleared DPB;
+                                // request a fresh IDR instead of falling back to software MF.
+                                needs_idr = true;
+                                if let Err(err) = control.request_keyframe() {
+                                    burst_err = Some(err);
+                                    break;
+                                }
+                                control.flush();
+                                last_idr = Instant::now();
+                                DecodedFrames::None
+                            }
+                            Err(error) if decoder.uses_d3d11() => {
+                                let device_lost = is_dxgi_device_lost_hresult(error.code());
+                                match recover_mf_d3d11_decoder(
+                                    device_lost,
+                                    || SessionDecoder::open(profile, request, true),
+                                    || SessionDecoder::open(profile, request, false),
+                                ) {
+                                    Ok(replacement) => {
+                                        decoder = replacement;
                                         needs_idr = true;
                                         if let Err(err) = control.request_keyframe() {
                                             burst_err = Some(err);
@@ -295,7 +336,7 @@ pub fn play(
                                         DecodedFrames::None
                                     }
                                     Err(err) => {
-                                        burst_err = Some(io::Error::other(err));
+                                        burst_err = Some(err);
                                         break;
                                     }
                                 }
@@ -305,15 +346,19 @@ pub fn play(
                                 break;
                             }
                         };
-                        match decoded.present(hooks, host_hdr == Some(true)) {
-                            Ok(true) => {
-                                control.mark_video_decoded();
-                                last_frame = Some(Instant::now());
-                            }
-                            Ok(false) => {}
-                            Err(err) => {
-                                burst_err = Some(err);
-                                break;
+                        if hdr && host_hdr.is_none() && decoded.is_hdr_pending() {
+                            pending_hdr = Some(decoded);
+                        } else {
+                            match decoded.present(hooks, host_hdr == Some(true)) {
+                                Ok(true) => {
+                                    control.mark_video_decoded();
+                                    last_frame = Some(Instant::now());
+                                }
+                                Ok(false) => {}
+                                Err(err) => {
+                                    burst_err = Some(err);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -391,6 +436,10 @@ impl SessionDecoder {
         }
     }
 
+    fn is_native_d3d11va(&self) -> bool {
+        matches!(self, Self::Yuv444(decoder) if decoder.is_native_d3d11va())
+    }
+
     fn push(&mut self, sample: &[u8], timestamp: i64) -> windows::core::Result<DecodedFrames> {
         match self {
             Self::Sdr(decoder) => decoder.push(sample, timestamp).map(DecodedFrames::Sdr),
@@ -408,6 +457,16 @@ enum DecodedFrames {
 }
 
 impl DecodedFrames {
+    fn is_hdr_pending(&self) -> bool {
+        match self {
+            Self::Hdr(frames) => !frames.is_empty(),
+            Self::Yuv444(frames) => frames
+                .first()
+                .is_some_and(|frame| frame.format == Packed444Format::Y410),
+            Self::Sdr(_) | Self::None => false,
+        }
+    }
+
     fn present(self, hooks: &mut impl PlaybackHooks, host_hdr: bool) -> io::Result<bool> {
         match self {
             Self::Sdr(frames) => deliver(frames, |frame| hooks.frame(frame)),
@@ -423,6 +482,34 @@ impl DecodedFrames {
             Self::Yuv444(_) | Self::Hdr(_) | Self::None => Ok(false),
         }
     }
+}
+
+fn recover_mf_d3d11_decoder<D, E: std::fmt::Display>(
+    device_lost: bool,
+    open_hw: impl FnOnce() -> Result<D, E>,
+    open_sw: impl FnOnce() -> Result<D, E>,
+) -> io::Result<D> {
+    if device_lost {
+        if let Ok(hw) = open_hw() {
+            return Ok(hw);
+        }
+        return open_sw().map_err(|err| io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()));
+    }
+    open_sw().map_err(|err| io::Error::other(err.to_string()))
+}
+
+fn is_dxgi_device_lost_hresult(hr: windows::core::HRESULT) -> bool {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    };
+    matches!(
+        hr,
+        DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
 }
 
 fn deliver<T>(frames: Vec<T>, mut present: impl FnMut(T) -> io::Result<()>) -> io::Result<bool> {
@@ -456,16 +543,20 @@ impl MediaSocket {
     }
 
     fn ping(&mut self) -> io::Result<()> {
-        if let Some(payload) = self.payload {
+        let result = if let Some(payload) = self.payload {
             self.sequence = self.sequence.wrapping_add(1);
             let mut ping = [0; 20];
             ping[..16].copy_from_slice(&payload);
             ping[16..].copy_from_slice(&self.sequence.to_be_bytes());
-            self.socket.send(&ping)?;
+            self.socket.send(&ping)
         } else {
-            self.socket.send(b"PING")?;
+            self.socket.send(b"PING")
+        };
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if is_transient_media_udp_error(&error) => Ok(()),
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 
     fn set_burst_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
@@ -480,19 +571,21 @@ impl MediaSocket {
         match self.socket.recv(buffer) {
             Ok(0) => Ok(None),
             Ok(size) => Ok(Some(size)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::TimedOut
-                        | io::ErrorKind::WouldBlock
-                        | io::ErrorKind::Interrupted
-                ) || error.raw_os_error() == Some(10040) =>
-            {
-                Ok(None)
-            }
+            Err(error) if is_transient_media_udp_error(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }
+}
+
+fn is_transient_media_udp_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+    ) || matches!(error.raw_os_error(), Some(10040 | 10054 | 10061))
 }
 
 #[derive(Default)]
@@ -592,5 +685,62 @@ mod tests {
             );
             assert_eq!(hooks.frames, usize::from(host_hdr));
         }
+    }
+
+    #[test]
+    fn mf_d3d11_device_lost_retries_hardware_before_software_and_marks_unrecoverable_retryable() {
+        let mut sw_called = false;
+        let recovered = recover_mf_d3d11_decoder(
+            true,
+            || Ok::<_, &str>("hw-rebuilt"),
+            || {
+                sw_called = true;
+                Ok("sw")
+            },
+        )
+        .unwrap();
+        assert_eq!(recovered, "hw-rebuilt");
+        assert!(!sw_called);
+
+        let fallback = recover_mf_d3d11_decoder(
+            true,
+            || Err::<&str, _>("adapter still resetting"),
+            || Ok("sw-fallback"),
+        )
+        .unwrap();
+        assert_eq!(fallback, "sw-fallback");
+
+        let unrecoverable = recover_mf_d3d11_decoder(
+            true,
+            || Err::<&str, _>("hw unavailable"),
+            || Err("no software HEVC MFT"),
+        )
+        .unwrap_err();
+        assert_eq!(unrecoverable.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[test]
+    fn media_socket_treats_wsa_connreset_and_connrefused_as_transient() {
+        assert!(is_transient_media_udp_error(&io::Error::from_raw_os_error(
+            10054
+        )));
+        assert!(is_transient_media_udp_error(&io::Error::from_raw_os_error(
+            10061
+        )));
+        assert!(is_transient_media_udp_error(&io::Error::from_raw_os_error(
+            10040
+        )));
+        assert!(is_transient_media_udp_error(&io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "icmp port unreachable"
+        )));
+        assert!(is_transient_media_udp_error(&io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "refused"
+        )));
+        assert!(!is_transient_media_udp_error(&io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "fatal"
+        )));
     }
 }

@@ -41,23 +41,24 @@ echo 'Choose your desktop mode with /usr/bin/piulink-host setup desktop or setup
 echo 'Then start it with systemctl --user enable --now piulink-host.service.'
 """
 CLIENT_DEPS = (
-    "libc6, libgcc-s1, libstdc++6, zlib1g, libgssapi-krb5-2, libssl3t64 | libssl3, "
+    "libc6, libgcc-s1, libstdc++6, zlib1g, libgssapi-krb5-2, libssl4 | libssl3t64 | libssl3, "
     "libicu78 | libicu76 | libicu74 | libicu72 | libicu70, libx11-6, libxext6, "
     "libxrandr2, libxi6, libxcursor1, libxrender1, libfontconfig1, libgl1"
 )
 HOST_DEPS = (
-    "bash, apt, ca-certificates, curl, openssl, systemd, util-linux, xauth, "
+    "bash, apt, ca-certificates, curl, libssl4 | libssl3t64 | libssl3, openssl, "
+    "pulseaudio-utils, systemd, util-linux, xauth, "
     "x11-xserver-utils, libx11-6, libxtst6, libevdev2"
 )
 
 
 # Dynamic dependencies of the pinned AppImages and the optional headless desktop.
-SUITE_DEPS = "libegl1, libopengl0, libharfbuzz0b, libva-x11-2, libfribidi0, libpipewire-0.3-0t64, libwayland-client0, xvfb, xterm, xfonts-base, openbox, tmux, pulseaudio-utils"
+SUITE_DEPS = "libegl1, libopengl0, libharfbuzz0b, libva-x11-2, libfribidi0, libpipewire-0.3-0t64 | libpipewire-0.3-0, libwayland-client0, xvfb, xterm, xfonts-base, openbox, tmux, pulseaudio-utils"
 
 
 def write(path, text, mode=0o644):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text.replace("\r\n", "\n"), encoding="utf-8", newline="\n")
     path.chmod(mode)
 
 

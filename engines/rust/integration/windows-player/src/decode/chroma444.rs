@@ -134,6 +134,10 @@ impl Decoder444 {
         }
     }
 
+    pub(crate) fn is_native_d3d11va(&self) -> bool {
+        matches!(self.backend, Decoder444Backend::NativeD3d11vaHevc(_))
+    }
+
     pub fn finish(&mut self) -> Result<Vec<Packed444Frame>> {
         match &mut self.backend {
             Decoder444Backend::MediaFoundation(decoder) => {

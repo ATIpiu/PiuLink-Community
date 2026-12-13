@@ -9,7 +9,7 @@ using PiuLink.Client.Core.Networking;
 
 namespace PiuLink.Client.Core.Streaming;
 
-public sealed record GameStreamHostInfo(string AppVersion, string? GfeVersion, int HttpsPort, int CodecSupport, int CurrentGame, bool IsPaired, string? MacAddress, bool SupportsPiuLinkControl);
+public sealed record GameStreamHostInfo(string AppVersion, string? GfeVersion, int HttpsPort, int CodecSupport, int CurrentGame, bool IsPaired, string? MacAddress, bool SupportsPiuLinkControl, int CompanionPort = HostCompanionClient.DefaultPort);
 public sealed record GameStreamLaunch(string Address, string AppVersion, string? GfeVersion, string? SessionUrl,
     int CodecSupport, byte[] RemoteInputKey, byte[] RemoteInputIv);
 
@@ -41,7 +41,9 @@ public sealed class GameStreamHttpClient
         int.TryParse(Optional(xml, "ServerCodecModeSupport"), out var codecs) ? codecs : 1,
         int.TryParse(Optional(xml, "currentgame"), out var game) ? game : 0, Optional(xml, "PairStatus") == "1",
         Optional(xml, "mac") is { } mac && mac != "00:00:00:00:00:00" ? mac : null,
-        Optional(xml, "piulink_control") == "1");
+        Optional(xml, "piulink_control") == "1",
+        int.TryParse(Optional(xml, "PiuLinkCompanionPort"), out var cp) && cp is > 0 and <= ushort.MaxValue
+            ? cp : HostCompanionClient.DefaultPort);
 
     public async Task<GameStreamHostInfo> GetHostInfoAsync(CancellationToken token) =>
         ParseServerInfo(await GetPublicServerInfoAsync(token), _endpoint.Port);
@@ -138,11 +140,11 @@ public sealed class GameStreamHttpClient
             var payload = System.Text.Json.JsonSerializer.Serialize(new { credential });
             using var content = new StringContent(payload, Encoding.UTF8, "application/json");
             using var response = await client.PostAsync(uri, content, deadline.Token).ConfigureAwait(false);
-            if (response.StatusCode == System.Net.HttpStatusCode.NotFound && info.HttpsPort != 48011)
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound && info.HttpsPort != info.CompanionPort)
             {
                 using var fallbackDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                 fallbackDeadline.CancelAfter(TimeSpan.FromMilliseconds(1500));
-                var companionUri = new UriBuilder("https", _endpoint.Host, 48011, "piulink/auto-unlock").Uri;
+                var companionUri = new UriBuilder("https", _endpoint.Host, info.CompanionPort, "piulink/auto-unlock").Uri;
                 using var companionContent = new StringContent(payload, Encoding.UTF8, "application/json");
                 using var _ = await client.PostAsync(companionUri, companionContent, fallbackDeadline.Token).ConfigureAwait(false);
             }

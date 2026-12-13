@@ -315,7 +315,7 @@ impl Route {
         let ownership = self.ownership.clone();
         ownership
             .state
-            .acquire(key.clone(), || self.acquire_output(channels))?;
+            .acquire(key.clone(), || display_context::com(|| self.acquire_output(channels)))?;
         Ok(AudioRouteLease { ownership, key, format_revision: 0 })
     }
 
@@ -337,7 +337,12 @@ impl Route {
                     }
                 }
             }
-            return Err(error);
+            // If the previous physical speaker/headset is still unplugged when a new
+            // stream acquires audio routing, fall back to an active physical speaker
+            // (or clear the stale role) rather than permanently silencing future streams.
+            if let Err(fallback_error) = lease.restore_with_fallback() {
+                return Err(fallback_error);
+            }
         }
         #[cfg(target_arch = "x86_64")]
         if self.sinks.install_steam_drivers {
@@ -351,12 +356,15 @@ impl Route {
         if self.local_playback && self.sinks.physical.is_none() && devices.role(eConsole).is_ok() {
             return Ok(lease);
         }
-        let previous = devices.roles()?;
+        let mut previous = devices.roles()?;
         let inventory = devices.endpoints()?;
         let (selected, virtual_device) = self.select(&inventory, &previous[0])?;
         let target = selected.to_owned();
         if target == previous[0] && !virtual_device {
             return Ok(lease);
+        }
+        if virtual_device {
+            sanitize_previous_roles(&mut previous, &target, &inventory);
         }
         let policy = unsafe { CoCreateInstance(&POLICY_CLIENT, None, CLSCTX_ALL)? };
         let mut pending = Pending {
@@ -931,10 +939,18 @@ impl OutputLease {
     }
 
     fn restore(&mut self) -> Result<()> {
-        self.restore_matching(None)
+        self.restore_matching(None, false)
     }
 
-    fn restore_matching(&mut self, generation: Option<&str>) -> Result<()> {
+    fn restore_with_fallback(&mut self) -> Result<()> {
+        self.restore_matching(None, true)
+    }
+
+    fn restore_matching(
+        &mut self,
+        generation: Option<&str>,
+        allow_unplugged_fallback: bool,
+    ) -> Result<()> {
         let Some(mut pending) = self.pending()? else {
             return Ok(());
         };
@@ -955,18 +971,38 @@ impl OutputLease {
             }
         }
         let policy = unsafe { CoCreateInstance(&POLICY_CLIENT, None, CLSCTX_ALL)? };
-        let roles = restore_roles(&mut pending, |i| devices.role(ROLES[i]), |i, id| {
-            set_default(&policy, id, ROLES[i])
-        }, |pending| self.write_pending(pending, true));
+        let target_id = pending.target.clone();
+        let fallback_physical = || {
+            devices
+                .endpoints()
+                .ok()
+                .and_then(|list| find_fallback_physical(&list, &target_id))
+        };
+        let roles = restore_roles(
+            &mut pending,
+            |i| devices.role(ROLES[i]),
+            |i, id| set_default(&policy, id, ROLES[i]),
+            |pending| self.write_pending(pending, true),
+            |id| display_context::is_active(&devices, id),
+            fallback_physical,
+            allow_unplugged_fallback,
+        );
         // The format is owned independently of the default roles. Restore it
         // even when a previous speaker for one role is still unavailable.
         if let Some(format) = pending.format {
-            let current = device_format(&policy, &pending.target)?;
-            if format.owns(&current) && current != format.original {
-                apply_format(&policy, &pending.target, &format.original)?;
-                ensure!(
-                    device_format(&policy, &pending.target)? == format.original,
-                    "virtual output format restoration incomplete"
+            if display_context::is_active(&devices, &pending.target)? {
+                let current = device_format(&policy, &pending.target)?;
+                if format.owns(&current) && current != format.original {
+                    apply_format(&policy, &pending.target, &format.original)?;
+                    ensure!(
+                        device_format(&policy, &pending.target)? == format.original,
+                        "virtual output format restoration incomplete"
+                    );
+                }
+            } else {
+                eprintln!(
+                    "Audio: skipping format restoration for unplugged target {}",
+                    pending.target
                 );
             }
         }
@@ -983,6 +1019,9 @@ fn restore_roles(
     read: impl Fn(usize) -> Result<String>,
     set: impl Fn(usize, &str) -> Result<()>,
     save: impl Fn(&Pending) -> Result<()>,
+    is_active: impl Fn(&str) -> Result<bool>,
+    fallback_physical: impl Fn() -> Option<String>,
+    allow_unplugged_fallback: bool,
 ) -> Result<()> {
     let mut error = None;
     for i in 0..3 {
@@ -997,6 +1036,26 @@ fn restore_roles(
                 return Ok(());
             }
             let id = pending.previous[i].clone();
+            if !is_active(&id)? {
+                if !allow_unplugged_fallback {
+                    anyhow::bail!(
+                        "previous audio output endpoint {id} for role {i} is currently unavailable"
+                    );
+                }
+                if let Some(fallback) = fallback_physical() {
+                    if set(i, &fallback).is_ok() {
+                        pending.previous[i] = fallback;
+                        save(pending)?;
+                        return Ok(());
+                    }
+                }
+                // Original endpoint is unplugged and no active physical fallback could be applied;
+                // drop this role from the journal so route.json does not permanently poison future streams.
+                pending.previous[i].clear();
+                pending.linked[i] = None;
+                save(pending)?;
+                return Ok(());
+            }
             let before: [_; 3] = std::array::from_fn(|j| read(j).ok());
             set(i, &id)?;
             let mut displaced = false;
@@ -1044,7 +1103,7 @@ fn restore_roles(
 impl Drop for OutputLease {
     fn drop(&mut self) {
         if self.owned {
-            if let Err(e) = self.restore() {
+            if let Err(e) = display_context::com(|| self.restore()) {
                 eprintln!("Audio: output restoration pending: {e}");
                 if let Ok(Some(Pending { generation: Some(id), .. })) = self.pending() {
                     schedule_restoration(self.path.clone(), id);
@@ -1059,7 +1118,49 @@ pub fn recover_on_start() -> Result<()> {
     if !path.try_exists()? {
         return Ok(());
     }
-    recover_output(&path, None)
+    match recover_output_with_fallback(&path, None, false) {
+        Ok(()) => Ok(()),
+        Err(_) => recover_output_with_fallback(&path, None, true),
+    }
+}
+
+fn is_virtual_speaker(device: &[String; 4]) -> bool {
+    const PATTERNS: [&str; 7] = [
+        "piulink 虚拟扬声器",
+        "piulink virtual speakers",
+        "piulinkspeaker",
+        "steam streaming speakers",
+        "steamstreamingspeakers",
+        "cable input",
+        "voicemeeter input",
+    ];
+    device[1..=3].iter().any(|field| {
+        let lower = field.to_lowercase();
+        PATTERNS.iter().any(|pat| lower.contains(pat))
+    })
+}
+
+fn find_fallback_physical(inventory: &[[String; 4]], target_id: &str) -> Option<String> {
+    inventory
+        .iter()
+        .find(|d| d[0] != target_id && !is_virtual_speaker(d))
+        .map(|d| d[0].clone())
+}
+
+fn sanitize_previous_roles(previous: &mut [String; 3], target: &str, inventory: &[[String; 4]]) {
+    let replacement = find_fallback_physical(inventory, target);
+    for role in previous.iter_mut() {
+        let is_poisoned = role == target
+            || inventory
+                .iter()
+                .find(|d| d[0] == *role)
+                .is_some_and(is_virtual_speaker);
+        if is_poisoned {
+            if let Some(ref physical) = replacement {
+                *role = physical.clone();
+            }
+        }
+    }
 }
 
 // Only the long-lived Host starts a retry worker. One-shot recovery helpers
@@ -1116,8 +1217,16 @@ fn schedule_restoration(path: PathBuf, id: String) {
 }
 
 fn recover_output(path: &std::path::Path, generation: Option<&str>) -> Result<()> {
+    recover_output_with_fallback(path, generation, false)
+}
+
+fn recover_output_with_fallback(
+    path: &std::path::Path,
+    generation: Option<&str>,
+    allow_unplugged_fallback: bool,
+) -> Result<()> {
     let mut lease = OutputLease::lock_path(path.to_owned())?;
-    display_context::com(|| lease.restore_matching(generation))
+    display_context::com(|| lease.restore_matching(generation, allow_unplugged_fallback))
 }
 
 const RESTORE_RETRIES: usize = 15;
@@ -1126,7 +1235,9 @@ const RESTORE_INTERVAL: Duration = Duration::from_secs(2);
 fn retry_restoration(path: &std::path::Path, generation: &str) {
     let result = retry_delayed(thread::sleep, || recover_output(path, Some(generation)));
     if let Err(error) = result {
-        eprintln!("Audio: output restoration still pending: {error}");
+        if let Err(fallback_error) = recover_output_with_fallback(path, Some(generation), true) {
+            eprintln!("Audio: output restoration still pending: {error}; fallback failed: {fallback_error}");
+        }
     }
 }
 
@@ -1164,9 +1275,73 @@ mod recovery_tests {
         restore_roles(&mut restored, |i| Ok(current.borrow()[i].clone()), |i, id| {
             current.borrow_mut()[i] = id.to_owned();
             Ok(())
-        }, |_| Ok(()))?;
+        }, |_| Ok(()), |_| Ok(true), || None, false)?;
         assert_eq!(current.into_inner(), ["before-console", "user-choice", "steam"]);
         Ok(())
+    }
+
+    #[test]
+    fn unplugged_original_endpoint_retries_before_falling_back_without_poisoning() {
+        let current = std::cell::RefCell::new(["virtual", "virtual", "virtual"].map(str::to_owned));
+        let mut pending = Pending {
+            generation: Some("gen-1".into()),
+            driver_wait_until_ms: None,
+            previous: ["unplugged-bt", "unplugged-bt", "unplugged-bt"].map(str::to_owned),
+            linked: Default::default(),
+            target: "virtual".into(),
+            format: None,
+        };
+        // Initial restore defers when the original endpoint is temporarily unplugged (e.g. waking HDMI monitor).
+        assert!(restore_roles(
+            &mut pending,
+            |i| Ok(current.borrow()[i].clone()),
+            |_, _| anyhow::bail!("should not set unavailable endpoint on initial pass"),
+            |_| Ok(()),
+            |id| Ok(id != "unplugged-bt"),
+            || Some("physical-speakers".into()),
+            false,
+        )
+        .is_err());
+        assert_eq!(pending.previous, ["unplugged-bt", "unplugged-bt", "unplugged-bt"]);
+        // Once fallback is allowed (retry budget exhausted or new stream starting), recover cleanly.
+        restore_roles(
+            &mut pending,
+            |i| Ok(current.borrow()[i].clone()),
+            |i, id| {
+                current.borrow_mut()[i] = id.to_owned();
+                Ok(())
+            },
+            |_| Ok(()),
+            |id| Ok(id != "unplugged-bt"),
+            || Some("physical-speakers".into()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            current.into_inner(),
+            ["physical-speakers", "physical-speakers", "physical-speakers"]
+        );
+
+        let still_virtual = std::cell::RefCell::new(["virtual", "virtual", "virtual"].map(str::to_owned));
+        let mut no_fallback = Pending {
+            generation: Some("gen-2".into()),
+            driver_wait_until_ms: None,
+            previous: ["unplugged-bt", "unplugged-bt", "unplugged-bt"].map(str::to_owned),
+            linked: Default::default(),
+            target: "virtual".into(),
+            format: None,
+        };
+        restore_roles(
+            &mut no_fallback,
+            |i| Ok(still_virtual.borrow()[i].clone()),
+            |_, _| anyhow::bail!("should not set unplugged endpoint"),
+            |_| Ok(()),
+            |_| Ok(false),
+            || None,
+            true,
+        )
+        .unwrap();
+        assert!(no_fallback.previous.iter().all(String::is_empty));
     }
 
     #[test]
@@ -1224,6 +1399,9 @@ mod recovery_tests {
                     Ok(())
                 },
                 |_| Ok(()),
+                |_| Ok(true),
+                || None,
+                false,
             )
         };
         assert!(apply(false).is_err());
@@ -1247,6 +1425,9 @@ mod recovery_tests {
                 Ok(())
             },
             |_| Ok(()),
+            |_| Ok(true),
+            || None,
+            false,
         )
         .unwrap();
         assert_eq!(*current.borrow(), ["speaker", "monitor", "manual"]);
@@ -1269,7 +1450,10 @@ mod recovery_tests {
             |state| {
                 *saved.borrow_mut() = Some(serde_json::to_vec(state)?);
                 Ok(())
-            }
+            },
+            |_| Ok(true),
+            || None,
+            false,
         )
         .is_err());
         let mut restarted = serde_json::from_slice(&saved.into_inner().unwrap())?;
@@ -1284,6 +1468,9 @@ mod recovery_tests {
                 Ok(())
             },
             |_| Ok(()),
+            |_| Ok(true),
+            || None,
+            false,
         )?;
         assert_eq!(*current.borrow(), ["speaker", "bluetooth", "manual"]);
         Ok(())
@@ -1388,8 +1575,51 @@ mod recovery_tests {
         new.owned = false;
         drop(new);
         let mut check = OutputLease::lock_path(path.clone())?;
-        check.restore_matching(Some("expired"))?;
+        check.restore_matching(Some("expired"), false)?;
         assert_eq!(check.pending()?.unwrap().generation, pending.generation);
         Ok(())
+    }
+
+    #[test]
+    fn virtual_speaker_detection_sanitization_and_physical_fallback() {
+        let ep = |id: &str, friendly: &str, desc: &str, iface: &str| {
+            [id.into(), friendly.into(), desc.into(), iface.into()]
+        };
+        let piulink_zh = ep("id-v1", "PiuLink 虚拟扬声器 (PiuLink)", "desc", "iface");
+        let piulink_en = ep("id-v2", "Speakers (PiuLink Virtual Speakers)", "desc", "iface");
+        let steam = ep("id-v3", "Speakers", "desc", "Steam Streaming Speakers");
+        let vbcable = ep("id-v4", "CABLE Input (VB-Audio Virtual Cable)", "desc", "iface");
+        let voicemeeter = ep("id-v5", "VoiceMeeter Input (VB-Audio)", "desc", "iface");
+        let physical = ep("id-real", "Speakers (Realtek High Definition Audio)", "Realtek", "Audio");
+
+        for virt in [&piulink_zh, &piulink_en, &steam, &vbcable, &voicemeeter] {
+            assert!(is_virtual_speaker(virt), "expected virtual: {virt:?}");
+        }
+        assert!(!is_virtual_speaker(&physical));
+
+        let inventory = [piulink_zh, steam, vbcable, physical.clone()];
+        assert_eq!(
+            find_fallback_physical(&inventory, "id-v1"),
+            Some("id-real".to_string())
+        );
+        assert_eq!(
+            find_fallback_physical(&inventory[..3], "id-v1"),
+            None
+        );
+
+        let mut previous = [
+            "id-v1".to_string(),
+            "id-v3".to_string(),
+            "id-other-physical".to_string(),
+        ];
+        sanitize_previous_roles(&mut previous, "id-v1", &inventory);
+        assert_eq!(
+            previous,
+            [
+                "id-real".to_string(),
+                "id-real".to_string(),
+                "id-other-physical".to_string(),
+            ]
+        );
     }
 }

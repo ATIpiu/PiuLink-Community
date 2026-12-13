@@ -35,8 +35,9 @@ diff --git a/Limelight/Network/DiscoveryWorker.m b/Limelight/Network/DiscoveryWo
      BOOL receivedResponse = NO;
      NSArray *addresses = [self getHostAddressList];
      NSString* reconnectInvite = nil;
-@@ -143,6 +148,12 @@
+@@ -144,6 +149,12 @@
          }
+         if (address && !receivedResponse) [PiuLinkInvite closeForHost:_host.uuid];
      }
      _host.state = receivedResponse ? StateOnline : StateOffline;
 +#if !TARGET_OS_TV

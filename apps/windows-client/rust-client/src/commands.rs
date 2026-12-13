@@ -91,11 +91,37 @@ impl Default for StreamSettings {
     }
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "camelCase")]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u16,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Display {
     pub device_id: String,
     pub name: String,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_exclusive_capture: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<DisplayMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale_percent: Option<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scale_options: Vec<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_window_gathering: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_display_scaling: Option<bool>,
 }
 
 pub enum Action {
@@ -260,23 +286,38 @@ impl Backend {
                 };
             }
             Action::Displays(target) | Action::Quit(target) => {
-                let (address, route) = Self::resolve(target, cancelled)?;
-                let forwarded = route.as_ref().and_then(crate::invite::Route::forwarded_companion_port);
+                let route = devices::routes::resolve_for_stream(target, cancelled)?;
+                let forwarded = route
+                    .tunnel
+                    .as_ref()
+                    .and_then(crate::invite::Route::forwarded_companion_port);
                 let result = match &action {
-                    Action::Displays(_) => native_session::displays(&address, forwarded).map(|displays| {
-                        Reply::Displays(
-                            displays
-                                .into_iter()
-                                .map(|display| Display {
-                                    device_id: display.id,
-                                    name: display.name,
+                    Action::Displays(_) => {
+                        let read_displays = |peer: &native_session::PairedHost| {
+                            native_session::displays_from_peer(peer, forwarded, Some(cancelled))
+                                .map(|displays| {
+                                    Reply::Displays(
+                                        displays.into_iter().map(Display::from).collect(),
+                                    )
                                 })
-                                .collect(),
-                        )
-                    }),
-                    _ => native_session::quit(&address, cancelled).map(|()| Reply::ClosedRemoteApp),
+                        };
+                        match &route.paired_peer {
+                            Some(peer) => read_displays(peer),
+                            None => native_session::PairedHost::discover_cancellable(
+                                &route.address,
+                                Some(cancelled),
+                            )
+                            .and_then(|peer| read_displays(&peer)),
+                        }
+                    }
+                    _ => match &route.paired_peer {
+                        Some(peer) => native_session::quit_peer(peer, cancelled)
+                            .map(|()| Reply::ClosedRemoteApp),
+                        None => native_session::quit(&route.address, cancelled)
+                            .map(|()| Reply::ClosedRemoteApp),
+                    },
                 };
-                return if cancelled.load(Ordering::Relaxed) {
+                return if cancelled.load(Ordering::Acquire) {
                     Ok(Reply::Cancelled)
                 } else {
                     result
@@ -293,7 +334,6 @@ impl Backend {
                 reconfigure_from,
                 reconfigure,
             } => {
-                let mut reconnect_to: Option<crate::stream::RecoveryPeer> = None;
                 let profile_id = target.parse().ok();
                 let offer_history =
                     route_id.is_none() && profile_id.is_some() && reconfigure_from.is_none();
@@ -303,99 +343,144 @@ impl Backend {
                     }
                     None => devices::routes::resolve_for_stream(target, cancelled),
                 };
-                for (attempt, delay) in [None, Some(2), Some(5), Some(10)].into_iter().enumerate() {
-                    if cancelled.load(Ordering::Relaxed) {
-                        return Ok(Reply::Cancelled);
-                    }
-                    if let Some(delay) = delay {
-                        status(format!("连接中断，{delay} 秒后重新连接（{attempt}/3）…"));
-                        if crate::stream::wait(cancelled, std::time::Duration::from_secs(delay))
-                            .is_err()
-                        {
-                            return Ok(Reply::Cancelled);
-                        }
-                    }
-                    let route = match resolve() {
-                        Ok(endpoint) => endpoint,
-                        Err(_) if cancelled.load(Ordering::Acquire) => return Ok(Reply::Cancelled),
-                        Err(_) if delay.is_some() => continue,
-                        Err(error) if offer_history => {
-                            return Ok(Reply::StreamRouteUnavailable(error))
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    if delay.is_some() {
-                        status(format!("正在重新连接远端桌面（{attempt}/3）…"));
-                    }
-                    let result = crate::stream::run(
-                        crate::stream::StreamRequest {
-                            address: &route.address,
-                            app,
-                            app_id: reconnect_to
-                                .as_ref()
-                                .and_then(crate::stream::RecoveryPeer::app_id)
-                                .or(*app_id),
-                            display: display.as_deref(),
-                            settings,
-                            privacy: *privacy,
-                            label: None,
-                            unlock_profile: profile_id,
-                            invite: route
-                                .tunnel
-                                .as_ref()
-                                .map(crate::stream::InviteAccess::from_route),
-                            auto_reconnect: true,
-                            report_route_failure: offer_history || delay.is_some(),
-                            reconnect_to: reconnect_to.as_ref().or(reconfigure_from.as_ref()),
-                            expected_host: route.expected_host,
-                            paired_route: route.paired_peer.as_ref(),
-                            reconfigure: Some(reconfigure),
-                            reconfigure_app_id: reconfigure_from
-                                .as_ref()
-                                .filter(|_| delay.is_none())
-                                .and_then(crate::stream::RecoveryPeer::app_id),
-                            on_progress: &|message| status(message.into()),
-                            on_frame: &|app, host| {
-                                if let Some(profile) = profile_id {
-                                    if let Ok(device) = devices::record_activity(
-                                        profile,
-                                        route.route_id,
-                                        host,
-                                        app,
-                                        cancelled,
-                                    ) {
-                                        activity(device);
+                return run_stream_with_reconnect(
+                    cancelled,
+                    offer_history,
+                    &status,
+                    crate::stream::wait,
+                    resolve,
+                    |route, is_reconnect, reconnect_to, connected| {
+                        crate::stream::run(
+                            crate::stream::StreamRequest {
+                                address: &route.address,
+                                app,
+                                app_id: reconnect_to
+                                    .and_then(crate::stream::RecoveryPeer::app_id)
+                                    .or(*app_id),
+                                display: display.as_deref(),
+                                settings,
+                                privacy: *privacy,
+                                label: None,
+                                unlock_profile: profile_id,
+                                invite: route
+                                    .tunnel
+                                    .as_ref()
+                                    .map(crate::stream::InviteAccess::from_route),
+                                auto_reconnect: true,
+                                report_route_failure: offer_history || is_reconnect,
+                                reconnect_to: reconnect_to.or(reconfigure_from.as_ref()),
+                                expected_host: route.expected_host,
+                                paired_route: route.paired_peer.as_ref(),
+                                reconfigure: Some(reconfigure),
+                                reconfigure_app_id: reconfigure_from
+                                    .as_ref()
+                                    .filter(|_| !is_reconnect)
+                                    .and_then(crate::stream::RecoveryPeer::app_id),
+                                on_progress: &|message| status(message.into()),
+                                on_frame: &|app, host| {
+                                    connected.store(true, Ordering::Release);
+                                    if let Some(profile) = profile_id {
+                                        if let Ok(device) = devices::record_activity(
+                                            profile,
+                                            route.route_id,
+                                            host,
+                                            app,
+                                            cancelled,
+                                        ) {
+                                            activity(device);
+                                        }
                                     }
-                                }
+                                },
                             },
-                        },
-                        cancelled,
-                        &prompt,
-                    );
-                    match result {
-                        Ok(Reply::StreamInterrupted(peer)) => reconnect_to = Some(peer),
-                        Ok(Reply::StreamRouteUnavailable(_)) if delay.is_some() => continue,
-                        result => return result,
-                    }
-                }
-                return if cancelled.load(Ordering::Relaxed) {
-                    Ok(Reply::Cancelled)
-                } else if offer_history {
-                    Ok(Reply::StreamRouteUnavailable(
-                        "自动重连已结束。请检查远端电脑和网络，或选择一条历史线路。".into(),
-                    ))
-                } else {
-                    Err("自动重连已结束，请检查远端电脑和网络后重试。".into())
-                };
+                            cancelled,
+                            &prompt,
+                        )
+                    },
+                );
             }
         }
     }
+}
 
-    fn resolve(
-        target: &str,
-        cancelled: &AtomicBool,
-    ) -> Result<(String, Option<crate::invite::Route>), String> {
-        crate::devices::resolve_metadata(crate::devices::target_metadata(target)?, cancelled)
+const RECONNECT_DELAYS_SECS: [u64; 3] = [2, 5, 10];
+
+fn run_stream_with_reconnect<R>(
+    cancelled: &AtomicBool,
+    offer_history: bool,
+    status: &impl Fn(String),
+    mut wait_delay: impl FnMut(&AtomicBool, std::time::Duration) -> Result<(), String>,
+    mut resolve: impl FnMut() -> Result<R, String>,
+    mut run_once: impl FnMut(
+        R,
+        bool,
+        Option<&crate::stream::RecoveryPeer>,
+        &AtomicBool,
+    ) -> Result<Reply, String>,
+) -> Result<Reply, String> {
+    let mut reconnect_to: Option<crate::stream::RecoveryPeer> = None;
+    let mut attempt = 0usize;
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(Reply::Cancelled);
+        }
+        let delay = if attempt == 0 {
+            None
+        } else {
+            match RECONNECT_DELAYS_SECS.get(attempt - 1).copied() {
+                Some(delay) => Some(delay),
+                None => break,
+            }
+        };
+        if let Some(delay) = delay {
+            status(format!("连接中断，{delay} 秒后重新连接（{attempt}/3）…"));
+            if wait_delay(cancelled, std::time::Duration::from_secs(delay)).is_err() {
+                return Ok(Reply::Cancelled);
+            }
+        }
+        let route = match resolve() {
+            Ok(endpoint) => endpoint,
+            Err(_) if cancelled.load(Ordering::Acquire) => return Ok(Reply::Cancelled),
+            Err(_) if delay.is_some() => {
+                attempt += 1;
+                continue;
+            }
+            Err(error) if offer_history => {
+                return Ok(Reply::StreamRouteUnavailable(error));
+            }
+            Err(error) => return Err(error),
+        };
+        if delay.is_some() {
+            status(format!("正在重新连接远端桌面（{attempt}/3）…"));
+        }
+        let connected = AtomicBool::new(false);
+        let result = run_once(route, delay.is_some(), reconnect_to.as_ref(), &connected);
+        match result {
+            Ok(Reply::StreamInterrupted(peer)) => {
+                reconnect_to = Some(peer);
+                if connected.load(Ordering::Acquire) {
+                    attempt = 1;
+                } else {
+                    attempt += 1;
+                }
+            }
+            Ok(Reply::StreamRouteUnavailable(_)) if delay.is_some() => {
+                attempt += 1;
+            }
+            Err(_) if cancelled.load(Ordering::Acquire) => return Ok(Reply::Cancelled),
+            Err(_) if delay.is_some() => {
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        Ok(Reply::Cancelled)
+    } else if offer_history {
+        Ok(Reply::StreamRouteUnavailable(
+            "自动重连已结束。请检查远端电脑和网络，或选择一条历史线路。".into(),
+        ))
+    } else {
+        Err("自动重连已结束，请检查远端电脑和网络后重试。".into())
     }
 }
 
@@ -413,5 +498,133 @@ mod tests {
         let settings = device.stream_settings.unwrap();
         assert_eq!(settings.resolution, "1920x1200");
         assert!(settings.auto_bitrate);
+    }
+
+    #[test]
+    fn auto_reconnect_retries_transient_errors_through_full_delay_budget() {
+        let cancelled = AtomicBool::new(false);
+        let mut delays = Vec::new();
+        let mut step = 0usize;
+        let result = run_stream_with_reconnect(
+            &cancelled,
+            false,
+            &|_| {},
+            |_, duration| {
+                delays.push(duration.as_secs());
+                Ok(())
+            },
+            || Ok(()),
+            |(), is_reconnect, _, connected| {
+                step += 1;
+                match step {
+                    1 => {
+                        assert!(!is_reconnect);
+                        connected.store(true, Ordering::Release);
+                        Ok(Reply::StreamInterrupted(
+                            crate::stream::RecoveryPeer::for_window_test(),
+                        ))
+                    }
+                    2 => {
+                        assert!(is_reconnect);
+                        Err("transient auth error on 48011".into())
+                    }
+                    3 => {
+                        assert!(is_reconnect);
+                        Err("transient 503 prepare failure".into())
+                    }
+                    4 => {
+                        assert!(is_reconnect);
+                        connected.store(true, Ordering::Release);
+                        Ok(Reply::StreamClosed)
+                    }
+                    _ => panic!("unexpected extra attempt"),
+                }
+            },
+        );
+        assert!(matches!(result, Ok(Reply::StreamClosed)));
+        assert_eq!(delays, vec![2, 5, 10]);
+    }
+
+    #[test]
+    fn auto_reconnect_resets_attempt_budget_after_healthy_reconnect() {
+        let cancelled = AtomicBool::new(false);
+        let mut delays = Vec::new();
+        let mut step = 0usize;
+        let result = run_stream_with_reconnect(
+            &cancelled,
+            false,
+            &|_| {},
+            |_, duration| {
+                delays.push(duration.as_secs());
+                Ok(())
+            },
+            || Ok(()),
+            |(), _, _, connected| {
+                step += 1;
+                match step {
+                    // Initial stream connects, then drops.
+                    1 => {
+                        connected.store(true, Ordering::Release);
+                        Ok(Reply::StreamInterrupted(
+                            crate::stream::RecoveryPeer::for_window_test(),
+                        ))
+                    }
+                    // Attempt 1 (2s) fails transiently; attempt 2 (5s) connects and later drops.
+                    2 => Err("transient launch failure".into()),
+                    3 => {
+                        connected.store(true, Ordering::Release);
+                        Ok(Reply::StreamInterrupted(
+                            crate::stream::RecoveryPeer::for_window_test(),
+                        ))
+                    }
+                    // Budget must have reset back to [2, 5, 10]: fail 2s & 5s, succeed on 10s.
+                    4 => Err("transient failure after reset #1".into()),
+                    5 => Err("transient failure after reset #2".into()),
+                    6 => {
+                        connected.store(true, Ordering::Release);
+                        Ok(Reply::StreamClosed)
+                    }
+                    _ => panic!("unexpected extra attempt"),
+                }
+            },
+        );
+        assert!(matches!(result, Ok(Reply::StreamClosed)));
+        assert_eq!(delays, vec![2, 5, 2, 5, 10]);
+    }
+
+    #[test]
+    fn display_json_serialization_is_backwards_compatible() {
+        let legacy: Display =
+            serde_json::from_str(r#"{"deviceId":"disp-1","name":"Main Monitor"}"#).unwrap();
+        assert_eq!(legacy.device_id, "disp-1");
+        assert_eq!(legacy.name, "Main Monitor");
+        assert!(!legacy.is_primary);
+        assert!(!legacy.is_virtual);
+        assert!(legacy.modes.is_empty());
+        assert!(legacy.scale_options.is_empty());
+        assert_eq!(legacy.supports_window_gathering, None);
+        assert_eq!(legacy.supports_display_scaling, None);
+
+        let rich = Display {
+            device_id: "vdd-0".into(),
+            name: "Virtual".into(),
+            is_primary: false,
+            is_virtual: true,
+            supports_exclusive_capture: Some(true),
+            width: Some(2560),
+            height: Some(1440),
+            modes: vec![DisplayMode {
+                width: 2560,
+                height: 1440,
+                fps: 120,
+            }],
+            scale_percent: Some(125),
+            scale_options: vec![100, 125, 150],
+            supports_window_gathering: Some(false),
+            supports_display_scaling: Some(true),
+        };
+        let roundtrip: Display =
+            serde_json::from_str(&serde_json::to_string(&rich).unwrap()).unwrap();
+        assert_eq!(roundtrip, rich);
     }
 }

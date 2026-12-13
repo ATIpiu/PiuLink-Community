@@ -20,7 +20,7 @@ if (Environment.GetEnvironmentVariable("PIULINK_TEST_PROTECTED_SIGNER") is { } s
 if (args.Length > 2 && args[0] == "stream" &&
     Environment.GetEnvironmentVariable("PIULINK_TEST_EXTERNAL_LEASE_RECORD") is { } leaseRecord)
 {
-    await File.WriteAllTextAsync(leaseRecord, $"{args[^2]}|{Environment.GetEnvironmentVariable("PIULINK_DISPLAY_LEASE")}");
+    await File.WriteAllTextAsync(leaseRecord, $"{args[^2]}|{Environment.GetEnvironmentVariable("PIULINK_DISPLAY_LEASE")}|{Environment.GetEnvironmentVariable("PIULINK_GAMEPAD_DEADZONE_PERCENT")}");
     return 0;
 }
 
@@ -80,6 +80,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Virtual screens use session-scoped create, advertised capture, and owned removal", CompanionTests.VerifyLiveVirtualDisplays),
     ("Windows Super Screen enters and exits on the same paired session", CompanionTests.VerifyWindowsSuperScreen),
     ("macOS unlock is bound to the authenticated host and certificate", CompanionTests.VerifyBoundUnlock),
+    ("macOS unlock falls back to CompanionPort on 404 for Linux Host", CompanionTests.VerifyAutoUnlockCompanionFallback),
+    ("GameStreamHttpClient.ParseServerInfo parses PiuLinkCompanionPort with 48011 fallback", CompanionTests.VerifyServerInfoCompanionPort),
+    ("PrepareAsync honors 409 display_preparing + retrySamePermit and surfaces 503 display_prepare_failed", CompanionTests.VerifyPrepareRetrySamePermitAndErrors),
     ("Live display and microphone requests carry a known byte count", CompanionTests.CompanionJsonHasContentLength),
     ("Microphone sends real PCM over paired TLS and waits for the Host ACK", GameStreamHostProbeTests.MicrophoneLoopback),
     ("File registration uses the Windows TLS v2 companion contract", CompanionTests.VerifyFileTransferRegistration),
@@ -258,17 +261,17 @@ static async Task TestExternalDisplayLease()
     {
         var receiver = new MoonlightQtCommandService(Path.Combine(AppContext.BaseDirectory,
             "PiuLink.Client.Core.Tests" + (OperatingSystem.IsWindows() ? ".exe" : "")));
-        foreach (var (target, value, expected) in new[]
+        foreach (var (target, value, expected, deadzone) in new[]
         {
-            (endpoint, lease, lease),
-            (alternate, "", ""),
-            (alternate, (string?)null, legacy)
+            (endpoint, lease, lease, 7),
+            (alternate, "", "", 15),
+            (alternate, (string?)null, legacy, 0)
         })
         {
-            using var child = receiver.LaunchExternalStream(target, "Desktop", StreamProfile.Default, value);
+            using var child = receiver.LaunchExternalStream(target, "Desktop", StreamProfile.Default with { GamepadDeadzonePercent = deadzone }, value);
             await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
             Equal(0, child.ExitCode);
-            Equal($"{target.MoonlightTarget}|{expected}", await File.ReadAllTextAsync(result));
+            Equal($"{target.MoonlightTarget}|{expected}|{deadzone}", await File.ReadAllTextAsync(result));
         }
     }
     finally

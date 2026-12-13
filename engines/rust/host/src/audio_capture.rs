@@ -452,6 +452,9 @@ impl Loopback {
 
     fn refresh_for(&mut self, target_pid: Option<u32>) -> Result<()> {
         self.exclude_check_at = Instant::now() + EXCLUDE_POLL_INTERVAL;
+        if self.monitor.is_none() {
+            self.monitor = Some(Monitor::new()?);
+        }
         if let Some(pid) = target_pid {
             if self.capture.as_ref().is_none_or(|c| c.excluded_pid != Some(pid)) {
                 self.capture = None;
@@ -459,9 +462,6 @@ impl Loopback {
             }
             self.unavailable = false;
             return Ok(());
-        }
-        if self.monitor.is_none() {
-            self.monitor = Some(Monitor::new()?);
         }
         let (endpoint, id) = self.monitor.as_ref().unwrap().current()?;
         if self

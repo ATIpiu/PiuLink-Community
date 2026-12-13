@@ -830,6 +830,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     @Override
     public int setup(int format, int width, int height, int redrawRate) {
+        this.stopping = false;
         this.initialWidth = width;
         this.initialHeight = height;
         this.videoFormat = format;
@@ -872,6 +873,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 hasLastMinLatencyPresent = false;
                 cachedVsyncPeriodNs = 0L;
 
+                final IllegalArgumentException[] recoveryArgumentError = new IllegalArgumentException[1];
                 try {
                     int result = MoonBridge.rustCodec(1, codecRecoveryType.get(),
                             Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP, (stage, ignored) -> {
@@ -898,6 +900,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                         } catch (IllegalArgumentException e) {
                             if (stage == 1) throw e;
                             e.printStackTrace();
+                            recoveryArgumentError[0] = e;
                             return 2;
                         } catch (IllegalStateException e) {
                             if (stage < 4) { e.printStackTrace(); return 1; }
@@ -905,7 +908,16 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                             throw new RendererException(this, e);
                         }
                     });
-                    if (result == 2) stopping = true;
+                    if (result == 2) {
+                        boolean wasStopping = stopping;
+                        stopping = true;
+                        if (!wasStopping && !reportedCrash && crashListener != null) {
+                            reportedCrash = true;
+                            crashListener.notifyCrash(recoveryArgumentError[0] != null
+                                    ? recoveryArgumentError[0]
+                                    : new IllegalArgumentException("Decoder recovery aborted"));
+                        }
+                    }
                 } finally {
                     codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
                     codecRecoveryThreadQuiescedFlags = 0;

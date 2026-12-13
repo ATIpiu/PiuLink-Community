@@ -7,6 +7,12 @@ export PIULINK_DATA="$base"
 export PIULINK_ENGINE_CONFIG="$base/config/sunshine"
 export PIULINK_SESSION_MODE
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+if [[ -z "${CLR_OPENSSL_VERSION_OVERRIDE:-}" ]]; then
+    openssl_triplet=$(uname -m)-linux-gnu
+    if [[ ! -e "/usr/lib/$openssl_triplet/libssl.so.3" && -e "/usr/lib/$openssl_triplet/libssl.so.4" ]]; then
+        export CLR_OPENSSL_VERSION_OVERRIDE=4
+    fi
+fi
 mode_file="$base/config/session-mode"
 PIULINK_SESSION_MODE=$(cat "$mode_file" 2>/dev/null || printf desktop)
 export PIULINK_CAPTURE_BACKEND=x11
@@ -102,10 +108,32 @@ run)
     sink_module=
     mic_sink_module=
     mic_source_module=
+    previous_sink=
+    previous_source=
     unset PIULINK_MICROPHONE_SINK PIULINK_MICROPHONE_SOURCE
     capture=x11
     input_ready="$base/config/headless-input.ready"
     active_port_file="$base/config/active-port"
+    first_physical_sink() {
+        local name
+        while IFS= read -r name; do
+            case "$name" in
+                ''|piulink_desktop*|piulink_mic_*|*.monitor) continue ;;
+                *) printf '%s\n' "$name"; return 0 ;;
+            esac
+        done < <(pactl list short sinks 2>/dev/null | awk '{print $2}' || true)
+        return 0
+    }
+    first_physical_source() {
+        local name
+        while IFS= read -r name; do
+            case "$name" in
+                ''|piulink_desktop*|piulink_mic_*|*.monitor) continue ;;
+                *) printf '%s\n' "$name"; return 0 ;;
+            esac
+        done < <(pactl list short sources 2>/dev/null | awk '{print $2}' || true)
+        return 0
+    }
     cleanup() {
         rm -f -- "$input_ready" "$active_port_file"
         if (("${#pids[@]}")); then
@@ -115,9 +143,43 @@ run)
         if [[ -n "$mic_source_module" ]]; then pactl unload-module "$mic_source_module" || true; fi
         if [[ -n "$mic_sink_module" ]]; then pactl unload-module "$mic_sink_module" || true; fi
         if [[ -n "$sink_module" ]]; then pactl unload-module "$sink_module" || true; fi
+        if command -v pactl >/dev/null; then
+            if [[ -z "$previous_sink" ]] || ! pactl set-default-sink "$previous_sink" >/dev/null 2>&1; then
+                local fallback_sink
+                fallback_sink=$(first_physical_sink)
+                if [[ -n "$fallback_sink" ]]; then
+                    pactl set-default-sink "$fallback_sink" >/dev/null 2>&1 || true
+                fi
+            fi
+            if [[ -z "$previous_source" ]] || ! pactl set-default-source "$previous_source" >/dev/null 2>&1; then
+                local fallback_source
+                fallback_source=$(first_physical_source)
+                if [[ -n "$fallback_source" ]]; then
+                    pactl set-default-source "$fallback_source" >/dev/null 2>&1 || true
+                fi
+            fi
+        fi
     }
     trap cleanup EXIT
     trap 'exit 0' TERM INT
+    sweep_orphaned_audio_modules() {
+        command -v pactl >/dev/null || return 0
+        pactl info >/dev/null 2>&1 || return 0
+        local mod_id mod_name mod_args
+        while read -r mod_id mod_name mod_args; do
+            [[ -n "$mod_id" ]] || continue
+            if [[ "$mod_args" =~ (sink_name=piulink_desktop|sink_name=piulink_mic_|source_name=piulink_mic_source_) ]]; then
+                pactl unload-module "$mod_id" >/dev/null 2>&1 || true
+            fi
+        done < <(pactl list short modules 2>/dev/null || true)
+    }
+    sweep_orphaned_audio_modules
+    if command -v pactl >/dev/null && pactl info >/dev/null 2>&1; then
+        previous_sink=$(pactl get-default-sink 2>/dev/null || true)
+        previous_source=$(pactl get-default-source 2>/dev/null || true)
+        case "$previous_sink" in piulink_desktop|piulink_mic_*) previous_sink= ;; esac
+        case "$previous_source" in piulink_desktop.monitor|piulink_mic_*.monitor|piulink_mic_source_*) previous_source= ;; esac
+    fi
     if [[ "$PIULINK_SESSION_MODE" == headless ]]; then
         input_bridge="${PIULINK_X11_INPUT_LIB:-$base/runtime/libpiulink-x11-input.so}"
         [[ -r "$input_bridge" ]] || { echo 'PiuLink X11 input is missing. Install the headless runtime.' >&2; exit 1; }
@@ -130,7 +192,7 @@ run)
         fonts=()
         extracted_fonts="$base/runtime/desktop/usr/share/fonts/X11/misc"
         if [[ -d "$extracted_fonts" ]]; then fonts=(-fp "$extracted_fonts"); fi
-        Xvfb "$DISPLAY" -screen 0 "${mode}x24" -auth "$XAUTHORITY" -nolisten tcp -noreset "${fonts[@]}" &
+        Xvfb "$DISPLAY" -screen 0 "${mode}x24" -auth "$XAUTHORITY" -nolisten tcp -noreset "${fonts[@]}" 9>&- &
         pids+=("$!")
         core_pids+=("$!")
         for _ in {1..50}; do
@@ -142,16 +204,19 @@ run)
             wm_options=()
             extracted_rc="$base/runtime/desktop/etc/xdg/openbox/rc.xml"
             if [[ -f "$extracted_rc" ]]; then wm_options=(--config-file "$extracted_rc"); fi
-            openbox "${wm_options[@]}" &
+            openbox "${wm_options[@]}" 9>&- &
             pids+=("$!")
         fi
         if command -v xsetroot >/dev/null; then xsetroot -solid '#17334b'; fi
         if command -v pactl >/dev/null && pactl info >/dev/null 2>&1; then
             sink_module=$(pactl load-module module-null-sink sink_name=piulink_desktop sink_properties=device.description=PiuLink_Desktop)
             export PULSE_SINK=piulink_desktop
+            if [[ -n "$previous_sink" && "$(pactl get-default-sink 2>/dev/null || true)" == piulink_desktop ]]; then
+                pactl set-default-sink "$previous_sink" || true
+            fi
         fi
         if command -v xterm >/dev/null; then
-            xterm -T 'PiuLink Linux Desktop' -geometry 96x28+72+64 &
+            xterm -T 'PiuLink Linux Desktop' -geometry 96x28+72+64 9>&- &
             pids+=("$!")
         fi
     elif [[ "$PIULINK_CAPTURE_BACKEND" == niri ]]; then
@@ -169,6 +234,9 @@ run)
         fi
         capture=wlr
     else
+        if [[ "${XDG_SESSION_TYPE:-}" == wayland || -n "${WAYLAND_DISPLAY:-}" ]]; then
+            echo "Warning: Wayland desktop (${desktop:-unknown}) is running via Xwayland; native Wayland desktop capture is not supported in desktop mode. Use headless mode (piulink-host setup headless) or a native X11/niri session." >&2
+        fi
         if ! xrandr --query >/dev/null 2>&1; then
             echo 'No usable X11 desktop. Start from the graphical X11 session or choose headless mode.' >&2
             exit 1
@@ -178,8 +246,6 @@ run)
     if [[ "$(cat "$base/config/microphone" 2>/dev/null || printf off)" == on ]]; then
         # A dedicated sink keeps the incoming signal out of the desktop playback mix.
         # Only this launch owns the module IDs below. A separate server may use the same device labels.
-        previous_sink=$(pactl get-default-sink 2>/dev/null || true)
-        previous_source=$(pactl get-default-source 2>/dev/null || true)
         if command -v pacat >/dev/null && command -v pactl >/dev/null &&
            mic_sink_module=$(pactl load-module module-null-sink sink_name=piulink_mic_$$ channels=1 rate=16000 sink_properties=device.description=PiuLink_Mic_Return) &&
            mic_source_module=$(pactl load-module module-remap-source master=piulink_mic_$$.monitor source_name=piulink_mic_source_$$ channels=1 source_properties=device.description=PiuLink_Remote_Microphone); then
@@ -287,9 +353,9 @@ EOF
     if [[ -n "$sink_module" ]]; then options+=("audio_sink=piulink_desktop" "virtual_sink=piulink_desktop"); fi
     if [[ "$PIULINK_SESSION_MODE" == headless ]]; then
         env LD_PRELOAD="$input_bridge" PIULINK_X11_INPUT_DISPLAY="$DISPLAY" PIULINK_X11_INPUT_READY="$input_ready" \
-            "$sunshine" "$config" "${options[@]}" &
+            "$sunshine" "$config" "${options[@]}" 9>&- &
     else
-        "$sunshine" "$config" "${options[@]}" &
+        "$sunshine" "$config" "${options[@]}" 9>&- &
     fi
     pids+=("$!")
     core_pids+=("$!")
@@ -303,7 +369,7 @@ EOF
         echo 'Sunshine did not initialize keyboard and mouse for the private X11 session.' >&2
         exit 1
     fi
-    "${host[@]}" serve &
+    "${host[@]}" serve 9>&- &
     pids+=("$!")
     core_pids+=("$!")
     if wait -n "${core_pids[@]}"; then

@@ -93,6 +93,9 @@ pub(crate) fn run() -> ExitCode {
         .skip(1)
         .map(|arg| arg.into_string().map_err(|_| Error::Usage(USAGE.into())))
         .collect::<Result<Vec<_>, _>>();
+    let json_output = args
+        .as_ref()
+        .is_ok_and(|list| list.last().map(String::as_str) == Some("--json"));
     let code = match args.and_then(|args| execute(&args, &CANCEL)) {
         _ if CANCEL.load(Ordering::Acquire) => 130,
         Ok(code) => code,
@@ -102,7 +105,11 @@ pub(crate) fn run() -> ExitCode {
             64
         }
         Err(Error::Operation(message)) => {
-            eprintln!("{message}");
+            if json_output {
+                let _ = print_json(&json!({ "error": message }));
+            } else {
+                eprintln!("{message}");
+            }
             1
         }
     };

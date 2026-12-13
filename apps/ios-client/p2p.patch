@@ -135,7 +135,7 @@ index 8aadec2..bf6939a 100644
              _nextInviteLookup = NSProcessInfo.processInfo.systemUptime + 30;
              NSArray* fresh = [PiuLinkInvite addresses:invite errorText:NULL];
              addresses = [NSOrderedSet orderedSetWithArray:[fresh arrayByAddingObjectsFromArray:addresses]].array;
-@@ -129,6 +131,17 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
+@@ -129,6 +131,18 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
          }
      }
  
@@ -149,6 +149,7 @@ index 8aadec2..bf6939a 100644
 +                [[[DataManager alloc] init] updateHost:_host];
 +            }
 +        }
++        if (address && !receivedResponse) [PiuLinkInvite closeForHost:_host.uuid];
 +    }
      _host.state = receivedResponse ? StateOnline : StateOffline;
      if (receivedResponse) {

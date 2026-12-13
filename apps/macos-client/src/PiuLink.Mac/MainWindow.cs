@@ -80,6 +80,7 @@ public sealed partial class MainWindow : Window
     private HostDisplayInventory? displayInventory;
     private PiuLink.Updates.UpdateInfo? offeredUpdate;
     private string? previousInstaller;
+    private string? preparedUpdatePath;
     private Button? macWebUpdateBaseButton;
     private Process? activeClientStreamProcess;
     private bool userRequestedStreamDisconnect;
@@ -109,6 +110,7 @@ public sealed partial class MainWindow : Window
     {
         this.repository = repository;
         this.useMatteWeb = useMatteWeb;
+        engine.Text = LoadSavedEnginePath();
         bool mac = OperatingSystem.IsMacOS();
         SyncMacThemeVariant();
         Classes.Add("matte-workspace");
@@ -191,33 +193,8 @@ public sealed partial class MainWindow : Window
         macWebUpdateButton = updateButton;
         var chooseBase = new Button { Content = "选择旧安装包", IsVisible = false };
         macWebUpdateBaseButton = chooseBase;
-        string? preparedUpdatePath = null;
         var openUpdateButton = new Button { Content = "打开安装包", IsVisible = false };
-        openUpdateButton.Click += (_, _) => {
-            if (string.IsNullOrWhiteSpace(preparedUpdatePath)) return;
-            try {
-                var info = new FileInfo(preparedUpdatePath);
-                bool validInstaller = info.Exists && info.LinkTarget is null &&
-                    (OperatingSystem.IsMacOS()
-                        ? preparedUpdatePath.EndsWith(".dmg", StringComparison.OrdinalIgnoreCase)
-                        : preparedUpdatePath.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase) ||
-                          preparedUpdatePath.EndsWith(".deb", StringComparison.OrdinalIgnoreCase) ||
-                          preparedUpdatePath.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase));
-                if (!validInstaller)
-                {
-                    status.Text = "安装包类型异常，已阻止自动打开。";
-                    return;
-                }
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(preparedUpdatePath) { UseShellExecute = true });
-            } catch (Exception launchError) when (launchError is System.ComponentModel.Win32Exception or InvalidOperationException) {
-                try {
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
-                        System.IO.Path.GetDirectoryName(preparedUpdatePath)!) { UseShellExecute = true });
-                } catch {
-                    status.Text = "无法直接打开，请手动打开：" + preparedUpdatePath;
-                }
-            }
-        };
+        openUpdateButton.Click += (_, _) => OpenPreparedUpdate();
         chooseBase.Click += async (_, _) => await ChooseUpdateBaseAsync();
         updateButton.Click += async (_, _) => {
             if (updateInProgress) return;
@@ -321,9 +298,11 @@ public sealed partial class MainWindow : Window
         };
         Closing += async (_, e) =>
         {
-            if (closingCleanupDone) return;
             if (ShouldHideMacWindow(macMenuBarReady, e.CloseReason, e.IsProgrammatic)) return;
-            if (activeClientStreamProcess is not { HasExited: false } && activeStreamEndpoint == null) return;
+            if (closingCleanupDone) return;
+            bool hasActiveStream = activeClientStreamProcess is { HasExited: false } || activeStreamEndpoint != null;
+            bool hasDirectInvites = DirectInviteClient.HasActiveSessions;
+            if (!hasActiveStream && !hasDirectInvites) return;
             e.Cancel = true;
             if (closingInProgress) return;
             closingInProgress = true;
@@ -351,6 +330,8 @@ public sealed partial class MainWindow : Window
                     }
                     catch (Exception ex) { await LocalLog.WriteAsync("Abort lease on close failed: " + ex.Message); }
                 }
+                try { await DirectInviteClient.DisconnectAllAsync().WaitAsync(TimeSpan.FromSeconds(4)); }
+                catch (Exception ex) { await LocalLog.WriteAsync("Disconnect P2P invites on close failed: " + ex.Message); }
             }
             catch (Exception ex) { await LocalLog.WriteAsync("Close cleanup failed: " + ex.Message); }
             finally
@@ -662,12 +643,13 @@ public sealed partial class MainWindow : Window
 
     private string CustomPortPath => Path.Combine(Path.GetDirectoryName(repository.FilePath)!, "custom-port.txt");
 
-    private int? ConfiguredCustomPort()
+    internal static int? ReadConfiguredCustomPort(string? directory = null)
     {
         try
         {
-            if (!File.Exists(CustomPortPath)) return null;
-            var raw = File.ReadAllText(CustomPortPath).Trim();
+            var path = Path.Combine(directory ?? DesktopPlatform.Config, "custom-port.txt");
+            if (!File.Exists(path)) return null;
+            var raw = File.ReadAllText(path).Trim();
             if (int.TryParse(raw, out var port) &&
                 port is >= LanHostDiscoveryService.MinCustomPort and <= LanHostDiscoveryService.MaxCustomPort)
                 return port;
@@ -675,6 +657,11 @@ public sealed partial class MainWindow : Window
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         return null;
     }
+
+    internal static int ReadEffectiveDefaultPort(string? directory = null) =>
+        ReadConfiguredCustomPort(directory) ?? HostEndpoint.DefaultSunshineHttpPort;
+
+    private int? ConfiguredCustomPort() => ReadConfiguredCustomPort(Path.GetDirectoryName(repository.FilePath)!);
 
     private int EffectiveDefaultPort => ConfiguredCustomPort() ?? HostEndpoint.DefaultSunshineHttpPort;
 
@@ -1237,7 +1224,8 @@ public sealed partial class MainWindow : Window
             await using var linuxMic = OperatingSystem.IsLinux() ? new LinuxMicrophoneSession(this, companion, control, lease, bundledLinux, profile.HostMicrophone) : null;
             liveMode?.EnableSaving();
             if (canUseClipboard && control is not null && !string.IsNullOrEmpty(lease))
-                await WaitForStreamWithClipboardAsync(exit, companion.OpenClipboard(control, lease));
+                await WaitForStreamWithClipboardAsync(exit, companion.OpenClipboard(control, lease),
+                    ReadWebStreamExtras(host.Id).ClipboardPrivacyFilter);
             else await exit;
             receiverMayBeRunning = false;
             bool normalExit = process.ExitCode == 0 || userRequestedStreamDisconnect;
@@ -1276,7 +1264,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task WaitForStreamWithClipboardAsync(Task exit, HostCompanionClient.ClipboardChannel clipboard)
+    private async Task WaitForStreamWithClipboardAsync(Task exit, HostCompanionClient.ClipboardChannel clipboard, bool privacyFilter = false)
     {
         using (clipboard)
         using (var session = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token))
@@ -1289,7 +1277,7 @@ public sealed partial class MainWindow : Window
 
             async Task SynchronizeAsync()
             {
-                try { await MacStreamClipboard.RunAsync(clipboard, session.Token); }
+                try { await MacStreamClipboard.RunAsync(clipboard, session.Token, privacyFilter); }
                 catch (OperationCanceledException) when (session.IsCancellationRequested) { }
                 catch (Exception error) when (MacStreamClipboard.IsUnavailable(error))
                 {
@@ -1621,6 +1609,29 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private bool HasPreparedUpdate => !string.IsNullOrWhiteSpace(preparedUpdatePath) && File.Exists(preparedUpdatePath);
+
+    private void OpenPreparedUpdate()
+    {
+        if (string.IsNullOrWhiteSpace(preparedUpdatePath)) return;
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(preparedUpdatePath) { UseShellExecute = true });
+        }
+        catch (Exception launchError) when (launchError is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                    System.IO.Path.GetDirectoryName(preparedUpdatePath)!) { UseShellExecute = true });
+            }
+            catch
+            {
+                status.Text = "无法直接打开，请手动打开：" + preparedUpdatePath;
+            }
+        }
+    }
+
     private async Task OpenKeyMappingsAsync()
     {
         try { await Engine().OpenKeyboardMappingsAsync(); }
@@ -1636,8 +1647,64 @@ public sealed partial class MainWindow : Window
         });
         if (closed || files.Count != 1 || !files[0].Path.IsFile) return;
         engine.Text = files[0].Path.LocalPath;
+        SaveCustomEnginePath(engine.Text);
         status.Text = $"已选择{EngineName}：{Path.GetFileName(engine.Text)}。";
         RefreshWebMatte();
+    }
+
+    private string CustomEnginePathFile => Path.Combine(Path.GetDirectoryName(repository.FilePath)!, "engine-path.txt");
+
+    internal string CurrentEnginePathForTests => engine.Text ?? "";
+
+    internal void SetCustomEnginePathForTests(string? path)
+    {
+        engine.Text = string.IsNullOrWhiteSpace(path) ? DesktopPlatform.FindEngine() : path.Trim();
+        SaveCustomEnginePath(path);
+    }
+
+    private string LoadSavedEnginePath()
+    {
+        try
+        {
+            if (File.Exists(CustomEnginePathFile))
+            {
+                var savedPath = File.ReadAllText(CustomEnginePathFile).Trim();
+                if (!string.IsNullOrEmpty(savedPath) && Path.IsPathFullyQualified(savedPath) && File.Exists(savedPath))
+                    return savedPath;
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        return DesktopPlatform.FindEngine();
+    }
+
+    private void SaveCustomEnginePath(string? value)
+    {
+        var trimmed = value?.Trim() ?? "";
+        var path = CustomEnginePathFile;
+        var defaultPath = DesktopPlatform.FindEngine();
+        try
+        {
+            if (string.IsNullOrEmpty(trimmed) || string.Equals(trimmed, defaultPath, StringComparison.Ordinal))
+            {
+                if (File.Exists(path)) File.Delete(path);
+                return;
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var temporary = path + "-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllText(temporary, trimmed);
+                File.Move(temporary, path, overwrite: true);
+            }
+            finally
+            {
+                try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            _ = LocalLog.WriteAsync("Could not save the custom engine path.");
+        }
     }
 
     private bool SelectHostDisplay(string? id)

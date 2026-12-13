@@ -32,6 +32,40 @@ void CheckFaultArchive()
     } finally { directory.Delete(recursive: true); }
 }
 CheckFaultArchive();
+void CheckCorruptedJournalRead()
+{
+    var directory = Directory.CreateTempSubdirectory("piulink-corrupt-journal-");
+    try {
+        string path = Path.Combine(directory.FullName, "transaction.json");
+        foreach (var bad in new[] { "", "{\"Owner\":", "not-json" }) {
+            File.WriteAllText(path, bad);
+            if (DisplayRecoveryJournal.ReadFromPath(path) != null)
+                throw new Exception($"Corrupted journal content should return null: {bad}");
+        }
+    } finally { directory.Delete(recursive: true); }
+}
+CheckCorruptedJournalRead();
+void CheckCompanionPeerLimiter()
+{
+    var limiter = new DisplayCompanionServer.PeerConnectionLimiter(6);
+    var attacker = IPAddress.Parse("192.0.2.10");
+    var mapped = IPAddress.Parse("::ffff:192.0.2.10");
+    var other = IPAddress.Parse("192.0.2.11");
+    for (int i = 0; i < 6; i++)
+        if (!limiter.TryAcquire(attacker)) throw new Exception($"Expected acquire {i} to succeed");
+    if (limiter.TryAcquire(attacker)) throw new Exception("Per-peer cap of 6 was exceeded");
+    if (limiter.TryAcquire(mapped)) throw new Exception("IPv4-mapped IPv6 bypassed IPv4 per-peer cap");
+    if (limiter.ActiveFor(attacker) != 6) throw new Exception("Unexpected active count for attacker");
+    if (!limiter.TryAcquire(other)) throw new Exception("Other peer was affected by attacker cap");
+    for (int i = 0; i < 6; i++) limiter.Release(mapped);
+    if (limiter.ActiveFor(attacker) != 0) throw new Exception("Attacker slots did not release cleanly");
+    if (!limiter.TryAcquire(attacker)) throw new Exception("Attacker could not acquire after release");
+    limiter.Release(attacker);
+    limiter.Release(other);
+    if (limiter.ActiveFor(attacker) != 0 || limiter.ActiveFor(other) != 0)
+        throw new Exception("Limiter did not return to zero");
+}
+CheckCompanionPeerLimiter();
 if (args is ["--journal-only"]) { Console.WriteLine("PASS display recovery journal ownership and durable archive"); return; }
 
 var legacyRoot = Directory.CreateTempSubdirectory("piulink-legacy-scope-");
@@ -125,8 +159,11 @@ using (var rsa = System.Security.Cryptography.RSA.Create(3072))
     }
     Field(Encoding.ASCII.GetBytes("ssh-rsa")); Field(parameters.Exponent!);
     Field(new byte[] { 0 }.Concat(parameters.Modulus!).ToArray());
-    var key = "ssh-rsa " + Convert.ToBase64String(blob.ToArray()) + " PiuLink-phone";
+    var baseKey = "ssh-rsa " + Convert.ToBase64String(blob.ToArray());
+    var key = baseKey + " PiuLink-phone";
     if (SshKeyAuthorization.Validate(key) != key) throw new Exception("Valid device key rejected");
+    var userHostKey = baseKey + " user@host.local+1";
+    if (SshKeyAuthorization.Validate(userHostKey) != userHostKey) throw new Exception("Valid user@host SSH key comment rejected");
 }
 Console.WriteLine("PASS: RSA device key accepted; multiline, options and command injection rejected.");
 
@@ -142,3 +179,4 @@ if (!DisplayCompanionServer.IsTrustedPairingPeer(IPAddress.Parse("192.168.1.13")
     DisplayCompanionServer.IsTrustedPairingPeer(IPAddress.Parse("8.8.8.8"), true, true))
     throw new Exception("Trusted pairing network policy does not match LAN/Tailscale scopes.");
 Console.WriteLine("PASS: LAN and Tailscale address scope classification.");
+await CompanionContractTests.RunMalformedHttpHeadersAsync();

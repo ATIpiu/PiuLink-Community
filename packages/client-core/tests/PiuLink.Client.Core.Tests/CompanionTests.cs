@@ -1503,6 +1503,126 @@ internal static class CompanionTests
         Check(received.SetEquals(["/v1/displays/input-status", "/v1/displays/session"]), "both requests were checked");
     }
 
+    public static async Task VerifyPrepareRetrySamePermitAndErrors()
+    {
+        var retryCalls = 0;
+        string? seenRequestId = null;
+        using var retryHttp = new HttpClient(new Handler(async request =>
+        {
+            using var doc = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var root = doc.RootElement;
+            Check(root.GetProperty("accessPermit").GetString() == "permit-123", "retry must preserve the same accessPermit");
+            var reqId = root.GetProperty("requestId").GetString();
+            seenRequestId ??= reqId;
+            Check(reqId == seenRequestId, "retry must preserve the same requestId");
+            return ++retryCalls switch
+            {
+                1 => new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StringContent("""{"error":"display_preparing","retrySamePermit":true}""") },
+                2 => new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StringContent("""{"error":"stream_active","retrySamePermit":true}""") },
+                _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"ready"}""") }
+            };
+        }));
+        using var retryClient = new HostCompanionClient(retryHttp);
+        var prepared = await retryClient.PrepareAsync(HostEndpoint.Parse("127.0.0.1"), null, StreamProfile.Default, default, accessPermit: "permit-123");
+        Check(retryCalls == 3 && prepared == seenRequestId, "protected PrepareAsync must retry display_preparing and stream_active when retrySamePermit is true");
+
+        var noRetryCalls = 0;
+        using var noRetryHttp = new HttpClient(new Handler(_ =>
+        {
+            noRetryCalls++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Conflict)
+            {
+                Content = new StringContent("""{"error":"stream_active"}""")
+            });
+        }));
+        using var noRetryClient = new HostCompanionClient(noRetryHttp);
+        try
+        {
+            await noRetryClient.PrepareAsync(HostEndpoint.Parse("127.0.0.1"), null, StreamProfile.Default, default, accessPermit: "permit-456");
+            throw new Exception("protected 409 without retrySamePermit must fail fast");
+        }
+        catch (IOException) { }
+        Check(noRetryCalls == 1, "protected 409 without retrySamePermit must not retry");
+
+        using var prepareFailedHttp = new HttpClient(new Handler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+        {
+            Content = new StringContent("""{"error":"display_prepare_failed"}""")
+        })));
+        using var prepareFailedClient = new HostCompanionClient(prepareFailedHttp);
+        try
+        {
+            await prepareFailedClient.PrepareAsync(HostEndpoint.Parse("127.0.0.1"), null, StreamProfile.Default, default);
+            throw new Exception("503 display_prepare_failed must throw");
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.ServiceUnavailable)
+        {
+            Check(ex.Message.Contains("准备屏幕失败", StringComparison.Ordinal) && !ex.Message.Contains("检查引擎状态", StringComparison.Ordinal),
+                "503 display_prepare_failed must report a display-preparation error instead of engine status");
+        }
+
+        using var inventoryUnavailableHttp = new HttpClient(new Handler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+        {
+            Content = new StringContent("""{"error":"display_inventory_unavailable"}""")
+        })));
+        using var inventoryUnavailableClient = new HostCompanionClient(inventoryUnavailableHttp);
+        try
+        {
+            await inventoryUnavailableClient.PrepareAsync(HostEndpoint.Parse("127.0.0.1"), null, StreamProfile.Default, default);
+            throw new Exception("503 display_inventory_unavailable must throw");
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.ServiceUnavailable)
+        {
+            Check(ex.Message.Contains("屏幕列表", StringComparison.Ordinal),
+                "503 display_inventory_unavailable must report a display-inventory error");
+        }
+    }
+
+    public static async Task VerifyAutoUnlockCompanionFallback()
+    {
+        var ports = new List<int>();
+        using var fallbackClient = new HttpClient(new Handler(async request =>
+        {
+            Check(request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath == "/piulink/auto-unlock", "auto-unlock path");
+            Check((await request.Content!.ReadAsStringAsync()).Contains("linux-secret", StringComparison.Ordinal), "auto-unlock payload");
+            ports.Add(request.RequestUri!.Port);
+            return request.RequestUri!.Port == 47984
+                ? new HttpResponseMessage(HttpStatusCode.NotFound)
+                : new HttpResponseMessage(HttpStatusCode.OK);
+        }));
+        using var fallbackControl = new GameStreamSessionControl(HostEndpoint.Parse("fixture.invalid"), "host-id", 47984, fallbackClient, companionPort: 48011);
+        await fallbackControl.TriggerAutoUnlockBestEffortAsync("linux-secret", default);
+        Check(ports.SequenceEqual([47984, 48011]), "404 on HTTPS auto-unlock must fall back to CompanionPort");
+
+        ports.Clear();
+        using var okClient = new HttpClient(new Handler(request =>
+        {
+            ports.Add(request.RequestUri!.Port);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        }));
+        using var okControl = new GameStreamSessionControl(HostEndpoint.Parse("fixture.invalid"), "host-id", 47984, okClient, companionPort: 48011);
+        await okControl.TriggerAutoUnlockBestEffortAsync("win-secret", default);
+        Check(ports.SequenceEqual([47984]), "200 on HTTPS auto-unlock must not send duplicate request to CompanionPort");
+    }
+
+    public static Task VerifyServerInfoCompanionPort()
+    {
+        var custom = GameStreamHttpClient.ParseServerInfo(
+            "<root><appversion>7.1.431.-1</appversion><HttpsPort>48984</HttpsPort><PiuLinkCompanionPort>49111</PiuLinkCompanionPort></root>");
+        Check(custom.CompanionPort == 49111, "ParseServerInfo parses custom PiuLinkCompanionPort");
+
+        var missing = GameStreamHttpClient.ParseServerInfo(
+            "<root><appversion>7.1.431.-1</appversion><HttpsPort>48984</HttpsPort></root>");
+        Check(missing.CompanionPort == HostCompanionClient.DefaultPort, "ParseServerInfo falls back to 48011 when PiuLinkCompanionPort is absent");
+
+        foreach (var bad in new[] { "0", "-1", "65536", "not-a-port" })
+        {
+            var invalid = GameStreamHttpClient.ParseServerInfo(
+                $"<root><appversion>7.1.431.-1</appversion><HttpsPort>48984</HttpsPort><PiuLinkCompanionPort>{bad}</PiuLinkCompanionPort></root>");
+            Check(invalid.CompanionPort == HostCompanionClient.DefaultPort, $"ParseServerInfo falls back to 48011 for invalid PiuLinkCompanionPort '{bad}'");
+        }
+        return Task.CompletedTask;
+    }
+
     private sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) { token.ThrowIfCancellationRequested(); return send(request); }
     }
