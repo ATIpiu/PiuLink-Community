@@ -1698,6 +1698,10 @@ function openDeviceActions(uuid) {
 }
 
 function openSettings() {
+  if (native() && typeof native().openFullSettings === 'function') {
+    native().openFullSettings();
+    return;
+  }
   loadSettingsFromNative();
   state.customPortDraftEnabled = state.settings.customPort > 0;
   state.customPortDraftValue = String(state.settings.customPort > 0 ? state.settings.customPort : (state.settings.defaultPort || 48989));
