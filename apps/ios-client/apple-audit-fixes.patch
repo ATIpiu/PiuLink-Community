@@ -1,3 +1,157 @@
+diff --git a/Limelight/Input/ControllerSupport.m b/Limelight/Input/ControllerSupport.m
+index f70231b..6dc3ca3 100644
+--- a/Limelight/Input/ControllerSupport.m
++++ b/Limelight/Input/ControllerSupport.m
+@@ -457,7 +457,8 @@ -(void) initializeControllerBattery:(Controller*) controller
+                             break;
+                     }
+                     
+-                    PLSendControllerBatteryEvent(controller.playerIndex, batteryState, (uint8_t)(controller.gamepad.battery.batteryLevel * 100));
++                    uint8_t slot = self->_multiController ? (uint8_t)controller.playerIndex : 0;
++                    PLSendControllerBatteryEvent(slot, batteryState, (uint8_t)(controller.gamepad.battery.batteryLevel * 100));
+                     
+                     controller.lastBatteryState = controller.gamepad.battery.batteryState;
+                     controller.lastBatteryLevel = controller.gamepad.battery.batteryLevel;
+@@ -609,22 +610,23 @@ -(BOOL) reportControllerArrival:(Controller*) limeController
+                 capabilities |= LI_CCAP_BATTERY_STATE;
+             }
+         }
+-        else {
+-            // This is a virtual controller corresponding to our OSC
++    }
++    else {
++        // This is a virtual controller corresponding to our OSC
+ 
+-            // TODO: Support various layouts and button labels on the OSC
+-            type = LI_CTYPE_XBOX;
+-            capabilities = 0;
+-            supportedButtonFlags =
+-                PLAY_FLAG | BACK_FLAG | UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG |
+-                LB_FLAG | RB_FLAG | LS_CLK_FLAG | RS_CLK_FLAG | A_FLAG | B_FLAG | X_FLAG | Y_FLAG;
+-        }
++        // TODO: Support various layouts and button labels on the OSC
++        type = LI_CTYPE_XBOX;
++        capabilities = 0;
++        supportedButtonFlags =
++            PLAY_FLAG | BACK_FLAG | UP_FLAG | DOWN_FLAG | LEFT_FLAG | RIGHT_FLAG |
++            LB_FLAG | RB_FLAG | LS_CLK_FLAG | RS_CLK_FLAG | A_FLAG | B_FLAG | X_FLAG | Y_FLAG;
+     }
+ 
+     // Report the new controller to the host
+     // NB: This will fail if the connection hasn't been fully established yet
+     // and we will try again later.
+-    if (PLSendControllerArrivalEvent(controller.playerIndex,
++    uint8_t slot = _multiController ? (uint8_t)limeController.playerIndex : 0;
++    if (PLSendControllerArrivalEvent(slot,
+                                      [self getActiveGamepadMask],
+                                      type,
+                                      supportedButtonFlags,
+@@ -648,18 +650,19 @@ -(void) handleControllerTouchpad:(Controller*)controller touch:(GCControllerDire
+     float normalizedX = (1.0f + touch.xAxis.value) * 0.5f;
+     float normalizedY = 1.0f - (1.0f + touch.yAxis.value) * 0.5f;
+     
++    uint8_t slot = _multiController ? (uint8_t)controller.playerIndex : 0;
+     // If we went from a touch to no touch, generate a touch up event
+     if ((context.lastX || context.lastY) && (!touch.xAxis.value && !touch.yAxis.value)) {
+-        PLSendControllerTouchEvent(controller.playerIndex, LI_TOUCH_EVENT_UP, index, normalizedX, normalizedY, 1.0f);
++        PLSendControllerTouchEvent(slot, LI_TOUCH_EVENT_UP, index, normalizedX, normalizedY, 1.0f);
+     }
+     else if (touch.xAxis.value || touch.yAxis.value) {
+         // If we went from no touch to a touch, generate a touch down event
+         if (!context.lastX && !context.lastY) {
+-            PLSendControllerTouchEvent(controller.playerIndex, LI_TOUCH_EVENT_DOWN, index, normalizedX, normalizedY, 1.0f);
++            PLSendControllerTouchEvent(slot, LI_TOUCH_EVENT_DOWN, index, normalizedX, normalizedY, 1.0f);
+         }
+         else if (context.lastX != touch.xAxis.value || context.lastY != touch.yAxis.value) {
+             // Otherwise it's just a move
+-            PLSendControllerTouchEvent(controller.playerIndex, LI_TOUCH_EVENT_MOVE, index, normalizedX, normalizedY, 1.0f);
++            PLSendControllerTouchEvent(slot, LI_TOUCH_EVENT_MOVE, index, normalizedX, normalizedY, 1.0f);
+         }
+     }
+     
+diff --git a/Limelight/Input/KeyboardSupport.m b/Limelight/Input/KeyboardSupport.m
+index 65fb29e..31fff01 100644
+--- a/Limelight/Input/KeyboardSupport.m
++++ b/Limelight/Input/KeyboardSupport.m
+@@ -152,7 +152,8 @@ + (BOOL)sendKeyEvent:(UIKey*)key down:(BOOL)down API_AVAILABLE(ios(13.4)) {
+                 keyCode = 0x14;
+                 break;
+             case UIKeyboardHIDUsageKeyboardPrintScreen:
+-                keyCode = 0x2A;
++                keyCode = 0x2C;
++                modifierFlags |= MODIFIER_EXTENDED;
+                 break;
+             case UIKeyboardHIDUsageKeyboardScrollLock:
+                 keyCode = 0x91;
+@@ -259,7 +260,6 @@ + (BOOL)sendKeyEvent:(UIKey*)key down:(BOOL)down API_AVAILABLE(ios(13.4)) {
+                 break;
+             default:
+                 NSLog(@"Unhandled HID usage: %lu", (unsigned long)key.keyCode);
+-                assert(0);
+                 return false;
+         }
+     }
+@@ -276,22 +276,17 @@ + (struct KeyEvent)translateKeyEvent:(unichar)inputChar withModifierFlags:(UIKey
+     event.modifier = 0;
+     event.modifierKeycode = 0;
+     
+-    switch (modifierFlags) {
+-        case UIKeyModifierAlphaShift:
+-        case UIKeyModifierShift:
+-            [KeyboardSupport addShiftModifier:&event];
+-            break;
+-        case UIKeyModifierControl:
+-            [KeyboardSupport addControlModifier:&event];
+-            break;
+-        case UIKeyModifierCommand:
+-            [KeyboardSupport addMetaModifier:&event];
+-            break;
+-        case UIKeyModifierAlternate:
+-            [KeyboardSupport addAltModifier:&event];
+-            break;
+-        case UIKeyModifierNumericPad:
+-            break;
++    if (modifierFlags & (UIKeyModifierAlphaShift | UIKeyModifierShift)) {
++        [KeyboardSupport addShiftModifier:&event];
++    }
++    if (modifierFlags & UIKeyModifierControl) {
++        [KeyboardSupport addControlModifier:&event];
++    }
++    if (modifierFlags & UIKeyModifierCommand) {
++        [KeyboardSupport addMetaModifier:&event];
++    }
++    if (modifierFlags & UIKeyModifierAlternate) {
++        [KeyboardSupport addAltModifier:&event];
+     }
+     if (inputChar >= 0x30 && inputChar <= 0x39) {
+         // Numbers 0-9
+@@ -435,22 +430,22 @@ + (struct KeyEvent)translateKeyEvent:(unichar)inputChar withModifierFlags:(UIKey
+ }
+ 
+ + (void) addShiftModifier:(struct KeyEvent*)event {
+-    event->modifier = MODIFIER_SHIFT;
++    event->modifier |= MODIFIER_SHIFT;
+     event->modifierKeycode = 0x10;
+ }
+ 
+ + (void) addControlModifier:(struct KeyEvent*)event {
+-    event->modifier = MODIFIER_CTRL;
++    event->modifier |= MODIFIER_CTRL;
+     event->modifierKeycode = 0x11;
+ }
+ 
+ + (void) addMetaModifier:(struct KeyEvent*)event {
+-    event->modifier = MODIFIER_META;
++    event->modifier |= MODIFIER_META;
+     event->modifierKeycode = 0x5B;
+ }
+ 
+ + (void) addAltModifier:(struct KeyEvent*)event {
+-    event->modifier = MODIFIER_ALT;
++    event->modifier |= MODIFIER_ALT;
+     event->modifierKeycode = 0x12;
+ }
+ 
 diff --git a/Limelight/Input/StreamView.h b/Limelight/Input/StreamView.h
 index 7277621..0cdbabb 100644
 --- a/Limelight/Input/StreamView.h
@@ -11,7 +165,7 @@ index 7277621..0cdbabb 100644
  
  #if !TARGET_OS_TV
 diff --git a/Limelight/Input/StreamView.m b/Limelight/Input/StreamView.m
-index b69c04a..0b0b3ab 100644
+index b69c04a..21caeaf 100644
 --- a/Limelight/Input/StreamView.m
 +++ b/Limelight/Input/StreamView.m
 @@ -286,6 +286,21 @@ - (void)zoomStreamVideoBy:(CGFloat)ratio around:(CGPoint)previousMidpoint to:(CG
@@ -62,7 +216,26 @@ index b69c04a..0b0b3ab 100644
  }
  
  #if !TARGET_OS_TV
-@@ -495,6 +519,9 @@ - (void)dismissStreamKeyboard {
+@@ -393,9 +417,17 @@ - (BOOL)sendStylusEvent:(UITouch*)event {
+ 
+     CGPoint location = [self adjustCoordinatesForVideoArea:[event locationInView:self]];
+     CGSize videoSize = [self getVideoAreaSize];
++    float pressure = 0.0f;
++    if (event.maximumPossibleForce > 0.0) {
++        double altitudeSin = fmax(sin(event.altitudeAngle), 0.1);
++        double normalized = (event.force / event.maximumPossibleForce) / altitudeSin;
++        if (isfinite(normalized)) {
++            pressure = (float)fmin(fmax(normalized, 0.0), 1.0);
++        }
++    }
+     
+     return PLSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height,
+-                          (event.force / event.maximumPossibleForce) / sin(event.altitudeAngle),
++                          pressure,
+                           0.0f, 0.0f,
+                           [self getRotationFromAzimuthAngle:[event azimuthAngleInView:self]],
+                           [self getTiltFromAltitudeAngle:event.altitudeAngle]) != LI_ERR_UNSUPPORTED;
+@@ -495,6 +527,9 @@ - (void)dismissStreamKeyboard {
  }
  
  - (void)toggleStreamKeyboard {
@@ -72,7 +245,32 @@ index b69c04a..0b0b3ab 100644
      if (keyInputField.isFirstResponder) {
          [self dismissStreamKeyboard];
  #if !TARGET_OS_TV
-@@ -773,7 +800,27 @@ - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)eve
+@@ -608,7 +643,7 @@ - (void)toggleStreamModifier:(NSNumber *)code {
+     NSProgress *token = keyOutputToken;
+     dispatch_async(keyOutputQueue, ^{
+         if (!token || token.cancelled) return;
+-        PLSendKeyboardEvent(code.shortValue, pressed ? KEY_ACTION_DOWN : KEY_ACTION_UP, 0);
++        PLSendKeyboardEvent(0x8000 | code.shortValue, pressed ? KEY_ACTION_DOWN : KEY_ACTION_UP, 0);
+         if (pressed) [emittedModifiers addObject:code]; else [emittedModifiers removeObject:code];
+     });
+     [self updateStreamShortcutMenu];
+@@ -625,12 +660,13 @@ - (void)hideStreamKeyboardAccessory {
+ #endif
+ 
+ - (void)sendStreamKeyPress:(short)keyCode {
++    char heldMask = PLHeldModifierMask(keysDown);
+     NSProgress *token = keyOutputToken;
+     dispatch_async(keyOutputQueue, ^{
+         if (!token || token.cancelled) return;
+-        PLSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
++        PLSendKeyboardEvent(0x8000 | keyCode, KEY_ACTION_DOWN, heldMask);
+         usleep(50 * 1000);
+-        PLSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
++        PLSendKeyboardEvent(0x8000 | keyCode, KEY_ACTION_UP, heldMask);
+     });
+ }
+ 
+@@ -773,7 +809,27 @@ - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)eve
  }
  
  - (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
@@ -101,7 +299,7 @@ index b69c04a..0b0b3ab 100644
  }
  
  - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
-@@ -855,18 +902,14 @@ - (UIPointerRegion *)pointerInteraction:(UIPointerInteraction *)interaction
+@@ -855,18 +911,14 @@ - (UIPointerRegion *)pointerInteraction:(UIPointerInteraction *)interaction
          }
      }
      
@@ -122,7 +320,25 @@ index b69c04a..0b0b3ab 100644
      CGRect region = CGRectIntersection(self.bounds, videoRect);
      return CGRectIsEmpty(region) ? nil : [UIPointerRegion regionWithRect:region identifier:nil];
  }
-@@ -971,6 +1014,26 @@ - (BOOL)textFieldShouldReturn:(UITextField *)textField {
+@@ -896,7 +948,7 @@ - (void)mouseWheelMovedContinuous:(UIPanGestureRecognizer *)gesture {
+         short translationDeltaY = ((currentScrollTranslation.y - lastScrollTranslation.y) / self.bounds.size.height) * translationMultiplier;
+         if (translationDeltaY != 0) {
+             PLSendHighResScrollEvent(translationDeltaY);
+-            lastScrollTranslation = currentScrollTranslation;
++            lastScrollTranslation.y = currentScrollTranslation.y;
+         }
+     }
+ 
+@@ -905,7 +957,7 @@ - (void)mouseWheelMovedContinuous:(UIPanGestureRecognizer *)gesture {
+         if (translationDeltaX != 0) {
+             // Direction is reversed from vertical scrolling
+             PLSendHighResHScrollEvent(-translationDeltaX);
+-            lastScrollTranslation = currentScrollTranslation;
++            lastScrollTranslation.x = currentScrollTranslation.x;
+         }
+     }
+ }
+@@ -971,6 +1023,26 @@ - (BOOL)textFieldShouldReturn:(UITextField *)textField {
  - (void)textFieldDidEndEditing:(UITextField *)textField {
      [self invalidateQueuedKeyboardInput];
      if (activeKeyboardStream == self) keyOutputToken = [NSProgress progressWithTotalUnitCount:1];
@@ -149,7 +365,16 @@ index b69c04a..0b0b3ab 100644
  }
  
  - (void)invalidateQueuedKeyboardInput {
-@@ -992,13 +1055,14 @@ - (void)onKeyboardPressed:(UITextField *)textField {
+@@ -979,7 +1051,7 @@ - (void)invalidateQueuedKeyboardInput {
+     keyOutputToken = nil;
+     [keysDown removeAllObjects];
+     dispatch_sync(keyOutputQueue, ^{
+-        for (NSNumber *keyCode in emittedModifiers) PLSendKeyboardEvent(keyCode.shortValue, KEY_ACTION_UP, 0);
++        for (NSNumber *keyCode in emittedModifiers) PLSendKeyboardEvent(0x8000 | keyCode.shortValue, KEY_ACTION_UP, 0);
+         [emittedModifiers removeAllObjects];
+     });
+ #if !TARGET_OS_TV
+@@ -992,13 +1064,14 @@ - (void)onKeyboardPressed:(UITextField *)textField {
      if (textField.markedTextRange) return;
      NSString *input = textField.text ?: @"";
      if ([input isEqualToString:PLStreamKeyboardSentinel]) return;
@@ -168,7 +393,7 @@ index b69c04a..0b0b3ab 100644
  
      NSSet<NSNumber *> *held = [keysDown copy];
      NSProgress *token = keyOutputToken;
-@@ -1037,14 +1101,26 @@ - (void)sendLowLevelEvent:(struct KeyEvent)event {
+@@ -1037,14 +1110,35 @@ - (void)sendLowLevelEvent:(struct KeyEvent)event {
      dispatch_async(keyOutputQueue, ^{ if (token && !token.cancelled) [self emitStreamKeyEvent:event heldKeys:held]; });
  }
  
@@ -186,22 +411,31 @@ index b69c04a..0b0b3ab 100644
 -    if (temporaryModifier) PLSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_DOWN, event.modifier);
 +    char heldMask = PLHeldModifierMask(held);
 +    char combinedModifiers = event.modifier | heldMask;
-+    BOOL modifierAlreadyHeld = event.modifier != 0 && ((heldMask & event.modifier) == event.modifier);
-+    BOOL temporaryModifier = event.modifier != 0 && !modifierAlreadyHeld && ![held containsObject:@(event.modifierKeycode)];
-+    if (temporaryModifier) PLSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_DOWN, combinedModifiers);
++    char missing = event.modifier & ~heldMask;
++    short tempKeys[4];
++    int tempCount = 0;
++    if (missing & MODIFIER_SHIFT) tempKeys[tempCount++] = 0x10;
++    if (missing & MODIFIER_CTRL) tempKeys[tempCount++] = 0x11;
++    if (missing & MODIFIER_ALT) tempKeys[tempCount++] = 0x12;
++    if (missing & MODIFIER_META) tempKeys[tempCount++] = 0x5B;
++    for (int i = 0; i < tempCount; i++) {
++        PLSendKeyboardEvent(0x8000 | tempKeys[i], KEY_ACTION_DOWN, combinedModifiers);
++    }
      // The translated scancodes are not necessarily normalized to US English.
 -    PLSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
-+    PLSendKeyboardEvent2(event.keycode, KEY_ACTION_DOWN, combinedModifiers, SS_KBE_FLAG_NON_NORMALIZED);
++    PLSendKeyboardEvent2(0x8000 | event.keycode, KEY_ACTION_DOWN, combinedModifiers, SS_KBE_FLAG_NON_NORMALIZED);
      usleep(50 * 1000);
 -    PLSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, event.modifier, SS_KBE_FLAG_NON_NORMALIZED);
 -    if (temporaryModifier) PLSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_UP, event.modifier);
-+    PLSendKeyboardEvent2(event.keycode, KEY_ACTION_UP, combinedModifiers, SS_KBE_FLAG_NON_NORMALIZED);
-+    if (temporaryModifier) PLSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_UP, heldMask);
++    PLSendKeyboardEvent2(0x8000 | event.keycode, KEY_ACTION_UP, combinedModifiers, SS_KBE_FLAG_NON_NORMALIZED);
++    for (int i = tempCount - 1; i >= 0; i--) {
++        PLSendKeyboardEvent(0x8000 | tempKeys[i], KEY_ACTION_UP, heldMask);
++    }
  }
  
  - (BOOL)canBecomeFirstResponder {
 diff --git a/Limelight/Network/DiscoveryManager.m b/Limelight/Network/DiscoveryManager.m
-index 7bd0bb6..63122dd 100644
+index 7bd0bb6..5f01b1c 100644
 --- a/Limelight/Network/DiscoveryManager.m
 +++ b/Limelight/Network/DiscoveryManager.m
 @@ -15,6 +15,27 @@
@@ -509,6 +743,15 @@ index 7bd0bb6..63122dd 100644
          host.state = StateOnline;
          [serverInfoResponse populateHost:host];
          if (hostID.length && (!host.uuid.length || [hostID caseInsensitiveCompare:host.uuid] != NSOrderedSame)) {
+@@ -616,7 +739,7 @@ - (void) discoverHost:(NSString *)hostAddress expectedHostID:(NSString *)hostID
+ 
+ #if !TARGET_OS_TV
+ - (BOOL)canRecoverLANRouteForHost:(TemporaryHost *)host {
+-    if (!host.uuid.length || !host.serverCert.length || host.selectedConnectionRoute.length) return NO;
++    if (!host.uuid.length || !host.serverCert.length || host.pairState != PairStatePaired || host.selectedConnectionRoute.length) return NO;
+     NSString *route = host.activeAddress ?: host.localAddress ?: host.address;
+     NSString *address = [Utils addressPortStringToAddress:route];
+     if (!address.length) return NO;
 @@ -653,10 +776,19 @@ - (void)recoverLANRouteForHost:(TemporaryHost *)host attempt:(NSProgress *)attem
              if (address.length) [invitedAddresses addObject:address];
          }
@@ -683,6 +926,25 @@ index 7cfc0a1..e727420 100644
              }
          }
      }
+diff --git a/Limelight/Network/HttpManager.m b/Limelight/Network/HttpManager.m
+index 89a662a..bf3528c 100644
+--- a/Limelight/Network/HttpManager.m
++++ b/Limelight/Network/HttpManager.m
+@@ -189,7 +189,13 @@ - (void) executeRequestSynchronously:(HttpRequest*)request {
+             [self executeRequestSynchronously:request];
+         }
+     }
+-    else if (request.fallbackRequest && ([respError code] == NSURLErrorServerCertificateUntrusted || [respError code] == NSURLErrorUserCancelledAuthentication)) {
++    else if (request.fallbackRequest &&
++             ([respError code] == NSURLErrorServerCertificateUntrusted ||
++              [respError code] == NSURLErrorUserCancelledAuthentication ||
++              (_serverCert != nil && [request.request.URL.scheme isEqualToString:@"https"] &&
++               ([respError code] == NSURLErrorClientCertificateRejected ||
++                [respError code] == NSURLErrorSecureConnectionFailed ||
++                [respError code] == NSURLErrorNetworkConnectionLost)))) {
+         // We must have a pinned cert for HTTPS. If we fail, it must be due to
+         // a non-matching cert, not because we had no cert at all.
+         assert(_serverCert != nil);
 diff --git a/Limelight/Network/MDNSManager.m b/Limelight/Network/MDNSManager.m
 index 271185c..88985f8 100644
 --- a/Limelight/Network/MDNSManager.m
@@ -750,7 +1012,7 @@ index 337ff2b..ad07023 100644
  + (NSArray<NSString *> *)localAddresses:(NSString *)link;
  #endif
 diff --git a/Limelight/Stream/StreamManager.m b/Limelight/Stream/StreamManager.m
-index 286b73b..ab31913 100644
+index 286b73b..791d6c0 100644
 --- a/Limelight/Stream/StreamManager.m
 +++ b/Limelight/Stream/StreamManager.m
 @@ -42,6 +42,7 @@ @implementation StreamManager {
@@ -761,7 +1023,27 @@ index 286b73b..ab31913 100644
  }
  
  - (id) initWithConfig:(StreamConfiguration*)config renderView:(UIView*)view connectionCallbacks:(id<ConnectionCallbacks>)callbacks {
-@@ -135,6 +136,8 @@ - (void)main {
+@@ -93,6 +94,19 @@ - (void)main {
+         }
+     }
+     
++    // Strip 10-bit HDR formats when the host does not advertise Main10 support
++    // so SDR-only hosts (e.g. Intel Macs or macOS 13/14) do not reject hdrMode=1.
++    NSString *hostCodecSupportTag = [serverInfoResp getStringTag:@"ServerCodecModeSupport"];
++    if (hostCodecSupportTag != nil) {
++        int hostCodecModes = [hostCodecSupportTag intValue];
++        if (!(hostCodecModes & 0x200)) {
++            _config.supportedVideoFormats &= ~VIDEO_FORMAT_H265_MAIN10;
++        }
++        if (!(hostCodecModes & 0x20000)) {
++            _config.supportedVideoFormats &= ~VIDEO_FORMAT_AV1_MAIN10;
++        }
++    }
++
+     // Populate the config's version fields from serverinfo
+     _config.appVersion = appversion;
+     _config.gfeVersion = gfeVersion;
+@@ -135,6 +149,8 @@ - (void)main {
                  MobileHostDisplay *display = [inventory displayWithID:displayID];
                  if (display && (!_config.requiresPrivateDisplay || display.managedVirtual)) {
                      exclusive = display.managedVirtual;
@@ -770,7 +1052,7 @@ index 286b73b..ab31913 100644
                  } else {
                      displayID = nil; exclusive = NO;
                  }
-@@ -230,6 +233,13 @@ - (void)main {
+@@ -230,6 +246,13 @@ - (void)main {
      }
  #endif
  #if !TARGET_OS_TV
@@ -784,7 +1066,7 @@ index 286b73b..ab31913 100644
      self.availableGamepads = PLAvailableGamepads(serverInfoResp);
      _config.requestedHostGamepad = PLRequestedGamepad(_config.serverCert, self.availableGamepads);
  #endif
-@@ -238,7 +248,7 @@ - (void)main {
+@@ -238,7 +261,7 @@ - (void)main {
      BOOL started = resuming
          ? [self resumeApp:hMan receiveSessionUrl:&sessionUrl]
          : [self launchApp:hMan receiveSessionUrl:&sessionUrl];
@@ -793,7 +1075,7 @@ index 286b73b..ab31913 100644
  #if !TARGET_OS_TV
          if (releaseDesktop) {
              releaseDesktop();
-@@ -270,13 +280,48 @@ - (void)main {
+@@ -270,13 +293,48 @@ - (void)main {
      
      // Initializing the renderer must be done on the main thread
      dispatch_async(dispatch_get_main_queue(), ^{
@@ -844,7 +1126,7 @@ index 286b73b..ab31913 100644
      });
  }
  
-@@ -310,12 +355,19 @@ - (NSString *)sharedRustFallbackReasonForServerInfo:(ServerInfoResponse *)info s
+@@ -310,12 +368,19 @@ - (NSString *)sharedRustFallbackReasonForServerInfo:(ServerInfoResponse *)info s
  
  - (void) stopStream
  {
@@ -865,7 +1147,7 @@ index 286b73b..ab31913 100644
  }
  
  - (BOOL) launchApp:(HttpManager*)hMan receiveSessionUrl:(NSString**)sessionUrl {
-@@ -356,12 +408,16 @@ - (BOOL) resumeApp:(HttpManager*)hMan receiveSessionUrl:(NSString**)sessionUrl {
+@@ -356,12 +421,16 @@ - (BOOL) resumeApp:(HttpManager*)hMan receiveSessionUrl:(NSString**)sessionUrl {
  
  - (NSString*) getStatsOverlayText {
      video_stats_t stats;
@@ -884,7 +1166,7 @@ index 286b73b..ab31913 100644
          return nil;
      }
      
-@@ -386,11 +442,14 @@ - (NSString*) getStatsOverlayText {
+@@ -386,11 +455,14 @@ - (NSString*) getStatsOverlayText {
      }
      
      float interval = stats.endTime - stats.startTime;
@@ -901,7 +1183,7 @@ index 286b73b..ab31913 100644
              latencyString,
              hostProcessingString];
 diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/ViewControllers/MainFrameViewController.m
-index d6ebcfd..afe2d57 100644
+index d6ebcfd..cffd3d1 100644
 --- a/Limelight/ViewControllers/MainFrameViewController.m
 +++ b/Limelight/ViewControllers/MainFrameViewController.m
 @@ -343,7 +343,24 @@ - (void)alreadyPaired {
@@ -1095,7 +1377,17 @@ index d6ebcfd..afe2d57 100644
                  Log(LOG_I, @"Reconnecting with requested stream mode %d × %d at %d FPS",
                      main->_streamConfig.width, main->_streamConfig.height, main->_streamConfig.frameRate);
                  [main openPreparedStream];
-@@ -2830,8 +2903,10 @@ - (void)plUpdateLibraryMenu {
+@@ -2470,7 +2543,8 @@ - (void)plConnectHost:(TemporaryHost *)host usingRoute:(NSString *)route p2pOnly
+                 NSURLRequest *request = [manager newServerInfoRequest:true];
+                 if (!request) continue;
+                 ServerInfoResponse *response = [[ServerInfoResponse alloc] init];
+-                [manager executeRequestSynchronously:[HttpRequest requestForResponse:response withUrlRequest:request]];
++                [manager executeRequestSynchronously:[HttpRequest requestForResponse:response
++                    withUrlRequest:request fallbackError:401 fallbackRequest:[manager newHttpServerInfoRequest:true]]];
+                 NSString *returnedID = [[response getStringTag:TAG_UNIQUE_ID] trim];
+                 if ([response isStatusOk] && returnedID.length && [host.uuid caseInsensitiveCompare:returnedID] == NSOrderedSame) {
+                     matched = candidate;
+@@ -2830,8 +2904,10 @@ - (void)plUpdateLibraryMenu {
      }
      [items addObject:[UIAction actionWithTitle:PLClientText(@"Diagnostics", @"日志") image:[UIImage systemImageNamed:@"doc.text"]
          identifier:nil handler:^(UIAction *action) { [weakSelf uploadDiagnosticReport]; }]];
@@ -1106,7 +1398,7 @@ index d6ebcfd..afe2d57 100644
      _plMore.menu = [UIMenu menuWithTitle:@"" children:items];
  }
  
-@@ -2982,9 +3057,17 @@ - (void)viewDidLoad
+@@ -2982,9 +3058,17 @@ - (void)viewDidLoad
      }
  #else
      [self updateHosts];
@@ -1124,7 +1416,7 @@ index d6ebcfd..afe2d57 100644
  #if TARGET_OS_TV
  -(void)handleCollectionViewLongPress:(UILongPressGestureRecognizer *)gestureRecognizer
  {
-@@ -3017,10 +3100,21 @@ -(void)beginForegroundRefresh
+@@ -3017,10 +3101,21 @@ -(void)beginForegroundRefresh
          [_discMan resetDiscoveryState];
          [_discMan startDiscovery];
          
@@ -1146,7 +1438,7 @@ index d6ebcfd..afe2d57 100644
      }
  }
  
-@@ -3029,6 +3123,14 @@ -(void)handlePendingShortcutAction:(NSNotification *)notification
+@@ -3029,6 +3124,14 @@ -(void)handlePendingShortcutAction:(NSNotification *)notification
      // Check if we have a pending shortcut action
      AppDelegate* delegate = (AppDelegate*)[UIApplication sharedApplication].delegate;
      if (delegate.pcUuidToLoad != nil) {
@@ -1161,7 +1453,7 @@ index d6ebcfd..afe2d57 100644
          // Find the host it corresponds to
          TemporaryHost* matchingHost = nil;
          for (TemporaryHost* host in hostList) {
-@@ -3104,10 +3206,6 @@ - (void)viewDidAppear:(BOOL)animated
+@@ -3104,10 +3207,6 @@ - (void)viewDidAppear:(BOOL)animated
                                             selector:@selector(plHostDiscoveryChanged:)
                                                 name:@"PLHostDiscoveryChanged"
                                               object:nil];
@@ -1172,7 +1464,7 @@ index d6ebcfd..afe2d57 100644
      if (_plRestartStream) {
          void (^restart)(void) = _plRestartStream;
          _plRestartStream = nil;
-@@ -3155,9 +3253,15 @@ - (void)viewDidDisappear:(BOOL)animated
+@@ -3155,9 +3254,15 @@ - (void)viewDidDisappear:(BOOL)animated
      // Purge the box art cache
      [_boxArtCache removeAllObjects];
      

@@ -250,9 +250,6 @@ void syncRustStateLocked() {
         if (gUiState.ceilingKbps > 0) {
             pl_client_stream_bitrate_set_ceiling(gUiState.ceilingKbps, gUiState.canRestoreAuto);
         }
-        if (gUiState.bitrateKbps > 0) {
-            pl_client_stream_bitrate_confirm(gUiState.bitrateKbps, gUiState.autoBitrate, true);
-        }
     }
 }
 
@@ -850,15 +847,23 @@ void applyCommandFromParent(NSString* cmd, id value) {
         return;
     }
     if (c == "set-bitrate" && [value isKindOfClass:[NSNumber class]]) {
-        int kbps = [value intValue];
-        if (kbps > 0) {
+        int rawKbps = [value intValue];
+        if (rawKbps >= 500) {
+            int ceiling = 150000;
+            {
+                std::lock_guard<std::mutex> lock(gStateMutex);
+                ceiling = gUiState.ceilingKbps > 0 ? std::min(gUiState.ceilingKbps, 150000) : 150000;
+            }
+            int kbps = std::clamp(rawKbps, 500, std::max(500, ceiling));
+            if (!pl_client_stream_bitrate_request(kbps)) {
+                return;
+            }
             {
                 std::lock_guard<std::mutex> lock(gStateMutex);
                 gUiState.autoBitrate = false;
                 gUiState.bitrateKbps = kbps;
                 syncRustStateLocked();
             }
-            pl_client_stream_bitrate_request(kbps);
             piulinkSendPiuLinkControl(1, kbps);
             wakeCocoaEventLoop();
         }
@@ -869,12 +874,11 @@ void applyCommandFromParent(NSString* cmd, id value) {
             {
                 std::lock_guard<std::mutex> lock(gStateMutex);
                 gUiState.autoBitrate = true;
-                ceiling = gUiState.ceilingKbps > 0 ? gUiState.ceilingKbps : 20000;
+                ceiling = gUiState.ceilingKbps > 0 ? std::min(gUiState.ceilingKbps, 150000) : 20000;
                 syncRustStateLocked();
             }
             pl_client_stream_bitrate_request(0);
-            piulinkSendPiuLinkControl(1, ceiling);
-            piulinkSendPiuLinkControl(3, 1);
+            piulinkSendPiuLinkControl(1, std::max(500, ceiling));
             wakeCocoaEventLoop();
         }
     } else if (c == "set-mute" && [value isKindOfClass:[NSNumber class]]) {
@@ -2198,12 +2202,11 @@ void ipcLoop() {
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         gUiState.autoBitrate = true;
-        ceiling = gUiState.ceilingKbps > 0 ? gUiState.ceilingKbps : 20000;
+        ceiling = gUiState.ceilingKbps > 0 ? std::min(gUiState.ceilingKbps, 150000) : 20000;
         syncRustStateLocked();
     }
     pl_client_stream_bitrate_request(0);
-    piulinkSendPiuLinkControl(1, ceiling);
-    piulinkSendPiuLinkControl(3, 1);
+    piulinkSendPiuLinkControl(1, std::max(500, ceiling));
     sendActionJson("set-auto-bitrate", @YES);
     wakeCocoaEventLoop();
 }
@@ -2211,14 +2214,19 @@ void ipcLoop() {
 - (void)onSelectBitrate:(NSMenuItem*)item {
     NSNumber* kbps = item.representedObject;
     if (![kbps isKindOfClass:[NSNumber class]]) return;
-    int rate = kbps.intValue;
+    int ceiling = 150000;
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        ceiling = gUiState.ceilingKbps > 0 ? std::min(gUiState.ceilingKbps, 150000) : 150000;
+    }
+    int rate = std::clamp(kbps.intValue, 500, std::max(500, ceiling));
+    if (!pl_client_stream_bitrate_request(rate)) return;
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         gUiState.autoBitrate = false;
         gUiState.bitrateKbps = rate;
         syncRustStateLocked();
     }
-    pl_client_stream_bitrate_request(rate);
     piulinkSendPiuLinkControl(1, rate);
     sendActionJson("set-bitrate", [NSString stringWithFormat:@"%d", rate]);
     wakeCocoaEventLoop();
@@ -2434,8 +2442,9 @@ void ipcLoop() {
         [brMenu addItem:[NSMenuItem separatorItem]];
 
         const int presets[] = {5000, 10000, 15000, 20000, 35000, 50000, 80000, 100000};
+        const int maxPreset = std::min(ceiling, 150000);
         for (int preset : presets) {
-            if (preset > std::max(ceiling, 100000)) continue;
+            if (preset > maxPreset) continue;
             NSString* label = [NSString stringWithFormat:@"%d Mbps", preset / 1000];
             NSMenuItem* item = [[[NSMenuItem alloc] initWithTitle:label
                                                            action:@selector(onSelectBitrate:)
@@ -2667,12 +2676,21 @@ void piulinkMacStreamBarSendTelemetry(double fps, double renderedFps, double rec
     {
         std::lock_guard<std::mutex> lock(gStateMutex);
         if (targetKbps < 0) {
+            const int ack1 = piulinkGetPiuLinkControlAck(1);
+            if (ack1 >= 500) {
+                pl_client_stream_bitrate_confirm(ack1, gUiState.autoBitrate, true);
+            } else if (ack1 == 0) {
+                pl_client_stream_bitrate_confirm(0, gUiState.autoBitrate, false);
+            }
             PlStreamBitrateState brState = {};
             pl_client_stream_bitrate_state(&brState);
             autoBitrateActive = gUiState.autoBitrate;
-            if (brState.applied_kbps >= 500) {
+            if (ack1 >= 500 && brState.applied_kbps >= 500) {
                 targetKbps = brState.applied_kbps;
                 bitrateAck = 1;
+            } else if (ack1 == 0) {
+                targetKbps = gUiState.autoBitrate ? gUiState.ceilingKbps : gUiState.bitrateKbps;
+                bitrateAck = -1;
             } else {
                 targetKbps = gUiState.autoBitrate ? gUiState.ceilingKbps : gUiState.bitrateKbps;
                 bitrateAck = 0;

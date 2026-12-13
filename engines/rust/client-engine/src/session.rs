@@ -472,8 +472,16 @@ fn start_session(mut params: StartParams, tuning: Option<i32>, stopped: &Arc<Ato
     };
     platform::cl_stage_complete(STAGE_NAME_RESOLUTION);
 
+    let slash_initial = params.streaming_remotely != 0;
     let live_bitrate = tuning.filter(|_| version[3] < 0).and_then(|tuning| {
-        LiveBitrate::new(params.width, params.height, params.fps, params.bitrate_kbps, tuning)
+        LiveBitrate::new_for_route(
+            params.width,
+            params.height,
+            params.fps,
+            params.bitrate_kbps,
+            tuning,
+            slash_initial,
+        )
     });
     if let Some(rate) = live_bitrate.as_ref() {
         params.bitrate_kbps = rate.initial();
@@ -1523,7 +1531,7 @@ pub fn send_multi_controller(
                 .lock()
                 .map(|states| states[slot_idx] != (active_mask, button_flags))
                 .unwrap_or(true);
-            let len = if gen >= 5 { 34 } else { 28 };
+            let len = if gen == 3 { 28 } else { 34 };
             if tx
                 .enqueue(
                     SessionCommand::Input {
@@ -1575,7 +1583,7 @@ pub fn send_touch_event(
             .enqueue(
                 SessionCommand::Input {
                     bytes: pkt.to_vec(),
-                    channel: 4, // CTRL_CHANNEL_TOUCH
+                    channel: 5, // CTRL_CHANNEL_TOUCH
                     reliable,
                 },
                 reliable,
@@ -1631,7 +1639,7 @@ pub fn send_pen_event(
             .enqueue(
                 SessionCommand::Input {
                     bytes: pkt.to_vec(),
-                    channel: 5, // CTRL_CHANNEL_PEN
+                    channel: 4, // CTRL_CHANNEL_PEN
                     reliable,
                 },
                 reliable,
@@ -1735,6 +1743,9 @@ pub fn send_controller_motion(
     y: f32,
     z: f32,
 ) -> i32 {
+    if !(1..=2).contains(&motion_type) {
+        return -3;
+    }
     let slot = controller_number % 16;
     with_session(-2, |tx, tel| {
         if tel.feature_flags & 0x02 == 0 {
@@ -1748,14 +1759,19 @@ pub fn send_controller_motion(
         pkt[12..16].copy_from_slice(&x.to_le_bytes());
         pkt[16..20].copy_from_slice(&y.to_le_bytes());
         pkt[20..24].copy_from_slice(&z.to_le_bytes());
-        if tx
-            .try_send(SessionCommand::Input {
-                bytes: pkt.to_vec(),
-                channel: 0x10 + slot,
-                reliable: false,
-            })
-            .is_ok()
-        {
+        // Zero-gyro stop packets must be delivered reliably so host gyro drift halts.
+        let reliable = motion_type == 2 && x == 0.0 && y == 0.0 && z == 0.0;
+        let cmd = SessionCommand::Input {
+            bytes: pkt.to_vec(),
+            channel: 0x20 + slot, // CTRL_CHANNEL_SENSOR_BASE + slot
+            reliable,
+        };
+        let sent = if reliable {
+            tx.enqueue(cmd, true)
+        } else {
+            tx.try_send(cmd)
+        };
+        if sent.is_ok() {
             0
         } else {
             -1

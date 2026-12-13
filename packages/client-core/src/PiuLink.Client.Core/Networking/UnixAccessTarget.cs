@@ -20,13 +20,19 @@ public sealed class UnixAccessTarget
     private readonly MoonlightQtCommandService? protectedSigner;
     private readonly string hostId;
     private readonly HostInvite? invite;
+    private readonly bool alreadyPaired;
     public string Fingerprint { get; }
     public bool CompareOnHost { get; }
 
     private UnixAccessTarget(HostEndpoint endpoint, int companionPort, MoonlightQtCommandService engine, string hostId,
-        HostInvite? invite, string pin, bool compare, MoonlightQtCommandService? protectedSigner) =>
-        (this.endpoint, this.companionPort, this.engine, this.hostId, this.invite, Fingerprint, CompareOnHost, this.protectedSigner) =
-            (endpoint, companionPort, engine, hostId, invite, pin, compare, protectedSigner);
+        HostInvite? invite, string pin, bool compare, bool alreadyPaired, MoonlightQtCommandService? protectedSigner) =>
+        (this.endpoint, this.companionPort, this.engine, this.hostId, this.invite, Fingerprint, CompareOnHost, this.alreadyPaired, this.protectedSigner) =
+            (endpoint, companionPort, engine, hostId, invite, pin, compare, alreadyPaired, protectedSigner);
+
+    private static bool IsLoopbackHost(string host) =>
+        host.Equals("127.0.0.1", StringComparison.Ordinal) ||
+        host.Equals("::1", StringComparison.Ordinal) ||
+        host.Equals("localhost", StringComparison.OrdinalIgnoreCase);
 
     public static async Task<UnixDeviceAccessEnrollment> ReadEnrollmentAsync(HostEndpoint endpoint, CancellationToken token)
     {
@@ -72,7 +78,7 @@ public sealed class UnixAccessTarget
         if (!DeviceProof.IsFingerprint(pin) || (host.AccessHostKey != null && host.AccessHostKey != pin) ||
             (previousPin != null && previousPin != pin)) throw new AuthenticationException("目标主机的身份已改变。");
         return new(endpoint, advertised.CompanionPort, engine, advertised.Id, invite, pin!, compare,
-            OperatingSystem.IsMacOS() ? protectedSigner : null);
+            previous != null, OperatingSystem.IsMacOS() ? protectedSigner : null);
     }
 
     public Task<DeviceAccessClientResult> AuthorizeAsync(string? password, bool once, CancellationToken token)
@@ -90,7 +96,9 @@ public sealed class UnixAccessTarget
         once |= allowLocalApproval && password is null && LocalApprovalRoute.Matches(socket.Client);
         // DeviceAccessClient owns the longer approval-response deadline.
         var operationToken = once ? token : deadline.Token;
-        byte[]? secret = invite?.AccessSecret == null ? null : Convert.FromHexString(invite.AccessSecret);
+        // Already-paired hosts on direct LAN routes must not present a stale 120s invitation secret.
+        bool omitSecret = alreadyPaired && !IsLoopbackHost(endpoint.Host);
+        byte[]? secret = (!omitSecret && invite?.AccessSecret != null) ? Convert.FromHexString(invite.AccessSecret) : null;
         try
         {
             DeviceAccessClientResult result;
@@ -103,6 +111,15 @@ public sealed class UnixAccessTarget
                 authError.InnerException?.Message.Contains("Internal error", StringComparison.OrdinalIgnoreCase) == true)
             {
                 throw new AuthenticationException("应用组件已在后台更新，请退出并重新打开 PiuLink 后再连接。", authError);
+            }
+            if (result.Status == "InviteRequired" && alreadyPaired && secret != null)
+            {
+                CryptographicOperations.ZeroMemory(secret);
+                secret = null;
+                using var retrySocket = new TcpClient();
+                await retrySocket.ConnectAsync(endpoint.Host, companionPort, deadline.Token);
+                result = await DeviceAccessClient.AuthorizeAsync(retrySocket.GetStream(), Fingerprint, identity, SignAsync,
+                    Environment.MachineName, password, null, operationToken, once, true);
             }
             if (result.Status != "Authorized") return result;
             if (result.PeerCertificate is not { } der) throw new AuthenticationException("主机没有提供证书。");

@@ -42,10 +42,10 @@ index 6e1f806..74eb0c0 100644
 +                        std::fflush(stdout);
 +                    }
 +
-+                    // VideoToolbox can decode a changed sequence in place. Report the visible
-+                    // size for input mapping without interrupting video or asking for a keyframe.
++                    // Report decoded frame size changes (hardware or software) so input mapping
++                    // stays aligned across live display/resolution switches without interrupting video.
 +                    const QSize frameSize(frame->width, frame->height);
-+                    if (frame->format == AV_PIX_FMT_VIDEOTOOLBOX && frameSize != lastFrameSize &&
++                    if (frameSize != lastFrameSize &&
 +                            frame->width > 0 && frame->width <= 8192 &&
 +                            frame->height > 0 && frame->height <= 8192) {
 +                        SDL_Event event = {};

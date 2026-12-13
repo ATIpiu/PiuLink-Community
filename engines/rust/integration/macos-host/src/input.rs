@@ -18,7 +18,9 @@ const SHIFT: u8 = 1;
 const CONTROL: u8 = 2;
 const OPTION: u8 = 4;
 const COMMAND: u8 = 8;
+const CG_ALPHA_SHIFT: u64 = 0x10000;
 const CG_NUMERIC_PAD: u64 = 0x200000;
+const CG_EVENT_SOURCE_HID_SYSTEM_STATE: i32 = 1;
 const CG_LEFT_DOWN: u32 = 1;
 const CG_LEFT_UP: u32 = 2;
 const CG_RIGHT_DOWN: u32 = 3;
@@ -89,6 +91,7 @@ extern "C" {
     fn CGEventGetLocation(event: EventRef) -> Point;
     fn CGEventSetLocation(event: EventRef, point: Point);
     fn CGEventSetFlags(event: EventRef, flags: u64);
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
     fn CGEventSetIntegerValueField(event: EventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: EventRef);
     fn CGEventPostToPid(pid: i32, event: EventRef);
@@ -501,6 +504,8 @@ pub struct Input {
     clicks: Clicks,
     pointer: Option<Point>,
     wheel_remainder: [i32; 2],
+    prev_cr: bool,
+    caps_lock: bool,
 }
 
 impl Input {
@@ -541,6 +546,10 @@ impl Input {
             clicks: Clicks::new(double_click_interval()),
             pointer: None,
             wheel_remainder: [0; 2],
+            prev_cr: false,
+            caps_lock: unsafe {
+                (CGEventSourceFlagsState(CG_EVENT_SOURCE_HID_SYSTEM_STATE) & CG_ALPHA_SHIFT) != 0
+            },
         })
     }
 
@@ -568,7 +577,11 @@ impl Input {
 
     /// Handles a decrypted and authenticated input report. Unknown or malformed reports return false.
     pub fn handle_packet(&mut self, body: &[u8]) -> io::Result<bool> {
-        match decode_packet(body) {
+        let report = decode_packet(body);
+        if !matches!(report, Some(InputReport::Text { .. })) {
+            self.prev_cr = false;
+        }
+        match report {
             Some(InputReport::Key {
                 code,
                 modifiers,
@@ -587,15 +600,14 @@ impl Input {
         Ok(true)
     }
 
-    fn text(&self, text: &str) -> io::Result<()> {
+    fn text(&mut self, text: &str) -> io::Result<()> {
         let mut units = [0u16; 2];
-        let mut prev_cr = false;
         for ch in text.chars() {
-            if ch == '\n' && prev_cr {
-                prev_cr = false;
+            if ch == '\n' && self.prev_cr {
+                self.prev_cr = false;
                 continue;
             }
-            prev_cr = ch == '\r';
+            self.prev_cr = ch == '\r';
             if matches!(ch, '\r' | '\n' | '\t') {
                 let code = if ch == '\t' { 0x30 } else { 0x24 };
                 let press = Event::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, true) })?;
@@ -657,6 +669,9 @@ impl Input {
         if !pressed && !held {
             return Ok(());
         }
+        if code == 0x39 && pressed && !held {
+            self.caps_lock = !self.caps_lock;
+        }
         let current_modifier = modifier(code);
         let modifiers = if current_modifier != 0 {
             if pressed {
@@ -670,6 +685,9 @@ impl Input {
             self.modifiers(Some(code)) | wire_modifiers
         };
         let mut flags = cg_flags(modifiers);
+        if self.caps_lock {
+            flags |= CG_ALPHA_SHIFT;
+        }
         if matches!(code, 0x41 | 0x43 | 0x45 | 0x47 | 0x4b..=0x4e | 0x51..=0x59 | 0x5b | 0x5c) {
             flags |= CG_NUMERIC_PAD;
         }
@@ -818,6 +836,7 @@ impl Input {
             }
         }
         self.clicks.previous = None;
+        self.prev_cr = false;
         for key in self.keys.iter().copied().collect::<Vec<_>>() {
             if let Err(error) = self.key(key, false, 0) {
                 first_error.get_or_insert(error);

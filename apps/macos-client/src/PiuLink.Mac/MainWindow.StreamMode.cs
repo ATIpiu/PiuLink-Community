@@ -189,7 +189,8 @@ public sealed partial class MainWindow
                 });
                 try
                 {
-                    await companion.StreamMicrophoneAsync(control, lease, process.StandardOutput.BaseStream,
+                    using var bounded = HostCompanionClient.CreateBoundedPipeStream(process.StandardOutput.BaseStream);
+                    await companion.StreamMicrophoneAsync(control, lease, bounded,
                         device => Dispatcher.UIThread.Post(() =>
                         {
                             if (disposed || capture.IsCancellationRequested || activeMicrophone != capture) return;
@@ -426,7 +427,7 @@ public sealed partial class MainWindow
                         string? val = root.TryGetProperty("value", out var v) ? v.ValueKind == JsonValueKind.String ? v.GetString() : v.GetRawText() : null;
                         Dispatcher.UIThread.Post(async () =>
                         {
-                            try { await ExecuteCommandAsync(cmd, val); }
+                            try { await ExecuteCommandAsync(cmd, val, fromStreamBar: true); }
                             catch (Exception ex) { await LocalLog.WriteAsync("LiveMode IPC command failed: " + ex.Message); }
                         });
                     }
@@ -631,7 +632,7 @@ public sealed partial class MainWindow
             };
         }
 
-        public async Task ExecuteCommandAsync(string cmd, string? value = null, int? width = null, int? height = null, int? fps = null)
+        public async Task ExecuteCommandAsync(string cmd, string? value = null, int? width = null, int? height = null, int? fps = null, bool fromStreamBar = false)
         {
             if (disposed || sessionToken.IsCancellationRequested) return;
             switch (cmd)
@@ -641,7 +642,7 @@ public sealed partial class MainWindow
                     return;
                 case "toggle-mute":
                     muted = !muted;
-                    SendIpcCommand("set-mute", muted);
+                    if (!fromStreamBar) SendIpcCommand("set-mute", muted);
                     break;
                 case "toggle-mic":
                     if (!micAvailable) return;
@@ -660,19 +661,19 @@ public sealed partial class MainWindow
                     break;
                 case "toggle-hud":
                     hudVisible = !hudVisible;
-                    SendIpcCommand("set-hud", hudVisible);
+                    if (!fromStreamBar) SendIpcCommand("set-hud", hudVisible);
                     break;
                 case "toggle-cursor":
                     localCursor = !localCursor;
-                    SendIpcCommand("set-cursor", localCursor);
+                    if (!fromStreamBar) SendIpcCommand("set-cursor", localCursor);
                     break;
                 case "toggle-compact":
                     compactMode = !compactMode;
-                    SendIpcCommand("set-compact", compactMode);
+                    if (!fromStreamBar) SendIpcCommand("set-compact", compactMode);
                     break;
                 case "toggle-fullscreen":
                     fullscreenMode = !fullscreenMode;
-                    SendIpcCommand("set-fullscreen", fullscreenMode);
+                    if (!fromStreamBar) SendIpcCommand("set-fullscreen", fullscreenMode);
                     break;
                 case "set-fullscreen":
                     if (value is not null)
@@ -683,7 +684,7 @@ public sealed partial class MainWindow
                 case "set-auto-bitrate":
                     autoBitrate = true;
                     bitrateStatus = "等待主机确认";
-                    SendIpcCommand("set-auto-bitrate", true);
+                    if (!fromStreamBar) SendIpcCommand("set-auto-bitrate", true);
                     break;
                 case "set-bitrate":
                     if (int.TryParse(value, out var kbps) && kbps >= 500)
@@ -691,7 +692,7 @@ public sealed partial class MainWindow
                         autoBitrate = false;
                         bitrateKbps = kbps;
                         bitrateStatus = "等待主机确认";
-                        SendIpcCommand("set-bitrate", kbps);
+                        if (!fromStreamBar) SendIpcCommand("set-bitrate", kbps);
                     }
                     break;
                 case "refresh":

@@ -689,6 +689,7 @@ impl Sessions {
             None => None,
             Some("0") => Some(false),
             Some("1") if self.codecs.hevc >= 3 => Some(true),
+            Some("1") => Some(false),
             Some(_) => bail!("unsupported requested dynamic range"),
         };
         let key = Zeroizing::new(parse_key(&query)?);
@@ -1225,7 +1226,11 @@ impl Session {
                 "DESCRIBE" => {
                     described = true;
                     payload.push_str("a=x-ss-general.featureFlags:0\na=x-ss-general.encryptionSupported:7\na=x-ss-general.encryptionRequested:7\n");
-                    self.codecs.describe(&mut payload);
+                    let mut described_codecs = self.codecs;
+                    if self.hdr == Some(true) || mode.fps > 120 {
+                        described_codecs.av1 = described_codecs.av1.min(1);
+                    }
+                    described_codecs.describe(&mut payload);
                     AudioLayout::describe(self.audio_channels, &mut payload);
                     200
                 }

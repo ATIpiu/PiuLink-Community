@@ -172,18 +172,21 @@ public sealed partial class HostCompanionClient : IDisposable
             if (response.StatusCode == HttpStatusCode.Conflict) {
                 var body = await ReadBounded(response, 4096, token);
                 string? reason = null;
+                bool retrySamePermit = false;
                 try {
                     using var failure = JsonDocument.Parse(body);
                     if (failure.RootElement.TryGetProperty("error", out var value)) reason = value.GetString();
+                    if (failure.RootElement.TryGetProperty("retrySamePermit", out var flag) && flag.ValueKind == JsonValueKind.True)
+                        retrySamePermit = true;
                 } catch (JsonException) { }
                 if (reason == "display_recovery_failed") throw new IOException("请在 Host 的显示设置中点击“修复桌面布局”，再重新连接。");
                 if (reason == "retained_application")
                     throw new RetainedDisplayRouteException();
                 if (reason == "display_mode_unavailable")
                     throw new IOException("Host 屏幕不支持当前分辨率、帧率或显示模式。");
-                if (!string.IsNullOrEmpty(reason) && reason is not ("stream_active" or "display_recovering"))
+                if (!string.IsNullOrEmpty(reason) && reason is not ("stream_active" or "display_recovering" or "display_preparing"))
                     throw new IOException($"Host 无法准备屏幕（{reason}）。");
-                if (accessPermit != null) throw new IOException("主机正在使用或恢复桌面。请稍后重新连接。");
+                if (accessPermit != null && !retrySamePermit) throw new IOException("主机正在使用或恢复桌面。请稍后重新连接。");
                 if (attempt < 39) { await Task.Delay(500, token); continue; }
                 throw new IOException(reason == "display_recovering" ? "Host 仍在恢复屏幕，请稍后重试。" : "Host 仍有串流连接，请稍后重试。");
             }

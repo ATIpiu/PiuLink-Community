@@ -308,8 +308,23 @@ int piulinkStartConnection(PSERVER_INFORMATION server, PSTREAM_CONFIGURATION con
     params.color_space = config->colorSpace;
     params.color_range = config->colorRange;
 
+    int32_t tuning = -1;
+    const char* autoEnv = std::getenv("PIULINK_AUTO_BITRATE");
+    if (autoEnv && std::strcmp(autoEnv, "1") == 0) {
+        const char* prefEnv = std::getenv("PIULINK_AUTO_BITRATE_PREFERENCE");
+        if (prefEnv && std::strcmp(prefEnv, "1") == 0) {
+            tuning = 2; // stable
+        } else if (prefEnv && std::strcmp(prefEnv, "2") == 0) {
+            tuning = 1; // quality
+        } else {
+            tuning = 0; // balanced
+        }
+    }
+
     usingRust = true;
-    int result = pl_client_engine_register_callbacks(&callbacks) ? pl_client_engine_start(&params) : -1;
+    int result = pl_client_engine_register_callbacks(&callbacks)
+        ? pl_client_engine_start_with_bitrate(&params, tuning)
+        : -1;
     if (result != 0) {
         piulinkStopConnection();
     } else {
@@ -369,6 +384,7 @@ void piulinkWakeWaitForVideoFrame()
 }
 
 extern "C" int LiSendPiuLinkControl(int operation, int value);
+extern "C" int LiGetPiuLinkControlAck(int operation);
 
 void piulinkRequestIdrFrame()
 {
@@ -385,6 +401,13 @@ extern "C" int piulinkSendPiuLinkControl(int operation, int value)
     return usingRust
         ? pl_client_engine_send_piulink_control(operation, value)
         : LiSendPiuLinkControl(operation, value);
+}
+
+extern "C" int piulinkGetPiuLinkControlAck(int operation)
+{
+    return usingRust
+        ? pl_client_engine_get_piulink_ack(operation)
+        : LiGetPiuLinkControlAck(operation);
 }
 
 bool piulinkGetEstimatedRttInfo(uint32_t* rtt, uint32_t* variance)

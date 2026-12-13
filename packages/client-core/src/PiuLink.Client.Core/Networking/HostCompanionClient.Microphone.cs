@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using PiuLink.Client.Core.Streaming;
 
 namespace PiuLink.Client.Core.Networking;
@@ -32,7 +33,8 @@ public sealed partial class HostCompanionClient
         using var cancelled = token.Register(Stop);
         try
         {
-            await StreamMicrophoneAsync(control, lease, capture.StandardOutput.BaseStream, acknowledged, token, backend).ConfigureAwait(false);
+            using var bounded = CreateBoundedPipeStream(capture.StandardOutput.BaseStream);
+            await StreamMicrophoneAsync(control, lease, bounded, acknowledged, token, backend).ConfigureAwait(false);
         }
         catch (EndOfStreamException e) when (!token.IsCancellationRequested)
         {
@@ -60,6 +62,97 @@ public sealed partial class HostCompanionClient
         if (backend == "auto") return true;
         return backend is "wasapi" or "usbip" && root.TryGetProperty("backends", out var values) &&
             values.ValueKind == JsonValueKind.Array && values.EnumerateArray().Any(v => v.ValueKind == JsonValueKind.String && v.GetString() == backend);
+    }
+
+    /// Wraps a live OS capture pipe (e.g. macOS PiuLinkMicrophoneCapture or Linux parec)
+    /// so stale PCM frames accumulated during HTTP/TLS upgrade or brief TCP stalls are dropped
+    /// in favor of the freshest frames, avoiding OS pipe backpressure and Host burst rate-limiting.
+    public static Stream CreateBoundedPipeStream(Stream source, int maxFrames = 8, int frameBytes = 640)
+        => new BoundedMicrophonePipeStream(source, maxFrames, frameBytes);
+
+    private sealed class BoundedMicrophonePipeStream : Stream
+    {
+        private readonly Channel<byte[]> channel;
+        private readonly CancellationTokenSource pumpCts = new();
+        private readonly Task pumpTask;
+        private byte[]? currentFrame;
+        private int currentOffset;
+
+        public BoundedMicrophonePipeStream(Stream source, int maxFrames, int frameBytes)
+        {
+            channel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(Math.Max(1, maxFrames))
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+                SingleWriter = true,
+            });
+            pumpTask = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!pumpCts.IsCancellationRequested)
+                    {
+                        var frame = new byte[frameBytes];
+                        await source.ReadExactlyAsync(frame, pumpCts.Token).ConfigureAwait(false);
+                        channel.Writer.TryWrite(frame);
+                    }
+                    channel.Writer.TryComplete();
+                }
+                catch (EndOfStreamException)
+                {
+                    channel.Writer.TryComplete();
+                }
+                catch (OperationCanceledException)
+                {
+                    channel.Writer.TryComplete();
+                }
+                catch (Exception ex)
+                {
+                    channel.Writer.TryComplete(ex);
+                }
+            });
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count)
+            => ReadAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (buffer.IsEmpty) return 0;
+            if (currentFrame is null || currentOffset >= currentFrame.Length)
+            {
+                while (!channel.Reader.TryRead(out currentFrame))
+                {
+                    if (!await channel.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+                        return 0;
+                }
+                currentOffset = 0;
+            }
+            int take = Math.Min(buffer.Length, currentFrame.Length - currentOffset);
+            currentFrame.AsMemory(currentOffset, take).CopyTo(buffer);
+            currentOffset += take;
+            return take;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { pumpCts.Cancel(); } catch (ObjectDisposedException) { }
+                channel.Writer.TryComplete();
+                pumpCts.Dispose();
+            }
+            base.Dispose(disposing);
+        }
     }
 
     public async Task StreamMicrophoneAsync(GameStreamSessionControl control, string lease, Stream pcm, Action<string> acknowledged, CancellationToken token, string backend = "auto")

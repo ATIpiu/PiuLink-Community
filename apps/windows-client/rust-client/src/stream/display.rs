@@ -422,7 +422,7 @@ impl<'a> Lease<'a> {
                     "display_mode_unavailable" => {
                         return Err("Host 屏幕不支持当前分辨率、帧率或显示模式。".into())
                     }
-                    "" | "stream_active" | "display_recovering" => {}
+                    "" | "stream_active" | "display_recovering" | "display_preparing" => {}
                     _ => return Err("Host 无法准备屏幕。".into()),
                 }
                 if permit.is_some() && error["retrySamePermit"].as_bool() != Some(true) {

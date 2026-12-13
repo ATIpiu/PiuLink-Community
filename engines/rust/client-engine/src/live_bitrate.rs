@@ -24,7 +24,19 @@ pub(crate) struct LiveBitrate {
 }
 
 impl LiveBitrate {
+    #[cfg(test)]
     pub fn new(width: i32, height: i32, fps: i32, cap: i32, tuning: i32) -> Option<Self> {
+        Self::new_for_route(width, height, fps, cap, tuning, true)
+    }
+
+    pub fn new_for_route(
+        width: i32,
+        height: i32,
+        fps: i32,
+        cap: i32,
+        tuning: i32,
+        slash_initial: bool,
+    ) -> Option<Self> {
         if cap < MIN_BITRATE_KBPS || !(0..=2).contains(&tuning) {
             return None;
         }
@@ -38,8 +50,16 @@ impl LiveBitrate {
             tuning,
             false,
         );
-        let cap = cap.min((budgets >> 32) as i32);
-        let initial = (budgets as u32 as i32).min(cap);
+        let effective_cap = if slash_initial {
+            cap.min((budgets >> 32) as i32)
+        } else {
+            cap
+        };
+        let initial = if slash_initial {
+            (budgets as u32 as i32).min(effective_cap)
+        } else {
+            effective_cap
+        };
         let mut feedback = [0; FEEDBACK_STATE_BYTES];
         // The wire API initializes and updates the complete, owned buffer.
         unsafe {
@@ -48,13 +68,13 @@ impl LiveBitrate {
                 feedback.len(),
                 false,
                 initial,
-                cap,
+                effective_cap,
                 tuning == 1,
             );
         }
         Some(Self {
             feedback,
-            cap,
+            cap: effective_cap,
             initial,
             applied: 0,
             pending: None,

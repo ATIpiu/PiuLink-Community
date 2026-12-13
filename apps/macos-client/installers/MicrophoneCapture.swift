@@ -7,10 +7,27 @@ import Foundation
 // complete 20 ms PCM frames to its inherited non-blocking pipe.
 final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     private var pending = Data()
+    private var partialTail = Data()
     private let frameBytes = 640
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
         writeSample(sample)
+    }
+
+    private func drainPartialTail() -> Bool {
+        while !partialTail.isEmpty {
+            let count = partialTail.withUnsafeBytes {
+                Darwin.write(STDOUT_FILENO, $0.baseAddress!, partialTail.count)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { return false }
+                exit(6)
+            }
+            if count == 0 { exit(6) }
+            partialTail.removeFirst(count)
+        }
+        return true
     }
 
     func writeSample(_ sample: CMSampleBuffer) {
@@ -30,10 +47,27 @@ final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         guard status == kCMBlockBufferNoErr else { exit(5) }
         pending.append(chunk)
         while pending.count >= frameBytes {
+            // macOS PIPE_BUF (512) is smaller than frameBytes (640), so a legal partial
+            // write can occur under backpressure; finish its tail before starting a new
+            // frame so downstream 640-byte PCM alignment is never broken.
+            if !drainPartialTail() {
+                // Drop whole unstarted frames while the pipe is full so speech stays live.
+                pending.removeFirst(frameBytes)
+                continue
+            }
             let count = pending.withUnsafeBytes { Darwin.write(STDOUT_FILENO, $0.baseAddress!, frameBytes) }
-            // A slow network must not block the capture queue or build up old speech.
-            if count < 0 && errno == EINTR { continue }
-            if count != frameBytes && !(count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { exit(6) }
+            if count < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK {
+                    pending.removeFirst(frameBytes)
+                    continue
+                }
+                exit(6)
+            }
+            if count == 0 { exit(6) }
+            if count < frameBytes {
+                partialTail = Data(pending.prefix(frameBytes).dropFirst(count))
+            }
             pending.removeFirst(frameBytes)
         }
     }
