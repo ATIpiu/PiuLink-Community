@@ -21,13 +21,69 @@ struct ActiveAudioParams {
     channel_count: i32,
 }
 
-struct SharedAAudioSink(Arc<Mutex<Option<AAudioSink>>>);
+struct SharedAAudioSink {
+    aaudio: Arc<Mutex<Option<AAudioSink>>>,
+    fallback: Option<AndroidAudioSink>,
+    fallback_attempted: bool,
+    params: Option<ActiveAudioParams>,
+}
+
+impl SharedAAudioSink {
+    fn new(aaudio: Arc<Mutex<Option<AAudioSink>>>, params: Option<ActiveAudioParams>) -> Self {
+        Self {
+            aaudio,
+            fallback: None,
+            fallback_attempted: false,
+            params,
+        }
+    }
+
+    fn activate_jni_fallback(&mut self, pcm_len: usize) {
+        if self.fallback_attempted {
+            return;
+        }
+        self.fallback_attempted = true;
+        AAUDIO_ACTIVE.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = ACTIVE_AAUDIO_SINK.lock() {
+            if let Some(prev) = guard.take() {
+                if let Ok(mut inner) = prev.lock() {
+                    *inner = None;
+                }
+            }
+        }
+        let params = self
+            .params
+            .or_else(|| AAUDIO_PARAMS.lock().ok().and_then(|g| *g));
+        if let Some(p) = params {
+            if ar_init(p.audio_config, p.sample_rate, p.samples_per_frame) != 0 {
+                return;
+            }
+            ar_start();
+            self.fallback = open_jni_audio_sink(pcm_len);
+        }
+    }
+}
 
 impl AudioSink for SharedAAudioSink {
     fn play_sample(&mut self, pcm: &[i16]) {
-        if let Ok(mut guard) = self.0.lock() {
+        if let Some(fb) = self.fallback.as_mut() {
+            fb.play_sample(pcm);
+            return;
+        }
+        let mut need_fallback = false;
+        if let Ok(mut guard) = self.aaudio.lock() {
             if let Some(sink) = guard.as_mut() {
                 sink.play_sample(pcm);
+                if sink.needs_fallback() {
+                    *guard = None;
+                    need_fallback = true;
+                }
+            }
+        }
+        if need_fallback {
+            self.activate_jni_fallback(pcm.len());
+            if let Some(fb) = self.fallback.as_mut() {
+                fb.play_sample(pcm);
             }
         }
     }
@@ -153,6 +209,28 @@ struct AndroidAudioSink {
     cache: &'static BridgeCache,
     jbuf: GlobalRef,
     len: usize,
+}
+
+fn open_jni_audio_sink(default_pcm_len: usize) -> Option<AndroidAudioSink> {
+    let c = cache()?;
+    let mut env = c.jvm.attach_current_thread_as_daemon().ok()?;
+    let len = default_pcm_len.max(480);
+    let len_i32 = i32::try_from(len).ok()?;
+    let jbuf = match env.with_local_frame(4, |env| {
+        let nb = env.new_short_array(len_i32)?;
+        env.new_global_ref(nb)
+    }) {
+        Ok(g) => g,
+        Err(_) => {
+            let _ = env.exception_clear();
+            return None;
+        }
+    };
+    Some(AndroidAudioSink {
+        cache: c,
+        jbuf,
+        len,
+    })
 }
 
 impl AudioSink for AndroidAudioSink {
@@ -346,6 +424,7 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
     }
     fn open_audio_sink(&self, default_pcm_len: usize) -> Option<Box<dyn AudioSink>> {
         if is_aaudio_active() {
+            let params = AAUDIO_PARAMS.lock().ok().and_then(|g| *g);
             if let Some(handle) = ACTIVE_AAUDIO_SINK.lock().ok().and_then(|g| g.clone()) {
                 let ready = handle
                     .lock()
@@ -353,10 +432,9 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
                     .and_then(|mut inner| inner.as_mut().map(|s| s.start().is_ok()))
                     .unwrap_or(false);
                 if ready {
-                    return Some(Box::new(SharedAAudioSink(handle)));
+                    return Some(Box::new(SharedAAudioSink::new(handle, params)));
                 }
             }
-            let params = AAUDIO_PARAMS.lock().ok().and_then(|g| *g);
             if let Some(p) = params {
                 if let Ok(mut sink) = AAudioSink::open(p.sample_rate, p.channel_count) {
                     if sink.start().is_ok() {
@@ -364,7 +442,7 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
                         if let Ok(mut guard) = ACTIVE_AAUDIO_SINK.lock() {
                             *guard = Some(handle.clone());
                         }
-                        return Some(Box::new(SharedAAudioSink(handle)));
+                        return Some(Box::new(SharedAAudioSink::new(handle, params)));
                     }
                 }
             }
@@ -384,21 +462,7 @@ impl ClientPlatformBridge for AndroidPlatformBridge {
                 ar_start();
             }
         }
-        let c = cache()?;
-        let mut env = c.jvm.attach_current_thread_as_daemon().ok()?;
-        let len = default_pcm_len.max(480);
-        let len_i32 = i32::try_from(len).ok()?;
-        let jbuf = match env.with_local_frame(4, |env| {
-            let nb = env.new_short_array(len_i32)?;
-            env.new_global_ref(nb)
-        }) {
-            Ok(g) => g,
-            Err(_) => {
-                let _ = env.exception_clear();
-                return None;
-            }
-        };
-        Some(Box::new(AndroidAudioSink { cache: c, jbuf, len }))
+        Some(Box::new(open_jni_audio_sink(default_pcm_len)?))
     }
 }
 

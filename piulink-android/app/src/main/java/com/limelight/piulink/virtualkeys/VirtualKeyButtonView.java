@@ -152,12 +152,24 @@ public final class VirtualKeyButtonView extends View {
         return handlePlayTouch(event);
     }
 
+    private float pointerCoordX(MotionEvent event, int pointerIndex) {
+        return android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q
+                ? event.getRawX(pointerIndex)
+                : getX() + event.getX(pointerIndex);
+    }
+
+    private float pointerCoordY(MotionEvent event, int pointerIndex) {
+        return android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q
+                ? event.getRawY(pointerIndex)
+                : getY() + event.getY(pointerIndex);
+    }
+
     private boolean handleEditTouch(MotionEvent event) {
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 dragPointerId = event.getPointerId(0);
-                dragStartRawX = event.getRawX();
-                dragStartRawY = event.getRawY();
+                dragStartRawX = pointerCoordX(event, 0);
+                dragStartRawY = pointerCoordY(event, 0);
                 dragStartXPercent = item.xPercent;
                 dragStartYPercent = item.yPercent;
                 if (editListener != null) {
@@ -172,8 +184,8 @@ public final class VirtualKeyButtonView extends View {
                 int parentW = parent != null ? parent.getWidth() : 0;
                 int parentH = parent != null ? parent.getHeight() : 0;
                 if (parentW <= 0 || parentH <= 0) return true;
-                float nextX = dragStartXPercent + (event.getRawX() - dragStartRawX) / parentW;
-                float nextY = dragStartYPercent + (event.getRawY() - dragStartRawY) / parentH;
+                float nextX = dragStartXPercent + (pointerCoordX(event, idx) - dragStartRawX) / parentW;
+                float nextY = dragStartYPercent + (pointerCoordY(event, idx) - dragStartRawY) / parentH;
                 if (editListener != null) {
                     editListener.onDragged(item, nextX, nextY);
                 }

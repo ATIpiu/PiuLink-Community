@@ -80,10 +80,13 @@ public sealed partial class MainWindow
 
     protected override void OnClosing(WindowClosingEventArgs e)
     {
+        if (ShouldHideMacWindow(macMenuBarReady, e.CloseReason, e.IsProgrammatic))
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
         base.OnClosing(e);
-        if (e.Cancel || !ShouldHideMacWindow(macMenuBarReady, e.CloseReason, e.IsProgrammatic)) return;
-        e.Cancel = true;
-        Hide();
     }
 
     private sealed class HostMenuBar : IDisposable

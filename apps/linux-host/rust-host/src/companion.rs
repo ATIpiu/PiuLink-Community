@@ -75,6 +75,8 @@ pub struct CompanionServerConfig {
 }
 
 type LeaseCell = Arc<Mutex<Option<ActiveDisplayLease>>>;
+type DisplayRefresher = Arc<dyn Fn() -> Vec<LinuxDisplay> + Send + Sync>;
+type DisplayRefresherCell = Arc<RwLock<Option<DisplayRefresher>>>;
 
 /// Custom `rustls` client certificate verifier that requests an optional client
 /// certificate, verifies that any presented certificate is valid X.509 DER and
@@ -179,19 +181,25 @@ fn build_tls_server_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerCo
 
 struct PrefixedStream<S> {
     prefix: Option<u8>,
+    deadline: std::cell::Cell<Option<Instant>>,
     inner: S,
 }
 
 impl<S> PrefixedStream<S> {
-    fn new(first_byte: u8, inner: S) -> Self {
+    fn new(first_byte: u8, inner: S, deadline: Instant) -> Self {
         Self {
             prefix: Some(first_byte),
+            deadline: std::cell::Cell::new(Some(deadline)),
             inner,
         }
     }
+
+    fn set_deadline(&self, deadline: Instant) {
+        self.deadline.set(Some(deadline));
+    }
 }
 
-impl<S: Read> Read for PrefixedStream<S> {
+impl<S: Read + CompanionIo> Read for PrefixedStream<S> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -199,6 +207,16 @@ impl<S: Read> Read for PrefixedStream<S> {
         if let Some(byte) = self.prefix.take() {
             buf[0] = byte;
             return Ok(1);
+        }
+        if let Some(deadline) = self.deadline.get() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "request deadline exceeded",
+                ));
+            }
+            self.inner.set_read_timeout(Some(remaining))?;
         }
         self.inner.read(buf)
     }
@@ -216,6 +234,17 @@ impl<S: Write> Write for PrefixedStream<S> {
 
 trait CompanionIo: Read + Write {
     fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()>;
+
+    fn set_read_deadline(&self, deadline: Instant) -> std::io::Result<()> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "request deadline exceeded",
+            ));
+        }
+        self.set_read_timeout(Some(remaining))
+    }
 }
 
 impl CompanionIo for TcpStream {
@@ -227,6 +256,18 @@ impl CompanionIo for TcpStream {
 impl CompanionIo for rustls::Stream<'_, ServerConnection, PrefixedStream<TcpStream>> {
     fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
         self.sock.inner.set_read_timeout(dur)
+    }
+
+    fn set_read_deadline(&self, deadline: Instant) -> std::io::Result<()> {
+        self.sock.set_deadline(deadline);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "request deadline exceeded",
+            ));
+        }
+        self.sock.inner.set_read_timeout(Some(remaining))
     }
 }
 
@@ -343,7 +384,23 @@ pub struct CompanionServer {
     alive: Arc<AtomicBool>,
     active_connections: Arc<AtomicUsize>,
     state: Arc<RwLock<CompanionServerConfig>>,
+    display_refresher: DisplayRefresherCell,
     thread: Option<JoinHandle<()>>,
+}
+
+fn bind_companion_listener(bind_addr: SocketAddr) -> Result<TcpListener> {
+    match TcpListener::bind(bind_addr) {
+        Ok(listener) => Ok(listener),
+        Err(v6_err) if bind_addr.is_ipv6() && bind_addr.ip().is_unspecified() => {
+            let fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bind_addr.port());
+            TcpListener::bind(fallback).with_context(|| {
+                format!(
+                    "bind Companion TCP server on {bind_addr} ({v6_err}) and IPv4 fallback {fallback}"
+                )
+            })
+        }
+        Err(err) => Err(err).with_context(|| format!("bind Companion TCP server on {bind_addr}")),
+    }
 }
 
 impl CompanionServer {
@@ -362,8 +419,7 @@ impl CompanionServer {
         };
         let tls_config = build_tls_server_config(&cert_pem, &key_pem)?;
 
-        let listener = TcpListener::bind(bind_addr)
-            .with_context(|| format!("bind Companion TCP server on {bind_addr}"))?;
+        let listener = bind_companion_listener(bind_addr)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
 
@@ -377,6 +433,8 @@ impl CompanionServer {
         let lease_cell: LeaseCell = Arc::new(Mutex::new(None));
         let state = Arc::new(RwLock::new(config));
         let state_ref = state.clone();
+        let display_refresher: DisplayRefresherCell = Arc::new(RwLock::new(None));
+        let refresher_ref = display_refresher.clone();
 
         let thread = thread::spawn(move || {
             let _alive_guard = AliveGuard { alive: alive_flag };
@@ -397,12 +455,14 @@ impl CompanionServer {
                         let st = state_ref.clone();
                         let tls = tls_config.clone();
                         let leases = lease_cell.clone();
+                        let refresher = refresher_ref.clone();
                         if thread::Builder::new()
                             .name("companion-conn".to_string())
                             .spawn(move || {
                                 let _peer_guard = peer_guard;
                                 let _guard = conn_guard;
-                                let _ = handle_connection(stream, peer, &st, &leases, &tls);
+                                let _ =
+                                    handle_connection(stream, peer, &st, &leases, &tls, &refresher);
                             })
                             .is_err()
                         {
@@ -433,6 +493,7 @@ impl CompanionServer {
             alive,
             active_connections,
             state,
+            display_refresher,
             thread: Some(thread),
         })
     }
@@ -452,6 +513,15 @@ impl CompanionServer {
     pub fn update_displays(&self, displays: Vec<LinuxDisplay>) {
         if let Ok(mut guard) = self.state.write() {
             guard.displays = displays;
+        }
+    }
+
+    pub fn set_display_refresher(
+        &self,
+        refresher: impl Fn() -> Vec<LinuxDisplay> + Send + Sync + 'static,
+    ) {
+        if let Ok(mut guard) = self.display_refresher.write() {
+            *guard = Some(Arc::new(refresher));
         }
     }
 
@@ -585,12 +655,29 @@ fn match_paired_client_cert(
         .map(|fp| fp.to_ascii_uppercase())
 }
 
+fn refresh_displays_if_configured(
+    state: &Arc<RwLock<CompanionServerConfig>>,
+    refresher: &DisplayRefresherCell,
+    fallback: &[LinuxDisplay],
+) -> Vec<LinuxDisplay> {
+    let cb = refresher.read().ok().and_then(|g| g.clone());
+    let Some(cb) = cb else {
+        return fallback.to_vec();
+    };
+    let fresh = cb();
+    if let Ok(mut guard) = state.write() {
+        guard.displays = fresh.clone();
+    }
+    fresh
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     peer: SocketAddr,
     state: &Arc<RwLock<CompanionServerConfig>>,
     leases: &LeaseCell,
     tls_config: &Arc<ServerConfig>,
+    refresher: &DisplayRefresherCell,
 ) -> std::io::Result<()> {
     let now = Instant::now();
     let deadline = now + REQUEST_DEADLINE;
@@ -626,8 +713,9 @@ fn handle_connection(
                 )?;
                 return Ok(());
             }
+            let displays = refresh_displays_if_configured(state, refresher, &snapshot.displays);
             let inv = build_companion_inventory(
-                &snapshot.displays,
+                &displays,
                 snapshot.selected_display_id.as_deref(),
             );
             let payload = serde_json::to_vec(&inv).unwrap_or_default();
@@ -643,6 +731,7 @@ fn handle_connection(
                 state,
                 leases,
                 tls_config,
+                refresher,
                 preamble_deadline,
                 deadline,
             )?;
@@ -656,6 +745,7 @@ fn handle_connection(
                 None,
                 state,
                 leases,
+                refresher,
                 preamble_deadline,
                 deadline,
             )?;
@@ -672,14 +762,16 @@ fn handle_tls_connection(
     state: &Arc<RwLock<CompanionServerConfig>>,
     leases: &LeaseCell,
     tls_config: &Arc<ServerConfig>,
+    refresher: &DisplayRefresherCell,
     preamble_deadline: Instant,
     deadline: Instant,
 ) -> std::io::Result<()> {
-    let mut prefixed = PrefixedStream::new(first_byte, stream);
+    let mut prefixed = PrefixedStream::new(first_byte, stream, preamble_deadline);
     let mut conn = ServerConnection::new(tls_config.clone())
         .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
 
     while conn.is_handshaking() {
+        prefixed.set_deadline(preamble_deadline);
         set_remaining_read_timeout(&prefixed.inner, preamble_deadline)?;
         conn.complete_io(&mut prefixed)?;
     }
@@ -724,8 +816,9 @@ fn handle_tls_connection(
                 )?;
                 return Ok(());
             }
+            let displays = refresh_displays_if_configured(state, refresher, &snapshot.displays);
             let inv = build_companion_inventory(
-                &snapshot.displays,
+                &displays,
                 snapshot.selected_display_id.as_deref(),
             );
             let payload = serde_json::to_vec(&inv).unwrap_or_default();
@@ -742,6 +835,7 @@ fn handle_tls_connection(
                 owner.as_deref(),
                 state,
                 leases,
+                refresher,
                 preamble_deadline,
                 deadline,
             )?;
@@ -758,14 +852,7 @@ fn set_remaining_read_timeout<S: CompanionIo>(
     stream: &S,
     deadline: Instant,
 ) -> std::io::Result<()> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(std::io::Error::new(
-            ErrorKind::TimedOut,
-            "request deadline exceeded",
-        ));
-    }
-    stream.set_read_timeout(Some(remaining))
+    stream.set_read_deadline(deadline)
 }
 
 fn read_headers_with_deadline<S: CompanionIo>(
@@ -874,6 +961,7 @@ pub fn handle_http_request(
         None
     };
     let leases: LeaseCell = Arc::new(Mutex::new(None));
+    let refresher: DisplayRefresherCell = Arc::new(RwLock::new(None));
     handle_http_request_io(
         stream,
         first_byte,
@@ -882,6 +970,7 @@ pub fn handle_http_request(
         owner,
         &state,
         &leases,
+        &refresher,
         deadline,
         deadline,
     )
@@ -895,6 +984,7 @@ fn handle_http_request_io<S: CompanionIo>(
     owner: Option<&str>,
     state: &Arc<RwLock<CompanionServerConfig>>,
     leases: &LeaseCell,
+    refresher: &DisplayRefresherCell,
     header_deadline: Instant,
     deadline: Instant,
 ) -> std::io::Result<()> {
@@ -1051,8 +1141,9 @@ fn handle_http_request_io<S: CompanionIo>(
     let stream = reader.into_inner();
     match (method, path) {
         ("GET", "/v1/displays") => {
+            let displays = refresh_displays_if_configured(state, refresher, &snapshot.displays);
             let inv = build_companion_inventory(
-                &snapshot.displays,
+                &displays,
                 snapshot.selected_display_id.as_deref(),
             );
             let payload = serde_json::to_vec(&inv).unwrap_or_default();
@@ -1062,8 +1153,9 @@ fn handle_http_request_io<S: CompanionIo>(
             let parsed: Result<DisplaySelectionRequest, _> = serde_json::from_slice(&body);
             match parsed {
                 Ok(sel) => {
-                    let target = snapshot
-                        .displays
+                    let displays =
+                        refresh_displays_if_configured(state, refresher, &snapshot.displays);
+                    let target = displays
                         .iter()
                         .find(|d| {
                             sel.device_id
@@ -1071,7 +1163,7 @@ fn handle_http_request_io<S: CompanionIo>(
                                 .map(|id| d.device_id == id)
                                 .unwrap_or(d.is_primary)
                         })
-                        .or_else(|| snapshot.displays.first())
+                        .or_else(|| displays.first())
                         .cloned();
                     match target {
                         Some(disp) if validate_selection(&disp, &sel).is_ok() => {
@@ -1308,4 +1400,129 @@ fn write_http_json<W: Write>(
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display::DisplayBackend;
+    use piulink_client_app::{DisplayBounds, DisplayMode};
+
+    #[test]
+    fn tls_slowloris_one_byte_drip_times_out_at_preamble_deadline() {
+        let id = generate_host_tls_identity().unwrap();
+        let tls_config = build_tls_server_config(&id.cert_pem, &id.key_pem).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = thread::spawn(move || {
+            let mut sock = TcpStream::connect(addr).unwrap();
+            // Send 5-byte TLS ClientHello header claiming a 16 KiB record (0x4000 bytes),
+            // then drip 1 byte every 80ms so per-syscall SO_RCVTIMEO would never fire if
+            // PrefixedStream did not enforce the cumulative deadline.
+            let _ = sock.write_all(&[0x16, 0x03, 0x01, 0x40, 0x00]);
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(80));
+                if sock.write_all(&[0x00]).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (mut server_stream, peer) = listener.accept().unwrap();
+        let mut first = [0u8; 1];
+        server_stream.read_exact(&mut first).unwrap();
+        assert_eq!(first[0], MARKER_TLS_CLIENT_HELLO);
+
+        let state = Arc::new(RwLock::new(CompanionServerConfig::default()));
+        let leases: LeaseCell = Arc::new(Mutex::new(None));
+        let refresher: DisplayRefresherCell = Arc::new(RwLock::new(None));
+        let started = Instant::now();
+        let preamble_deadline = started + Duration::from_millis(350);
+        let req_deadline = started + Duration::from_secs(5);
+
+        let err = handle_tls_connection(
+            server_stream,
+            first[0],
+            peer,
+            &state,
+            &leases,
+            &tls_config,
+            &refresher,
+            preamble_deadline,
+            req_deadline,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock),
+            "expected TimedOut/WouldBlock, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "Slowloris dripper bypassed preamble deadline: elapsed={elapsed:?}"
+        );
+
+        let _ = client.join();
+    }
+
+    #[test]
+    fn display_refresher_updates_inventory_dynamically() {
+        let mut server = CompanionServer::start(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            CompanionServerConfig {
+                host_fingerprint: "A".repeat(64),
+                ssh_port: 22,
+                username: "tester".to_string(),
+                allow_insecure_loopback: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        server.set_display_refresher(move || {
+            let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+            vec![LinuxDisplay {
+                capture_index: 0,
+                capture_output: format!("DP-{n}"),
+                device_id: format!("DP-{n}"),
+                name: format!("Monitor {n}"),
+                connector: format!("DP-{n}"),
+                backend: DisplayBackend::X11,
+                is_primary: true,
+                is_virtual: false,
+                width: 1920,
+                height: 1080,
+                refresh_rate: 60,
+                bounds: DisplayBounds {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                modes: vec![DisplayMode {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                }],
+            }]
+        });
+
+        let fetch = |addr: SocketAddr| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(b"GET /v1/displays HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        let first = fetch(server.local_addr());
+        let second = fetch(server.local_addr());
+        assert!(first.contains("\"DP-0\""), "first={first}");
+        assert!(second.contains("\"DP-1\""), "second={second}");
+        server.stop();
+    }
 }

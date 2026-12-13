@@ -886,6 +886,25 @@ internal static class Program
             Check(!isInvite && sshTarget == new HostEndpoint("192.0.2.88", 51000),
                 "OpenMacSshAsync parses bare-IP hosts using the configured custom base port");
             savePort.Invoke(hostWindow, [null]);
+
+            // Wave 140: macOS red-X close hides window without triggering stream teardown when menu bar is active.
+            hostWindow.Show();
+            typeof(MainWindow).GetField("macMenuBarReady", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(hostWindow, true);
+            typeof(MainWindow).GetField("activeStreamEndpoint", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .SetValue(hostWindow, HostEndpoint.Parse("127.0.0.1:48989"));
+            var closeFromNative = typeof(Window).GetMethod("HandleClosing",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+            bool closeCancelled = Equals(closeFromNative.Invoke(hostWindow, [WindowCloseReason.WindowClosing]), true);
+            bool closingInProgress = (bool)typeof(MainWindow).GetField("closingInProgress", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(hostWindow)!;
+            bool closingCleanupDone = (bool)typeof(MainWindow).GetField("closingCleanupDone", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(hostWindow)!;
+            Check(closeCancelled && !hostWindow.IsVisible && !closingInProgress && !closingCleanupDone,
+                "macOS red-X close hides window to menu bar without killing active stream");
+            typeof(MainWindow).GetField("activeStreamEndpoint", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(hostWindow, null);
+            typeof(MainWindow).GetField("macMenuBarReady", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(hostWindow, false);
+
+            // Wave 140: DirectInviteClient.DisconnectAllAsync is safe when no P2P sidecars are active.
+            await DirectInviteClient.DisconnectAllAsync();
+            Check(!DirectInviteClient.HasActiveSessions, "DirectInviteClient.DisconnectAllAsync leaves no active sessions");
         }
         finally { hostWindow.Close(); }
     }

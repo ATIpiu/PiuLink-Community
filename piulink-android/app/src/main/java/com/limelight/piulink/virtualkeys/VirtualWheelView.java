@@ -200,13 +200,25 @@ public final class VirtualWheelView extends View {
         return handlePlayTouch(event);
     }
 
+    private float pointerCoordX(MotionEvent event, int pointerIndex) {
+        return android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q
+                ? event.getRawX(pointerIndex)
+                : getX() + event.getX(pointerIndex);
+    }
+
+    private float pointerCoordY(MotionEvent event, int pointerIndex) {
+        return android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q
+                ? event.getRawY(pointerIndex)
+                : getY() + event.getY(pointerIndex);
+    }
+
     private boolean handleEditTouch(MotionEvent event) {
         int action = event.getActionMasked();
         switch (action) {
             case MotionEvent.ACTION_DOWN:
                 dragPointerId = event.getPointerId(0);
-                dragStartRawX = event.getRawX();
-                dragStartRawY = event.getRawY();
+                dragStartRawX = pointerCoordX(event, 0);
+                dragStartRawY = pointerCoordY(event, 0);
                 dragStartXPercent = item.xPercent;
                 dragStartYPercent = item.yPercent;
                 if (editListener != null) {
@@ -221,8 +233,8 @@ public final class VirtualWheelView extends View {
                 int parentW = parent != null ? parent.getWidth() : 0;
                 int parentH = parent != null ? parent.getHeight() : 0;
                 if (parentW <= 0 || parentH <= 0) return true;
-                float dx = event.getRawX() - dragStartRawX;
-                float dy = event.getRawY() - dragStartRawY;
+                float dx = pointerCoordX(event, idx) - dragStartRawX;
+                float dy = pointerCoordY(event, idx) - dragStartRawY;
                 float nextX = dragStartXPercent + dx / parentW;
                 float nextY = dragStartYPercent + dy / parentH;
                 if (editListener != null) {

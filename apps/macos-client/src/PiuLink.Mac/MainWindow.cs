@@ -286,8 +286,11 @@ public sealed partial class MainWindow : Window
         };
         Closing += async (_, e) =>
         {
+            if (ShouldHideMacWindow(macMenuBarReady, e.CloseReason, e.IsProgrammatic)) return;
             if (closingCleanupDone) return;
-            if (activeClientStreamProcess is not { HasExited: false } && activeStreamEndpoint == null) return;
+            bool hasActiveStream = activeClientStreamProcess is { HasExited: false } || activeStreamEndpoint != null;
+            bool hasDirectInvites = DirectInviteClient.HasActiveSessions;
+            if (!hasActiveStream && !hasDirectInvites) return;
             e.Cancel = true;
             if (closingInProgress) return;
             closingInProgress = true;
@@ -311,6 +314,8 @@ public sealed partial class MainWindow : Window
                     }
                     catch (Exception ex) { await LocalLog.WriteAsync("Abort lease on close failed: " + ex.Message); }
                 }
+                try { await DirectInviteClient.DisconnectAllAsync().WaitAsync(TimeSpan.FromSeconds(4)); }
+                catch (Exception ex) { await LocalLog.WriteAsync("Disconnect P2P invites on close failed: " + ex.Message); }
             }
             catch (Exception ex) { await LocalLog.WriteAsync("Close cleanup failed: " + ex.Message); }
             finally

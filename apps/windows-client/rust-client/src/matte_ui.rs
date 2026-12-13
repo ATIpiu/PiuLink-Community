@@ -253,11 +253,13 @@ enum PendingReconfigure {
         target: String,
         stream: Arc<ReconfigureControl>,
         cancel: Arc<AtomicBool>,
+        privacy: bool,
     },
     Stopping {
         target: String,
         settings: StreamSettings,
         display: Option<String>,
+        privacy: bool,
     },
 }
 
@@ -382,11 +384,15 @@ fn resolve_display_capabilities(
         .filter(|o| !o.is_empty())
     {
         for &opt in opts {
-            if (100..=500).contains(&opt) && !scale_options.contains(&opt) {
+            if opt != 0
+                && crate::profile_settings::StreamExtras::SCALES.contains(&opt)
+                && !scale_options.contains(&opt)
+            {
                 scale_options.push(opt);
             }
         }
-    } else {
+    }
+    if scale_options.len() == 1 {
         for opt in crate::profile_settings::StreamExtras::SCALES {
             if opt != 0 && !scale_options.contains(&opt) {
                 scale_options.push(opt);
@@ -988,11 +994,13 @@ impl MatteUiState {
         let stream = self.active_reconfigure.as_ref()?.clone();
         let settings = self.draft_settings.clone();
         let display = self.draft_display.clone();
+        let privacy = self.privacy_target.as_deref() == Some(target.as_str());
         let cancel = Arc::new(AtomicBool::new(false));
         self.pending_reconfigure = Some(PendingReconfigure::Saving {
             target: target.clone(),
             stream,
             cancel: cancel.clone(),
+            privacy,
         });
         Some((target, settings, display, cancel))
     }
@@ -1002,6 +1010,7 @@ impl MatteUiState {
             target,
             stream,
             cancel,
+            privacy,
         }) = self
             .pending_reconfigure
             .take_if(|phase| matches!(phase, PendingReconfigure::Saving { .. }))
@@ -1039,6 +1048,7 @@ impl MatteUiState {
                         target,
                         settings,
                         display,
+                        privacy,
                     });
                     self.connection_text = "已保存设置，正在关闭当前串流并等待主机恢复…".to_string();
                     "已保存设置，正在关闭当前串流并等待主机恢复…".to_string()
@@ -1062,6 +1072,7 @@ impl MatteUiState {
             target,
             settings,
             display,
+            privacy,
         } = self
             .pending_reconfigure
             .take_if(|phase| matches!(phase, PendingReconfigure::Stopping { .. }))?
@@ -1079,6 +1090,7 @@ impl MatteUiState {
         {
             return None;
         }
+        dest.privacy = privacy;
         dest.app.id = peer.app_id().or(dest.app.id);
         Some((dest, settings, display))
     }
@@ -5145,8 +5157,13 @@ fn render_displays_modal(mut state: Signal<MatteUiState>) -> Element {
     drop(s);
 
     let dev_id = dev.as_ref().and_then(|d| d.id.clone()).unwrap_or_default();
-    let dev_settings = dev.and_then(|d| d.stream_settings).unwrap_or_default();
+    let dev_target = dev.as_ref().map(|d| d.target().to_owned()).unwrap_or_default();
+    let dev_settings = resolve_display_modal_settings(
+        dev.as_ref(),
+        crate::devices::load_default_stream_settings,
+    );
     let dev_id_auto = dev_id.clone();
+    let dev_target_auto = dev_target.clone();
     let dev_settings_auto = dev_settings.clone();
     let action_disabled = if streaming_selected { !can_reconfigure } else { busy } || dev_id.is_empty();
 
@@ -5161,11 +5178,20 @@ fn render_displays_modal(mut state: Signal<MatteUiState>) -> Element {
                         {
                             let mut st = state.write();
                             st.draft_display = None;
+                            if st.privacy_target.as_deref() == Some(dev_target_auto.as_str()) {
+                                st.privacy_target = None;
+                            }
                             st.navigate_to_modal(ModalKind::Settings);
                         }
                         apply_active_stream_reconfigure(state);
                     } else {
-                        state.write().draft_display = None;
+                        {
+                            let mut st = state.write();
+                            st.draft_display = None;
+                            if st.privacy_target.as_deref() == Some(dev_target_auto.as_str()) {
+                                st.privacy_target = None;
+                            }
+                        }
                         spawn_action(
                             state,
                             Action::Configure(dev_id_auto.clone(), dev_settings_auto.clone(), None),
@@ -5190,6 +5216,7 @@ fn render_displays_modal(mut state: Signal<MatteUiState>) -> Element {
                     let did = disp.device_id.clone();
                     let is_curr = current_disp.as_deref() == Some(did.as_str());
                     let pid = dev_id.clone();
+                    let target_for_disp = dev_target.clone();
                     let stgs = dev_settings.clone();
                     let mut meta_parts: Vec<String> = Vec::new();
                     if let (Some(w), Some(h)) = (disp.width, disp.height) {
@@ -5211,11 +5238,20 @@ fn render_displays_modal(mut state: Signal<MatteUiState>) -> Element {
                                     {
                                         let mut st = state.write();
                                         st.draft_display = Some(did.clone());
+                                        if st.privacy_target.as_deref() == Some(target_for_disp.as_str()) {
+                                            st.privacy_target = None;
+                                        }
                                         st.navigate_to_modal(ModalKind::Settings);
                                     }
                                     apply_active_stream_reconfigure(state);
                                 } else {
-                                    state.write().draft_display = Some(did.clone());
+                                    {
+                                        let mut st = state.write();
+                                        st.draft_display = Some(did.clone());
+                                        if st.privacy_target.as_deref() == Some(target_for_disp.as_str()) {
+                                            st.privacy_target = None;
+                                        }
+                                    }
                                     spawn_action(
                                         state,
                                         Action::Configure(pid.clone(), stgs.clone(), Some(did.clone())),
@@ -8961,6 +8997,7 @@ mod tests {
             target: active_id.clone(),
             settings: settings.clone(),
             display: display.clone(),
+            privacy: false,
         });
         assert!(s
             .take_pending_reconfigure_restart(Some(dest.clone()), &peer, true)
@@ -8969,6 +9006,7 @@ mod tests {
             target: active_id,
             settings,
             display,
+            privacy: false,
         });
         s.selected_id = other_id;
         assert!(s
@@ -9091,4 +9129,122 @@ mod tests {
         assert!(l_caps.window_gathering_note.is_some());
         assert!(l_caps.scale_options.contains(&125));
     }
+
+    #[test]
+    fn host_advertised_scale_options_are_filtered_to_supported_scales() {
+        let display = Display {
+            device_id: "phys-1".to_string(),
+            name: "Monitor".to_string(),
+            is_primary: true,
+            is_virtual: false,
+            width: Some(3840),
+            height: Some(2160),
+            modes: vec![],
+            scale_percent: Some(150),
+            // 110, 140, 425 are outside StreamExtras::SCALES
+            scale_options: vec![100, 110, 125, 140, 150, 350, 400, 425],
+            supports_window_gathering: Some(true),
+            supports_display_scaling: Some(true),
+            supports_exclusive_capture: None,
+        };
+        let caps = resolve_display_capabilities(&[display], None, false, "1920x1080", 60, 0);
+        assert_eq!(caps.scale_options, vec![0, 100, 125, 150, 350, 400]);
+        for &opt in &caps.scale_options {
+            assert!(crate::profile_settings::StreamExtras::SCALES.contains(&opt));
+        }
+    }
+
+    #[test]
+    fn display_modal_inherits_global_default_settings_when_device_has_none() {
+        let mut custom_global = StreamSettings::default();
+        custom_global.resolution = "2560x1440".to_string();
+        custom_global.frames_per_second = 120;
+        let device_without_settings: Device = serde_json::from_str(
+            r#"{"id":"f2f1ef35-f9bf-4d2d-a1d5-0945b967c448","name":"PC","address":"192.168.1.5"}"#,
+        )
+        .unwrap();
+        let resolved =
+            resolve_display_modal_settings(Some(&device_without_settings), || custom_global.clone());
+        assert_eq!(resolved.resolution, "2560x1440");
+        assert_eq!(resolved.frames_per_second, 120);
+    }
+
+    #[test]
+    fn active_stream_reconfigure_updates_privacy_from_new_selection() {
+        let (tx, _rx) = tokio_mpsc::unbounded_channel();
+        let mut state = MatteUiState::new(PathBuf::new(), tx, false);
+        let dev_id = "f2f1ef35-f9bf-4d2d-a1d5-0945b967c448".to_string();
+        let device: Device = serde_json::from_str(&format!(
+            r#"{{"id":"{dev_id}","name":"PC","address":"192.168.1.5","streamSettings":{{"resolution":"1920x1080","framesPerSecond":60}}}}"#
+        ))
+        .unwrap();
+        state.devices = vec![device.clone()];
+        state.selected_id = dev_id.clone();
+
+        let reconfigure = Arc::new(ReconfigureControl::default());
+        reconfigure.set_ready(true);
+        state.active_reconfigure = Some(reconfigure);
+        state.active_stream_dest = Some(ActiveStreamTarget {
+            target: dev_id.clone(),
+            app: Application {
+                id: Some(1),
+                name: "Desktop".to_string(),
+            },
+            privacy: true,
+            route_id: None,
+        });
+
+        // Case 1: Was in Privacy Mode (true), user picks physical display -> privacy_target cleared -> restarts with privacy=false.
+        state.privacy_target = None;
+        state.draft_display = Some("phys-1".to_string());
+        assert!(state.begin_reconfigure_save().is_some());
+        let mut configured = device.clone();
+        configured.display_id = Some("phys-1".to_string());
+        let _ = state.finish_reconfigure_save(Ok(Reply::Configured(configured)));
+        let finished_dest = state.active_stream_dest.take();
+        let (restarted_dest, _, restarted_display) = state
+            .take_pending_reconfigure_restart(
+                finished_dest,
+                &RecoveryPeer::for_window_test(),
+                false,
+            )
+            .expect("should restart with updated privacy");
+        assert!(!restarted_dest.privacy);
+        assert_eq!(restarted_display.as_deref(), Some("phys-1"));
+
+        // Case 2: Was non-privacy (false), user toggles Privacy Mode ON -> restarts with privacy=true.
+        let reconfigure2 = Arc::new(ReconfigureControl::default());
+        reconfigure2.set_ready(true);
+        state.active_reconfigure = Some(reconfigure2);
+        state.active_stream_dest = Some(ActiveStreamTarget {
+            target: dev_id.clone(),
+            app: Application {
+                id: Some(1),
+                name: "Desktop".to_string(),
+            },
+            privacy: false,
+            route_id: None,
+        });
+        state.privacy_target = Some(dev_id.clone());
+        assert!(state.begin_reconfigure_save().is_some());
+        let _ = state.finish_reconfigure_save(Ok(Reply::Configured(device)));
+        let finished_dest = state.active_stream_dest.take();
+        let (restarted_dest, _, _) = state
+            .take_pending_reconfigure_restart(
+                finished_dest,
+                &RecoveryPeer::for_window_test(),
+                false,
+            )
+            .expect("should restart with privacy enabled");
+        assert!(restarted_dest.privacy);
+    }
+}
+
+fn resolve_display_modal_settings(
+    device: Option<&Device>,
+    fallback: impl FnOnce() -> StreamSettings,
+) -> StreamSettings {
+    device
+        .and_then(|d| d.stream_settings.clone())
+        .unwrap_or_else(fallback)
 }

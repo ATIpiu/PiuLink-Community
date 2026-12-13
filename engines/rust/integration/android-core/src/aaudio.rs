@@ -13,6 +13,102 @@ pub struct AAudioCapabilities {
     pub error: Option<String>,
 }
 
+#[allow(dead_code)]
+pub(crate) const AAUDIO_OK: i32 = 0;
+#[allow(dead_code)]
+pub(crate) const AAUDIO_ERROR_DISCONNECTED: i32 = -899;
+#[allow(dead_code)]
+pub(crate) const AAUDIO_ERROR_INVALID_STATE: i32 = -895;
+#[allow(dead_code)]
+pub(crate) const AAUDIO_ERROR_NO_SERVICE: i32 = -893;
+#[allow(dead_code)]
+pub(crate) const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
+#[allow(dead_code)]
+pub(crate) const AAUDIO_SHARING_MODE_EXCLUSIVE: i32 = 0;
+#[allow(dead_code)]
+pub(crate) const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
+#[allow(dead_code)]
+pub(crate) const AAUDIO_PERFORMANCE_MODE_NONE: i32 = 10;
+#[allow(dead_code)]
+pub(crate) const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
+#[allow(dead_code)]
+pub(crate) const AAUDIO_FORMAT_PCM_I16: i32 = 1;
+
+#[allow(dead_code)]
+pub(crate) const OPEN_ATTEMPTS: [(i32, i32); 2] = [
+    (
+        AAUDIO_SHARING_MODE_EXCLUSIVE,
+        AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+    ),
+    (AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_NONE),
+];
+
+#[allow(dead_code)]
+pub(crate) const PARTIAL_WRITE_TIMEOUT_NS: i64 = 2_000_000;
+#[allow(dead_code)]
+pub(crate) const MAX_WRITE_ATTEMPTS: usize = 3;
+#[allow(dead_code)]
+pub(crate) const MAX_REOPEN_FAILURES: u32 = 2;
+
+/// Any negative AAudio write return code (`DISCONNECTED`, `INVALID_STATE`,
+/// `NO_SERVICE`, etc.) indicates the stream can no longer accept frames and
+/// must be closed and reopened.
+#[allow(dead_code)]
+pub(crate) fn is_fatal_write_error(rc: i32) -> bool {
+    rc < 0
+}
+
+/// Choose a jitter-tolerant buffer size (`4 * burst`) clamped to the stream's
+/// reported buffer capacity when available.
+#[allow(dead_code)]
+pub(crate) fn compute_target_buffer_size(
+    frames_per_burst: i32,
+    buffer_capacity: Option<i32>,
+) -> Option<i32> {
+    if frames_per_burst <= 0 {
+        return None;
+    }
+    let target = frames_per_burst.saturating_mul(4);
+    Some(match buffer_capacity {
+        Some(cap) if cap > 0 => target.min(cap),
+        _ => target,
+    })
+}
+
+/// Write `total_frames` in bounded attempts: first non-blocking (`0 ns`), then
+/// retrying any partial-write tail with `PARTIAL_WRITE_TIMEOUT_NS` (`2 ms`) so
+/// transient jitter does not clip tail samples while keeping the audio thread
+/// bounded.
+#[allow(dead_code)]
+pub(crate) fn write_frames_bounded<F>(total_frames: i32, mut write_fn: F) -> Result<i32, i32>
+where
+    F: FnMut(usize, i32, i64) -> Result<i32, i32>,
+{
+    if total_frames <= 0 {
+        return Ok(0);
+    }
+    let mut offset: usize = 0;
+    let mut remaining = total_frames;
+    for attempt in 0..MAX_WRITE_ATTEMPTS {
+        let timeout_ns = if attempt == 0 {
+            0
+        } else {
+            PARTIAL_WRITE_TIMEOUT_NS
+        };
+        let written = write_fn(offset, remaining, timeout_ns)?;
+        if is_fatal_write_error(written) {
+            return Err(written);
+        }
+        let clamped = written.min(remaining);
+        offset += clamped as usize;
+        remaining -= clamped;
+        if remaining <= 0 {
+            break;
+        }
+    }
+    Ok(offset as i32)
+}
+
 #[cfg(unix)]
 mod imp {
     use super::*;
@@ -20,13 +116,6 @@ mod imp {
     use std::ptr;
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
-
-    const AAUDIO_OK: i32 = 0;
-    const AAUDIO_ERROR_DISCONNECTED: i32 = -899;
-    const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
-    const AAUDIO_SHARING_MODE_EXCLUSIVE: i32 = 0;
-    const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
-    const AAUDIO_FORMAT_PCM_I16: i32 = 1;
 
     type AAudioStreamBuilder = c_void;
     type AAudioStream = c_void;
@@ -59,6 +148,7 @@ mod imp {
         get_channel_count: FnStreamGetInt,
         get_frames_per_burst: FnStreamGetInt,
         set_buffer_size_in_frames: FnStreamSetInt,
+        get_buffer_capacity_in_frames: Option<FnStreamGetInt>,
     }
 
     unsafe impl Send for AAudioApi {}
@@ -171,6 +261,14 @@ mod imp {
                         b"AAudioStream_setBufferSizeInFrames\0",
                         &mut loaded,
                     )?,
+                    get_buffer_capacity_in_frames: {
+                        let mut ignored = 0usize;
+                        load_sym(
+                            handle,
+                            b"AAudioStream_getBufferCapacityInFrames\0",
+                            &mut ignored,
+                        )
+                    },
                 })
             })();
 
@@ -206,21 +304,19 @@ mod imp {
         started: bool,
         next_reopen_at: Option<Instant>,
         reopen_backoff_ms: u64,
+        reopen_failures: u32,
     }
 
     unsafe impl Send for AAudioSink {}
 
     impl AAudioSink {
-        fn open_raw_stream(
+        fn open_raw_stream_with_profile(
             api: &'static AAudioApi,
             sample_rate: i32,
             channel_count: i32,
+            sharing_mode: i32,
+            performance_mode: i32,
         ) -> Result<(*mut AAudioStream, i32, usize, i32), String> {
-            if sample_rate <= 0 || channel_count <= 0 || channel_count > 2 {
-                return Err(format!(
-                    "AAudio unsupported format: rate={sample_rate}, channels={channel_count}"
-                ));
-            }
             unsafe {
                 let mut builder: *mut AAudioStreamBuilder = ptr::null_mut();
                 let rc = (api.create_stream_builder)(&mut builder);
@@ -229,8 +325,8 @@ mod imp {
                 }
 
                 (api.set_direction)(builder, AAUDIO_DIRECTION_OUTPUT);
-                (api.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_EXCLUSIVE);
-                (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+                (api.set_sharing_mode)(builder, sharing_mode);
+                (api.set_performance_mode)(builder, performance_mode);
                 (api.set_format)(builder, AAUDIO_FORMAT_PCM_I16);
                 (api.set_sample_rate)(builder, sample_rate);
                 (api.set_channel_count)(builder, channel_count);
@@ -239,7 +335,9 @@ mod imp {
                 let open_rc = (api.open_stream)(builder, &mut stream);
                 let _ = (api.delete_builder)(builder);
                 if open_rc != AAUDIO_OK || stream.is_null() {
-                    return Err(format!("AAudioStreamBuilder_openStream failed: {open_rc}"));
+                    return Err(format!(
+                        "AAudioStreamBuilder_openStream failed (sharing={sharing_mode}, perf={performance_mode}): {open_rc}"
+                    ));
                 }
 
                 let actual_rate = (api.get_sample_rate)(stream);
@@ -252,18 +350,48 @@ mod imp {
                 if actual_rate != sample_rate || actual_channels != channel_count as usize {
                     let _ = (api.close)(stream);
                     return Err(format!(
-                        "AAudio format mismatch: requested {}Hz/{}ch, got {}Hz/{}ch",
+                        "AAudio format mismatch (sharing={sharing_mode}, perf={performance_mode}): requested {}Hz/{}ch, got {}Hz/{}ch",
                         sample_rate, channel_count, actual_rate, actual_channels_raw
                     ));
                 }
 
                 let burst = (api.get_frames_per_burst)(stream);
-                if burst > 0 {
-                    let _ = (api.set_buffer_size_in_frames)(stream, burst.saturating_mul(2));
+                let capacity = api
+                    .get_buffer_capacity_in_frames
+                    .map(|f| f(stream))
+                    .filter(|&cap| cap > 0);
+                if let Some(target_buf) = compute_target_buffer_size(burst, capacity) {
+                    let _ = (api.set_buffer_size_in_frames)(stream, target_buf);
                 }
 
                 Ok((stream, actual_rate, actual_channels, burst))
             }
+        }
+
+        fn open_raw_stream(
+            api: &'static AAudioApi,
+            sample_rate: i32,
+            channel_count: i32,
+        ) -> Result<(*mut AAudioStream, i32, usize, i32), String> {
+            if sample_rate <= 0 || channel_count <= 0 || channel_count > 2 {
+                return Err(format!(
+                    "AAudio unsupported format: rate={sample_rate}, channels={channel_count}"
+                ));
+            }
+            let mut last_err = String::new();
+            for (sharing_mode, performance_mode) in OPEN_ATTEMPTS {
+                match Self::open_raw_stream_with_profile(
+                    api,
+                    sample_rate,
+                    channel_count,
+                    sharing_mode,
+                    performance_mode,
+                ) {
+                    Ok(opened) => return Ok(opened),
+                    Err(err) => last_err = err,
+                }
+            }
+            Err(last_err)
         }
 
         pub fn open(sample_rate: i32, channel_count: i32) -> Result<Self, String> {
@@ -285,7 +413,12 @@ mod imp {
                 started: false,
                 next_reopen_at: None,
                 reopen_backoff_ms: 200,
+                reopen_failures: 0,
             })
+        }
+
+        pub fn needs_fallback(&self) -> bool {
+            self.stream.is_null() && self.reopen_failures >= MAX_REOPEN_FAILURES
         }
 
         pub fn start(&mut self) -> Result<(), String> {
@@ -342,12 +475,14 @@ mod imp {
                     if self.start().is_ok() {
                         self.next_reopen_at = None;
                         self.reopen_backoff_ms = 200;
+                        self.reopen_failures = 0;
                         return true;
                     }
                     self.close_stream();
                 }
                 Err(_) => {}
             }
+            self.reopen_failures = self.reopen_failures.saturating_add(1);
             self.next_reopen_at = Some(now + Duration::from_millis(self.reopen_backoff_ms));
             self.reopen_backoff_ms = (self.reopen_backoff_ms * 2).min(2_000);
             false
@@ -394,12 +529,20 @@ mod imp {
             if self.stream.is_null() && !self.try_reopen_if_due() {
                 return;
             }
-            // Non-blocking write (timeout_ns = 0) prevents stalling the UDP receive thread.
-            if let Err(AAUDIO_ERROR_DISCONNECTED) = self.write_pcm_i16(pcm, 0) {
-                self.close_stream();
-                self.next_reopen_at =
-                    Some(Instant::now() + Duration::from_millis(self.reopen_backoff_ms));
-                self.reopen_backoff_ms = (self.reopen_backoff_ms * 2).min(2_000);
+            let channels = self.channel_count.max(1);
+            let total_frames = (pcm.len() / channels) as i32;
+            let result = write_frames_bounded(total_frames, |frame_offset, remaining, timeout_ns| {
+                let sample_offset = frame_offset.saturating_mul(channels);
+                let slice = &pcm[sample_offset..sample_offset + (remaining as usize) * channels];
+                self.write_pcm_i16(slice, timeout_ns)
+            });
+            if let Err(rc) = result {
+                if is_fatal_write_error(rc) {
+                    self.close_stream();
+                    self.next_reopen_at =
+                        Some(Instant::now() + Duration::from_millis(self.reopen_backoff_ms));
+                    self.reopen_backoff_ms = (self.reopen_backoff_ms * 2).min(2_000);
+                }
             }
         }
     }
@@ -436,6 +579,10 @@ mod imp {
         }
 
         pub fn stop(&mut self) {}
+
+        pub fn needs_fallback(&self) -> bool {
+            true
+        }
     }
 
     impl AudioSink for AAudioSink {
@@ -461,5 +608,71 @@ mod tests {
     fn open_fails_gracefully_off_android() {
         #[cfg(not(target_os = "android"))]
         assert!(AAudioSink::open(48_000, 2).is_err());
+    }
+
+    #[test]
+    fn fatal_write_errors_include_disconnected_invalid_state_and_no_service() {
+        assert!(is_fatal_write_error(AAUDIO_ERROR_DISCONNECTED));
+        assert!(is_fatal_write_error(AAUDIO_ERROR_INVALID_STATE));
+        assert!(is_fatal_write_error(AAUDIO_ERROR_NO_SERVICE));
+        assert!(is_fatal_write_error(-1));
+        assert!(!is_fatal_write_error(0));
+        assert!(!is_fatal_write_error(240));
+    }
+
+    #[test]
+    fn open_attempts_fall_back_from_exclusive_low_latency_to_shared_none() {
+        assert_eq!(
+            OPEN_ATTEMPTS,
+            [
+                (
+                    AAUDIO_SHARING_MODE_EXCLUSIVE,
+                    AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+                ),
+                (AAUDIO_SHARING_MODE_SHARED, AAUDIO_PERFORMANCE_MODE_NONE),
+            ]
+        );
+    }
+
+    #[test]
+    fn target_buffer_size_uses_four_bursts_clamped_to_capacity() {
+        assert_eq!(compute_target_buffer_size(0, Some(1024)), None);
+        assert_eq!(compute_target_buffer_size(-16, Some(1024)), None);
+        assert_eq!(compute_target_buffer_size(192, None), Some(768));
+        assert_eq!(compute_target_buffer_size(192, Some(1536)), Some(768));
+        assert_eq!(compute_target_buffer_size(192, Some(512)), Some(512));
+        assert_eq!(compute_target_buffer_size(192, Some(0)), Some(768));
+    }
+
+    #[test]
+    fn write_frames_bounded_retries_partial_writes_and_propagates_fatal_errors() {
+        // Partial write: 100 then 140 of 240 frames.
+        let mut calls = Vec::new();
+        let written = write_frames_bounded(240, |offset, remaining, timeout_ns| {
+            calls.push((offset, remaining, timeout_ns));
+            match calls.len() {
+                1 => Ok(100),
+                2 => Ok(remaining),
+                _ => unreachable!(),
+            }
+        });
+        assert_eq!(written, Ok(240));
+        assert_eq!(
+            calls,
+            vec![(0, 240, 0), (100, 140, PARTIAL_WRITE_TIMEOUT_NS)]
+        );
+
+        // Fatal error on retry propagates immediately.
+        let mut attempt = 0;
+        let err = write_frames_bounded(240, |_offset, _remaining, _timeout| {
+            attempt += 1;
+            if attempt == 1 {
+                Ok(60)
+            } else {
+                Err(AAUDIO_ERROR_INVALID_STATE)
+            }
+        });
+        assert_eq!(err, Err(AAUDIO_ERROR_INVALID_STATE));
+        assert_eq!(attempt, 2);
     }
 }

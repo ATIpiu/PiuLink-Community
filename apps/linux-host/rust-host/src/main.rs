@@ -10,19 +10,47 @@ use piulink_linux_host::display::{
     build_companion_inventory, detect_displays_or_fallback, DisplayRestoreJournal,
 };
 use piulink_linux_host::host_state::{
-    is_valid_custom_port, HostStateStore, XdgPaths, COMPANION_PORT, DEFAULT_HTTP_PORT,
-    MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
+    is_valid_custom_port, load_paired_fingerprints_from_file, HostStateStore, XdgPaths,
+    COMPANION_PORT, DEFAULT_HTTP_PORT, MAX_CUSTOM_PORT, MIN_CUSTOM_PORT,
 };
 use piulink_linux_host::invite::InviteManager;
 use piulink_linux_host::microphone::MicrophoneManager;
 use piulink_linux_host::ssh_approval::SshApprovalManager;
 use piulink_linux_host::sunshine_control::{LifecycleAction, SunshineController};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: i32) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_shutdown_signal_handlers() {
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    unsafe {
+        signal(SIGINT, handle_shutdown_signal as *const () as usize);
+        signal(SIGTERM, handle_shutdown_signal as *const () as usize);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_signal_handlers() {}
+
+fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+}
 
 #[derive(Debug, Default)]
 struct GlobalOpts {
@@ -167,11 +195,12 @@ fn run() -> Result<()> {
     let cmd_slices: Vec<&str> = cmd.iter().map(String::as_str).collect();
     match cmd_slices.as_slice() {
         ["serve"] => {
+            install_shutdown_signal_handlers();
             let displays = detect_displays_or_fallback();
             let ip = if opts.bind_loopback {
                 IpAddr::V4(Ipv4Addr::LOCALHOST)
             } else {
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
             };
             let bind_addr = SocketAddr::new(ip, companion_port);
             let auth_keys_path = opts
@@ -195,6 +224,7 @@ fn run() -> Result<()> {
                     ssh_authorized_keys_path: auth_keys_path,
                 },
             )?;
+            server.set_display_refresher(detect_displays_or_fallback);
             let bound = server.local_addr();
             if opts.json {
                 print_value(&serde_json::json!({
@@ -209,23 +239,46 @@ fn run() -> Result<()> {
                     store.host_fingerprint()
                 );
             }
-            if let Some(ms) = opts.serve_duration_ms {
-                let deadline = std::time::Instant::now() + Duration::from_millis(ms);
-                while std::time::Instant::now() < deadline {
-                    if !server.is_alive() {
-                        bail!("Companion accept loop terminated unexpectedly.");
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                server.stop();
+            let state_file = paths.host_state_file();
+            let mut last_state_mtime = std::fs::metadata(&state_file)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            let mut last_reload_check = Instant::now();
+            let deadline = opts
+                .serve_duration_ms
+                .map(|ms| Instant::now() + Duration::from_millis(ms));
+            let sleep_step = if deadline.is_some() {
+                Duration::from_millis(50)
             } else {
-                loop {
-                    if !server.is_alive() {
-                        bail!("Companion accept loop terminated unexpectedly.");
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
+                Duration::from_millis(250)
+            };
+            loop {
+                if shutdown_requested() {
+                    break;
                 }
+                if let Some(end) = deadline {
+                    if Instant::now() >= end {
+                        break;
+                    }
+                }
+                if !server.is_alive() {
+                    bail!("Companion accept loop terminated unexpectedly.");
+                }
+                if last_reload_check.elapsed() >= Duration::from_secs(1) {
+                    last_reload_check = Instant::now();
+                    let current_mtime = std::fs::metadata(&state_file)
+                        .ok()
+                        .and_then(|m| m.modified().ok());
+                    if current_mtime != last_state_mtime {
+                        if let Ok(fps) = load_paired_fingerprints_from_file(&state_file) {
+                            server.set_paired_fingerprints(fps);
+                            last_state_mtime = current_mtime;
+                        }
+                    }
+                }
+                std::thread::sleep(sleep_step);
             }
+            server.stop();
         }
         ["status"] => {
             let displays = detect_displays_or_fallback();

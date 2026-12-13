@@ -329,7 +329,15 @@ fn try_load_host_tls_identity(cert_path: &Path, key_path: &Path) -> Result<HostT
     let key = rustls_pemfile::private_key(&mut key_reader)
         .context("parse host private key PEM")?
         .ok_or_else(|| anyhow::anyhow!("no private key found in {}", key_path.display()))?;
-    drop(key);
+
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("configure TLS protocol versions while validating host identity")?
+        .with_no_client_auth()
+        .with_single_cert(certs.clone(), key)
+        .context("validate host TLS certificate and private key match")?;
 
     let cert_der = first_cert.as_ref().to_vec();
     let fingerprint = compute_spki_sha256_fingerprint(&cert_der)?;
@@ -620,4 +628,83 @@ pub fn write_atomic_private(path: &Path, data: &[u8]) -> Result<()> {
         return Err(err).with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()));
     }
     Ok(())
+}
+
+/// Read-only reload of trusted paired fingerprints from `host-state.json`
+/// without mutating or regenerating files on disk.
+pub fn load_paired_fingerprints_from_file(path: &Path) -> Result<Vec<String>> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("read Linux host state from {}", path.display()))?;
+    let data: HostStateData = serde_json::from_str(&raw)
+        .with_context(|| format!("parse Linux host state JSON from {}", path.display()))?;
+    Ok(data
+        .devices
+        .iter()
+        .filter(|d| d.trusted && is_valid_fingerprint(&d.fingerprint))
+        .map(|d| d.fingerprint.to_ascii_uppercase())
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_or_create_regenerates_mismatched_and_corrupt_cert_key_pairs() {
+        let dir = std::env::temp_dir().join(format!("piulink-tls-regen-{}", Uuid::new_v4()));
+        let paths = XdgPaths::from_root(dir.clone());
+        let id1 = generate_host_tls_identity().unwrap();
+        let id2 = generate_host_tls_identity().unwrap();
+
+        // Write mismatched cert (from id1) + key (from id2).
+        write_atomic_private(&paths.host_cert_file(), id1.cert_pem.as_bytes()).unwrap();
+        write_atomic_private(&paths.host_key_file(), id2.key_pem.as_bytes()).unwrap();
+
+        let recovered = load_or_create_host_tls_identity(&paths).unwrap();
+        assert_ne!(recovered.fingerprint, id1.fingerprint);
+        assert_ne!(recovered.fingerprint, id2.fingerprint);
+        // Reloading the regenerated pair must succeed and stay stable.
+        let reloaded = load_or_create_host_tls_identity(&paths).unwrap();
+        assert_eq!(reloaded.fingerprint, recovered.fingerprint);
+
+        // Now corrupt the key DER inside valid PEM armor.
+        let corrupt_key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        write_atomic_private(&paths.host_key_file(), corrupt_key.as_bytes()).unwrap();
+        let recovered2 = load_or_create_host_tls_identity(&paths).unwrap();
+        assert_ne!(recovered2.fingerprint, recovered.fingerprint);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_paired_fingerprints_from_file_tracks_trust_changes() {
+        let dir = std::env::temp_dir().join(format!("piulink-fp-reload-{}", Uuid::new_v4()));
+        let paths = XdgPaths::from_root(dir.clone());
+        let mut store = HostStateStore::open(paths.clone()).unwrap();
+        let fp = "A".repeat(64);
+        store.data_mut().devices.push(PairedDevice {
+            uuid: "dev-1".to_string(),
+            name: "Laptop".to_string(),
+            fingerprint: fp.clone(),
+            trusted: true,
+            addresses: Vec::new(),
+            transfer_token: None,
+        });
+        store.save().unwrap();
+        assert_eq!(
+            load_paired_fingerprints_from_file(&paths.host_state_file()).unwrap(),
+            vec![fp.clone()]
+        );
+
+        // Revoking trust must be reflected on read-only reload.
+        store.data_mut().devices[0].trusted = false;
+        store.save().unwrap();
+        assert!(
+            load_paired_fingerprints_from_file(&paths.host_state_file())
+                .unwrap()
+                .is_empty()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

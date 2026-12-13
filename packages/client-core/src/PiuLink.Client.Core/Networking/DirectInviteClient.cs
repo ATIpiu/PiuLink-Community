@@ -16,7 +16,7 @@ public sealed class PublicConnectionException(string message, Exception? inner =
     public string? DiagnosticReason { get; } = diagnosticReason;
 }
 
-internal static class DirectInviteClient
+public static class DirectInviteClient
 {
     internal sealed record FileRoute(int Port, bool CanReceive);
     private sealed record PathSession(Process Process, IPAddress Address, HostInvite Invite,
@@ -27,6 +27,9 @@ internal static class DirectInviteClient
     }
     private static readonly SemaphoreSlim Gate = new(1);
     private static readonly Dictionary<Guid, PathSession> Sessions = new();
+    private static int _activeCount;
+
+    public static bool HasActiveSessions => Volatile.Read(ref _activeCount) > 0;
 
     private static async Task<JsonElement> RequestAsync(HostInvite invite, string verb, object? body, CancellationToken token)
     {
@@ -148,6 +151,7 @@ internal static class DirectInviteClient
                 progress?.Report(InviteConnectionStage.NegotiateTunnel);
                 var session = await StartAsync(config,address,invite,der,publicDirect == "enabled",token,progress).ConfigureAwait(false);
                 Sessions[invite.HostId] = session;
+                Volatile.Write(ref _activeCount, Sessions.Count);
                 _ = WatchAsync(invite.HostId,session);
                 tunnelCreated?.Invoke(() => DisconnectAsync(invite, session));
                 return new IPEndPoint(address, HostEndpoint.DefaultSunshineHttpPort).ToString();
@@ -166,6 +170,7 @@ internal static class DirectInviteClient
             if (Sessions.TryGetValue(invite.HostId, out var active) && active.Invite == invite &&
                 (expected is null || ReferenceEquals(active, expected))) {
                 Sessions.Remove(invite.HostId);
+                Volatile.Write(ref _activeCount, Sessions.Count);
                 active.Closed.Cancel();
                 active.Process.StandardInput.Close();
                 try { await active.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
@@ -173,6 +178,35 @@ internal static class DirectInviteClient
             }
         }
         finally { Gate.Release(); }
+    }
+
+    public static async Task DisconnectAllAsync()
+    {
+        List<PathSession> active;
+        await Gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (Sessions.Count == 0) return;
+            active = Sessions.Values.ToList();
+            Sessions.Clear();
+            Volatile.Write(ref _activeCount, 0);
+        }
+        finally { Gate.Release(); }
+
+        await Task.WhenAll(active.Select(StopSessionAsync)).ConfigureAwait(false);
+    }
+
+    private static async Task StopSessionAsync(PathSession active)
+    {
+        try { active.Closed.Cancel(); } catch (ObjectDisposedException) { }
+        try { active.Process.StandardInput.Close(); } catch (Exception) { }
+        try { await active.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
+        catch (TimeoutException)
+        {
+            try { if (!active.Process.HasExited) active.Process.Kill(entireProcessTree: true); }
+            catch (Exception) { }
+        }
+        catch (Exception) { }
     }
 
     private static async Task<PathSession> StartAsync(string config, IPAddress address, HostInvite invite, byte[] hostCertificate,
@@ -256,6 +290,7 @@ internal static class DirectInviteClient
             try
             {
                 if (ReferenceEquals(Sessions.GetValueOrDefault(id), session)) Sessions.Remove(id);
+                Volatile.Write(ref _activeCount, Sessions.Count);
                 session.Closed.Dispose();
                 Close(session.Process);
             }
