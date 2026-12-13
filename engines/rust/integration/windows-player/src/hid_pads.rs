@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     ffi::c_void,
     ptr::{null, null_mut},
     sync::{
@@ -102,14 +102,14 @@ impl Drop for HidReader {
 }
 
 pub(crate) struct HidPads {
-    readers: HashMap<String, HidReader>,
+    readers: BTreeMap<String, HidReader>,
     last_scan: Option<Instant>,
 }
 
 impl Default for HidPads {
     fn default() -> Self {
         Self {
-            readers: HashMap::new(),
+            readers: BTreeMap::new(),
             last_scan: None,
         }
     }

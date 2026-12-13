@@ -16,7 +16,7 @@
 @interface PLDeviceAccess ()
 @property (strong) UIViewController *presenter;
 @property (strong) TemporaryHost *host;
-@property (copy) NSString *address, *gameStreamRoute, *hostID, *pin, *secret;
+@property (copy) NSString *address, *gameStreamRoute, *hostID, *pin, *secret, *deviceName;
 @property (nonatomic) uint16_t httpsPort, companionPort, unpairedPortHint;
 @property (copy) void (^done)(MobileAccessGrant *);
 @property (copy) PLDeviceAccessChallenge challenge;
@@ -63,6 +63,7 @@
     request.address = [Utils addressPortStringToAddress:request.gameStreamRoute];
     request.hostID = host.uuid;
     request.httpsPort = host.httpsPort;
+    request.deviceName = UIDevice.currentDevice.name;
     NSData *pairedCertificate = host.serverCert;
     NSDictionary *discovered = host.companionPortDiscoveryHint;
     if (!pairedCertificate.length && [request.gameStreamRoute isEqual:discovered[@"route"]]) {
@@ -200,7 +201,7 @@ static NSString *PLConfirmedHostPin(NSString *text) {
         if (self.attempt.cancelled) return;
         NSTimeInterval authStarted = NSDate.date.timeIntervalSinceReferenceDate;
         MobileAccessGrant *grant = MobileAuthorizeDevice(self.address, self.companionPort, self.pin,
-            certificate, key, [PLDeviceSigner new], UIDevice.currentDevice.name, password, self.secret, once, &error);
+            certificate, key, [PLDeviceSigner new], self.deviceName, password, self.secret, once, &error);
         int elapsedMs = (int)MAX(0, (NSDate.date.timeIntervalSinceReferenceDate - authStarted) * 1000.0);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.attempt.cancelled) return;

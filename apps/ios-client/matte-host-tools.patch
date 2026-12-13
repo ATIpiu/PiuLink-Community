@@ -124,7 +124,7 @@
      NSArray<TemporaryHost *> *hosts;
      @synchronized (hostList) {
          hosts = [[hostList allObjects] sortedArrayUsingComparator:^NSComparisonResult(TemporaryHost *left, TemporaryHost *right) {
-@@ -2179,6 +2208,16 @@
+@@ -2179,6 +2208,19 @@
      [self plFilterAppsForHost:_selectedHost];
  }
 
@@ -134,7 +134,10 @@
 +    if (!address.length || [address hasPrefix:@"127."] || [address isEqualToString:@"::1"]) return nil;
 +    NSURLComponents *components = [NSURLComponents new];
 +    components.scheme = @"ssh";
-+    components.host = address;
++    if ([address containsString:@":"]) {
++        NSString *escaped = [address stringByReplacingOccurrencesOfString:@"%" withString:@"%25"];
++        components.percentEncodedHost = [escaped hasPrefix:@"["] ? escaped : [NSString stringWithFormat:@"[%@]", escaped];
++    } else components.host = address;
 +    return components.URL;
 +}
 +

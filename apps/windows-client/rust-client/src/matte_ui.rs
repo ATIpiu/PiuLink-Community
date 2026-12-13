@@ -165,6 +165,22 @@ enum HostUpdateKind {
     Port,
 }
 
+enum RouteOpResult {
+    Activated {
+        routes: Vec<RouteInfo>,
+        fixed: bool,
+    },
+    Removed {
+        routes: Vec<RouteInfo>,
+    },
+    Added {
+        routes: Vec<RouteInfo>,
+    },
+    FixedChanged {
+        fixed: bool,
+    },
+}
+
 enum UiEvent {
     OpenHostAccess,
     DevicesLoaded(Result<Vec<Device>, String>),
@@ -177,6 +193,10 @@ enum UiEvent {
     },
     ReconfigureSaved(Result<Reply, String>),
     ActionFinished(u64, Result<Reply, String>),
+    RouteOpFinished {
+        serial: u64,
+        result: Result<RouteOpResult, String>,
+    },
     QrImported(Result<qr_import::Import, &'static str>),
     LocalHost {
         gen: u64,
@@ -477,6 +497,9 @@ struct MatteUiState {
     active_stream_dest: Option<ActiveStreamTarget>,
     pending_reconfigure: Option<PendingReconfigure>,
     pending_prompt: Option<PendingPrompt>,
+    route_op_busy: bool,
+    route_op_serial: u64,
+    route_op_cancel: Option<Arc<AtomicBool>>,
 
     // Add / Edit inputs
     new_conn_tab: NewConnTab,
@@ -618,6 +641,9 @@ impl MatteUiState {
             active_stream_dest: None,
             pending_reconfigure: None,
             pending_prompt: None,
+            route_op_busy: false,
+            route_op_serial: 0,
+            route_op_cancel: None,
             new_conn_tab: NewConnTab::Invite,
             new_invite_input: String::new(),
             new_manual_port: String::new(),
@@ -796,9 +822,20 @@ impl MatteUiState {
         )
     }
 
+    fn cancel_route_op(&mut self) {
+        self.route_op_serial = self.route_op_serial.wrapping_add(1);
+        if let Some(cancel) = self.route_op_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.route_op_busy = false;
+    }
+
     fn navigate_to_modal(&mut self, next: ModalKind) {
         if self.modal == next {
             return;
+        }
+        if self.modal == ModalKind::DeviceRoutes {
+            self.cancel_route_op();
         }
         let cur_depth = Self::modal_depth(&self.modal);
         let next_depth = Self::modal_depth(&next);
@@ -1096,6 +1133,7 @@ impl MatteUiState {
     }
 
     fn cancel_active_work(&mut self) {
+        self.cancel_route_op();
         self.connect_serial = self.connect_serial.wrapping_add(1);
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::Release);
@@ -2187,6 +2225,10 @@ fn App() -> Element {
                             {
                                 let mut s = state.write();
                                 s.active_cancel = None;
+                                s.pending_prompt = None;
+                                if s.modal == ModalKind::AuthPrompt {
+                                    s.navigate_back_home();
+                                }
                                 s.busy = false;
                                 s.apps_loading = false;
                                 s.displays_loading = false;
@@ -2302,6 +2344,44 @@ fn App() -> Element {
                             if let Some(msg) = toast_msg {
                                 announce(state, msg);
                             }
+                        }
+                        UiEvent::RouteOpFinished { serial, result } => {
+                            if state.read().route_op_serial != serial {
+                                continue;
+                            }
+                            let mut reload_devices = false;
+                            let message = {
+                                let mut s = state.write();
+                                s.route_op_busy = false;
+                                s.route_op_cancel = None;
+                                match result {
+                                    Ok(RouteOpResult::Activated { routes, fixed }) => {
+                                        s.device_routes = routes;
+                                        s.device_routes_fixed = fixed;
+                                        reload_devices = true;
+                                        "已切换默认线路".to_string()
+                                    }
+                                    Ok(RouteOpResult::Removed { routes }) => {
+                                        s.device_routes = routes;
+                                        "备用线路已删除".to_string()
+                                    }
+                                    Ok(RouteOpResult::Added { routes }) => {
+                                        s.device_routes = routes;
+                                        s.route_add_addr.clear();
+                                        s.route_add_label.clear();
+                                        "已添加备用线路".to_string()
+                                    }
+                                    Ok(RouteOpResult::FixedChanged { fixed }) => {
+                                        s.device_routes_fixed = fixed;
+                                        "线路模式已更新".to_string()
+                                    }
+                                    Err(err) => err,
+                                }
+                            };
+                            if reload_devices {
+                                spawn_load_devices(state);
+                            }
+                            announce(state, message);
                         }
                         UiEvent::QrImported(res) => {
                             state.write().qr_import_busy = false;
@@ -4446,11 +4526,33 @@ fn render_history_routes_modal(
     }
 }
 
+fn spawn_route_op(
+    mut state: Signal<MatteUiState>,
+    work: impl FnOnce(&AtomicBool) -> Result<RouteOpResult, String> + Send + 'static,
+) {
+    let (tx, serial, cancel) = {
+        let mut s = state.write();
+        if s.route_op_busy {
+            return;
+        }
+        s.route_op_busy = true;
+        s.route_op_serial = s.route_op_serial.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        s.route_op_cancel = Some(cancel.clone());
+        (s.tx.clone(), s.route_op_serial, cancel)
+    };
+    std::thread::spawn(move || {
+        let result = work(&cancel);
+        let _ = tx.send(UiEvent::RouteOpFinished { serial, result });
+    });
+}
+
 fn render_device_routes_modal(mut state: Signal<MatteUiState>) -> Element {
     let s = state.read();
     let profile_id = s.selected_device().and_then(|d| d.id.clone()).unwrap_or_default();
     let list = s.device_routes.clone();
     let fixed = s.device_routes_fixed;
+    let route_busy = s.route_op_busy;
     let add_addr = s.route_add_addr.clone();
     let add_label = s.route_add_label.clone();
     drop(s);
@@ -4467,15 +4569,14 @@ fn render_device_routes_modal(mut state: Signal<MatteUiState>) -> Element {
                 button {
                     r#type: "button",
                     class: "p-text-button",
+                    disabled: route_busy,
                     onclick: move |_| {
-                        let cancel = AtomicBool::new(false);
-                        match routes::set_fixed(&pid_mode, !fixed, &cancel) {
-                            Ok(()) => {
-                                state.write().device_routes_fixed = !fixed;
-                                announce(state, "线路模式已更新");
-                            }
-                            Err(err) => announce(state, err),
-                        }
+                        let pid = pid_mode.clone();
+                        let next_fixed = !fixed;
+                        spawn_route_op(state, move |cancel| {
+                            routes::set_fixed(&pid, next_fixed, cancel)?;
+                            Ok(RouteOpResult::FixedChanged { fixed: next_fixed })
+                        });
                     },
                     if fixed { "切换为自动选线" } else { "固定当前线路" }
                 }
@@ -4511,35 +4612,27 @@ fn render_device_routes_modal(mut state: Signal<MatteUiState>) -> Element {
                                     button {
                                         r#type: "button",
                                         class: "p-btn p-secondary",
+                                        disabled: route_busy,
                                         onclick: move |_| {
-                                            let cancel = AtomicBool::new(false);
-                                            match routes::activate(&pid_act, rid, &cancel) {
-                                                Ok(_) => {
-                                                    if let Ok((next, f)) = routes::list(&pid_act) {
-                                                        let mut st = state.write();
-                                                        st.device_routes = next;
-                                                        st.device_routes_fixed = f;
-                                                    }
-                                                    spawn_load_devices(state);
-                                                    announce(state, "已切换默认线路");
-                                                }
-                                                Err(err) => announce(state, err),
-                                            }
+                                            let pid = pid_act.clone();
+                                            spawn_route_op(state, move |cancel| {
+                                                routes::activate(&pid, rid, cancel)?;
+                                                let (next, f) = routes::list(&pid)?;
+                                                Ok(RouteOpResult::Activated { routes: next, fixed: f })
+                                            });
                                         },
-                                        "设为主线"
+                                        if route_busy { "处理中…" } else { "设为主线" }
                                     }
                                     button {
                                         r#type: "button",
                                         class: "p-btn p-danger",
+                                        disabled: route_busy,
                                         onclick: move |_| {
-                                            let cancel = AtomicBool::new(false);
-                                            match routes::remove(&pid_del, rid, &cancel) {
-                                                Ok(next) => {
-                                                    state.write().device_routes = next;
-                                                    announce(state, "备用线路已删除");
-                                                }
-                                                Err(err) => announce(state, err),
-                                            }
+                                            let pid = pid_del.clone();
+                                            spawn_route_op(state, move |cancel| {
+                                                let next = routes::remove(&pid, rid, cancel)?;
+                                                Ok(RouteOpResult::Removed { routes: next })
+                                            });
                                         },
                                         "删除"
                                     }
@@ -4567,6 +4660,7 @@ fn render_device_routes_modal(mut state: Signal<MatteUiState>) -> Element {
             button {
                 r#type: "button",
                 class: "p-btn p-primary p-wide",
+                disabled: route_busy,
                 onclick: move |_| {
                     let (addr, label) = {
                         let st = state.read();
@@ -4576,20 +4670,13 @@ fn render_device_routes_modal(mut state: Signal<MatteUiState>) -> Element {
                         announce(state, "请输入线路地址或邀请链接");
                         return;
                     }
-                    let cancel = AtomicBool::new(false);
-                    match routes::add(&pid_add, &addr, &label, &cancel) {
-                        Ok(next) => {
-                            let mut st = state.write();
-                            st.device_routes = next;
-                            st.route_add_addr.clear();
-                            st.route_add_label.clear();
-                            drop(st);
-                            announce(state, "已添加备用线路");
-                        }
-                        Err(err) => announce(state, err),
-                    }
+                    let pid = pid_add.clone();
+                    spawn_route_op(state, move |cancel| {
+                        let next = routes::add(&pid, &addr, &label, cancel)?;
+                        Ok(RouteOpResult::Added { routes: next })
+                    });
                 },
-                "添加备用线路"
+                if route_busy { "处理中…" } else { "添加备用线路" }
             }
         }
     }

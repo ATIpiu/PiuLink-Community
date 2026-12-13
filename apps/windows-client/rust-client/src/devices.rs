@@ -247,7 +247,7 @@ pub(crate) fn target_metadata(target: &str) -> Result<TargetMetadata, String> {
         return profile.target_metadata();
     }
     Ok(TargetMetadata {
-        raw_address: target.to_owned(),
+        raw_address: Endpoint::parse(target)?.moonlight_target(),
         invite_link: None,
         expected_host: None,
     })
@@ -546,10 +546,9 @@ pub(crate) fn edit(
             .parse::<Uuid>()
             .map_err(|_| repository::MISSING.to_owned())?;
         let name = validate_name(name)?;
-        let endpoint = Endpoint::parse(address)?;
-        let address = endpoint.moonlight_target();
+        let raw_address = address.trim();
         Repository::local()?.mutate(cancelled, |profiles| {
-            edit_profile(profiles, id, name, &endpoint, &address).map(Reply::Saved)
+            edit_profile(profiles, id, name, raw_address).map(Reply::Saved)
         })
     };
     match edit() {
@@ -562,8 +561,7 @@ fn edit_profile(
     profiles: &mut [repository::Profile],
     id: Uuid,
     name: &str,
-    endpoint: &Endpoint,
-    address: &str,
+    raw_address: &str,
 ) -> Result<Device, String> {
     let index = profiles
         .iter()
@@ -571,9 +569,18 @@ fn edit_profile(
         .ok_or(repository::MISSING)?;
     let previous = profiles[index].device()?;
     let previous_address = Endpoint::parse_persisted(&previous.address)?;
+    let endpoint = if raw_address
+        .trim()
+        .eq_ignore_ascii_case(previous.address.trim())
+    {
+        Endpoint::parse_persisted(&previous.address)?
+    } else {
+        Endpoint::parse(raw_address)?
+    };
+    let address = endpoint.moonlight_target();
     let address_changed = !previous_address
         .moonlight_target()
-        .eq_ignore_ascii_case(address);
+        .eq_ignore_ascii_case(&address);
     if address_changed {
         if profiles[index]
             .string("inviteLink")
@@ -581,12 +588,12 @@ fn edit_profile(
         {
             return Err("邀请设备的地址由 PiuLink 更新。可在此修改设备名称。".into());
         }
-        ensure_address_available(profiles, address, Some(id))?;
-        routes::record_address_edit(&mut profiles[index], address)?;
+        ensure_address_available(profiles, &address, Some(id))?;
+        routes::record_address_edit(&mut profiles[index], &address)?;
     }
     profiles[index].edit(
         name,
-        address,
+        &address,
         !previous_address.host.eq_ignore_ascii_case(&endpoint.host),
     );
     profiles[index].device()
@@ -757,8 +764,7 @@ mod tests {
         let direct_id = direct.id().unwrap();
         let mut profiles = vec![invited, direct];
         let edit = |profiles: &mut [_], id, name, address| {
-            let endpoint = Endpoint::parse(address).unwrap();
-            edit_profile(profiles, id, name, &endpoint, &endpoint.moonlight_target())
+            edit_profile(profiles, id, name, address)
         };
         assert_eq!(
             edit(&mut profiles, invited_id, "Renamed invite", "192.168.10.2")
@@ -784,6 +790,57 @@ mod tests {
         );
         assert_eq!(profiles[1].string("macAddress"), None);
         assert_eq!(profiles[1].id(), Some(direct_id));
+    }
+
+    #[test]
+    fn custom_default_port_preserves_unchanged_edit_addresses_and_applies_to_unsaved_targets() {
+        const CHILD: &str = "PIULINK_TEST_CUSTOM_PORT_EDIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = std::thread::current();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.name().unwrap()])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+        CUSTOM_PORT_CACHE.store(50123, Ordering::Release);
+
+        // 1. Renaming an invited device or bare-IP 48989 direct device must preserve 48989.
+        let invited =
+            repository::Profile::new("Invited", "192.168.10.2", Some("fixture-invite"), None)
+                .unwrap();
+        let invited_id = invited.id().unwrap();
+        let direct = repository::Profile::new("Legacy", "192.168.10.3", None, None).unwrap();
+        let direct_id = direct.id().unwrap();
+        let mut profiles = vec![invited, direct];
+
+        let renamed_invite =
+            edit_profile(&mut profiles, invited_id, "Invited Renamed", "192.168.10.2").unwrap();
+        assert_eq!(renamed_invite.name, "Invited Renamed");
+        assert_eq!(
+            Endpoint::parse_persisted(&renamed_invite.address).unwrap().port,
+            DEFAULT_PORT
+        );
+
+        let renamed_direct =
+            edit_profile(&mut profiles, direct_id, "Legacy Renamed", "192.168.10.3").unwrap();
+        assert_eq!(renamed_direct.name, "Legacy Renamed");
+        assert_eq!(
+            Endpoint::parse_persisted(&renamed_direct.address).unwrap().port,
+            DEFAULT_PORT
+        );
+
+        // 2. Unsaved bare CLI target adopts configured_default_port() (50123) through resolve_metadata.
+        let unsaved = target_metadata("192.168.99.77").unwrap();
+        let (resolved, route) = resolve_metadata(unsaved, &AtomicBool::new(false)).unwrap();
+        assert!(route.is_none());
+        assert_eq!(resolved, "192.168.99.77:50123");
     }
 
     #[test]

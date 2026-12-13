@@ -816,7 +816,15 @@ impl LegacyEnet {
         let mut link = Self { host, peer };
         loop {
             check_deadline(stopped, deadline)?;
-            match link.host.service()?.map(Event::no_ref) {
+            let event = match link.host.service() {
+                Ok(event) => event.map(Event::no_ref),
+                Err(error) if is_transient_udp_error(&error) => {
+                    thread::sleep(Duration::from_millis(3));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match event {
                 Some(EventNoRef::Connect { peer: id, .. }) if id == peer => {
                     link.host.flush();
                     return Ok(link);
@@ -864,7 +872,15 @@ impl LegacyEnet {
     fn recv_pkt(&mut self, stopped: &AtomicBool, deadline: Instant) -> io::Result<Vec<u8>> {
         loop {
             check_deadline(stopped, deadline)?;
-            match self.host.service()?.map(Event::no_ref) {
+            let event = match self.host.service() {
+                Ok(event) => event.map(Event::no_ref),
+                Err(error) if is_transient_udp_error(&error) => {
+                    thread::sleep(Duration::from_millis(3));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match event {
                 Some(EventNoRef::Receive {
                     peer,
                     channel_id: 0,
@@ -887,6 +903,18 @@ impl Drop for LegacyEnet {
         self.host.peer_mut(self.peer).disconnect_now(0);
         self.host.flush();
     }
+}
+
+fn is_transient_udp_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+    ) || matches!(error.raw_os_error(), Some(10054 | 10061))
 }
 
 fn check_deadline(stopped: &AtomicBool, deadline: Instant) -> io::Result<()> {
@@ -1291,5 +1319,23 @@ mod tests {
             cleartext_rtsp_message_len(bodyless, false).unwrap(),
             Some(bodyless.len())
         );
+    }
+
+    #[test]
+    fn legacy_enet_rtsp_treats_wsa_connreset_and_connrefused_as_transient() {
+        assert!(is_transient_udp_error(&io::Error::from_raw_os_error(10054)));
+        assert!(is_transient_udp_error(&io::Error::from_raw_os_error(10061)));
+        assert!(is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "reset"
+        )));
+        assert!(is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "would block"
+        )));
+        assert!(!is_transient_udp_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
     }
 }
