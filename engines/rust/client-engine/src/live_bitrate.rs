@@ -1,6 +1,7 @@
 use piulink_wire::android_auto_bitrate::{
-    pl_android_auto_bitrate_feedback_init, pl_android_auto_bitrate_feedback_step,
-    pl_android_auto_bitrate_startup, FEEDBACK_STATE_BYTES, MIN_BITRATE_KBPS, ROUTE_LOCAL,
+    pl_android_auto_bitrate_feedback_init, pl_android_auto_bitrate_feedback_set_local_lan,
+    pl_android_auto_bitrate_feedback_step, pl_android_auto_bitrate_startup, FEEDBACK_STATE_BYTES,
+    MIN_BITRATE_KBPS, ROUTE_LOCAL,
 };
 
 const SET: i32 = 1;
@@ -71,6 +72,13 @@ impl LiveBitrate {
                 effective_cap,
                 tuning == 1,
             );
+            if !slash_initial {
+                pl_android_auto_bitrate_feedback_set_local_lan(
+                    feedback.as_mut_ptr(),
+                    feedback.len(),
+                    true,
+                );
+            }
         }
         Some(Self {
             feedback,

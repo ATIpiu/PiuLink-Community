@@ -31,6 +31,7 @@ struct FeedbackState {
     delayed_windows: i32,
     clear_windows: i32,
     delay_reduction_applied: bool,
+    local_lan: bool,
 }
 
 fn read_i32(bytes: &[u8], at: usize) -> i32 {
@@ -69,7 +70,12 @@ impl FeedbackState {
             delayed_windows: read_i32(b, 76),
             clear_windows: read_i32(b, 80),
             delay_reduction_applied: b[32] & 8 != 0,
+            local_lan: b[32] & 16 != 0,
         }
+    }
+    fn with_local_lan(mut self, local_lan: bool) -> Self {
+        self.local_lan = local_lan;
+        self
     }
     fn encode(self, b: &mut [u8]) {
         b.fill(0);
@@ -82,7 +88,8 @@ impl FeedbackState {
         b[32] = (self.watch_vpn_delay as u8)
             | ((self.probing_startup as u8) << 1)
             | ((self.hold_quality_on_loss as u8) << 2)
-            | ((self.delay_reduction_applied as u8) << 3);
+            | ((self.delay_reduction_applied as u8) << 3)
+            | ((self.local_lan as u8) << 4);
         write_i32(b, 36, self.startup_budget);
         write_i32(b, 40, self.bandwidth_budget);
         write_i32(b, 44, self.clean_samples_needed);
@@ -120,6 +127,21 @@ pub unsafe extern "C" fn pl_android_auto_bitrate_feedback_init(
         ..FeedbackState::default()
     };
     s.encode(std::slice::from_raw_parts_mut(state, len));
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pl_android_auto_bitrate_feedback_set_local_lan(
+    state: *mut u8,
+    len: usize,
+    local_lan: bool,
+) -> bool {
+    if state.is_null() || len != FEEDBACK_STATE_BYTES {
+        return false;
+    }
+    let bytes = std::slice::from_raw_parts_mut(state, len);
+    let s = FeedbackState::decode(bytes).with_local_lan(local_lan);
+    s.encode(bytes);
     true
 }
 
@@ -213,7 +235,7 @@ fn feedback_step(
     };
     let carrying_video = (received as f32) >= (applied as f32) * 0.55_f32;
     let elevated = sustained_queue_delay(s, rtt_ms, carrying_video);
-    let low_rtt_lan = rtt_ms > 0 && rtt_ms < 40 && !elevated && !severe_stall;
+    let low_rtt_lan = s.local_lan && rtt_ms > 0 && rtt_ms < 40 && !elevated && !severe_stall;
     if loss >= 0.03 || elevated || applied >= s.encoder_ceiling {
         s.probing_startup = false;
     }
@@ -713,6 +735,11 @@ mod tests {
                 24_000,
                 false
             ));
+            assert!(pl_android_auto_bitrate_feedback_set_local_lan(
+                s.as_mut_ptr(),
+                s.len(),
+                true
+            ));
         }
         let step = |buf: &mut [u8; FEEDBACK_STATE_BYTES],
                     applied: i32,
@@ -747,5 +774,31 @@ mod tests {
             }
         }
         assert!(applied >= 12_000, "4K low-RTT LAN crushed to {applied} kbps");
+    }
+
+    #[test]
+    fn non_lan_low_rtt_cuts_immediately_on_severe_loss() {
+        let mut s = [0u8; FEEDBACK_STATE_BYTES];
+        unsafe {
+            assert!(pl_android_auto_bitrate_feedback_init(
+                s.as_mut_ptr(),
+                s.len(),
+                false,
+                10_000,
+                10_000,
+                false
+            ));
+            let target = pl_android_auto_bitrate_feedback_step(
+                s.as_mut_ptr(),
+                s.len(),
+                10_000,
+                7_500,
+                8,
+                60,
+                15,
+                1_000,
+            );
+            assert_eq!(target, 5_500);
+        }
     }
 }

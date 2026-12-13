@@ -1136,6 +1136,7 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "piulink-client-core",
+ "piulink-matte-ui",
  "serde",
  "serde_json",
  "uuid",
@@ -1173,6 +1174,14 @@ dependencies = [
  "rusty_enet",
  "socket2 0.6.5",
  "zeroize",
+]
+
+[[package]]
+name = "piulink-matte-ui"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

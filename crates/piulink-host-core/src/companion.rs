@@ -637,7 +637,11 @@ fn handle_device_access_tls<S: Read + Write>(
             {
                 existing.trusted
             } else if ctx.is_paired_in_state_json(&peer_fp) {
-                let _ = auth.register_device(&peer_fp, device_name, true);
+                if let Err(err) = auth.register_device(&peer_fp, device_name, true) {
+                    eprintln!(
+                        "[piulink-companion] failed to persist migrated paired device {peer_fp}: {err:#}"
+                    );
+                }
                 true
             } else {
                 false
@@ -653,8 +657,15 @@ fn handle_device_access_tls<S: Read + Write>(
             if has_password && !password.is_empty() {
                 let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
                 if auth.verify_password(password) {
-                    let _ = auth.register_device(&peer_fp, device_name, true);
-                    ("Authorized", "password", Some(permit_hex))
+                    match auth.register_device(&peer_fp, device_name, true) {
+                        Ok(()) => ("Authorized", "password", Some(permit_hex)),
+                        Err(err) => {
+                            eprintln!(
+                                "[piulink-companion] failed to persist password-authorized device {peer_fp}: {err:#}"
+                            );
+                            ("Unavailable", "password", None)
+                        }
+                    }
                 } else {
                     ("PasswordRejected", "password", None)
                 }
@@ -662,8 +673,15 @@ fn handle_device_access_tls<S: Read + Write>(
                 if let Some(cb) = &ctx.approval_callback {
                     if cb(device_name, &peer_fp) {
                         let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = auth.register_device(&peer_fp, device_name, true);
-                        ("Authorized", "approval", Some(permit_hex))
+                        match auth.register_device(&peer_fp, device_name, true) {
+                            Ok(()) => ("Authorized", "approval", Some(permit_hex)),
+                            Err(err) => {
+                                eprintln!(
+                                    "[piulink-companion] failed to persist approved device {peer_fp}: {err:#}"
+                                );
+                                ("Unavailable", "approval", None)
+                            }
+                        }
                     } else {
                         ("Declined", "approval", None)
                     }
@@ -688,8 +706,15 @@ fn handle_device_access_tls<S: Read + Write>(
                     match decision {
                         Some(true) => {
                             let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = auth.register_device(&peer_fp, device_name, true);
-                            ("Authorized", "approval", Some(permit_hex))
+                            match auth.register_device(&peer_fp, device_name, true) {
+                                Ok(()) => ("Authorized", "approval", Some(permit_hex)),
+                                Err(err) => {
+                                    eprintln!(
+                                        "[piulink-companion] failed to persist approved device {peer_fp}: {err:#}"
+                                    );
+                                    ("Unavailable", "approval", None)
+                                }
+                            }
                         }
                         Some(false) => ("Declined", "approval", None),
                         None => {
@@ -708,8 +733,15 @@ fn handle_device_access_tls<S: Read + Write>(
             } else {
                 // No host password configured and interactive approval not requested: local enrollment.
                 let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = auth.register_device(&peer_fp, device_name, true);
-                ("Authorized", "open", Some(permit_hex))
+                match auth.register_device(&peer_fp, device_name, true) {
+                    Ok(()) => ("Authorized", "open", Some(permit_hex)),
+                    Err(err) => {
+                        eprintln!(
+                            "[piulink-companion] failed to persist locally enrolled device {peer_fp}: {err:#}"
+                        );
+                        ("Unavailable", "open", None)
+                    }
+                }
             }
         }
     } else {
@@ -3404,6 +3436,67 @@ mod tests {
         assert!(resp3["launchPermit"].as_str().is_some());
         assert_eq!(auth3.lock().unwrap().devices().len(), 1);
         srv3.stop();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_access_register_failure_returns_failure_instead_of_authorized() {
+        let dir = std::env::temp_dir().join(format!(
+            "piulink-comp-regfail-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_id = HostTlsIdentity::generate().unwrap();
+        let client_id = HostTlsIdentity::generate().unwrap();
+        // Device name > 80 UTF-16 code units causes `register_device` to fail.
+        let invalid_name = "A".repeat(81);
+
+        // 1. Approval path returns failure (Unavailable) when register_device fails.
+        let auth_approval = Arc::new(Mutex::new(
+            DeviceAccessAuthority::open(dir.join("da-approval.json")).unwrap(),
+        ));
+        let ctx_approval = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth_approval.clone())
+            .with_tls_identity(&host_id)
+            .with_approval_callback(|_, _| true);
+        let mut srv_approval = DisplayCompanionServer::start_with_context(
+            "127.0.0.1:0".parse().unwrap(),
+            ctx_approval,
+        )
+        .unwrap();
+        let resp_approval = send_device_access_tls_proof(
+            srv_approval.local_addr(),
+            &client_id,
+            &serde_json::json!({ "name": invalid_name, "requestApproval": true }),
+        );
+        assert_eq!(resp_approval["status"], "Unavailable");
+        assert_eq!(resp_approval["method"], "approval");
+        assert!(resp_approval["launchPermit"].is_null());
+        assert!(auth_approval.lock().unwrap().devices().is_empty());
+        srv_approval.stop();
+
+        // 2. Password path returns failure (Unavailable) when register_device fails.
+        let mut auth_pw_inner =
+            DeviceAccessAuthority::open(dir.join("da-password.json")).unwrap();
+        auth_pw_inner.set_password(None, "secret-pass-123").unwrap();
+        let auth_pw = Arc::new(Mutex::new(auth_pw_inner));
+        let ctx_pw = CompanionContext::new(host_id.spki_fingerprint_sha256_upper.clone())
+            .with_authority(auth_pw.clone())
+            .with_tls_identity(&host_id);
+        let mut srv_pw =
+            DisplayCompanionServer::start_with_context("127.0.0.1:0".parse().unwrap(), ctx_pw)
+                .unwrap();
+        let resp_pw = send_device_access_tls_proof(
+            srv_pw.local_addr(),
+            &client_id,
+            &serde_json::json!({ "name": invalid_name, "password": "secret-pass-123" }),
+        );
+        assert_eq!(resp_pw["status"], "Unavailable");
+        assert_eq!(resp_pw["method"], "password");
+        assert!(resp_pw["launchPermit"].is_null());
+        assert!(auth_pw.lock().unwrap().devices().is_empty());
+        srv_pw.stop();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

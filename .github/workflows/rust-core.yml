@@ -1,11 +1,11 @@
 name: Rust streaming core
 on:
   push:
-    branches: [main]
-    paths: ['engines/rust/**', '.github/workflows/rust-core.yml']
+    branches: [main, candidate/rust-main]
+    paths: ['engines/rust/**', 'Cargo.toml', 'Cargo.lock', 'crates/**', 'apps/**', '.github/workflows/rust-core.yml']
   pull_request:
-    branches: [main]
-    paths: ['engines/rust/**', '.github/workflows/rust-core.yml']
+    branches: [main, candidate/rust-main]
+    paths: ['engines/rust/**', 'Cargo.toml', 'Cargo.lock', 'crates/**', 'apps/**', '.github/workflows/rust-core.yml']
   workflow_dispatch:
 permissions:
   contents: read

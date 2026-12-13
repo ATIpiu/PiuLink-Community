@@ -94,7 +94,10 @@ impl Channel {
                                         | ErrorKind::Interrupted
                                         | ErrorKind::ConnectionReset
                                         | ErrorKind::ConnectionRefused
-                                ) || error.raw_os_error() == Some(10040) =>
+                                ) || matches!(
+                                    error.raw_os_error(),
+                                    Some(10040 | 10051 | 10052 | 10054 | 10065)
+                                ) =>
                             {
                                 ()
                             }
@@ -137,8 +140,25 @@ impl MediaUdp {
     ) -> io::Result<Endpoint> {
         let mut ports = self.0.lock().unwrap();
         let channel = match ports.get(&address).and_then(Weak::upgrade) {
-            Some(channel) => channel,
-            None => Arc::new(Channel::bind(address, nonblocking)?),
+            Some(channel) if !channel.stop.load(Ordering::Acquire) => channel,
+            stale => {
+                ports.remove(&address);
+                drop(stale);
+                let mut bound = None;
+                for attempt in 0..5 {
+                    match Channel::bind(address, nonblocking) {
+                        Ok(ch) => {
+                            bound = Some(Arc::new(ch));
+                            break;
+                        }
+                        Err(err) if err.kind() == ErrorKind::AddrInUse && attempt < 4 => {
+                            thread::sleep(Duration::from_millis(60));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                bound.unwrap()
+            }
         };
         let address = channel.socket.local_addr()?;
         let (notify, receive) = mpsc::sync_channel(1);

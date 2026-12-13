@@ -2786,12 +2786,14 @@ public class Game extends ThemedActivity implements SurfaceHolder.Callback,
 
         FrameLayout.LayoutParams drawerParams = (FrameLayout.LayoutParams)
                 streamMenuPanel.getLayoutParams();
-        drawerParams.gravity = android.view.Gravity.RIGHT | android.view.Gravity.CENTER_VERTICAL;
+        drawerParams.gravity = android.view.Gravity.LEFT | android.view.Gravity.CENTER_VERTICAL;
         drawerParams.width = drawerWidth;
         drawerParams.topMargin = drawerMargin;
         drawerParams.bottomMargin = drawerMargin;
-        drawerParams.rightMargin = drawerMargin;
-        drawerParams.leftMargin = 0;
+        drawerParams.leftMargin = drawerMargin;
+        drawerParams.rightMargin = 0;
+        drawerParams.setMarginStart(drawerMargin);
+        drawerParams.setMarginEnd(0);
         streamMenuPanel.setLayoutParams(drawerParams);
 
         FrameLayout.LayoutParams rightParams = (FrameLayout.LayoutParams)

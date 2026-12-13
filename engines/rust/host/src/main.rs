@@ -558,7 +558,7 @@ impl Host {
             Some(owner) => self.identity.authorized(owner)?,
             None => false,
         };
-        let mut status_message = None;
+        let mut status_message: Option<String> = None;
         let (code, body) = match path {
             "/piulink/auto-unlock" if method_is_post => {
                 if !authenticated {
@@ -714,11 +714,20 @@ impl Host {
                     }
                     Some(Err(error)) if error.is::<audio_route::SilentOutputUnavailable>() => {
                         eprintln!("Host {path} failed with 503: silent audio output unavailable ({peer:?})");
-                        status_message = Some(audio_route::NO_SILENT_OUTPUT);
+                        status_message = Some(audio_route::NO_SILENT_OUTPUT.to_string());
                         (503, format!("<{field}>0</{field}>"))
                     }
                     Some(Err(error)) => {
-                        eprintln!("Host {path} failed with 400: {error:#}");
+                        let detail = format!("{error:#}");
+                        eprintln!("Host {path} failed with 400: {detail}");
+                        if let Some(dir) = env::var_os("LOCALAPPDATA") {
+                            let log_path = std::path::PathBuf::from(dir)
+                                .join("PiuLink")
+                                .join("RustHost")
+                                .join("last-launch-error.log");
+                            let _ = std::fs::write(&log_path, format!("{path} 400: {detail}\n"));
+                        }
+                        status_message = Some(detail);
                         (400, format!("<{field}>0</{field}>"))
                     }
                 }
@@ -738,7 +747,7 @@ impl Host {
             },
             _ => (404, String::new()),
         };
-        let status = status_message.map_or_else(String::new, |message| format!(" status_message=\"{}\"", escape(message).replace('"', "&quot;")));
+        let status = status_message.map_or_else(String::new, |message| format!(" status_message=\"{}\"", escape(&message).replace('"', "&quot;")));
         let xml = format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"{code}\"{status}>{body}</root>"
         );
