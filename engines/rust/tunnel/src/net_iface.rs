@@ -515,12 +515,21 @@ pub(crate) fn enumerate_physical_interfaces() -> PhysicalInterfaces {
             if family == libc::AF_INET {
                 let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
                 let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                let netmask = if !ifa.ifa_netmask.is_null()
-                    && unsafe { (*ifa.ifa_netmask).sa_family as i32 } == libc::AF_INET
-                {
-                    let mask_sin = unsafe { &*(ifa.ifa_netmask.cast::<libc::sockaddr_in>()) };
-                    let mask = Ipv4Addr::from(u32::from_be(mask_sin.sin_addr.s_addr));
-                    (!mask.is_unspecified()).then_some(mask)
+                let netmask = if !ifa.ifa_netmask.is_null() {
+                    let raw = ifa.ifa_netmask.cast::<u8>();
+                    let sa_len = unsafe { *raw } as usize;
+                    let sa_family = unsafe { (*ifa.ifa_netmask).sa_family as i32 };
+                    if sa_len > 4 && (sa_family == libc::AF_INET || sa_family == libc::AF_UNSPEC) {
+                        let mut octets = [0u8; 4];
+                        let copy_len = (sa_len - 4).min(4);
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(raw.add(4), octets.as_mut_ptr(), copy_len);
+                        }
+                        let mask = Ipv4Addr::from(octets);
+                        (!mask.is_unspecified()).then_some(mask)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -848,7 +857,7 @@ pub(crate) fn default_ipv4_gateway() -> Option<Ipv4Addr> {
                         && d[4..8] == [0, 0, 0, 0];
                     let mask_is_default = match mask {
                         None => true,
-                        Some(m) if m[0] == 0 => true,
+                        Some(m) if m[0] == 0 || m.len() <= 4 => true,
                         Some(m) if m.len() >= 8 => m[4..8] == [0, 0, 0, 0],
                         Some(m) => m[4..].iter().all(|&b| b == 0),
                     };

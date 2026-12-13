@@ -112,8 +112,15 @@ internal static class ReleaseDownload
     internal static async Task<DownloadResult> PrepareAsync(UpdateChannel channel, UpdateInfo update, string? previous = null, CancellationToken cancellationToken = default)
     {
         string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PiuLink", "Updates");
+        if (string.IsNullOrWhiteSpace(update.Version) || string.IsNullOrWhiteSpace(update.Name))
+            throw new IOException("更新元数据无效。");
         string oldName = update.Name.Replace(update.Version, channel.Installed, StringComparison.Ordinal);
-        string downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", oldName);
+        bool safeOldName = !string.IsNullOrWhiteSpace(oldName) &&
+            string.Equals(Path.GetFileName(oldName), oldName, StringComparison.Ordinal) &&
+            oldName is not ("." or "..");
+        string downloads = safeOldName
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", oldName)
+            : "";
         string seed = previous ?? "";
         if (previous == null)
         {
@@ -125,9 +132,9 @@ internal static class ReleaseDownload
                 original.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
                 new DriveInfo(original[..3]).DriveType == DriveType.Fixed && File.Exists(original))
                 seed = original;
-            else if (File.Exists(downloads))
+            else if (safeOldName && File.Exists(downloads))
                 seed = downloads;
-            else if (OperatingSystem.IsLinux() && oldName.EndsWith(".deb", StringComparison.Ordinal))
+            else if (safeOldName && OperatingSystem.IsLinux() && oldName.EndsWith(".deb", StringComparison.Ordinal))
             {
                 string aptArchive = Path.Combine("/var/cache/apt/archives", oldName);
                 if (File.Exists(aptArchive)) seed = aptArchive;
@@ -150,8 +157,17 @@ internal static class ReleaseDownload
             await p.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
             if (p.ExitCode != 0)
             {
-                using var failure = JsonDocument.Parse(result);
-                throw new IOException(failure.RootElement.GetProperty("message").GetString());
+                string? msg = null;
+                try
+                {
+                    using var failure = JsonDocument.Parse(result);
+                    if (failure.RootElement.ValueKind == JsonValueKind.Object &&
+                        failure.RootElement.TryGetProperty("message", out var mp) &&
+                        mp.ValueKind == JsonValueKind.String)
+                        msg = mp.GetString();
+                }
+                catch (JsonException) { }
+                throw new IOException(string.IsNullOrWhiteSpace(msg) ? $"更新组件退出（退出码 {p.ExitCode}）。" : msg);
             }
             return result;
         }

@@ -501,7 +501,7 @@ impl AppleAppController {
                     let n = payload
                         .get("name")
                         .and_then(Value::as_str)
-                        .unwrap_or("Mac Host")
+                        .unwrap_or("")
                         .trim()
                         .to_owned();
                     let a = payload
@@ -528,7 +528,17 @@ impl AppleAppController {
                     self.state.form_error = Some("请输入有效的主机名、IPv4 或 IPv6 地址。".into());
                     return DispatchResult::err(action, "地址格式无效。");
                 }
-                let display = if name.is_empty() { "Mac Host".into() } else { name };
+                let display = if name.is_empty() {
+                    if is_invite {
+                        "新主机".into()
+                    } else {
+                        Endpoint::parse(&formatted)
+                            .map(|ep| ep.host)
+                            .unwrap_or_else(|_| formatted.clone())
+                    }
+                } else {
+                    name
+                };
                 let id = Uuid::new_v4().to_string();
                 let device = DeviceEntry {
                     id: id.clone(),
@@ -561,7 +571,7 @@ impl AppleAppController {
                 let name = payload
                     .get("name")
                     .and_then(Value::as_str)
-                    .unwrap_or("Mac Host")
+                    .unwrap_or("")
                     .trim();
                 let raw_addr = payload
                     .get("address")
@@ -585,7 +595,17 @@ impl AppleAppController {
                     return DispatchResult::err(action, "地址格式无效。");
                 }
                 let id = Uuid::new_v4().to_string();
-                let host_name = if name.is_empty() { "Mac Host".into() } else { name.to_owned() };
+                let host_name = if name.is_empty() {
+                    if is_invite {
+                        "新主机".into()
+                    } else {
+                        Endpoint::parse(&formatted)
+                            .map(|ep| ep.host)
+                            .unwrap_or_else(|_| formatted.clone())
+                    }
+                } else {
+                    name.to_owned()
+                };
                 let device = DeviceEntry {
                     id: id.clone(),
                     name: host_name.clone(),
@@ -1754,7 +1774,7 @@ impl AppleAppController {
             }
             "requestOwnerApproval" => {
                 self.state.awaiting_access = true;
-                DispatchResult::ok(command, "已向 Mac 主机请求机主批准。")
+                DispatchResult::ok(command, "已向主机请求机主批准。")
             }
             "submitAccessPassword" => {
                 let pwd = payload.get("password").and_then(Value::as_str).unwrap_or("");

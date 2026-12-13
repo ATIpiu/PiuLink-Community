@@ -142,7 +142,7 @@ static BOOL PLMicWait(dispatch_semaphore_t signal) {
 - (void)dealloc { [self cancel]; }
 - (BOOL)write:(NSData *)data {
     nw_connection_t c = self.connection;
-    if (!c) return NO;
+    if (!c || !data.length) return NO;
     dispatch_semaphore_t sent = dispatch_semaphore_create(0);
     __block BOOL success = NO;
     // NSData backs this asynchronous send even if the worker times out.
@@ -365,7 +365,7 @@ static void PLMicInput(void *context, AudioQueueRef queue, AudioQueueBufferRef b
     if (![wire open:_address port:_port certificate:_certificate]) return nil;
     NSString *selection = [backend isEqual:@"auto"] ? @"" : [NSString stringWithFormat:@"X-PiuLink-Microphone-Backend: %@\r\n", backend];
     NSString *request = [NSString stringWithFormat:@"GET /v1/microphone HTTP/1.1\r\nHost: %@\r\nConnection: Upgrade\r\nUpgrade: piulink-microphone-v1\r\nX-PiuLink-Session: %@\r\n%@\r\n", [self hostHeader], _lease, selection];
-    if (![wire write:[request dataUsingEncoding:NSASCIIStringEncoding]]) return nil;
+    if (![wire write:[request dataUsingEncoding:NSUTF8StringEncoding]]) return nil;
     NSDictionary *headers = [wire headers:101];
     if (![headers[@"upgrade"] isEqual:@"piulink-microphone-v1"] || ![[headers[@"connection"] lowercaseString] isEqual:@"upgrade"] ||
         (![backend isEqual:@"auto"] && ![headers[@"x-piulink-microphone-backend"] isEqual:backend])) return nil;

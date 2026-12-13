@@ -3226,7 +3226,7 @@ index ffa81d7..c572d44 100644
          // IPv6 addresses require escaping
          return [NSString stringWithFormat:@"[%@]:%u", address, port];
 diff --git a/Limelight/ViewControllers/MainFrameViewController.m b/Limelight/ViewControllers/MainFrameViewController.m
-index d6ebcfd..f569bf4 100644
+index d6ebcfd..aac25b8 100644
 --- a/Limelight/ViewControllers/MainFrameViewController.m
 +++ b/Limelight/ViewControllers/MainFrameViewController.m
 @@ -343,7 +343,25 @@ - (void)alreadyPaired {
@@ -3709,7 +3709,21 @@ index d6ebcfd..f569bf4 100644
  }
  
  - (void) retrieveSavedHosts {
-@@ -3287,37 +3458,29 @@ - (float) getCompViewX:(UIComputerView*)comp addComp:(UIComputerView*)addComp pr
+@@ -3209,10 +3380,11 @@ - (void)updateHostShortcuts {
+         for (TemporaryHost* host in hostList) {
+             // Pair state may be unknown if we haven't polled it yet, but the app list
+             // count will persist from paired PCs
+-            if ([host.appList count] > 0) {
++            if ([host.appList count] > 0 && host.uuid.length > 0) {
++                NSString *shortcutTitle = host.name.length > 0 ? host.name : host.uuid;
+                 UIApplicationShortcutItem* shortcut = [[UIApplicationShortcutItem alloc]
+                                                        initWithType:@"PC"
+-                                                       localizedTitle:host.name
++                                                       localizedTitle:shortcutTitle
+                                                        localizedSubtitle:nil
+                                                        icon:[UIApplicationShortcutIcon iconWithType:UIApplicationShortcutIconTypePlay]
+                                                        userInfo:[NSDictionary dictionaryWithObject:host.uuid forKey:@"UUID"]];
+@@ -3287,37 +3459,29 @@ - (float) getCompViewX:(UIComputerView*)comp addComp:(UIComputerView*)addComp pr
  // This function forces immediate decoding of the UIImage, rather
  // than the default lazy decoding that results in janky scrolling.
  + (UIImage*) loadBoxArtForCaching:(TemporaryApp*)app {
@@ -3763,7 +3777,7 @@ index d6ebcfd..f569bf4 100644
      return boxArt;
  }
  
-@@ -3325,8 +3488,8 @@ - (void) updateBoxArtCacheForApp:(TemporaryApp*)app {
+@@ -3325,8 +3489,8 @@ - (void) updateBoxArtCacheForApp:(TemporaryApp*)app {
      if ([_boxArtCache objectForKey:app] == nil) {
          UIImage* image = [MainFrameViewController loadBoxArtForCaching:app];
          if (image != nil) {

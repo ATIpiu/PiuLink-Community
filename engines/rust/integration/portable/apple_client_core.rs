@@ -226,7 +226,7 @@ impl PlAppleVideoTimeline {
         } else {
             signed_offset as u64
         };
-        let pts = self.timeline_position_us + offset * 1_000_000 / fps;
+        let pts = self.timeline_position_us.saturating_add(offset * 1_000_000 / fps);
         self.last_presented_frame_number = frame_number;
         self.last_presentation_us = pts;
         pts

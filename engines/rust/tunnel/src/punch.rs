@@ -1270,7 +1270,7 @@ tokio::task::yield_now().await;
                                                 anchor,
                                                 sync.delta,
                                                 0,
-                                                sync.probe_count.max(96),
+                                                sync.probe_count.clamp(96, 256),
                                                 factory.is_simulated(),
                                                 started,
                                                 crypto,
@@ -1285,7 +1285,7 @@ tokio::task::yield_now().await;
                                             anchor,
                                             sync.delta,
                                             sync.start_after_ms,
-                                            sync.probe_count.max(96),
+                                            sync.probe_count.clamp(96, 256),
                                             factory.is_simulated(),
                                             started,
                                             crypto,
@@ -1362,8 +1362,9 @@ tokio::task::yield_now().await;
                                     stage = 2;
                                     stage2_done = true;
                                     if let Some(ref r_hello) = remote_hello {
-                                        let max_sockets = birthday_params(factory.as_ref()).0;
+                                        let (max_sockets, max_probes) = birthday_params(factory.as_ref());
                                         let bounded_sockets = sync.spray_sockets.min(max_sockets);
+                                        let bounded_probes = sync.probe_count.min(max_probes);
                                         launch_birthday_side(
                                             role,
                                             factory.as_ref(),
@@ -1372,7 +1373,7 @@ tokio::task::yield_now().await;
                                             best_v4_srflx(&remote_cands),
                                             sync.start_after_ms,
                                             bounded_sockets,
-                                            sync.probe_count,
+                                            bounded_probes,
                                             pool,
                                             &mut spray_tasks,
                                             started,
@@ -1704,7 +1705,7 @@ fn launch_cone_predict_sweep(
 fn build_predict_ports(anchor: u16, delta: i16, limit: usize) -> Vec<u16> {
     let sign: i32 = if delta < 0 { -1 } else { 1 };
     let step = delta.unsigned_abs().max(1) as i32;
-    let mut ports = Vec::with_capacity(limit);
+    let mut ports = Vec::with_capacity(limit.min(128));
     let mut seen = HashSet::new();
 
     // Exact step multiples first
@@ -1959,7 +1960,10 @@ fn launch_birthday_side(
             return;
         };
         let sock = sock.clone();
-        let ports = stratified_random_ports(remote_nat.v4_port_hint, probe_count + 256);
+        let ports = stratified_random_ports(
+            remote_nat.v4_port_hint,
+            probe_count.saturating_add(256).min(64_512),
+        );
         let ip = target.ip();
         let crypto = crypto.clone();
         let batch_size = if factory.is_simulated() { 8 } else { 4 };
@@ -1987,6 +1991,7 @@ fn launch_birthday_side(
 }
 
 pub fn stratified_random_ports(hint: PortPoolHint, count: usize) -> Vec<u16> {
+    let count = count.min(64_512);
     let mut rng = rand::rngs::StdRng::from_entropy();
     let (primary_start, primary_end, primary_ratio): (u16, u16, usize) = match hint {
         PortPoolHint::Iana49k => (49152, 65535, (count * 80) / 100),

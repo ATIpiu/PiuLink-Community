@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 namespace PiuLink.Mac;
@@ -13,8 +14,8 @@ internal static class LocalLog
         try
         {
             Directory.CreateDirectory(DirectoryPath);
-            await File.AppendAllTextAsync(Path.Combine(DirectoryPath, $"piulink-{DesktopPlatform.Name.ToLowerInvariant()}-{DateTime.UtcNow:yyyyMMdd}.log"),
-                $"{DateTimeOffset.Now:O} {message}{Environment.NewLine}", Encoding.UTF8);
+            await File.AppendAllTextAsync(Path.Combine(DirectoryPath, $"piulink-{DesktopPlatform.Name.ToLowerInvariant()}-{DateTime.UtcNow.ToString("yyyyMMdd", CultureInfo.InvariantCulture)}.log"),
+                $"{DateTimeOffset.Now.ToString("O", CultureInfo.InvariantCulture)} {message}{Environment.NewLine}", Encoding.UTF8);
             foreach (var old in Directory.GetFiles(DirectoryPath, "*.log").OrderByDescending(File.GetLastWriteTimeUtc).Skip(7))
                 try { File.Delete(old); } catch { }
         }

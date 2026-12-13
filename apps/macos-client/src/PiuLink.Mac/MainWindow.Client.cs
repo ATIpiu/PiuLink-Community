@@ -685,9 +685,23 @@ public sealed partial class MainWindow
         {
             var output = await helper.StandardOutput.ReadToEndAsync(token);
             await helper.WaitForExitAsync(token);
-            if (helper.ExitCode == 0 && JsonSerializer.Deserialize<string>(output) is { } result &&
-                (PiuLink.Rendezvous.HostInvite.Parse(result) != null || PiuLink.Client.Core.Networking.PresentationInvite.Parse(result) != null))
-                return result;
+            if (helper.ExitCode == 0)
+            {
+                string? result = null;
+                try { result = JsonSerializer.Deserialize<string>(output); }
+                catch (JsonException) { }
+                if (!string.IsNullOrEmpty(result))
+                {
+                    bool validInvite = false;
+                    try
+                    {
+                        validInvite = PiuLink.Client.Core.Networking.PresentationInvite.Parse(result) != null
+                            || PiuLink.Rendezvous.HostInvite.Parse(result) != null;
+                    }
+                    catch (FormatException) { }
+                    if (validInvite) return result;
+                }
+            }
             throw new IOException("图片中没有可用的 PiuLink 邀请二维码。");
         }
         finally

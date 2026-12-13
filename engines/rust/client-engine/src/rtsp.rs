@@ -236,7 +236,7 @@ pub fn negotiate(
         refresh_rate: if req.client_refresh_rate_x100 > 0 {
             req.client_refresh_rate_x100
         } else {
-            req.fps * 100
+            req.fps.max(0).saturating_mul(100)
         },
         color_space: req.color_space,
         color_range: req.color_range,

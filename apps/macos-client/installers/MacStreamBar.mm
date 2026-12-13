@@ -383,6 +383,26 @@ typedef NS_ENUM(NSInteger, PiuLinkPillStyle) {
     return NO;
 }
 
+- (BOOL)isAccessibilityElement {
+    return YES;
+}
+
+- (NSAccessibilityRole)accessibilityRole {
+    return NSAccessibilityButtonRole;
+}
+
+- (NSString*)accessibilityLabel {
+    return _titleText ?: @"";
+}
+
+- (BOOL)accessibilityPerformPress {
+    if (_target && _action && [_target respondsToSelector:_action]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(_target, _action, self);
+        return YES;
+    }
+    return NO;
+}
+
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (_trackingArea) {
@@ -840,7 +860,7 @@ void positionTrafficLightsInHeader(NSWindow* win) {
 }
 
 void applyCommandFromParent(NSString* cmd, id value) {
-    if (!cmd) return;
+    if (![cmd isKindOfClass:[NSString class]]) return;
     std::string c = cmd.UTF8String ? cmd.UTF8String : "";
     if (c == "disconnect") {
         dispatch_async(dispatch_get_main_queue(), ^{

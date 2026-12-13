@@ -85,8 +85,10 @@ static NSString * const PLCommunityBilibili = @"https://space.bilibili.com/11359
 static inline void PLPresentAbout(UIViewController *presenter) {
     NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
     UILabel *name = PLHomeLabel(@"PiuLink", 28, UIFontWeightSemibold, UIFontTextStyleTitle1);
+    name.numberOfLines = 0;
     UILabel *detail = PLHomeLabel([NSString stringWithFormat:@"v%@ · ATIPiu Labs", version],
         14, UIFontWeightMedium, UIFontTextStyleSubheadline);
+    detail.numberOfLines = 0;
     detail.textColor = PLClientMuted();
     PLMatteSheet *sheet = [[PLMatteSheet alloc] initWithTitle:PLClientText(@"About PiuLink", @"关于 PiuLink") content:@[
         name, detail,
@@ -219,6 +221,7 @@ static inline void PLPresentAbout(UIViewController *presenter) {
 
 @implementation PLMatteSheet {
     NSArray<UIView *> *_content;
+    UIVisualEffectView *_panel;
 }
 - (instancetype)initWithTitle:(NSString *)title content:(NSArray<UIView *> *)content {
     self = [super initWithNibName:nil bundle:nil];
@@ -274,6 +277,7 @@ static inline void PLPresentAbout(UIViewController *presenter) {
     panel.clipsToBounds = YES;
     panel.contentView.backgroundColor = PLMatteSolid() ? PLClientSurface() :
         PLHomeAlphaColor(0x75FFFFFF, 0x50283C45);
+    _panel = panel;
     [panel.contentView addSubview:scroll];
     [self.view addSubview:panel];
 
@@ -303,6 +307,19 @@ static inline void PLPresentAbout(UIViewController *presenter) {
         [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-36],
         [scroll.contentLayoutGuide.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
     ]];
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if ([self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
+        _panel.layer.borderColor = [PLHomeRim() resolvedColorWithTraitCollection:self.traitCollection].CGColor;
+    }
+}
+- (BOOL)accessibilityPerformEscape {
+    [self plCloseSheet];
+    return YES;
+}
+- (NSArray<UIKeyCommand *> *)keyCommands {
+    return @[[UIKeyCommand keyCommandWithInput:UIKeyInputEscape modifierFlags:0 action:@selector(plCloseSheet)]];
 }
 - (void)plCloseSheet {
     [self dismissViewControllerAnimated:!PLMatteReducedMotion() completion:nil];

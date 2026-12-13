@@ -51,7 +51,7 @@
 #piulink-demo .p-modal-group-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px solid var(--line); }
 #piulink-demo .p-setting-row > span { flex: 1; min-width: 0; font-size: 13px; line-height: 1.45; }
 #piulink-demo .p-setting-row > span strong { font-weight: 600; }
-#piulink-demo .p-setting-row > span small { display: block; margin-top: 2px; font-size: 11.5px; line-height: 1.45; color: var(--muted); }
+#piulink-demo .p-setting-row > span small { display: block; margin-top: 2px; font-size: 11.5px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
 #piulink-demo .p-setting-row select.p-field { width: 196px; min-width: 148px; max-width: 52%; flex: 0 0 auto; }
 #piulink-demo .p-setting-row .p-inline-actions { margin-top: 0; flex-shrink: 0; justify-content: flex-end; }
 #piulink-demo select.p-field option { background: var(--piu-surface-elevated); color: var(--ink); }
@@ -65,7 +65,9 @@
 #p-modal.p-modal-wide { width: min(760px, 100%); height: min(700px, calc(100vh - 48px)); }
 #p-modal-content { display: flex; flex-direction: column; min-height: 0; height: 100%; max-height: 100%; }
 .p-host-status-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-bottom: 10px; }
-@media (max-width: 600px) { .p-host-status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 820px) { .p-host-status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.p-badge.p-badge-warn { color: #7a5310; }
+[data-theme="dark"] .p-badge.p-badge-warn { color: #f0b872; }
 .p-host-stat {
   padding: 6px 9px; border-radius: 10px;
   background: var(--piu-glass-soft); border: 1px solid var(--piu-glass-edge); min-width: 0;

@@ -309,7 +309,9 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     // Intercept paste so the Rust controller receives real macOS NSPasteboard text.
     NSData *inData = [json dataUsingEncoding:NSUTF8StringEncoding];
     NSDictionary *inDict = inData ? [NSJSONSerialization JSONObjectWithData:inData options:0 error:nil] : nil;
-    if ([inDict isKindOfClass:NSDictionary.class] && [inDict[@"action"] isEqualToString:@"paste"]) {
+    if ([inDict isKindOfClass:NSDictionary.class] &&
+        [inDict[@"action"] isKindOfClass:NSString.class] &&
+        [inDict[@"action"] isEqualToString:@"paste"]) {
         NSString *clip = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
         if (clip.length > 0 && clip.length <= 4096) {
             NSMutableDictionary *mut = [inDict mutableCopy];
