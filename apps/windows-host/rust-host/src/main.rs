@@ -430,6 +430,12 @@ fn run() -> Result<()> {
         .with_file_transfer(ft_mgr.clone())
         .with_ssh(ssh_mgr)
         .with_os_clipboard(real_host_mode);
+    #[cfg(windows)]
+    if real_host_mode {
+        companion_ctx = companion_ctx.with_approval_callback(|device_name, device_id| {
+            prompt_windows_owner_approval(device_name, device_id)
+        });
+    }
     if let Some(id) = &tls_identity {
         companion_ctx = companion_ctx.with_tls_identity(id);
     }
@@ -512,6 +518,34 @@ fn run() -> Result<()> {
     drop(ft_server);
     drop(companion);
     Ok(())
+}
+
+#[cfg(windows)]
+fn prompt_windows_owner_approval(device_name: &str, device_fp: &str) -> bool {
+    const MB_YESNO: u32 = 0x0000_0004;
+    const MB_ICONQUESTION: u32 = 0x0000_0020;
+    const MB_TOPMOST: u32 = 0x0004_0000;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+    const IDYES: i32 = 6;
+    extern "system" {
+        fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
+    }
+    let short_fp = &device_fp[..12.min(device_fp.len())];
+    let text = format!(
+        "设备「{device_name}」({short_fp}) 请求连接本机。\n\n是否允许并信任此设备？\0"
+    );
+    let caption = "PiuLink 连接审批\0";
+    let text_w: Vec<u16> = text.encode_utf16().collect();
+    let caption_w: Vec<u16> = caption.encode_utf16().collect();
+    let rc = unsafe {
+        MessageBoxW(
+            core::ptr::null_mut(),
+            text_w.as_ptr(),
+            caption_w.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    rc == IDYES
 }
 
 fn main() -> ExitCode {

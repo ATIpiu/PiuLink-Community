@@ -490,10 +490,11 @@ impl HostRuntimeState {
                 let Some(new_pwd) = req.new_password.as_deref() else {
                     return WireReply::err("Missing newPassword.");
                 };
-                if let Err(err) = self
-                    .authority
-                    .set_password(req.password.as_deref(), new_pwd)
-                {
+                let res = match req.password.as_deref().filter(|p| !p.is_empty()) {
+                    Some(cur) => self.authority.set_password(Some(cur), new_pwd),
+                    None => self.authority.set_password_local(new_pwd),
+                };
+                if let Err(err) = res {
                     return WireReply::err(err.to_string());
                 }
                 WireReply::ok(self.snapshot_state(false, false, None, false))

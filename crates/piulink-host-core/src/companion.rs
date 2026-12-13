@@ -585,7 +585,8 @@ fn handle_device_access_tls<S: Read + Write>(
 
     let (status, method, launch_permit) = if let Some(auth_arc) = &ctx.authority {
         let already_trusted = {
-            let auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+            auth.reload_from_disk();
             auth.devices()
                 .iter()
                 .any(|d| d.trusted && d.fingerprint.eq_ignore_ascii_case(&peer_fp))

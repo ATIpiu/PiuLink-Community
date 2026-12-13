@@ -158,6 +158,16 @@ impl DeviceAccessAuthority {
         self.state.password_hash.is_some()
     }
 
+    /// Reload persisted authority state from disk so `DisplayCompanionServer`,
+    /// `LocalAccessServer`, and CLI processes always share the latest password and devices.
+    pub fn reload_from_disk(&mut self) {
+        if let Ok(raw) = fs::read_to_string(&self.path) {
+            if let Ok(parsed) = serde_json::from_str::<PersistedAuthorityState>(&raw) {
+                self.state = parsed;
+            }
+        }
+    }
+
     pub fn verify_password_checked(&self, candidate: &str) -> std::result::Result<(), String> {
         let (Some(salt), Some(expected)) = (&self.state.password_salt, &self.state.password_hash)
         else {
@@ -225,12 +235,33 @@ impl DeviceAccessAuthority {
             bail!("Password must be 8 to 128 characters without control characters.");
         }
         if self.has_password() {
-            let Some(current) = current_password.filter(|p| !p.is_empty()) else {
+            if let Some(current) = current_password.filter(|p| !p.is_empty()) {
+                if let Err(msg) = self.verify_password_checked(current) {
+                    bail!("{msg}");
+                }
+            } else {
                 bail!("Current password is required.");
-            };
-            if let Err(msg) = self.verify_password_checked(current) {
-                bail!("{msg}");
             }
+        }
+        let mut salt_bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut salt_bytes);
+        let salt = hex_upper(&salt_bytes);
+        let hash = hash_password(&salt, &new_pwd);
+        self.state.password_salt = Some(salt);
+        self.state.password_hash = Some(hash);
+        self.session_password = Some(new_pwd);
+        self.persist()
+    }
+
+    /// Local same-user owner password set/reset (does not require the old password).
+    pub fn set_password_local(&mut self, new_password: &str) -> Result<()> {
+        let new_pwd = Zeroizing::new(new_password.to_string());
+        let len = new_pwd.chars().count();
+        if !(8..=128).contains(&len)
+            || new_pwd.chars().all(char::is_whitespace)
+            || new_pwd.chars().any(char::is_control)
+        {
+            bail!("Password must be 8 to 128 characters without control characters.");
         }
         let mut salt_bytes = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut salt_bytes);
