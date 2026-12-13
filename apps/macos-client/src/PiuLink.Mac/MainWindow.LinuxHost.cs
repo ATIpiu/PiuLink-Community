@@ -593,7 +593,7 @@ public sealed partial class MainWindow
             if (!int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var port) ||
                 !IsValidLinuxCustomPort(port))
             {
-                portFeedback.Text = $"端口必须在 {LanHostDiscoveryService.MinCustomPort} 到 {LanHostDiscoveryService.MaxCustomPort} 之间，且不能与内部服务端口 48011/48012 冲突。";
+                portFeedback.Text = $"端口必须在 {LanHostDiscoveryService.MinCustomPort} 到 {LanHostDiscoveryService.MaxCustomPort} 之间，且不能与内部服务端口 48011-48013 冲突。";
                 portFeedback.IsVisible = true;
                 return;
             }
@@ -1322,7 +1322,7 @@ public sealed partial class MainWindow
         int[] derived = [port, port - 5, port + 1, port + 9, port + 10, port + 11, port + 21];
         foreach (var candidate in derived)
         {
-            if (candidate is 48011 or 48012) return false;
+            if (candidate is >= 48011 and <= 48013) return false;
         }
         return true;
     }

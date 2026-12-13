@@ -817,6 +817,7 @@ impl Host {
             upnp.stop();
         }
         let display = display_modes::recover_pending();
+        release_leased_owned_vdd(self.owned_vdd.as_ref());
         if let Err(error) = audio_route::recover_on_start()
             .and(audio_route::recover_display_context()) {
             eprintln!("Audio restoration at service stop: {error}");
@@ -900,6 +901,25 @@ fn listen(host: Arc<Host>, listener: TcpListener, secure: bool) -> io::Result<()
         });
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn owned_vdd_lease_active() -> bool {
+    let base = env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    base.join("PiuLink").join("owned-vdd-lease.marker").is_file()
+}
+
+#[cfg(windows)]
+fn release_leased_owned_vdd(owned_vdd: Option<&owned_vdd_client::Client>) {
+    let Some(client) = owned_vdd else {
+        return;
+    };
+    if owned_vdd_lease_active() && display::safe_owned_monitor_detach().unwrap_or(false) {
+        let _ = client.request(owned_vdd_client::Action::Disable);
+    }
 }
 
 #[cfg(windows)]
@@ -1073,6 +1093,9 @@ fn main() -> Result<()> {
         sessions.enable_teardown_watchdog()?;
     }
     sessions.recover_display_on_start();
+    if installed {
+        release_leased_owned_vdd(owned_vdd.as_ref());
+    }
     let audio_recovery = audio_route::recover_while_running()
         .and(audio_route::recover_display_context());
     if let Err(error) = &audio_recovery {

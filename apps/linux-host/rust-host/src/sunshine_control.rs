@@ -41,6 +41,7 @@ fn contains_line_injection(s: &str) -> bool {
 
 impl SunshineConfig {
     pub fn parse(raw: &str) -> Self {
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut entries = BTreeMap::new();
         let mut raw_lines = Vec::new();
         for line in raw.lines() {
@@ -261,5 +262,20 @@ impl SunshineController {
                 http_port.to_string(),
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_strips_utf8_bom_and_updates_port_in_place() {
+        let mut cfg = SunshineConfig::parse("\u{feff}port = 49123\n");
+        assert_eq!(cfg.get("port"), Some("49123"));
+
+        cfg.set("port", "49456").expect("update port in place");
+        assert_eq!(cfg.get("port"), Some("49456"));
+        assert_eq!(cfg.render(), "port = 49456\n");
     }
 }

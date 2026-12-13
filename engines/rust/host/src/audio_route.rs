@@ -356,12 +356,15 @@ impl Route {
         if self.local_playback && self.sinks.physical.is_none() && devices.role(eConsole).is_ok() {
             return Ok(lease);
         }
-        let previous = devices.roles()?;
+        let mut previous = devices.roles()?;
         let inventory = devices.endpoints()?;
         let (selected, virtual_device) = self.select(&inventory, &previous[0])?;
         let target = selected.to_owned();
         if target == previous[0] && !virtual_device {
             return Ok(lease);
+        }
+        if virtual_device {
+            sanitize_previous_roles(&mut previous, &target, &inventory);
         }
         let policy = unsafe { CoCreateInstance(&POLICY_CLIENT, None, CLSCTX_ALL)? };
         let mut pending = Pending {
@@ -970,15 +973,10 @@ impl OutputLease {
         let policy = unsafe { CoCreateInstance(&POLICY_CLIENT, None, CLSCTX_ALL)? };
         let target_id = pending.target.clone();
         let fallback_physical = || {
-            devices.endpoints().ok().and_then(|list| {
-                list.into_iter()
-                    .find(|d| {
-                        d[0] != target_id
-                            && !d[3].eq_ignore_ascii_case("Steam Streaming Speakers")
-                            && !d[1].contains("Steam Streaming Speakers")
-                    })
-                    .map(|d| d[0].clone())
-            })
+            devices
+                .endpoints()
+                .ok()
+                .and_then(|list| find_fallback_physical(&list, &target_id))
         };
         let roles = restore_roles(
             &mut pending,
@@ -1120,7 +1118,49 @@ pub fn recover_on_start() -> Result<()> {
     if !path.try_exists()? {
         return Ok(());
     }
-    recover_output(&path, None)
+    match recover_output_with_fallback(&path, None, false) {
+        Ok(()) => Ok(()),
+        Err(_) => recover_output_with_fallback(&path, None, true),
+    }
+}
+
+fn is_virtual_speaker(device: &[String; 4]) -> bool {
+    const PATTERNS: [&str; 7] = [
+        "piulink 虚拟扬声器",
+        "piulink virtual speakers",
+        "piulinkspeaker",
+        "steam streaming speakers",
+        "steamstreamingspeakers",
+        "cable input",
+        "voicemeeter input",
+    ];
+    device[1..=3].iter().any(|field| {
+        let lower = field.to_lowercase();
+        PATTERNS.iter().any(|pat| lower.contains(pat))
+    })
+}
+
+fn find_fallback_physical(inventory: &[[String; 4]], target_id: &str) -> Option<String> {
+    inventory
+        .iter()
+        .find(|d| d[0] != target_id && !is_virtual_speaker(d))
+        .map(|d| d[0].clone())
+}
+
+fn sanitize_previous_roles(previous: &mut [String; 3], target: &str, inventory: &[[String; 4]]) {
+    let replacement = find_fallback_physical(inventory, target);
+    for role in previous.iter_mut() {
+        let is_poisoned = role == target
+            || inventory
+                .iter()
+                .find(|d| d[0] == *role)
+                .is_some_and(is_virtual_speaker);
+        if is_poisoned {
+            if let Some(ref physical) = replacement {
+                *role = physical.clone();
+            }
+        }
+    }
 }
 
 // Only the long-lived Host starts a retry worker. One-shot recovery helpers
@@ -1538,5 +1578,48 @@ mod recovery_tests {
         check.restore_matching(Some("expired"), false)?;
         assert_eq!(check.pending()?.unwrap().generation, pending.generation);
         Ok(())
+    }
+
+    #[test]
+    fn virtual_speaker_detection_sanitization_and_physical_fallback() {
+        let ep = |id: &str, friendly: &str, desc: &str, iface: &str| {
+            [id.into(), friendly.into(), desc.into(), iface.into()]
+        };
+        let piulink_zh = ep("id-v1", "PiuLink 虚拟扬声器 (PiuLink)", "desc", "iface");
+        let piulink_en = ep("id-v2", "Speakers (PiuLink Virtual Speakers)", "desc", "iface");
+        let steam = ep("id-v3", "Speakers", "desc", "Steam Streaming Speakers");
+        let vbcable = ep("id-v4", "CABLE Input (VB-Audio Virtual Cable)", "desc", "iface");
+        let voicemeeter = ep("id-v5", "VoiceMeeter Input (VB-Audio)", "desc", "iface");
+        let physical = ep("id-real", "Speakers (Realtek High Definition Audio)", "Realtek", "Audio");
+
+        for virt in [&piulink_zh, &piulink_en, &steam, &vbcable, &voicemeeter] {
+            assert!(is_virtual_speaker(virt), "expected virtual: {virt:?}");
+        }
+        assert!(!is_virtual_speaker(&physical));
+
+        let inventory = [piulink_zh, steam, vbcable, physical.clone()];
+        assert_eq!(
+            find_fallback_physical(&inventory, "id-v1"),
+            Some("id-real".to_string())
+        );
+        assert_eq!(
+            find_fallback_physical(&inventory[..3], "id-v1"),
+            None
+        );
+
+        let mut previous = [
+            "id-v1".to_string(),
+            "id-v3".to_string(),
+            "id-other-physical".to_string(),
+        ];
+        sanitize_previous_roles(&mut previous, "id-v1", &inventory);
+        assert_eq!(
+            previous,
+            [
+                "id-real".to_string(),
+                "id-real".to_string(),
+                "id-other-physical".to_string(),
+            ]
+        );
     }
 }

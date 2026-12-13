@@ -296,6 +296,7 @@ fn parse_configured_port(config: &str) -> Option<u16> {
     config
         .trim_start_matches('\u{feff}')
         .lines()
+        .rev()
         .find_map(|line| {
             let (key, value) = line.split_once('=')?;
             key.trim()
@@ -5760,5 +5761,13 @@ mod tests {
         );
         assert_eq!(fs::read(profile.join("host.pem")).unwrap(), b"partial");
         assert!(!profile.join("host-key.pem").try_exists().unwrap());
+    }
+
+    #[test]
+    fn parse_configured_port_uses_last_valid_entry() {
+        assert_eq!(
+            parse_configured_port("port = 49100\nport = 49989\n"),
+            Some(49989)
+        );
     }
 }

@@ -161,6 +161,9 @@ internal static class Program
             await portRuntime.SaveHttpPortAsync(null, token);
             Check(portRuntime.HttpPort == 48989 && !File.ReadLines(config).Any(line => line.StartsWith("port", StringComparison.Ordinal)),
                 "resetting the Mac port removes the override");
+            await File.WriteAllTextAsync(config, "port = 49100\nport = 49989\n", token);
+            Check(MacHostPortConfig.Read(portProfile) == 49989,
+                "MacHostPortConfig.Read uses last-wins for duplicate port entries");
         }
         string firstRunProfile = Path.Combine(directory, "fresh-port-profile");
         MacHostPortConfig.Write(firstRunProfile, 45692);

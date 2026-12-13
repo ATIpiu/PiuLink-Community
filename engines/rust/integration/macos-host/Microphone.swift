@@ -147,6 +147,7 @@ struct DefaultInputRoute {
     let canSelect: (String) -> Bool
     let select: (String, String) -> Bool
     var now: () -> Date = { Date() }
+    var fallbackPhysical: () -> String? = { nil }
 
     private struct Snapshot: Codable {
         let previous: String
@@ -164,7 +165,12 @@ struct DefaultInputRoute {
         }
         guard let observed = current() else { return false }
         if observed == state.target {
-            guard canSelect(state.previous), select(state.previous, state.target) else { return false }
+            if canSelect(state.previous) {
+                guard select(state.previous, state.target) else { return false }
+            } else {
+                guard let fallback = fallbackPhysical(), fallback != state.target,
+                      canSelect(fallback), select(fallback, state.target) else { return false }
+            }
         } else if observed == state.previous, now().timeIntervalSince(state.created) < 2 {
             // A process can die while the asynchronous change is still pending.
             return false
@@ -209,6 +215,18 @@ private func selectableInput(_ uid: String) -> AudioDeviceID? {
     return matches.count == 1 ? matches[0] : nil
 }
 
+private func firstActivePhysicalInputUID() -> String? {
+    for device in audioIDs(systemAudioObject, kAudioHardwarePropertyDevices) {
+        guard property(device, kAudioDevicePropertyDeviceIsAlive, initial: UInt32(0)) == 1,
+              property(device, kAudioDevicePropertyDeviceCanBeDefaultDevice,
+                  scope: kAudioObjectPropertyScopeInput, initial: UInt32(0)) == 1,
+              let uid = deviceUID(device), !uid.isEmpty, uid != loopbackUID,
+              !uid.localizedCaseInsensitiveContains("blackhole") else { continue }
+        return uid
+    }
+    return nil
+}
+
 private func selectInput(_ uid: String, replacing expected: String) -> Bool {
     guard let device = selectableInput(uid), currentInputUID() == expected else { return false }
     var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
@@ -236,7 +254,8 @@ private struct InputRouteLock {
         guard fd >= 0 else { throw HelperError.unavailable }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); throw HelperError.unavailable }
         policy = DefaultInputRoute(journal: URL(fileURLWithPath: path), current: currentInputUID,
-            canSelect: { selectableInput($0) != nil }, select: selectInput)
+            canSelect: { selectableInput($0) != nil }, select: selectInput,
+            fallbackPhysical: firstActivePhysicalInputUID)
     }
 }
 

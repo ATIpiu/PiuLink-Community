@@ -114,6 +114,26 @@ run)
     capture=x11
     input_ready="$base/config/headless-input.ready"
     active_port_file="$base/config/active-port"
+    first_physical_sink() {
+        local name
+        while IFS= read -r name; do
+            case "$name" in
+                ''|piulink_desktop*|piulink_mic_*|*.monitor) continue ;;
+                *) printf '%s\n' "$name"; return 0 ;;
+            esac
+        done < <(pactl list short sinks 2>/dev/null | awk '{print $2}' || true)
+        return 0
+    }
+    first_physical_source() {
+        local name
+        while IFS= read -r name; do
+            case "$name" in
+                ''|piulink_desktop*|piulink_mic_*|*.monitor) continue ;;
+                *) printf '%s\n' "$name"; return 0 ;;
+            esac
+        done < <(pactl list short sources 2>/dev/null | awk '{print $2}' || true)
+        return 0
+    }
     cleanup() {
         rm -f -- "$input_ready" "$active_port_file"
         if (("${#pids[@]}")); then
@@ -124,8 +144,20 @@ run)
         if [[ -n "$mic_sink_module" ]]; then pactl unload-module "$mic_sink_module" || true; fi
         if [[ -n "$sink_module" ]]; then pactl unload-module "$sink_module" || true; fi
         if command -v pactl >/dev/null; then
-            if [[ -n "$previous_sink" ]]; then pactl set-default-sink "$previous_sink" >/dev/null 2>&1 || true; fi
-            if [[ -n "$previous_source" ]]; then pactl set-default-source "$previous_source" >/dev/null 2>&1 || true; fi
+            if [[ -z "$previous_sink" ]] || ! pactl set-default-sink "$previous_sink" >/dev/null 2>&1; then
+                local fallback_sink
+                fallback_sink=$(first_physical_sink)
+                if [[ -n "$fallback_sink" ]]; then
+                    pactl set-default-sink "$fallback_sink" >/dev/null 2>&1 || true
+                fi
+            fi
+            if [[ -z "$previous_source" ]] || ! pactl set-default-source "$previous_source" >/dev/null 2>&1; then
+                local fallback_source
+                fallback_source=$(first_physical_source)
+                if [[ -n "$fallback_source" ]]; then
+                    pactl set-default-source "$fallback_source" >/dev/null 2>&1 || true
+                fi
+            fi
         fi
     }
     trap cleanup EXIT
